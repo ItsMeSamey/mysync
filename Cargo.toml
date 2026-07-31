@@ -1,0 +1,22 @@
+[package]
+name = "hyperdrive-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Rust implementation of the Hyperdrive filesystem format"
+license = "Apache-2.0"
+repository = "https://github.com/SmallThingz/hyperdrive"
+
+[dependencies]
+blake2 = "0.10"
+futures-lite = "2"
+hyperbee = { git = "https://github.com/cowlicks/hyperbee", rev = "82809168f3ff0cfcf0be0f1c0c4ab8b1b6b16dbf", default-features = false }
+hypercore = { version = "0.14", default-features = false, features = ["tokio", "sparse", "replication"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "sync"] }
+
+[dev-dependencies]
+hex = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

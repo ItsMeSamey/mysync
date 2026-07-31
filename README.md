@@ -18,7 +18,7 @@ Protocol/storage primitives live in [`centeral-core`](crates/centeral-core).
 - A deterministic, tombstone-aware LWW key/value model suitable for calendars
   and configuration data.
 - Signed RO, RW, admin, and tunnel grants, including group policy expansion.
-- A dedicated [`hyperdrive-rs`](crates/hyperdrive-rs) crate implementing the
+- A dedicated [`hyperdrive-rs`](https://github.com/SmallThingz/hyperdrive) crate implementing the
   Hyperbee metadata and Hyperblobs content-core filesystem layout.
 - Authorized bidirectional TCP tunnels and framed UDP datagram relays.
 - Durable desktop registry, real Hypercore creation, topic management, peer

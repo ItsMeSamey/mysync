@@ -2,31 +2,24 @@ use crate::acl::{Capability, Grant, Resource};
 use crate::identity::Identity;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemberRole {
-    Member,
     Admin,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SharedAccess {
-    ReadOnly,
-    ReadWrite,
+    Member,
+    Spectator,
 }
 
 /// Portable group policy used to turn user-friendly membership into signed grants.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupPolicy {
-    pub version: u16,
     pub id: [u8; 32],
     pub name: String,
     pub owner: [u8; 32],
     pub members: BTreeMap<[u8; 32], MemberRole>,
-    pub resources: BTreeMap<Resource, SharedAccess>,
+    pub resources: BTreeSet<Resource>,
 }
 
 impl GroupPolicy {
@@ -36,12 +29,11 @@ impl GroupPolicy {
             return Err(Error::InvalidInput("group name cannot be empty".into()));
         }
         Ok(Self {
-            version: crate::PROTOCOL_VERSION,
             id: rand::random(),
             name,
             owner,
             members: BTreeMap::new(),
-            resources: BTreeMap::new(),
+            resources: BTreeSet::new(),
         })
     }
 
@@ -64,18 +56,13 @@ impl GroupPolicy {
         Ok(())
     }
 
-    pub fn share(
-        &mut self,
-        actor: &[u8; 32],
-        resource: Resource,
-        access: SharedAccess,
-    ) -> Result<()> {
+    pub fn share(&mut self, actor: &[u8; 32], resource: Resource) -> Result<()> {
         if !self.can_admin(actor) {
             return Err(Error::PermissionDenied(
                 "only the owner or a group admin can share resources".into(),
             ));
         }
-        self.resources.insert(resource, access);
+        self.resources.insert(resource);
         Ok(())
     }
 
@@ -94,14 +81,12 @@ impl GroupPolicy {
         }
         let mut grants = Vec::with_capacity(self.members.len() * self.resources.len());
         for (member, role) in &self.members {
-            for (resource, access) in &self.resources {
-                let mut capabilities = vec![match access {
-                    SharedAccess::ReadOnly => Capability::Read,
-                    SharedAccess::ReadWrite => Capability::Write,
+            for resource in &self.resources {
+                let capabilities = [match role {
+                    MemberRole::Admin => Capability::Admin,
+                    MemberRole::Member => Capability::Write,
+                    MemberRole::Spectator => Capability::Read,
                 }];
-                if *role == MemberRole::Admin {
-                    capabilities.push(Capability::Admin);
-                }
                 grants.push(Grant::issue(
                     issuer,
                     *member,
@@ -140,11 +125,7 @@ mod tests {
             .add_member(&owner.public_key(), member, MemberRole::Member)
             .unwrap();
         group
-            .share(
-                &owner.public_key(),
-                Resource::Kv("config".into()),
-                SharedAccess::ReadWrite,
-            )
+            .share(&owner.public_key(), Resource::Kv("config".into()))
             .unwrap();
         let grants = group.grants(&owner, 0, None).unwrap();
         assert_eq!(grants.len(), 1);
@@ -161,14 +142,26 @@ mod tests {
             .add_member(&owner.public_key(), member, MemberRole::Admin)
             .unwrap();
         group
-            .share(
-                &owner.public_key(),
-                Resource::Files("photos".into()),
-                SharedAccess::ReadOnly,
-            )
+            .share(&owner.public_key(), Resource::Files("photos".into()))
             .unwrap();
         let grant = group.grants(&owner, 0, None).unwrap().remove(0);
         assert!(grant.allows(Capability::Admin, 1));
         assert!(grant.allows(Capability::Read, 1));
+    }
+
+    #[test]
+    fn spectators_receive_read_only_capability() {
+        let owner = Identity::from_seed([1; 32]);
+        let member = [2; 32];
+        let mut group = GroupPolicy::new("team", owner.public_key()).unwrap();
+        group
+            .add_member(&owner.public_key(), member, MemberRole::Spectator)
+            .unwrap();
+        group
+            .share(&owner.public_key(), Resource::Files("photos".into()))
+            .unwrap();
+        let grant = group.grants(&owner, 0, None).unwrap().remove(0);
+        assert!(grant.allows(Capability::Read, 1));
+        assert!(!grant.allows(Capability::Write, 1));
     }
 }

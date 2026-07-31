@@ -13,7 +13,6 @@ pub struct ChunkRef {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileManifest {
-    pub version: u16,
     pub path: String,
     pub size: u64,
     pub modified_ms: u64,
@@ -36,7 +35,6 @@ impl FileManifest {
             .collect();
         Ok((
             Self {
-                version: crate::PROTOCOL_VERSION,
                 path: path.into(),
                 size: bytes.len() as u64,
                 modified_ms,

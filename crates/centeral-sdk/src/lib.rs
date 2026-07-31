@@ -17,7 +17,6 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Endpoint {
-    pub version: u16,
     pub port: u16,
     pub token: String,
 }
@@ -36,7 +35,7 @@ pub fn default_endpoint_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::{EntryKind, EntryRecord, EntryRegistration, Request, Response};
+    use protocol::{AppRecord, AppRegistration, Request, Response};
 
     struct TestHandler;
 
@@ -45,18 +44,15 @@ mod tests {
         async fn handle(&self, app_id: &str, request: Request) -> Response {
             match request {
                 Request::Ping => Response::Pong,
-                Request::RegisterEntry(EntryRegistration {
-                    namespace,
+                Request::RegisterApp(AppRegistration {
                     display_name,
-                    kind,
-                }) => Response::Entry(EntryRecord {
-                    namespace,
+                    protocols,
+                }) => Response::App(AppRecord {
+                    id: app_id.into(),
                     display_name,
-                    kind,
-                    public_key: "00".repeat(32),
-                    owner_app: app_id.into(),
+                    protocols,
                 }),
-                Request::ListEntries => Response::Entries(Vec::new()),
+                Request::ListResources => Response::Resources(Vec::new()),
                 _ => Response::Applied,
             }
         }
@@ -72,21 +68,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(client.request(Request::Ping).await.unwrap(), Response::Pong);
-        let entry = client
-            .register_entry("general.calendar", "Calendar", EntryKind::Kv)
+        let app = client
+            .register_app("Calendar", vec!["calendar.sync".into()])
             .await
             .unwrap();
-        assert_eq!(entry.owner_app, "com.example.calendar");
-        assert_eq!(client.list_entries().await.unwrap(), []);
+        assert_eq!(app.id, "com.example.calendar");
+        assert_eq!(client.list_resources().await.unwrap(), []);
         task.abort();
     }
 
     #[tokio::test]
     async fn malformed_app_ids_fail_before_connecting() {
-        let error = Client::connect_to("BAD APP", "missing")
-            .await
-            .err()
-            .unwrap();
+        let error = Client::connect_to("", "missing").await.err().unwrap();
         assert!(matches!(error, Error::InvalidAppId(_)));
     }
 }

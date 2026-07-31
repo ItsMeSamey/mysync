@@ -1,7 +1,7 @@
 //! Provider primitives for applications built on Centeral.
 //!
 //! The crate deliberately separates wire-compatible transport/storage
-//! (Hypercore and Hyperswarm) from Centeral's versioned application protocol.
+//! (Hypercore and Hyperswarm) from Centeral's application protocol.
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +18,3 @@ pub mod tunnel;
 
 pub use error::{Error, Result};
 pub use identity::{AccountStore, Identity};
-
-/// Current Centeral application protocol version.
-pub const PROTOCOL_VERSION: u16 = 1;

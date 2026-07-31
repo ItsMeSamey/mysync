@@ -1,87 +1,176 @@
-//! P2P networking — peeroxide swarm + connection management.
+//! Account rendezvous and encrypted peeroxide transport.
 
 use peeroxide::{JoinOpts, SwarmConfig, SwarmConnection, SwarmHandle, discovery_key, spawn};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
-/// Wrapper around the peeroxide swarm.
+const CONNECTION_QUEUE: usize = 256;
+const INCOMING_QUEUE: usize = 1_024;
+type ConnectionRegistry = Arc<Mutex<HashMap<[u8; 32], mpsc::Sender<Vec<u8>>>>>;
+
+#[derive(Debug)]
+pub enum NetworkEvent {
+    Connected { peer: [u8; 32] },
+    Frame { peer: [u8; 32], bytes: Vec<u8> },
+}
+
+/// Running account-scoped Hyperswarm and its retained encrypted streams.
 pub struct Swarm {
-    pub handle: SwarmHandle,
-    conn_rx: Mutex<mpsc::Receiver<SwarmConnection>>,
-    connections: Mutex<HashMap<[u8; 32], SwarmConnection>>,
-    task: tokio::task::JoinHandle<()>,
+    handle: SwarmHandle,
+    connections: ConnectionRegistry,
+    incoming: AsyncMutex<mpsc::Receiver<NetworkEvent>>,
+    swarm_task: tokio::task::JoinHandle<()>,
+    connection_task: tokio::task::JoinHandle<()>,
 }
 
 impl fmt::Debug for Swarm {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Swarm").finish()
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Swarm")
+            .field("connections", &self.connected_keys().len())
+            .finish()
     }
 }
 
 impl Swarm {
-    /// Drain newly established peers without blocking and retain their streams
-    /// for a sync or tunnel session.
-    pub fn poll_connections(&self) -> Vec<[u8; 32]> {
-        let Ok(mut receiver) = self.conn_rx.lock() else {
-            return Vec::new();
-        };
-        let Ok(mut connections) = self.connections.lock() else {
-            return Vec::new();
-        };
-        let mut connected = Vec::new();
-        while let Ok(connection) = receiver.try_recv() {
-            let key = *connection.remote_public_key();
-            connections.insert(key, connection);
-            connected.push(key);
-        }
-        connected
+    pub fn connected_keys(&self) -> Vec<[u8; 32]> {
+        self.connections
+            .lock()
+            .map(|connections| connections.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Looks up an account through its private internal rendezvous key.
+    pub async fn connect_account(&self, public_key: [u8; 32]) -> Result<(), String> {
+        let mut options = JoinOpts::default();
+        options.server = false;
+        options.client = true;
+        self.handle
+            .join(account_discovery_key(&public_key), options)
+            .await
+            .map_err(|error| format!("connect account: {error}"))
+    }
+
+    pub async fn send(&self, peer: [u8; 32], bytes: Vec<u8>) -> Result<(), String> {
+        let sender = self
+            .connections
+            .lock()
+            .map_err(|_| "peer connection registry is unavailable".to_string())?
+            .get(&peer)
+            .cloned()
+            .ok_or_else(|| "peer is not connected".to_string())?;
+        sender
+            .send(bytes)
+            .await
+            .map_err(|_| "peer connection closed".to_string())
+    }
+
+    pub async fn receive(&self) -> Option<NetworkEvent> {
+        self.incoming.lock().await.recv().await
     }
 }
 
 impl Drop for Swarm {
     fn drop(&mut self) {
-        self.task.abort();
+        self.connection_task.abort();
+        self.swarm_task.abort();
     }
 }
 
-/// Start the Hyperswarm with the given keypair.
+/// Starts one device on the account rendezvous key.
 pub async fn start(keypair: peeroxide::KeyPair) -> Result<Arc<Swarm>, String> {
+    let public_key = keypair.public_key;
     let mut config = SwarmConfig::with_public_bootstrap();
     config.key_pair = Some(keypair);
-
-    let (task, handle, conn_rx) = spawn(config)
+    let (swarm_task, handle, mut connection_rx) = spawn(config)
         .await
-        .map_err(|e| format!("swarm spawn: {e}"))?;
+        .map_err(|error| format!("swarm spawn: {error}"))?;
+
+    let mut options = JoinOpts::default();
+    options.server = true;
+    options.client = false;
+    handle
+        .join(account_discovery_key(&public_key), options)
+        .await
+        .map_err(|error| format!("announce account: {error}"))?;
+
+    let connections = Arc::new(Mutex::new(HashMap::new()));
+    let connection_registry = connections.clone();
+    let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE);
+    let connection_task = tokio::spawn(async move {
+        while let Some(connection) = connection_rx.recv().await {
+            spawn_connection(connection, connection_registry.clone(), incoming_tx.clone());
+        }
+    });
 
     Ok(Arc::new(Swarm {
         handle,
-        conn_rx: Mutex::new(conn_rx),
-        connections: Mutex::new(HashMap::new()),
-        task,
+        connections,
+        incoming: AsyncMutex::new(incoming_rx),
+        swarm_task,
+        connection_task,
     }))
 }
 
-/// Join a topic for peer discovery.
-pub async fn join_topic(handle: &SwarmHandle, topic_name: &[u8]) -> Result<(), String> {
-    let topic = discovery_key(topic_name);
-    let mut opts = JoinOpts::default();
-    opts.server = true;
-    opts.client = true;
-    handle
-        .join(topic, opts)
-        .await
-        .map_err(|e| format!("join topic: {e}"))?;
-    Ok(())
+fn spawn_connection(
+    mut connection: SwarmConnection,
+    connections: ConnectionRegistry,
+    incoming: mpsc::Sender<NetworkEvent>,
+) {
+    let peer = *connection.remote_public_key();
+    let (outgoing_tx, mut outgoing_rx) = mpsc::channel(CONNECTION_QUEUE);
+    if let Ok(mut registry) = connections.lock() {
+        registry.insert(peer, outgoing_tx);
+    }
+    let _ = incoming.try_send(NetworkEvent::Connected { peer });
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                outgoing = outgoing_rx.recv() => {
+                    let Some(bytes) = outgoing else {
+                        break;
+                    };
+                    if connection.peer.stream.write(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+                result = connection.peer.stream.read() => {
+                    match result {
+                        Ok(Some(bytes)) => {
+                            if incoming.send(NetworkEvent::Frame { peer, bytes }).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+        if let Ok(mut registry) = connections.lock() {
+            registry.remove(&peer);
+        }
+    });
 }
 
-/// Leave a topic.
-pub async fn leave_topic(handle: &SwarmHandle, topic_name: &[u8]) -> Result<(), String> {
-    let topic = discovery_key(topic_name);
-    handle
-        .leave(topic)
-        .await
-        .map_err(|e| format!("leave topic: {e}"))?;
-    Ok(())
+fn account_discovery_key(public_key: &[u8; 32]) -> [u8; 32] {
+    discovery_key(public_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_rendezvous_is_stable_and_identity_specific() {
+        assert_eq!(
+            account_discovery_key(&[1; 32]),
+            account_discovery_key(&[1; 32])
+        );
+        assert_ne!(
+            account_discovery_key(&[1; 32]),
+            account_discovery_key(&[2; 32])
+        );
+    }
 }

@@ -4,8 +4,6 @@
 
 mod account;
 mod app;
-mod core;
-mod engine;
 mod net;
 mod service;
 
@@ -13,9 +11,11 @@ fn main() -> iced::Result {
     iced::application(app::boot, app::update, app::view)
         .theme(app::theme)
         .subscription(app::subscription)
+        .font(include_bytes!("../assets/SpaceGrotesk.ttf").as_slice())
+        .default_font(iced::Font::with_name("Space Grotesk"))
         .window(iced::window::Settings {
-            size: iced::Size::new(720.0, 560.0),
-            min_size: Some(iced::Size::new(500.0, 400.0)),
+            size: iced::Size::new(1080.0, 760.0),
+            min_size: Some(iced::Size::new(520.0, 480.0)),
             ..iced::window::Settings::default()
         })
         .run()

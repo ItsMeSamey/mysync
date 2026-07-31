@@ -27,6 +27,8 @@ anyhow = "1"
 futures = "0.3"
 tracing = "0.1"
 async-trait = "0.1"
+notify-rust = "4.18"
+mundy = { version = "0.2.3", default-features = false, features = ["accent-color", "color-scheme"] }
 
 [dev-dependencies]
 tempfile = "3"

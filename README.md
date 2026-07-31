@@ -14,47 +14,61 @@ Protocol/storage primitives live in [`centeral-core`](crates/centeral-core).
 - Ed25519 HyperDHT accounts with owner-only account files on Unix.
 - HyperDHT/Hyperswarm discovery and Noise-encrypted UDX connections through
   `peeroxide`.
+- Account-scoped internal rendezvous, retained per-peer stream actors, and
+  protocol-checked message/reliable-session/datagram delivery. Applications
+  never see or manage discovery topics.
 - Genuine Hypercore 10-compatible binary logs on disk or in memory.
-- A deterministic, tombstone-aware LWW key/value model suitable for calendars
-  and configuration data.
-- Signed RO, RW, admin, and tunnel grants, including group policy expansion.
+- A deterministic, tombstone-aware LWW key/value model suitable for application
+  data and configuration.
+- Account connections, mutual-connect policy, and groups with Admin, Member,
+  and Spectator roles.
+- Multi-device accounts with device discovery for apps, single-use linking
+  invites, device-specific routing, rename, and independent revocation.
 - A dedicated [`hyperdrive-rs`](https://github.com/SmallThingz/hyperdrive) crate implementing the
   Hyperbee metadata and Hyperblobs content-core filesystem layout.
 - Authorized bidirectional TCP tunnels and framed UDP datagram relays.
-- Durable desktop registry, real Hypercore creation, topic management, peer
-  events, groups, RO/RW entry policy, and tunnel service registration.
-- A single persistent local IPC connection per client app, stable entry
-  namespaces such as `general.calendar`, `general.contacts`, and
-  `fs.family-photos`, namespace ownership, and management-only ACL mutation.
-- Centralized persistent KV/database operations and Hyperdrive-backed file
-  operations; apps never open their own HyperDHT connection.
+- Durable desktop and IPC registries, real Hypercore creation, peer events,
+  group membership, and tunnel service registration.
+- Opaque application IDs and application-scoped resource IDs. IDs are database
+  keys rather than parsed namespaces and are hashed before filesystem use.
+- Centralized KV, append-log, Hyperdrive, blob, reliable-message,
+  stream/datagram-session, TCP/UDP tunnel, event, and native notification APIs.
+- A responsive native Iced management interface using the operating system's
+  accent color and light/dark appearance on Linux, macOS, and Windows.
 
 ## App integration
 
 ```rust
-use centeral_sdk::{Client, protocol::EntryKind};
+use centeral_sdk::{Client, protocol::ResourceKind};
+use std::collections::BTreeMap;
 
 # async fn example() -> centeral_sdk::Result<()> {
 let centeral = Client::connect("com.example.calendar").await?;
 centeral
-    .register_entry("general.calendar", "Calendar", EntryKind::Kv)
+    .register_resource(
+        "events",
+        "Calendar events",
+        ResourceKind::KeyValue,
+        BTreeMap::new(),
+    )
     .await?;
 centeral
-    .kv_put("general.calendar", "event/42", b"Lunch".to_vec())
+    .kv_put("events", "event/42", b"Lunch".to_vec())
     .await?;
 # Ok(())
 # }
 ```
 
-Registration is idempotent and an entry namespace has one owning application.
-Registered entries appear in Centeral's Entries screen, where their public key
-can be assigned to a group with read-only or read-write access.
+Registration is idempotent per `(app_id, resource_id)`. Applications can list
+connected people and groups, attach resources they own to groups, exchange
+opaque messages, and open reliable-stream or datagram sessions.
 
 ## Compatibility boundary
 
 The Hypercore and Hyperswarm layers are wire-compatible with their JavaScript
-counterparts. Centeral app messages are versioned JSON or explicitly framed
-binary as documented in [docs/protocol.md](docs/protocol.md).
+counterparts. Centeral app messages are framed JSON or explicitly framed binary
+as documented in [docs/protocol.md](docs/protocol.md). The alpha IPC schema has
+no legacy compatibility or version negotiation.
 
 `blob::FileManifest` remains a lightweight generic format. Applications needing
 native Hyperdrive semantics should use the separate `hyperdrive-rs` crate,

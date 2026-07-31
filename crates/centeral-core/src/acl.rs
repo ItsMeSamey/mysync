@@ -27,7 +27,6 @@ pub enum Capability {
 /// A signed, portable capability grant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
-    pub version: u16,
     pub issuer: [u8; 32],
     pub subject: [u8; 32],
     pub resource: Resource,
@@ -54,7 +53,6 @@ impl Grant {
             ));
         }
         let mut grant = Self {
-            version: crate::PROTOCOL_VERSION,
             issuer: issuer.public_key(),
             subject,
             resource,
@@ -80,9 +78,6 @@ impl Grant {
     }
 
     pub fn verify(&self) -> Result<()> {
-        if self.version != crate::PROTOCOL_VERSION {
-            return Err(Error::Protocol("unsupported grant version".into()));
-        }
         let signature_bytes =
             hex::decode(&self.signature).map_err(|e| Error::Protocol(e.to_string()))?;
         let signature_array: [u8; 64] = signature_bytes
@@ -112,8 +107,7 @@ impl Grant {
     fn signable(&self) -> Vec<u8> {
         // Fixed field order and length-prefixed variable fields make this stable
         // for implementations in other languages.
-        let mut out = b"centeral/grant/v1\0".to_vec();
-        out.extend_from_slice(&self.version.to_be_bytes());
+        let mut out = b"centeral/grant\0".to_vec();
         out.extend_from_slice(&self.issuer);
         out.extend_from_slice(&self.subject);
         let resource = serde_json::to_vec(&self.resource).expect("serializable resource");

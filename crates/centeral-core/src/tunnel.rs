@@ -13,7 +13,6 @@ pub enum Transport {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunnelRequest {
-    pub version: u16,
     pub service: String,
     pub transport: Transport,
     pub host: String,
@@ -28,7 +27,6 @@ impl TunnelRequest {
         port: u16,
     ) -> Result<Self> {
         let request = Self {
-            version: crate::PROTOCOL_VERSION,
             service: service.into(),
             transport,
             host: host.into(),

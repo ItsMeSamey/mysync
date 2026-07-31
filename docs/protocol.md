@@ -1,89 +1,118 @@
-# Centeral protocol v1
+# Centeral IPC and storage protocol
 
-Centeral treats Hypercore/Hyperswarm as the compatibility substrate and keeps
-application semantics versioned separately.
+Centeral is in alpha. The current schema is authoritative and intentionally has
+no version negotiation or legacy compatibility layer.
 
-## Identity and discovery
+## Local IPC
 
-- Account IDs are 32-byte Ed25519 public keys.
-- Stored secrets use the libsodium `seed || publicKey` convention.
-- Topic keys use BLAKE2b-256 through HyperDHT's `hash(topic)` operation.
-- Core discovery keys use Hypercore's keyed BLAKE2b derivation. Call
-  `CoreLog::discovery_key`; do not substitute a plain hash.
+Centeral binds an ephemeral `127.0.0.1` TCP port and writes the port plus a
+random 256-bit authentication token to `endpoint.json` in the current user's
+runtime directory, or config directory when no runtime directory exists. Unix
+endpoint files are created with mode `0600`.
 
-## Hypercore blocks
+Every message is `u32be length || JSON`, capped at 16 MiB. An application keeps
+the connection open for multiple request/response pairs. A blocking event loop
+should use a second connection obtained with `Client::event_client`.
 
-Open Centeral cores in JavaScript with binary value encoding:
+The envelope contains:
 
-```js
-const Hypercore = require('hypercore')
-const core = new Hypercore(storage, Buffer.from(keyHex, 'hex'), {
-  valueEncoding: 'binary'
-})
-```
+- `token`: the endpoint authentication secret;
+- `app_id`: the calling application's opaque identifier;
+- `request`: a tagged operation.
 
-KV operations and manifests are UTF-8 JSON in individual blocks. Unknown
-versions must be rejected. JSON byte arrays are encoded as integer arrays by
-Serde. A JavaScript decoder should turn `value` and 32-byte key arrays into
-`Buffer` instances after validating their exact length.
+Application IDs and resource IDs are not namespaces. Centeral only requires a
+non-empty string of at most 1024 bytes. Resource ownership is keyed by the pair
+`(app_id, resource_id)`. Before constructing a storage path, Centeral hashes
+the length-prefixed pair with BLAKE2b.
 
-## KV merge
+## Accounts and connections
 
-A revision is `(counter, writerPublicKey)`. Compare the unsigned 64-bit counter
-first, then compare the 32 writer bytes lexicographically. Apply only a strictly
-newer revision. `value: null` is a tombstone and must remain in materialized
-state so older writes cannot resurrect a key.
+Account IDs are lowercase hexadecimal 32-byte Ed25519 public keys. Applications
+can list connected accounts, send connection requests, accept or reject
+incoming requests, and disconnect.
 
-## Capability grants
+The account connection policy is either:
 
-Grant signatures are Ed25519 detached signatures over:
+- `open`: an incoming request can be accepted without a matching outgoing
+  request;
+- `mutual`: both accounts must request one another before the connection forms.
 
-1. ASCII `centeral/grant/v1` and a NUL byte.
-2. Protocol version as big-endian `u16`.
-3. Issuer and subject public keys.
-4. Big-endian `u32` JSON resource length and compact resource JSON.
-5. Big-endian `u16` capability count and one byte per sorted capability.
-6. Start and expiry as big-endian `u64`; no expiry is `u64::MAX`.
-7. The 16-byte nonce.
+There are no application-visible discovery topics.
 
-Capability discriminants in v1 are `read=0`, `write=1`, `admin=2`, and
-`open_tunnel=3`. Write implies read. Admin implies all capabilities for the
-resource.
+Internally, Centeral derives one rendezvous key from the account public key.
+The provider announces on its own key and performs a client lookup when an app
+sends a connection request. Peeroxide retains the resulting Noise-encrypted UDX
+stream. Generic messages and reliable/datagram session frames are routed only
+to a locally registered app that declared the matching protocol identifier.
 
-## Framing and tunnels
+## Devices
 
-Centeral frames are `u32be length || payload` and are capped at 16 MiB.
-Datagrams inside a frame are `u16be length || payload`, capped at 65,535 bytes.
-TCP tunnel payload is a raw byte stream after authorization. UDX remains the
-underlying low-latency UDP transport and provides reliable encrypted stream
-semantics for TCP/SSH-style traffic.
+An account can contain multiple devices. Each device has an opaque 32-byte
+public identifier distinct from the account key, a user-facing name, platform,
+join time, last-seen time, and revocation state. Applications can list these
+records and use `Target::Device` to address a message, session, or tunnel to one
+device instead of every device on the account.
 
-## Local application IPC
+New devices are linked with a short-lived, single-use invite. The provider
+caps invite lifetime at 24 hours; the desktop interface uses 15 minutes. A
+device can be renamed or independently revoked. The active device cannot revoke
+itself, and revoked devices immediately fail target validation.
 
-Centeral listens only on an ephemeral `127.0.0.1` TCP port. It publishes the
-port, protocol version, and a random 256-bit token in `endpoint.json` under the
-current user's runtime directory (or config directory when no runtime directory
-exists). Unix endpoint files are created with mode `0600`.
+## Groups
 
-Each frame is `u32be length || JSON envelope` and is capped at 16 MiB. The
-envelope contains `version`, `token`, `app_id`, and a tagged `request`.
-Connections are persistent and may carry multiple request/response pairs.
+A group is a collection of account public keys. Each member has one role:
 
-Application and entry IDs are lowercase dot-separated namespaces. Examples are
-`com.example.calendar`, `general.calendar`, `general.contacts`, and
-`fs.family-photos`. Registration is idempotent for the same owner and kind.
-Another app cannot claim or operate on an owned namespace.
+- `admin`: manage members, resources, and group metadata; read and write data;
+- `member`: read, create, modify, and remove group data;
+- `spectator`: read only.
 
-KV/database mutations are materialized in the service registry and appended to
-the entry's Hypercore. File operations use the entry's JavaScript-compatible
-Hyperdrive. All group and RO/RW ACL mutation requests over public IPC are
-rejected; those operations are available only inside the Centeral desktop UI.
+Applications may list the account's groups and attach resources they own to a
+group. Resources retain their `(app_id, resource_id)` identity, so unrelated
+applications never collide.
 
-## Hyperdrive
+## Generic application primitives
 
-The external [`hyperdrive-rs`](https://github.com/SmallThingz/hyperdrive) crate
-implements the native two-core layout:
-Hyperbee metadata under the byte prefix `files\0`, and a Hyperblobs content
-feed named by the Hyperbee header's `contentFeed`. Content uses 65,536-byte
-blocks. The metadata values use the exact camel-case JSON blob offsets consumed
-by JavaScript Hyperdrive.
+Storage resources:
+
+- `key_value`: materialized KV state with mutations appended to Hypercore;
+- `append_only_log`: binary Hypercore blocks for chat, notes, operations, or
+  application-defined databases;
+- `hyperdrive`: persistent folder/file storage using `hyperdrive-rs`;
+- `blob_store`: Hyperdrive-backed blobs suitable for one-time transfer offers.
+
+Communication:
+
+- protocol-tagged reliable messages;
+- ordered reliable-stream sessions for chat delivery, signaling, SSH, remote
+  desktop control, or application-defined byte protocols;
+- message-boundary-preserving datagram sessions capped at 65,535 bytes for
+  voice, video, games, or telemetry;
+- authorized TCP and UDP tunnel declarations.
+
+Centeral never interprets application payloads.
+
+## Events and notifications
+
+Events have a monotonically increasing per-provider sequence number and are
+retained per app. `wait_events` blocks until matching events arrive or a
+bounded timeout expires, avoiding busy polling.
+
+Notification requests are forwarded to the operating system's native
+notification service. Delivery correlation is reported back through the app's
+event queue when the platform accepts the notification.
+
+## Hypercore and Hyperdrive
+
+Core discovery keys use Hypercore's keyed BLAKE2b derivation. KV operations and
+append-log blocks are stored as binary Hypercore values.
+
+The external [`hyperdrive-rs`](https://github.com/SmallThingz/hyperdrive)
+crate implements Hyperbee metadata under `files\0` and a Hyperblobs content
+feed using 65,536-byte blocks. Its metadata values use the camel-case blob
+offset fields consumed by JavaScript Hyperdrive.
+
+## Framing and tunnel transport
+
+Centeral's generic binary frames are `u32be length || payload`, capped at
+16 MiB. Datagram payloads are capped at 65,535 bytes. TCP tunnel traffic is an
+ordered byte stream; UDP tunnel traffic preserves datagram boundaries.

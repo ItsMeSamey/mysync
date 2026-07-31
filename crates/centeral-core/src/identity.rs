@@ -6,17 +6,9 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const ACCOUNT_VERSION: u16 = 1;
-
 #[derive(Debug, Serialize, Deserialize)]
 struct AccountFile {
-    #[serde(default = "account_version")]
-    version: u16,
     seed: String,
-}
-
-const fn account_version() -> u16 {
-    ACCOUNT_VERSION
 }
 
 /// A HyperDHT identity. Its public key is the stable account identifier.
@@ -98,12 +90,6 @@ impl AccountStore {
             _ => Error::Io(error),
         })?;
         let account: AccountFile = serde_json::from_slice(&bytes)?;
-        if account.version != ACCOUNT_VERSION {
-            return Err(Error::InvalidAccount(format!(
-                "unsupported version {}",
-                account.version
-            )));
-        }
         let decoded =
             hex::decode(account.seed).map_err(|e| Error::InvalidAccount(e.to_string()))?;
         let seed: [u8; 32] = decoded
@@ -125,7 +111,6 @@ impl AccountStore {
             std::fs::create_dir_all(parent)?;
         }
         let data = serde_json::to_vec_pretty(&AccountFile {
-            version: ACCOUNT_VERSION,
             seed: hex::encode(identity.seed()),
         })?;
         let mut options = OpenOptions::new();
@@ -187,7 +172,7 @@ mod tests {
     fn malformed_seed_is_rejected() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("account.json");
-        std::fs::write(&path, br#"{"version":1,"seed":"00"}"#).unwrap();
+        std::fs::write(&path, br#"{"seed":"00"}"#).unwrap();
         assert!(matches!(
             AccountStore::new(path).load(),
             Err(Error::InvalidAccount(_))

@@ -1,5 +1,5 @@
 use crate::framing::{read_json, write_json};
-use crate::protocol::{Envelope, IPC_VERSION, Request, Response, validate_app_id};
+use crate::protocol::{Envelope, Request, Response, validate_app_id};
 use crate::{Endpoint, Error, Result};
 use async_trait::async_trait;
 use rand::RngCore;
@@ -30,7 +30,6 @@ impl<H: Handler> Server<H> {
         rand::rngs::OsRng.fill_bytes(&mut secret);
         let token = hex::encode(secret);
         let endpoint = Endpoint {
-            version: IPC_VERSION,
             port: listener.local_addr()?.port(),
             token: token.clone(),
         };
@@ -85,9 +84,7 @@ async fn serve_connection<H: Handler>(
             }
             Err(error) => return Err(error),
         };
-        let response = if envelope.version != IPC_VERSION {
-            rejected("version", "unsupported IPC version")
-        } else if envelope.token != token {
+        let response = if envelope.token != token {
             rejected("authentication", "invalid endpoint token")
         } else if !validate_app_id(&envelope.app_id) {
             rejected("app_id", "invalid app id")

@@ -25,8 +25,15 @@ pub fn load_keypair() -> Option<KeyPair> {
     store().load().ok().map(|identity| identity.keypair())
 }
 
-pub fn delete_account() -> Result<(), String> {
-    store().delete().map(|_| ()).map_err(|e| e.to_string())
+pub fn restore_from_seed_hex(value: &str) -> Result<KeyPair, String> {
+    let bytes = hex::decode(value).map_err(|error| format!("secret seed must be hex: {error}"))?;
+    let seed: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "secret seed must contain exactly 32 bytes".to_string())?;
+    store()
+        .import_seed(seed)
+        .map(|identity| identity.keypair())
+        .map_err(|error| error.to_string())
 }
 
 pub fn public_key_hex(keypair: &KeyPair) -> String {

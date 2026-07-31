@@ -11,7 +11,6 @@ pub struct Revision {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvOp {
-    pub version: u16,
     pub key: String,
     pub value: Option<Vec<u8>>,
     pub revision: Revision,
@@ -33,7 +32,6 @@ impl KvOp {
             ));
         }
         Ok(Self {
-            version: crate::PROTOCOL_VERSION,
             key,
             value,
             revision,
@@ -46,9 +44,6 @@ impl KvOp {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let op: Self = serde_json::from_slice(bytes)?;
-        if op.version != crate::PROTOCOL_VERSION {
-            return Err(Error::Protocol("unsupported KV operation version".into()));
-        }
         if op.key.is_empty() || op.key.len() > 4096 {
             return Err(Error::Protocol("invalid KV key length".into()));
         }

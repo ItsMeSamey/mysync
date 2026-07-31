@@ -4,8 +4,8 @@ pub enum Error {
     NotRunning,
     #[error("invalid app id: {0}")]
     InvalidAppId(String),
-    #[error("invalid namespace: {0}")]
-    InvalidNamespace(String),
+    #[error("invalid resource id: {0}")]
+    InvalidResourceId(String),
     #[error("Centeral rejected the request ({code}): {message}")]
     Rejected { code: String, message: String },
     #[error("IPC protocol error: {0}")]

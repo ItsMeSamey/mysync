@@ -162,9 +162,24 @@ pub enum Target {
         group_id: String,
     },
     /// Routes to one specific device on the local account.
+    /// Own devices are implicitly authorized and never require an ACL grant.
     Device {
         device_id: String,
     },
+}
+
+impl Target {
+    pub fn device(device_id: impl Into<String>) -> Self {
+        Self::Device {
+            device_id: device_id.into(),
+        }
+    }
+
+    /// Accounts and groups require an explicit grant for protected resources
+    /// and tunnels. Devices belonging to the same account do not.
+    pub fn requires_explicit_permission(&self) -> bool {
+        !matches!(self, Self::Device { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -518,5 +533,16 @@ mod tests {
         assert!(!GroupRole::Member.can_admin());
         assert!(GroupRole::Spectator.can_read());
         assert!(!GroupRole::Spectator.can_write());
+    }
+
+    #[test]
+    fn own_devices_are_implicit_permission_targets() {
+        assert!(!Target::device("laptop").requires_explicit_permission());
+        assert!(
+            Target::Account {
+                public_key: "peer".into()
+            }
+            .requires_explicit_permission()
+        );
     }
 }

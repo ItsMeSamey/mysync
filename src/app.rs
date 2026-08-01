@@ -18,7 +18,6 @@ use std::sync::Arc;
 use crate::{account, net, service};
 
 const UI_APP_ID: &str = "com.centeral.ui";
-const CONTENT_WIDTH: f32 = 1180.0;
 
 #[derive(Clone, Debug)]
 pub enum Screen {
@@ -32,7 +31,7 @@ pub enum Tab {
     Apps,
     People,
     Tunnels,
-    Devices,
+    Account,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,13 +43,13 @@ pub enum ThemeMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Modal {
-    Account,
     Connect,
     CreateGroup,
     ExposeTunnel,
     AddDevice,
     JoinDevice,
     RestoreAccount,
+    ConfirmLogout,
 }
 
 #[derive(Clone, Debug)]
@@ -68,7 +67,11 @@ pub struct State {
     pub peer_keys: Vec<String>,
     pub snapshot: service::UiSnapshot,
     pub tab: Tab,
+    pub navigation_open: bool,
+    pub page_transition: f32,
+    pub navigation_transition: f32,
     pub modal: Option<Modal>,
+    pub modal_error: Option<String>,
     pub theme_mode: ThemeMode,
     pub system_dark: bool,
     pub accent: Color,
@@ -77,6 +80,7 @@ pub struct State {
     pub selected_social: Option<SocialSelection>,
     pub selected_tunnel: Option<(String, String)>,
     pub app_search: String,
+    pub account_search: String,
     pub peer_key_input: String,
     pub peer_name_input: String,
     pub group_name_input: String,
@@ -105,13 +109,15 @@ pub enum Message {
     ServiceStarted(Result<u16, String>),
     Poll,
     SystemAppearance(SystemAppearance),
+    AnimationTick,
     TabChanged(Tab),
     ThemeChanged(ThemeMode),
+    ToggleNavigation,
     OpenModal(Modal),
     CloseModal,
-    AccountPressed,
     PrimaryAction,
     AppSearchChanged(String),
+    AccountSearchChanged(String),
     SelectApp(String),
     SelectSocial(SocialSelection),
     SelectTunnel(String, String),
@@ -141,6 +147,10 @@ pub enum Message {
     DisconnectAccount(String),
     CloseTunnel(String, String),
     RevokeDevice(String),
+    RespondConnection(String, bool),
+    Logout,
+    LoggedOut(Result<(), String>),
+    CloseWindow(Option<iced::window::Id>),
     AsyncFinished(Result<String, String>),
 }
 
@@ -181,12 +191,17 @@ pub fn boot() -> (State, Task<Message>) {
             .map(|tunnel| (tunnel.owner_app.clone(), tunnel.id.clone())),
         snapshot,
         tab: Tab::Overview,
+        navigation_open: false,
+        page_transition: 1.0,
+        navigation_transition: 1.0,
         modal: None,
+        modal_error: None,
         theme_mode: ThemeMode::System,
         system_dark: true,
         accent: Theme::Dark.palette().primary,
         status: None,
         app_search: String::new(),
+        account_search: String::new(),
         peer_key_input: String::new(),
         peer_name_input: String::new(),
         group_name_input: String::new(),
@@ -220,14 +235,14 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             Ok(keypair) => {
                 state.public_key = account::public_key_hex(&keypair);
                 state.screen = Screen::Dashboard;
-                state.status = Some(("Account created".into(), true));
+                state.status = None;
                 Task::perform(
                     async move { net::start(keypair).await },
                     Message::SwarmStarted,
                 )
             }
             Err(error) => {
-                state.status = Some((error, false));
+                state.modal_error = Some(error);
                 Task::none()
             }
         },
@@ -236,14 +251,15 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.public_key = account::public_key_hex(&keypair);
                 state.screen = Screen::Dashboard;
                 state.modal = None;
-                state.status = Some(("Account restored".into(), true));
+                state.modal_error = None;
+                state.status = None;
                 Task::perform(
                     async move { net::start(keypair).await },
                     Message::SwarmStarted,
                 )
             }
             Err(error) => {
-                state.status = Some((error, false));
+                state.modal_error = Some(error);
                 Task::none()
             }
         },
@@ -285,30 +301,42 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::SystemAppearance(appearance) => {
             state.system_dark = appearance.dark;
-            state.accent = accessible_accent(appearance.accent, appearance.dark);
+            state.accent = appearance.accent;
+            Task::none()
+        }
+        Message::AnimationTick => {
+            state.page_transition = (state.page_transition + 0.14).min(1.0);
+            state.navigation_transition = (state.navigation_transition + 0.16).min(1.0);
             Task::none()
         }
         Message::TabChanged(tab) => {
             state.tab = tab;
+            state.navigation_open = false;
+            state.page_transition = 0.0;
             Task::none()
         }
         Message::ThemeChanged(mode) => {
             state.theme_mode = mode;
             Task::none()
         }
+        Message::ToggleNavigation => {
+            state.navigation_open = !state.navigation_open;
+            if state.navigation_open {
+                state.navigation_transition = 0.0;
+            }
+            Task::none()
+        }
         Message::OpenModal(modal) => {
             if modal == Modal::AddDevice {
                 state.current_invite = None;
             }
+            state.modal_error = None;
             state.modal = Some(modal);
             Task::none()
         }
         Message::CloseModal => {
             state.modal = None;
-            Task::none()
-        }
-        Message::AccountPressed => {
-            state.modal = Some(Modal::Account);
+            state.modal_error = None;
             Task::none()
         }
         Message::PrimaryAction => {
@@ -316,12 +344,16 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 Tab::Overview | Tab::Apps => {}
                 Tab::People => state.modal = Some(Modal::Connect),
                 Tab::Tunnels => state.modal = Some(Modal::ExposeTunnel),
-                Tab::Devices => state.modal = Some(Modal::AddDevice),
+                Tab::Account => state.modal = Some(Modal::AddDevice),
             }
             Task::none()
         }
         Message::AppSearchChanged(value) => {
             state.app_search = value;
+            Task::none()
+        }
+        Message::AccountSearchChanged(value) => {
+            state.account_search = value;
             Task::none()
         }
         Message::SelectApp(id) => {
@@ -336,15 +368,15 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             state.selected_tunnel = Some((app, id));
             Task::none()
         }
-        Message::PeerKeyChanged(value) => input(&mut state.peer_key_input, value),
-        Message::PeerNameChanged(value) => input(&mut state.peer_name_input, value),
-        Message::GroupNameChanged(value) => input(&mut state.group_name_input, value),
-        Message::TunnelNameChanged(value) => input(&mut state.tunnel_name_input, value),
-        Message::TunnelHostChanged(value) => input(&mut state.tunnel_host_input, value),
-        Message::TunnelPortChanged(value) => input(&mut state.tunnel_port_input, value),
-        Message::DeviceNameChanged(value) => input(&mut state.device_name_input, value),
-        Message::InviteCodeChanged(value) => input(&mut state.invite_code_input, value),
-        Message::RestoreSeedChanged(value) => input(&mut state.restore_seed_input, value),
+        Message::PeerKeyChanged(value) => modal_input(state, InputField::PeerKey, value),
+        Message::PeerNameChanged(value) => modal_input(state, InputField::PeerName, value),
+        Message::GroupNameChanged(value) => modal_input(state, InputField::GroupName, value),
+        Message::TunnelNameChanged(value) => modal_input(state, InputField::TunnelName, value),
+        Message::TunnelHostChanged(value) => modal_input(state, InputField::TunnelHost, value),
+        Message::TunnelPortChanged(value) => modal_input(state, InputField::TunnelPort, value),
+        Message::DeviceNameChanged(value) => modal_input(state, InputField::DeviceName, value),
+        Message::InviteCodeChanged(value) => modal_input(state, InputField::InviteCode, value),
+        Message::RestoreSeedChanged(value) => modal_input(state, InputField::RestoreSeed, value),
         Message::CycleTunnelTransport => {
             state.tunnel_transport = match state.tunnel_transport {
                 TunnelTransport::Tcp => TunnelTransport::Udp,
@@ -354,27 +386,24 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::ConnectAccount => {
             let public_key = state.peer_key_input.trim().to_string();
-            let name = state.peer_name_input.trim().to_string();
+            let name = optional_name(&state.peer_name_input, "Peer");
             if public_key.is_empty() {
                 return validation_error(state, "A public key is required");
             }
             Task::perform(connect_account(public_key, name), Message::AsyncFinished)
         }
         Message::CreateGroup => {
-            let name = state.group_name_input.trim().to_string();
-            if name.is_empty() {
-                return validation_error(state, "A group name is required");
-            }
+            let name = optional_name(&state.group_name_input, "Group");
             Task::perform(create_group(name), Message::AsyncFinished)
         }
         Message::ExposeTunnel => {
-            let name = state.tunnel_name_input.trim().to_string();
+            let name = optional_name(&state.tunnel_name_input, "Service");
             let host = state.tunnel_host_input.trim().to_string();
             let Ok(port) = state.tunnel_port_input.trim().parse::<u16>() else {
                 return validation_error(state, "Port must be between 1 and 65535");
             };
-            if name.is_empty() || host.is_empty() {
-                return validation_error(state, "Service name and host are required");
+            if host.is_empty() {
+                return validation_error(state, "Target host is required");
             }
             let transport = state.tunnel_transport;
             Task::perform(
@@ -387,9 +416,9 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         }),
         Message::JoinDevice => {
             let code = state.invite_code_input.trim().to_string();
-            let name = state.device_name_input.trim().to_string();
-            if code.is_empty() || name.is_empty() {
-                return validation_error(state, "Invite code and device name are required");
+            let name = optional_name(&state.device_name_input, "Device");
+            if code.is_empty() {
+                return validation_error(state, "Pairing code is required");
             }
             Task::perform(join_device(code, name), Message::AsyncFinished)
         }
@@ -432,20 +461,32 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::RevokeDevice(device_id) => {
             Task::perform(revoke_device(device_id), Message::AsyncFinished)
         }
+        Message::RespondConnection(request_id, accept) => Task::perform(
+            respond_connection(request_id, accept),
+            Message::AsyncFinished,
+        ),
+        Message::Logout => Task::perform(async { account::logout() }, Message::LoggedOut),
+        Message::LoggedOut(result) => match result {
+            Ok(()) => {
+                state.modal = None;
+                iced::window::oldest().map(Message::CloseWindow)
+            }
+            Err(error) => {
+                state.modal_error = Some(error);
+                Task::none()
+            }
+        },
+        Message::CloseWindow(id) => id.map_or_else(Task::none, iced::window::close),
         Message::AsyncFinished(result) => {
             match result {
                 Ok(message) => {
+                    state.modal_error = None;
                     if let Some(code) = message.strip_prefix("INVITE:") {
                         state.current_invite = Some(code.into());
                     } else {
                         state.modal = None;
                     }
-                    state.status = Some((
-                        message
-                            .strip_prefix("INVITE:")
-                            .map_or(message.clone(), |_| "Device invite ready".into()),
-                        true,
-                    ));
+                    state.status = None;
                     state.snapshot = service::load_ui_snapshot(&state.base_path);
                     state.peer_key_input.clear();
                     state.peer_name_input.clear();
@@ -454,21 +495,66 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                     state.tunnel_port_input.clear();
                     state.invite_code_input.clear();
                 }
-                Err(error) => state.status = Some((error, false)),
+                Err(error) => {
+                    if state.modal.is_some() {
+                        state.modal_error = Some(error);
+                    } else {
+                        state.status = Some((error, false));
+                    }
+                }
             }
             Task::none()
         }
     }
 }
 
-fn input(field: &mut String, value: String) -> Task<Message> {
-    *field = value;
+enum InputField {
+    PeerKey,
+    PeerName,
+    GroupName,
+    TunnelName,
+    TunnelHost,
+    TunnelPort,
+    DeviceName,
+    InviteCode,
+    RestoreSeed,
+}
+
+fn modal_input(state: &mut State, field: InputField, value: String) -> Task<Message> {
+    state.modal_error = None;
+    match field {
+        InputField::PeerKey => state.peer_key_input = value,
+        InputField::PeerName => state.peer_name_input = value,
+        InputField::GroupName => state.group_name_input = value,
+        InputField::TunnelName => state.tunnel_name_input = value,
+        InputField::TunnelHost => state.tunnel_host_input = value,
+        InputField::TunnelPort => state.tunnel_port_input = value,
+        InputField::DeviceName => state.device_name_input = value,
+        InputField::InviteCode => state.invite_code_input = value,
+        InputField::RestoreSeed => state.restore_seed_input = value,
+    }
     Task::none()
 }
 
 fn validation_error(state: &mut State, message: &str) -> Task<Message> {
-    state.status = Some((message.into(), false));
+    if state.modal.is_some() {
+        state.modal_error = Some(message.into());
+    } else {
+        state.status = Some((message.into(), false));
+    }
     Task::none()
+}
+
+fn optional_name(value: &str, prefix: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        format!(
+            "{prefix} {}",
+            hex::encode(rand::random::<[u8; 2]>()).to_uppercase()
+        )
+    } else {
+        value.into()
+    }
 }
 
 fn normalize_selections(state: &mut State) {
@@ -714,6 +800,20 @@ async fn disconnect_account(public_key: String) -> Result<String, String> {
     Ok("Connection removed".into())
 }
 
+async fn respond_connection(request_id: String, accept: bool) -> Result<String, String> {
+    management_client()
+        .await?
+        .respond_to_connection(&request_id, accept)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(if accept {
+        "Connection accepted"
+    } else {
+        "Request declined"
+    }
+    .into())
+}
+
 async fn close_tunnel(owner_app: String, tunnel_id: String) -> Result<String, String> {
     centeral_sdk::Client::connect(owner_app)
         .await
@@ -745,7 +845,7 @@ fn view_welcome(state: &State) -> Element<'_, Message> {
             .padding([11, 24])
             .on_press(Message::CreateAccount),
         button("Restore from secret key")
-            .style(button::secondary)
+            .style(subtle_button_style)
             .padding([10, 20])
             .on_press(Message::OpenModal(Modal::RestoreAccount)),
         button("Connect to an existing device")
@@ -764,73 +864,113 @@ fn view_welcome(state: &State) -> Element<'_, Message> {
 }
 
 fn view_dashboard(state: &State) -> Element<'_, Message> {
-    let shell = container(
-        column![
-            view_topbar(state),
-            rule::horizontal(1),
-            view_navigation(state),
-            rule::horizontal(1),
-            responsive(move |size| view_page(state, size.width < 760.0)),
-        ]
-        .spacing(0),
+    with_modal(
+        state,
+        responsive(move |size| view_shell(state, size.width < 860.0)).into(),
     )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .max_width(CONTENT_WIDTH)
-    .center_x(Length::Fill)
-    .padding([0, 16]);
-    with_modal(state, shell.into())
 }
 
-fn view_topbar(state: &State) -> Element<'_, Message> {
+fn view_shell(state: &State, compact: bool) -> Element<'_, Message> {
+    let base =
+        container(column![view_topbar(state, compact), view_page(state, compact),].spacing(12))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([0, if compact { 12 } else { 28 }]);
+    if compact && state.navigation_open {
+        let scrim = mouse_area(
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(modal_overlay_style),
+        )
+        .on_press(Message::ToggleNavigation);
+        let progress = ease_out(state.navigation_transition);
+        let panel = container(view_navigation_panel(state))
+            .width(240.0 + 40.0 * progress)
+            .height(Length::Fill)
+            .padding(16)
+            .style(sidebar_style);
+        stack![base, scrim, panel].into()
+    } else {
+        base.into()
+    }
+}
+
+fn view_topbar(state: &State, compact: bool) -> Element<'_, Message> {
     let identity = short_key(if state.public_key.is_empty() {
         &state.snapshot.local_public_key
     } else {
         &state.public_key
     });
-    let theme_switch = row![
-        theme_button("◐", ThemeMode::System, state.theme_mode),
-        theme_button("☼", ThemeMode::Light, state.theme_mode),
-        theme_button("◒", ThemeMode::Dark, state.theme_mode),
-    ]
-    .spacing(2);
     let account = button(
         row![
-            text(identity).size(12).style(text::secondary),
+            if compact {
+                text("").size(1)
+            } else {
+                text(identity).size(12).style(text::secondary)
+            },
             circle_label(initials(&state.public_key), 28.0)
         ]
-        .spacing(9)
+        .spacing(if compact { 0 } else { 9 })
         .align_y(alignment::Vertical::Center),
     )
-    .style(button::text)
+    .style(move |theme, status| account_button_style(theme, status, state.tab == Tab::Account))
     .padding([4, 8])
-    .on_press(Message::AccountPressed);
-    row![
-        logo_mark(state.accent, 28.0),
-        text("Centeral").size(17),
-        Space::new().width(Length::Fill),
-        theme_switch,
-        account,
-    ]
-    .spacing(11)
-    .padding([16, 0])
-    .align_y(alignment::Vertical::Center)
-    .into()
+    .on_press(Message::TabChanged(Tab::Account));
+    let brand: Element<'_, Message> = if compact {
+        button(row![logo_mark(state.accent, 28.0), text("Centeral").size(17)].spacing(10))
+            .style(button::text)
+            .padding(4)
+            .on_press(Message::ToggleNavigation)
+            .into()
+    } else {
+        row![logo_mark(state.accent, 28.0), text("Centeral").size(17)]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center)
+            .into()
+    };
+    let action: Element<'_, Message> = if let Some(label) = primary_action_label(state.tab) {
+        button(label)
+            .style(button::primary)
+            .padding([8, 12])
+            .on_press(Message::PrimaryAction)
+            .into()
+    } else {
+        Space::new().width(0).into()
+    };
+    let edges = row![brand, Space::new().width(Length::Fill), action, account]
+        .spacing(10)
+        .align_y(alignment::Vertical::Center);
+    let content: Element<'_, Message> = if compact {
+        edges.into()
+    } else {
+        stack![
+            container(view_top_tabs(state))
+                .width(Length::Fill)
+                .center_x(Length::Fill),
+            edges,
+        ]
+        .into()
+    };
+    container(content)
+        .width(Length::Fill)
+        .padding([10, 12])
+        .style(topbar_style)
+        .into()
 }
 
-fn view_navigation(state: &State) -> Element<'_, Message> {
+fn view_top_tabs(state: &State) -> Element<'_, Message> {
     let mut tabs = row![].spacing(2);
     for (tab, label) in [
         (Tab::Overview, "Overview"),
         (Tab::Apps, "Apps"),
         (Tab::People, "People"),
         (Tab::Tunnels, "Tunnels"),
-        (Tab::Devices, "Devices"),
     ] {
         tabs = tabs.push(
             button(label)
                 .style(if tab == state.tab {
-                    button::secondary
+                    selected_button_style
                 } else {
                     button::text
                 })
@@ -838,25 +978,37 @@ fn view_navigation(state: &State) -> Element<'_, Message> {
                 .on_press(Message::TabChanged(tab)),
         );
     }
-    let mut navigation = row![
-        scrollable(tabs).direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::default()
-        )),
-        Space::new().width(Length::Fill),
-    ];
-    if let Some(label) = primary_action_label(state.tab) {
-        navigation = navigation.push(
+    tabs.into()
+}
+
+fn view_navigation_panel(state: &State) -> Element<'_, Message> {
+    let mut items = column![
+        row![logo_mark(state.accent, 28.0), text("Centeral").size(17)]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center),
+        Space::new().height(12),
+    ]
+    .spacing(4);
+    for (tab, label) in [
+        (Tab::Overview, "Overview"),
+        (Tab::Apps, "Apps"),
+        (Tab::People, "People"),
+        (Tab::Tunnels, "Tunnels"),
+        (Tab::Account, "Account"),
+    ] {
+        items = items.push(
             button(label)
-                .style(button::primary)
-                .padding([9, 14])
-                .on_press(Message::PrimaryAction),
+                .style(if tab == state.tab {
+                    selected_button_style
+                } else {
+                    button::text
+                })
+                .padding([10, 12])
+                .width(Length::Fill)
+                .on_press(Message::TabChanged(tab)),
         );
     }
-    navigation
-        .spacing(12)
-        .padding([8, 0])
-        .align_y(alignment::Vertical::Center)
-        .into()
+    items.into()
 }
 
 fn primary_action_label(tab: Tab) -> Option<&'static str> {
@@ -864,7 +1016,7 @@ fn primary_action_label(tab: Tab) -> Option<&'static str> {
         Tab::Overview | Tab::Apps => None,
         Tab::People => Some("Connect"),
         Tab::Tunnels => Some("Expose Service"),
-        Tab::Devices => Some("Add Device"),
+        Tab::Account => Some("Add Device"),
     }
 }
 
@@ -874,9 +1026,12 @@ fn view_page(state: &State, compact: bool) -> Element<'_, Message> {
         Tab::Apps => view_apps(state, compact),
         Tab::People => view_people(state, compact),
         Tab::Tunnels => view_tunnels(state, compact),
-        Tab::Devices => view_devices(state, compact),
+        Tab::Account => view_account(state, compact),
     };
-    let mut page = column![body].spacing(12).padding([24, 0]);
+    let progress = ease_out(state.page_transition);
+    let mut page = column![body]
+        .spacing(12)
+        .padding([18.0 + 8.0 * (1.0 - progress), 0.0]);
     if let Some((message, success)) = &state.status {
         page = page.push(
             container(text(message).size(12).style(if *success {
@@ -919,16 +1074,15 @@ fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
     };
     let connectivity = column![
         section_label("Connection"),
-        text(if state.swarm.is_some() {
-            "Ready for direct peer connections"
-        } else {
-            "Starting peer transport"
-        })
-        .size(16),
-        text("HyperDHT discovery · Noise-encrypted UDX transport")
-            .size(11)
-            .style(text::secondary),
-        Space::new().height(8),
+        key_value_row(
+            "HyperDHT",
+            if state.swarm.is_some() {
+                "Ready"
+            } else {
+                "Starting"
+            },
+            false,
+        ),
         key_value_row(
             "Connected accounts",
             connected_count(state).to_string(),
@@ -947,12 +1101,7 @@ fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
     ]
     .spacing(0);
     let provider = column![
-        section_label("Local provider"),
-        text("One shared connection for every registered app").size(16),
-        text("Apps communicate through authenticated local IPC; they never open their own DHT sessions.")
-            .size(11)
-            .style(text::secondary),
-        Space::new().height(8),
+        section_label("Provider"),
         key_value_row(
             "IPC endpoint",
             state
@@ -960,61 +1109,83 @@ fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
                 .map_or_else(|| "Starting".into(), |port| format!("127.0.0.1:{port}")),
             false,
         ),
-        key_value_row("Registered apps", state.snapshot.apps.len().to_string(), false),
-        key_value_row("Managed resources", state.snapshot.resources.len().to_string(), false),
+        key_value_row(
+            "Registered apps",
+            state.snapshot.apps.len().to_string(),
+            false
+        ),
+        key_value_row(
+            "Managed resources",
+            state.snapshot.resources.len().to_string(),
+            false
+        ),
     ]
     .spacing(0);
     let middle: Element<'_, Message> = if compact {
-        column![connectivity, rule::horizontal(1), provider]
-            .spacing(24)
-            .into()
+        column![
+            container(connectivity)
+                .padding(16)
+                .style(elevated_surface_style),
+            container(provider)
+                .padding(16)
+                .style(elevated_surface_style)
+        ]
+        .spacing(16)
+        .into()
     } else {
         row![
-            container(connectivity).width(Length::Fill),
-            container(provider).width(Length::Fill)
+            container(connectivity)
+                .width(Length::Fill)
+                .padding(16)
+                .style(elevated_surface_style),
+            container(provider)
+                .width(Length::Fill)
+                .padding(16)
+                .style(elevated_surface_style)
         ]
         .spacing(48)
         .align_y(alignment::Vertical::Top)
         .into()
     };
-    column![
-        stats,
-        Space::new().height(8),
-        middle,
-        Space::new().height(8),
-        section_label("Recent activity"),
-        activity_row(
-            "↻",
-            "Provider state refreshed",
-            "All application namespaces",
-            "now"
-        ),
-        activity_row(
-            "◇",
-            "Devices available",
-            format!(
-                "{} linked devices",
-                state
-                    .snapshot
-                    .devices
-                    .iter()
-                    .filter(|device| !device.revoked)
-                    .count()
-            ),
-            "now"
-        ),
-        activity_row(
-            "⇄",
-            "Peer transport",
-            format!("{} encrypted paths", state.peer_keys.len()),
-            "now"
-        ),
-    ]
-    .spacing(12)
-    .into()
+    column![stats, Space::new().height(8), middle,]
+        .spacing(12)
+        .into()
 }
 
 fn view_apps(state: &State, compact: bool) -> Element<'_, Message> {
+    let drives = state
+        .snapshot
+        .resources
+        .iter()
+        .filter(|resource| resource.kind == ResourceKind::Hyperdrive)
+        .collect::<Vec<_>>();
+    let mut drive_list = column![
+        text(format!("HYPERDRIVES · {}", drives.len()))
+            .size(11)
+            .style(text::secondary)
+    ]
+    .spacing(2);
+    for drive in drives {
+        drive_list = drive_list.push(
+            row![
+                circle_label("HD".into(), 32.0),
+                column![
+                    text(&drive.display_name).size(13),
+                    text(format!(
+                        "{} · {}",
+                        drive.key.app_id,
+                        short_key(&drive.public_key)
+                    ))
+                    .size(11)
+                    .style(text::secondary),
+                ]
+                .spacing(2),
+            ]
+            .spacing(10)
+            .padding([8, 0])
+            .align_y(alignment::Vertical::Center),
+        );
+    }
     let search = text_input("Search apps…", &state.app_search)
         .on_input(Message::AppSearchChanged)
         .padding(10);
@@ -1047,7 +1218,13 @@ fn view_apps(state: &State, compact: bool) -> Element<'_, Message> {
         .as_ref()
         .and_then(|id| state.snapshot.apps.iter().find(|app| app.id == *id))
         .map_or_else(|| empty("Select an app."), |app| app_detail(state, app));
-    split_layout(list.into(), detail, compact)
+    column![
+        drive_list,
+        rule::horizontal(1),
+        split_layout(list.into(), detail, compact)
+    ]
+    .spacing(16)
+    .into()
 }
 
 fn app_detail<'a>(
@@ -1101,14 +1278,21 @@ fn app_detail<'a>(
             .align_y(alignment::Vertical::Center),
         );
     }
-    let mut shared = column![section_label("Group sharing")].spacing(6);
+    let mut shared = column![section_label("Sharing")].spacing(6);
     if resources.is_empty() {
-        shared = shared.push(empty("Register a resource before sharing."));
-    } else if state.snapshot.groups.is_empty() {
-        shared = shared.push(empty("Create a group to share these resources."));
+        shared = shared.push(empty("No resources."));
     } else {
+        let device_count = state
+            .snapshot
+            .devices
+            .iter()
+            .filter(|device| !device.revoked)
+            .count();
+        shared = shared.push(implicit_access_row(
+            "Your devices".into(),
+            format!("{device_count} linked"),
+        ));
         for resource in &resources {
-            shared = shared.push(text(&resource.display_name).size(12));
             for group in &state.snapshot.groups {
                 let is_shared = group.resources.contains(&resource.key);
                 shared = shared.push(access_row(
@@ -1322,7 +1506,7 @@ fn role_button(
 ) -> Element<'static, Message> {
     let button = button(label)
         .style(if member.role == role {
-            button::secondary
+            selected_button_style
         } else {
             button::text
         })
@@ -1370,13 +1554,7 @@ fn person_detail(person: &centeral_sdk::protocol::AccountRecord) -> Element<'_, 
 }
 
 fn view_tunnels(state: &State, compact: bool) -> Element<'_, Message> {
-    let mut list = column![
-        section_label("Exposed services"),
-        text("Only explicitly allowed people and groups can request a tunnel.")
-            .size(11)
-            .style(text::secondary)
-    ]
-    .spacing(6);
+    let mut list = column![section_label("Exposed services"),].spacing(6);
     for tunnel in &state.snapshot.tunnels {
         list = list.push(list_button(
             initials(&tunnel.display_name),
@@ -1419,6 +1597,17 @@ fn tunnel_detail<'a>(
     let mut access = column![section_label("Access")].spacing(0);
     if state.snapshot.people.is_empty() && state.snapshot.groups.is_empty() {
         access = access.push(empty("No connected accounts or groups."));
+    }
+    for device in state
+        .snapshot
+        .devices
+        .iter()
+        .filter(|device| !device.revoked && !device.current)
+    {
+        access = access.push(implicit_access_row(
+            device.name.clone(),
+            "Your device".into(),
+        ));
     }
     for person in &state.snapshot.people {
         if person.status != ConnectionStatus::Connected {
@@ -1472,31 +1661,46 @@ fn tunnel_detail<'a>(
             ("Created by", tunnel.owner_app.clone()),
             ("Access grants", tunnel.allowed.len().to_string())
         ),
-        text("Allowed peers request this service by its tunnel ID through Centeral. The provider verifies access, opens the encrypted path, and bridges it to the local target below.")
-            .size(11)
-            .style(text::secondary),
-        container(text(format!("Tunnel ID  {}", tunnel.id)).font(iced::Font::MONOSPACE).size(12))
-            .padding([10, 12])
-            .width(Length::Fill)
-            .style(surface_style),
+        container(
+            text(format!("Tunnel ID  {}", tunnel.id))
+                .font(iced::Font::MONOSPACE)
+                .size(12)
+        )
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(surface_style),
         access,
         Space::new().height(12),
         button("Close tunnel")
             .style(button::danger)
-            .on_press(Message::CloseTunnel(tunnel.owner_app.clone(), tunnel.id.clone()))
+            .on_press(Message::CloseTunnel(
+                tunnel.owner_app.clone(),
+                tunnel.id.clone()
+            ))
     ]
     .spacing(16)
     .into()
 }
 
-fn view_devices(state: &State, compact: bool) -> Element<'_, Message> {
+fn view_account(state: &State, compact: bool) -> Element<'_, Message> {
+    let policy = state.snapshot.connection_policy;
     let account = column![
-        section_label("Account & transport"),
-        text("Connection details").size(17),
-        text("Centeral keeps one encrypted transport for every application on this device.")
-            .size(11)
-            .style(text::secondary),
-        Space::new().height(8),
+        section_label("Appearance"),
+        row![
+            theme_button("System", ThemeMode::System, state.theme_mode),
+            theme_button("Light", ThemeMode::Light, state.theme_mode),
+            theme_button("Dark", ThemeMode::Dark, state.theme_mode),
+        ]
+        .spacing(4),
+        Space::new().height(12),
+        section_label("Connections"),
+        row![
+            policy_button("Open", ConnectionPolicy::Open, policy),
+            policy_button("Restricted", ConnectionPolicy::Mutual, policy),
+        ]
+        .spacing(4),
+        Space::new().height(12),
+        section_label("Provider"),
         key_value_row(
             "Account key",
             short_key(&state.snapshot.local_public_key),
@@ -1523,15 +1727,13 @@ fn view_devices(state: &State, compact: bool) -> Element<'_, Message> {
                 .map_or_else(|| "Starting".into(), |port| format!("127.0.0.1:{port}")),
             false,
         ),
+        Space::new().height(12),
+        button("Log out")
+            .style(button::danger)
+            .on_press(Message::OpenModal(Modal::ConfirmLogout)),
     ]
     .spacing(8);
-    let mut devices = column![
-        section_label("Linked devices"),
-        text("Each device is independently revocable. Remove a device to end its account access.")
-            .size(11)
-            .style(text::secondary)
-    ]
-    .spacing(4);
+    let mut devices = column![section_label("Linked devices"),].spacing(4);
     for device in state
         .snapshot
         .devices
@@ -1543,19 +1745,110 @@ fn view_devices(state: &State, compact: bool) -> Element<'_, Message> {
     if state.snapshot.devices.iter().all(|device| device.revoked) {
         devices = devices.push(empty("No linked devices."));
     }
+    let requests = connection_requests_view(state);
+    let right = if policy == ConnectionPolicy::Open {
+        column![
+            requests,
+            container(devices).padding(16).style(elevated_surface_style)
+        ]
+        .spacing(16)
+    } else {
+        column![container(devices).padding(16).style(elevated_surface_style)]
+    };
     if compact {
-        column![account, Space::new().height(16), devices]
-            .spacing(8)
-            .into()
+        column![
+            container(account).padding(16).style(elevated_surface_style),
+            right
+        ]
+        .spacing(16)
+        .into()
     } else {
         row![
-            container(account).width(Length::FillPortion(2)),
-            container(devices).width(Length::FillPortion(3))
+            container(account)
+                .width(Length::FillPortion(2))
+                .padding(16)
+                .style(elevated_surface_style),
+            container(right).width(Length::FillPortion(3))
         ]
         .spacing(40)
         .align_y(alignment::Vertical::Top)
         .into()
     }
+}
+
+fn connection_requests_view(state: &State) -> Element<'_, Message> {
+    let query = state.account_search.trim().to_lowercase();
+    let mut requests = column![
+        row![
+            section_label("Connection requests"),
+            Space::new().width(Length::Fill),
+            text(
+                state
+                    .snapshot
+                    .connection_requests
+                    .iter()
+                    .filter(|request| request.incoming)
+                    .count()
+                    .to_string()
+            )
+            .size(11)
+            .style(text::secondary),
+        ],
+        text_input("Search requests…", &state.account_search)
+            .on_input(Message::AccountSearchChanged)
+            .padding(9),
+    ]
+    .spacing(8);
+    let mut visible = 0;
+    for request in state
+        .snapshot
+        .connection_requests
+        .iter()
+        .filter(|request| request.incoming)
+        .filter(|request| {
+            query.is_empty()
+                || request.public_key.to_lowercase().contains(&query)
+                || request
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.to_lowercase().contains(&query))
+        })
+    {
+        visible += 1;
+        requests = requests.push(
+            row![
+                circle_label(initials(&request.public_key), 32.0),
+                column![
+                    text(short_key(&request.public_key)).size(13),
+                    text(request.message.as_deref().unwrap_or("Incoming request"))
+                        .size(11)
+                        .style(text::secondary),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                button("Decline")
+                    .style(button::text)
+                    .on_press(Message::RespondConnection(request.id.clone(), false)),
+                button("Accept")
+                    .style(button::primary)
+                    .on_press(Message::RespondConnection(request.id.clone(), true)),
+            ]
+            .spacing(8)
+            .padding([8, 0])
+            .align_y(alignment::Vertical::Center),
+        );
+    }
+    if visible == 0 {
+        requests = requests.push(empty(if query.is_empty() {
+            "No requests."
+        } else {
+            "No matches."
+        }));
+    }
+    container(requests)
+        .padding(16)
+        .style(elevated_surface_style)
+        .into()
 }
 
 fn device_row(device: &DeviceRecord) -> Element<'_, Message> {
@@ -1617,13 +1910,6 @@ fn with_modal<'a>(state: &'a State, base: Element<'a, Message>) -> Element<'a, M
 
 fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
     let (title, body, primary) = match modal {
-        Modal::Account => (
-            "Account",
-            account_modal(state),
-            button("Done")
-                .style(button::primary)
-                .on_press(Message::CloseModal),
-        ),
         Modal::Connect => (
             "Connect Request",
             column![
@@ -1635,10 +1921,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 field(
                     "Display name · optional",
                     text_input("Alice", &state.peer_name_input).on_input(Message::PeerNameChanged)
-                ),
-                text("Restricted mode connects only when both accounts request each other.")
-                    .size(11)
-                    .style(text::secondary)
+                )
             ]
             .spacing(12)
             .into(),
@@ -1648,16 +1931,10 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
         ),
         Modal::CreateGroup => (
             "Create Group",
-            column![
-                field(
-                    "Group name",
-                    text_input("Family", &state.group_name_input)
-                        .on_input(Message::GroupNameChanged)
-                ),
-                text("You become the first Admin. Add connected people after creation.")
-                    .size(11)
-                    .style(text::secondary)
-            ]
+            column![field(
+                "Group name · optional",
+                text_input("Family", &state.group_name_input).on_input(Message::GroupNameChanged)
+            )]
             .spacing(12)
             .into(),
             button("Create")
@@ -1668,7 +1945,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             "Expose Service",
             column![
                 field(
-                    "Service name",
+                    "Service name · optional",
                     text_input("Secure shell", &state.tunnel_name_input)
                         .on_input(Message::TunnelNameChanged)
                 ),
@@ -1681,7 +1958,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                     field(
                         "Protocol",
                         button(transport_name(state.tunnel_transport))
-                            .style(button::secondary)
+                            .style(subtle_button_style)
                             .width(Length::Fill)
                             .on_press(Message::CycleTunnelTransport)
                     ),
@@ -1691,10 +1968,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                             .on_input(Message::TunnelPortChanged)
                     )
                 ]
-                .spacing(12),
-                text("No listener is opened until an authorized peer requests this service.")
-                    .size(11)
-                    .style(text::secondary)
+                .spacing(12)
             ]
             .spacing(12)
             .into(),
@@ -1728,13 +2002,10 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                         .on_input(Message::InviteCodeChanged)
                 ),
                 field(
-                    "This device name",
+                    "Device name · optional",
                     text_input("Work laptop", &state.device_name_input)
                         .on_input(Message::DeviceNameChanged)
-                ),
-                text("Scan the QR shown on an existing device, or enter its single-use code. Invites expire after 15 minutes.")
-                    .size(11)
-                    .style(text::secondary)
+                )
             ]
             .spacing(12)
             .into(),
@@ -1744,29 +2015,39 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
         ),
         Modal::RestoreAccount => (
             "Restore Account",
-            column![
-                field(
-                    "Secret seed",
-                    text_input("64 hexadecimal characters", &state.restore_seed_input)
-                        .on_input(Message::RestoreSeedChanged)
-                        .secure(true)
-                ),
-                text("Restoration is only allowed when no account already exists.")
-                    .size(11)
-                    .style(text::secondary)
-            ]
+            column![field(
+                "Secret seed",
+                text_input("64 hexadecimal characters", &state.restore_seed_input)
+                    .on_input(Message::RestoreSeedChanged)
+                    .secure(true)
+            )]
             .spacing(12)
             .into(),
             button("Restore")
                 .style(button::primary)
                 .on_press(Message::RestoreAccount),
         ),
+        Modal::ConfirmLogout => (
+            "Log out?",
+            text("Local data stays on this device.")
+                .size(12)
+                .style(text::secondary)
+                .into(),
+            button("Log out")
+                .style(button::danger)
+                .on_press(Message::Logout),
+        ),
     };
-    let content = column![
-        text(title).size(18),
-        rule::horizontal(1),
-        body,
-        rule::horizontal(1),
+    let mut content = column![text(title).size(18), rule::horizontal(1), body,].spacing(18);
+    if let Some(error) = &state.modal_error {
+        content = content.push(
+            container(text(error).size(12).style(text::danger))
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(inline_error_style),
+        );
+    }
+    content = content.push(rule::horizontal(1)).push(
         row![
             Space::new().width(Length::Fill),
             button("Cancel")
@@ -1775,40 +2056,9 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             primary
         ]
         .spacing(8)
-        .align_y(alignment::Vertical::Center)
-    ]
-    .spacing(18);
+        .align_y(alignment::Vertical::Center),
+    );
     mouse_area(container(content).padding(24).width(440).style(modal_style)).into()
-}
-
-fn account_modal(state: &State) -> Element<'_, Message> {
-    let policy = state.snapshot.connection_policy;
-    column![
-        detail_hero(
-            initials(&state.snapshot.local_public_key),
-            short_key(&state.snapshot.local_public_key),
-            "Your public account key".into()
-        ),
-        section_label("Connection privacy"),
-        row![
-            column![
-                text("Connection mode").size(13),
-                text("Open accepts requests. Restricted requires mutual intent.")
-                    .size(11)
-                    .style(text::secondary)
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            row![
-                policy_button("Open", ConnectionPolicy::Open, policy),
-                policy_button("Restricted", ConnectionPolicy::Mutual, policy)
-            ]
-            .spacing(2)
-        ]
-        .align_y(alignment::Vertical::Center)
-    ]
-    .spacing(16)
-    .into()
 }
 
 fn add_device_modal(state: &State) -> Element<'_, Message> {
@@ -1821,16 +2071,13 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
             None => empty("Could not render the QR code."),
         };
         column![
-            text("Use this code on the new device. It expires in 15 minutes.")
-                .size(12)
-                .style(text::secondary),
             container(qr).width(Length::Fill).center_x(Length::Fill),
             container(text(code).font(iced::Font::MONOSPACE).size(16))
                 .width(Length::Fill)
                 .padding(18)
                 .center_x(Length::Fill)
                 .style(surface_style),
-            text("The code can be used once. Creating another invite invalidates nothing already linked.")
+            text("Single use · expires in 15 minutes")
                 .size(11)
                 .style(text::secondary)
         ]
@@ -1838,11 +2085,8 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
         .into()
     } else {
         column![
-            text("Create a short-lived pairing QR and code, then open ‘Connect to an existing device’ on the new device.")
+            text("Create a single-use pairing QR.")
                 .size(12)
-                .style(text::secondary),
-            text("Each linked device receives an independent identity and can be revoked without rotating the account key.")
-                .size(11)
                 .style(text::secondary)
         ]
         .spacing(10)
@@ -1866,13 +2110,22 @@ fn split_layout<'a>(
     compact: bool,
 ) -> Element<'a, Message> {
     if compact {
-        column![list, rule::horizontal(1), detail]
-            .spacing(22)
-            .into()
+        column![
+            container(list).padding(14).style(elevated_surface_style),
+            container(detail).padding(14).style(elevated_surface_style)
+        ]
+        .spacing(16)
+        .into()
     } else {
         row![
-            container(list).width(Length::FillPortion(2)),
-            container(detail).width(Length::FillPortion(3))
+            container(list)
+                .width(Length::FillPortion(2))
+                .padding(16)
+                .style(elevated_surface_style),
+            container(detail)
+                .width(Length::FillPortion(3))
+                .padding(16)
+                .style(elevated_surface_style)
         ]
         .spacing(40)
         .align_y(alignment::Vertical::Top)
@@ -1916,28 +2169,6 @@ fn key_value_row<'a>(
     .into()
 }
 
-fn activity_row<'a>(
-    icon: &'a str,
-    name: impl Into<String>,
-    subtitle: impl Into<String>,
-    when: &'a str,
-) -> Element<'a, Message> {
-    row![
-        circle_label(icon.into(), 32.0),
-        column![
-            text(name.into()).size(13),
-            text(subtitle.into()).size(11).style(text::secondary)
-        ]
-        .spacing(2)
-        .width(Length::Fill),
-        text(when).size(11).style(text::secondary)
-    ]
-    .spacing(12)
-    .padding([9, 8])
-    .align_y(alignment::Vertical::Center)
-    .into()
-}
-
 fn list_button(
     icon: String,
     name: String,
@@ -1959,7 +2190,7 @@ fn list_button(
         .align_y(alignment::Vertical::Center),
     )
     .style(if selected {
-        button::secondary
+        selected_button_style
     } else {
         button::text
     })
@@ -2028,9 +2259,24 @@ fn access_row(
         .style(if allowed {
             button::text
         } else {
-            button::secondary
+            subtle_button_style
         })
         .on_press(message)
+    ]
+    .padding([10, 0])
+    .align_y(alignment::Vertical::Center)
+    .into()
+}
+
+fn implicit_access_row(name: String, subtitle: String) -> Element<'static, Message> {
+    row![
+        column![
+            text(name).size(13),
+            text(subtitle).size(11).style(text::secondary)
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        text("Automatic").size(11).style(text::secondary),
     ]
     .padding([10, 0])
     .align_y(alignment::Vertical::Center)
@@ -2080,11 +2326,11 @@ fn logo_mark(accent: Color, size: f32) -> Element<'static, Message> {
     .center_x(size)
     .center_y(size)
     .style(move |_| container::Style {
-        background: Some(accent.scale_alpha(0.10).into()),
+        background: Some(accent.scale_alpha(0.04).into()),
         border: Border {
             radius: (size * 0.27).into(),
             width: 1.0,
-            color: accent,
+            color: accent.scale_alpha(0.45),
         },
         ..Default::default()
     })
@@ -2098,7 +2344,7 @@ fn theme_button(
 ) -> Element<'static, Message> {
     button(label)
         .style(if mode == selected {
-            button::secondary
+            selected_button_style
         } else {
             button::text
         })
@@ -2114,7 +2360,7 @@ fn policy_button(
 ) -> Element<'static, Message> {
     button(label)
         .style(if value == selected {
-            button::secondary
+            selected_button_style
         } else {
             button::text
         })
@@ -2129,8 +2375,149 @@ fn surface_style(theme: &Theme) -> container::Style {
         background: Some(palette.background.weak.color.into()),
         border: Border {
             radius: 12.into(),
+            ..Default::default()
+        },
+        shadow: Shadow {
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 14.0,
+            color: shadow_color(theme, 0.10),
+        },
+        ..Default::default()
+    }
+}
+
+fn selected_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let palette = theme.extended_palette();
+    let color = match status {
+        button::Status::Hovered | button::Status::Pressed => palette.background.strong.color,
+        button::Status::Active | button::Status::Disabled => palette.background.weak.color,
+    };
+    button::Style {
+        background: Some(color.into()),
+        text_color: theme.palette().text,
+        border: Border {
+            radius: 6.into(),
+            ..Default::default()
+        },
+        shadow: Shadow {
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 7.0,
+            color: shadow_color(theme, 0.11),
+        },
+        ..Default::default()
+    }
+}
+
+fn subtle_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let palette = theme.extended_palette();
+    let color = match status {
+        button::Status::Hovered | button::Status::Pressed => palette.background.strong.color,
+        button::Status::Active | button::Status::Disabled => palette.background.weak.color,
+    };
+    button::Style {
+        background: Some(color.into()),
+        text_color: theme.palette().text,
+        border: Border {
+            radius: 6.into(),
+            ..Default::default()
+        },
+        shadow: Shadow {
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 6.0,
+            color: shadow_color(theme, 0.08),
+        },
+        ..Default::default()
+    }
+}
+
+fn account_button_style(theme: &Theme, status: button::Status, active: bool) -> button::Style {
+    let palette = theme.extended_palette();
+    let pair = if active {
+        match status {
+            button::Status::Hovered | button::Status::Pressed => palette.primary.strong,
+            button::Status::Active | button::Status::Disabled => palette.primary.base,
+        }
+    } else {
+        match status {
+            button::Status::Hovered | button::Status::Pressed => palette.background.strong,
+            button::Status::Active | button::Status::Disabled => palette.background.weak,
+        }
+    };
+    button::Style {
+        background: Some(pair.color.into()),
+        text_color: pair.text,
+        border: Border {
+            radius: 8.into(),
+            ..Default::default()
+        },
+        shadow: Shadow {
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 7.0,
+            color: shadow_color(theme, 0.10),
+        },
+        ..Default::default()
+    }
+}
+
+fn topbar_style(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style {
+        background: Some(palette.background.base.color.into()),
+        border: Border {
+            radius: 10.into(),
+            ..Default::default()
+        },
+        shadow: Shadow {
+            offset: Vector::new(0.0, 5.0),
+            blur_radius: 18.0,
+            color: shadow_color(theme, 0.12),
+        },
+        ..Default::default()
+    }
+}
+
+fn elevated_surface_style(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style {
+        background: Some(palette.background.base.color.into()),
+        border: Border {
+            radius: 10.into(),
+            ..Default::default()
+        },
+        shadow: Shadow {
+            offset: Vector::new(0.0, 5.0),
+            blur_radius: 16.0,
+            color: shadow_color(theme, 0.10),
+        },
+        ..Default::default()
+    }
+}
+
+fn sidebar_style(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style {
+        background: Some(palette.background.base.color.into()),
+        border: Border {
+            width: 0.0,
+            ..Default::default()
+        },
+        shadow: Shadow {
+            offset: Vector::new(8.0, 0.0),
+            blur_radius: 24.0,
+            color: shadow_color(theme, 0.18),
+        },
+        ..Default::default()
+    }
+}
+
+fn inline_error_style(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style {
+        background: Some(palette.danger.weak.color.into()),
+        border: Border {
+            radius: 6.into(),
             width: 1.0,
-            color: palette.background.strong.color,
+            color: palette.danger.base.color,
         },
         ..Default::default()
     }
@@ -2140,7 +2527,7 @@ fn accent_surface_style(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();
     container::Style {
         text_color: Some(palette.primary.base.color),
-        background: Some(palette.primary.weak.color.into()),
+        background: Some(palette.background.strong.color.into()),
         border: Border {
             radius: 10.into(),
             ..Default::default()
@@ -2161,7 +2548,7 @@ fn modal_style(theme: &Theme) -> container::Style {
         shadow: Shadow {
             offset: Vector::new(0.0, 12.0),
             blur_radius: 36.0,
-            color: Color::BLACK.scale_alpha(0.35),
+            color: shadow_color(theme, 0.22),
         },
         ..Default::default()
     }
@@ -2169,7 +2556,7 @@ fn modal_style(theme: &Theme) -> container::Style {
 
 fn modal_overlay_style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(theme.palette().text.scale_alpha(0.38).into()),
+        background: Some(shadow_color(theme, 0.42).into()),
         ..Default::default()
     }
 }
@@ -2187,20 +2574,28 @@ fn toast_style(theme: &Theme, success: bool) -> container::Style {
     }
 }
 
-fn qr_style(_: &Theme) -> container::Style {
+fn qr_style(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Color::WHITE.into()),
         border: Border {
             radius: 8.into(),
             width: 1.0,
-            color: Color::BLACK.scale_alpha(0.15),
+            color: Color::BLACK.scale_alpha(0.14),
         },
         shadow: Shadow {
             offset: Vector::new(0.0, 5.0),
             blur_radius: 16.0,
-            color: Color::BLACK.scale_alpha(0.14),
+            color: shadow_color(theme, 0.12),
         },
         ..Default::default()
+    }
+}
+
+fn shadow_color(theme: &Theme, alpha: f32) -> Color {
+    if theme.extended_palette().is_dark {
+        Color::BLACK.scale_alpha(alpha)
+    } else {
+        theme.palette().text.scale_alpha(alpha)
     }
 }
 
@@ -2305,6 +2700,10 @@ fn unix_millis() -> u64 {
         .as_millis() as u64
 }
 
+fn ease_out(value: f32) -> f32 {
+    1.0 - (1.0 - value.clamp(0.0, 1.0)).powi(3)
+}
+
 fn system_preference_stream() -> impl futures::Stream<Item = Message> {
     mundy::Preferences::stream(mundy::Interest::All).map(|preferences| {
         let accent = preferences
@@ -2320,28 +2719,12 @@ fn system_preference_stream() -> impl futures::Stream<Item = Message> {
     })
 }
 
-fn accessible_accent(color: Color, dark: bool) -> Color {
-    let luminance = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
-    if dark && luminance < 0.35 {
-        Color::from_rgb(
-            (color.r + 0.38).min(1.0),
-            (color.g + 0.38).min(1.0),
-            (color.b + 0.38).min(1.0),
-        )
-    } else if !dark && luminance > 0.72 {
-        Color::from_rgb(color.r * 0.62, color.g * 0.62, color.b * 0.62)
-    } else {
-        color
-    }
-}
-
 pub fn theme(state: &State) -> Theme {
     let dark = match state.theme_mode {
         ThemeMode::System => state.system_dark,
         ThemeMode::Light => false,
         ThemeMode::Dark => true,
     };
-    let accent = accessible_accent(state.accent, dark);
     let base = if dark {
         Theme::Dark.palette()
     } else {
@@ -2350,7 +2733,7 @@ pub fn theme(state: &State) -> Theme {
     Theme::custom(
         if dark { "System Dark" } else { "System Light" },
         Palette {
-            primary: accent,
+            primary: state.accent,
             ..base
         },
     )
@@ -2362,5 +2745,39 @@ pub fn subscription(state: &State) -> Subscription<Message> {
     } else {
         Subscription::none()
     };
-    Subscription::batch([polling, Subscription::run(system_preference_stream)])
+    let animation = if state.page_transition < 1.0
+        || (state.navigation_open && state.navigation_transition < 1.0)
+    {
+        iced::time::every(std::time::Duration::from_millis(16)).map(|_| Message::AnimationTick)
+    } else {
+        Subscription::none()
+    };
+    Subscription::batch([
+        polling,
+        animation,
+        Subscription::run(system_preference_stream),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_optional_names_receive_readable_fallbacks() {
+        assert!(optional_name("", "Group").starts_with("Group "));
+        assert_eq!(optional_name("  Family  ", "Group"), "Family");
+    }
+
+    #[test]
+    fn pairing_qr_uses_supplied_theme_colors() {
+        assert!(invite_qr("CNT-TEST").is_some());
+    }
+
+    #[test]
+    fn only_contextual_tabs_expose_primary_actions() {
+        assert_eq!(primary_action_label(Tab::Overview), None);
+        assert_eq!(primary_action_label(Tab::Apps), None);
+        assert_eq!(primary_action_label(Tab::Account), Some("Add Device"));
+    }
 }

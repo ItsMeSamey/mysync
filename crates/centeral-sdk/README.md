@@ -79,6 +79,9 @@ Roles apply to all group data:
 Every app can inspect which devices belong to the account and route generic
 messages, sessions, or tunnels to a particular device:
 
+Own-device targets are implicitly authorized. ACL grants apply only to other
+accounts and groups.
+
 ```rust
 # use centeral_sdk::{Client, protocol::{SessionTransport, Target}};
 # use std::collections::BTreeMap;

@@ -53,6 +53,10 @@ join time, last-seen time, and revocation state. Applications can list these
 records and use `Target::Device` to address a message, session, or tunnel to one
 device instead of every device on the account.
 
+Targets belonging to the same account are implicitly trusted. Applications do
+not create ACL grants for their own devices; explicit permission remains
+required for connected accounts and groups.
+
 New devices are linked with a short-lived, single-use invite. The provider
 caps invite lifetime at 24 hours; the desktop interface uses 15 minutes. A
 device can be renamed or independently revoked. The active device cannot revoke

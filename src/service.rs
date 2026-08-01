@@ -1416,6 +1416,9 @@ impl Handler for CenteralService {
                 if let Err(response) = Self::validate_target(&state, &target) {
                     return *response;
                 }
+                if !target.requires_explicit_permission() {
+                    return Response::Applied;
+                }
                 let Some(index) = state
                     .tunnels
                     .iter()
@@ -2205,6 +2208,41 @@ mod tests {
                 .await,
             Response::Applied
         );
+        let Response::Tunnel(tunnel) = service
+            .handle(
+                "device-aware.app",
+                Request::RegisterTunnel(centeral_sdk::protocol::TunnelRegistration {
+                    id: "ssh".into(),
+                    display_name: "SSH".into(),
+                    transport: TunnelTransport::Tcp,
+                    host: "127.0.0.1".into(),
+                    port: 22,
+                }),
+            )
+            .await
+        else {
+            panic!("tunnel registration failed");
+        };
+        assert_eq!(
+            service
+                .handle(
+                    "device-aware.app",
+                    Request::SetTunnelAccess {
+                        tunnel_id: tunnel.id,
+                        target: Target::device(linked.id.clone()),
+                        allowed: false,
+                    },
+                )
+                .await,
+            Response::Applied
+        );
+        let Response::Tunnels(tunnels) = service
+            .handle("device-aware.app", Request::ListTunnels)
+            .await
+        else {
+            panic!("tunnel listing failed");
+        };
+        assert!(tunnels[0].allowed.is_empty());
         assert!(matches!(
             service
                 .handle(

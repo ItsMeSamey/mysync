@@ -39,3 +39,12 @@ pub fn restore_from_seed_hex(value: &str) -> Result<KeyPair, String> {
 pub fn public_key_hex(keypair: &KeyPair) -> String {
     hex::encode(keypair.public_key)
 }
+
+/// Removes only this device's persisted account credential. Provider data is
+/// retained so signing back in with the same account restores local state.
+pub fn logout() -> Result<(), String> {
+    store()
+        .delete()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}

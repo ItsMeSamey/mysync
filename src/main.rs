@@ -2,10 +2,7 @@
 //!
 //! Stack: Iced (GUI) + peeroxide (HyperDHT) + hypercore (syncable logs).
 
-mod account;
 mod app;
-mod net;
-mod service;
 
 fn main() -> iced::Result {
     iced::application(app::boot, app::update, app::view)

@@ -15,7 +15,7 @@ use iced::{
 };
 use std::sync::Arc;
 
-use crate::{account, net, service};
+use centeral::{account, net, service};
 
 const UI_APP_ID: &str = "com.centeral.ui";
 
@@ -49,6 +49,7 @@ pub enum Modal {
     AddDevice,
     JoinDevice,
     RestoreAccount,
+    ExportSecret,
     ConfirmLogout,
 }
 
@@ -63,6 +64,7 @@ pub struct State {
     pub public_key: String,
     pub base_path: std::path::PathBuf,
     pub ipc_port: Option<u16>,
+    pub service_runtime: Option<service::ServiceRuntime>,
     pub swarm: Option<Arc<net::Swarm>>,
     pub peer_keys: Vec<String>,
     pub snapshot: service::UiSnapshot,
@@ -92,6 +94,7 @@ pub struct State {
     pub invite_code_input: String,
     pub restore_seed_input: String,
     pub current_invite: Option<String>,
+    pub exported_secret: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,7 +109,7 @@ pub enum Message {
     AccountCreated(Result<peeroxide::KeyPair, String>),
     AccountRestored(Result<peeroxide::KeyPair, String>),
     SwarmStarted(Result<Arc<net::Swarm>, String>),
-    ServiceStarted(Result<u16, String>),
+    ServiceStarted(Result<service::ServiceRuntime, String>),
     Poll,
     SystemAppearance(SystemAppearance),
     AnimationTick,
@@ -137,6 +140,8 @@ pub enum Message {
     CreateDeviceInvite,
     JoinDevice,
     RestoreAccount,
+    RevealSecret,
+    CopyText(String),
     SetConnectionPolicy(ConnectionPolicy),
     SetGroupRole(String, String, GroupRole),
     SetGroupMember(String, String, bool),
@@ -150,7 +155,6 @@ pub enum Message {
     RespondConnection(String, bool),
     Logout,
     LoggedOut(Result<(), String>),
-    CloseWindow(Option<iced::window::Id>),
     AsyncFinished(Result<String, String>),
 }
 
@@ -172,6 +176,7 @@ pub fn boot() -> (State, Task<Message>) {
         public_key,
         base_path: base_path.clone(),
         ipc_port: None,
+        service_runtime: None,
         swarm: None,
         peer_keys: Vec::new(),
         selected_app: snapshot.apps.first().map(|app| app.id.clone()),
@@ -213,6 +218,7 @@ pub fn boot() -> (State, Task<Message>) {
         invite_code_input: String::new(),
         restore_seed_input: String::new(),
         current_invite: None,
+        exported_secret: None,
     };
 
     let mut tasks = Vec::new();
@@ -281,7 +287,10 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         },
         Message::ServiceStarted(result) => {
             match result {
-                Ok(port) => state.ipc_port = Some(port),
+                Ok(runtime) => {
+                    state.ipc_port = Some(runtime.port());
+                    state.service_runtime = Some(runtime);
+                }
                 Err(error) => state.status = Some((format!("Local provider: {error}"), false)),
             }
             Task::none()
@@ -329,6 +338,9 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::OpenModal(modal) => {
             if modal == Modal::AddDevice {
                 state.current_invite = None;
+            }
+            if modal == Modal::ExportSecret {
+                state.exported_secret = None;
             }
             state.modal_error = None;
             state.modal = Some(modal);
@@ -429,6 +441,17 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 Message::AccountRestored,
             )
         }
+        Message::RevealSecret => {
+            match account::export_seed_hex() {
+                Ok(secret) => {
+                    state.exported_secret = Some(secret);
+                    state.modal_error = None;
+                }
+                Err(error) => state.modal_error = Some(error),
+            }
+            Task::none()
+        }
+        Message::CopyText(value) => iced::clipboard::write(value),
         Message::SetConnectionPolicy(policy) => {
             Task::perform(set_connection_policy(policy), Message::AsyncFinished)
         }
@@ -469,14 +492,21 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::LoggedOut(result) => match result {
             Ok(()) => {
                 state.modal = None;
-                iced::window::oldest().map(Message::CloseWindow)
+                state.modal_error = None;
+                state.service_runtime = None;
+                state.swarm = None;
+                state.ipc_port = None;
+                state.peer_keys.clear();
+                state.public_key.clear();
+                state.screen = Screen::Welcome;
+                state.status = None;
+                Task::none()
             }
             Err(error) => {
                 state.modal_error = Some(error);
                 Task::none()
             }
         },
-        Message::CloseWindow(id) => id.map_or_else(Task::none, iced::window::close),
         Message::AsyncFinished(result) => {
             match result {
                 Ok(message) => {
@@ -1685,6 +1715,26 @@ fn tunnel_detail<'a>(
 fn view_account(state: &State, compact: bool) -> Element<'_, Message> {
     let policy = state.snapshot.connection_policy;
     let account = column![
+        section_label("Public ID"),
+        container(
+            row![
+                text(&state.snapshot.local_public_key)
+                    .font(iced::Font::MONOSPACE)
+                    .size(11)
+                    .width(Length::Fill),
+                button("Copy")
+                    .style(subtle_button_style)
+                    .on_press(Message::CopyText(state.snapshot.local_public_key.clone())),
+            ]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center)
+        )
+        .padding(12)
+        .style(surface_style),
+        button("Export secret recovery key")
+            .style(button::text)
+            .on_press(Message::OpenModal(Modal::ExportSecret)),
+        Space::new().height(12),
         section_label("Appearance"),
         row![
             theme_button("System", ThemeMode::System, state.theme_mode),
@@ -1701,11 +1751,6 @@ fn view_account(state: &State, compact: bool) -> Element<'_, Message> {
         .spacing(4),
         Space::new().height(12),
         section_label("Provider"),
-        key_value_row(
-            "Account key",
-            short_key(&state.snapshot.local_public_key),
-            false
-        ),
         key_value_row(
             "HyperDHT",
             if state.swarm.is_some() {
@@ -2027,6 +2072,19 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 .style(button::primary)
                 .on_press(Message::RestoreAccount),
         ),
+        Modal::ExportSecret => (
+            "Secret recovery key",
+            export_secret_modal(state),
+            if let Some(secret) = &state.exported_secret {
+                button("Copy secret")
+                    .style(button::primary)
+                    .on_press(Message::CopyText(secret.clone()))
+            } else {
+                button("Reveal")
+                    .style(button::primary)
+                    .on_press(Message::RevealSecret)
+            },
+        ),
         Modal::ConfirmLogout => (
             "Log out?",
             text("Local data stays on this device.")
@@ -2059,6 +2117,31 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
         .align_y(alignment::Vertical::Center),
     );
     mouse_area(container(content).padding(24).width(440).style(modal_style)).into()
+}
+
+fn export_secret_modal(state: &State) -> Element<'_, Message> {
+    if let Some(secret) = &state.exported_secret {
+        column![
+            container(
+                text(secret)
+                    .font(iced::Font::MONOSPACE)
+                    .size(12)
+                    .width(Length::Fill)
+            )
+            .padding(12)
+            .style(surface_style),
+            text("Anyone with this key controls the account.")
+                .size(11)
+                .style(text::danger),
+        ]
+        .spacing(10)
+        .into()
+    } else {
+        text("Keep it offline. Never share it as your connection ID.")
+            .size(12)
+            .style(text::secondary)
+            .into()
+    }
 }
 
 fn add_device_modal(state: &State) -> Element<'_, Message> {

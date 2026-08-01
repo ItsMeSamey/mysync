@@ -5,9 +5,9 @@ use blake2::{Blake2b512, Digest};
 use centeral_sdk::protocol::{
     AccountRecord, AppRecord, ConnectionPolicy, ConnectionRequestRecord, ConnectionStatus,
     DeviceInvite, DeviceRecord, Event, EventRecord, GroupMember, GroupRecord, GroupRole,
-    NotificationRequest, NotificationUrgency, Request, ResourceKey, ResourceKind, ResourceRecord,
-    Response, SessionRecord, SessionStatus, SessionTransport, Target, TunnelRecord,
-    TunnelTransport, validate_protocol, validate_resource_id,
+    NotificationRequest, Request, ResourceKey, ResourceKind, ResourceRecord, Response,
+    SessionRecord, SessionStatus, SessionTransport, Target, TunnelRecord, TunnelTransport,
+    validate_protocol, validate_resource_id,
 };
 use centeral_sdk::{Handler, Server};
 use serde::{Deserialize, Serialize};
@@ -283,7 +283,7 @@ impl CenteralService {
             .connection_requests
             .iter()
             .position(|request| request.public_key == public_key && !request.incoming);
-        if outgoing.is_some() || state.connection_policy == ConnectionPolicy::Open {
+        if outgoing.is_some() {
             if let Some(index) = outgoing {
                 state.connection_requests.remove(index);
             }
@@ -898,6 +898,7 @@ impl Handler for CenteralService {
                     .device_invites
                     .retain(|invite| invite.expires_at > now);
                 let invite = DeviceInvite {
+                    account_public_key: state.local_public_key.clone(),
                     code: format_device_invite_code(),
                     expires_at: now + expires_in_ms.min(MAX_DEVICE_INVITE_LIFETIME_MS),
                 };
@@ -1547,32 +1548,90 @@ impl Handler for CenteralService {
     }
 }
 
+#[derive(Clone)]
+pub struct ServiceRuntime {
+    port: u16,
+    tasks: Arc<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for ServiceRuntime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServiceRuntime")
+            .field("port", &self.port)
+            .finish()
+    }
+}
+
+impl ServiceRuntime {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for ServiceRuntime {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.tasks) == 1 {
+            for task in self.tasks.iter() {
+                task.abort();
+            }
+        }
+    }
+}
+
 pub async fn start(
     base_path: PathBuf,
     network: Option<Arc<crate::net::Swarm>>,
-) -> Result<u16, String> {
+) -> Result<ServiceRuntime, String> {
+    let public_key =
+        crate::account::load_keypair().map(|keypair| crate::account::public_key_hex(&keypair));
+    start_with_identity(base_path, network, public_key).await
+}
+
+pub async fn start_with_identity(
+    base_path: PathBuf,
+    network: Option<Arc<crate::net::Swarm>>,
+    public_key: Option<String>,
+) -> Result<ServiceRuntime, String> {
+    start_with_identity_at(
+        base_path,
+        network,
+        public_key,
+        centeral_sdk::default_endpoint_path(),
+    )
+    .await
+}
+
+pub async fn start_with_identity_at(
+    base_path: PathBuf,
+    network: Option<Arc<crate::net::Swarm>>,
+    public_key: Option<String>,
+    endpoint_path: impl AsRef<Path>,
+) -> Result<ServiceRuntime, String> {
     let mut service = CenteralService::open(base_path)?;
     if let Some(network) = network {
         service = service.with_network(network);
     }
-    if let Some(keypair) = crate::account::load_keypair() {
-        service
-            .set_local_public_key(crate::account::public_key_hex(&keypair))
-            .await?;
+    if let Some(public_key) = public_key {
+        service.set_local_public_key(public_key).await?;
     }
+    let mut tasks = Vec::new();
     if service.network.is_some() {
-        tokio::spawn(service.clone().run_peer_events());
+        tasks.push(tokio::spawn(service.clone().run_peer_events()));
     }
-    let server = Server::bind(centeral_sdk::default_endpoint_path(), service)
+    let server = Server::bind(endpoint_path.as_ref().to_path_buf(), service)
         .await
         .map_err(|error| error.to_string())?;
     let port = server.port().map_err(|error| error.to_string())?;
-    tokio::spawn(async move {
+    tasks.push(tokio::spawn(async move {
         if let Err(error) = server.run().await {
             tracing::error!("Centeral IPC server stopped: {error}");
         }
-    });
-    Ok(port)
+    }));
+    Ok(ServiceRuntime {
+        port,
+        tasks: Arc::new(tasks),
+    })
 }
 
 pub fn load_ui_snapshot(base_path: &Path) -> UiSnapshot {
@@ -1810,13 +1869,14 @@ async fn run_file_operation(
     .map_err(|error| format!("drive worker stopped: {error}"))?
 }
 
+#[cfg(not(target_os = "android"))]
 async fn show_system_notification(app_id: &str, notification: NotificationRequest) -> bool {
     let app_id = app_id.to_string();
     tokio::task::spawn_blocking(move || {
         let urgency = match notification.urgency {
-            NotificationUrgency::Low => notify_rust::Urgency::Low,
-            NotificationUrgency::Normal => notify_rust::Urgency::Normal,
-            NotificationUrgency::Critical => notify_rust::Urgency::Critical,
+            centeral_sdk::protocol::NotificationUrgency::Low => notify_rust::Urgency::Low,
+            centeral_sdk::protocol::NotificationUrgency::Normal => notify_rust::Urgency::Normal,
+            centeral_sdk::protocol::NotificationUrgency::Critical => notify_rust::Urgency::Critical,
         };
         notify_rust::Notification::new()
             .appname(&app_id)
@@ -1828,6 +1888,11 @@ async fn show_system_notification(app_id: &str, notification: NotificationReques
     })
     .await
     .unwrap_or(false)
+}
+
+#[cfg(target_os = "android")]
+async fn show_system_notification(_: &str, _: NotificationRequest) -> bool {
+    false
 }
 
 fn new_id() -> String {
@@ -2123,6 +2188,26 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
         service.handle_peer_connected([3; 32]).await;
+        let Response::ConnectionRequests(requests) = service
+            .handle("chat.app", Request::ListConnectionRequests)
+            .await
+        else {
+            panic!("connection request listing failed");
+        };
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].incoming);
+        assert_eq!(
+            service
+                .handle(
+                    "chat.app",
+                    Request::RespondToConnection {
+                        request_id: requests[0].id.clone(),
+                        accept: true,
+                    },
+                )
+                .await,
+            Response::Applied
+        );
         let Response::People(people) = service.handle("chat.app", Request::ListPeople).await else {
             panic!("people listing failed");
         };

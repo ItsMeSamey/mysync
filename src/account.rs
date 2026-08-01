@@ -40,6 +40,11 @@ pub fn public_key_hex(keypair: &KeyPair) -> String {
     hex::encode(keypair.public_key)
 }
 
+pub fn export_seed_hex() -> Result<String, String> {
+    let keypair = store().load().map_err(|error| error.to_string())?.keypair();
+    Ok(hex::encode(&keypair.secret_key[..32]))
+}
+
 /// Removes only this device's persisted account credential. Provider data is
 /// retained so signing back in with the same account restores local state.
 pub fn logout() -> Result<(), String> {

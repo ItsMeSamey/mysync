@@ -1,5 +1,6 @@
 package com.smallthingz.centeral
 
+import android.app.Activity
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -222,7 +223,7 @@ private fun DeviceScanDialog(onDismiss: () -> Unit) {
             .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
             .enableAutoZoom()
             .build()
-        GmsBarcodeScanning.getClient(context, options)
+        GmsBarcodeScanning.getClient(context as Activity, options)
     }
     AlertDialog(
         onDismissRequest = onDismiss,

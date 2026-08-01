@@ -58,10 +58,10 @@ pub struct ResourceRecord {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionPolicy {
-    /// Incoming connection requests may be accepted directly.
+    /// Anyone may send a request. The receiving device must still approve it.
     #[default]
     Open,
-    /// A connection forms only after both accounts request each other.
+    /// A connection forms only after both accounts independently request it.
     Mutual,
 }
 
@@ -99,6 +99,8 @@ pub struct DeviceRecord {
 /// A short-lived, single-use invitation for linking another device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInvite {
+    /// Account to contact when redeeming this invite on another device.
+    pub account_public_key: String,
     pub code: String,
     pub expires_at: u64,
 }

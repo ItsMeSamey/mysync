@@ -285,6 +285,7 @@ pub enum Request {
     Ping,
     GetIdentity,
     RegisterApp(AppRegistration),
+    UnregisterApp,
     RegisterResource(ResourceRegistration),
     ListResources,
 
@@ -324,6 +325,9 @@ pub enum Request {
     ListGroups,
     CreateGroup {
         name: String,
+    },
+    DeleteGroup {
+        group_id: String,
     },
     AddGroupMember {
         group_id: String,

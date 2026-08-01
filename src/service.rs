@@ -726,6 +726,45 @@ impl Handler for CenteralService {
                     Err(error) => rejected("storage", &error),
                 }
             }
+            Request::UnregisterApp => {
+                let mut state = self.state.lock().await;
+                if !state.apps.iter().any(|app| app.id == app_id) {
+                    return rejected("not_found", "application registration does not exist");
+                }
+                let removed_resources = state
+                    .resources
+                    .iter()
+                    .filter(|resource| resource.key.app_id == app_id)
+                    .map(|resource| resource.key.clone())
+                    .collect::<Vec<_>>();
+                state.apps.retain(|app| app.id != app_id);
+                state
+                    .resources
+                    .retain(|resource| resource.key.app_id != app_id);
+                for key in &removed_resources {
+                    let storage = storage_id(key);
+                    state.kv.remove(&storage);
+                    state.logs.remove(&storage);
+                }
+                for group in &mut state.groups {
+                    group.resources.retain(|resource| resource.app_id != app_id);
+                }
+                state.tunnels.retain(|tunnel| tunnel.owner_app != app_id);
+                state.sessions.retain(|session| session.owner_app != app_id);
+                state.events.remove(app_id);
+                if let Err(error) = self.persist(&state) {
+                    return rejected("storage", &error);
+                }
+                drop(state);
+                for key in removed_resources {
+                    match tokio::fs::remove_dir_all(self.resource_path(&key)).await {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return rejected("storage", &error.to_string()),
+                    }
+                }
+                Response::Applied
+            }
             Request::RegisterResource(registration) => {
                 self.register_resource(app_id, registration).await
             }
@@ -943,6 +982,22 @@ impl Handler for CenteralService {
 
             Request::ListGroups => Response::Groups(self.state.lock().await.groups.clone()),
             Request::CreateGroup { name } => self.create_group(app_id, name).await,
+            Request::DeleteGroup { group_id } => {
+                let mut state = self.state.lock().await;
+                let index = match Self::ensure_group_admin(&state, &group_id) {
+                    Ok(index) => index,
+                    Err(response) => return *response,
+                };
+                state.groups.remove(index);
+                let target = Target::Group {
+                    group_id: group_id.clone(),
+                };
+                for tunnel in &mut state.tunnels {
+                    tunnel.allowed.retain(|allowed| allowed != &target);
+                }
+                state.sessions.retain(|session| session.target != target);
+                applied(self.persist(&state))
+            }
             Request::AddGroupMember {
                 group_id,
                 public_key,
@@ -1925,6 +1980,94 @@ mod tests {
         };
         assert_eq!(groups[0].members[1].role, GroupRole::Spectator);
         assert_eq!(groups[0].resources[0].resource_id, "events");
+    }
+
+    #[tokio::test]
+    async fn destructive_management_removes_owned_state_and_group_references() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let app_id = "com.example.files";
+        assert!(matches!(
+            service
+                .handle(
+                    app_id,
+                    Request::RegisterApp(AppRegistration {
+                        display_name: "Files".into(),
+                        protocols: Vec::new(),
+                    }),
+                )
+                .await,
+            Response::App(_)
+        ));
+        let Response::Resource(resource) = service
+            .handle(
+                app_id,
+                Request::RegisterResource(resource("photos", ResourceKind::Hyperdrive)),
+            )
+            .await
+        else {
+            panic!("resource registration failed");
+        };
+        let Response::Group(group) = service
+            .handle(
+                app_id,
+                Request::CreateGroup {
+                    name: "Family".into(),
+                },
+            )
+            .await
+        else {
+            panic!("group creation failed");
+        };
+        assert_eq!(
+            service
+                .handle(
+                    app_id,
+                    Request::ShareResource {
+                        group_id: group.id.clone(),
+                        resource_id: resource.key.resource_id.clone(),
+                    },
+                )
+                .await,
+            Response::Applied
+        );
+        assert!(matches!(
+            service
+                .handle(
+                    app_id,
+                    Request::RegisterTunnel(centeral_sdk::protocol::TunnelRegistration {
+                        id: "share".into(),
+                        display_name: "File sharing".into(),
+                        transport: TunnelTransport::Tcp,
+                        host: "127.0.0.1".into(),
+                        port: 9000,
+                    }),
+                )
+                .await,
+            Response::Tunnel(_)
+        ));
+
+        assert_eq!(
+            service.handle(app_id, Request::UnregisterApp).await,
+            Response::Applied
+        );
+        let state = service.state.lock().await;
+        assert!(state.apps.iter().all(|app| app.id != app_id));
+        assert!(state.resources.iter().all(|item| item.key.app_id != app_id));
+        assert!(state.tunnels.iter().all(|item| item.owner_app != app_id));
+        assert!(state.groups[0].resources.is_empty());
+        drop(state);
+
+        assert_eq!(
+            service
+                .handle(
+                    "com.centeral.ui",
+                    Request::DeleteGroup { group_id: group.id },
+                )
+                .await,
+            Response::Applied
+        );
+        assert!(service.state.lock().await.groups.is_empty());
     }
 
     #[tokio::test]

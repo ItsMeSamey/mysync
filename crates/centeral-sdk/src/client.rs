@@ -94,6 +94,12 @@ impl Client {
         }
     }
 
+    /// Removes this application's registration and all provider-owned resources
+    /// and tunnel registrations belonging to it.
+    pub async fn unregister_app(&self) -> Result<()> {
+        self.expect_applied(Request::UnregisterApp).await
+    }
+
     pub async fn register_resource(
         &self,
         id: impl Into<String>,
@@ -263,6 +269,13 @@ impl Client {
             Response::Group(group) => Ok(group),
             response => unexpected(response),
         }
+    }
+
+    pub async fn delete_group(&self, group_id: &str) -> Result<()> {
+        self.expect_applied(Request::DeleteGroup {
+            group_id: group_id.into(),
+        })
+        .await
     }
 
     pub async fn add_group_member(

@@ -7,13 +7,12 @@ use centeral_sdk::protocol::{
 use futures::StreamExt;
 use iced::widget::{
     Space, button, column, container, mouse_area, opaque, responsive, row, rule, scrollable, stack,
-    text, text_input,
+    svg, text, text_input,
 };
 use iced::{
     Border, Color, Element, Length, Shadow, Subscription, Task, Theme, Vector, alignment,
     theme::Palette,
 };
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::{account, net, service};
@@ -46,7 +45,6 @@ pub enum ThemeMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Modal {
     Account,
-    RegisterApp,
     Connect,
     CreateGroup,
     ExposeTunnel,
@@ -79,9 +77,6 @@ pub struct State {
     pub selected_social: Option<SocialSelection>,
     pub selected_tunnel: Option<(String, String)>,
     pub app_search: String,
-    pub app_id_input: String,
-    pub app_name_input: String,
-    pub resource_kind: ResourceKind,
     pub peer_key_input: String,
     pub peer_name_input: String,
     pub group_name_input: String,
@@ -120,9 +115,6 @@ pub enum Message {
     SelectApp(String),
     SelectSocial(SocialSelection),
     SelectTunnel(String, String),
-    AppIdChanged(String),
-    AppNameChanged(String),
-    CycleResourceKind,
     PeerKeyChanged(String),
     PeerNameChanged(String),
     GroupNameChanged(String),
@@ -133,7 +125,6 @@ pub enum Message {
     DeviceNameChanged(String),
     InviteCodeChanged(String),
     RestoreSeedChanged(String),
-    RegisterApp,
     ConnectAccount,
     CreateGroup,
     ExposeTunnel,
@@ -145,6 +136,10 @@ pub enum Message {
     SetGroupMember(String, String, bool),
     SetResourceShare(String, String, String, bool),
     SetTunnelAccess(String, String, Target, bool),
+    DeleteApp(String),
+    DeleteGroup(String),
+    DisconnectAccount(String),
+    CloseTunnel(String, String),
     RevokeDevice(String),
     AsyncFinished(Result<String, String>),
 }
@@ -189,12 +184,9 @@ pub fn boot() -> (State, Task<Message>) {
         modal: None,
         theme_mode: ThemeMode::System,
         system_dark: true,
-        accent: Color::from_rgb8(88, 101, 242),
+        accent: Theme::Dark.palette().primary,
         status: None,
         app_search: String::new(),
-        app_id_input: String::new(),
-        app_name_input: String::new(),
-        resource_kind: ResourceKind::KeyValue,
         peer_key_input: String::new(),
         peer_name_input: String::new(),
         group_name_input: String::new(),
@@ -258,7 +250,6 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::SwarmStarted(result) => match result {
             Ok(swarm) => {
                 state.swarm = Some(swarm.clone());
-                state.status = Some(("Connected to HyperDHT".into(), true));
                 Task::perform(
                     service::start(state.base_path.clone(), Some(swarm)),
                     Message::ServiceStarted,
@@ -322,8 +313,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::PrimaryAction => {
             match state.tab {
-                Tab::Overview => state.tab = Tab::People,
-                Tab::Apps => state.modal = Some(Modal::RegisterApp),
+                Tab::Overview | Tab::Apps => {}
                 Tab::People => state.modal = Some(Modal::Connect),
                 Tab::Tunnels => state.modal = Some(Modal::ExposeTunnel),
                 Tab::Devices => state.modal = Some(Modal::AddDevice),
@@ -346,8 +336,6 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             state.selected_tunnel = Some((app, id));
             Task::none()
         }
-        Message::AppIdChanged(value) => input(&mut state.app_id_input, value),
-        Message::AppNameChanged(value) => input(&mut state.app_name_input, value),
         Message::PeerKeyChanged(value) => input(&mut state.peer_key_input, value),
         Message::PeerNameChanged(value) => input(&mut state.peer_name_input, value),
         Message::GroupNameChanged(value) => input(&mut state.group_name_input, value),
@@ -357,33 +345,12 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::DeviceNameChanged(value) => input(&mut state.device_name_input, value),
         Message::InviteCodeChanged(value) => input(&mut state.invite_code_input, value),
         Message::RestoreSeedChanged(value) => input(&mut state.restore_seed_input, value),
-        Message::CycleResourceKind => {
-            state.resource_kind = match state.resource_kind {
-                ResourceKind::KeyValue => ResourceKind::AppendOnlyLog,
-                ResourceKind::AppendOnlyLog => ResourceKind::Hyperdrive,
-                ResourceKind::Hyperdrive => ResourceKind::BlobStore,
-                ResourceKind::BlobStore => ResourceKind::KeyValue,
-            };
-            Task::none()
-        }
         Message::CycleTunnelTransport => {
             state.tunnel_transport = match state.tunnel_transport {
                 TunnelTransport::Tcp => TunnelTransport::Udp,
                 TunnelTransport::Udp => TunnelTransport::Tcp,
             };
             Task::none()
-        }
-        Message::RegisterApp => {
-            let app_id = state.app_id_input.trim().to_string();
-            let display_name = state.app_name_input.trim().to_string();
-            let kind = state.resource_kind;
-            if app_id.is_empty() || display_name.is_empty() {
-                return validation_error(state, "App ID and display name are required");
-            }
-            Task::perform(
-                register_app(app_id, display_name, kind),
-                Message::AsyncFinished,
-            )
         }
         Message::ConnectAccount => {
             let public_key = state.peer_key_input.trim().to_string();
@@ -452,6 +419,16 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             set_tunnel_access(owner_app, tunnel_id, target, allowed),
             Message::AsyncFinished,
         ),
+        Message::DeleteApp(app_id) => Task::perform(delete_app(app_id), Message::AsyncFinished),
+        Message::DeleteGroup(group_id) => {
+            Task::perform(delete_group(group_id), Message::AsyncFinished)
+        }
+        Message::DisconnectAccount(public_key) => {
+            Task::perform(disconnect_account(public_key), Message::AsyncFinished)
+        }
+        Message::CloseTunnel(owner_app, tunnel_id) => {
+            Task::perform(close_tunnel(owner_app, tunnel_id), Message::AsyncFinished)
+        }
         Message::RevokeDevice(device_id) => {
             Task::perform(revoke_device(device_id), Message::AsyncFinished)
         }
@@ -470,8 +447,6 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                         true,
                     ));
                     state.snapshot = service::load_ui_snapshot(&state.base_path);
-                    state.app_id_input.clear();
-                    state.app_name_input.clear();
                     state.peer_key_input.clear();
                     state.peer_name_input.clear();
                     state.group_name_input.clear();
@@ -544,25 +519,6 @@ fn normalize_selections(state: &mut State) {
     }
 }
 
-async fn register_app(
-    app_id: String,
-    display_name: String,
-    kind: ResourceKind,
-) -> Result<String, String> {
-    let client = centeral_sdk::Client::connect(app_id.clone())
-        .await
-        .map_err(|error| error.to_string())?;
-    client
-        .register_app(display_name.clone(), Vec::new())
-        .await
-        .map_err(|error| error.to_string())?;
-    client
-        .register_resource("default", display_name, kind, BTreeMap::new())
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(format!("{app_id} registered"))
-}
-
 async fn management_client() -> Result<centeral_sdk::Client, String> {
     let client = centeral_sdk::Client::connect(UI_APP_ID)
         .await
@@ -623,6 +579,10 @@ async fn create_device_invite() -> Result<String, String> {
 }
 
 async fn join_device(code: String, name: String) -> Result<String, String> {
+    let code = code
+        .strip_prefix("centeral://device/")
+        .unwrap_or(&code)
+        .to_string();
     management_client()
         .await?
         .join_device(code, name.clone(), std::env::consts::OS)
@@ -726,6 +686,44 @@ async fn revoke_device(device_id: String) -> Result<String, String> {
     Ok("Device revoked".into())
 }
 
+async fn delete_app(app_id: String) -> Result<String, String> {
+    centeral_sdk::Client::connect(app_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .unregister_app()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok("App data removed from Centeral".into())
+}
+
+async fn delete_group(group_id: String) -> Result<String, String> {
+    management_client()
+        .await?
+        .delete_group(&group_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok("Group deleted".into())
+}
+
+async fn disconnect_account(public_key: String) -> Result<String, String> {
+    management_client()
+        .await?
+        .disconnect_account(&public_key)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok("Connection removed".into())
+}
+
+async fn close_tunnel(owner_app: String, tunnel_id: String) -> Result<String, String> {
+    centeral_sdk::Client::connect(owner_app)
+        .await
+        .map_err(|error| error.to_string())?
+        .remove_tunnel(&tunnel_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok("Tunnel closed".into())
+}
+
 pub fn view(state: &State) -> Element<'_, Message> {
     match state.screen {
         Screen::Welcome => view_welcome(state),
@@ -738,17 +736,22 @@ fn view_welcome(state: &State) -> Element<'_, Message> {
     let content = column![
         mark,
         text("Centeral").size(34),
-        text("One account. Every app. Direct connections.")
+        text("Your private control plane for apps, files, and devices.")
             .size(15)
             .style(text::secondary),
-        Space::new().height(12),
+        Space::new().height(16),
         button("Create account")
             .style(button::primary)
             .padding([11, 24])
             .on_press(Message::CreateAccount),
         button("Restore from secret key")
-            .style(button::text)
+            .style(button::secondary)
+            .padding([10, 20])
             .on_press(Message::OpenModal(Modal::RestoreAccount)),
+        button("Connect to an existing device")
+            .style(button::text)
+            .padding([10, 20])
+            .on_press(Message::OpenModal(Modal::JoinDevice)),
     ]
     .spacing(12)
     .align_x(alignment::Horizontal::Center);
@@ -799,7 +802,7 @@ fn view_topbar(state: &State) -> Element<'_, Message> {
         .spacing(9)
         .align_y(alignment::Vertical::Center),
     )
-    .style(button::secondary)
+    .style(button::text)
     .padding([4, 8])
     .on_press(Message::AccountPressed);
     row![
@@ -835,29 +838,33 @@ fn view_navigation(state: &State) -> Element<'_, Message> {
                 .on_press(Message::TabChanged(tab)),
         );
     }
-    row![
+    let mut navigation = row![
         scrollable(tabs).direction(scrollable::Direction::Horizontal(
             scrollable::Scrollbar::default()
         )),
         Space::new().width(Length::Fill),
-        button(primary_action_label(state.tab))
-            .style(button::primary)
-            .padding([9, 14])
-            .on_press(Message::PrimaryAction),
-    ]
-    .spacing(12)
-    .padding([8, 0])
-    .align_y(alignment::Vertical::Center)
-    .into()
+    ];
+    if let Some(label) = primary_action_label(state.tab) {
+        navigation = navigation.push(
+            button(label)
+                .style(button::primary)
+                .padding([9, 14])
+                .on_press(Message::PrimaryAction),
+        );
+    }
+    navigation
+        .spacing(12)
+        .padding([8, 0])
+        .align_y(alignment::Vertical::Center)
+        .into()
 }
 
-fn primary_action_label(tab: Tab) -> &'static str {
+fn primary_action_label(tab: Tab) -> Option<&'static str> {
     match tab {
-        Tab::Overview => "Manage People",
-        Tab::Apps => "Register App",
-        Tab::People => "Connect",
-        Tab::Tunnels => "Expose Service",
-        Tab::Devices => "Add Device",
+        Tab::Overview | Tab::Apps => None,
+        Tab::People => Some("Connect"),
+        Tab::Tunnels => Some("Expose Service"),
+        Tab::Devices => Some("Add Device"),
     }
 }
 
@@ -872,10 +879,10 @@ fn view_page(state: &State, compact: bool) -> Element<'_, Message> {
     let mut page = column![body].spacing(12).padding([24, 0]);
     if let Some((message, success)) = &state.status {
         page = page.push(
-            container(text(message).size(12).color(if *success {
-                success_color(theme(state))
+            container(text(message).size(12).style(if *success {
+                text::secondary
             } else {
-                theme(state).palette().danger
+                text::danger
             }))
             .padding([10, 12])
             .style(move |theme: &Theme| toast_style(theme, *success)),
@@ -910,40 +917,65 @@ fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
         .spacing(24)
         .into()
     };
-    let health = column![
-        section_label("Health"),
+    let connectivity = column![
+        section_label("Connection"),
+        text(if state.swarm.is_some() {
+            "Ready for direct peer connections"
+        } else {
+            "Starting peer transport"
+        })
+        .size(16),
+        text("HyperDHT discovery · Noise-encrypted UDX transport")
+            .size(11)
+            .style(text::secondary),
+        Space::new().height(8),
         key_value_row(
-            "Local IPC",
-            state
-                .ipc_port
-                .map_or_else(|| "Starting".into(), |port| format!("Ready :{port}")),
-            false
+            "Connected accounts",
+            connected_count(state).to_string(),
+            false,
         ),
         key_value_row(
-            "HyperDHT",
-            if state.swarm.is_some() {
-                "Connected"
-            } else {
-                "Connecting"
-            },
-            state.swarm.is_some()
+            "Active peer paths",
+            state.peer_keys.len().to_string(),
+            false,
         ),
-        key_value_row("Identity", "Unlocked", false),
         key_value_row(
-            "Pending requests",
+            "Requests waiting",
             state.snapshot.connection_requests.len().to_string(),
-            false
+            false,
         ),
     ]
     .spacing(0);
-    let network = network_map(state);
+    let provider = column![
+        section_label("Local provider"),
+        text("One shared connection for every registered app").size(16),
+        text("Apps communicate through authenticated local IPC; they never open their own DHT sessions.")
+            .size(11)
+            .style(text::secondary),
+        Space::new().height(8),
+        key_value_row(
+            "IPC endpoint",
+            state
+                .ipc_port
+                .map_or_else(|| "Starting".into(), |port| format!("127.0.0.1:{port}")),
+            false,
+        ),
+        key_value_row("Registered apps", state.snapshot.apps.len().to_string(), false),
+        key_value_row("Managed resources", state.snapshot.resources.len().to_string(), false),
+    ]
+    .spacing(0);
     let middle: Element<'_, Message> = if compact {
-        column![network, health].spacing(24).into()
-    } else {
-        row![network, health]
-            .spacing(32)
-            .align_y(alignment::Vertical::Top)
+        column![connectivity, rule::horizontal(1), provider]
+            .spacing(24)
             .into()
+    } else {
+        row![
+            container(connectivity).width(Length::Fill),
+            container(provider).width(Length::Fill)
+        ]
+        .spacing(48)
+        .align_y(alignment::Vertical::Top)
+        .into()
     };
     column![
         stats,
@@ -959,54 +991,26 @@ fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
         ),
         activity_row(
             "◇",
-            "Device membership active",
-            format!("{} linked devices", state.snapshot.devices.len()),
-            "live"
+            "Devices available",
+            format!(
+                "{} linked devices",
+                state
+                    .snapshot
+                    .devices
+                    .iter()
+                    .filter(|device| !device.revoked)
+                    .count()
+            ),
+            "now"
         ),
         activity_row(
             "⇄",
-            "Direct transport",
-            format!("{} encrypted peer sessions", state.peer_keys.len()),
-            "live"
+            "Peer transport",
+            format!("{} encrypted paths", state.peer_keys.len()),
+            "now"
         ),
     ]
     .spacing(12)
-    .into()
-}
-
-fn network_map(state: &State) -> Element<'_, Message> {
-    let peers = state
-        .snapshot
-        .people
-        .iter()
-        .filter(|peer| peer.status == ConnectionStatus::Connected)
-        .take(4)
-        .collect::<Vec<_>>();
-    let mut nodes = row![].spacing(18).align_y(alignment::Vertical::Center);
-    for peer in &peers {
-        nodes = nodes.push(circle_label(
-            initials(peer.display_name.as_deref().unwrap_or("P")),
-            36.0,
-        ));
-    }
-    nodes = nodes.push(circle_label("YOU".into(), 56.0));
-    container(
-        column![
-            Space::new().height(42),
-            container(nodes).width(Length::Fill).center_x(Length::Fill),
-            Space::new().height(42),
-            text(format!(
-                "{} connections · encrypted direct paths",
-                connected_count(state)
-            ))
-            .size(11)
-            .style(text::secondary),
-        ]
-        .padding(16),
-    )
-    .width(Length::FillPortion(3))
-    .height(240)
-    .style(surface_style)
     .into()
 }
 
@@ -1021,10 +1025,16 @@ fn view_apps(state: &State, compact: bool) -> Element<'_, Message> {
             || app.id.to_lowercase().contains(&query)
             || app.display_name.to_lowercase().contains(&query)
     }) {
+        let resource_count = state
+            .snapshot
+            .resources
+            .iter()
+            .filter(|resource| resource.key.app_id == app.id)
+            .count();
         list = list.push(list_button(
             initials(&app.display_name),
             app.display_name.clone(),
-            app.id.clone(),
+            format!("{} · {resource_count} resources", app.id),
             state.selected_app.as_deref() == Some(&app.id),
             Message::SelectApp(app.id.clone()),
         ));
@@ -1050,13 +1060,47 @@ fn app_detail<'a>(
         .iter()
         .filter(|resource| resource.key.app_id == app.id)
         .collect();
-    let backend = resources.first().map_or_else(
-        || "No resources".into(),
-        |resource| kind_name(resource.kind).into(),
-    );
-    let key = resources
-        .first()
-        .map_or_else(|| "—".into(), |resource| short_key(&resource.public_key));
+    let drive_count = resources
+        .iter()
+        .filter(|resource| resource.kind == ResourceKind::Hyperdrive)
+        .count();
+    let mut resource_list = column![section_label("Resources & drives")].spacing(4);
+    if resources.is_empty() {
+        resource_list = resource_list.push(empty("This app has not registered any resources."));
+    }
+    for resource in &resources {
+        let shared_count = state
+            .snapshot
+            .groups
+            .iter()
+            .filter(|group| group.resources.contains(&resource.key))
+            .count();
+        resource_list = resource_list.push(
+            row![
+                circle_label(resource_kind_initial(resource.kind).into(), 32.0),
+                column![
+                    text(&resource.display_name).size(13),
+                    text(format!(
+                        "{} · {} · key {}",
+                        kind_name(resource.kind),
+                        if shared_count == 0 {
+                            "Private".into()
+                        } else {
+                            format!("Shared with {shared_count} groups")
+                        },
+                        short_key(&resource.public_key),
+                    ))
+                    .size(11)
+                    .style(text::secondary),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .padding([10, 0])
+            .align_y(alignment::Vertical::Center),
+        );
+    }
     let mut shared = column![section_label("Group sharing")].spacing(6);
     if resources.is_empty() {
         shared = shared.push(empty("Register a resource before sharing."));
@@ -1088,13 +1132,21 @@ fn app_detail<'a>(
             app.id.clone(),
         ),
         meta_grid(
-            ("Backend", backend),
+            ("Protocols", app.protocols.len().to_string()),
             ("Resources", resources.len().to_string()),
-            ("Public key", key),
-            ("Status", "Synced".into()),
+            ("Hyperdrives", drive_count.to_string()),
+            ("Provider", "Local IPC".into()),
         ),
         Space::new().height(8),
+        resource_list,
+        Space::new().height(8),
         shared,
+        Space::new().height(12),
+        row![
+            button("Remove app and local data")
+                .style(button::danger)
+                .on_press(Message::DeleteApp(app.id.clone())),
+        ],
     ]
     .spacing(16)
     .into()
@@ -1251,7 +1303,11 @@ fn group_detail<'a>(state: &'a State, group: &'a GroupRecord) -> Element<'a, Mes
         ),
         members,
         Space::new().height(8),
-        available
+        available,
+        Space::new().height(12),
+        button("Delete group")
+            .style(button::danger)
+            .on_press(Message::DeleteGroup(group.id.clone()))
     ]
     .spacing(16)
     .into()
@@ -1303,24 +1359,34 @@ fn person_detail(person: &centeral_sdk::protocol::AccountRecord) -> Element<'_, 
             ("Encryption", "Noise secret stream".into())
         ),
         section_label("Shared groups"),
-        empty("Group membership is managed from each group.")
+        empty("Group membership is managed from each group."),
+        Space::new().height(12),
+        button("Remove connection")
+            .style(button::danger)
+            .on_press(Message::DisconnectAccount(person.public_key.clone()))
     ]
     .spacing(16)
     .into()
 }
 
 fn view_tunnels(state: &State, compact: bool) -> Element<'_, Message> {
-    let mut list = column![section_label("Active tunnels")].spacing(4);
+    let mut list = column![
+        section_label("Exposed services"),
+        text("Only explicitly allowed people and groups can request a tunnel.")
+            .size(11)
+            .style(text::secondary)
+    ]
+    .spacing(6);
     for tunnel in &state.snapshot.tunnels {
         list = list.push(list_button(
             initials(&tunnel.display_name),
             tunnel.display_name.clone(),
             format!(
-                "{} · {}:{} · {}",
+                "{} · {}:{} · {} access grants",
                 transport_name(tunnel.transport),
                 tunnel.host,
                 tunnel.port,
-                tunnel.owner_app
+                tunnel.allowed.len()
             ),
             state.selected_tunnel.as_ref() == Some(&(tunnel.owner_app.clone(), tunnel.id.clone())),
             Message::SelectTunnel(tunnel.owner_app.clone(), tunnel.id.clone()),
@@ -1404,9 +1470,20 @@ fn tunnel_detail<'a>(
             ("Protocol", transport_name(tunnel.transport).into()),
             ("Target", format!("{}:{}", tunnel.host, tunnel.port)),
             ("Created by", tunnel.owner_app.clone()),
-            ("Status", "Live".into())
+            ("Access grants", tunnel.allowed.len().to_string())
         ),
-        access
+        text("Allowed peers request this service by its tunnel ID through Centeral. The provider verifies access, opens the encrypted path, and bridges it to the local target below.")
+            .size(11)
+            .style(text::secondary),
+        container(text(format!("Tunnel ID  {}", tunnel.id)).font(iced::Font::MONOSPACE).size(12))
+            .padding([10, 12])
+            .width(Length::Fill)
+            .style(surface_style),
+        access,
+        Space::new().height(12),
+        button("Close tunnel")
+            .style(button::danger)
+            .on_press(Message::CloseTunnel(tunnel.owner_app.clone(), tunnel.id.clone()))
     ]
     .spacing(16)
     .into()
@@ -1414,32 +1491,47 @@ fn tunnel_detail<'a>(
 
 fn view_devices(state: &State, compact: bool) -> Element<'_, Message> {
     let account = column![
-        section_label("Account"),
-        row![
-            circle_label(initials(&state.snapshot.local_public_key), 36.0),
-            column![
-                text(short_key(&state.snapshot.local_public_key)).size(13),
-                text("Your identity").size(11).style(text::secondary)
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            text("Unlocked").size(12).color(success_color(theme(state)))
-        ]
-        .spacing(12)
-        .padding([10, 0])
-        .align_y(alignment::Vertical::Center),
+        section_label("Account & transport"),
+        text("Connection details").size(17),
+        text("Centeral keeps one encrypted transport for every application on this device.")
+            .size(11)
+            .style(text::secondary),
         Space::new().height(8),
-        button("Restore Account")
-            .style(button::secondary)
-            .width(Length::Fill)
-            .on_press(Message::OpenModal(Modal::RestoreAccount)),
-        button("Join Account via Invite")
-            .style(button::secondary)
-            .width(Length::Fill)
-            .on_press(Message::OpenModal(Modal::JoinDevice)),
+        key_value_row(
+            "Account key",
+            short_key(&state.snapshot.local_public_key),
+            false
+        ),
+        key_value_row(
+            "HyperDHT",
+            if state.swarm.is_some() {
+                "Ready"
+            } else {
+                "Starting"
+            },
+            false,
+        ),
+        key_value_row(
+            "Encrypted peer paths",
+            state.peer_keys.len().to_string(),
+            false
+        ),
+        key_value_row(
+            "Local provider",
+            state
+                .ipc_port
+                .map_or_else(|| "Starting".into(), |port| format!("127.0.0.1:{port}")),
+            false,
+        ),
     ]
     .spacing(8);
-    let mut devices = column![section_label("Devices")].spacing(2);
+    let mut devices = column![
+        section_label("Linked devices"),
+        text("Each device is independently revocable. Remove a device to end its account access.")
+            .size(11)
+            .style(text::secondary)
+    ]
+    .spacing(4);
     for device in state
         .snapshot
         .devices
@@ -1531,32 +1623,6 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             button("Done")
                 .style(button::primary)
                 .on_press(Message::CloseModal),
-        ),
-        Modal::RegisterApp => (
-            "Register App",
-            column![
-                field(
-                    "App ID",
-                    text_input("com.example.app", &state.app_id_input)
-                        .on_input(Message::AppIdChanged)
-                ),
-                field(
-                    "Display name",
-                    text_input("My App", &state.app_name_input).on_input(Message::AppNameChanged)
-                ),
-                field(
-                    "Default backend",
-                    button(kind_name(state.resource_kind))
-                        .style(button::secondary)
-                        .width(Length::Fill)
-                        .on_press(Message::CycleResourceKind)
-                )
-            ]
-            .spacing(12)
-            .into(),
-            button("Register")
-                .style(button::primary)
-                .on_press(Message::RegisterApp),
         ),
         Modal::Connect => (
             "Connect Request",
@@ -1650,10 +1716,14 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             },
         ),
         Modal::JoinDevice => (
-            "Join Account",
+            if matches!(state.screen, Screen::Welcome) {
+                "Connect to a Device"
+            } else {
+                "Join Account"
+            },
             column![
                 field(
-                    "Invite code",
+                    "Pairing code or scanned QR payload",
                     text_input("CNT-XXXX-XXXX-XXXX-XXXX-XXXX", &state.invite_code_input)
                         .on_input(Message::InviteCodeChanged)
                 ),
@@ -1662,7 +1732,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                     text_input("Work laptop", &state.device_name_input)
                         .on_input(Message::DeviceNameChanged)
                 ),
-                text("The invite is single-use and expires after 15 minutes.")
+                text("Scan the QR shown on an existing device, or enter its single-use code. Invites expire after 15 minutes.")
                     .size(11)
                     .style(text::secondary)
             ]
@@ -1743,10 +1813,18 @@ fn account_modal(state: &State) -> Element<'_, Message> {
 
 fn add_device_modal(state: &State) -> Element<'_, Message> {
     if let Some(code) = &state.current_invite {
+        let qr: Element<'_, Message> = match invite_qr(code) {
+            Some(handle) => container(svg(handle).width(196).height(196))
+                .padding(12)
+                .style(qr_style)
+                .into(),
+            None => empty("Could not render the QR code."),
+        };
         column![
             text("Use this code on the new device. It expires in 15 minutes.")
                 .size(12)
                 .style(text::secondary),
+            container(qr).width(Length::Fill).center_x(Length::Fill),
             container(text(code).font(iced::Font::MONOSPACE).size(16))
                 .width(Length::Fill)
                 .padding(18)
@@ -1760,7 +1838,7 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
         .into()
     } else {
         column![
-            text("Create a short-lived code, then enter it in Centeral on the new device.")
+            text("Create a short-lived pairing QR and code, then open ‘Connect to an existing device’ on the new device.")
                 .size(12)
                 .style(text::secondary),
             text("Each linked device receives an independent identity and can be revoked without rotating the account key.")
@@ -1770,6 +1848,16 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
         .spacing(10)
         .into()
     }
+}
+
+fn invite_qr(code: &str) -> Option<svg::Handle> {
+    let payload = format!("centeral://device/{code}");
+    let code = qrcode::QrCode::new(payload.as_bytes()).ok()?;
+    let image = code
+        .render::<qrcode::render::svg::Color<'_>>()
+        .min_dimensions(320, 320)
+        .build();
+    Some(svg::Handle::from_memory(image.into_bytes()))
 }
 
 fn split_layout<'a>(
@@ -1932,13 +2020,17 @@ fn access_row(
         ]
         .spacing(2)
         .width(Length::Fill),
-        button(if allowed { "Allowed" } else { "Blocked" })
-            .style(if allowed {
-                button::secondary
-            } else {
-                button::text
-            })
-            .on_press(message)
+        button(if allowed {
+            "Revoke access"
+        } else {
+            "Grant access"
+        })
+        .style(if allowed {
+            button::text
+        } else {
+            button::secondary
+        })
+        .on_press(message)
     ]
     .padding([10, 0])
     .align_y(alignment::Vertical::Center)
@@ -2075,9 +2167,9 @@ fn modal_style(theme: &Theme) -> container::Style {
     }
 }
 
-fn modal_overlay_style(_: &Theme) -> container::Style {
+fn modal_overlay_style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Color::BLACK.scale_alpha(0.52).into()),
+        background: Some(theme.palette().text.scale_alpha(0.38).into()),
         ..Default::default()
     }
 }
@@ -2085,20 +2177,28 @@ fn modal_overlay_style(_: &Theme) -> container::Style {
 fn toast_style(theme: &Theme, success: bool) -> container::Style {
     let palette = theme.extended_palette();
     container::Style {
-        background: Some(palette.background.weak.color.into()),
+        background: None,
         border: Border {
-            radius: 7.into(),
+            radius: 0.into(),
+            width: if success { 0.0 } else { 1.0 },
+            color: palette.danger.base.color,
+        },
+        ..Default::default()
+    }
+}
+
+fn qr_style(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Color::WHITE.into()),
+        border: Border {
+            radius: 8.into(),
             width: 1.0,
-            color: if success {
-                palette.success.base.color
-            } else {
-                palette.danger.base.color
-            },
+            color: Color::BLACK.scale_alpha(0.15),
         },
         shadow: Shadow {
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 18.0,
-            color: Color::BLACK.scale_alpha(0.20),
+            offset: Vector::new(0.0, 5.0),
+            blur_radius: 16.0,
+            color: Color::BLACK.scale_alpha(0.14),
         },
         ..Default::default()
     }
@@ -2121,6 +2221,15 @@ fn kind_name(kind: ResourceKind) -> &'static str {
         ResourceKind::AppendOnlyLog => "Append-only log",
         ResourceKind::Hyperdrive => "Hyperdrive",
         ResourceKind::BlobStore => "Blob store",
+    }
+}
+
+fn resource_kind_initial(kind: ResourceKind) -> &'static str {
+    match kind {
+        ResourceKind::KeyValue => "KV",
+        ResourceKind::AppendOnlyLog => "LOG",
+        ResourceKind::Hyperdrive => "HD",
+        ResourceKind::BlobStore => "B",
     }
 }
 
@@ -2201,7 +2310,7 @@ fn system_preference_stream() -> impl futures::Stream<Item = Message> {
         let accent = preferences
             .accent_color
             .0
-            .map_or(Color::from_rgb8(88, 101, 242), |color| {
+            .map_or(Theme::Dark.palette().primary, |color| {
                 Color::from_rgba(color.red as f32, color.green as f32, color.blue as f32, 1.0)
             });
         Message::SystemAppearance(SystemAppearance {
@@ -2226,10 +2335,6 @@ fn accessible_accent(color: Color, dark: bool) -> Color {
     }
 }
 
-fn success_color(theme: Theme) -> Color {
-    theme.extended_palette().success.base.color
-}
-
 pub fn theme(state: &State) -> Theme {
     let dark = match state.theme_mode {
         ThemeMode::System => state.system_dark,
@@ -2237,31 +2342,18 @@ pub fn theme(state: &State) -> Theme {
         ThemeMode::Dark => true,
     };
     let accent = accessible_accent(state.accent, dark);
-    if dark {
-        Theme::custom(
-            "Centeral Dark",
-            Palette {
-                background: Color::from_rgb8(9, 13, 15),
-                text: Color::from_rgb8(237, 247, 245),
-                primary: accent,
-                success: Color::from_rgb8(131, 225, 142),
-                warning: Color::from_rgb8(244, 191, 112),
-                danger: Color::from_rgb8(255, 141, 134),
-            },
-        )
+    let base = if dark {
+        Theme::Dark.palette()
     } else {
-        Theme::custom(
-            "Centeral Light",
-            Palette {
-                background: Color::from_rgb8(245, 248, 246),
-                text: Color::from_rgb8(21, 34, 32),
-                primary: accent,
-                success: Color::from_rgb8(50, 125, 63),
-                warning: Color::from_rgb8(160, 99, 14),
-                danger: Color::from_rgb8(189, 62, 56),
-            },
-        )
-    }
+        Theme::Light.palette()
+    };
+    Theme::custom(
+        if dark { "System Dark" } else { "System Light" },
+        Palette {
+            primary: accent,
+            ..base
+        },
+    )
 }
 
 pub fn subscription(state: &State) -> Subscription<Message> {

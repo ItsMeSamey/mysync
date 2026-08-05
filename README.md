@@ -1,10 +1,28 @@
 # Centeral
 
+## Debug builds
+
+Use the same build entry point for every supported target:
+
+```bash
+python3 build-debug.py linux
+python3 build-debug.py windows
+python3 build-debug.py android
+```
+
+On Windows, `py -3 build-debug.py windows` works with the standard Python
+launcher.
+
+Desktop builds accept `--arch x86_64` or `--arch aarch64`. The Android debug
+APK contains ARM64 and x86_64 native libraries. The script checks Rust targets,
+cross-linkers, Java, the Android SDK, and `cargo-ndk` before building.
+
 Centeral is a cross-platform management app plus a reusable Rust provider crate
 for identity, P2P discovery, synchronized application data, sharing policy, and
 encrypted service tunnels.
 
-The desktop app is an Iced 0.14 application. Local calendar, contact, photo,
+The desktop app is an Iced 0.14 application; Android uses Jetpack Compose over
+a thin Rust JNI bridge. Local calendar, contact, photo,
 file, or database apps use [`centeral-sdk`](crates/centeral-sdk); it discovers
 the running desktop app and sends operations over authenticated local IPC.
 Protocol/storage primitives live in [`centeral-core`](crates/centeral-core).
@@ -20,6 +38,8 @@ Protocol/storage primitives live in [`centeral-core`](crates/centeral-core).
 - Genuine Hypercore 10-compatible binary logs on disk or in memory.
 - A deterministic, tombstone-aware LWW key/value model suitable for application
   data and configuration.
+- Group, device, KV, append-log, and Hyperdrive mutation replication with
+  reconnect snapshots, deduplication, and role enforcement.
 - Account connections, mutual-connect policy, and groups with Admin, Member,
   and Spectator roles.
 - Multi-device accounts with device discovery for apps, single-use linking
@@ -27,7 +47,8 @@ Protocol/storage primitives live in [`centeral-core`](crates/centeral-core).
 - A dedicated [`hyperdrive-rs`](https://github.com/SmallThingz/hyperdrive) crate implementing the
   Hyperbee metadata and Hyperblobs content-core filesystem layout.
 - Authorized bidirectional TCP tunnels and framed UDP datagram relays.
-- Durable desktop and IPC registries, real Hypercore creation, peer events,
+- Encrypted desktop registries, retained storage actors, real Hypercore reads
+  and writes, push peer events,
   group membership, and tunnel service registration.
 - Opaque application IDs and application-scoped resource IDs. IDs are database
   keys rather than parsed namespaces and are hashed before filesystem use.
@@ -35,6 +56,8 @@ Protocol/storage primitives live in [`centeral-core`](crates/centeral-core).
   stream/datagram-session, TCP/UDP tunnel, event, and native notification APIs.
 - A responsive native Iced management interface using the operating system's
   accent color and light/dark appearance on Linux, macOS, and Windows.
+- A Material You Android client that follows system color/appearance, scans and
+  renders device-invite QR codes, and uses the same provider protocol as desktop.
 
 ## App integration
 
@@ -83,3 +106,5 @@ rtk cargo run
 ```
 
 The CI matrix checks Linux, macOS, and Windows.
+
+Android build requirements and commands are in [docs/android.md](docs/android.md).

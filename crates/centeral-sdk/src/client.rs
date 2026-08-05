@@ -1,10 +1,10 @@
 use crate::framing::{read_json, write_json};
 use crate::protocol::{
     AccountRecord, AppRecord, AppRegistration, ConnectionPolicy, ConnectionRequestRecord,
-    DeviceInvite, DeviceRecord, EventRecord, GroupRecord, GroupRole, NotificationRequest, Request,
-    ResourceKind, ResourceRecord, ResourceRegistration, Response, SessionRecord, SessionTransport,
-    Target, TunnelRecord, TunnelRegistration, TunnelTransport, validate_app_id, validate_protocol,
-    validate_resource_id,
+    DeviceInvite, DeviceRecord, EventRecord, FileEntry, GroupRecord, GroupRole,
+    NotificationRequest, Request, ResourceKind, ResourceRecord, ResourceRegistration, Response,
+    SessionRecord, SessionTransport, Target, TunnelRecord, TunnelRegistration, TunnelTransport,
+    validate_app_id, validate_protocol, validate_resource_id,
 };
 use crate::{Endpoint, Error, Result, default_endpoint_path};
 use std::collections::BTreeMap;
@@ -150,7 +150,7 @@ impl Client {
     }
 
     pub async fn set_connection_policy(&self, policy: ConnectionPolicy) -> Result<()> {
-        self.expect_applied(Request::SetConnectionPolicy(policy))
+        self.expect_applied(Request::SetConnectionPolicy { policy })
             .await
     }
 
@@ -237,6 +237,19 @@ impl Client {
             Response::Device(device) => Ok(device),
             response => unexpected(response),
         }
+    }
+
+    /// Accepts or rejects a device that redeemed a pairing invite.
+    pub async fn respond_to_device_pairing(
+        &self,
+        request_id: &str,
+        accept: bool,
+    ) -> Result<()> {
+        self.expect_applied(Request::RespondToDevicePairing {
+            request_id: request_id.into(),
+            accept,
+        })
+        .await
     }
 
     pub async fn rename_device(&self, device_id: &str, name: impl Into<String>) -> Result<()> {
@@ -410,6 +423,20 @@ impl Client {
         }
     }
 
+    /// Enumerates files without transferring their contents.
+    pub async fn file_list(&self, resource_id: &str, prefix: &str) -> Result<Vec<FileEntry>> {
+        match self
+            .request(Request::FileList {
+                resource_id: resource_id.into(),
+                prefix: prefix.into(),
+            })
+            .await?
+        {
+            Response::Files(files) => Ok(files),
+            response => unexpected(response),
+        }
+    }
+
     pub async fn file_delete(&self, resource_id: &str, path: &str) -> Result<()> {
         self.expect_applied(Request::FileDelete {
             resource_id: resource_id.into(),
@@ -565,6 +592,32 @@ impl Client {
             Response::Session(session) => Ok(session),
             response => unexpected(response),
         }
+    }
+
+    /// Opens a single-use loopback TCP port backed by a remote Centeral
+    /// tunnel. This lets unmodified clients such as OpenSSH use Centeral.
+    pub async fn open_local_tcp_forward(
+        &self,
+        target: Target,
+        tunnel_id: &str,
+    ) -> Result<crate::protocol::LocalForwardRecord> {
+        match self
+            .request(Request::OpenLocalTcpForward {
+                target,
+                tunnel_id: tunnel_id.into(),
+            })
+            .await?
+        {
+            Response::LocalForward(forward) => Ok(forward),
+            response => unexpected(response),
+        }
+    }
+
+    pub async fn close_local_forward(&self, forward_id: &str) -> Result<()> {
+        self.expect_applied(Request::CloseLocalForward {
+            forward_id: forward_id.into(),
+        })
+        .await
     }
 
     pub async fn poll_events(&self, after_sequence: u64, limit: u32) -> Result<Vec<EventRecord>> {

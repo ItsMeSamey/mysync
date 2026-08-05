@@ -1,5 +1,6 @@
 //! Account rendezvous and encrypted peeroxide transport.
 
+use blake2::{Blake2b512, Digest};
 use peeroxide::{JoinOpts, SwarmConfig, SwarmConnection, SwarmHandle, discovery_key, spawn};
 use std::collections::HashMap;
 use std::fmt;
@@ -13,11 +14,13 @@ type ConnectionRegistry = Arc<Mutex<HashMap<[u8; 32], mpsc::Sender<Vec<u8>>>>>;
 #[derive(Debug)]
 pub enum NetworkEvent {
     Connected { peer: [u8; 32] },
+    Disconnected { peer: [u8; 32] },
     Frame { peer: [u8; 32], bytes: Vec<u8> },
 }
 
 /// Running account-scoped Hyperswarm and its retained encrypted streams.
 pub struct Swarm {
+    local_public_key: [u8; 32],
     handle: SwarmHandle,
     connections: ConnectionRegistry,
     incoming: AsyncMutex<mpsc::Receiver<NetworkEvent>>,
@@ -42,6 +45,10 @@ impl Swarm {
             .unwrap_or_default()
     }
 
+    pub fn local_public_key(&self) -> [u8; 32] {
+        self.local_public_key
+    }
+
     /// Looks up an account through its private internal rendezvous key.
     pub async fn connect_account(&self, public_key: [u8; 32]) -> Result<(), String> {
         let mut options = JoinOpts::default();
@@ -51,6 +58,31 @@ impl Swarm {
             .join(account_discovery_key(&public_key), options)
             .await
             .map_err(|error| format!("connect account: {error}"))
+    }
+
+    /// Announces a short-lived device-pairing rendezvous. The code itself is
+    /// the capability; the account seed is still transferred only through the
+    /// retained encrypted peer stream after the provider validates it.
+    pub async fn announce_pairing_code(&self, code: &str) -> Result<(), String> {
+        let mut options = JoinOpts::default();
+        options.server = true;
+        options.client = false;
+        self.handle
+            .join(pairing_discovery_key(code), options)
+            .await
+            .map_err(|error| format!("announce pairing code: {error}"))
+    }
+
+    /// Connects with only the human-readable pairing code. This avoids
+    /// requiring users to paste the QR payload's account metadata.
+    pub async fn connect_pairing_code(&self, code: &str) -> Result<(), String> {
+        let mut options = JoinOpts::default();
+        options.server = false;
+        options.client = true;
+        self.handle
+            .join(pairing_discovery_key(code), options)
+            .await
+            .map_err(|error| format!("connect pairing code: {error}"))
     }
 
     pub async fn send(&self, peer: [u8; 32], bytes: Vec<u8>) -> Result<(), String> {
@@ -67,6 +99,14 @@ impl Swarm {
             .map_err(|_| "peer connection closed".to_string())
     }
 
+    /// Closes the retained encrypted stream to a peer immediately.
+    pub fn disconnect(&self, peer: [u8; 32]) -> bool {
+        self.connections
+            .lock()
+            .map(|mut connections| connections.remove(&peer).is_some())
+            .unwrap_or(false)
+    }
+
     pub async fn receive(&self) -> Option<NetworkEvent> {
         self.incoming.lock().await.recv().await
     }
@@ -81,7 +121,16 @@ impl Drop for Swarm {
 
 /// Starts one device on the account rendezvous key.
 pub async fn start(keypair: peeroxide::KeyPair) -> Result<Arc<Swarm>, String> {
-    let public_key = keypair.public_key;
+    let account_public_key = keypair.public_key;
+    start_for_account(keypair, account_public_key).await
+}
+
+/// Starts a device-specific transport identity on an account's rendezvous key.
+pub async fn start_for_account(
+    keypair: peeroxide::KeyPair,
+    account_public_key: [u8; 32],
+) -> Result<Arc<Swarm>, String> {
+    let local_public_key = keypair.public_key;
     let mut config = SwarmConfig::with_public_bootstrap();
     config.key_pair = Some(keypair);
     let (swarm_task, handle, mut connection_rx) = spawn(config)
@@ -92,7 +141,7 @@ pub async fn start(keypair: peeroxide::KeyPair) -> Result<Arc<Swarm>, String> {
     options.server = true;
     options.client = false;
     handle
-        .join(account_discovery_key(&public_key), options)
+        .join(account_discovery_key(&account_public_key), options)
         .await
         .map_err(|error| format!("announce account: {error}"))?;
 
@@ -106,6 +155,7 @@ pub async fn start(keypair: peeroxide::KeyPair) -> Result<Arc<Swarm>, String> {
     });
 
     Ok(Arc::new(Swarm {
+        local_public_key,
         handle,
         connections,
         incoming: AsyncMutex::new(incoming_rx),
@@ -151,6 +201,7 @@ fn spawn_connection(
         if let Ok(mut registry) = connections.lock() {
             registry.remove(&peer);
         }
+        let _ = incoming.send(NetworkEvent::Disconnected { peer }).await;
     });
 }
 
@@ -158,9 +209,30 @@ fn account_discovery_key(public_key: &[u8; 32]) -> [u8; 32] {
     discovery_key(public_key)
 }
 
+fn pairing_discovery_key(code: &str) -> [u8; 32] {
+    let mut hash = Blake2b512::new();
+    hash.update(b"centeral device pairing rendezvous");
+    hash.update(code.trim().to_ascii_uppercase().as_bytes());
+    let mut key = [0_u8; 32];
+    key.copy_from_slice(&hash.finalize()[..32]);
+    discovery_key(&key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_codes_are_case_and_whitespace_insensitive() {
+        assert_eq!(
+            pairing_discovery_key("cnt-abcd-1234"),
+            pairing_discovery_key("  CNT-ABCD-1234  ")
+        );
+        assert_ne!(
+            pairing_discovery_key("CNT-ABCD-1234"),
+            pairing_discovery_key("CNT-ABCD-1235")
+        );
+    }
 
     #[test]
     fn account_rendezvous_is_stable_and_identity_specific() {
@@ -172,5 +244,45 @@ mod tests {
             account_discovery_key(&[1; 32]),
             account_discovery_key(&[2; 32])
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires access to the public HyperDHT bootstrap nodes"]
+    async fn two_peeroxide_instances_exchange_encrypted_frames() {
+        let first_key = peeroxide::KeyPair::from_seed([41; 32]);
+        let first_public = first_key.public_key;
+        let second_key = peeroxide::KeyPair::from_seed([42; 32]);
+        let second_public = second_key.public_key;
+        let first = start(first_key).await.unwrap();
+        let second = start(second_key).await.unwrap();
+        second.connect_account(first_public).await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let Some(NetworkEvent::Connected { peer }) = second.receive().await
+                    && peer == first_public
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        second
+            .send(first_public, b"encrypted ping".to_vec())
+            .await
+            .unwrap();
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let Some(NetworkEvent::Frame { peer, bytes }) = first.receive().await
+                    && peer == second_public
+                {
+                    break bytes;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(bytes, b"encrypted ping");
     }
 }

@@ -55,6 +55,15 @@ pub struct ResourceRecord {
     pub metadata: BTreeMap<String, String>,
 }
 
+/// A content-addressed file visible in a Hyperdrive or blob resource.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub path: String,
+    pub size: u64,
+    /// Lowercase hexadecimal SHA-256 digest of the file bytes.
+    pub content_hash: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionPolicy {
@@ -102,6 +111,16 @@ pub struct DeviceInvite {
     /// Account to contact when redeeming this invite on another device.
     pub account_public_key: String,
     pub code: String,
+    pub expires_at: u64,
+}
+
+/// A device waiting for explicit approval from an existing account device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePairingRequestRecord {
+    pub id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub requested_at: u64,
     pub expires_at: u64,
 }
 
@@ -242,6 +261,18 @@ pub struct TunnelRecord {
     pub allowed: Vec<Target>,
 }
 
+/// A single-use TCP listener on the local loopback interface. The first local
+/// client is relayed to a remote Centeral tunnel and the listener then closes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalForwardRecord {
+    pub id: String,
+    pub session_id: String,
+    pub target: Target,
+    pub tunnel_id: String,
+    pub host: String,
+    pub port: u16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationUrgency {
@@ -307,7 +338,9 @@ pub enum Request {
     ListResources,
 
     GetConnectionPolicy,
-    SetConnectionPolicy(ConnectionPolicy),
+    SetConnectionPolicy {
+        policy: ConnectionPolicy,
+    },
     ListPeople,
     ListConnectionRequests,
     Connect {
@@ -330,6 +363,10 @@ pub enum Request {
         code: String,
         device_name: String,
         platform: String,
+    },
+    RespondToDevicePairing {
+        request_id: String,
+        accept: bool,
     },
     RenameDevice {
         device_id: String,
@@ -400,6 +437,11 @@ pub enum Request {
         resource_id: ResourceId,
         path: String,
     },
+    FileList {
+        resource_id: ResourceId,
+        /// Empty lists the entire resource; otherwise only this path prefix.
+        prefix: String,
+    },
     FileDelete {
         resource_id: ResourceId,
         path: String,
@@ -449,6 +491,13 @@ pub enum Request {
         tunnel_id: String,
         transport: TunnelTransport,
     },
+    OpenLocalTcpForward {
+        target: Target,
+        tunnel_id: String,
+    },
+    CloseLocalForward {
+        forward_id: String,
+    },
 
     PollEvents {
         after_sequence: u64,
@@ -483,9 +532,11 @@ pub enum Response {
     Groups(Vec<GroupRecord>),
     Session(SessionRecord),
     Tunnel(TunnelRecord),
+    LocalForward(LocalForwardRecord),
     Tunnels(Vec<TunnelRecord>),
     Events(Vec<EventRecord>),
     Value(Option<Vec<u8>>),
+    Files(Vec<FileEntry>),
     Blocks(Vec<Vec<u8>>),
     Applied,
     Error {

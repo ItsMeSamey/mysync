@@ -4,7 +4,7 @@ use centeral_sdk::protocol::{
     ConnectionPolicy, ConnectionStatus, DeviceRecord, GroupRecord, GroupRole, ResourceKind, Target,
     TunnelTransport,
 };
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use iced::widget::{
     Space, button, column, container, mouse_area, opaque, responsive, row, rule, scrollable, stack,
     svg, text, text_input,
@@ -63,6 +63,7 @@ pub struct State {
     pub screen: Screen,
     pub public_key: String,
     pub base_path: std::path::PathBuf,
+    pub data_root: std::path::PathBuf,
     pub ipc_port: Option<u16>,
     pub service_runtime: Option<service::ServiceRuntime>,
     pub swarm: Option<Arc<net::Swarm>>,
@@ -153,13 +154,14 @@ pub enum Message {
     CloseTunnel(String, String),
     RevokeDevice(String),
     RespondConnection(String, bool),
+    RespondDevicePairing(String, bool),
     Logout,
     LoggedOut(Result<(), String>),
     AsyncFinished(Result<String, String>),
 }
 
 pub fn boot() -> (State, Task<Message>) {
-    let base_path = directories::BaseDirs::new()
+    let data_root = directories::BaseDirs::new()
         .map(|dirs| dirs.data_dir().join("centeral"))
         .unwrap_or_else(|| std::path::PathBuf::from("./data"));
     let (screen, public_key, keypair) = match account::load_keypair() {
@@ -170,11 +172,13 @@ pub fn boot() -> (State, Task<Message>) {
         ),
         None => (Screen::Welcome, String::new(), None),
     };
+    let base_path = account_data_path(&data_root, &public_key);
     let snapshot = service::load_ui_snapshot(&base_path);
     let state = State {
         screen,
         public_key,
         base_path: base_path.clone(),
+        data_root,
         ipc_port: None,
         service_runtime: None,
         swarm: None,
@@ -240,6 +244,8 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::AccountCreated(result) => match result {
             Ok(keypair) => {
                 state.public_key = account::public_key_hex(&keypair);
+                state.base_path = account_data_path(&state.data_root, &state.public_key);
+                state.snapshot = service::load_ui_snapshot(&state.base_path);
                 state.screen = Screen::Dashboard;
                 state.status = None;
                 Task::perform(
@@ -255,6 +261,8 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::AccountRestored(result) => match result {
             Ok(keypair) => {
                 state.public_key = account::public_key_hex(&keypair);
+                state.base_path = account_data_path(&state.data_root, &state.public_key);
+                state.snapshot = service::load_ui_snapshot(&state.base_path);
                 state.screen = Screen::Dashboard;
                 state.modal = None;
                 state.modal_error = None;
@@ -298,12 +306,11 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::Poll => {
             state.snapshot = service::load_ui_snapshot(&state.base_path);
             if let Some(swarm) = &state.swarm {
-                for key in swarm.connected_keys() {
-                    let key = hex::encode(key);
-                    if !state.peer_keys.contains(&key) {
-                        state.peer_keys.push(key);
-                    }
-                }
+                state.peer_keys = swarm
+                    .connected_keys()
+                    .into_iter()
+                    .map(hex::encode)
+                    .collect();
             }
             normalize_selections(state);
             Task::none()
@@ -488,6 +495,10 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             respond_connection(request_id, accept),
             Message::AsyncFinished,
         ),
+        Message::RespondDevicePairing(request_id, accept) => Task::perform(
+            respond_device_pairing(request_id, accept),
+            Message::AsyncFinished,
+        ),
         Message::Logout => Task::perform(async { account::logout() }, Message::LoggedOut),
         Message::LoggedOut(result) => match result {
             Ok(()) => {
@@ -498,6 +509,8 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.ipc_port = None;
                 state.peer_keys.clear();
                 state.public_key.clear();
+                state.base_path = account_data_path(&state.data_root, "");
+                state.snapshot = service::load_ui_snapshot(&state.base_path);
                 state.screen = Screen::Welcome;
                 state.status = None;
                 Task::none()
@@ -536,6 +549,15 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             Task::none()
         }
     }
+}
+
+fn account_data_path(root: &std::path::Path, public_key: &str) -> std::path::PathBuf {
+    let account = if public_key.is_empty() {
+        "signed-out"
+    } else {
+        public_key
+    };
+    root.join("accounts").join(account)
 }
 
 enum InputField {
@@ -686,12 +708,18 @@ async fn expose_tunnel(
 }
 
 async fn create_device_invite() -> Result<String, String> {
-    management_client()
+    let invite = management_client()
         .await?
         .create_device_invite(std::time::Duration::from_secs(15 * 60))
         .await
-        .map(|invite| invite.code)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    serde_json::to_string(&serde_json::json!({
+        "type": "centeral_device_invite",
+        "account_public_key": invite.account_public_key,
+        "code": invite.code,
+        "expires_at": invite.expires_at,
+    }))
+    .map_err(|error| error.to_string())
 }
 
 async fn join_device(code: String, name: String) -> Result<String, String> {
@@ -840,6 +868,20 @@ async fn respond_connection(request_id: String, accept: bool) -> Result<String, 
         "Connection accepted"
     } else {
         "Request declined"
+    }
+    .into())
+}
+
+async fn respond_device_pairing(request_id: String, accept: bool) -> Result<String, String> {
+    management_client()
+        .await?
+        .respond_to_device_pairing(&request_id, accept)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(if accept {
+        "Device approved"
+    } else {
+        "Device request declined"
     }
     .into())
 }
@@ -1692,7 +1734,7 @@ fn tunnel_detail<'a>(
             ("Access grants", tunnel.allowed.len().to_string())
         ),
         container(
-            text(format!("Tunnel ID  {}", tunnel.id))
+            text(format!("Tunnel ID  {}", wrapped_key(&tunnel.id)))
                 .font(iced::Font::MONOSPACE)
                 .size(12)
         )
@@ -1718,7 +1760,7 @@ fn view_account(state: &State, compact: bool) -> Element<'_, Message> {
         section_label("Public ID"),
         container(
             row![
-                text(&state.snapshot.local_public_key)
+                text(wrapped_key(&state.snapshot.local_public_key))
                     .font(iced::Font::MONOSPACE)
                     .size(11)
                     .width(Length::Fill),
@@ -1791,15 +1833,11 @@ fn view_account(state: &State, compact: bool) -> Element<'_, Message> {
         devices = devices.push(empty("No linked devices."));
     }
     let requests = connection_requests_view(state);
-    let right = if policy == ConnectionPolicy::Open {
-        column![
-            requests,
-            container(devices).padding(16).style(elevated_surface_style)
-        ]
-        .spacing(16)
-    } else {
-        column![container(devices).padding(16).style(elevated_surface_style)]
-    };
+    let right = column![
+        requests,
+        container(devices).padding(16).style(elevated_surface_style)
+    ]
+    .spacing(16);
     if compact {
         column![
             container(account).padding(16).style(elevated_surface_style),
@@ -1828,12 +1866,13 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
             section_label("Connection requests"),
             Space::new().width(Length::Fill),
             text(
-                state
+                (state
                     .snapshot
                     .connection_requests
                     .iter()
                     .filter(|request| request.incoming)
                     .count()
+                    + state.snapshot.device_pairing_requests.len())
                     .to_string()
             )
             .size(11)
@@ -1845,6 +1884,35 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
     ]
     .spacing(8);
     let mut visible = 0;
+    for request in state.snapshot.device_pairing_requests.iter().filter(|request| {
+        query.is_empty()
+            || request.device_name.to_lowercase().contains(&query)
+            || request.platform.to_lowercase().contains(&query)
+    }) {
+        visible += 1;
+        requests = requests.push(
+            row![
+                circle_label(initials(&request.device_name), 32.0),
+                column![
+                    text(&request.device_name).size(13),
+                    text(format!("{} · New device", request.platform))
+                        .size(11)
+                        .style(text::secondary),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                button("Decline")
+                    .style(button::text)
+                    .on_press(Message::RespondDevicePairing(request.id.clone(), false)),
+                button("Approve")
+                    .style(button::primary)
+                    .on_press(Message::RespondDevicePairing(request.id.clone(), true)),
+            ]
+            .spacing(8)
+            .padding([8, 0])
+            .align_y(alignment::Vertical::Center),
+        );
+    }
     for request in state
         .snapshot
         .connection_requests
@@ -2123,7 +2191,7 @@ fn export_secret_modal(state: &State) -> Element<'_, Message> {
     if let Some(secret) = &state.exported_secret {
         column![
             container(
-                text(secret)
+                text(wrapped_key(secret))
                     .font(iced::Font::MONOSPACE)
                     .size(12)
                     .width(Length::Fill)
@@ -2145,8 +2213,8 @@ fn export_secret_modal(state: &State) -> Element<'_, Message> {
 }
 
 fn add_device_modal(state: &State) -> Element<'_, Message> {
-    if let Some(code) = &state.current_invite {
-        let qr: Element<'_, Message> = match invite_qr(code) {
+    if let Some(payload) = &state.current_invite {
+        let qr: Element<'_, Message> = match invite_qr(payload) {
             Some(handle) => container(svg(handle).width(196).height(196))
                 .padding(12)
                 .style(qr_style)
@@ -2155,11 +2223,15 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
         };
         column![
             container(qr).width(Length::Fill).center_x(Length::Fill),
-            container(text(code).font(iced::Font::MONOSPACE).size(16))
-                .width(Length::Fill)
-                .padding(18)
-                .center_x(Length::Fill)
-                .style(surface_style),
+            container(
+                text(invite_display_code(payload))
+                    .font(iced::Font::MONOSPACE)
+                    .size(16)
+            )
+            .width(Length::Fill)
+            .padding(18)
+            .center_x(Length::Fill)
+            .style(surface_style),
             text("Single use · expires in 15 minutes")
                 .size(11)
                 .style(text::secondary)
@@ -2177,14 +2249,20 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
     }
 }
 
-fn invite_qr(code: &str) -> Option<svg::Handle> {
-    let payload = format!("centeral://device/{code}");
+fn invite_qr(payload: &str) -> Option<svg::Handle> {
     let code = qrcode::QrCode::new(payload.as_bytes()).ok()?;
     let image = code
         .render::<qrcode::render::svg::Color<'_>>()
         .min_dimensions(320, 320)
         .build();
     Some(svg::Handle::from_memory(image.into_bytes()))
+}
+
+fn invite_display_code(payload: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(payload)
+        .ok()
+        .and_then(|value| value.get("code")?.as_str().map(str::to_owned))
+        .unwrap_or_else(|| payload.to_string())
 }
 
 fn split_layout<'a>(
@@ -2802,6 +2880,29 @@ fn system_preference_stream() -> impl futures::Stream<Item = Message> {
     })
 }
 
+fn provider_event_stream() -> impl futures::Stream<Item = Message> {
+    iced::stream::channel(8, async |mut output| {
+        loop {
+            let Ok(client) = management_client().await else {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            };
+            let mut sequence = 0;
+            while let Ok(events) = client
+                .wait_events(sequence, 256, std::time::Duration::from_secs(30))
+                .await
+            {
+                if let Some(last) = events.last() {
+                    sequence = last.sequence;
+                    if output.send(Message::Poll).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}
+
 pub fn theme(state: &State) -> Theme {
     let dark = match state.theme_mode {
         ThemeMode::System => state.system_dark,
@@ -2823,8 +2924,8 @@ pub fn theme(state: &State) -> Theme {
 }
 
 pub fn subscription(state: &State) -> Subscription<Message> {
-    let polling = if state.ipc_port.is_some() || state.swarm.is_some() {
-        iced::time::every(std::time::Duration::from_millis(750)).map(|_| Message::Poll)
+    let provider_events = if state.ipc_port.is_some() || state.swarm.is_some() {
+        Subscription::run(provider_event_stream)
     } else {
         Subscription::none()
     };
@@ -2835,11 +2936,26 @@ pub fn subscription(state: &State) -> Subscription<Message> {
     } else {
         Subscription::none()
     };
+    let live_refresh = if matches!(state.screen, Screen::Dashboard) {
+        iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Poll)
+    } else {
+        Subscription::none()
+    };
     Subscription::batch([
-        polling,
+        provider_events,
+        live_refresh,
         animation,
         Subscription::run(system_preference_stream),
     ])
+}
+
+fn wrapped_key(value: &str) -> String {
+    value
+        .as_bytes()
+        .chunks(8)
+        .map(|chunk| String::from_utf8_lossy(chunk))
+        .collect::<Vec<_>>()
+        .join("\u{2009}")
 }
 
 #[cfg(test)]

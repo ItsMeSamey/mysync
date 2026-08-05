@@ -51,6 +51,10 @@ centeral
 # }
 ```
 
+Hyperdrive and blob resources expose `file_put`, `file_get`, `file_delete`, and
+`file_list`. Listing returns path, size, and SHA-256 digest without transferring
+file contents, allowing sync applications to reconcile directories efficiently.
+
 ## Sharing
 
 Applications can inspect the account's connected people and groups. A resource
@@ -160,3 +164,8 @@ loop {
 
 `Client::notify` sends a real native desktop notification through Centeral.
 On Linux/BSD, macOS, and Windows this is backed by `notify-rust`.
+
+On Android, installed applications send the same serialized alpha requests to
+`content://com.smallthingz.centeral.ipc`. The caller must declare
+`com.smallthingz.centeral.permission.USE_PROVIDER`; Android then binds the app
+ID to the calling package so applications cannot impersonate another namespace.

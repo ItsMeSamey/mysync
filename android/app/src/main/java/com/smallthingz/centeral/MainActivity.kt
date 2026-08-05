@@ -1,10 +1,14 @@
 package com.smallthingz.centeral
 
-import android.app.Activity
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -21,28 +25,21 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.weight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ContentCopy
-import androidx.compose.material.icons.outlined.Key
-import androidx.compose.material.icons.outlined.Logout
-import androidx.compose.material.icons.outlined.QrCodeScanner
-import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -57,6 +54,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.Alignment
@@ -68,9 +66,8 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.google.android.gms.codescanner.GmsBarcodeScannerOptions
-import com.google.android.gms.codescanner.GmsBarcodeScanning
-import com.google.mlkit.vision.barcode.common.Barcode
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
@@ -80,10 +77,8 @@ import org.json.JSONObject
 
 private const val PROVIDER_APP_ID = "com.smallthingz.centeral.android"
 
-private fun providerRequest(request: JSONObject): JSONObject =
-    JSONObject(RustBridge.nativeRequest(PROVIDER_APP_ID, request.toString()))
-
 private data class Identity(val authenticated: Boolean, val publicId: String = "")
+private enum class ThemeMode { System, Light, Dark }
 
 private fun parseIdentity(json: String): Identity {
     val objectValue = JSONObject(json)
@@ -96,32 +91,64 @@ private fun parseIdentity(json: String): Identity {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { CenteralTheme { CenteralApp(filesDir.absolutePath) } }
+        RustBridge.initialize(this)
+        CenteralBackgroundService.start(this)
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                1001,
+            )
+        }
+        setContent {
+            var themeMode by rememberSaveable { mutableStateOf(ThemeMode.System) }
+            CenteralTheme(themeMode) {
+                CenteralApp(filesDir.absolutePath, themeMode, onThemeMode = { themeMode = it })
+            }
+        }
     }
 }
 
 @Composable
-private fun CenteralTheme(content: @Composable () -> Unit) {
+private fun CenteralTheme(mode: ThemeMode, content: @Composable () -> Unit) {
     val context = LocalContext.current
-    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+    val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
+    val dark = when (mode) {
+        ThemeMode.System -> systemDark
+        ThemeMode.Light -> false
+        ThemeMode.Dark -> true
+    }
     val colors = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !LocalInspectionMode.current) {
         if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
     } else if (dark) darkColorScheme() else lightColorScheme()
-    MaterialTheme(colorScheme = colors, content = content)
+    MaterialTheme(colorScheme = colors) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+            content = content,
+        )
+    }
 }
 
 @Composable
-private fun CenteralApp(filesDir: String) {
+private fun CenteralApp(filesDir: String, themeMode: ThemeMode, onThemeMode: (ThemeMode) -> Unit) {
     var identity by remember { mutableStateOf<Identity?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    var accountOperationRunning by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     fun runNative(operation: () -> String) {
         error = null
+        accountOperationRunning = true
         scope.launch {
             runCatching { withContext(Dispatchers.IO) { parseIdentity(operation()) } }
                 .onSuccess { identity = it }
                 .onFailure { error = it.message ?: "Something went wrong" }
+            accountOperationRunning = false
         }
     }
 
@@ -136,17 +163,25 @@ private fun CenteralApp(filesDir: String) {
             current == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
-            current.authenticated -> AccountScreen(
+            current.authenticated -> DashboardScreen(
                 identity = current,
                 error = error,
                 onClearError = { error = null },
                 onLogout = { runNative(RustBridge::nativeLogout) },
+                themeMode = themeMode,
+                onThemeMode = onThemeMode,
             )
             else -> OnboardingScreen(
                 error = error,
+                operationRunning = accountOperationRunning,
                 onClearError = { error = null },
                 onCreate = { runNative(RustBridge::nativeCreateAccount) },
                 onRestore = { secret -> runNative { RustBridge.nativeRestoreAccount(secret) } },
+                onJoin = { invite ->
+                    runNative {
+                        RustBridge.nativeJoinDeviceInvite(invite, Build.MODEL.orEmpty(), "Android")
+                    }
+                },
             )
         }
     }
@@ -155,41 +190,58 @@ private fun CenteralApp(filesDir: String) {
 @Composable
 private fun OnboardingScreen(
     error: String?,
+    operationRunning: Boolean,
     onClearError: () -> Unit,
     onCreate: () -> Unit,
     onRestore: (String) -> Unit,
+    onJoin: (String) -> Unit,
 ) {
     var restoreOpen by remember { mutableStateOf(false) }
     var joinOpen by remember { mutableStateOf(false) }
     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-            Icon(Icons.Outlined.Security, null, tint = MaterialTheme.colorScheme.primary)
+            Text("C", style = MaterialTheme.typography.displaySmall, color = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.height(18.dp))
             Text("Centeral", style = MaterialTheme.typography.headlineMedium)
             Text("One account. Every device.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(36.dp))
-            Button(onClick = onCreate, modifier = Modifier.fillMaxWidth()) { Text("Create account") }
+            Button(
+                onClick = onCreate,
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !operationRunning,
+            ) { Text(if (operationRunning) "Working…" else "Create account") }
             Spacer(Modifier.height(10.dp))
             OutlinedButton(onClick = { joinOpen = true }, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Outlined.QrCodeScanner, null)
-                Spacer(Modifier.width(8.dp))
                 Text("Connect to a device")
             }
             TextButton(onClick = { restoreOpen = true }) { Text("Restore with recovery key") }
             InlineError(error, onClearError)
         }
     }
-    if (restoreOpen) RecoveryDialog(onDismiss = { restoreOpen = false }, onRestore = onRestore)
-    if (joinOpen) DeviceScanDialog(onDismiss = { joinOpen = false })
+    if (restoreOpen) RecoveryDialog(
+        onDismiss = { restoreOpen = false },
+        onRestore = onRestore,
+        externalError = error,
+    )
+    if (joinOpen) DeviceScanDialog(
+        onDismiss = { joinOpen = false },
+        onJoin = onJoin,
+        externalError = error,
+        waitingForApproval = operationRunning,
+    )
 }
 
 @Composable
-private fun RecoveryDialog(onDismiss: () -> Unit, onRestore: (String) -> Unit) {
+private fun RecoveryDialog(
+    onDismiss: () -> Unit,
+    onRestore: (String) -> Unit,
+    externalError: String? = null,
+) {
     var secret by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Outlined.Key, null) },
+        icon = { Text("◆") },
         title = { Text("Restore account") },
         text = {
             Column {
@@ -197,8 +249,8 @@ private fun RecoveryDialog(onDismiss: () -> Unit, onRestore: (String) -> Unit) {
                     value = secret,
                     onValueChange = { secret = it.trim(); localError = null },
                     label = { Text("Recovery key") },
-                    isError = localError != null,
-                    supportingText = { localError?.let { Text(it) } },
+                    isError = localError != null || externalError != null,
+                    supportingText = { (localError ?: externalError)?.let { Text(it) } },
                     minLines = 2,
                 )
             }
@@ -206,7 +258,7 @@ private fun RecoveryDialog(onDismiss: () -> Unit, onRestore: (String) -> Unit) {
         confirmButton = {
             Button(onClick = {
                 if (secret.length != 64) localError = "Enter the 64-character key"
-                else { onDismiss(); onRestore(secret) }
+                else onRestore(secret)
             }) { Text("Restore") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
@@ -214,135 +266,505 @@ private fun RecoveryDialog(onDismiss: () -> Unit, onRestore: (String) -> Unit) {
 }
 
 @Composable
-private fun DeviceScanDialog(onDismiss: () -> Unit) {
-    val context = LocalContext.current
+private fun DeviceScanDialog(
+    onDismiss: () -> Unit,
+    onJoin: (String) -> Unit,
+    externalError: String? = null,
+    waitingForApproval: Boolean = false,
+) {
     var invite by remember { mutableStateOf("") }
+    var scanned by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val scanner = remember {
-        val options = GmsBarcodeScannerOptions.Builder()
-            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-            .enableAutoZoom()
-            .build()
-        GmsBarcodeScanning.getClient(context as Activity, options)
+    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (contents.isNullOrBlank()) {
+            if (result.originalIntent != null) error = "That QR code could not be read"
+        } else {
+            invite = contents
+            scanned = true
+            error = null
+        }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Outlined.QrCodeScanner, null) },
+        icon = { Text("▦") },
         title = { Text("Connect device") },
         text = {
             Column {
                 Button(
                     onClick = {
-                        scanner.startScan()
-                            .addOnSuccessListener { invite = it.rawValue.orEmpty(); error = null }
-                            .addOnFailureListener { error = it.message ?: "Could not scan code" }
+                        scanner.launch(
+                            ScanOptions()
+                                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                .setPrompt("Scan the Centeral pairing QR")
+                                .setBeepEnabled(false)
+                                .setOrientationLocked(false),
+                        )
                     },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("Scan QR code") }
+                ) { Text(if (scanned) "QR code scanned" else "Scan QR code") }
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
-                    value = invite,
-                    onValueChange = { invite = it; error = null },
-                    label = { Text("Invite code") },
-                    isError = error != null,
-                    supportingText = { error?.let { Text(it) } },
+                    value = if (scanned) "Pairing details ready" else invite,
+                    onValueChange = { invite = it; scanned = false; error = null },
+                    label = { Text("Pairing code") },
+                    placeholder = { Text("CNT-XXXX-XXXX-XXXX-XXXX-XXXX") },
+                    isError = error != null || externalError != null,
+                    supportingText = { (error ?: externalError)?.let { Text(it) } },
+                    singleLine = !scanned,
                 )
+                if (waitingForApproval) {
+                    Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text("Waiting for approval on an existing device")
+                    }
+                }
             }
         },
         confirmButton = {
-            Button(onClick = {
-                error = if (invite.isBlank()) "Scan or enter an invite" else
-                    "Approve this device from the device that created the invite"
-            }) { Text("Request access") }
+            Button(enabled = !waitingForApproval, onClick = {
+                if (invite.isBlank()) error = "Scan or enter an invite" else onJoin(invite)
+            }) { Text(if (waitingForApproval) "Waiting…" else "Request access") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
 
+private enum class MobileTab { Overview, Apps, People, Tunnels, Account }
+
+private fun checkedProviderRequest(appId: String, request: JSONObject): JSONObject {
+    val response = JSONObject(RustBridge.nativeRequest(appId, request.toString()))
+    if (response.optString("result") == "error") {
+        val detail = response.optJSONObject("data")
+        throw IllegalStateException(detail?.optString("message") ?: "Centeral rejected the request")
+    }
+    return response
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AccountScreen(
+private fun DashboardScreen(
     identity: Identity,
     error: String?,
     onClearError: () -> Unit,
     onLogout: () -> Unit,
+    themeMode: ThemeMode,
+    onThemeMode: (ThemeMode) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
+    var tab by rememberSaveable { mutableStateOf(MobileTab.Overview) }
+    var snapshot by remember { mutableStateOf<JSONObject?>(null) }
     var secretOpen by remember { mutableStateOf(false) }
     var invitePayload by remember { mutableStateOf<String?>(null) }
     var localError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+
+    suspend fun refresh() {
+        snapshot = withContext(Dispatchers.IO) { JSONObject(RustBridge.nativeSnapshot()) }
+    }
+
+    fun mutate(appId: String = PROVIDER_APP_ID, request: JSONObject) {
+        localError = null
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { checkedProviderRequest(appId, request) }
+                refresh()
+            }.onFailure { localError = it.message ?: "Request failed" }
+        }
+    }
+
+    LaunchedEffect(identity.publicId) {
+        while (true) {
+            runCatching { refresh() }.onFailure { localError = it.message ?: "Provider unavailable" }
+            kotlinx.coroutines.delay(1_000)
+        }
+    }
+
     Scaffold(
-        topBar = { TopAppBar(title = { Text("Centeral") }) },
+        topBar = {
+            TopAppBar(
+                title = { Text(if (tab == MobileTab.Overview) "Centeral" else tab.name) },
+            )
+        },
+        bottomBar = {
+            androidx.compose.material3.NavigationBar {
+                MobileTab.entries.forEach { item ->
+                    NavigationBarItem(
+                        selected = tab == item,
+                        onClick = { tab = item },
+                        icon = {
+                            Text(
+                                when (item) {
+                                    MobileTab.Overview -> "◫"
+                                    MobileTab.Apps -> "◆"
+                                    MobileTab.People -> "◎"
+                                    MobileTab.Tunnels -> "⇄"
+                                    MobileTab.Account -> "●"
+                                },
+                            )
+                        },
+                        label = { Text(item.name) },
+                    )
+                }
+            }
+        },
     ) { padding ->
-        Column(
-            Modifier.padding(padding).padding(horizontal = 20.dp).verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Text("Account", style = MaterialTheme.typography.headlineSmall)
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                shape = RoundedCornerShape(20.dp),
-                elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
-            ) {
-                Column(Modifier.padding(18.dp)) {
-                    Text("Public ID", style = MaterialTheme.typography.labelLarge)
-                    Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            identity.publicId,
-                            modifier = Modifier.weight(1f),
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 3,
-                            overflow = TextOverflow.MiddleEllipsis,
-                        )
-                        IconButton(onClick = { clipboard.setText(AnnotatedString(identity.publicId)) }) {
-                            Icon(Icons.Outlined.ContentCopy, "Copy public ID")
-                        }
+        val bodyModifier = Modifier
+            .padding(padding)
+            .padding(horizontal = 16.dp)
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+        val current = snapshot
+        if (current == null) {
+            Box(bodyModifier, contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        } else {
+            Column(bodyModifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                when (tab) {
+                    MobileTab.Overview -> OverviewPage(current)
+                    MobileTab.Apps -> AppsPage(current) { appId ->
+                        mutate(appId, JSONObject().put("operation", "unregister_app"))
                     }
-                }
-            }
-            Button(onClick = {
-                scope.launch {
-                    runCatching {
-                        withContext(Dispatchers.IO) {
-                            val response = providerRequest(JSONObject().apply {
-                                put("operation", "create_device_invite")
-                                put("expires_in_ms", 600_000)
+                    MobileTab.People -> PeoplePage(
+                        current,
+                        onRespond = { id, accept ->
+                            mutate(request = JSONObject().apply {
+                                put("operation", "respond_to_connection")
+                                put("request_id", id)
+                                put("accept", accept)
                             })
-                            val invite = response.getJSONObject("data")
-                            JSONObject().apply {
-                                put("type", "centeral_device_invite")
-                                put("account_public_key", invite.getString("account_public_key"))
-                                put("code", invite.getString("code"))
-                                put("expires_at", invite.getLong("expires_at"))
-                            }.toString()
-                        }
-                    }.onSuccess { invitePayload = it }
-                        .onFailure { localError = it.message ?: "Could not create invite" }
+                        },
+                        onDisconnect = { publicKey ->
+                            mutate(request = JSONObject().apply {
+                                put("operation", "disconnect")
+                                put("public_key", publicKey)
+                            })
+                        },
+                        onDeleteGroup = { groupId ->
+                            mutate(request = JSONObject().apply {
+                                put("operation", "delete_group")
+                                put("group_id", groupId)
+                            })
+                        },
+                    )
+                    MobileTab.Tunnels -> TunnelsPage(current) { appId, tunnelId ->
+                        mutate(appId, JSONObject().apply {
+                            put("operation", "remove_tunnel")
+                            put("tunnel_id", tunnelId)
+                        })
+                    }
+                    MobileTab.Account -> AccountPage(
+                        identity = identity,
+                        snapshot = current,
+                        themeMode = themeMode,
+                        onThemeMode = onThemeMode,
+                        onPolicy = { policy ->
+                            mutate(request = JSONObject().apply {
+                                put("operation", "set_connection_policy")
+                                put("policy", policy)
+                            })
+                        },
+                        onAddDevice = {
+                            scope.launch {
+                                runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        val response = checkedProviderRequest(
+                                            PROVIDER_APP_ID,
+                                            JSONObject().apply {
+                                                put("operation", "create_device_invite")
+                                                put("expires_in_ms", 900_000)
+                                            },
+                                        )
+                                        val invite = response.getJSONObject("data")
+                                        JSONObject().apply {
+                                            put("type", "centeral_device_invite")
+                                            put("account_public_key", invite.getString("account_public_key"))
+                                            put("code", invite.getString("code"))
+                                            put("expires_at", invite.getLong("expires_at"))
+                                        }.toString()
+                                    }
+                                }.onSuccess { invitePayload = it }
+                                    .onFailure { localError = it.message ?: "Could not create invite" }
+                            }
+                        },
+                        onRevokeDevice = { id ->
+                            mutate(request = JSONObject().apply {
+                                put("operation", "revoke_device")
+                                put("device_id", id)
+                            })
+                        },
+                        onRespond = { id, accept ->
+                            mutate(request = JSONObject().apply {
+                                put("operation", "respond_to_connection")
+                                put("request_id", id)
+                                put("accept", accept)
+                            })
+                        },
+                        onRespondDevicePairing = { id, accept ->
+                            mutate(request = JSONObject().apply {
+                                put("operation", "respond_to_device_pairing")
+                                put("request_id", id)
+                                put("accept", accept)
+                            })
+                        },
+                        onExport = { secretOpen = true },
+                        onLogout = onLogout,
+                        onCopy = { clipboard.setText(AnnotatedString(it)) },
+                    )
                 }
-            }, modifier = Modifier.fillMaxWidth()) {
-                Text("Add another device")
+                InlineError(error, onClearError)
+                InlineError(localError) { localError = null }
+                Spacer(Modifier.height(12.dp))
             }
-            OutlinedButton(onClick = { secretOpen = true }, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Outlined.Key, null)
-                Spacer(Modifier.width(8.dp))
-                Text("Export recovery key")
-            }
-            TextButton(onClick = onLogout, modifier = Modifier.align(Alignment.End)) {
-                Icon(Icons.Outlined.Logout, null)
-                Spacer(Modifier.width(8.dp))
-                Text("Log out")
-            }
-            InlineError(error, onClearError)
-            InlineError(localError) { localError = null }
-            Spacer(Modifier.height(16.dp))
         }
     }
     if (secretOpen) SecretDialog(onDismiss = { secretOpen = false })
     invitePayload?.let { payload ->
         DeviceInviteDialog(payload = payload, onDismiss = { invitePayload = null })
     }
+}
+
+private fun org.json.JSONArray.objects(): List<JSONObject> =
+    (0 until length()).mapNotNull { optJSONObject(it) }
+
+private fun JSONObject.array(name: String): List<JSONObject> =
+    optJSONArray(name)?.objects().orEmpty()
+
+private fun softKey(value: String): String = value.chunked(8).joinToString("\u200B")
+
+@Composable
+private fun SectionTitle(value: String) {
+    Text(
+        value.uppercase(),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun Metric(label: String, value: Int, modifier: Modifier = Modifier) {
+    Card(
+        modifier = modifier,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Text(value.toString(), style = MaterialTheme.typography.headlineSmall)
+            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun OverviewPage(snapshot: JSONObject) {
+    Spacer(Modifier.height(2.dp))
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Metric("Apps", snapshot.array("apps").size, Modifier.weight(1f))
+        Metric("People", snapshot.array("people").size, Modifier.weight(1f))
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Metric("Drives", snapshot.array("resources").count { it.optString("kind") == "hyperdrive" }, Modifier.weight(1f))
+        Metric("Tunnels", snapshot.array("tunnels").size, Modifier.weight(1f))
+    }
+    SectionTitle("Connection")
+    InfoCard("Provider", "Active in background")
+    InfoCard("Linked devices", snapshot.array("devices").count { !it.optBoolean("revoked") }.toString())
+    InfoCard("Pending requests", snapshot.array("connection_requests").count { it.optBoolean("incoming") }.toString())
+}
+
+@Composable
+private fun InfoCard(title: String, subtitle: String, action: (@Composable () -> Unit)? = null) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                if (subtitle.isNotBlank()) {
+                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            action?.invoke()
+        }
+    }
+}
+
+@Composable
+private fun AppsPage(snapshot: JSONObject, onDelete: (String) -> Unit) {
+    val resources = snapshot.array("resources")
+    if (snapshot.array("apps").isEmpty()) Text("Apps register themselves when they first use Centeral.")
+    snapshot.array("apps").forEach { app ->
+        val appId = app.optString("id")
+        SectionTitle(app.optString("display_name", appId))
+        InfoCard(appId, app.optJSONArray("protocols")?.length()?.let { "$it protocols" }.orEmpty()) {
+            TextButton(onClick = { onDelete(appId) }) { Text("Remove") }
+        }
+        resources.filter { it.optJSONObject("key")?.optString("app_id") == appId }.forEach { resource ->
+            val kind = resource.optString("kind").replace('_', ' ')
+            val id = resource.optJSONObject("key")?.optString("resource_id").orEmpty()
+            InfoCard(resource.optString("display_name", id), "$kind · $id")
+        }
+    }
+}
+
+@Composable
+private fun PeoplePage(
+    snapshot: JSONObject,
+    onRespond: (String, Boolean) -> Unit,
+    onDisconnect: (String) -> Unit,
+    onDeleteGroup: (String) -> Unit,
+) {
+    val requests = snapshot.array("connection_requests").filter { it.optBoolean("incoming") }
+    if (requests.isNotEmpty()) SectionTitle("Requests")
+    requests.forEach { request ->
+        InfoCard(softKey(request.optString("public_key")), request.optString("message", "Connection request")) {
+            Row {
+                TextButton(onClick = { onRespond(request.optString("id"), false) }) { Text("Decline") }
+                Button(onClick = { onRespond(request.optString("id"), true) }) { Text("Accept") }
+            }
+        }
+    }
+    SectionTitle("Groups")
+    snapshot.array("groups").forEach { group ->
+        val count = group.optJSONArray("members")?.length() ?: 0
+        InfoCard(group.optString("name"), "$count members") {
+            TextButton(onClick = { onDeleteGroup(group.optString("id")) }) { Text("Delete") }
+        }
+    }
+    SectionTitle("Connections")
+    snapshot.array("people").forEach { person ->
+        val key = person.optString("public_key")
+        InfoCard(person.optString("display_name").ifBlank { softKey(key) }, person.optString("status")) {
+            TextButton(onClick = { onDisconnect(key) }) { Text("Remove") }
+        }
+    }
+}
+
+@Composable
+private fun TunnelsPage(snapshot: JSONObject, onClose: (String, String) -> Unit) {
+    val tunnels = snapshot.array("tunnels")
+    if (tunnels.isEmpty()) Text("Apps have not exposed any services.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+    tunnels.forEach { tunnel ->
+        val allowed = tunnel.optJSONArray("allowed")?.objects().orEmpty().joinToString { target ->
+            when (target.optString("type")) {
+                "device" -> "your device"
+                "group" -> target.optString("group_id")
+                else -> target.optString("public_key").take(12)
+            }
+        }.ifBlank { "No external access" }
+        InfoCard(
+            tunnel.optString("display_name"),
+            "${tunnel.optString("transport").uppercase()} · ${tunnel.optString("host")}:${tunnel.optInt("port")}\nAccess: $allowed",
+        ) {
+            TextButton(onClick = {
+                onClose(tunnel.optString("owner_app"), tunnel.optString("id"))
+            }) { Text("Close") }
+        }
+    }
+}
+
+@Composable
+private fun AccountPage(
+    identity: Identity,
+    snapshot: JSONObject,
+    themeMode: ThemeMode,
+    onThemeMode: (ThemeMode) -> Unit,
+    onPolicy: (String) -> Unit,
+    onAddDevice: () -> Unit,
+    onRevokeDevice: (String) -> Unit,
+    onRespond: (String, Boolean) -> Unit,
+    onRespondDevicePairing: (String, Boolean) -> Unit,
+    onExport: () -> Unit,
+    onLogout: () -> Unit,
+    onCopy: (String) -> Unit,
+) {
+    var search by rememberSaveable { mutableStateOf("") }
+    SectionTitle("Public connection ID")
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+    ) {
+        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(softKey(identity.publicId), Modifier.weight(1f), fontFamily = FontFamily.Monospace)
+            TextButton(onClick = { onCopy(identity.publicId) }) { Text("Copy") }
+        }
+    }
+    SectionTitle("Appearance")
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ThemeMode.entries.forEach { mode ->
+            androidx.compose.material3.FilterChip(
+                selected = themeMode == mode,
+                onClick = { onThemeMode(mode) },
+                label = { Text(mode.name) },
+            )
+        }
+    }
+    SectionTitle("Connection mode")
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf("open" to "Open", "mutual" to "Restricted").forEach { (value, label) ->
+            androidx.compose.material3.FilterChip(
+                selected = snapshot.optString("connection_policy") == value,
+                onClick = { onPolicy(value) },
+                label = { Text(label) },
+            )
+        }
+    }
+    SectionTitle("Devices")
+    snapshot.array("device_pairing_requests").forEach { request ->
+        InfoCard(
+            request.optString("device_name"),
+            request.optString("platform") + " · Wants to join",
+        ) {
+            Row {
+                TextButton(onClick = { onRespondDevicePairing(request.optString("id"), false) }) {
+                    Text("Decline")
+                }
+                Button(onClick = { onRespondDevicePairing(request.optString("id"), true) }) {
+                    Text("Approve")
+                }
+            }
+        }
+    }
+    snapshot.array("devices").filter { !it.optBoolean("revoked") }.forEach { device ->
+        InfoCard(
+            device.optString("name") + if (device.optBoolean("current")) " · This device" else "",
+            device.optString("platform"),
+        ) {
+            if (!device.optBoolean("current")) {
+                TextButton(onClick = { onRevokeDevice(device.optString("id")) }) { Text("Remove") }
+            }
+        }
+    }
+    Button(onClick = onAddDevice, modifier = Modifier.fillMaxWidth()) { Text("Add another device") }
+    SectionTitle("Connection requests")
+    OutlinedTextField(
+        value = search,
+        onValueChange = { search = it },
+        label = { Text("Search requests") },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+    )
+    val matching = snapshot.array("connection_requests").filter {
+        it.optBoolean("incoming") && (search.isBlank() || it.optString("public_key").contains(search, true))
+    }
+    if (matching.isEmpty()) Text("No matching requests", color = MaterialTheme.colorScheme.onSurfaceVariant)
+    matching.forEach { request ->
+        InfoCard(softKey(request.optString("public_key")), request.optString("message")) {
+            Row {
+                TextButton(onClick = { onRespond(request.optString("id"), false) }) { Text("Decline") }
+                Button(onClick = { onRespond(request.optString("id"), true) }) { Text("Accept") }
+            }
+        }
+    }
+    OutlinedButton(onClick = onExport, modifier = Modifier.fillMaxWidth()) { Text("Export recovery key") }
+    OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth()) { Text("Log out") }
 }
 
 @Composable

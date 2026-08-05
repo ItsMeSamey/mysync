@@ -33,10 +33,13 @@ rand = "0.8"
 qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
 directories = "6"
 blake2 = "0.10"
+sha2 = "0.10"
+chacha20poly1305 = "0.10"
 anyhow = "1"
 futures = "0.3"
 tracing = "0.1"
 async-trait = "0.1"
+ed25519-dalek = "2"
 mundy = { version = "0.2.3", default-features = false, features = ["accent-color", "color-scheme"], optional = true }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
@@ -44,3 +47,11 @@ notify-rust = "4.18"
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.android-debug]
+inherits = "dev"
+debug = 0
+strip = "debuginfo"
+incremental = false
+opt-level = 1
+panic = "abort"

@@ -10,6 +10,8 @@ pub enum Error {
     SymlinkLoop,
     #[error("blob blocks are not available")]
     BlockNotAvailable,
+    #[error("invalid Hyperblobs block map: {0}")]
+    InvalidBlockMap(String),
     #[error("drive storage already contains incompatible data: {0}")]
     Incompatible(PathBuf),
     #[error("I/O error: {0}")]

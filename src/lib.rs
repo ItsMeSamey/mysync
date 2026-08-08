@@ -1,7 +1,8 @@
-//! Rust implementation of the Hyperdrive metadata and Hyperblobs layout.
+//! Rust implementation of the Hyperdrive metadata and Hyperblobs data model.
 //!
-//! Files are indexed in a JavaScript-compatible Hyperbee `files` sub-database.
-//! Content is stored in a second Hypercore using Hyperblobs' 64 KiB blocks.
+//! Files are indexed in the same Hyperbee `files\0` sub-database used by
+//! JavaScript Hyperdrive, and content uses Hyperblobs-compatible identifiers
+//! and 64 KiB blocks. See `COMPATIBILITY.md` for the Hypercore-v11 boundary.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +20,7 @@ use hyperbee::prefixed::PrefixedConfig;
 use hyperbee::traverse::TraverseConfig;
 use hyperbee::{Hyperbee, Metadata};
 use hypercore::{Hypercore, HypercoreBuilder, Storage};
+use prost::Message;
 use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 
@@ -35,6 +37,14 @@ pub struct Hyperdrive {
 }
 
 impl Hyperdrive {
+    /// Normalize a path using the same rules as JavaScript `Hyperdrive.normalizePath`.
+    pub fn normalize_path(name: &str) -> Result<String> {
+        path::normalize(name, false)
+    }
+
+    /// Create or reopen a drive using the legacy/compat Hypercore layout supported
+    /// by the current Rust Hypercore dependency. This is not the default core
+    /// identity used by JavaScript Hyperdrive 13.3.3 / Corestore 7.
     pub async fn create(path: impl AsRef<Path>) -> Result<Self> {
         let base = path.as_ref().to_path_buf();
         tokio::fs::create_dir_all(&base).await?;
@@ -43,8 +53,9 @@ impl Hyperdrive {
 
         let content = open_core(&content_path).await?;
         let content_key = content.key_pair().public.to_bytes();
-        let metadata_core = open_core(&db_path).await?;
+        let mut metadata_core = open_core(&db_path).await?;
         let key = metadata_core.key_pair().public.to_bytes();
+        validate_compat_content_feed(&mut metadata_core, &content_key, &base).await?;
         let db = Hyperbee::from_hypercore(metadata_core)?;
         if db.version().await == 0 {
             db.create_header(Some(Metadata {
@@ -62,6 +73,8 @@ impl Hyperdrive {
         })
     }
 
+    /// Create an in-memory drive using the same legacy/compat core layout as
+    /// [`Self::create`].
     pub async fn memory() -> Result<Self> {
         let content = HypercoreBuilder::new(Storage::new_memory().await?)
             .build()
@@ -107,8 +120,11 @@ impl Hyperdrive {
     }
 
     pub async fn put(&self, name: &str, bytes: &[u8], options: PutOptions) -> Result<Entry> {
-        let name = path::normalize(name, false)?;
+        // JavaScript Hyperdrive writes the blob before normalizing/validating the
+        // metadata path. Preserve that ordering, including orphaned blob blocks
+        // when an invalid filename makes the metadata write fail.
         let blob = self.put_blob(bytes).await?;
+        let name = path::normalize(name, false)?;
         let value = FileValue::file(blob, options.executable, options.metadata);
         let encoded = serde_json::to_vec(&value)?;
         let (_, seq) = self.files().put(name.as_bytes(), Some(&encoded)).await?;
@@ -163,23 +179,24 @@ impl Hyperdrive {
     }
 
     pub async fn entry(&self, name: &str, follow: bool) -> Result<Option<Entry>> {
-        let mut name = path::normalize(name, false)?;
-        for depth in 0..=16 {
-            let Some((seq, Some(value))) = self.files().get(name.as_bytes()).await? else {
+        if !follow {
+            let name = path::normalize(name, false)?;
+            return self.entry_normalized(&name).await;
+        }
+
+        // Keep the fetch at the top of the loop, exactly like JavaScript
+        // Hyperdrive. In particular, after resolving the 16th symlink target
+        // JavaScript throws without fetching/validating a 17th node.
+        let mut name = name.to_string();
+        for _ in 0..16 {
+            let normalized = path::normalize(&name, false)?;
+            let Some(entry) = self.entry_normalized(&normalized).await? else {
                 return Ok(None);
             };
-            let value: FileValue = serde_json::from_slice(&value)?;
-            if !follow || value.linkname.is_none() {
-                return Ok(Some(Entry {
-                    seq,
-                    key: name,
-                    value,
-                }));
-            }
-            if depth == 16 {
-                return Err(Error::SymlinkLoop);
-            }
-            name = path::resolve(&name, value.linkname.as_deref().unwrap())?;
+            let Some(linkname) = entry.value.linkname.as_deref() else {
+                return Ok(Some(entry));
+            };
+            name = path::resolve(&entry.key, linkname)?;
         }
         Err(Error::SymlinkLoop)
     }
@@ -205,51 +222,28 @@ impl Hyperdrive {
 
     pub async fn list(&self, folder: &str, options: ListOptions) -> Result<Vec<Entry>> {
         let folder = path::normalize(folder, true)?;
-        let prefix = if folder == "/" {
-            "/".to_string()
-        } else {
-            format!("{folder}/")
-        };
-        let mut stream = self.files().traverse(&TraverseConfig::default()).await?;
-        let mut entries = Vec::new();
-        while let Some(item) = stream.next().await {
-            let item = item?;
-            let key = String::from_utf8(item.key).map_err(|e| Error::InvalidPath(e.to_string()))?;
-            if !key.starts_with(&prefix) {
-                continue;
-            }
-            if !options.recursive && key[prefix.len()..].contains('/') {
-                continue;
-            }
-            let Some(value) = item.value else {
-                continue;
-            };
-            entries.push(Entry {
-                seq: item.seq,
-                key,
-                value: serde_json::from_slice(&value)?,
-            });
+        let entries = self.entries_under(&folder).await?;
+        if options.recursive {
+            return Ok(entries);
         }
-        Ok(entries)
+
+        // Reproduce `shallowReadStream`'s `peek(prefixRange(folder, prev))`
+        // cursor exactly. This is deliberately not ordinary grouping: the
+        // slash-to-`0` range bump can skip a sibling key such as `/a0` after
+        // visiting a nested `/a/...` key.
+        Ok(shallow_items(&folder, entries)?
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect())
     }
 
     pub async fn readdir(&self, folder: &str) -> Result<Vec<String>> {
         let folder = path::normalize(folder, true)?;
-        let prefix = if folder == "/" {
-            "/".to_string()
-        } else {
-            format!("{folder}/")
-        };
-        let mut names = std::collections::BTreeSet::new();
-        for entry in self
-            .list(folder.as_str(), ListOptions { recursive: true })
-            .await?
-        {
-            if let Some(name) = entry.key[prefix.len()..].split('/').next() {
-                names.insert(name.to_string());
-            }
-        }
-        Ok(names.into_iter().collect())
+        let entries = self.entries_under(&folder).await?;
+        Ok(shallow_items(&folder, entries)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
     }
 
     pub async fn clear(&self, name: &str) -> Result<bool> {
@@ -259,12 +253,47 @@ impl Hyperdrive {
         let Some(blob) = entry.value.blob else {
             return Ok(false);
         };
-        self.content
-            .lock()
-            .await
+        let mut content = self.content.lock().await;
+        if blob.is_block_map() {
+            if let Some(map) = read_block_map_optional(&mut content, &blob).await? {
+                for block in map {
+                    content.clear(block.index, block.index + 1).await?;
+                }
+            }
+        }
+        content
             .clear(blob.block_offset, blob.block_offset + blob.block_length)
             .await?;
         Ok(true)
+    }
+
+    /// Compare two entries using the same sequence ordering as `drive.compare`.
+    pub fn compare(a: &Entry, b: &Entry) -> i8 {
+        match a.seq.cmp(&b.seq) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }
+    }
+
+    /// Return the content-core length required by the current metadata tree.
+    pub async fn get_blobs_length(&self) -> Result<u64> {
+        let mut length = 0;
+        // JS scans the root Hyperbee, not only the `files` sub-database. Values
+        // without a `blob` property are ignored.
+        let mut stream = self.db.traverse(TraverseConfig::default()).await?;
+        while let Some(item) = stream.next().await {
+            let item = item?;
+            let Some(value) = item.value else { continue };
+            let value: serde_json::Value = serde_json::from_slice(&value)?;
+            let Some(blob) = value.get("blob") else { continue };
+            if blob.is_null() {
+                continue;
+            }
+            let blob: BlobId = serde_json::from_value(blob.clone())?;
+            length = length.max(blob.block_offset.saturating_add(blob.block_length));
+        }
+        Ok(length)
     }
 
     async fn put_blob(&self, bytes: &[u8]) -> Result<BlobId> {
@@ -275,6 +304,7 @@ impl Hyperdrive {
             block_length: bytes.chunks(BLOB_BLOCK_SIZE).len() as u64,
             byte_offset: info.byte_length,
             byte_length: bytes.len() as u64,
+            block_map: None,
         };
         if !bytes.is_empty() {
             let blocks: Vec<&[u8]> = bytes.chunks(BLOB_BLOCK_SIZE).collect();
@@ -285,18 +315,231 @@ impl Hyperdrive {
 
     async fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>> {
         let mut content = self.content.lock().await;
-        let mut output = Vec::with_capacity(id.byte_length as usize);
+        if id.is_block_map() {
+            let map = read_block_map_optional(&mut content, id)
+                .await?
+                .ok_or(Error::BlockNotAvailable)?;
+            let capacity = map
+                .iter()
+                .try_fold(0usize, |total, block| {
+                    usize::try_from(block.byte_length)
+                        .ok()
+                        .and_then(|len| total.checked_add(len))
+                })
+                .ok_or_else(|| Error::InvalidBlockMap("logical blob length overflows usize".into()))?;
+            let mut output = Vec::with_capacity(capacity);
+            for mapped in map {
+                let block = content
+                    .get(mapped.index)
+                    .await?
+                    .ok_or(Error::BlockNotAvailable)?;
+                let length = usize::try_from(mapped.byte_length)
+                    .map_err(|_| Error::InvalidBlockMap("block byteLength overflows usize".into()))?;
+                if block.len() < length {
+                    return Err(Error::InvalidBlockMap(
+                        "mapped block is shorter than its byteLength".into(),
+                    ));
+                }
+                output.extend_from_slice(&block[..length]);
+            }
+            return Ok(output);
+        }
+
+        let capacity = usize::try_from(id.byte_length).unwrap_or(usize::MAX);
+        let mut output = Vec::with_capacity(capacity.min(BLOB_BLOCK_SIZE.saturating_mul(16)));
         for index in id.block_offset..id.block_offset + id.block_length {
             let block = content.get(index).await?.ok_or(Error::BlockNotAvailable)?;
             output.extend_from_slice(&block);
         }
-        output.truncate(id.byte_length as usize);
+        output.truncate(
+            usize::try_from(id.byte_length)
+                .map_err(|_| Error::InvalidBlockMap("blob byteLength overflows usize".into()))?,
+        );
         Ok(output)
+    }
+
+    async fn entry_normalized(&self, name: &str) -> Result<Option<Entry>> {
+        let Some((seq, Some(value))) = self.files().get(name.as_bytes()).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Entry {
+            seq,
+            key: name.to_string(),
+            value: serde_json::from_slice(&value)?,
+        }))
+    }
+
+    async fn entries_under(&self, folder: &str) -> Result<Vec<Entry>> {
+        let prefix = format!("{folder}/");
+        let mut stream = self.files().traverse(&TraverseConfig::default()).await?;
+        let mut entries = Vec::new();
+        while let Some(item) = stream.next().await {
+            let item = item?;
+            let key = String::from_utf8(item.key).map_err(|e| Error::InvalidPath(e.to_string()))?;
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            let Some(value) = item.value else { continue };
+            entries.push(Entry {
+                seq: item.seq,
+                key,
+                value: serde_json::from_slice(&value)?,
+            });
+        }
+        Ok(entries)
     }
 
     fn files(&self) -> hyperbee::prefixed::Prefixed {
         self.db.sub(FILES_PREFIX, PrefixedConfig::default())
     }
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct CompatHyperbeeHeader {
+    #[prost(string, tag = "1")]
+    protocol: String,
+    #[prost(message, optional, tag = "2")]
+    metadata: Option<CompatHyperbeeMetadata>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct CompatHyperbeeMetadata {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    content_feed: Option<Vec<u8>>,
+    #[prost(bytes = "vec", optional, tag = "2")]
+    user_data: Option<Vec<u8>>,
+}
+
+async fn validate_compat_content_feed(
+    metadata_core: &mut Hypercore,
+    content_key: &[u8; 32],
+    base: &Path,
+) -> Result<()> {
+    if metadata_core.info().length == 0 {
+        return Ok(());
+    }
+
+    let block = metadata_core
+        .get(0)
+        .await?
+        .ok_or_else(|| Error::Incompatible(base.to_path_buf()))?;
+    let header = CompatHyperbeeHeader::decode(block.as_slice())
+        .map_err(|_| Error::Incompatible(base.to_path_buf()))?;
+    let content_feed = header
+        .metadata
+        .and_then(|metadata| metadata.content_feed)
+        .ok_or_else(|| Error::Incompatible(base.to_path_buf()))?;
+
+    if header.protocol != "hyperbee" || content_feed.get(..32) != Some(&content_key[..]) {
+        return Err(Error::Incompatible(base.to_path_buf()));
+    }
+
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockMapEntry {
+    index: u64,
+    byte_length: u64,
+}
+
+fn shallow_items(folder: &str, entries: Vec<Entry>) -> Result<Vec<(String, Entry)>> {
+    let mut output = Vec::new();
+    let mut prev = "/".to_string();
+    let mut prev_name = String::new();
+    let mut cursor = 0usize;
+
+    while cursor < entries.len() {
+        let gt = format!("{folder}{prev}");
+        while cursor < entries.len() && entries[cursor].key <= gt {
+            cursor += 1;
+        }
+        if cursor == entries.len() {
+            break;
+        }
+
+        let entry = entries[cursor].clone();
+        let suffix = entry
+            .key
+            .get(folder.len() + 1..)
+            .ok_or_else(|| Error::InvalidPath(entry.key.clone()))?;
+        let (name, nested) = match suffix.find('/') {
+            Some(index) => (&suffix[..index], true),
+            None => (suffix, false),
+        };
+
+        prev = format!("/{name}{}", if nested { "0" } else { "" });
+        if name == prev_name {
+            continue;
+        }
+        prev_name.clear();
+        prev_name.push_str(name);
+        output.push((name.to_string(), entry));
+    }
+
+    Ok(output)
+}
+
+async fn read_block_map_optional(
+    content: &mut Hypercore,
+    id: &BlobId,
+) -> Result<Option<Vec<BlockMapEntry>>> {
+    if id.block_length > 64 {
+        return Err(Error::InvalidBlockMap("block map is too large".into()));
+    }
+
+    let mut entries = Vec::new();
+    for index in id.block_offset..id.block_offset + id.block_length {
+        let Some(buffer) = content.get(index).await? else {
+            return Ok(None);
+        };
+        let mut cursor = 0usize;
+        let version = decode_compact_uint(&buffer, &mut cursor)?;
+        if version != 0 {
+            return Err(Error::InvalidBlockMap(format!(
+                "unsupported block map version {version}"
+            )));
+        }
+        let count = decode_compact_uint(&buffer, &mut cursor)?;
+        if count > 0x10_0000 {
+            return Err(Error::InvalidBlockMap("block map array is too large".into()));
+        }
+        for _ in 0..count {
+            entries.push(BlockMapEntry {
+                index: decode_compact_uint(&buffer, &mut cursor)?,
+                byte_length: decode_compact_uint(&buffer, &mut cursor)?,
+            });
+        }
+    }
+    Ok(Some(entries))
+}
+
+fn decode_compact_uint(buffer: &[u8], cursor: &mut usize) -> Result<u64> {
+    let tag = *buffer
+        .get(*cursor)
+        .ok_or_else(|| Error::InvalidBlockMap("truncated compact uint".into()))?;
+    *cursor += 1;
+    match tag {
+        0x00..=0xfc => Ok(tag as u64),
+        0xfd => read_le(buffer, cursor, 2),
+        0xfe => read_le(buffer, cursor, 4),
+        0xff => read_le(buffer, cursor, 8),
+    }
+}
+
+fn read_le(buffer: &[u8], cursor: &mut usize, bytes: usize) -> Result<u64> {
+    let end = cursor
+        .checked_add(bytes)
+        .ok_or_else(|| Error::InvalidBlockMap("compact uint offset overflow".into()))?;
+    let slice = buffer
+        .get(*cursor..end)
+        .ok_or_else(|| Error::InvalidBlockMap("truncated compact uint".into()))?;
+    *cursor = end;
+    let mut out = 0u64;
+    for (shift, byte) in slice.iter().enumerate() {
+        out |= (*byte as u64) << (shift * 8);
+    }
+    Ok(out)
 }
 
 async fn open_core(path: &Path) -> Result<Hypercore> {
@@ -355,6 +598,7 @@ mod tests {
                 block_length: 2,
                 byte_offset: 0,
                 byte_length: BLOB_BLOCK_SIZE as u64 + 1,
+                block_map: None,
             })
         );
         assert_eq!(
@@ -364,6 +608,7 @@ mod tests {
                 block_length: 1,
                 byte_offset: BLOB_BLOCK_SIZE as u64 + 1,
                 byte_length: 3,
+                block_map: None,
             })
         );
     }
@@ -410,7 +655,11 @@ mod tests {
     async fn follows_relative_and_absolute_symlinks() {
         let drive = Hyperdrive::memory().await.unwrap();
         drive
-            .put("/target", b"data", PutOptions::default())
+            .put("/dir/target", b"data", PutOptions::default())
+            .await
+            .unwrap();
+        drive
+            .put("/target", b"absolute", PutOptions::default())
             .await
             .unwrap();
         drive
@@ -425,13 +674,40 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .key,
-            "/target"
+            "/dir/target"
         );
         assert_eq!(
             drive.entry("/absolute", true).await.unwrap().unwrap().key,
             "/target"
         );
         assert_eq!(drive.get("/absolute").await.unwrap(), None);
+    }
+
+
+    #[tokio::test]
+    async fn follow_revalidates_root_like_javascript() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.symlink("/root-link", "/", None).await.unwrap();
+        assert!(matches!(
+            drive.entry("/root-link", true).await,
+            Err(Error::InvalidPath(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_put_leaves_blob_blocks_like_javascript() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        assert!(matches!(
+            drive.put("/", b"orphan", PutOptions::default()).await,
+            Err(Error::InvalidPath(_))
+        ));
+        assert_eq!(drive.content.lock().await.info().length, 1);
+    }
+
+    #[test]
+    fn normalize_path_matches_public_javascript_helper() {
+        assert_eq!(Hyperdrive::normalize_path("/a/../b").unwrap(), "/b");
+        assert!(Hyperdrive::normalize_path("/").is_err());
     }
 
     #[tokio::test]
@@ -466,7 +742,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.key.as_str())
                 .collect::<Vec<_>>(),
-            ["/dir/b"]
+            ["/dir/b", "/dir/nested/c"]
         );
         let recursive = drive
             .list("/dir", ListOptions { recursive: true })
@@ -474,6 +750,158 @@ mod tests {
             .unwrap();
         assert_eq!(recursive.len(), 2);
         assert_eq!(drive.readdir("/").await.unwrap(), ["a", "dir"]);
+    }
+
+    #[tokio::test]
+    async fn shallow_listing_matches_javascript_dash_order() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive
+            .put("/one/two", b"nested", PutOptions::default())
+            .await
+            .unwrap();
+        drive
+            .put("/one-two", b"flat", PutOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(drive.readdir("/").await.unwrap(), ["one-two", "one"]);
+        assert_eq!(
+            drive
+                .list("/", ListOptions { recursive: false })
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>(),
+            ["/one-two", "/one/two"]
+        );
+    }
+
+    #[tokio::test]
+    async fn shallow_listing_matches_javascript_prefix_bump_collision() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.put("/a/x", b"nested", PutOptions::default()).await.unwrap();
+        drive.put("/a0", b"sibling", PutOptions::default()).await.unwrap();
+
+        assert_eq!(drive.readdir("/").await.unwrap(), ["a"]);
+        assert_eq!(
+            drive
+                .list("/", ListOptions { recursive: false })
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>(),
+            ["/a/x"]
+        );
+    }
+
+    #[tokio::test]
+    async fn default_list_is_recursive_like_javascript() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive
+            .put("/dir/a", b"a", PutOptions::default())
+            .await
+            .unwrap();
+        drive
+            .put("/dir/nested/b", b"b", PutOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(drive.list("/dir", ListOptions::default()).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn follows_exactly_the_javascript_symlink_limit() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive
+            .put("/file.0.txt", b"hi", PutOptions::default())
+            .await
+            .unwrap();
+        for i in 1..=17 {
+            drive
+                .symlink(
+                    &format!("/file.{i}.txt"),
+                    &format!("/file.{}.txt", i - 1),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            drive.entry("/file.16.txt", true).await,
+            Err(Error::SymlinkLoop)
+        ));
+        assert_eq!(
+            drive.entry("/file.15.txt", true).await.unwrap().unwrap().key,
+            "/file.0.txt"
+        );
+    }
+
+    #[tokio::test]
+    async fn sixteenth_symlink_target_is_not_fetched() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.symlink("/link.0", "/missing", None).await.unwrap();
+        for i in 1..16 {
+            drive
+                .symlink(&format!("/link.{i}"), &format!("/link.{}", i - 1), None)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            drive.entry("/link.15", true).await,
+            Err(Error::SymlinkLoop)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reads_and_clears_javascript_hyperblobs_block_maps() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        {
+            let mut content = drive.content.lock().await;
+            content.append(b"hello").await.unwrap();
+            content.append(b"world").await.unwrap();
+            // block-map v0, two entries: (block 0, 5 bytes), (block 1, 5 bytes)
+            content.append(&[0, 2, 0, 5, 1, 5]).await.unwrap();
+        }
+        drive
+            .put_entry(
+                "/dedup",
+                FileValue::file(
+                    BlobId {
+                        block_offset: 2,
+                        block_length: 1,
+                        byte_offset: 10,
+                        byte_length: 6,
+                        block_map: Some(true),
+                    },
+                    false,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(drive.get("/dedup").await.unwrap().unwrap(), b"helloworld");
+        assert!(drive.clear("/dedup").await.unwrap());
+        assert!(matches!(drive.get("/dedup").await, Err(Error::BlockNotAvailable)));
+    }
+
+    #[tokio::test]
+    async fn compare_matches_javascript_sequence_ordering() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        let a = drive.put("/x", b"a", PutOptions::default()).await.unwrap();
+        let b = drive.put("/x", b"b", PutOptions::default()).await.unwrap();
+        assert_eq!(Hyperdrive::compare(&a, &b), -1);
+        assert_eq!(Hyperdrive::compare(&b, &a), 1);
+        assert_eq!(Hyperdrive::compare(&a, &a), 0);
+    }
+
+    #[tokio::test]
+    async fn current_blobs_length_matches_metadata_maximum() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        assert_eq!(drive.get_blobs_length().await.unwrap(), 0);
+        drive.put("/a", b"a", PutOptions::default()).await.unwrap();
+        assert_eq!(drive.get_blobs_length().await.unwrap(), 1);
+        drive.put("/a", b"b", PutOptions::default()).await.unwrap();
+        assert_eq!(drive.get_blobs_length().await.unwrap(), 2);
     }
 
     #[tokio::test]
@@ -515,6 +943,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disk_reopen_rejects_a_replaced_content_core() {
+        let temp = tempfile::tempdir().unwrap();
+        {
+            let drive = Hyperdrive::create(temp.path()).await.unwrap();
+            drive.put("/persisted", b"yes", PutOptions::default()).await.unwrap();
+        }
+        tokio::fs::remove_dir_all(temp.path().join("content"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            Hyperdrive::create(temp.path()).await,
+            Err(Error::Incompatible(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn disk_drive_reopens_with_same_keys_and_data() {
         let temp = tempfile::tempdir().unwrap();
         let (key, content_key);
@@ -541,13 +985,29 @@ mod tests {
                 block_length: 2,
                 byte_offset: 3,
                 byte_length: 4,
+                block_map: None,
             },
             false,
             None,
         );
         assert_eq!(
             String::from_utf8(serde_json::to_vec(&value).unwrap()).unwrap(),
-            r#"{"executable":false,"linkname":null,"blob":{"blockOffset":1,"blockLength":2,"byteOffset":3,"byteLength":4},"metadata":null}"#
+            r#"{"executable":false,"linkname":null,"blob":{"blockOffset":1,"byteOffset":3,"blockLength":2,"byteLength":4},"metadata":null}"#
+        );
+    }
+
+    #[test]
+    fn block_map_blob_json_matches_javascript_property_order() {
+        let blob = BlobId {
+            block_offset: 1,
+            byte_offset: 3,
+            block_length: 2,
+            byte_length: 4,
+            block_map: Some(true),
+        };
+        assert_eq!(
+            String::from_utf8(serde_json::to_vec(&blob).unwrap()).unwrap(),
+            r#"{"blockOffset":1,"byteOffset":3,"blockLength":2,"byteLength":4,"blockMap":true}"#
         );
     }
 

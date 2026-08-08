@@ -5,9 +5,18 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct BlobId {
     pub block_offset: u64,
-    pub block_length: u64,
     pub byte_offset: u64,
+    pub block_length: u64,
     pub byte_length: u64,
+    /// Present and true for Hyperblobs block-map/dedup entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_map: Option<bool>,
+}
+
+impl BlobId {
+    pub fn is_block_map(&self) -> bool {
+        self.block_map == Some(true)
+    }
 }
 
 /// JSON value encoded in the `files\0` Hyperbee sub-database.
@@ -52,7 +61,13 @@ pub struct PutOptions {
     pub metadata: Option<serde_json::Value>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct ListOptions {
     pub recursive: bool,
+}
+
+impl Default for ListOptions {
+    fn default() -> Self {
+        Self { recursive: true }
+    }
 }

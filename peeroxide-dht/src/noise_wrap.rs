@@ -123,6 +123,11 @@ impl NoiseWrap {
         Ok(payload)
     }
 
+    /// Remote static public key learned by the Noise IK handshake, when available.
+    pub fn remote_public_key(&self) -> Option<&[u8; 32]> {
+        self.handshake.remote_static_key()
+    }
+
     /// Finalise the handshake and derive the holepunch secret.
     ///
     /// Must be called after both `send` and `recv` have completed (in either

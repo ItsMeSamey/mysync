@@ -28,8 +28,10 @@ async function main () {
   const swarm = new Hyperswarm({ dht: serverDht })
 
   let connResolve = null
+  const sockets = new Set()
 
   swarm.on('connection', (socket, info) => {
+    sockets.add(socket)
     const remotePk = b4a.toString(info.publicKey, 'hex')
 
     socket.on('data', (data) => {
@@ -45,6 +47,7 @@ async function main () {
     })
 
     socket.on('close', () => {
+      sockets.delete(socket)
       process.stdout.write(JSON.stringify({
         event: 'disconnected',
         from: remotePk
@@ -101,6 +104,25 @@ async function main () {
         const topic = b4a.from(req.topic, 'hex')
         const discovery = swarm.join(topic, { server: false, client: true })
         await discovery.flushed()
+        process.stdout.write(JSON.stringify({ id, ok: true }) + '\n')
+
+      } else if (cmd === 'listen') {
+        await swarm.listen()
+        process.stdout.write(JSON.stringify({ id, ok: true }) + '\n')
+
+      } else if (cmd === 'join_peer') {
+        const publicKey = b4a.from(req.publicKey, 'hex')
+        swarm.joinPeer(publicKey)
+        await swarm.flush()
+        process.stdout.write(JSON.stringify({ id, ok: true }) + '\n')
+
+      } else if (cmd === 'leave') {
+        const topic = b4a.from(req.topic, 'hex')
+        await swarm.leave(topic)
+        process.stdout.write(JSON.stringify({ id, ok: true }) + '\n')
+
+      } else if (cmd === 'close_connections') {
+        for (const socket of sockets) socket.destroy()
         process.stdout.write(JSON.stringify({ id, ok: true }) + '\n')
 
       } else if (cmd === 'wait_connection') {

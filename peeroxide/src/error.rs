@@ -20,6 +20,10 @@ pub enum SwarmError {
     #[error("swarm destroyed")]
     Destroyed,
 
+    /// Join options disabled both client and server discovery.
+    #[error("cannot join with neither client nor server enabled")]
+    InvalidJoinOptions,
+
     /// An internal channel was closed unexpectedly.
     #[error("channel closed")]
     ChannelClosed,

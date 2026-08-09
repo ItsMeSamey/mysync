@@ -7,24 +7,24 @@ const PROVEN_THRESHOLD_SECS: u64 = 15;
 /// Peer connection priority level, matching Node.js Hyperswarm semantics.
 ///
 /// Selection logic in [`PeerInfo::get_priority`]:
-/// - 0 attempts → Normal
-/// - 1 attempt (proven) → VeryHigh, (unproven) → Normal
-/// - 2 attempts (proven) → High, (unproven) → Low
+/// - stale (`tried && !proven`) or 4+ attempts → VeryLow
 /// - 3 attempts → Low
-/// - 4+ attempts → VeryLow
+/// - 2 attempts → High
+/// - 1 attempt → VeryHigh
+/// - 0 attempts → Normal
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 #[non_exhaustive]
 pub enum Priority {
     /// Lowest priority (4+ failed attempts).
     VeryLow = 0,
-    /// Low priority (3 attempts, or 2 unproven).
+    /// Low priority (exactly 3 attempts for a non-stale peer).
     Low = 1,
-    /// Default priority (0 attempts, or 1 unproven).
+    /// Default priority (no attempts yet).
     Normal = 2,
-    /// High priority (2 attempts, proven).
+    /// High priority (exactly 2 attempts for a non-stale peer).
     High = 3,
-    /// Highest priority (1 attempt, proven).
+    /// Highest priority (exactly 1 attempt for a non-stale peer).
     VeryHigh = 4,
 }
 
@@ -37,18 +37,25 @@ pub struct PeerInfo {
     pub public_key: [u8; 32],
     /// Relay addresses learned from DHT discovery.
     pub relay_addresses: Vec<Ipv4Peer>,
-    /// Whether we are reconnecting after a proven connection dropped.
+    /// Whether this peer should be retried after disconnect/failure.
     pub reconnecting: bool,
-    /// Whether this peer has had a successful connection lasting ≥ 15 seconds.
+    /// Whether this peer has ever completed a successful connection.
     pub proven: bool,
+    /// Whether a connection attempt has already been made without proving the peer.
+    pub tried: bool,
     /// Whether this peer has been banned.
     pub banned: bool,
+    /// Whether the most recent established connection was client-initiated.
+    pub client: bool,
     /// Whether this peer is queued for an outgoing connection attempt.
     pub queued: bool,
     /// Whether a connection attempt is currently in progress.
     pub connecting: bool,
     /// Whether this peer was explicitly added (not discovered via DHT).
     pub explicit: bool,
+    /// Whether future attempts should force the configured blind-relay path.
+    /// Set after holepunch-class failures, matching Hyperswarm `forceRelaying`.
+    pub force_relaying: bool,
     /// Topics this peer is associated with.
     pub topics: Vec<[u8; 32]>,
     /// Number of connection attempts since the last successful connection.
@@ -56,6 +63,7 @@ pub struct PeerInfo {
     /// Current computed priority level for connection scheduling.
     pub priority: Priority,
     connected_at: Option<Instant>,
+    disconnected_at: Option<Instant>,
     waiting: bool,
 }
 
@@ -65,66 +73,108 @@ impl PeerInfo {
         Self {
             public_key,
             relay_addresses,
-            reconnecting: false,
+            reconnecting: true,
             proven: false,
+            tried: false,
             banned: false,
+            client: false,
             queued: false,
             connecting: false,
             explicit: false,
+            force_relaying: false,
             topics: Vec::new(),
             attempts: 0,
             priority: Priority::Normal,
             connected_at: None,
+            disconnected_at: None,
             waiting: false,
         }
     }
 
-    /// Compute priority based on attempt count and proven status.
+    /// Compute priority using Hyperswarm 4.17's `PeerInfo._getPriority`.
     pub fn get_priority(&self) -> Priority {
+        if (self.tried && !self.proven) || self.attempts > 3 {
+            return Priority::VeryLow;
+        }
         match self.attempts {
-            0 => Priority::Normal,
-            1 => {
-                if self.proven {
-                    Priority::VeryHigh
-                } else {
-                    Priority::Normal
-                }
-            }
-            2 => {
-                if self.proven {
-                    Priority::High
-                } else {
-                    Priority::Low
-                }
-            }
             3 => Priority::Low,
-            _ => Priority::VeryLow,
+            2 => Priority::High,
+            1 => Priority::VeryHigh,
+            _ => Priority::Normal,
         }
     }
 
     /// Record that a connection to this peer has been established.
     pub fn connected(&mut self) {
-        self.reconnecting = false;
+        self.proven = true;
         self.connected_at = Some(Instant::now());
+        self.waiting = false;
     }
 
-    /// If the connection lasted ≥ 15s, mark as proven and reset attempts.
+    /// Record a closed or failed connection attempt.
+    ///
+    /// Hyperswarm resets the attempt counter after a connection that remained
+    /// open for at least 15 seconds, then increments it once for the close.
     pub fn disconnected(&mut self) {
-        if let Some(at) = self.connected_at {
-            if at.elapsed().as_secs() >= PROVEN_THRESHOLD_SECS {
-                self.reconnecting = true;
+        let now = Instant::now();
+        self.disconnected_at = Some(now);
+        if let Some(at) = self.connected_at.take() {
+            if now.duration_since(at).as_secs() >= PROVEN_THRESHOLD_SECS {
                 self.attempts = 0;
-                self.proven = true;
             }
         }
+        self.attempts = self.attempts.saturating_add(1);
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.client = false;
+        self.proven = false;
+        self.tried = false;
+        self.attempts = 0;
+    }
+
+    pub(crate) fn update_priority(&mut self) -> bool {
+        if self.explicit && self.attempts > 3 {
+            self.attempts = 3;
+        }
+        if self.banned || self.queued || self.attempts > 3 {
+            return false;
+        }
+        self.priority = self.get_priority();
+        true
+    }
+
+    pub(crate) fn disconnected_elapsed(&self) -> Option<std::time::Duration> {
+        self.disconnected_at.map(|at| at.elapsed())
+    }
+
+    /// Whether the most recent established connection was server-side.
+    pub fn server(&self) -> bool {
+        !self.client
+    }
+
+    /// Whether this peer currently has normal-or-higher scheduling priority.
+    pub fn prioritized(&self) -> bool {
+        self.priority >= Priority::Normal
+    }
+
+    /// Enable or disable retrying this peer after disconnect/failure.
+    pub fn reconnect(&mut self, value: bool) {
+        self.reconnecting = value;
+    }
+
+    /// Mark or unmark this peer as banned.
+    pub fn ban(&mut self, value: bool) {
+        self.banned = value;
     }
 
     /// Returns `true` if this peer is eligible for garbage collection.
+    ///
+    /// Topic membership is intentionally not considered, matching Hyperswarm
+    /// 4.17: discovery can rediscover a peer later, while retaining inactive
+    /// `PeerInfo` objects would otherwise grow without bound.
     pub fn should_gc(&self) -> bool {
-        if self.banned || self.queued || self.explicit || self.waiting {
-            return false;
-        }
-        self.topics.is_empty()
+        !(self.banned || self.queued || self.explicit || self.waiting)
     }
 
     /// Returns `true` if this peer is in a retry-backoff waiting period.
@@ -149,10 +199,18 @@ mod tests {
     }
 
     #[test]
-    fn priority_after_one_attempt_unproven() {
+    fn priority_after_one_attempt_unproven_but_not_tried() {
         let mut info = PeerInfo::new([0u8; 32], vec![]);
         info.attempts = 1;
-        assert_eq!(info.get_priority(), Priority::Normal);
+        assert_eq!(info.get_priority(), Priority::VeryHigh);
+    }
+
+    #[test]
+    fn tried_unproven_peer_is_stale() {
+        let mut info = PeerInfo::new([0u8; 32], vec![]);
+        info.attempts = 1;
+        info.tried = true;
+        assert_eq!(info.get_priority(), Priority::VeryLow);
     }
 
     #[test]
@@ -164,10 +222,10 @@ mod tests {
     }
 
     #[test]
-    fn priority_after_two_attempts_unproven() {
+    fn priority_after_two_attempts_unproven_but_not_tried() {
         let mut info = PeerInfo::new([0u8; 32], vec![]);
         info.attempts = 2;
-        assert_eq!(info.get_priority(), Priority::Low);
+        assert_eq!(info.get_priority(), Priority::High);
     }
 
     #[test]
@@ -199,10 +257,10 @@ mod tests {
     }
 
     #[test]
-    fn should_gc_with_topics() {
+    fn should_gc_ignores_legacy_topics() {
         let mut info = PeerInfo::new([0u8; 32], vec![]);
         info.topics.push([1u8; 32]);
-        assert!(!info.should_gc());
+        assert!(info.should_gc());
     }
 
     #[test]
@@ -217,6 +275,42 @@ mod tests {
         let mut info = PeerInfo::new([0u8; 32], vec![]);
         info.queued = true;
         assert!(!info.should_gc());
+    }
+
+
+    #[test]
+    fn client_connection_proves_peer() {
+        let mut info = PeerInfo::new([0u8; 32], vec![]);
+        info.connected();
+        assert!(info.proven);
+        assert!(!info.is_waiting());
+    }
+
+    #[test]
+    fn disconnect_increments_attempts() {
+        let mut info = PeerInfo::new([0u8; 32], vec![]);
+        info.disconnected();
+        assert_eq!(info.attempts, 1);
+    }
+
+
+    #[test]
+    fn long_lived_connection_fast_retries_from_one() {
+        let mut info = PeerInfo::new([0u8; 32], vec![]);
+        info.attempts = 3;
+        info.connected_at = Some(Instant::now() - std::time::Duration::from_secs(16));
+        info.disconnected();
+        assert_eq!(info.attempts, 1);
+        assert!(info.connected_at.is_none());
+    }
+
+    #[test]
+    fn reconnect_and_ban_match_js_mutators() {
+        let mut info = PeerInfo::new([0u8; 32], vec![]);
+        info.reconnect(false);
+        info.ban(true);
+        assert!(!info.reconnecting);
+        assert!(info.banned);
     }
 
     #[test]

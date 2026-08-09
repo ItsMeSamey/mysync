@@ -370,6 +370,18 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
     }
 }
 
+impl SecretStream<libudx::UdxAsyncStream> {
+    pub(crate) fn take_transport_close_receiver(
+        &mut self,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        self.raw.take_close_receiver()
+    }
+
+    pub(crate) fn transport_control(&self) -> libudx::UdxStreamControl {
+        self.raw.control()
+    }
+}
+
 /// Owned read half of a [`SecretStream`], produced by [`SecretStream::into_split`].
 ///
 /// Holds the decryptor and the read side of the underlying transport. Its

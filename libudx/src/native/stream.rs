@@ -156,6 +156,7 @@ pub(crate) struct PendingWrite {
 pub(crate) enum StreamNotify {
     DataQueued,
     Shutdown,
+    Destroy,
 }
 
 type WriteSenders = Vec<Option<oneshot::Sender<Result<()>>>>;
@@ -186,6 +187,10 @@ pub(crate) struct StreamInner {
     remote_acked: u32,
     /// Out-of-order receive buffer, keyed by sequence number.
     recv_buf: BTreeMap<u32, RecvdPacket>,
+    /// Application/stream bytes accepted for transmission.
+    pub(crate) raw_bytes_written: u64,
+    /// Application/stream bytes delivered from the remote peer.
+    pub(crate) raw_bytes_read: u64,
 
     // ── RTT estimation (Jacobson/Karels, matching C libudx constants) ──
     srtt: u32,
@@ -320,6 +325,9 @@ impl StreamInner {
             return Err(UdxError::Io(std::io::Error::other("stream already shut down")));
         }
         let udp = self.udp.clone().ok_or(UdxError::StreamClosed)?;
+        if data_len > 0 {
+            self.raw_bytes_written = self.raw_bytes_written.saturating_add(data_len as u64);
+        }
         // When the firewall hook hasn't fired yet, remote_addr is not known.
         // Use the unspecified sentinel (0.0.0.0:0); the processor will update
         // queued packets once the hook fires and remote_addr is resolved.
@@ -599,12 +607,22 @@ impl StreamInner {
         }
 
         if seq == self.next_remote_seq {
-            // In-order: deliver directly
+            // In-order: deliver directly. Count only first delivery, not
+            // retransmitted/duplicate packets, matching stream raw-byte
+            // accounting used by Hyperswarm duplicate arbitration.
+            if flags & FLAG_DATA != 0 && !payload.is_empty() {
+                self.raw_bytes_read = self.raw_bytes_read.saturating_add(payload.len() as u64);
+            }
             push_events(&mut events, payload, flags);
             self.next_remote_seq = seq + 1;
 
             // Drain consecutive buffered packets
             while let Some(recvd) = self.recv_buf.remove(&self.next_remote_seq) {
+                if recvd.flags & FLAG_DATA != 0 && !recvd.payload.is_empty() {
+                    self.raw_bytes_read = self
+                        .raw_bytes_read
+                        .saturating_add(recvd.payload.len() as u64);
+                }
                 push_events(&mut events, recvd.payload, recvd.flags);
                 self.next_remote_seq += 1;
             }
@@ -812,6 +830,8 @@ impl UdxStream {
             next_remote_seq: 0,
             remote_acked: 0,
             recv_buf: BTreeMap::new(),
+            raw_bytes_written: 0,
+            raw_bytes_read: 0,
             srtt: 0,
             rttvar: 0,
             rto: INITIAL_RTO_MS,
@@ -863,10 +883,11 @@ impl UdxStream {
                 Arc::clone(&self.inner),
                 mpsc::unbounded_channel().1,
                 None,
+                self.close_rx.take(),
             );
         };
         let inner = Arc::clone(&self.inner);
-        super::async_stream::UdxAsyncStream::new(inner, read_rx, processor)
+        super::async_stream::UdxAsyncStream::new(inner, read_rx, processor, self.close_rx.take())
     }
 
     /// Returns the current effective MTU (Maximum Transmission Unit) in bytes.
@@ -1463,6 +1484,36 @@ async fn process_incoming(
                         shutting_down = true;
                         pacing_sleep.as_mut().reset(TokioInstant::now());
                     }
+                    StreamNotify::Destroy => {
+                        let (destroy_info, close_tx, read_tx) = {
+                            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                            let destroy_info = if guard.connected {
+                                guard.udp.clone().zip(guard.remote_addr).map(|(udp, addr)| {
+                                    let header = Header {
+                                        type_flags: FLAG_DESTROY,
+                                        data_offset: 0,
+                                        remote_id: guard.remote_id,
+                                        recv_window: 0,
+                                        seq: guard.next_seq,
+                                        ack: guard.next_remote_seq,
+                                    };
+                                    (udp, addr, header)
+                                })
+                            } else {
+                                None
+                            };
+                            guard.terminate();
+                            (destroy_info, guard.close_tx.take(), guard.read_tx.clone())
+                        };
+                        if let Some((udp, addr, header)) = destroy_info {
+                            let _ = udp.send_to(&header.encode(), addr).await;
+                        }
+                        let _ = read_tx.send(StreamEvent::End);
+                        if let Some(tx) = close_tx {
+                            let _ = tx.send(());
+                        }
+                        break;
+                    }
                 }
             }
 
@@ -1796,6 +1847,8 @@ mod mtu_tests {
             next_remote_seq: 0,
             remote_acked: 0,
             recv_buf: BTreeMap::new(),
+            raw_bytes_written: 0,
+            raw_bytes_read: 0,
             srtt: 0,
             rttvar: 0,
             rto: INITIAL_RTO_MS,
@@ -1821,6 +1874,26 @@ mod mtu_tests {
             firewall_hook: None,
             firewall_socket: None,
         }
+    }
+
+    #[test]
+    fn raw_read_bytes_count_only_first_delivery() {
+        let mut inner = make_stream_inner();
+
+        let first = inner.receive_data(0, vec![1, 2, 3], FLAG_DATA);
+        assert_eq!(first.len(), 1);
+        assert_eq!(inner.raw_bytes_read, 3);
+
+        // Retransmitting an already delivered sequence must not double-count.
+        assert!(inner.receive_data(0, vec![1, 2, 3], FLAG_DATA).is_empty());
+        assert_eq!(inner.raw_bytes_read, 3);
+
+        // Out-of-order bytes count when they are eventually delivered.
+        assert!(inner.receive_data(2, vec![7, 8], FLAG_DATA).is_empty());
+        assert_eq!(inner.raw_bytes_read, 3);
+        let drained = inner.receive_data(1, vec![4, 5, 6], FLAG_DATA);
+        assert_eq!(drained.len(), 2);
+        assert_eq!(inner.raw_bytes_read, 8);
     }
 
     // T3: MTU state starts at BASE

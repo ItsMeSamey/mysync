@@ -25,8 +25,9 @@ use crate::hyperdht_messages::{
     decode_plugin_request_from_bytes, encode_announce_to_bytes, encode_hyper_peer_to_bytes,
     encode_mutable_put_request_to_bytes, encode_plugin_request_to_bytes, AnnounceMessage,
     HandshakeMessage, HolepunchMessage, HolepunchPayload, HyperPeer, MutablePutRequest,
-    NoisePayload, PluginRequest, RelayThroughInfo, SecretStreamInfo, UdxInfo, ANNOUNCE,
-    ERROR_ABORTED, ERROR_NONE, ERROR_TRY_LATER, FIND_PEER, FIREWALL_OPEN, FIREWALL_UNKNOWN,
+    NoisePayload, PluginRequest, RelayInfo, RelayThroughInfo, SecretStreamInfo, UdxInfo, ANNOUNCE,
+    ERROR_ABORTED, ERROR_NONE, ERROR_TRY_LATER, FIND_PEER, FIREWALL_OPEN, FIREWALL_RANDOM,
+    FIREWALL_UNKNOWN,
     IMMUTABLE_GET, IMMUTABLE_PUT, LOOKUP, MUTABLE_GET, MUTABLE_PUT, PEER_HANDSHAKE,
     PEER_HOLEPUNCH, PLUGIN, UNANNOUNCE,
 };
@@ -41,7 +42,8 @@ use crate::protomux::Mux;
 use crate::router::{ForwardEntry, HandshakeAction, HolepunchAction, Router};
 use crate::query::QueryReply;
 use crate::rpc::{
-    DhtConfig, DhtError, DhtHandle, ResponseData, UserQueryParams, UserRequest, UserRequestParams,
+    DhtConfig, DhtError, DhtHandle, ReplyOptions, ResponseData, UserQueryParams, UserRequest,
+    UserRequestParams,
 };
 use crate::secret_stream::{SecretStream, SecretStreamError};
 use crate::secure_payload::SecurePayload;
@@ -284,6 +286,21 @@ pub struct AnnounceResult {
     pub closest_nodes: Vec<Ipv4Peer>,
 }
 
+/// Options for [`HyperDhtHandle::announce_with_options`].
+///
+/// Mirrors the HyperDHT JavaScript `announce(..., opts)` flags that affect
+/// the signed announcement itself. Query-routing options remain managed by
+/// the Rust DHT implementation.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct AnnounceOptions {
+    /// Remove any previous announcement before publishing the new one.
+    /// HyperDHT uses this for a discovery session's first server announce.
+    pub clear: bool,
+    /// Monotonic bump value stored with the announcement.
+    pub bump: u64,
+}
+
 #[derive(Debug, Clone)]
 /// Result from an immutable put operation.
 #[non_exhaustive]
@@ -419,6 +436,20 @@ impl PeerConnection {
             _relay_task: relay_task,
         }
     }
+
+    /// Take a one-shot signal that resolves when the underlying UDX stream closes.
+    ///
+    /// Connection managers can use this to update retry/accounting state while
+    /// another task owns the encrypted stream. The signal may be taken once.
+    pub fn take_close_signal(&mut self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        self.stream.take_transport_close_receiver()
+    }
+
+    /// Return a cloneable transport control used to terminate this connection
+    /// even when the encrypted stream has been moved to another owner.
+    pub fn transport_control(&self) -> libudx::UdxStreamControl {
+        self.stream.transport_control()
+    }
 }
 
 impl fmt::Debug for PeerConnection {
@@ -463,8 +494,8 @@ pub const DEFAULT_BOOTSTRAP: [&str; 3] = [
 
 /// Per-connect options for [`HyperDhtHandle::connect_with_options`].
 ///
-/// Default: same-NAT LAN-shortcut enabled (matches Node hyperdht's
-/// `opts.localConnection` default of `true`).
+/// Defaults match Node HyperDHT: same-NAT LAN-shortcut enabled and no
+/// proactive `relayThrough` request.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ConnectOpts {
@@ -473,12 +504,17 @@ pub struct ConnectOpts {
     /// its `addresses4` and dials only the public address. Set this to
     /// `false` to force the real-network code path under test.
     pub local_connection: bool,
+    /// Optional blind-relay public key, matching Node HyperDHT's
+    /// `opts.relayThrough`. When set, the relay token is generated once for
+    /// the full connection attempt and carried in the Noise payload.
+    pub relay_through: Option<[u8; 32]>,
 }
 
 impl Default for ConnectOpts {
     fn default() -> Self {
         Self {
             local_connection: true,
+            relay_through: None,
         }
     }
 }
@@ -565,6 +601,30 @@ pub struct HyperDhtHandle {
     server_tx: mpsc::UnboundedSender<ServerEvent>,
     admin_tx: mpsc::UnboundedSender<AdminRequest>,
     current_relay_addresses: Arc<Mutex<Vec<Ipv4Peer>>>,
+    current_relays: Arc<Mutex<Vec<RelayInfo>>>,
+    server_reply_sockets: ServerReplySockets,
+}
+
+type ServerReplySockets = Arc<Mutex<std::collections::HashMap<Vec<u8>, UdxSocket>>>;
+
+fn set_server_reply_socket_inner(
+    registry: &ServerReplySockets,
+    reply_value: &[u8],
+    socket: UdxSocket,
+) {
+    if let Ok(mut sockets) = registry.lock() {
+        sockets.insert(reply_value.to_vec(), socket);
+    }
+}
+
+fn take_server_reply_socket(
+    registry: &ServerReplySockets,
+    reply_value: &[u8],
+) -> Option<UdxSocket> {
+    registry
+        .lock()
+        .ok()
+        .and_then(|mut sockets| sockets.remove(reply_value))
 }
 
 fn map_lookup_reply(reply: QueryReply) -> Option<LookupResult> {
@@ -580,6 +640,28 @@ fn map_lookup_reply(reply: QueryReply) -> Option<LookupResult> {
         peers: raw.peers,
         bump: raw.bump,
     })
+}
+
+fn announcer_relay_addresses(
+    firewall: u64,
+    remote_address: Option<Ipv4Peer>,
+    accepted_relays: &[Ipv4Peer],
+) -> Vec<Ipv4Peer> {
+    let mut out = Vec::with_capacity(3);
+    if firewall == FIREWALL_OPEN {
+        if let Some(address) = remote_address {
+            out.push(address);
+        }
+    }
+    for relay in accepted_relays {
+        if out.len() >= 3 {
+            break;
+        }
+        if !out.contains(relay) {
+            out.push(relay.clone());
+        }
+    }
+    out
 }
 
 fn announce_peer(public_key: [u8; 32], relay_addresses: &[Ipv4Peer]) -> HyperPeer {
@@ -686,6 +768,31 @@ impl HyperDhtHandle {
         key_pair: &KeyPair,
         relay_addresses: &[Ipv4Peer],
     ) -> Result<AnnounceResult, HyperDhtError> {
+        self.announce_with_options(
+            target,
+            key_pair,
+            relay_addresses,
+            AnnounceOptions::default(),
+        )
+        .await
+    }
+
+    /// Announce this peer with JavaScript-compatible announce options.
+    pub async fn announce_with_options(
+        &self,
+        target: [u8; 32],
+        key_pair: &KeyPair,
+        relay_addresses: &[Ipv4Peer],
+        options: AnnounceOptions,
+    ) -> Result<AnnounceResult, HyperDhtError> {
+        if options.clear {
+            // HyperDHT implements `clear` as lookupAndUnannounce before the
+            // announce commit. Doing the removal first preserves the same
+            // externally visible state while keeping the existing Rust query
+            // API unchanged.
+            self.unannounce(target, key_pair).await?;
+        }
+
         let replies = self
             .dht
             .query(UserQueryParams {
@@ -699,6 +806,7 @@ impl HyperDhtHandle {
 
         let mut closest_nodes = Vec::new();
         let mut accepted_relays: Vec<Ipv4Peer> = Vec::new();
+        let mut accepted_relay_infos: Vec<RelayInfo> = Vec::new();
 
         for reply in &replies {
             closest_nodes.push(reply.from.clone());
@@ -729,7 +837,7 @@ impl HyperDhtHandle {
                 peer: Some(peer),
                 refresh: None,
                 signature: Some(signature),
-                bump: 0,
+                bump: options.bump,
             };
             let ann_bytes = encode_announce_to_bytes(&ann)?;
 
@@ -755,6 +863,10 @@ impl HyperDhtHandle {
             // ANNOUNCE request itself succeeds.
             if accepted && accepted_relays.len() < 3 {
                 accepted_relays.push(reply.from.clone());
+                accepted_relay_infos.push(RelayInfo {
+                    relay_address: reply.from.clone(),
+                    peer_address: reply.to.clone(),
+                });
             }
         }
 
@@ -766,8 +878,22 @@ impl HyperDhtHandle {
         // the relay list the topic-announce reads on a subsequent refresh.
         // See peer_discovery::do_refresh for the parallel-join order.
         if target == hash(&key_pair.public_key) {
+            // HyperDHT Announcer.relayAddresses prepends our own reflexive
+            // address when the DHT is openly reachable, then fills the list
+            // with successful FE-holder nodes up to three entries.
+            let firewall = self.firewalled().await.unwrap_or(FIREWALL_UNKNOWN);
+            let remote_address = if firewall == FIREWALL_OPEN {
+                self.remote_address().await.unwrap_or(None)
+            } else {
+                None
+            };
+            let relay_addresses =
+                announcer_relay_addresses(firewall, remote_address, &accepted_relays);
             if let Ok(mut guard) = self.current_relay_addresses.lock() {
-                *guard = accepted_relays;
+                *guard = relay_addresses;
+            }
+            if let Ok(mut guard) = self.current_relays.lock() {
+                *guard = accepted_relay_infos;
             }
         }
 
@@ -1154,10 +1280,11 @@ impl HyperDhtHandle {
     /// Returns the set of DHT-relay endpoints this node is currently
     /// announcing through (capped at 3, refreshed on each `announce()`).
     ///
-    /// These are the addresses of DHT nodes that successfully accepted this
-    /// node's last announce — meaning they hold a `ForwardEntry` and will
-    /// relay `PEER_HANDSHAKE` on this node's behalf. Empty until the first
-    /// `announce()` completes.
+    /// Mirrors HyperDHT Announcer's advertised relay-address view. For an
+    /// openly reachable node the first entry may be this node's reflexive
+    /// public address; remaining entries are DHT nodes that accepted the last
+    /// self-announce and can forward `PEER_HANDSHAKE`. Empty until the first
+    /// self-announce completes.
     ///
     /// Mirrors Node Hyperswarm's `Server.relayAddresses` / `Announcer.relayAddresses`.
     pub fn current_relay_addresses(&self) -> Vec<crate::messages::Ipv4Peer> {
@@ -1165,6 +1292,33 @@ impl HyperDhtHandle {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    /// Return active FE-holder tuples from the self-announcer. Each tuple
+    /// contains the relay node and this peer's reflexive address as observed
+    /// by that relay, matching HyperDHT `Announcer.relays`.
+    pub fn current_relays(&self) -> Vec<RelayInfo> {
+        self.current_relays
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Select the UDP socket used for a server-side HyperDHT reply value.
+    ///
+    /// Higher-level Hyperswarm-compatible servers use this for handshake and
+    /// holepunch responses that HyperDHT requires to originate from the staged
+    /// punch socket. The association is consumed by the matching reply and is
+    /// keyed by that encoded reply value.
+    #[doc(hidden)]
+    pub fn set_server_reply_socket(&self, reply_value: &[u8], socket: UdxSocket) {
+        set_server_reply_socket_inner(&self.server_reply_sockets, reply_value, socket);
+    }
+
+    /// Remove a pending server reply socket association.
+    #[doc(hidden)]
+    pub fn clear_server_reply_socket(&self, reply_value: &[u8]) {
+        let _ = take_server_reply_socket(&self.server_reply_sockets, reply_value);
     }
 
     /// Access the shared router state.
@@ -1365,11 +1519,23 @@ impl HyperDhtHandle {
     ) -> Result<PeerConnection, HyperDhtError> {
         let mut last_err = HyperDhtError::NoRelayNodes;
         let mut tried: Vec<(String, u16)> = Vec::new();
+        let relay_through = opts.relay_through.map(|public_key| RelayThroughInfo {
+            version: 1,
+            public_key,
+            token: rand::random(),
+        });
 
         // Phase 1: Optimistic pre-connect through provided relay addresses.
         for relay in relay_addresses {
             tried.push((relay.host.clone(), relay.port));
-            match self.connect_through_node(key_pair, &remote_public_key, relay, runtime, &opts)
+            match self.connect_through_node(
+                key_pair,
+                &remote_public_key,
+                relay,
+                runtime,
+                &opts,
+                relay_through.as_ref(),
+            )
                 .await
             {
                 Ok(result) => return Ok(result),
@@ -1414,7 +1580,14 @@ impl HyperDhtHandle {
                 relay = %format!("{}:{}", reply.from.host, reply.from.port),
                 "connect_with_nodes: trying FE-holder"
             );
-            match self.connect_through_node(key_pair, &remote_public_key, &reply.from, runtime, &opts)
+            match self.connect_through_node(
+                key_pair,
+                &remote_public_key,
+                &reply.from,
+                runtime,
+                &opts,
+                relay_through.as_ref(),
+            )
                 .await
             {
                 Ok(result) => return Ok(result),
@@ -1440,7 +1613,14 @@ impl HyperDhtHandle {
                             continue;
                         }
                         tried.push((relay.host.clone(), relay.port));
-                        match self.connect_through_node(key_pair, &remote_public_key, relay, runtime, &opts)
+                        match self.connect_through_node(
+                key_pair,
+                &remote_public_key,
+                relay,
+                runtime,
+                &opts,
+                relay_through.as_ref(),
+            )
                             .await
                         {
                             Ok(result) => return Ok(result),
@@ -1510,7 +1690,14 @@ impl HyperDhtHandle {
                 candidate = %format!("{}:{}", candidate.host, candidate.port),
                 "connect_with_nodes: trying node candidate"
             );
-            match self.connect_through_node(key_pair, &remote_public_key, candidate, runtime, &opts)
+            match self.connect_through_node(
+                key_pair,
+                &remote_public_key,
+                candidate,
+                runtime,
+                &opts,
+                relay_through.as_ref(),
+            )
                 .await
             {
                 Ok(result) => return Ok(result),
@@ -1545,8 +1732,15 @@ impl HyperDhtHandle {
             host: target_addr.ip().to_string(),
             port: target_addr.port(),
         };
-        self.connect_through_node(key_pair, &remote_public_key, &relay, runtime, &ConnectOpts::default())
-            .await
+        self.connect_through_node(
+            key_pair,
+            &remote_public_key,
+            &relay,
+            runtime,
+            &ConnectOpts::default(),
+            None,
+        )
+        .await
     }
 
     async fn connect_through_node(
@@ -1556,6 +1750,7 @@ impl HyperDhtHandle {
         relay: &Ipv4Peer,
         runtime: &UdxRuntime,
         opts: &ConnectOpts,
+        local_relay_through: Option<&RelayThroughInfo>,
     ) -> Result<PeerConnection, HyperDhtError> {
         let target = hash(remote_public_key);
 
@@ -1568,26 +1763,36 @@ impl HyperDhtHandle {
         // interface addresses. Mirrors Node `lib/connect.js:420-437`. The
         // receiver sequentially probes this list and applies its own
         // LAN-special-case filtering — see `hyperdht/lib/server.js:426`.
-        let client_addresses4 = match self.dht.local_port().await {
-            Ok(p) => self.noise_addresses4(p).await,
-            Err(_) => vec![],
-        };
+        let remote_address = self.remote_address().await.ok().flatten();
+        let mut client_addresses4 = Vec::new();
+        if let Some(remote) = remote_address.clone() {
+            client_addresses4.push(remote);
+        }
+        if opts.local_connection {
+            if let Ok(port) = self.dht.local_port().await {
+                client_addresses4.extend(crate::holepuncher::Holepuncher::local_addresses(port));
+            }
+        }
 
         let local_payload = NoisePayload {
             version: 1,
             error: 0,
-            firewall: FIREWALL_UNKNOWN,
+            firewall: if remote_address.is_some() {
+                FIREWALL_OPEN
+            } else {
+                FIREWALL_UNKNOWN
+            },
             holepunch: None,
             addresses4: client_addresses4,
             addresses6: vec![],
             udx: Some(UdxInfo {
                 version: 1,
-                reusable_socket: true,
+                reusable_socket: false,
                 id: u64::from(local_stream_id),
                 seq: 0,
             }),
             secret_stream: Some(SecretStreamInfo { version: 1 }),
-            relay_through: None,
+            relay_through: local_relay_through.cloned(),
             relay_addresses: None,
         };
 
@@ -1628,11 +1833,21 @@ impl HyperDhtHandle {
         };
 
         let remote_payload = nw.recv(&hs_result.noise)?;
-        let nw_result = nw.finalize()?;
-
+        if remote_payload.version != 1 {
+            return Err(HyperDhtError::HandshakeFailed(format!(
+                "server Noise payload version {} is incompatible",
+                remote_payload.version
+            )));
+        }
         if remote_payload.error != 0 {
             return Err(HyperDhtError::FirewallRejected);
         }
+        if remote_payload.udx.is_none() {
+            return Err(HyperDhtError::HandshakeFailed(
+                "server did not send UDX data".into(),
+            ));
+        }
+        let nw_result = nw.finalize()?;
 
         // Check if the remote peer wants us to relay through a third node.
         if let Some(ref relay_through) = remote_payload.relay_through {
@@ -1649,6 +1864,25 @@ impl HyperDhtHandle {
                     &relay_addrs,
                     &nw_result,
                     false,
+                    true,
+                    runtime,
+                ),
+            )
+            .await;
+        }
+
+        if let Some(relay_through) = local_relay_through {
+            tracing::debug!(
+                relay_pk = ?&relay_through.public_key[..8],
+                "using locally requested relay_through"
+            );
+            return Box::pin(
+                self.relay_connection(
+                    key_pair,
+                    relay_through,
+                    &[],
+                    &nw_result,
+                    true,
                     true,
                     runtime,
                 ),
@@ -1855,7 +2089,7 @@ impl HyperDhtHandle {
         // and fall back to local LAN interface enumeration when those are
         // empty. Mirrors Node `hyperdht/lib/holepuncher.js:221-227` (the
         // receiver iterates `remoteAddresses` to drive `_consistentProbe`).
-        let local_punch_addrs: Vec<Ipv4Peer> = match puncher.primary_socket() {
+        let mut local_punch_addrs: Vec<Ipv4Peer> = match puncher.primary_socket() {
             Some(sr) => match sr.socket.local_addr().await {
                 Ok(addr) => puncher.punch_addresses(addr.port()),
                 Err(_) => Vec::new(),
@@ -2009,22 +2243,47 @@ impl HyperDhtHandle {
             }
         }
 
-        // Phase 3 MVP divergence from Node: skip the post-loop
-        // `puncher.analyze(true).await` gate. Node's gate relies on
-        // `Holepuncher.autoSample()` having fed 4+ unique DHT-node pings
-        // into the puncher's NAT sampler in parallel; we don't have
-        // autoSample yet, so the in-loop `puncher.nat.add(...)` from
-        // PEER_HOLEPUNCH replies is our only sample source. Each round
-        // here comes from the SAME FE-holder relay (same `from`), which
-        // `Nat::add`'s dedupe-by-from rejects after the first sample —
-        // leaving the puncher's NAT permanently UNKNOWN and the analyze
-        // gate hanging forever. Instead we rely on `verified_remote_addr`
-        // (set when a reply echoes back our outbound token) as the
-        // signal that we've identified a punchable target. The actual
-        // punch-success signal is `HolepunchEvent::Connected` emitted by
-        // the recv adapter, not the local NAT classification. Adding
-        // autoSample is tracked as future work for full Node parity.
-        let _ = stable; // suppress unused-write warning; loop still tracks it for future use
+        // Match HyperDHT `probeRound`: wait for the local NAT sampler to
+        // finish, give an unstable socket one reopen/grace attempt, and do
+        // not enter the final punch round while either side's firewall is
+        // still UNKNOWN or both sides are randomized. `auto_sample()` now
+        // always settles its analyzer after its bounded sampling budget, so
+        // these awaits cannot hang merely because too few DHT nodes replied.
+        stable = puncher
+            .analyze_with_reopen(false, &pool, runtime, &self.dht)
+            .await;
+        if !stable {
+            stable = puncher
+                .analyze_with_reopen(true, &pool, runtime, &self.dht)
+                .await;
+        }
+
+        // A successful reopen changes the puncher's UDP mapping. Refresh the
+        // advertised local addresses so the final PEER_HOLEPUNCH round never
+        // sends stale ports from the socket that analysis discarded.
+        local_punch_addrs = match puncher.primary_socket() {
+            Some(sr) => match sr.socket.local_addr().await {
+                Ok(addr) => puncher.punch_addresses(addr.port()),
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+
+        if !stable
+            || puncher.remote_firewall == FIREWALL_UNKNOWN
+            || puncher.nat.firewall == FIREWALL_UNKNOWN
+            || (puncher.remote_firewall >= FIREWALL_RANDOM
+                && puncher.nat.firewall >= FIREWALL_RANDOM)
+        {
+            tracing::warn!(
+                local_firewall = puncher.nat.firewall,
+                remote_firewall = puncher.remote_firewall,
+                stable,
+                "holepunch NAT analysis did not yield a punchable pair"
+            );
+            puncher.destroy();
+            return Err(HyperDhtError::HolepunchFailed);
+        }
 
         let Some(verified_addr) = verified_remote_addr else {
             tracing::warn!(
@@ -2486,7 +2745,7 @@ fn handle_server_handshake(
         addresses6: vec![],
         udx: Some(UdxInfo {
             version: 1,
-            reusable_socket: true,
+            reusable_socket: false,
             id: u64::from(local_stream_id),
             seq: 0,
         }),
@@ -2685,6 +2944,7 @@ pub async fn spawn(
     let router = Arc::new(Mutex::new(Router::new()));
     let (server_tx, server_rx) = mpsc::unbounded_channel();
     let (admin_tx, admin_rx) = mpsc::unbounded_channel::<AdminRequest>();
+    let server_reply_sockets = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
     let request_task = tokio::spawn(run_request_handler(
         request_rx,
@@ -2692,6 +2952,7 @@ pub async fn spawn(
         dht_handle.clone(),
         Arc::clone(&router),
         server_tx.clone(),
+        Arc::clone(&server_reply_sockets),
         admin_rx,
     ));
 
@@ -2719,6 +2980,8 @@ pub async fn spawn(
         server_tx,
         admin_tx,
         current_relay_addresses: Arc::new(Mutex::new(Vec::new())),
+        current_relays: Arc::new(Mutex::new(Vec::new())),
+        server_reply_sockets,
     };
     Ok((join, handle, server_rx))
 }
@@ -2729,6 +2992,7 @@ async fn run_request_handler(
     dht: DhtHandle,
     router: Arc<Mutex<Router>>,
     server_tx: mpsc::UnboundedSender<ServerEvent>,
+    server_reply_sockets: ServerReplySockets,
     mut admin_rx: mpsc::UnboundedReceiver<AdminRequest>,
 ) {
     let mut storage = Persistent::new(config);
@@ -2762,12 +3026,24 @@ async fn run_request_handler(
         match req.command {
             PEER_HANDSHAKE => {
                 tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "request: PEER_HANDSHAKE");
-                handle_peer_handshake(req, &dht, &router, &server_tx);
+                handle_peer_handshake(
+                    req,
+                    &dht,
+                    &router,
+                    &server_tx,
+                    &server_reply_sockets,
+                );
                 continue;
             }
             PEER_HOLEPUNCH => {
                 tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "request: PEER_HOLEPUNCH");
-                handle_peer_holepunch(req, &dht, &router, &server_tx);
+                handle_peer_holepunch(
+                    req,
+                    &dht,
+                    &router,
+                    &server_tx,
+                    &server_reply_sockets,
+                );
                 continue;
             }
             PLUGIN => {
@@ -2924,6 +3200,7 @@ fn handle_peer_handshake(
     dht: &DhtHandle,
     router: &Arc<Mutex<Router>>,
     server_tx: &mpsc::UnboundedSender<ServerEvent>,
+    server_reply_sockets: &ServerReplySockets,
 ) {
     let Some(value) = &req.value else {
         req.release();
@@ -3041,6 +3318,7 @@ fn handle_peer_handshake(
             let inbound_mode = msg.mode;
             let inbound_relay_address = msg.relay_address.clone();
             let inbound_tid = req.tid;
+            let server_reply_sockets = Arc::clone(server_reply_sockets);
 
             let sent = server_tx
                 .send(ServerEvent::PeerHandshake {
@@ -3056,31 +3334,54 @@ fn handle_peer_handshake(
                 let dht = dht.clone();
                 tokio::spawn(async move {
                     match reply_rx.await {
-                        Ok(Some(value)) => match server_handshake_reply_route(
-                            inbound_mode,
-                            &req.from,
-                            inbound_relay_address.as_ref(),
-                        ) {
-                            ServerHandshakeReplyRoute::Reply => {
-                                req.reply_without_metadata(Some(value))
-                            }
-                            ServerHandshakeReplyRoute::Relay(to) => {
-                                if let Err(e) = dht.relay_with_tid(
-                                    PEER_HANDSHAKE,
-                                    target,
-                                    Some(value),
-                                    &to,
-                                    inbound_tid,
-                                ) {
-                                    tracing::debug!(err = %e, "server handshake relay_with_tid send failed");
+                        Ok(Some(value)) => {
+                            let reply_socket =
+                                take_server_reply_socket(&server_reply_sockets, &value);
+                            match server_handshake_reply_route(
+                                inbound_mode,
+                                &req.from,
+                                inbound_relay_address.as_ref(),
+                            ) {
+                                ServerHandshakeReplyRoute::Reply => {
+                                    req.reply_with_options(
+                                        Some(value),
+                                        ReplyOptions {
+                                            socket: reply_socket,
+                                            token: Some(false),
+                                            closer_nodes: Some(false),
+                                            ..ReplyOptions::default()
+                                        },
+                                    );
                                 }
-                                // A relayed inbound request is completed by the
-                                // preserved-tid chain, not by this hop's reply
-                                // channel.
-                                req.release();
+                                ServerHandshakeReplyRoute::Relay(to) => {
+                                    let relay_result = match reply_socket.as_ref() {
+                                        Some(socket) => dht.relay_with_tid_on_socket(
+                                            PEER_HANDSHAKE,
+                                            target,
+                                            Some(value),
+                                            &to,
+                                            inbound_tid,
+                                            socket,
+                                        ),
+                                        None => dht.relay_with_tid(
+                                            PEER_HANDSHAKE,
+                                            target,
+                                            Some(value),
+                                            &to,
+                                            inbound_tid,
+                                        ),
+                                    };
+                                    if let Err(e) = relay_result {
+                                        tracing::debug!(err = %e, "server handshake relay_with_tid send failed");
+                                    }
+                                    // A relayed inbound request is completed by the
+                                    // preserved-tid chain, not by this hop's reply
+                                    // channel.
+                                    req.release();
+                                }
+                                ServerHandshakeReplyRoute::Silent => req.release(),
                             }
-                            ServerHandshakeReplyRoute::Silent => req.release(),
-                        },
+                        }
                         Ok(None) | Err(_) => req.release(),
                     }
                 });
@@ -3129,6 +3430,7 @@ fn handle_peer_holepunch(
     dht: &DhtHandle,
     router: &Arc<Mutex<Router>>,
     server_tx: &mpsc::UnboundedSender<ServerEvent>,
+    server_reply_sockets: &ServerReplySockets,
 ) {
     let Some(value) = &req.value else {
         req.release();
@@ -3261,6 +3563,7 @@ fn handle_peer_holepunch(
             // original client (see HolepunchAction::ReplyTo above).
             let inbound_mode = msg.mode;
             let inbound_tid = req.tid;
+            let server_reply_sockets = Arc::clone(server_reply_sockets);
 
             let sent = server_tx
                 .send(ServerEvent::PeerHolepunch {
@@ -3276,32 +3579,55 @@ fn handle_peer_holepunch(
                 let dht = dht.clone();
                 tokio::spawn(async move {
                     match reply_rx.await {
-                        Ok(Some(value)) => match inbound_mode {
-                            crate::hyperdht_messages::MODE_FROM_CLIENT => {
-                                req.reply_without_metadata(Some(value))
-                            }
-                            crate::hyperdht_messages::MODE_FROM_RELAY
-                            | crate::hyperdht_messages::MODE_FROM_SECOND_RELAY => {
-                                if let Err(e) = dht.relay_with_tid(
-                                    PEER_HOLEPUNCH,
-                                    target,
-                                    Some(value),
-                                    &req.from,
-                                    inbound_tid,
-                                ) {
-                                    tracing::debug!(err = %e, "relay_with_tid send failed");
+                        Ok(Some(value)) => {
+                            let reply_socket =
+                                take_server_reply_socket(&server_reply_sockets, &value);
+                            match inbound_mode {
+                                crate::hyperdht_messages::MODE_FROM_CLIENT => {
+                                    req.reply_with_options(
+                                        Some(value),
+                                        ReplyOptions {
+                                            socket: reply_socket,
+                                            token: Some(false),
+                                            closer_nodes: Some(false),
+                                            ..ReplyOptions::default()
+                                        },
+                                    );
                                 }
-                                // The FE-holder used `req.relay`-style
-                                // forwarding to reach us; it is not awaiting
-                                // a REPLY for this REQUEST. Release the
-                                // inbound req so the deferred-reply pipeline
-                                // does not emit an auto-error REPLY racing
-                                // against the genuine REPLY arriving via the
-                                // chain's tail.
-                                req.release();
+                                crate::hyperdht_messages::MODE_FROM_RELAY
+                                | crate::hyperdht_messages::MODE_FROM_SECOND_RELAY => {
+                                    let relay_result = match reply_socket.as_ref() {
+                                        Some(socket) => dht.relay_with_tid_on_socket(
+                                            PEER_HOLEPUNCH,
+                                            target,
+                                            Some(value),
+                                            &req.from,
+                                            inbound_tid,
+                                            socket,
+                                        ),
+                                        None => dht.relay_with_tid(
+                                            PEER_HOLEPUNCH,
+                                            target,
+                                            Some(value),
+                                            &req.from,
+                                            inbound_tid,
+                                        ),
+                                    };
+                                    if let Err(e) = relay_result {
+                                        tracing::debug!(err = %e, "relay_with_tid send failed");
+                                    }
+                                    // The FE-holder used `req.relay`-style
+                                    // forwarding to reach us; it is not awaiting
+                                    // a REPLY for this REQUEST. Release the
+                                    // inbound req so the deferred-reply pipeline
+                                    // does not emit an auto-error REPLY racing
+                                    // against the genuine REPLY arriving via the
+                                    // chain's tail.
+                                    req.release();
+                                }
+                                _ => req.release(),
                             }
-                            _ => req.release(),
-                        },
+                        }
                         Ok(None) | Err(_) => req.release(),
                     }
                 });
@@ -3341,6 +3667,21 @@ fn to_hex(bytes: impl AsRef<[u8]>) -> String {
 mod tests {
     use super::*;
     use crate::hyperdht_messages::{FIREWALL_CONSISTENT, FIREWALL_RANDOM};
+
+    #[tokio::test]
+    async fn server_reply_socket_registry_is_one_shot() {
+        let registry: ServerReplySockets = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let runtime = UdxRuntime::new().expect("runtime");
+        let socket = runtime.create_socket().await.expect("socket");
+        let expected = socket.clone();
+        let reply_value = [0x5au8; 32];
+
+        set_server_reply_socket_inner(&registry, &reply_value, socket);
+        let taken =
+            take_server_reply_socket(&registry, &reply_value).expect("registered socket");
+        assert!(taken.is_same_socket(&expected));
+        assert!(take_server_reply_socket(&registry, &reply_value).is_none());
+    }
 
     #[test]
     fn hyperdht_config_defaults() {
@@ -3961,6 +4302,27 @@ mod tests {
         assert!(!should_direct_connect(true, FIREWALL_RANDOM, true, false));
         // CGNAT peer with no holepunch support → direct connect fallback.
         assert!(should_direct_connect(true, FIREWALL_RANDOM, false, false));
+    }
+
+    #[test]
+    fn announcer_relays_match_hyperdht_open_and_firewalled_ordering() {
+        let own = Ipv4Peer { host: "203.0.113.10".into(), port: 49737 };
+        let a = Ipv4Peer { host: "203.0.113.11".into(), port: 49737 };
+        let b = Ipv4Peer { host: "203.0.113.12".into(), port: 49737 };
+        let c = Ipv4Peer { host: "203.0.113.13".into(), port: 49737 };
+
+        assert_eq!(
+            announcer_relay_addresses(
+                FIREWALL_OPEN,
+                Some(own.clone()),
+                &[a.clone(), b.clone(), c.clone()],
+            ),
+            vec![own, a.clone(), b.clone()]
+        );
+        assert_eq!(
+            announcer_relay_addresses(FIREWALL_CONSISTENT, None, &[a.clone(), b.clone(), c.clone()]),
+            vec![a, b, c]
+        );
     }
 
     #[tokio::test]

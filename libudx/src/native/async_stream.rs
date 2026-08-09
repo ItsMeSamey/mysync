@@ -10,6 +10,42 @@ use crate::error::Result as UdxResult;
 use super::header::{Header, FLAG_END};
 use super::stream::{StreamEvent, StreamInner, DEFAULT_RWND, build_data_packet};
 
+/// Cloneable control handle for an active [`UdxAsyncStream`].
+///
+/// This can force-close a stream even after the async I/O object has been
+/// moved to another task, which is useful for connection managers performing
+/// duplicate-connection arbitration.
+#[derive(Clone)]
+pub struct UdxStreamControl {
+    inner: Arc<Mutex<StreamInner>>,
+}
+
+impl UdxStreamControl {
+    /// Request immediate transport destruction and send a UDX `DESTROY` packet.
+    pub fn destroy(&self) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tx) = guard.notify_tx {
+            let _ = tx.send(super::stream::StreamNotify::Destroy);
+        }
+    }
+
+    /// Bytes written into this UDX stream, excluding empty keepalives.
+    pub fn raw_bytes_written(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .raw_bytes_written
+    }
+
+    /// Bytes delivered from this UDX stream, excluding empty keepalives.
+    pub fn raw_bytes_read(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .raw_bytes_read
+    }
+}
+
 /// Adapter that implements [`tokio::io::AsyncRead`] and [`tokio::io::AsyncWrite`]
 /// over a [`super::stream::UdxStream`].
 ///
@@ -23,6 +59,7 @@ pub struct UdxAsyncStream {
     read_eof: bool,
     pending_ack: Option<oneshot::Receiver<UdxResult<()>>>,
     processor: Option<tokio::task::JoinHandle<()>>,
+    close_rx: Option<oneshot::Receiver<()>>,
     fin_queued: bool,
 }
 
@@ -31,6 +68,7 @@ impl UdxAsyncStream {
         inner: Arc<Mutex<StreamInner>>,
         read_rx: mpsc::UnboundedReceiver<StreamEvent>,
         processor: Option<tokio::task::JoinHandle<()>>,
+        close_rx: Option<oneshot::Receiver<()>>,
     ) -> Self {
         Self {
             inner,
@@ -40,7 +78,19 @@ impl UdxAsyncStream {
             read_eof: false,
             pending_ack: None,
             processor,
+            close_rx,
             fin_queued: false,
+        }
+    }
+
+    pub(crate) fn take_close_receiver(&mut self) -> Option<oneshot::Receiver<()>> {
+        self.close_rx.take()
+    }
+
+    /// Return a cloneable control handle that can force-close this transport.
+    pub fn control(&self) -> UdxStreamControl {
+        UdxStreamControl {
+            inner: Arc::clone(&self.inner),
         }
     }
 }

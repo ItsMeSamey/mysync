@@ -127,7 +127,13 @@ impl Nat {
     fn try_settle(&mut self) {
         let should = matches!(self.firewall, FIREWALL_OPEN | FIREWALL_CONSISTENT)
             || self.sampled >= NAT_MIN_SAMPLES;
-        if should && !self.analyzing_settled.swap(true, Ordering::AcqRel) {
+        if should {
+            self.settle_analysis();
+        }
+    }
+
+    fn settle_analysis(&self) {
+        if !self.analyzing_settled.swap(true, Ordering::AcqRel) {
             self.analyzing_notify.notify_waiters();
         }
     }
@@ -162,12 +168,18 @@ impl Nat {
     ) -> usize {
         if self.firewall != FIREWALL_UNKNOWN {
             drop(dht_reply_rx);
+            self.settle_analysis();
             return 0;
         }
 
         let candidates = dht.recent_nodes(max_samples + 5);
         if candidates.is_empty() {
             drop(dht_reply_rx);
+            // Node's Nat.autoSample() resolves `analyzing` once its retry
+            // budget is exhausted even if there were not enough reachable
+            // DHT nodes to classify the NAT. Keep FIREWALL_UNKNOWN, but do
+            // not leave callers of Holepuncher::analyze() blocked forever.
+            self.settle_analysis();
             return 0;
         }
 
@@ -216,6 +228,13 @@ impl Nat {
 
         joinset.abort_all();
         forwarder.abort();
+
+        // The JS sampler makes one retry pass and then resolves its
+        // `analyzing` promise even when fewer than `_minSamples` replies
+        // arrived. This implementation has a bounded candidate/timeout
+        // pass instead; reaching the end is the equivalent exhaustion
+        // point. The firewall may intentionally remain UNKNOWN.
+        self.settle_analysis();
         added
     }
 
@@ -560,6 +579,21 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(100), analyzing)
             .await
             .expect("analyzing did not resolve after destroy()");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn exhausted_sampling_can_settle_while_firewall_remains_unknown() {
+        let nat = Nat::new(true);
+        let analyzing = nat.analyzing();
+
+        // Node resolves Nat.analyzing after autoSample's retry budget even
+        // when there were too few replies to classify the firewall.
+        nat.settle_analysis();
+        assert_eq!(nat.firewall, FIREWALL_UNKNOWN);
+
+        tokio::time::timeout(std::time::Duration::from_millis(100), analyzing)
+            .await
+            .expect("analyzing did not resolve after sampling exhaustion");
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -356,6 +356,7 @@ enum DhtCommand {
         value: Option<Vec<u8>>,
         to: Ipv4Peer,
         preserve_tid: Option<u16>,
+        socket: Option<UdxSocket>,
     },
     SendReplyTo {
         tid: u16,
@@ -602,6 +603,7 @@ impl DhtHandle {
                 value,
                 to: to.clone(),
                 preserve_tid: None,
+                socket: None,
             })
             .map_err(|_| DhtError::ChannelClosed)
     }
@@ -628,6 +630,28 @@ impl DhtHandle {
                 value,
                 to: to.clone(),
                 preserve_tid: Some(tid),
+                socket: None,
+            })
+            .map_err(|_| DhtError::ChannelClosed)
+    }
+
+    pub(crate) fn relay_with_tid_on_socket(
+        &self,
+        command: u64,
+        target: Option<NodeId>,
+        value: Option<Vec<u8>>,
+        to: &Ipv4Peer,
+        tid: u16,
+        socket: &UdxSocket,
+    ) -> Result<(), DhtError> {
+        self.cmd_tx
+            .send(DhtCommand::Relay {
+                command,
+                target,
+                value,
+                to: to.clone(),
+                preserve_tid: Some(tid),
+                socket: Some(socket.clone()),
             })
             .map_err(|_| DhtError::ChannelClosed)
     }
@@ -1546,8 +1570,16 @@ impl DhtNode {
                 value,
                 to,
                 preserve_tid,
+                socket,
             } => {
-                self.io.relay(command, target, value, &to, preserve_tid);
+                self.io.relay_with_socket(
+                    command,
+                    target,
+                    value,
+                    &to,
+                    preserve_tid,
+                    socket.as_ref(),
+                );
             }
 
             DhtCommand::SendReplyTo {

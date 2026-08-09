@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `UdxStreamControl` provides cloneable transport shutdown plus raw read/write byte counters, allowing Hyperswarm-style duplicate arbitration and actor-owned connection teardown after the async stream has moved to user code.
+
+### Fixed
+
+- Forced stream destruction now emits a UDX `DESTROY`, terminates pending writes, wakes readers, and resolves the stream close signal. Raw receive accounting counts only first delivery, not retransmits.
+
 ## [1.7.3](https://github.com/Rightbracket/peeroxide/compare/libudx-v1.7.2...libudx-v1.7.3) - 2026-07-12
 
 ### Other

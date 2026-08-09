@@ -142,6 +142,40 @@ impl JsSwarm {
             "JS join failed: {reply}"
         );
     }
+
+
+    fn join_client(&mut self, topic_hex: &str) {
+        let id = self.send_cmd(serde_json::json!({ "cmd": "join_client", "topic": topic_hex }));
+        let reply = self.wait_reply(id);
+        assert!(
+            reply["ok"].as_bool().unwrap_or(false),
+            "JS client join failed: {reply}"
+        );
+    }
+
+    fn close_connections(&mut self) {
+        let id = self.send_cmd(serde_json::json!({ "cmd": "close_connections" }));
+        let reply = self.wait_reply(id);
+        assert!(
+            reply["ok"].as_bool().unwrap_or(false),
+            "JS close_connections failed: {reply}"
+        );
+    }
+
+    fn listen(&mut self) {
+        let id = self.send_cmd(serde_json::json!({ "cmd": "listen" }));
+        let reply = self.wait_reply(id);
+        assert!(reply["ok"].as_bool().unwrap_or(false), "JS listen failed: {reply}");
+    }
+
+    fn join_peer(&mut self, public_key_hex: &str) {
+        let id = self.send_cmd(serde_json::json!({
+            "cmd": "join_peer",
+            "publicKey": public_key_hex,
+        }));
+        let reply = self.wait_reply(id);
+        assert!(reply["ok"].as_bool().unwrap_or(false), "JS joinPeer failed: {reply}");
+    }
 }
 
 impl Drop for JsSwarm {
@@ -153,6 +187,21 @@ impl Drop for JsSwarm {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn rust_config(bs_port: u16) -> SwarmConfig {
+    let mut dht_config = DhtConfig::default();
+    dht_config.bootstrap = vec![format!("127.0.0.1:{bs_port}")];
+    dht_config.port = 0;
+    dht_config.host = "127.0.0.1".to_string();
+    dht_config.firewalled = true;
+
+    let mut hyper_config = HyperDhtConfig::default();
+    hyper_config.dht = dht_config;
+
+    let mut config = SwarmConfig::default();
+    config.dht = hyper_config;
+    config
 }
 
 #[tokio::test]
@@ -181,19 +230,7 @@ async fn run_interop() -> Result<(), Box<dyn std::error::Error>> {
 
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let mut dht_config = DhtConfig::default();
-    dht_config.bootstrap = vec![format!("127.0.0.1:{bs_port}")];
-    dht_config.port = 0;
-    dht_config.host = "127.0.0.1".to_string();
-    dht_config.firewalled = true;
-
-    let mut hyper_config = HyperDhtConfig::default();
-    hyper_config.dht = dht_config;
-
-    let mut config = SwarmConfig::default();
-    config.dht = hyper_config;
-
-    let (_task, handle, mut conn_rx) = spawn(config).await?;
+    let (_task, handle, mut conn_rx) = spawn(rust_config(bs_port)).await?;
     tracing::info!("Rust swarm started");
 
     handle
@@ -237,5 +274,119 @@ async fn run_interop() -> Result<(), Box<dyn std::error::Error>> {
     handle.destroy().await?;
     drop(js);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn rust_join_peer_connects_to_js_listener() -> Result<(), Box<dyn std::error::Error>> {
+    let mut js = JsSwarm::start();
+    let (bs_port, server_pk_hex) = js.read_ready();
+    js.listen();
+
+    let server_pk_vec = hex::decode(server_pk_hex)?;
+    let server_pk: [u8; 32] = server_pk_vec
+        .try_into()
+        .map_err(|_| "JS public key was not 32 bytes")?;
+
+    let (_task, handle, mut conn_rx) = spawn(rust_config(bs_port)).await?;
+    handle.join_peer(server_pk).await?;
+
+    let conn = tokio::time::timeout(Duration::from_secs(30), conn_rx.recv())
+        .await
+        .map_err(|_| "timed out waiting for explicit Rust→JS connection")?
+        .ok_or("connection channel closed")?;
+    assert!(conn.is_initiator);
+    assert_eq!(conn.remote_public_key(), &server_pk);
+
+    handle.destroy().await?;
+    drop(js);
+    Ok(())
+}
+
+#[tokio::test]
+async fn js_join_peer_connects_to_rust_listener() -> Result<(), Box<dyn std::error::Error>> {
+    let mut js = JsSwarm::start();
+    let (bs_port, _) = js.read_ready();
+
+    let (_task, handle, mut conn_rx) = spawn(rust_config(bs_port)).await?;
+    handle.listen().await?;
+    let rust_pk_hex = hex::encode(handle.key_pair().public_key);
+    js.join_peer(&rust_pk_hex);
+
+    let conn = tokio::time::timeout(Duration::from_secs(30), conn_rx.recv())
+        .await
+        .map_err(|_| "timed out waiting for explicit JS→Rust connection")?
+        .ok_or("connection channel closed")?;
+    assert!(!conn.is_initiator);
+
+    handle.destroy().await?;
+    drop(js);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rust_topic_server_accepts_js_client() -> Result<(), Box<dyn std::error::Error>> {
+    let mut js = JsSwarm::start();
+    let (bs_port, _) = js.read_ready();
+
+    let (_task, handle, mut conn_rx) = spawn(rust_config(bs_port)).await?;
+    let topic = discovery_key(b"peeroxide-hyperswarm-rust-server");
+    let topic_hex = hex::encode(topic);
+    let mut opts = JoinOpts::default();
+    opts.client = false;
+    handle.join(topic, opts).await?;
+    handle.flush().await?;
+
+    js.join_client(&topic_hex);
+
+    let conn = tokio::time::timeout(Duration::from_secs(30), conn_rx.recv())
+        .await
+        .map_err(|_| "timed out waiting for JS→Rust topic connection")?
+        .ok_or("connection channel closed")?;
+    assert!(!conn.is_initiator);
+
+    handle.destroy().await?;
+    drop(js);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rust_client_reconnects_after_js_closes_connection() -> Result<(), Box<dyn std::error::Error>> {
+    let mut js = JsSwarm::start();
+    let (bs_port, _) = js.read_ready();
+    let topic = discovery_key(b"peeroxide-hyperswarm-reconnect");
+    let topic_hex = hex::encode(topic);
+    js.join_server(&topic_hex);
+
+    let mut config = rust_config(bs_port);
+    config.backoffs = Some([
+        Duration::from_millis(100),
+        Duration::from_millis(200),
+        Duration::from_millis(300),
+        Duration::from_millis(400),
+    ]);
+    config.jitter = Duration::ZERO;
+    let (_task, handle, mut conn_rx) = spawn(config).await?;
+    let mut opts = JoinOpts::default();
+    opts.server = false;
+    handle.join(topic, opts).await?;
+
+    let first = tokio::time::timeout(Duration::from_secs(30), conn_rx.recv())
+        .await
+        .map_err(|_| "timed out waiting for first Rust→JS connection")?
+        .ok_or("connection channel closed")?;
+    assert!(first.is_initiator);
+
+    js.close_connections();
+
+    let second = tokio::time::timeout(Duration::from_secs(30), conn_rx.recv())
+        .await
+        .map_err(|_| "timed out waiting for Rust reconnect")?
+        .ok_or("connection channel closed before reconnect")?;
+    assert!(second.is_initiator);
+    assert_eq!(second.remote_public_key(), first.remote_public_key());
+
+    handle.destroy().await?;
+    drop(js);
     Ok(())
 }

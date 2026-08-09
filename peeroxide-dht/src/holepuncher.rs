@@ -53,6 +53,7 @@ pub struct Holepuncher {
     pub punching: bool,
     pub connected: bool,
     pub destroyed: bool,
+    firewalled: bool,
 
     pub remote_firewall: u64,
     pub remote_addresses: Vec<RemoteAddress>,
@@ -99,6 +100,7 @@ impl Holepuncher {
             punching: false,
             connected: false,
             destroyed: false,
+            firewalled,
             remote_firewall,
             remote_addresses: Vec::new(),
             remote_holepunching: false,
@@ -131,6 +133,11 @@ impl Holepuncher {
 
     pub fn primary_socket(&self) -> Option<&SocketRef> {
         self.sockets.first()
+    }
+
+    /// Return this punch socket's current NAT firewall classification.
+    pub fn firewall(&self) -> u64 {
+        self.nat.firewall
     }
 
     /// Enumerate IPv4 addresses of local network interfaces, paired with
@@ -174,9 +181,8 @@ impl Holepuncher {
     ///    peers reach us directly without requiring NAT hairpin.
     ///
     /// The reflexive samples come first because off-host punching is the
-    /// hot path; the LAN entries serve as a hairpin-free fallback that
-    /// Node achieves via its receiver-side `clientAddress.host ===
-    /// serverAddress.host` shortcut (which we do not yet implement).
+    /// hot path; LAN entries provide a hairpin-free fallback alongside the
+    /// higher-level same-network direct-connect shortcut.
     ///
     /// If autoSample produced nothing, only the LAN entries are returned
     /// (which itself falls back to `[127.0.0.1:port]` if no usable
@@ -237,13 +243,80 @@ impl Holepuncher {
         if !allow_reopen {
             return false;
         }
-        // Phase 3 MVP divergence from Node `_reopen()`: we do not destroy
-        // the NAT and rebuild the socket pool. We give the sampler a
-        // brief grace window and re-check `unstable()`. The outer probe
-        // loop in `run_holepunch_rounds` provides retry coverage; full
-        // reopen is a future extension if real-world peers need it.
+
+        // This compatibility method cannot rebuild the socket without the
+        // runtime/DHT context. Keep the historical grace re-check for direct
+        // low-level callers; HyperDHT/Swarm use `analyze_with_reopen`, which
+        // implements the full HyperDHT socket-reopen loop.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         !self.unstable()
+    }
+
+    /// Analyze the local NAT and, when requested, reopen the punch socket up
+    /// to HyperDHT's `MAX_REOPENS` limit before deciding whether the pair is
+    /// punchable. This mirrors `hyperdht/lib/holepuncher.js::_reopen()`.
+    ///
+    /// Existing callers of [`Self::analyze`] retain their previous API; the
+    /// high-level HyperDHT/Swarm paths use this context-aware variant so a
+    /// randomized/unknown first socket can be replaced and sampled again.
+    pub async fn analyze_with_reopen(
+        &mut self,
+        allow_reopen: bool,
+        pool: &SocketPool,
+        runtime: &libudx::UdxRuntime,
+        dht: &crate::rpc::DhtHandle,
+    ) -> bool {
+        const MAX_REOPENS: usize = 3;
+
+        self.nat.analyzing().await;
+        if !self.unstable() {
+            return true;
+        }
+        if !allow_reopen {
+            return false;
+        }
+
+        for _ in 0..MAX_REOPENS {
+            if !self.unstable() || self.destroyed || self.connected || self.punching {
+                break;
+            }
+            if self.reopen_primary_socket(pool, runtime).await.is_err() {
+                return false;
+            }
+            let _ = self.auto_sample(dht).await;
+            self.nat.analyzing().await;
+        }
+
+        coerce_firewall(self.nat.firewall) == FIREWALL_CONSISTENT
+    }
+
+    async fn reopen_primary_socket(
+        &mut self,
+        pool: &SocketPool,
+        runtime: &libudx::UdxRuntime,
+    ) -> Result<(), crate::socket_pool::SocketPoolError> {
+        // `_reopen()` replaces the holder and NAT analyzer. At analysis time
+        // punching has not started, so any existing birthday sockets are stale
+        // and can be released together with the old primary holder.
+        for task in self.recv_tasks.drain(..) {
+            task.abort();
+        }
+        self.sockets.clear();
+        self.nat.destroy();
+
+        let mut socket = pool.acquire(runtime).await?;
+        let recv_task = spawn_recv_adapter_for_socket(
+            &mut socket,
+            self.is_initiator,
+            self.event_tx.clone(),
+            Arc::clone(&self.connected_flag),
+        );
+        self.sockets.push(socket);
+        if let Some(task) = recv_task {
+            self.recv_tasks.push(task);
+        }
+        self.nat = Nat::new(self.firewalled);
+        Ok(())
     }
 
     pub async fn punch(
@@ -578,6 +651,35 @@ mod tests {
             host: host.into(),
             port,
         }
+    }
+
+    #[tokio::test]
+    async fn reopen_replaces_primary_socket_and_resets_nat() {
+        let runtime = libudx::UdxRuntime::new().expect("runtime");
+        let pool = SocketPool::new("127.0.0.1".into());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut puncher = Holepuncher::new(
+            &pool,
+            &runtime,
+            true,
+            true,
+            FIREWALL_CONSISTENT,
+            event_tx,
+        )
+        .await
+        .expect("holepuncher");
+
+        let old = puncher.primary_socket().expect("primary socket").socket.clone();
+        puncher.nat.firewall = FIREWALL_RANDOM;
+        puncher
+            .reopen_primary_socket(&pool, &runtime)
+            .await
+            .expect("reopen");
+        let new = puncher.primary_socket().expect("new primary socket").socket.clone();
+
+        assert!(!old.is_same_socket(&new));
+        assert_eq!(puncher.nat.firewall, FIREWALL_UNKNOWN);
+        puncher.destroy();
     }
 
     #[test]

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added Hyperswarm 4.17-compatible seed identity, retry/backoff controls, per-peer firewalling, explicit-peer/listen APIs, topic status snapshots, and connection statistics.
+
+### Fixed
+
+- Aligned topic announce/unannounce lifecycle, reconnect scheduling, peer priority/GC, outgoing caps, flush behavior, duplicate arbitration/accounting, incoming connection metadata, listener lifetime, NAT firewall advertisement, FE-holder relay advertisement, and blind-relay negotiation with Hyperswarm 4.17 semantics.
+- Incoming and outgoing connection-close signals now release peer slots and drive retry state; duplicate losers and swarm shutdown actively destroy their underlying UDX transports.
+- Firewalled server handshakes retain the FE-holder's real observed-address tuple, advertise the punch socket, and use HyperDHT `replyFromPuncher` routing instead of confusing blind-relay addresses with DHT forwarding relays.
+- Swarm shutdown now waits for discovery/listener cleanup and propagates DHT shutdown errors while remaining idempotent.
+- Discovery now treats the newest peer record as authoritative even when its relay list is empty, avoiding stale FE-holder routing hints; passive NAT reopens rebind the staged UDX listener to the replacement punch socket without changing the advertised stream id.
+
+
 ## [1.7.3](https://github.com/Rightbracket/peeroxide/compare/peeroxide-v1.7.2...peeroxide-v1.7.3) - 2026-07-12
 
 ### Other

@@ -60,7 +60,7 @@ pub use error::{Result, UdxError};
 
 mod native;
 
-pub use native::async_stream::UdxAsyncStream;
+pub use native::async_stream::{UdxAsyncStream, UdxStreamControl};
 pub use native::runtime::{RuntimeHandle, UdxRuntime};
 pub use native::socket::{Datagram, UdxSocket};
 pub use native::stream::UdxStream;

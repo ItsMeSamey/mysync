@@ -760,6 +760,18 @@ impl Io {
         to: &Ipv4Peer,
         preserve_tid: Option<u16>,
     ) -> bool {
+        self.relay_with_socket(command, target, value, to, preserve_tid, None)
+    }
+
+    pub(crate) fn relay_with_socket(
+        &mut self,
+        command: u64,
+        target: Option<NodeId>,
+        value: Option<Vec<u8>>,
+        to: &Ipv4Peer,
+        preserve_tid: Option<u16>,
+        socket_override: Option<&UdxSocket>,
+    ) -> bool {
         if self.destroying {
             return false;
         }
@@ -784,7 +796,11 @@ impl Io {
             SocketKind::Server
         };
 
-        let include_id = !self.ephemeral && socket_kind == SocketKind::Server;
+        let include_id = !self.ephemeral
+            && match socket_override {
+                Some(socket) => socket.is_same_socket(&self.server_socket),
+                None => socket_kind == SocketKind::Server,
+            };
         let id = if include_id {
             self.table.lock().ok().map(|t| *t.id())
         } else {
@@ -810,9 +826,12 @@ impl Io {
             }
         };
 
-        let socket = match socket_kind {
-            SocketKind::Client => &self.client_socket,
-            SocketKind::Server => &self.server_socket,
+        let socket = match socket_override {
+            Some(socket) => socket,
+            None => match socket_kind {
+                SocketKind::Client => &self.client_socket,
+                SocketKind::Server => &self.server_socket,
+            },
         };
 
         let buffer_len = buffer.len() as u64;

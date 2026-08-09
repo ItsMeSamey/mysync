@@ -204,6 +204,7 @@ pub(crate) struct ReplyContext {
 /// Bundled parameters for `send_reply_internal` to stay under clippy's argument limit.
 struct ReplyInternalParams {
     socket_kind: SocketKind,
+    socket_override: Option<UdxSocket>,
     tid: u16,
     target: Option<NodeId>,
     error: u64,
@@ -674,6 +675,7 @@ impl Io {
             &req.from,
             ReplyInternalParams {
                 socket_kind,
+                socket_override: None,
                 tid: req.tid,
                 target: req.target,
                 error,
@@ -696,11 +698,13 @@ impl Io {
         value: Option<&[u8]>,
         include_token: bool,
         include_closer_nodes: bool,
+        socket_override: Option<&UdxSocket>,
     ) {
         self.send_reply_internal(
             to,
             ReplyInternalParams {
                 socket_kind: ctx.socket_kind,
+                socket_override: socket_override.cloned(),
                 tid,
                 target,
                 error,
@@ -841,6 +845,18 @@ impl Io {
         to: &Ipv4Peer,
         value: Option<Vec<u8>>,
     ) -> bool {
+        self.reply_to_with_metadata(tid, target, to, value, true, true)
+    }
+
+    pub(crate) fn reply_to_with_metadata(
+        &mut self,
+        tid: u16,
+        target: Option<NodeId>,
+        to: &Ipv4Peer,
+        value: Option<Vec<u8>>,
+        include_token: bool,
+        include_closer_nodes: bool,
+    ) -> bool {
         if self.destroying {
             return false;
         }
@@ -855,11 +871,12 @@ impl Io {
             to,
             ReplyInternalParams {
                 socket_kind,
+                socket_override: None,
                 tid,
                 target,
                 error: 0,
-                include_token: false,
-                include_closer_nodes: false,
+                include_token,
+                include_closer_nodes,
                 value,
             },
         );
@@ -896,7 +913,11 @@ impl Io {
         to: &Ipv4Peer,
         params: ReplyInternalParams,
     ) {
-        let include_id = !self.ephemeral && params.socket_kind == SocketKind::Server;
+        let include_id = !self.ephemeral
+            && match params.socket_override.as_ref() {
+                Some(socket) => socket.is_same_socket(&self.server_socket),
+                None => params.socket_kind == SocketKind::Server,
+            };
 
         let (id, closer_nodes) = match self.table.lock() {
             Ok(table) => {
@@ -957,9 +978,12 @@ impl Io {
             }
         };
 
-        let socket = match params.socket_kind {
-            SocketKind::Client => &self.client_socket,
-            SocketKind::Server => &self.server_socket,
+        let socket = match params.socket_override.as_ref() {
+            Some(socket) => socket,
+            None => match params.socket_kind {
+                SocketKind::Client => &self.client_socket,
+                SocketKind::Server => &self.server_socket,
+            },
         };
 
         let bytes_len = bytes.len() as u64;
@@ -1034,6 +1058,7 @@ impl Io {
                             &from_clone,
                             ReplyInternalParams {
                                 socket_kind,
+                                socket_override: None,
                                 tid,
                                 target,
                                 error: ERROR_INVALID_TOKEN,

@@ -491,14 +491,7 @@ pub fn decode_plugin_request(state: &mut State) -> Result<PluginRequest> {
     let command = decode_uint(state)?;
     let flags = decode_uint(state)?;
     let value = if flags & 1 != 0 {
-        let len = decode_uint(state)? as usize;
-        let have = state.end.saturating_sub(state.start);
-        if have < len {
-            return Err(EncodingError::OutOfBounds { need: len, have });
-        }
-        let value = state.buffer[state.start..state.start + len].to_vec();
-        state.start += len;
-        Some(value)
+        compact_encoding::decode_buffer(state)?
     } else {
         None
     };
@@ -1912,6 +1905,10 @@ mod tests {
         let decoded = decode_plugin_request_from_bytes(&encoded).unwrap();
         assert_eq!(decoded, no_value);
 
+        // Node compact-encoding's `buffer` decodes a zero-length buffer as
+        // null. The plugin presence flag still makes the wire encoding
+        // distinct from an absent value, but the decoded JS API value is
+        // null, so mirror that behavior here.
         let empty_value = PluginRequest {
             plugin: "example".to_string(),
             version: 3,
@@ -1920,7 +1917,7 @@ mod tests {
         };
         let encoded = encode_plugin_request_to_bytes(&empty_value).unwrap();
         let decoded = decode_plugin_request_from_bytes(&encoded).unwrap();
-        assert_eq!(decoded, empty_value);
+        assert_eq!(decoded.value, None);
     }
 
     #[test]

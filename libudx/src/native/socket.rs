@@ -117,6 +117,14 @@ impl UdxSocket {
         }
     }
 
+    /// Returns whether two handles refer to the same underlying UDP socket.
+    ///
+    /// `UdxSocket` is a cheap-clone handle, so cloned handles compare as the
+    /// same socket even though they are distinct Rust values.
+    pub fn is_same_socket(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Bind the socket to a local address. Returns an error if already bound.
     pub async fn bind(&self, addr: SocketAddr) -> Result<()> {
         let socket = tokio::net::UdpSocket::bind(addr).await?;

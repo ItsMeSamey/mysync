@@ -1,6 +1,6 @@
 {
   "generator": "generate-hyperdht-golden.js",
-  "hyperdht_version": "6.30.0",
+  "hyperdht_version": "6.33.0",
   "fixtures": [
     {
       "type": "hyper_peer",
@@ -232,6 +232,39 @@
       "hex": "0001ff"
     },
     {
+      "type": "plugin_request",
+      "label": "plugin_request_no_value",
+      "fields": {
+        "plugin": "example",
+        "version": 1,
+        "command": 0,
+        "value": null
+      },
+      "hex": "076578616d706c65010000"
+    },
+    {
+      "type": "plugin_request",
+      "label": "plugin_request_value",
+      "fields": {
+        "plugin": "example",
+        "version": 2,
+        "command": 7,
+        "value": "68656c6c6f"
+      },
+      "hex": "076578616d706c650207010568656c6c6f"
+    },
+    {
+      "type": "plugin_request",
+      "label": "plugin_request_empty_value",
+      "fields": {
+        "plugin": "example",
+        "version": 3,
+        "command": 9,
+        "value": ""
+      },
+      "hex": "076578616d706c6503090100"
+    },
+    {
       "type": "namespace",
       "label": "NS_ANNOUNCE",
       "hex": "36386adddf9f6fd60db83a6f42fc159d1146aa8644037664230aaa1f0179d497"
@@ -255,6 +288,11 @@
       "type": "namespace",
       "label": "NS_PEER_HOLEPUNCH",
       "hex": "f1191cd5e67b10b54a507033280ed1ff0e12278268d5679c8f93d417210d168b"
+    },
+    {
+      "type": "namespace",
+      "label": "NS_PLUGIN",
+      "hex": "6b8a2a8623f28c6c02a1e22abe515ce31cafd9af61d4b69970639aa7eb96a8d5"
     },
     {
       "type": "handshake",

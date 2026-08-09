@@ -38,6 +38,15 @@ const CMD_DELAYED_PING: u64 = Command::DelayedPing as u64;
 
 const ERR_UNKNOWN_COMMAND: u64 = 1;
 
+type UserReply = (
+    u64,
+    Option<Vec<u8>>,
+    bool,
+    bool,
+    Option<Ipv4Peer>,
+    Option<UdxSocket>,
+);
+
 /// Internal sentinel sent on `UserRequest::reply_tx` by [`UserRequest::release`]
 /// to instruct the deferred-reply pipeline to suppress the auto-emitted REPLY
 /// packet (the relay-forwarding paths consume the inbound REQUEST without
@@ -176,6 +185,34 @@ pub struct UserRequestParams {
     pub retries: Option<u32>,
 }
 
+/// Options for replying to an incoming user request.
+///
+/// Mirrors Node `dht-rpc::Request.reply(value, opts)` / `error(code, opts)`:
+/// `to` and `socket` default to the inbound request's origin/socket;
+/// `closer_nodes` defaults to enabled; `token` defaults to enabled for
+/// successful replies and disabled for error replies.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct ReplyOptions {
+    /// Override the reply destination. Defaults to the request's `from` peer.
+    pub to: Option<Ipv4Peer>,
+    /// Override the socket used to send the reply. Defaults to the socket on
+    /// which the request arrived.
+    pub socket: Option<UdxSocket>,
+    /// Override token emission. `None` uses the Node dht-rpc default for the
+    /// selected operation (`true` for `reply`, `false` for `error`).
+    pub token: Option<bool>,
+    /// Override closer-node emission. `None` defaults to `true`.
+    pub closer_nodes: Option<bool>,
+}
+
+impl ReplyOptions {
+    /// Creates reply options using the Node dht-rpc defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// An incoming user-facing request forwarded from the DHT.
 #[non_exhaustive]
 pub struct UserRequest {
@@ -195,36 +232,70 @@ pub struct UserRequest {
     pub target: Option<NodeId>,
     /// Optional request payload.
     pub value: Option<Vec<u8>>,
-    reply_tx: Option<oneshot::Sender<(u64, Option<Vec<u8>>, bool, bool)>>,
+    reply_tx: Option<oneshot::Sender<UserReply>>,
 }
 
 impl UserRequest {
     /// Replies to the request with a value and success code.
     pub fn reply(&mut self, value: Option<Vec<u8>>) {
+        self.reply_with_options(value, ReplyOptions::default());
+    }
+
+    /// Replies to the request using explicit dht-rpc reply options.
+    pub fn reply_with_options(&mut self, value: Option<Vec<u8>>, options: ReplyOptions) {
         if let Some(tx) = self.reply_tx.take() {
-            let _ = tx.send((0, value, true, true));
+            let _ = tx.send((
+                0,
+                value,
+                options.token.unwrap_or(true),
+                options.closer_nodes.unwrap_or(true),
+                options.to,
+                options.socket,
+            ));
         }
     }
 
     /// Replies to the request with an error code.
     pub fn error(&mut self, code: u64) {
+        self.error_with_options(code, ReplyOptions::default());
+    }
+
+    /// Replies to the request with an error code and explicit dht-rpc options.
+    pub fn error_with_options(&mut self, code: u64, options: ReplyOptions) {
         if let Some(tx) = self.reply_tx.take() {
-            let _ = tx.send((code, None, false, true));
+            let _ = tx.send((
+                code,
+                None,
+                options.token.unwrap_or(false),
+                options.closer_nodes.unwrap_or(true),
+                options.to,
+                options.socket,
+            ));
         }
     }
 
     /// Reply without adding a token or closer-node list.
     pub(crate) fn reply_without_metadata(&mut self, value: Option<Vec<u8>>) {
-        if let Some(tx) = self.reply_tx.take() {
-            let _ = tx.send((0, value, false, false));
-        }
+        self.reply_with_options(
+            value,
+            ReplyOptions {
+                token: Some(false),
+                closer_nodes: Some(false),
+                ..ReplyOptions::default()
+            },
+        );
     }
 
     /// Reply with closer nodes but without generating a token.
     pub(crate) fn reply_with_closer_nodes_only(&mut self, value: Option<Vec<u8>>) {
-        if let Some(tx) = self.reply_tx.take() {
-            let _ = tx.send((0, value, false, true));
-        }
+        self.reply_with_options(
+            value,
+            ReplyOptions {
+                token: Some(false),
+                closer_nodes: Some(true),
+                ..ReplyOptions::default()
+            },
+        );
     }
 
     /// Consume the request without emitting any reply. The deferred-reply
@@ -242,7 +313,14 @@ impl UserRequest {
     /// the client to match on the first arrival (typically an error).
     pub fn release(&mut self) {
         if let Some(tx) = self.reply_tx.take() {
-            let _ = tx.send((SUPPRESS_REPLY_SENTINEL, None, false, false));
+            let _ = tx.send((
+                SUPPRESS_REPLY_SENTINEL,
+                None,
+                false,
+                false,
+                None,
+                None,
+            ));
         }
     }
 }
@@ -284,6 +362,8 @@ enum DhtCommand {
         target: Option<NodeId>,
         to: Ipv4Peer,
         value: Option<Vec<u8>>,
+        include_token: bool,
+        include_closer_nodes: bool,
     },
     SubscribeRequests {
         reply_tx: oneshot::Sender<mpsc::UnboundedReceiver<UserRequest>>,
@@ -338,8 +418,9 @@ enum StandaloneRequest {
 }
 
 struct DeferredReply {
-    from: Ipv4Peer,
+    to: Ipv4Peer,
     reply_ctx: ReplyContext,
+    socket_override: Option<UdxSocket>,
     tid: u16,
     target: Option<NodeId>,
     error: u64,
@@ -572,6 +653,27 @@ impl DhtHandle {
                 target,
                 to: to.clone(),
                 value,
+                include_token: true,
+                include_closer_nodes: true,
+            })
+            .map_err(|_| DhtError::ChannelClosed)
+    }
+
+    pub(crate) fn send_reply_to_without_metadata(
+        &self,
+        tid: u16,
+        target: Option<NodeId>,
+        to: &Ipv4Peer,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), DhtError> {
+        self.cmd_tx
+            .send(DhtCommand::SendReplyTo {
+                tid,
+                target,
+                to: to.clone(),
+                value,
+                include_token: false,
+                include_closer_nodes: false,
             })
             .map_err(|_| DhtError::ChannelClosed)
     }
@@ -938,8 +1040,9 @@ impl DhtNode {
         let duration = Duration::from_millis(delay_ms as u64);
         let tx = self.deferred_reply_tx.clone();
         let reply = DeferredReply {
-            from: req.from,
+            to: req.from,
             reply_ctx: req.reply_ctx,
+            socket_override: None,
             tid: req.tid,
             target: req.target,
             error: 0,
@@ -1017,7 +1120,7 @@ impl DhtNode {
     }
 
     fn forward_user_request(&mut self, req: crate::io::IncomingRequest) {
-        let (reply_tx, reply_rx) = oneshot::channel::<(u64, Option<Vec<u8>>, bool, bool)>();
+        let (reply_tx, reply_rx) = oneshot::channel::<UserReply>();
 
         let user_req = UserRequest {
             from: req.from.clone(),
@@ -1055,16 +1158,44 @@ impl DhtNode {
             let target = req.target;
             tokio::spawn(async move {
                 let outcome = match reply_rx.await {
-                    Ok((SUPPRESS_REPLY_SENTINEL, _, _, _)) => None,
-                    Ok((error, value, include_token, include_closer_nodes)) => {
-                        Some((error, value, include_token, include_closer_nodes))
-                    }
-                    Err(_) => Some((ERR_UNKNOWN_COMMAND, None, false, true)),
+                    Ok((SUPPRESS_REPLY_SENTINEL, _, _, _, _, _)) => None,
+                    Ok((
+                        error,
+                        value,
+                        include_token,
+                        include_closer_nodes,
+                        to,
+                        socket_override,
+                    )) => Some((
+                        error,
+                        value,
+                        include_token,
+                        include_closer_nodes,
+                        to.unwrap_or_else(|| from.clone()),
+                        socket_override,
+                    )),
+                    Err(_) => Some((
+                        ERR_UNKNOWN_COMMAND,
+                        None,
+                        false,
+                        true,
+                        from.clone(),
+                        None,
+                    )),
                 };
-                if let Some((error, value, include_token, include_closer_nodes)) = outcome {
+                if let Some((
+                    error,
+                    value,
+                    include_token,
+                    include_closer_nodes,
+                    to,
+                    socket_override,
+                )) = outcome
+                {
                     let _ = deferred_tx.send(DeferredReply {
-                        from,
+                        to,
                         reply_ctx,
+                        socket_override,
                         tid,
                         target,
                         error,
@@ -1424,8 +1555,17 @@ impl DhtNode {
                 target,
                 to,
                 value,
+                include_token,
+                include_closer_nodes,
             } => {
-                self.io.reply_to(tid, target, &to, value);
+                self.io.reply_to_with_metadata(
+                    tid,
+                    target,
+                    &to,
+                    value,
+                    include_token,
+                    include_closer_nodes,
+                );
             }
 
             DhtCommand::SubscribeRequests { reply_tx } => {
@@ -1739,7 +1879,7 @@ impl DhtNode {
 
     fn handle_deferred_reply(&mut self, reply: DeferredReply) {
         self.io.send_reply_deferred(
-            &reply.from,
+            &reply.to,
             reply.reply_ctx,
             reply.tid,
             reply.target,
@@ -1747,6 +1887,7 @@ impl DhtNode {
             reply.value.as_deref(),
             reply.include_token,
             reply.include_closer_nodes,
+            reply.socket_override.as_ref(),
         );
     }
 
@@ -1887,9 +2028,7 @@ pub async fn spawn(
 mod tests {
     use super::*;
 
-    fn make_user_request(
-        reply_tx: oneshot::Sender<(u64, Option<Vec<u8>>, bool, bool)>,
-    ) -> UserRequest {
+    fn make_user_request(reply_tx: oneshot::Sender<UserReply>) -> UserRequest {
         UserRequest {
             from: Ipv4Peer {
                 host: "127.0.0.1".to_string(),
@@ -1910,12 +2049,84 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         let mut req = make_user_request(tx);
         req.reply_without_metadata(Some(vec![1]));
-        assert_eq!(rx.await.expect("reply"), (0, Some(vec![1]), false, false));
+        let (error, value, token, closer_nodes, to, socket) = rx.await.expect("reply");
+        assert_eq!(error, 0);
+        assert_eq!(value, Some(vec![1]));
+        assert!(!token);
+        assert!(!closer_nodes);
+        assert!(to.is_none());
+        assert!(socket.is_none());
 
         let (tx, rx) = oneshot::channel();
         let mut req = make_user_request(tx);
         req.reply_with_closer_nodes_only(None);
-        assert_eq!(rx.await.expect("reply"), (0, None, false, true));
+        let (error, value, token, closer_nodes, to, socket) = rx.await.expect("reply");
+        assert_eq!(error, 0);
+        assert!(value.is_none());
+        assert!(!token);
+        assert!(closer_nodes);
+        assert!(to.is_none());
+        assert!(socket.is_none());
+    }
+
+    #[tokio::test]
+    async fn user_request_reply_options_match_node_defaults_and_overrides() {
+        let (tx, rx) = oneshot::channel();
+        let mut req = make_user_request(tx);
+        req.reply(Some(vec![1, 2]));
+        let (error, value, token, closer_nodes, to, socket) = rx.await.expect("reply");
+        assert_eq!(error, 0);
+        assert_eq!(value, Some(vec![1, 2]));
+        assert!(token, "Node Request.reply defaults token=true");
+        assert!(closer_nodes, "Node Request.reply defaults closerNodes=true");
+        assert!(to.is_none(), "destination defaults to request.from");
+        assert!(socket.is_none(), "socket defaults to inbound request socket");
+
+        let runtime = UdxRuntime::new().expect("runtime");
+        let reply_socket = runtime.create_socket().await.expect("socket");
+        let expected_socket = reply_socket.clone();
+        let destination = Ipv4Peer {
+            host: "10.0.0.2".to_string(),
+            port: 4242,
+        };
+
+        let (tx, rx) = oneshot::channel();
+        let mut req = make_user_request(tx);
+        req.reply_with_options(
+            None,
+            ReplyOptions {
+                to: Some(destination.clone()),
+                socket: Some(reply_socket),
+                token: Some(false),
+                closer_nodes: Some(false),
+            },
+        );
+        let (error, value, token, closer_nodes, to, socket) = rx.await.expect("reply");
+        assert_eq!(error, 0);
+        assert!(value.is_none());
+        assert!(!token);
+        assert!(!closer_nodes);
+        assert_eq!(to, Some(destination));
+        assert!(
+            socket
+                .as_ref()
+                .is_some_and(|s| s.is_same_socket(&expected_socket)),
+            "socket override must preserve the selected UDX socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_request_error_options_match_node_defaults() {
+        let (tx, rx) = oneshot::channel();
+        let mut req = make_user_request(tx);
+        req.error(17);
+        let (error, value, token, closer_nodes, to, socket) = rx.await.expect("error reply");
+        assert_eq!(error, 17);
+        assert!(value.is_none());
+        assert!(!token, "Node Request.error defaults token=false");
+        assert!(closer_nodes, "Node Request.error defaults closerNodes=true");
+        assert!(to.is_none());
+        assert!(socket.is_none());
     }
 
     #[tokio::test]
@@ -1923,10 +2134,13 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         let mut req = make_user_request(tx);
         req.release();
-        assert_eq!(
-            rx.await.expect("release sentinel"),
-            (SUPPRESS_REPLY_SENTINEL, None, false, false)
-        );
+        let (error, value, token, closer_nodes, to, socket) = rx.await.expect("release sentinel");
+        assert_eq!(error, SUPPRESS_REPLY_SENTINEL);
+        assert!(value.is_none());
+        assert!(!token);
+        assert!(!closer_nodes);
+        assert!(to.is_none());
+        assert!(socket.is_none());
     }
 
     #[test]

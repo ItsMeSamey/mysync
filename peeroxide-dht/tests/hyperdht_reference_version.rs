@@ -28,13 +28,24 @@ fn node_interop_harness_pins_hyperdht_6_33() {
 }
 
 #[test]
-fn legacy_golden_fixture_keeps_its_generation_version() {
+fn golden_fixture_matches_current_hyperdht_target() {
     let fixtures: Value =
         serde_json::from_str(include_str!("../../tests/interop/hyperdht-fixtures.json"))
             .expect("HyperDHT golden fixture must be valid JSON");
     assert_eq!(
         fixtures["hyperdht_version"].as_str(),
-        Some("6.30.0"),
-        "do not relabel old golden bytes as 6.33 without regenerating them"
+        Some(EXPECTED_HYPERDHT_VERSION),
+        "golden bytes must be regenerated with the exact compatibility target"
+    );
+
+    let plugin_fixtures = fixtures["fixtures"]
+        .as_array()
+        .expect("fixtures array")
+        .iter()
+        .filter(|fixture| fixture["type"].as_str() == Some("plugin_request"))
+        .count();
+    assert!(
+        plugin_fixtures > 0,
+        "HyperDHT 6.33 golden corpus must cover pluginRequest"
     );
 }

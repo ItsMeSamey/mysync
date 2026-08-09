@@ -1624,7 +1624,7 @@ impl HyperDhtHandle {
 
         let hs_result = {
             let router = self.router.lock().map_err(|_| HyperDhtError::ChannelClosed)?;
-            router.validate_handshake_reply(&reply_value, relay, &resp.from, &resp.to)?
+            router.validate_handshake_reply_with_to(&reply_value, relay, &resp.from, &resp.to)?
         };
 
         let remote_payload = nw.recv(&hs_result.noise)?;
@@ -2992,7 +2992,9 @@ fn handle_peer_handshake(
                 to = %format!("{}:{}", to.host, to.port),
                 "handshake REPLY_TO — finalise tid-preserved chain"
             );
-            if let Err(e) = dht.send_reply_to(req.tid, req.target, &to, Some(value)) {
+            if let Err(e) =
+                dht.send_reply_to_without_metadata(req.tid, req.target, &to, Some(value))
+            {
                 tracing::debug!(err = %e, "ReplyTo: send_reply_to failed");
             }
             // The inbound REQUEST came from the server via its relay_with_tid;
@@ -3191,7 +3193,9 @@ fn handle_peer_holepunch(
                 to = %format!("{}:{}", to.host, to.port),
                 "holepunch REPLY_TO — finalise tid-preserved chain"
             );
-            if let Err(e) = dht.send_reply_to(req.tid, req.target, &to, Some(value)) {
+            if let Err(e) =
+                dht.send_reply_to_without_metadata(req.tid, req.target, &to, Some(value))
+            {
                 tracing::debug!(err = %e, "ReplyTo: send_reply_to failed");
             }
             // The inbound REQUEST came from the server via its relay_with_tid;
@@ -3229,7 +3233,9 @@ fn handle_peer_holepunch(
                 to = %format!("{}:{}", to.host, to.port),
                 "holepunch legacy Reply action — treating as ReplyTo"
             );
-            if let Err(e) = dht.send_reply_to(req.tid, req.target, &to, Some(value)) {
+            if let Err(e) =
+                dht.send_reply_to_without_metadata(req.tid, req.target, &to, Some(value))
+            {
                 tracing::debug!(err = %e, "legacy Reply: send_reply_to failed");
             }
             req.release();

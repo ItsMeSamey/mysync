@@ -230,6 +230,37 @@ fixtures.push({
   hex: encodeHex(m.mutableSignable, msZero),
 });
 
+// ── pluginRequest fixtures (HyperDHT >= 6.33) ──────────────────────────────
+
+const pluginRequestVariants = [
+  {
+    label: 'plugin_request_no_value',
+    val: { plugin: 'example', version: 1, command: 0, value: null },
+  },
+  {
+    label: 'plugin_request_value',
+    val: { plugin: 'example', version: 2, command: 7, value: Buffer.from('hello') },
+  },
+  {
+    label: 'plugin_request_empty_value',
+    val: { plugin: 'example', version: 3, command: 9, value: Buffer.alloc(0) },
+  },
+];
+
+for (const { label, val } of pluginRequestVariants) {
+  fixtures.push({
+    type: 'plugin_request',
+    label,
+    fields: {
+      plugin: val.plugin,
+      version: val.version,
+      command: val.command,
+      value: val.value === null ? null : val.value.toString('hex'),
+    },
+    hex: encodeHex(m.pluginRequest, val),
+  });
+}
+
 // ── namespace derivation fixtures ────────────────────────────────────────────
 
 for (const [label, buf] of Object.entries(NS)) {

@@ -1,19 +1,20 @@
 use peeroxide_dht::crypto::{
-    NS_ANNOUNCE, NS_MUTABLE_PUT, NS_PEER_HANDSHAKE, NS_PEER_HOLEPUNCH, NS_UNANNOUNCE,
+    NS_ANNOUNCE, NS_MUTABLE_PUT, NS_PEER_HANDSHAKE, NS_PEER_HOLEPUNCH, NS_PLUGIN,
+    NS_UNANNOUNCE,
 };
 use peeroxide_dht::hyperdht_messages::{
     decode_announce_from_bytes, decode_handshake_from_bytes, decode_holepunch_msg_from_bytes,
     decode_holepunch_payload_from_bytes, decode_hyper_peer_from_bytes,
     decode_lookup_raw_reply_from_bytes, decode_mutable_get_response_from_bytes,
     decode_mutable_put_request_from_bytes, decode_mutable_signable_from_bytes,
-    decode_noise_payload_from_bytes, encode_announce_to_bytes, encode_handshake_to_bytes,
-    encode_holepunch_msg_to_bytes, encode_holepunch_payload_to_bytes,
+    decode_noise_payload_from_bytes, decode_plugin_request_from_bytes, encode_announce_to_bytes,
+    encode_handshake_to_bytes, encode_holepunch_msg_to_bytes, encode_holepunch_payload_to_bytes,
     encode_hyper_peer_to_bytes, encode_lookup_raw_reply_to_bytes,
     encode_mutable_get_response_to_bytes, encode_mutable_put_request_to_bytes,
-    encode_mutable_signable_to_bytes, encode_noise_payload_to_bytes, AnnounceMessage,
-    HandshakeMessage, HolepunchInfo, HolepunchMessage, HolepunchPayload, HyperPeer,
+    encode_mutable_signable_to_bytes, encode_noise_payload_to_bytes, encode_plugin_request_to_bytes,
+    AnnounceMessage, HandshakeMessage, HolepunchInfo, HolepunchMessage, HolepunchPayload, HyperPeer,
     LookupRawReply, MutableGetResponse, MutablePutRequest, MutableSignable, NoisePayload,
-    RelayInfo, RelayThroughInfo, SecretStreamInfo, UdxInfo,
+    PluginRequest, RelayInfo, RelayThroughInfo, SecretStreamInfo, UdxInfo,
 };
 use peeroxide_dht::messages::Ipv4Peer;
 use serde::Deserialize;
@@ -356,6 +357,47 @@ fn golden_mutable_signable() {
 }
 
 #[test]
+fn golden_plugin_request() {
+    for f in load_fixtures()
+        .iter()
+        .filter(|f| f.typ == "plugin_request")
+    {
+        let expected = hex_bytes(&f.hex);
+        let flds = &f.fields;
+        let value = if flds["value"].is_null() {
+            None
+        } else {
+            Some(hex::decode(flds["value"].as_str().expect("value hex")).unwrap())
+        };
+        let m = PluginRequest {
+            plugin: flds["plugin"].as_str().expect("plugin").to_string(),
+            version: flds["version"].as_u64().expect("version"),
+            command: flds["command"].as_u64().expect("command"),
+            value,
+        };
+
+        let encoded = encode_plugin_request_to_bytes(&m)
+            .unwrap_or_else(|e| panic!("ENCODE {}: {e}", f.label));
+        assert_eq!(
+            encoded, expected,
+            "ENCODE mismatch {}: expected {}, got {}",
+            f.label, f.hex, hex::encode(&encoded)
+        );
+
+        let decoded = decode_plugin_request_from_bytes(&expected)
+            .unwrap_or_else(|e| panic!("DECODE {}: {e}", f.label));
+        assert_eq!(decoded.plugin, m.plugin, "plugin mismatch: {}", f.label);
+        assert_eq!(decoded.version, m.version, "version mismatch: {}", f.label);
+        assert_eq!(decoded.command, m.command, "command mismatch: {}", f.label);
+        let expected_value = match m.value {
+            Some(ref value) if value.is_empty() => None,
+            _ => m.value.clone(),
+        };
+        assert_eq!(decoded.value, expected_value, "value mismatch: {}", f.label);
+    }
+}
+
+#[test]
 fn golden_namespaces() {
     let ns_map = [
         ("NS_ANNOUNCE", &*NS_ANNOUNCE),
@@ -363,6 +405,7 @@ fn golden_namespaces() {
         ("NS_MUTABLE_PUT", &*NS_MUTABLE_PUT),
         ("NS_PEER_HANDSHAKE", &*NS_PEER_HANDSHAKE),
         ("NS_PEER_HOLEPUNCH", &*NS_PEER_HOLEPUNCH),
+        ("NS_PLUGIN", &*NS_PLUGIN),
     ];
 
     for f in load_fixtures().iter().filter(|f| f.typ == "namespace") {

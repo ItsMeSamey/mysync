@@ -115,7 +115,32 @@ impl Router {
             .retain(|_, entry| entry.has_server || entry.inserted.elapsed() <= self.ttl);
     }
 
+    /// Validates a handshake reply using the historical three-argument API.
+    ///
+    /// This preserves the original behavior where `client_address` falls back
+    /// to `actual_from`. Call [`Self::validate_handshake_reply_with_to`] when
+    /// the dht-rpc response's reflexive `to` address is available.
     pub fn validate_handshake_reply(
+        &self,
+        reply_value: &[u8],
+        expected_from: &Ipv4Peer,
+        actual_from: &Ipv4Peer,
+    ) -> Result<HandshakeResult> {
+        self.validate_handshake_reply_with_to(
+            reply_value,
+            expected_from,
+            actual_from,
+            actual_from,
+        )
+    }
+
+    /// Validates a handshake reply while preserving the reflexive `to`
+    /// address reported by dht-rpc.
+    ///
+    /// This is the additive counterpart to [`Self::validate_handshake_reply`]
+    /// for callers that have access to the full response metadata. It mirrors
+    /// HyperDHT's `peerHandshake()` result, where `clientAddress` is `res.to`.
+    pub fn validate_handshake_reply_with_to(
         &self,
         reply_value: &[u8],
         expected_from: &Ipv4Peer,
@@ -671,12 +696,31 @@ mod tests {
 
         let router = Router::new();
         let result = router
-            .validate_handshake_reply(&encoded, &from, &from, &peer("9.9.9.9", 9999))
+            .validate_handshake_reply(&encoded, &from, &from)
             .unwrap();
         assert_eq!(result.noise, vec![1, 2, 3]);
         assert!(!result.relayed);
         assert_eq!(result.server_address.host, "1.2.3.4");
-        assert_eq!(result.client_address, peer("9.9.9.9", 9999));
+        assert_eq!(result.client_address, from);
+    }
+
+    #[test]
+    fn validate_handshake_reply_with_to_preserves_reflexive_address() {
+        let reply_msg = HandshakeMessage {
+            mode: MODE_REPLY,
+            noise: vec![1, 2, 3],
+            peer_address: None,
+            relay_address: None,
+        };
+        let encoded = hyperdht_messages::encode_handshake_to_bytes(&reply_msg).unwrap();
+        let from = peer("1.2.3.4", 1000);
+        let reflexive = peer("9.9.9.9", 9999);
+
+        let router = Router::new();
+        let result = router
+            .validate_handshake_reply_with_to(&encoded, &from, &from, &reflexive)
+            .unwrap();
+        assert_eq!(result.client_address, reflexive);
     }
 
     #[test]
@@ -691,7 +735,9 @@ mod tests {
         let from = peer("1.2.3.4", 1000);
 
         let router = Router::new();
-        assert!(router.validate_handshake_reply(&encoded, &from, &from, &peer("9.9.9.9", 9999)).is_err());
+        assert!(router
+            .validate_handshake_reply(&encoded, &from, &from)
+            .is_err());
     }
 
     #[test]
@@ -706,7 +752,11 @@ mod tests {
 
         let router = Router::new();
         assert!(router
-            .validate_handshake_reply(&encoded, &peer("1.2.3.4", 1000), &peer("5.6.7.8", 2000), &peer("9.9.9.9", 9999))
+            .validate_handshake_reply(
+                &encoded,
+                &peer("1.2.3.4", 1000),
+                &peer("5.6.7.8", 2000),
+            )
             .is_err());
     }
 

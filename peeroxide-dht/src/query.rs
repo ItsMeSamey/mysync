@@ -40,6 +40,8 @@ pub(crate) struct QueryNode {
 pub struct QueryReply {
     /// The peer that replied.
     pub from: Ipv4Peer,
+    /// Reflexive address: our address as observed by that peer.
+    pub to: Ipv4Peer,
     /// Validated node ID (non-`None` only if the peer proved its address).
     pub from_id: Option<NodeId>,
     /// Round-trip token the peer echoed back (for commit operations).
@@ -70,6 +72,7 @@ pub struct QueryResult {
 #[derive(Debug)]
 pub(crate) struct IoResponseData {
     pub from: Ipv4Peer,
+    pub to: Ipv4Peer,
     pub from_id: Option<NodeId>,
     pub token: Option<[u8; 32]>,
     pub closer_nodes: Vec<Ipv4Peer>,
@@ -264,6 +267,7 @@ impl Query {
                 if self.is_closer(&id) {
                     let reply = QueryReply {
                         from: data.from.clone(),
+                        to: data.to.clone(),
                         from_id: data.from_id,
                         token: data.token,
                         closer_nodes: data.closer_nodes.clone(),
@@ -728,6 +732,7 @@ mod tests {
     fn reply_with_id(id: NodeId, port: u16) -> QueryReply {
         QueryReply {
             from: peer("127.0.0.1", port),
+            to: peer("127.0.0.1", 9999),
             from_id: Some(id),
             token: None,
             closer_nodes: vec![],
@@ -861,6 +866,30 @@ mod tests {
         let mut farther = [0u8; 32];
         farther[0] = 0x08; // xor=8 > 4
         assert!(!q.is_closer(&farther));
+    }
+
+
+    #[test]
+    fn on_response_preserves_reflexive_address() {
+        let target = [0u8; 32];
+        let (mut q, _) = make_query(target);
+        let mut responder_id = [0u8; 32];
+        responder_id[0] = 1;
+        let reflexive = peer("203.0.113.10", 4242);
+
+        let _ = q.on_response(IoResponseData {
+            from: peer("198.51.100.20", 49737),
+            to: reflexive.clone(),
+            from_id: Some(responder_id),
+            token: None,
+            closer_nodes: vec![],
+            error: 0,
+            value: None,
+            rtt: Duration::from_millis(5),
+        });
+
+        assert_eq!(q.closest_replies.len(), 1);
+        assert_eq!(q.closest_replies[0].to, reflexive);
     }
 
     // ── DhtConfig defaults ────────────────────────────────────────────────────

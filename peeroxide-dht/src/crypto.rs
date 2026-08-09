@@ -77,6 +77,9 @@ pub static NS_PEER_HANDSHAKE: LazyLock<[u8; 32]> =
 /// Precomputed namespace hash for peer holepunch operations.
 pub static NS_PEER_HOLEPUNCH: LazyLock<[u8; 32]> =
     LazyLock::new(|| namespace("hyperswarm/dht", &[1])[0]);
+/// Precomputed namespace hash for HyperDHT plugin operations.
+pub static NS_PLUGIN: LazyLock<[u8; 32]> =
+    LazyLock::new(|| namespace("hyperswarm/dht", &[10])[0]);
 
 // ── Ed25519 sign / verify ───────────────────────────────────────────────────
 
@@ -174,16 +177,18 @@ mod tests {
         assert_ne!(*NS_MUTABLE_PUT, [0u8; 32]);
         assert_ne!(*NS_PEER_HANDSHAKE, [0u8; 32]);
         assert_ne!(*NS_PEER_HOLEPUNCH, [0u8; 32]);
+        assert_ne!(*NS_PLUGIN, [0u8; 32]);
     }
 
     #[test]
     fn namespace_statics_match_inline() {
-        let ns = namespace("hyperswarm/dht", &[4, 5, 6, 0, 1]);
+        let ns = namespace("hyperswarm/dht", &[4, 5, 6, 0, 1, 10]);
         assert_eq!(*NS_ANNOUNCE, ns[0]);
         assert_eq!(*NS_UNANNOUNCE, ns[1]);
         assert_eq!(*NS_MUTABLE_PUT, ns[2]);
         assert_eq!(*NS_PEER_HANDSHAKE, ns[3]);
         assert_eq!(*NS_PEER_HOLEPUNCH, ns[4]);
+        assert_eq!(*NS_PLUGIN, ns[5]);
     }
 
     #[test]

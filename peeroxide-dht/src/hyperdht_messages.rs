@@ -29,6 +29,8 @@ pub const MUTABLE_GET: u64 = 7;
 pub const IMMUTABLE_PUT: u64 = 8;
 /// Command ID for immutable get requests.
 pub const IMMUTABLE_GET: u64 = 9;
+/// Command ID for HyperDHT plugin requests.
+pub const PLUGIN: u64 = 10;
 
 // ── Handshake routing modes ─────────────────────────────────────────────────
 
@@ -442,6 +444,85 @@ pub fn encode_mutable_signable_to_bytes(m: &MutableSignable) -> Result<Vec<u8>> 
 pub fn decode_mutable_signable_from_bytes(buf: &[u8]) -> Result<MutableSignable> {
     let mut state = State::from_buffer(buf);
     decode_mutable_signable(&mut state)
+}
+
+// ── PluginRequest ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// HyperDHT plugin request envelope.
+pub struct PluginRequest {
+    /// Registered plugin name.
+    pub plugin: String,
+    /// Plugin protocol version.
+    pub version: u64,
+    /// Plugin-defined command identifier.
+    pub command: u64,
+    /// Optional plugin-defined payload.
+    pub value: Option<Vec<u8>>,
+}
+
+/// Pre-encodes a [`PluginRequest`] to calculate the required buffer size.
+pub fn preencode_plugin_request(state: &mut State, m: &PluginRequest) {
+    compact_encoding::preencode_string(state, &m.plugin);
+    preencode_uint(state, m.version);
+    preencode_uint(state, m.command);
+    preencode_uint(state, if m.value.is_some() { 1 } else { 0 });
+    if let Some(value) = &m.value {
+        compact_encoding::preencode_buffer(state, Some(value));
+    }
+}
+
+/// Encodes a [`PluginRequest`] into the compact-encoding buffer.
+pub fn encode_plugin_request(state: &mut State, m: &PluginRequest) -> Result<()> {
+    compact_encoding::encode_string(state, &m.plugin);
+    encode_uint(state, m.version);
+    encode_uint(state, m.command);
+    encode_uint(state, if m.value.is_some() { 1 } else { 0 });
+    if let Some(value) = &m.value {
+        compact_encoding::encode_buffer(state, Some(value));
+    }
+    Ok(())
+}
+
+/// Decodes a [`PluginRequest`] from the compact-encoding buffer.
+pub fn decode_plugin_request(state: &mut State) -> Result<PluginRequest> {
+    let plugin = compact_encoding::decode_string(state)?;
+    let version = decode_uint(state)?;
+    let command = decode_uint(state)?;
+    let flags = decode_uint(state)?;
+    let value = if flags & 1 != 0 {
+        let len = decode_uint(state)? as usize;
+        let have = state.end.saturating_sub(state.start);
+        if have < len {
+            return Err(EncodingError::OutOfBounds { need: len, have });
+        }
+        let value = state.buffer[state.start..state.start + len].to_vec();
+        state.start += len;
+        Some(value)
+    } else {
+        None
+    };
+    Ok(PluginRequest {
+        plugin,
+        version,
+        command,
+        value,
+    })
+}
+
+/// Serializes a [`PluginRequest`] to a byte vector.
+pub fn encode_plugin_request_to_bytes(m: &PluginRequest) -> Result<Vec<u8>> {
+    let mut state = State::new();
+    preencode_plugin_request(&mut state, m);
+    state.alloc();
+    encode_plugin_request(&mut state, m)?;
+    Ok(state.buffer)
+}
+
+/// Deserializes a [`PluginRequest`] from bytes.
+pub fn decode_plugin_request_from_bytes(buf: &[u8]) -> Result<PluginRequest> {
+    let mut state = State::from_buffer(buf);
+    decode_plugin_request(&mut state)
 }
 
 // ── ipv4 peer array helpers ─────────────────────────────────────────────────
@@ -1810,6 +1891,39 @@ mod tests {
     }
 
     #[test]
+    fn plugin_request_roundtrip() {
+        let request = PluginRequest {
+            plugin: "example".to_string(),
+            version: 3,
+            command: 7,
+            value: Some(b"payload".to_vec()),
+        };
+        let encoded = encode_plugin_request_to_bytes(&request).unwrap();
+        let decoded = decode_plugin_request_from_bytes(&encoded).unwrap();
+        assert_eq!(decoded, request);
+
+        let no_value = PluginRequest {
+            plugin: "example".to_string(),
+            version: 3,
+            command: 8,
+            value: None,
+        };
+        let encoded = encode_plugin_request_to_bytes(&no_value).unwrap();
+        let decoded = decode_plugin_request_from_bytes(&encoded).unwrap();
+        assert_eq!(decoded, no_value);
+
+        let empty_value = PluginRequest {
+            plugin: "example".to_string(),
+            version: 3,
+            command: 9,
+            value: Some(Vec::new()),
+        };
+        let encoded = encode_plugin_request_to_bytes(&empty_value).unwrap();
+        let decoded = decode_plugin_request_from_bytes(&encoded).unwrap();
+        assert_eq!(decoded, empty_value);
+    }
+
+    #[test]
     fn mode_and_firewall_constants() {
         assert_eq!(MODE_FROM_CLIENT, 0);
         assert_eq!(MODE_FROM_SERVER, 1);
@@ -1830,5 +1944,6 @@ mod tests {
         assert_eq!(ERROR_TRY_LATER, 3);
         assert_eq!(ERROR_SEQ_REUSED, 16);
         assert_eq!(ERROR_SEQ_TOO_LOW, 17);
+        assert_eq!(PLUGIN, 10);
     }
 }

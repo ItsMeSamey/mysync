@@ -14,7 +14,7 @@
 #![deny(clippy::all)]
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::compact_encoding::{decode_uint, State};
 use crate::crypto::{
@@ -45,6 +45,9 @@ const SEQ_REUSED: u64 = 16;
 const SEQ_TOO_LOW: u64 = 17;
 const MAX_RECORDS_PER_LOOKUP: usize = 20;
 const MAX_RELAY_ADDRESSES: usize = 3;
+const MAX_BUMP_DRIFT_MS: u64 = 60_000;
+const DEFAULT_LRU_MAX_AGE: Duration = Duration::from_secs(20 * 60);
+const DEFAULT_VALUE_MAX_AGE: Duration = Duration::from_secs(48 * 60 * 60);
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -57,6 +60,10 @@ pub struct PersistentConfig {
     pub max_per_key: usize,
     pub max_lru_size: usize,
     pub max_lru_age: Duration,
+    /// Optional mutable/immutable value TTL. When unset, the official
+    /// HyperDHT defaults are used (48 hours unless `max_lru_age` itself
+    /// was changed from its 20-minute default for backwards compatibility).
+    pub max_value_age: Option<Duration>,
 }
 
 impl Default for PersistentConfig {
@@ -66,7 +73,8 @@ impl Default for PersistentConfig {
             max_record_age: Duration::from_secs(20 * 60),
             max_per_key: 20,
             max_lru_size: 65536,
-            max_lru_age: Duration::from_secs(20 * 60),
+            max_lru_age: DEFAULT_LRU_MAX_AGE,
+            max_value_age: None,
         }
     }
 }
@@ -127,6 +135,10 @@ impl RecordCache {
     }
 
     pub fn add(&mut self, key: &str, public_key: [u8; 32], record: Vec<u8>) {
+        if self.max_size == 0 || self.max_per_key == 0 {
+            return;
+        }
+
         let key_str = key.to_string();
 
         if let Some(existing) = self
@@ -185,17 +197,24 @@ impl RecordCache {
     pub fn get(&mut self, key: &str, max: usize) -> Vec<Vec<u8>> {
         let now = Instant::now();
         let max_age = self.max_age;
+        let mut remove_bucket = false;
 
-        if let Some(bucket) = self.entries.get_mut(key) {
+        let records = if let Some(bucket) = self.entries.get_mut(key) {
             let before = bucket.len();
             bucket.retain(|e| now.duration_since(e.inserted_at) < max_age);
             let removed = before - bucket.len();
             self.total = self.total.saturating_sub(removed);
+            remove_bucket = bucket.is_empty();
 
             bucket.iter().take(max).map(|e| e.record.clone()).collect()
         } else {
             vec![]
+        };
+
+        if remove_bucket {
+            self.entries.remove(key);
         }
+        records
     }
 
     /// Evict all entries.
@@ -280,8 +299,13 @@ impl LruCache {
 
     /// Insert or replace a value.
     pub fn set(&mut self, key: impl Into<String>, value: Vec<u8>) {
-        // Evict oldest if at capacity (simple: drop a random entry).
-        if self.entries.len() >= self.max_size {
+        if self.max_size == 0 {
+            return;
+        }
+
+        let key = key.into();
+        // Replacing an existing key does not consume additional capacity.
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_size {
             if let Some(oldest_key) = self
                 .entries
                 .iter()
@@ -292,7 +316,7 @@ impl LruCache {
             }
         }
         self.entries.insert(
-            key.into(),
+            key,
             CacheEntry {
                 value,
                 inserted_at: Instant::now(),
@@ -317,12 +341,85 @@ impl LruCache {
     }
 }
 
+// ── RefreshCache ─────────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct RefreshState {
+    target_key: String,
+    public_key: [u8; 32],
+    record: Vec<u8>,
+    announce_self: bool,
+}
+
+struct RefreshEntry {
+    state: RefreshState,
+    inserted_at: Instant,
+}
+
+struct RefreshCache {
+    entries: HashMap<String, RefreshEntry>,
+    max_size: usize,
+    max_age: Duration,
+}
+
+impl RefreshCache {
+    fn new(max_size: usize, max_age: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_size,
+            max_age,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<RefreshState> {
+        let entry = self.entries.get(key)?;
+        if Instant::now().duration_since(entry.inserted_at) >= self.max_age {
+            return None;
+        }
+        Some(entry.state.clone())
+    }
+
+    fn set(&mut self, key: impl Into<String>, state: RefreshState) {
+        if self.max_size == 0 {
+            return;
+        }
+
+        let key = key.into();
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_size {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted_at)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            RefreshEntry {
+                state,
+                inserted_at: Instant::now(),
+            },
+        );
+    }
+
+    fn delete(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
+    fn destroy(&mut self) {
+        self.entries.clear();
+    }
+}
+
 // ── RouterEntry ───────────────────────────────────────────────────────────────
 
 struct RouterEntry {
     #[allow(dead_code)]
     relay: Ipv4Peer,
     record: Vec<u8>,
+    inserted_at: Instant,
 }
 
 // ── PersistentStats ───────────────────────────────────────────────────────────
@@ -343,10 +440,21 @@ pub struct PersistentStats {
 pub struct Persistent {
     records: RecordCache,
     bumps: LruCache,
-    refreshes: LruCache,
+    refreshes: RefreshCache,
     mutables: LruCache,
     immutables: LruCache,
     router: HashMap<String, RouterEntry>,
+    router_max_age: Duration,
+}
+
+fn value_cache_max_age(configured_lru: Duration, configured_value: Option<Duration>) -> Duration {
+    configured_value.unwrap_or_else(|| {
+        if configured_lru == DEFAULT_LRU_MAX_AGE {
+            DEFAULT_VALUE_MAX_AGE
+        } else {
+            configured_lru
+        }
+    })
 }
 
 impl Persistent {
@@ -358,11 +466,34 @@ impl Persistent {
                 config.max_per_key,
             ),
             bumps: LruCache::new(config.max_lru_size, config.max_lru_age),
-            refreshes: LruCache::new(config.max_lru_size, config.max_lru_age),
-            mutables: LruCache::new(config.max_lru_size, config.max_lru_age),
-            immutables: LruCache::new(config.max_lru_size, config.max_lru_age),
+            refreshes: RefreshCache::new(config.max_lru_size, config.max_lru_age),
+            mutables: LruCache::new(
+                config.max_lru_size / 2,
+                value_cache_max_age(config.max_lru_age, config.max_value_age),
+            ),
+            immutables: LruCache::new(
+                config.max_lru_size / 2,
+                value_cache_max_age(config.max_lru_age, config.max_value_age),
+            ),
             router: HashMap::new(),
+            router_max_age: config.max_lru_age,
         }
+    }
+
+    fn router_entry_live(&self, key: &str) -> Option<&RouterEntry> {
+        self.router
+            .get(key)
+            .filter(|entry| entry.inserted_at.elapsed() < self.router_max_age)
+    }
+
+    fn gc_router(&mut self) {
+        let max_age = self.router_max_age;
+        self.router
+            .retain(|_, entry| entry.inserted_at.elapsed() < max_age);
+    }
+
+    pub(crate) fn has_router_entry(&self, target: &[u8; 32]) -> bool {
+        self.router_entry_live(&to_hex(target)).is_some()
     }
 
     // ── FIND_PEER ─────────────────────────────────────────────────────────────
@@ -375,7 +506,7 @@ impl Persistent {
         };
 
         let key = to_hex(target);
-        if let Some(entry) = self.router.get(&key) {
+        if let Some(entry) = self.router_entry_live(&key) {
             HandlerReply::Value(Some(entry.record.clone()))
         } else {
             HandlerReply::Value(None)
@@ -391,6 +522,7 @@ impl Persistent {
             None => return HandlerReply::Silent,
         };
 
+        self.gc_router();
         let key = to_hex(target);
         let mut peers: Vec<HyperPeer> = self
             .records
@@ -403,7 +535,7 @@ impl Persistent {
 
         // Append self-announce from router if we haven't hit the max.
         if peers.len() < MAX_RECORDS_PER_LOOKUP {
-            if let Some(entry) = self.router.get(&key) {
+            if let Some(entry) = self.router_entry_live(&key) {
                 if let Ok(peer) =
                     crate::hyperdht_messages::decode_hyper_peer_from_bytes(&entry.record)
                 {
@@ -421,7 +553,7 @@ impl Persistent {
             })
             .unwrap_or(0);
 
-        if peers.is_empty() && bump == 0 {
+        if peers.is_empty() {
             return HandlerReply::Value(None);
         }
 
@@ -448,49 +580,36 @@ impl Persistent {
             Some(t) => *t,
             None => return HandlerReply::Silent,
         };
-
         let value = match &req.value {
-            Some(v) => v.clone(),
+            Some(v) => v,
             None => return HandlerReply::Silent,
         };
 
-        let mut msg = match decode_announce_from_bytes(&value) {
+        let msg = match decode_announce_from_bytes(value) {
             Ok(m) => m,
             Err(_) => return HandlerReply::Silent,
         };
 
-        // Handle refresh: if no peer but refresh token exists, restore peer from cache.
+        // HyperDHT refresh requests intentionally contain only a refresh token.
+        // The token is the preimage of the previously stored refresh key.
         if msg.peer.is_none() {
-            if let Some(refresh) = &msg.refresh {
-                let refresh_key = to_hex(refresh);
-                if let Some(stored) = self.refreshes.get(&refresh_key) {
-                    msg.peer = crate::hyperdht_messages::decode_hyper_peer_from_bytes(&stored).ok();
-                }
-            }
+            return match msg.refresh {
+                Some(refresh) => self.on_refresh(&refresh, req),
+                None => HandlerReply::Silent,
+            };
         }
 
-        let peer = match &msg.peer {
-            Some(p) => p.clone(),
+        let peer = msg.peer.as_ref().expect("peer checked above");
+        let signature = match msg.signature {
+            Some(signature) => signature,
             None => return HandlerReply::Silent,
         };
 
-        let signature = match &msg.signature {
-            Some(s) => *s,
-            None => return HandlerReply::Silent,
-        };
-
-        // Encode peer for signature verification.
-        let peer_encoded = match encode_hyper_peer_to_bytes(&peer) {
-            Ok(b) => b,
+        let peer_encoded = match encode_hyper_peer_to_bytes(peer) {
+            Ok(bytes) => bytes,
             Err(_) => return HandlerReply::Silent,
         };
-
-        let refresh_bytes: &[u8] = msg
-            .refresh
-            .as_ref()
-            .map(|r| r.as_slice())
-            .unwrap_or(&[]);
-
+        let refresh_bytes = msg.refresh.as_ref().map_or(&[][..], |r| r.as_slice());
         let signable = ann_signable(
             &target,
             &token,
@@ -499,56 +618,94 @@ impl Persistent {
             refresh_bytes,
             &NS_ANNOUNCE,
         );
-
         if !verify_detached(&signature, &signable, &peer.public_key) {
             return HandlerReply::Silent;
         }
 
-        // Limit relay addresses.
         let mut stored_peer = peer.clone();
         stored_peer.relay_addresses.truncate(MAX_RELAY_ADDRESSES);
+        let record = match encode_hyper_peer_to_bytes(&stored_peer) {
+            Ok(bytes) => bytes,
+            Err(_) => return HandlerReply::Silent,
+        };
 
         let target_key = to_hex(target);
         let announce_self = hash(&stored_peer.public_key) == target;
-
         if announce_self {
-            let encoded = match encode_hyper_peer_to_bytes(&stored_peer) {
-                Ok(b) => b,
-                Err(_) => return HandlerReply::Silent,
-            };
+            self.gc_router();
             self.router.insert(
                 target_key.clone(),
                 RouterEntry {
                     relay: req.from.clone(),
-                    record: encoded,
+                    record: record.clone(),
+                    inserted_at: Instant::now(),
                 },
             );
             self.records.remove(&target_key, &stored_peer.public_key);
         } else {
-            let encoded = match encode_hyper_peer_to_bytes(&stored_peer) {
-                Ok(b) => b,
-                Err(_) => return HandlerReply::Silent,
-            };
-            self.records
-                .add(&target_key, stored_peer.public_key, encoded);
-
-            // Update bump if message has a bump.
-            if msg.bump != 0 {
-                let mut bump_state = crate::compact_encoding::State::new();
+            let current_bump = self
+                .bumps
+                .get(&target_key)
+                .and_then(|bytes| {
+                    let mut state = State::from_buffer(&bytes);
+                    decode_uint(&mut state).ok()
+                })
+                .unwrap_or(0);
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            if msg.bump > current_bump && msg.bump <= now_ms.saturating_add(MAX_BUMP_DRIFT_MS) {
+                let mut bump_state = State::new();
                 crate::compact_encoding::preencode_uint(&mut bump_state, msg.bump);
                 bump_state.alloc();
                 crate::compact_encoding::encode_uint(&mut bump_state, msg.bump);
                 self.bumps.set(target_key.clone(), bump_state.buffer);
             }
+            self.records
+                .add(&target_key, stored_peer.public_key, record.clone());
         }
 
-        // Store refresh token if present.
-        if let Some(refresh) = &msg.refresh {
-            let refresh_key = to_hex(refresh);
-            let peer_bytes = encode_hyper_peer_to_bytes(&stored_peer).unwrap_or_default();
-            self.refreshes.set(refresh_key, peer_bytes);
+        if let Some(refresh) = msg.refresh {
+            self.refreshes.set(
+                to_hex(refresh),
+                RefreshState {
+                    target_key,
+                    public_key: stored_peer.public_key,
+                    record,
+                    announce_self,
+                },
+            );
         }
 
+        HandlerReply::ValueNoToken(None)
+    }
+
+    fn on_refresh(&mut self, token: &[u8; 32], req: &IncomingHyperRequest) -> HandlerReply {
+        let active_refresh = to_hex(hash(token));
+        let Some(state) = self.refreshes.get(&active_refresh) else {
+            return HandlerReply::Silent;
+        };
+
+        if state.announce_self {
+            self.gc_router();
+            self.router.insert(
+                state.target_key.clone(),
+                RouterEntry {
+                    relay: req.from.clone(),
+                    record: state.record.clone(),
+                    inserted_at: Instant::now(),
+                },
+            );
+            self.records.remove(&state.target_key, &state.public_key);
+        } else {
+            self.records
+                .add(&state.target_key, state.public_key, state.record.clone());
+        }
+
+        self.refreshes.delete(&active_refresh);
+        self.refreshes.set(to_hex(token), state);
         HandlerReply::ValueNoToken(None)
     }
 
@@ -615,7 +772,9 @@ impl Persistent {
 
         let target_key = to_hex(target);
         self.records.remove(&target_key, &peer.public_key);
-        self.router.remove(&target_key);
+        if hash(&peer.public_key) == target {
+            self.router.remove(&target_key);
+        }
 
         HandlerReply::ValueNoToken(None)
     }
@@ -658,7 +817,7 @@ impl Persistent {
         // Check seq against existing stored value.
         if let Some(existing_bytes) = self.mutables.get(&target_key) {
             if let Ok(existing) = decode_mutable_get_response_from_bytes(&existing_bytes) {
-                if existing.seq == put.seq {
+                if existing.seq == put.seq && existing.value != put.value {
                     return HandlerReply::Error(SEQ_REUSED);
                 }
                 if existing.seq > put.seq {
@@ -699,7 +858,10 @@ impl Persistent {
         // Decode requested seq (compact uint).
         let requested_seq = {
             let mut s = State::from_buffer(&value);
-            decode_uint(&mut s).unwrap_or(0)
+            match decode_uint(&mut s) {
+                Ok(seq) => seq,
+                Err(_) => return HandlerReply::Silent,
+            }
         };
 
         let target_key = to_hex(target);
@@ -761,7 +923,11 @@ impl Persistent {
             record_topics: self.records.topic_count(),
             mutables: self.mutables.len(),
             immutables: self.immutables.len(),
-            router_entries: self.router.len(),
+            router_entries: self
+                .router
+                .values()
+                .filter(|entry| entry.inserted_at.elapsed() < self.router_max_age)
+                .count(),
         }
     }
 
@@ -853,6 +1019,34 @@ mod tests {
         assert!(records.len() <= 3);
     }
 
+
+    #[test]
+    fn record_cache_zero_capacity_stores_nothing() {
+        let mut cache = RecordCache::new(0, Duration::from_secs(60), 20);
+        cache.add("topic", [1u8; 32], vec![1]);
+        assert!(cache.get("topic", 10).is_empty());
+        assert_eq!(cache.record_count(), 0);
+        assert_eq!(cache.topic_count(), 0);
+    }
+
+    #[test]
+    fn record_cache_zero_per_key_stores_nothing() {
+        let mut cache = RecordCache::new(10, Duration::from_secs(60), 0);
+        cache.add("topic", [1u8; 32], vec![1]);
+        assert!(cache.get("topic", 10).is_empty());
+        assert_eq!(cache.record_count(), 0);
+    }
+
+    #[test]
+    fn record_cache_expiry_removes_empty_topic_bucket() {
+        let mut cache = RecordCache::new(10, Duration::from_nanos(1), 10);
+        cache.add("topic", [1u8; 32], vec![1]);
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(cache.get("topic", 10).is_empty());
+        assert_eq!(cache.record_count(), 0);
+        assert_eq!(cache.topic_count(), 0);
+    }
+
     #[test]
     fn record_cache_destroy() {
         let mut cache = RecordCache::new(100, Duration::from_secs(60), 20);
@@ -890,6 +1084,61 @@ mod tests {
         cache.set("k1", b"value".to_vec());
         std::thread::sleep(Duration::from_millis(2));
         assert_eq!(cache.get("k1"), None);
+    }
+
+
+    #[test]
+    fn lru_cache_zero_capacity_stores_nothing() {
+        let mut cache = LruCache::new(0, Duration::from_secs(60));
+        cache.set("k", vec![1]);
+        assert!(cache.is_empty());
+        assert_eq!(cache.get("k"), None);
+    }
+
+    #[test]
+    fn lru_cache_replace_at_capacity_does_not_evict_other_key() {
+        let mut cache = LruCache::new(2, Duration::from_secs(60));
+        cache.set("old", vec![1]);
+        std::thread::sleep(Duration::from_millis(1));
+        cache.set("replace", vec![2]);
+        cache.set("replace", vec![3]);
+        assert_eq!(cache.get("old"), Some(vec![1]));
+        assert_eq!(cache.get("replace"), Some(vec![3]));
+        assert_eq!(cache.len(), 2);
+    }
+
+
+    #[test]
+    fn refresh_cache_zero_capacity_stores_nothing() {
+        let mut cache = RefreshCache::new(0, Duration::from_secs(60));
+        cache.set(
+            "r",
+            RefreshState {
+                target_key: "t".into(),
+                public_key: [1u8; 32],
+                record: vec![1],
+                announce_self: false,
+            },
+        );
+        assert!(cache.get("r").is_none());
+    }
+
+    #[test]
+    fn refresh_cache_replace_at_capacity_does_not_evict_other_key() {
+        let mut cache = RefreshCache::new(2, Duration::from_secs(60));
+        let state = |byte| RefreshState {
+            target_key: format!("t{byte}"),
+            public_key: [byte; 32],
+            record: vec![byte],
+            announce_self: false,
+        };
+        cache.set("old", state(1));
+        std::thread::sleep(Duration::from_millis(1));
+        cache.set("replace", state(2));
+        cache.set("replace", state(3));
+        assert!(cache.get("old").is_some());
+        assert_eq!(cache.get("replace").unwrap().public_key, [3u8; 32]);
+        assert_eq!(cache.entries.len(), 2);
     }
 
     // ── on_lookup tests ───────────────────────────────────────────────────────
@@ -1031,6 +1280,21 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn mutable_get_malformed_sequence_is_silent() {
+        let p = make_persistent();
+        let req = IncomingHyperRequest {
+            command: crate::hyperdht_messages::MUTABLE_GET,
+            target: Some([0xabu8; 32]),
+            token: None,
+            value: Some(Vec::new()),
+            from: dummy_peer(),
+            id: None,
+        };
+        assert!(matches!(p.on_mutable_get(&req), HandlerReply::Silent));
+    }
+
     #[test]
     fn mutable_put_seq_too_low() {
         let mut p = make_persistent();
@@ -1069,36 +1333,67 @@ mod tests {
     }
 
     #[test]
-    fn mutable_put_seq_reused() {
+    fn mutable_put_same_seq_same_value_is_idempotent() {
         let mut p = make_persistent();
         let (pk, sk) = make_keypair();
         let target = hash(&pk);
+        let value = b"v".to_vec();
+        let seq = 5;
 
-        let put_with_seq = |seq: u64| {
-            let signable = mutable_signable(&NS_MUTABLE_PUT, seq, b"v");
-            let sig = crate::crypto::sign_detached(&signable, &sk);
-            let put_msg = crate::hyperdht_messages::MutablePutRequest {
-                public_key: pk,
-                seq,
-                value: b"v".to_vec(),
-                signature: sig,
-            };
-            crate::hyperdht_messages::encode_mutable_put_request_to_bytes(&put_msg).unwrap()
+        let signable = mutable_signable(&NS_MUTABLE_PUT, seq, &value);
+        let sig = crate::crypto::sign_detached(&signable, &sk);
+        let put = crate::hyperdht_messages::MutablePutRequest {
+            public_key: pk,
+            seq,
+            value,
+            signature: sig,
         };
-
-        let req = |put_bytes: Vec<u8>| IncomingHyperRequest {
+        let bytes = crate::hyperdht_messages::encode_mutable_put_request_to_bytes(&put).unwrap();
+        let req = IncomingHyperRequest {
             command: crate::hyperdht_messages::MUTABLE_PUT,
             target: Some(target),
             token: Some([0u8; 32]),
-            value: Some(put_bytes),
+            value: Some(bytes),
             from: dummy_peer(),
             id: None,
         };
 
-        p.on_mutable_put(&req(put_with_seq(5)));
+        assert!(matches!(p.on_mutable_put(&req), HandlerReply::Value(None)));
+        assert!(matches!(p.on_mutable_put(&req), HandlerReply::Value(None)));
+    }
+
+    #[test]
+    fn mutable_put_same_seq_different_value_is_reused() {
+        let mut p = make_persistent();
+        let (pk, sk) = make_keypair();
+        let target = hash(&pk);
+        let seq = 5;
+
+        let make_req = |value: &[u8]| {
+            let signable = mutable_signable(&NS_MUTABLE_PUT, seq, value);
+            let sig = crate::crypto::sign_detached(&signable, &sk);
+            let put = crate::hyperdht_messages::MutablePutRequest {
+                public_key: pk,
+                seq,
+                value: value.to_vec(),
+                signature: sig,
+            };
+            IncomingHyperRequest {
+                command: crate::hyperdht_messages::MUTABLE_PUT,
+                target: Some(target),
+                token: Some([0u8; 32]),
+                value: Some(
+                    crate::hyperdht_messages::encode_mutable_put_request_to_bytes(&put).unwrap(),
+                ),
+                from: dummy_peer(),
+                id: None,
+            }
+        };
+
+        assert!(matches!(p.on_mutable_put(&make_req(b"v1")), HandlerReply::Value(None)));
         assert!(matches!(
-            p.on_mutable_put(&req(put_with_seq(5))),
-            HandlerReply::Error(16)
+            p.on_mutable_put(&make_req(b"v2")),
+            HandlerReply::Error(SEQ_REUSED)
         ));
     }
 
@@ -1137,6 +1432,352 @@ mod tests {
             p.on_announce(&req, &node_id),
             HandlerReply::Silent
         ));
+    }
+
+    #[test]
+    fn persistent_defaults_match_hyperdht_value_retention() {
+        let cfg = PersistentConfig::default();
+        assert_eq!(cfg.max_lru_age, Duration::from_secs(20 * 60));
+        let p = Persistent::new(cfg.clone());
+        assert_eq!(p.mutables.max_age, Duration::from_secs(48 * 60 * 60));
+        assert_eq!(p.immutables.max_age, Duration::from_secs(48 * 60 * 60));
+        assert_eq!(p.mutables.max_size, cfg.max_lru_size / 2);
+        assert_eq!(p.immutables.max_size, cfg.max_lru_size / 2);
+    }
+
+    #[test]
+    fn configured_lru_age_applies_to_value_caches_like_hyperdht_max_age() {
+        let mut cfg = PersistentConfig::default();
+        cfg.max_lru_age = Duration::from_secs(3600);
+        let p = Persistent::new(cfg);
+        assert_eq!(p.mutables.max_age, Duration::from_secs(3600));
+        assert_eq!(p.immutables.max_age, Duration::from_secs(3600));
+    }
+
+
+    #[test]
+    fn explicit_value_age_overrides_lru_age() {
+        let mut cfg = PersistentConfig::default();
+        cfg.max_lru_age = Duration::from_secs(3600);
+        cfg.max_value_age = Some(Duration::from_secs(90));
+        let p = Persistent::new(cfg);
+        assert_eq!(p.mutables.max_age, Duration::from_secs(90));
+        assert_eq!(p.immutables.max_age, Duration::from_secs(90));
+        assert_eq!(p.router_max_age, Duration::from_secs(3600));
+    }
+
+        fn signed_announce_request(
+        target: [u8; 32],
+        token: [u8; 32],
+        node_id: [u8; 32],
+        public_key: [u8; 32],
+        secret_key: &[u8; 64],
+        refresh: Option<[u8; 32]>,
+        bump: u64,
+        namespace: &[u8; 32],
+    ) -> IncomingHyperRequest {
+        let peer = crate::hyperdht_messages::HyperPeer {
+            public_key,
+            relay_addresses: vec![],
+        };
+        let peer_encoded = crate::hyperdht_messages::encode_hyper_peer_to_bytes(&peer).unwrap();
+        let refresh_bytes = refresh.as_ref().map_or(&[][..], |r| r.as_slice());
+        let signable = ann_signable(
+            &target,
+            &token,
+            &node_id,
+            &peer_encoded,
+            refresh_bytes,
+            namespace,
+        );
+        let signature = crate::crypto::sign_detached(&signable, secret_key);
+        let msg = crate::hyperdht_messages::AnnounceMessage {
+            peer: Some(peer),
+            refresh,
+            signature: Some(signature),
+            bump,
+        };
+        IncomingHyperRequest {
+            command: crate::hyperdht_messages::ANNOUNCE,
+            target: Some(target),
+            token: Some(token),
+            value: Some(crate::hyperdht_messages::encode_announce_to_bytes(&msg).unwrap()),
+            from: dummy_peer(),
+            id: Some(node_id),
+        }
+    }
+
+    fn lookup_bump(p: &mut Persistent, target: [u8; 32]) -> Option<u64> {
+        let req = IncomingHyperRequest {
+            command: crate::hyperdht_messages::LOOKUP,
+            target: Some(target),
+            token: None,
+            value: None,
+            from: dummy_peer(),
+            id: None,
+        };
+        match p.on_lookup(&req) {
+            HandlerReply::Value(Some(bytes)) => Some(
+                crate::hyperdht_messages::decode_lookup_raw_reply_from_bytes(&bytes)
+                    .unwrap()
+                    .bump,
+            ),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn announce_bump_is_monotonic_and_rejects_far_future_values() {
+        let mut p = make_persistent();
+        let (pk, sk) = make_keypair();
+        let node_id = [0x33; 32];
+        let target = hash(b"group-topic");
+        let token = [0x44; 32];
+
+        for bump in [1, 2, 1] {
+            let req = signed_announce_request(
+                target,
+                token,
+                node_id,
+                pk,
+                &sk,
+                None,
+                bump,
+                &NS_ANNOUNCE,
+            );
+            assert!(matches!(p.on_announce(&req, &node_id), HandlerReply::ValueNoToken(None)));
+        }
+        assert_eq!(lookup_bump(&mut p, target), Some(2));
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let future = now_ms + 24 * 60 * 60 * 1000;
+        let req = signed_announce_request(
+            target,
+            token,
+            node_id,
+            pk,
+            &sk,
+            None,
+            future,
+            &NS_ANNOUNCE,
+        );
+        assert!(matches!(p.on_announce(&req, &node_id), HandlerReply::ValueNoToken(None)));
+        assert_eq!(lookup_bump(&mut p, target), Some(2));
+
+        let req = signed_announce_request(
+            target,
+            token,
+            node_id,
+            pk,
+            &sk,
+            None,
+            now_ms,
+            &NS_ANNOUNCE,
+        );
+        assert!(matches!(p.on_announce(&req, &node_id), HandlerReply::ValueNoToken(None)));
+        assert_eq!(lookup_bump(&mut p, target), Some(now_ms));
+    }
+
+    #[test]
+    fn lookup_with_only_bump_returns_null_like_hyperdht() {
+        let mut p = make_persistent();
+        let target = hash(b"empty-bump-topic");
+        let mut state = State::new();
+        crate::compact_encoding::preencode_uint(&mut state, 42);
+        state.alloc();
+        crate::compact_encoding::encode_uint(&mut state, 42);
+        p.bumps.set(to_hex(target), state.buffer);
+
+        let req = IncomingHyperRequest {
+            command: crate::hyperdht_messages::LOOKUP,
+            target: Some(target),
+            token: None,
+            value: None,
+            from: dummy_peer(),
+            id: None,
+        };
+        assert!(matches!(p.on_lookup(&req), HandlerReply::Value(None)));
+    }
+
+    #[test]
+    fn refresh_only_announce_uses_preimage_chain_without_signature() {
+        let mut p = make_persistent();
+        let (pk, sk) = make_keypair();
+        let node_id = [0x21; 32];
+        let target = hash(b"refresh-topic");
+        let token = [0x22; 32];
+        let next_refresh = [0x23; 32];
+        let active_refresh = hash(&next_refresh);
+
+        let initial = signed_announce_request(
+            target,
+            token,
+            node_id,
+            pk,
+            &sk,
+            Some(active_refresh),
+            0,
+            &NS_ANNOUNCE,
+        );
+        assert!(matches!(
+            p.on_announce(&initial, &node_id),
+            HandlerReply::ValueNoToken(None)
+        ));
+        assert!(p.refreshes.get(&to_hex(active_refresh)).is_some());
+
+        let refresh_msg = crate::hyperdht_messages::AnnounceMessage {
+            peer: None,
+            refresh: Some(next_refresh),
+            signature: None,
+            bump: 0,
+        };
+        let refresh_req = IncomingHyperRequest {
+            command: crate::hyperdht_messages::ANNOUNCE,
+            target: Some(target),
+            token: Some(token),
+            value: Some(crate::hyperdht_messages::encode_announce_to_bytes(&refresh_msg).unwrap()),
+            from: Ipv4Peer {
+                host: "127.0.0.2".into(),
+                port: 4321,
+            },
+            id: Some(node_id),
+        };
+        assert!(matches!(
+            p.on_announce(&refresh_req, &node_id),
+            HandlerReply::ValueNoToken(None)
+        ));
+        assert!(p.refreshes.get(&to_hex(active_refresh)).is_none());
+        assert!(p.refreshes.get(&to_hex(next_refresh)).is_some());
+        assert_eq!(p.records.get(&to_hex(target), 20).len(), 1);
+    }
+
+
+    #[test]
+    fn expired_self_route_is_not_returned_or_counted() {
+        let mut cfg = PersistentConfig::default();
+        cfg.max_lru_age = Duration::from_millis(1);
+        let mut p = Persistent::new(cfg);
+        let target = [0x55u8; 32];
+        p.router.insert(
+            to_hex(target),
+            RouterEntry {
+                relay: dummy_peer(),
+                record: vec![1, 2, 3],
+                inserted_at: Instant::now() - Duration::from_secs(1),
+            },
+        );
+
+        let req = IncomingHyperRequest {
+            command: crate::hyperdht_messages::FIND_PEER,
+            target: Some(target),
+            token: None,
+            value: None,
+            from: dummy_peer(),
+            id: None,
+        };
+        assert!(matches!(p.on_find_peer(&req), HandlerReply::Value(None)));
+        assert_eq!(p.stats().router_entries, 0);
+        p.gc_router();
+        assert!(p.router.is_empty());
+    }
+
+    #[test]
+    fn only_self_announces_create_router_entries() {
+        let mut p = make_persistent();
+        let (pk, sk) = make_keypair();
+        let node_id = [0x31; 32];
+        let token = [0x32; 32];
+        let group_target = hash(b"group");
+        let self_target = hash(&pk);
+
+        let group = signed_announce_request(
+            group_target,
+            token,
+            node_id,
+            pk,
+            &sk,
+            None,
+            0,
+            &NS_ANNOUNCE,
+        );
+        assert!(matches!(p.on_announce(&group, &node_id), HandlerReply::ValueNoToken(None)));
+        assert!(!p.has_router_entry(&group_target));
+
+        let self_ann = signed_announce_request(
+            self_target,
+            token,
+            node_id,
+            pk,
+            &sk,
+            None,
+            0,
+            &NS_ANNOUNCE,
+        );
+        assert!(matches!(p.on_announce(&self_ann, &node_id), HandlerReply::ValueNoToken(None)));
+        assert!(p.has_router_entry(&self_target));
+    }
+
+    #[test]
+    fn unannounce_only_removes_router_for_self_target() {
+        let mut p = make_persistent();
+        let (pk, sk) = make_keypair();
+        let node_id = [0x41; 32];
+        let token = [0x42; 32];
+        let group_target = hash(b"other-target");
+        p.router.insert(
+            to_hex(group_target),
+            RouterEntry {
+                relay: dummy_peer(),
+                record: vec![1, 2, 3],
+                inserted_at: Instant::now(),
+            },
+        );
+
+        let mut req = signed_announce_request(
+            group_target,
+            token,
+            node_id,
+            pk,
+            &sk,
+            None,
+            0,
+            &NS_UNANNOUNCE,
+        );
+        req.command = crate::hyperdht_messages::UNANNOUNCE;
+        assert!(matches!(
+            p.on_unannounce(&req, &node_id),
+            HandlerReply::ValueNoToken(None)
+        ));
+        assert!(p.has_router_entry(&group_target));
+
+        let self_target = hash(&pk);
+        p.router.insert(
+            to_hex(self_target),
+            RouterEntry {
+                relay: dummy_peer(),
+                record: vec![4, 5, 6],
+                inserted_at: Instant::now(),
+            },
+        );
+        let mut self_req = signed_announce_request(
+            self_target,
+            token,
+            node_id,
+            pk,
+            &sk,
+            None,
+            0,
+            &NS_UNANNOUNCE,
+        );
+        self_req.command = crate::hyperdht_messages::UNANNOUNCE;
+        assert!(matches!(
+            p.on_unannounce(&self_req, &node_id),
+            HandlerReply::ValueNoToken(None)
+        ));
+        assert!(!p.has_router_entry(&self_target));
     }
 
     // ── stats tests ───────────────────────────────────────────────────────────

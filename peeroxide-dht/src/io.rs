@@ -208,6 +208,7 @@ struct ReplyInternalParams {
     target: Option<NodeId>,
     error: u64,
     include_token: bool,
+    include_closer_nodes: bool,
     value: Option<Vec<u8>>,
 }
 
@@ -677,6 +678,7 @@ impl Io {
                 target: req.target,
                 error,
                 include_token,
+                include_closer_nodes: true,
                 value: value.map(|v| v.to_vec()),
             },
         );
@@ -692,8 +694,9 @@ impl Io {
         target: Option<NodeId>,
         error: u64,
         value: Option<&[u8]>,
+        include_token: bool,
+        include_closer_nodes: bool,
     ) {
-        let include_token = error == 0;
         self.send_reply_internal(
             to,
             ReplyInternalParams {
@@ -702,6 +705,7 @@ impl Io {
                 target,
                 error,
                 include_token,
+                include_closer_nodes,
                 value: value.map(|v| v.to_vec()),
             },
         );
@@ -854,7 +858,8 @@ impl Io {
                 tid,
                 target,
                 error: 0,
-                include_token: true,
+                include_token: false,
+                include_closer_nodes: false,
                 value,
             },
         );
@@ -896,15 +901,21 @@ impl Io {
         let (id, closer_nodes) = match self.table.lock() {
             Ok(table) => {
                 let id = if include_id { Some(*table.id()) } else { None };
-                let closer_nodes: Vec<Ipv4Peer> = if let Some(t) = &params.target {
-                    table
-                        .closest(t, K)
-                        .into_iter()
-                        .map(|n| Ipv4Peer {
-                            host: n.host.clone(),
-                            port: n.port,
+                let closer_nodes: Vec<Ipv4Peer> = if params.include_closer_nodes {
+                    params
+                        .target
+                        .as_ref()
+                        .map(|target| {
+                            table
+                                .closest(target, K)
+                                .into_iter()
+                                .map(|node| Ipv4Peer {
+                                    host: node.host.clone(),
+                                    port: node.port,
+                                })
+                                .collect()
                         })
-                        .collect()
+                        .unwrap_or_default()
                 } else {
                     Vec::new()
                 };
@@ -1027,6 +1038,7 @@ impl Io {
                                 target,
                                 error: ERROR_INVALID_TOKEN,
                                 include_token: true,
+                                include_closer_nodes: true,
                                 value: None,
                             },
                         );

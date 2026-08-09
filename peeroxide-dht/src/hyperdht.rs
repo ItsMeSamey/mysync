@@ -22,12 +22,13 @@ use crate::holepuncher::{Holepuncher, HolepunchEvent};
 use crate::hyperdht_messages::{
     decode_hyper_peer_from_bytes,
     decode_lookup_raw_reply_from_bytes, decode_mutable_get_response_from_bytes,
-    encode_announce_to_bytes, encode_hyper_peer_to_bytes,
-    encode_mutable_put_request_to_bytes, AnnounceMessage, HandshakeMessage, HolepunchMessage,
-    HolepunchPayload, HyperPeer, MutablePutRequest, NoisePayload, RelayThroughInfo,
-    SecretStreamInfo, UdxInfo, ANNOUNCE, ERROR_ABORTED, ERROR_NONE, ERROR_TRY_LATER, FIND_PEER,
-    FIREWALL_OPEN, FIREWALL_UNKNOWN, IMMUTABLE_GET, IMMUTABLE_PUT, LOOKUP, MUTABLE_GET,
-    MUTABLE_PUT, PEER_HANDSHAKE, PEER_HOLEPUNCH, UNANNOUNCE,
+    decode_plugin_request_from_bytes, encode_announce_to_bytes, encode_hyper_peer_to_bytes,
+    encode_mutable_put_request_to_bytes, encode_plugin_request_to_bytes, AnnounceMessage,
+    HandshakeMessage, HolepunchMessage, HolepunchPayload, HyperPeer, MutablePutRequest,
+    NoisePayload, PluginRequest, RelayThroughInfo, SecretStreamInfo, UdxInfo, ANNOUNCE,
+    ERROR_ABORTED, ERROR_NONE, ERROR_TRY_LATER, FIND_PEER, FIREWALL_OPEN, FIREWALL_UNKNOWN,
+    IMMUTABLE_GET, IMMUTABLE_PUT, LOOKUP, MUTABLE_GET, MUTABLE_PUT, PEER_HANDSHAKE,
+    PEER_HOLEPUNCH, PLUGIN, UNANNOUNCE,
 };
 use crate::messages::Ipv4Peer;
 use crate::noise::Keypair as NoiseKeypair;
@@ -39,7 +40,9 @@ use crate::persistent::{
 use crate::protomux::Mux;
 use crate::router::{ForwardEntry, HandshakeAction, HolepunchAction, Router};
 use crate::query::QueryReply;
-use crate::rpc::{DhtConfig, DhtError, DhtHandle, UserQueryParams, UserRequestParams};
+use crate::rpc::{
+    DhtConfig, DhtError, DhtHandle, ResponseData, UserQueryParams, UserRequest, UserRequestParams,
+};
 use crate::secret_stream::{SecretStream, SecretStreamError};
 use crate::secure_payload::SecurePayload;
 use crate::socket_pool::SocketPool;
@@ -265,10 +268,12 @@ impl KeyPair {
 pub struct LookupResult {
     /// Node that returned the lookup result.
     pub from: Ipv4Peer,
-    /// Optional intermediate hop used to reach the node.
+    /// Reflexive address: our address as observed by that node.
     pub to: Option<Ipv4Peer>,
     /// Peers advertised by the node.
     pub peers: Vec<HyperPeer>,
+    /// Latest monotonic bump value advertised for this target.
+    pub bump: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -317,6 +322,8 @@ pub struct MutableGetResult {
     pub signature: [u8; 64],
     /// Node that returned the value.
     pub from: Ipv4Peer,
+    /// Reflexive address: our address as observed by that node.
+    pub to: Ipv4Peer,
 }
 
 #[derive(Clone)]
@@ -503,10 +510,49 @@ impl HyperDhtConfig {
     }
 }
 
+// ── Plugin requests ──────────────────────────────────────────────────────────
+
+/// Incoming request for a registered HyperDHT 6.33 plugin.
+///
+/// `request` is the decoded plugin envelope. `outer` is the underlying DHT
+/// request and can be answered with [`UserRequest::reply`], rejected with
+/// [`UserRequest::error`], or intentionally ignored with [`UserRequest::release`].
+#[non_exhaustive]
+pub struct PluginRequestEvent {
+    /// Decoded plugin name, version, command, and optional payload.
+    pub request: PluginRequest,
+    /// Underlying DHT request used to send the plugin response.
+    pub outer: UserRequest,
+}
+
+impl Drop for PluginRequestEvent {
+    fn drop(&mut self) {
+        // A plugin handler that simply returns is silent in HyperDHT. If the
+        // handler already replied or errored this is a no-op because the
+        // underlying reply channel has already been consumed.
+        self.outer.release();
+    }
+}
+
+struct PluginRegistration {
+    version: u64,
+    tx: mpsc::UnboundedSender<PluginRequestEvent>,
+}
+
 // ── AdminRequest ──────────────────────────────────────────────────────────────
 
 enum AdminRequest {
     PersistentStats { reply: oneshot::Sender<PersistentStats> },
+    RegisterPlugin {
+        name: String,
+        version: u64,
+        tx: mpsc::UnboundedSender<PluginRequestEvent>,
+        reply: oneshot::Sender<()>,
+    },
+    UnregisterPlugin {
+        name: String,
+        reply: oneshot::Sender<()>,
+    },
 }
 
 // ── HyperDhtHandle ────────────────────────────────────────────────────────────
@@ -519,6 +565,74 @@ pub struct HyperDhtHandle {
     server_tx: mpsc::UnboundedSender<ServerEvent>,
     admin_tx: mpsc::UnboundedSender<AdminRequest>,
     current_relay_addresses: Arc<Mutex<Vec<Ipv4Peer>>>,
+}
+
+fn map_lookup_reply(reply: QueryReply) -> Option<LookupResult> {
+    let value = reply.value.as_deref()?;
+    let raw = decode_lookup_raw_reply_from_bytes(value).ok()?;
+    if raw.peers.is_empty() {
+        return None;
+    }
+
+    Some(LookupResult {
+        from: reply.from,
+        to: Some(reply.to),
+        peers: raw.peers,
+        bump: raw.bump,
+    })
+}
+
+fn announce_peer(public_key: [u8; 32], relay_addresses: &[Ipv4Peer]) -> HyperPeer {
+    HyperPeer {
+        public_key,
+        relay_addresses: relay_addresses.to_vec(),
+    }
+}
+
+fn lookup_reply_may_contain_peer(reply: &QueryReply, public_key: &[u8; 32]) -> bool {
+    let Some(value) = reply.value.as_deref() else {
+        return false;
+    };
+    let Ok(raw) = decode_lookup_raw_reply_from_bytes(value) else {
+        return false;
+    };
+
+    raw.peers.len() >= 20 || raw.peers.iter().any(|peer| &peer.public_key == public_key)
+}
+
+fn select_latest_mutable_reply(
+    replies: Vec<QueryReply>,
+    public_key: &[u8; 32],
+    min_seq: u64,
+) -> Option<MutableGetResult> {
+    let mut latest: Option<MutableGetResult> = None;
+
+    for reply in replies {
+        let Some(value) = reply.value.as_deref() else {
+            continue;
+        };
+        let Ok(resp) = decode_mutable_get_response_from_bytes(value) else {
+            continue;
+        };
+        if resp.seq < min_seq || latest.as_ref().is_some_and(|current| resp.seq <= current.seq) {
+            continue;
+        }
+
+        let signable = mutable_signable(&NS_MUTABLE_PUT, resp.seq, &resp.value);
+        if !verify_detached(&resp.signature, &signable, public_key) {
+            continue;
+        }
+
+        latest = Some(MutableGetResult {
+            value: resp.value,
+            seq: resp.seq,
+            signature: resp.signature,
+            from: reply.from,
+            to: reply.to,
+        });
+    }
+
+    latest
 }
 
 impl HyperDhtHandle {
@@ -557,21 +671,10 @@ impl HyperDhtHandle {
             })
             .await?;
 
-        let mut results = Vec::new();
-        for reply in replies {
-            if let Some(value) = &reply.value {
-                if let Ok(raw) = decode_lookup_raw_reply_from_bytes(value) {
-                    if !raw.peers.is_empty() {
-                        results.push(LookupResult {
-                            from: reply.from.clone(),
-                            to: None,
-                            peers: raw.peers,
-                        });
-                    }
-                }
-            }
-        }
-        Ok(results)
+        Ok(replies
+            .into_iter()
+            .filter_map(map_lookup_reply)
+            .collect())
     }
 
     // ── ANNOUNCE ─────────────────────────────────────────────────────────────
@@ -589,7 +692,7 @@ impl HyperDhtHandle {
                 target,
                 command: LOOKUP,
                 value: None,
-                commit: true,
+                commit: false,
                 concurrency: None,
             })
             .await?;
@@ -609,20 +712,13 @@ impl HyperDhtHandle {
                 None => continue,
             };
 
-            // Stored record uses caller-provided relays verbatim, matching
-            // Node `_requestAnnounce`: `ann.peer.relayAddresses = relayAddresses || []`.
-            // Closest-ack accumulation lives only in handle-state
-            // (`current_relay_addresses` below) for *subsequent* announces
-            // to consume — it is NEVER written into a stored peer record.
-            // Do not "fix" this by re-adding per-record accumulation; the
-            // TOPIC-close nodes don't hold FE for `hash(pk)`, so advertising
-            // them as PEER_HANDSHAKE relays yields "empty reply".
-            let record_relays: Vec<Ipv4Peer> = relay_addresses.iter().take(3).cloned().collect();
-
-            let peer = HyperPeer {
-                public_key: key_pair.public_key,
-                relay_addresses: record_relays,
-            };
+            // Send caller-provided relays verbatim, matching HyperDHT
+            // `_requestAnnounce`. The receiving persistent node is responsible
+            // for truncating the stored record to MAX_RELAY_ADDRESSES after
+            // signature verification; truncating here would change the signed
+            // wire message. Closest-ack accumulation below is handle state for
+            // subsequent announces and is not written into this peer record.
+            let peer = announce_peer(key_pair.public_key, relay_addresses);
 
             let peer_encoded = encode_hyper_peer_to_bytes(&peer)?;
             let signable =
@@ -637,7 +733,7 @@ impl HyperDhtHandle {
             };
             let ann_bytes = encode_announce_to_bytes(&ann)?;
 
-            let _ = self
+            let accepted = self
                 .dht
                 .request(
                     UserRequestParams {
@@ -651,14 +747,13 @@ impl HyperDhtHandle {
                     &reply.from.host,
                     reply.from.port,
                 )
-                .await;
+                .await
+                .map(|response| response.error == 0)
+                .unwrap_or(false);
 
-            // Accumulate this acker into handle-state relay list (Node
-            // `Announcer._commit`: `if (relayAddresses.length < 3)
-            // relayAddresses.push({ host: msg.from.host, port: msg.from.port })`).
-            // We push only once per accepted reply and cap at 3. Dedup is
-            // implicit — each `reply.from` is a distinct DHT node.
-            if accepted_relays.len() < 3 {
+            // HyperDHT only promotes a node to the active relay set after the
+            // ANNOUNCE request itself succeeds.
+            if accepted && accepted_relays.len() < 3 {
                 accepted_relays.push(reply.from.clone());
             }
         }
@@ -748,6 +843,14 @@ impl HyperDhtHandle {
             .await?;
 
         for reply in &replies {
+            // Match HyperDHT lookupAndUnannounce: only send a removal when
+            // this node reported the peer, or returned a full 20-record page
+            // where our peer may have been truncated from the response.
+            let should_unannounce = lookup_reply_may_contain_peer(reply, &key_pair.public_key);
+            if !should_unannounce {
+                continue;
+            }
+
             let token = match &reply.token {
                 Some(t) => *t,
                 None => continue,
@@ -815,7 +918,7 @@ impl HyperDhtHandle {
                 target,
                 command: IMMUTABLE_GET,
                 value: None,
-                commit: true,
+                commit: false,
                 concurrency: None,
             })
             .await?;
@@ -902,7 +1005,10 @@ impl HyperDhtHandle {
         };
         let put_bytes = encode_mutable_put_request_to_bytes(&put)?;
 
-        let seq_bytes = encode_compact_uint(seq);
+        // HyperDHT queries mutable storage with sequence 0 before a put: the
+        // query phase only discovers the closest token-bearing nodes; the
+        // signed MUTABLE_PUT is the commit operation.
+        let seq_bytes = encode_compact_uint(0);
 
         let replies = self
             .dht
@@ -910,7 +1016,7 @@ impl HyperDhtHandle {
                 target,
                 command: MUTABLE_GET,
                 value: Some(seq_bytes),
-                commit: true,
+                commit: false,
                 concurrency: None,
             })
             .await?;
@@ -977,25 +1083,7 @@ impl HyperDhtHandle {
             })
             .await?;
 
-        for reply in replies {
-            if let Some(value) = &reply.value {
-                if let Ok(resp) = decode_mutable_get_response_from_bytes(value) {
-                    if resp.seq >= seq {
-                        let signable =
-                            mutable_signable(&NS_MUTABLE_PUT, resp.seq, &resp.value);
-                        if verify_detached(&resp.signature, &signable, public_key) {
-                            return Ok(Some(MutableGetResult {
-                                value: resp.value,
-                                seq: resp.seq,
-                                signature: resp.signature,
-                                from: reply.from,
-                            }));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(None)
+        Ok(select_latest_mutable_reply(replies, public_key, seq))
     }
 
     /// Wait until the DHT is bootstrapped.
@@ -1096,6 +1184,104 @@ impl HyperDhtHandle {
             .send(AdminRequest::PersistentStats { reply: tx })
             .map_err(|_| HyperDhtError::Destroyed)?;
         rx.await.map_err(|_| HyperDhtError::Destroyed)
+    }
+
+    /// Register a HyperDHT plugin name/version and receive matching inbound requests.
+    ///
+    /// Registering the same name again replaces the previous registration, matching
+    /// HyperDHT's `plugins.set(name, plugin)` behavior. Requests for unknown plugin
+    /// names or mismatched versions are ignored without a reply.
+    pub async fn register_plugin(
+        &self,
+        name: impl Into<String>,
+        version: u64,
+    ) -> Result<mpsc::UnboundedReceiver<PluginRequestEvent>, HyperDhtError> {
+        let (plugin_tx, plugin_rx) = mpsc::unbounded_channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.admin_tx
+            .send(AdminRequest::RegisterPlugin {
+                name: name.into(),
+                version,
+                tx: plugin_tx,
+                reply: reply_tx,
+            })
+            .map_err(|_| HyperDhtError::Destroyed)?;
+        reply_rx.await.map_err(|_| HyperDhtError::Destroyed)?;
+        Ok(plugin_rx)
+    }
+
+    /// Remove a previously registered HyperDHT plugin handler.
+    pub async fn unregister_plugin(&self, name: impl Into<String>) -> Result<(), HyperDhtError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.admin_tx
+            .send(AdminRequest::UnregisterPlugin {
+                name: name.into(),
+                reply: reply_tx,
+            })
+            .map_err(|_| HyperDhtError::Destroyed)?;
+        reply_rx.await.map_err(|_| HyperDhtError::Destroyed)
+    }
+
+    /// Send a one-shot HyperDHT 6.33 plugin request to a specific DHT node.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn plugin_request(
+        &self,
+        plugin: &str,
+        version: u64,
+        command: u64,
+        target: Option<NodeId>,
+        token: Option<[u8; 32]>,
+        value: Option<Vec<u8>>,
+        to: &Ipv4Peer,
+    ) -> Result<ResponseData, HyperDhtError> {
+        let value = encode_plugin_request_to_bytes(&PluginRequest {
+            plugin: plugin.to_string(),
+            version,
+            command,
+            value,
+        })?;
+        Ok(self
+            .dht
+            .request(
+                UserRequestParams {
+                    token,
+                    command: PLUGIN,
+                    target,
+                    value: Some(value),
+                    ..UserRequestParams::default()
+                },
+                &to.host,
+                to.port,
+            )
+            .await?)
+    }
+
+    /// Run an iterative HyperDHT 6.33 plugin query.
+    pub async fn plugin_query(
+        &self,
+        plugin: &str,
+        version: u64,
+        command: u64,
+        target: NodeId,
+        value: Option<Vec<u8>>,
+        concurrency: Option<usize>,
+    ) -> Result<Vec<QueryReply>, HyperDhtError> {
+        let value = encode_plugin_request_to_bytes(&PluginRequest {
+            plugin: plugin.to_string(),
+            version,
+            command,
+            value,
+        })?;
+        Ok(self
+            .dht
+            .query(UserQueryParams {
+                target,
+                command: PLUGIN,
+                value: Some(value),
+                commit: false,
+                concurrency,
+            })
+            .await?)
     }
 
     /// Mark a target as having a local server available.
@@ -1438,7 +1624,7 @@ impl HyperDhtHandle {
 
         let hs_result = {
             let router = self.router.lock().map_err(|_| HyperDhtError::ChannelClosed)?;
-            router.validate_handshake_reply(&reply_value, relay, &resp.from)?
+            router.validate_handshake_reply(&reply_value, relay, &resp.from, &resp.to)?
         };
 
         let remote_payload = nw.recv(&hs_result.noise)?;
@@ -1740,7 +1926,7 @@ impl HyperDhtHandle {
                     .router
                     .lock()
                     .map_err(|_| HyperDhtError::ChannelClosed)?;
-                router.validate_holepunch_reply(reply_value, relay, &hp_resp.from, relay)?
+                router.validate_holepunch_reply(reply_value, relay, &hp_resp.from, &hp_resp.to)?
             };
 
             let reply_hp = sp.decrypt(&hp_result.payload)?;
@@ -1896,7 +2082,7 @@ impl HyperDhtHandle {
                     .router
                     .lock()
                     .map_err(|_| HyperDhtError::ChannelClosed)?;
-                router.validate_holepunch_reply(reply_value, relay, &punch_resp.from, relay)?
+                router.validate_holepunch_reply(reply_value, relay, &punch_resp.from, &punch_resp.to)?
             };
 
             if let Ok(reply_hp) = sp.decrypt(&hp_result.payload) {
@@ -2197,7 +2383,7 @@ pub async fn run_server(
             ServerEvent::PeerHandshake {
                 msg,
                 from,
-                peer_address: _,
+                peer_address,
                 target,
                 reply_tx,
             } => {
@@ -2206,6 +2392,7 @@ pub async fn run_server(
                     &mut session,
                     msg,
                     &from,
+                    peer_address.as_ref(),
                     target.as_ref(),
                 );
                 let _ = reply_tx.send(reply);
@@ -2217,6 +2404,7 @@ pub async fn run_server(
                 target: _,
                 reply_tx,
             } => {
+                let inbound_mode = msg.mode;
                 let holepunch_secret =
                     session.holepunch_secrets.values().find_map(|state| {
                         let sp = SecurePayload::new(state.holepunch_secret);
@@ -2251,7 +2439,11 @@ pub async fn run_server(
                                     }
                                 });
                             }
-                            Some(result.reply_bytes)
+                            server_holepunch_reply_bytes(
+                                inbound_mode,
+                                &peer_address,
+                                &result.reply_bytes,
+                            )
                         }
                         Err(_) => None,
                     }
@@ -2269,6 +2461,7 @@ fn handle_server_handshake(
     session: &mut ServerSession,
     msg: HandshakeMessage,
     from: &Ipv4Peer,
+    peer_address: Option<&Ipv4Peer>,
     _target: Option<&NodeId>,
 ) -> Option<Vec<u8>> {
     let mut nw = NoiseWrap::new_responder(config.key_pair.to_noise_keypair());
@@ -2312,25 +2505,57 @@ fn handle_server_handshake(
         Err(_) => return None,
     };
 
+    let client_address = peer_address.cloned().unwrap_or_else(|| from.clone());
+
     session.holepunch_secrets.insert(
         nw_result.remote_public_key,
         ServerPeerState {
             holepunch_secret: nw_result.holepunch_secret,
             remote_public_key: nw_result.remote_public_key,
-            client_address: from.clone(),
+            client_address,
             local_stream_id,
             remote_udx: remote_payload.udx.clone(),
         },
     );
 
+    let (reply_mode, reply_peer_address) = match msg.mode {
+        crate::hyperdht_messages::MODE_FROM_CLIENT => {
+            (crate::hyperdht_messages::MODE_REPLY, None)
+        }
+        crate::hyperdht_messages::MODE_FROM_RELAY
+        | crate::hyperdht_messages::MODE_FROM_SECOND_RELAY => (
+            crate::hyperdht_messages::MODE_FROM_SERVER,
+            peer_address.cloned(),
+        ),
+        _ => return None,
+    };
+
     let reply_msg = HandshakeMessage {
-        mode: crate::hyperdht_messages::MODE_REPLY,
+        mode: reply_mode,
         noise: noise_reply,
-        peer_address: Some(from.clone()),
+        peer_address: reply_peer_address,
         relay_address: None,
     };
 
     crate::hyperdht_messages::encode_handshake_to_bytes(&reply_msg).ok()
+}
+
+fn server_holepunch_reply_bytes(
+    inbound_mode: u64,
+    peer_address: &Ipv4Peer,
+    direct_reply: &[u8],
+) -> Option<Vec<u8>> {
+    let mut reply = crate::hyperdht_messages::decode_holepunch_msg_from_bytes(direct_reply).ok()?;
+    if matches!(
+        inbound_mode,
+        crate::hyperdht_messages::MODE_FROM_RELAY
+            | crate::hyperdht_messages::MODE_FROM_SECOND_RELAY
+    ) {
+        reply.mode = crate::hyperdht_messages::MODE_FROM_SERVER;
+        reply.id = 0;
+        reply.peer_address = Some(peer_address.clone());
+    }
+    crate::hyperdht_messages::encode_holepunch_msg_to_bytes(&reply).ok()
 }
 
 /// Result returned by [`build_passive_holepunch_reply`].
@@ -2507,6 +2732,8 @@ async fn run_request_handler(
     mut admin_rx: mpsc::UnboundedReceiver<AdminRequest>,
 ) {
     let mut storage = Persistent::new(config);
+    let mut plugins: std::collections::HashMap<String, PluginRegistration> =
+        std::collections::HashMap::new();
 
     loop {
         let mut req = tokio::select! {
@@ -2515,6 +2742,14 @@ async fn run_request_handler(
                 match admin_req {
                     AdminRequest::PersistentStats { reply } => {
                         let _ = reply.send(storage.stats());
+                    }
+                    AdminRequest::RegisterPlugin { name, version, tx, reply } => {
+                        plugins.insert(name, PluginRegistration { version, tx });
+                        let _ = reply.send(());
+                    }
+                    AdminRequest::UnregisterPlugin { name, reply } => {
+                        plugins.remove(&name);
+                        let _ = reply.send(());
                     }
                 }
                 continue;
@@ -2533,6 +2768,38 @@ async fn run_request_handler(
             PEER_HOLEPUNCH => {
                 tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "request: PEER_HOLEPUNCH");
                 handle_peer_holepunch(req, &dht, &router, &server_tx);
+                continue;
+            }
+            PLUGIN => {
+                tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "request: PLUGIN");
+                let Some(value) = req.value.as_deref() else {
+                    req.release();
+                    continue;
+                };
+                let Ok(plugin_request) = decode_plugin_request_from_bytes(value) else {
+                    req.release();
+                    continue;
+                };
+                let Some(registration) = plugins.get(&plugin_request.plugin) else {
+                    req.release();
+                    continue;
+                };
+                if registration.version != plugin_request.version {
+                    req.release();
+                    continue;
+                }
+
+                let plugin_name = plugin_request.plugin.clone();
+                let tx = registration.tx.clone();
+                let event = PluginRequestEvent {
+                    request: plugin_request,
+                    outer: req,
+                };
+                if let Err(err) = tx.send(event) {
+                    let mut event = err.0;
+                    event.outer.release();
+                    plugins.remove(&plugin_name);
+                }
                 continue;
             }
             _ => {}
@@ -2565,17 +2832,19 @@ async fn run_request_handler(
                     let result = storage.on_announce(&incoming, &nid);
                     if !matches!(result, HandlerReply::Silent) {
                         if let Some(target) = incoming.target {
-                            if let Ok(mut r) = router.lock() {
-                                let already_server = r.get(&target).is_some_and(|e| e.has_server);
-                                if !already_server {
-                                    r.set(
-                                        &target,
-                                        ForwardEntry {
-                                            relay: Some(incoming.from.clone()),
-                                            has_server: false,
-                                            inserted: std::time::Instant::now(),
-                                        },
-                                    );
+                            if storage.has_router_entry(&target) {
+                                if let Ok(mut r) = router.lock() {
+                                    let already_server = r.get(&target).is_some_and(|e| e.has_server);
+                                    if !already_server {
+                                        r.set(
+                                            &target,
+                                            ForwardEntry {
+                                                relay: Some(incoming.from.clone()),
+                                                has_server: false,
+                                                inserted: std::time::Instant::now(),
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2589,7 +2858,19 @@ async fn run_request_handler(
                 tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "request: UNANNOUNCE");
                 let own_id = dht.table_id().await.ok().flatten();
                 if let Some(nid) = own_id {
-                    storage.on_unannounce(&incoming, &nid)
+                    let result = storage.on_unannounce(&incoming, &nid);
+                    if !matches!(result, HandlerReply::Silent) {
+                        if let Some(target) = incoming.target {
+                            if !storage.has_router_entry(&target) {
+                                if let Ok(mut r) = router.lock() {
+                                    if !r.get(&target).is_some_and(|entry| entry.has_server) {
+                                        r.delete(&target);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    result
                 } else {
                     HandlerReply::Silent
                 }
@@ -2612,20 +2893,27 @@ async fn run_request_handler(
             }
             _ => {
                 tracing::debug!(cmd = req.command, from = %format!("{}:{}", req.from.host, req.from.port), "request: unknown command");
+                // HyperDHT returns `false` from onrequest for unknown commands;
+                // this RPC layer mirrors that by letting the request drop and
+                // emit ERR_UNKNOWN_COMMAND. Known-but-invalid commands use
+                // `release()` instead.
                 drop(req);
                 continue;
             }
         };
 
         match reply {
-            HandlerReply::Value(v) | HandlerReply::ValueNoToken(v) => {
+            HandlerReply::Value(v) => {
                 req.reply(v);
+            }
+            HandlerReply::ValueNoToken(v) => {
+                req.reply_without_metadata(v);
             }
             HandlerReply::Error(code) => {
                 req.error(code);
             }
             HandlerReply::Silent => {
-                drop(req);
+                req.release();
             }
         }
     }
@@ -2638,22 +2926,23 @@ fn handle_peer_handshake(
     server_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
     let Some(value) = &req.value else {
-        req.error(1);
+        req.release();
         return;
     };
 
     let action = {
-        let router = match router.lock() {
+        let mut router = match router.lock() {
             Ok(r) => r,
             Err(_) => {
-                req.error(1);
+                req.release();
                 return;
             }
         };
+        router.gc();
         match router.route_handshake(req.target.as_ref(), &req.from, value) {
             Ok(a) => a,
             Err(_) => {
-                req.error(1);
+                req.release();
                 return;
             }
         }
@@ -2662,7 +2951,7 @@ fn handle_peer_handshake(
     match action {
         HandshakeAction::Reply(value) => {
             tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "handshake REPLY");
-            req.reply(Some(value));
+            req.reply_without_metadata(Some(value));
         }
         HandshakeAction::ForwardRequest { value, to } => {
             // FE-holder relay: forward the inbound REQUEST as a new REQUEST
@@ -2748,6 +3037,7 @@ fn handle_peer_handshake(
             // finalises the chain by emitting the REPLY directly to the
             // original client (see HandshakeAction::ReplyTo above).
             let inbound_mode = msg.mode;
+            let inbound_relay_address = msg.relay_address.clone();
             let inbound_tid = req.tid;
 
             let sent = server_tx
@@ -2764,46 +3054,71 @@ fn handle_peer_handshake(
                 let dht = dht.clone();
                 tokio::spawn(async move {
                     match reply_rx.await {
-                        Ok(Some(value)) => match inbound_mode {
-                            crate::hyperdht_messages::MODE_FROM_CLIENT => req.reply(Some(value)),
-                            crate::hyperdht_messages::MODE_FROM_RELAY
-                            | crate::hyperdht_messages::MODE_FROM_SECOND_RELAY => {
+                        Ok(Some(value)) => match server_handshake_reply_route(
+                            inbound_mode,
+                            &req.from,
+                            inbound_relay_address.as_ref(),
+                        ) {
+                            ServerHandshakeReplyRoute::Reply => {
+                                req.reply_without_metadata(Some(value))
+                            }
+                            ServerHandshakeReplyRoute::Relay(to) => {
                                 if let Err(e) = dht.relay_with_tid(
                                     PEER_HANDSHAKE,
                                     target,
                                     Some(value),
-                                    &req.from,
+                                    &to,
                                     inbound_tid,
                                 ) {
-                                    tracing::debug!(err = %e, "relay_with_tid send failed");
+                                    tracing::debug!(err = %e, "server handshake relay_with_tid send failed");
                                 }
-                                // The FE-holder used `req.relay`-style
-                                // forwarding to reach us; it is not awaiting
-                                // a REPLY for this REQUEST. Release the
-                                // inbound req so the deferred-reply pipeline
-                                // does not emit an auto-error REPLY racing
-                                // against the genuine REPLY arriving via the
-                                // chain's tail.
+                                // A relayed inbound request is completed by the
+                                // preserved-tid chain, not by this hop's reply
+                                // channel.
                                 req.release();
                             }
-                            _ => req.reply(Some(value)),
+                            ServerHandshakeReplyRoute::Silent => req.release(),
                         },
-                        Ok(None) => req.reply(None),
-                        Err(_) => req.error(1),
+                        Ok(None) | Err(_) => req.release(),
                     }
                 });
             } else {
-                req.reply(None);
+                req.release();
             }
         }
         HandshakeAction::CloserNodes => {
             tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "handshake CLOSER_NODES");
-            req.reply(None);
+            req.reply_with_closer_nodes_only(None);
         }
         HandshakeAction::Drop => {
             tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "handshake DROP");
-            drop(req);
+            req.release();
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServerHandshakeReplyRoute {
+    Reply,
+    Relay(Ipv4Peer),
+    Silent,
+}
+
+fn server_handshake_reply_route(
+    mode: u64,
+    from: &Ipv4Peer,
+    relay_address: Option<&Ipv4Peer>,
+) -> ServerHandshakeReplyRoute {
+    match mode {
+        crate::hyperdht_messages::MODE_FROM_CLIENT => ServerHandshakeReplyRoute::Reply,
+        crate::hyperdht_messages::MODE_FROM_RELAY => {
+            ServerHandshakeReplyRoute::Relay(from.clone())
+        }
+        crate::hyperdht_messages::MODE_FROM_SECOND_RELAY => relay_address
+            .cloned()
+            .map(ServerHandshakeReplyRoute::Relay)
+            .unwrap_or(ServerHandshakeReplyRoute::Silent),
+        _ => ServerHandshakeReplyRoute::Silent,
     }
 }
 
@@ -2814,22 +3129,23 @@ fn handle_peer_holepunch(
     server_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
     let Some(value) = &req.value else {
-        req.error(1);
+        req.release();
         return;
     };
 
     let action = {
-        let router = match router.lock() {
+        let mut router = match router.lock() {
             Ok(r) => r,
             Err(_) => {
-                req.error(1);
+                req.release();
                 return;
             }
         };
+        router.gc();
         match router.route_holepunch(req.target.as_ref(), &req.from, value) {
             Ok(a) => a,
             Err(_) => {
-                req.error(1);
+                req.release();
                 return;
             }
         }
@@ -2955,7 +3271,9 @@ fn handle_peer_holepunch(
                 tokio::spawn(async move {
                     match reply_rx.await {
                         Ok(Some(value)) => match inbound_mode {
-                            crate::hyperdht_messages::MODE_FROM_CLIENT => req.reply(Some(value)),
+                            crate::hyperdht_messages::MODE_FROM_CLIENT => {
+                                req.reply_without_metadata(Some(value))
+                            }
                             crate::hyperdht_messages::MODE_FROM_RELAY
                             | crate::hyperdht_messages::MODE_FROM_SECOND_RELAY => {
                                 if let Err(e) = dht.relay_with_tid(
@@ -2976,19 +3294,18 @@ fn handle_peer_holepunch(
                                 // chain's tail.
                                 req.release();
                             }
-                            _ => req.reply(Some(value)),
+                            _ => req.release(),
                         },
-                        Ok(None) => req.reply(None),
-                        Err(_) => req.error(1),
+                        Ok(None) | Err(_) => req.release(),
                     }
                 });
             } else {
-                req.reply(None);
+                req.release();
             }
         }
         HolepunchAction::Drop => {
             tracing::debug!(from = %format!("{}:{}", req.from.host, req.from.port), "holepunch DROP");
-            drop(req);
+            req.release();
         }
     }
 }
@@ -3037,6 +3354,20 @@ mod tests {
     }
 
     #[test]
+    fn announce_peer_preserves_all_caller_relays_for_signing() {
+        let relays: Vec<Ipv4Peer> = (1..=5)
+            .map(|i| Ipv4Peer {
+                host: format!("192.0.2.{i}"),
+                port: 40000 + i,
+            })
+            .collect();
+
+        let peer = announce_peer([0x42; 32], &relays);
+        assert_eq!(peer.relay_addresses, relays);
+        assert_eq!(peer.relay_addresses.len(), 5);
+    }
+
+    #[test]
     fn keypair_generate_produces_unique_keys() {
         let kp1 = KeyPair::generate();
         let kp2 = KeyPair::generate();
@@ -3075,6 +3406,280 @@ mod tests {
             let decoded = decode_uint(&mut s).unwrap();
             assert_eq!(decoded, val, "compact uint round-trip failed for {val}");
         }
+    }
+
+    fn query_reply_with_value(
+        from: Ipv4Peer,
+        to: Ipv4Peer,
+        value: Vec<u8>,
+    ) -> QueryReply {
+        QueryReply {
+            from,
+            to,
+            from_id: Some([0x44; 32]),
+            token: Some([0x55; 32]),
+            closer_nodes: vec![],
+            error: 0,
+            value: Some(value),
+            rtt: std::time::Duration::from_millis(1),
+        }
+    }
+
+    #[test]
+    fn lookup_mapping_preserves_reflexive_address_and_bump() {
+        use crate::hyperdht_messages::{
+            encode_lookup_raw_reply_to_bytes, LookupRawReply,
+        };
+
+        let from = Ipv4Peer {
+            host: "203.0.113.10".into(),
+            port: 49737,
+        };
+        let to = Ipv4Peer {
+            host: "198.51.100.20".into(),
+            port: 41000,
+        };
+        let peer = HyperPeer {
+            public_key: [0x31; 32],
+            relay_addresses: vec![],
+        };
+        let value = encode_lookup_raw_reply_to_bytes(&LookupRawReply {
+            peers: vec![peer.clone()],
+            bump: 1234,
+        })
+        .expect("encode lookup");
+
+        let mapped = map_lookup_reply(query_reply_with_value(from.clone(), to.clone(), value))
+            .expect("mapped lookup");
+        assert_eq!(mapped.from, from);
+        assert_eq!(mapped.to, Some(to));
+        assert_eq!(mapped.bump, 1234);
+        assert_eq!(mapped.peers.len(), 1);
+        assert_eq!(mapped.peers[0].public_key, peer.public_key);
+    }
+
+    #[test]
+    fn unannounce_filter_matches_hyperdht_visibility_rule() {
+        use crate::hyperdht_messages::{
+            encode_lookup_raw_reply_to_bytes, LookupRawReply,
+        };
+
+        let wanted = [0x61; 32];
+        let other = [0x62; 32];
+        let mk_peer = |public_key| HyperPeer {
+            public_key,
+            relay_addresses: vec![],
+        };
+        let addr = Ipv4Peer {
+            host: "127.0.0.1".into(),
+            port: 49737,
+        };
+
+        let visible = encode_lookup_raw_reply_to_bytes(&LookupRawReply {
+            peers: vec![mk_peer(wanted)],
+            bump: 0,
+        })
+        .expect("encode visible lookup");
+        let reply = query_reply_with_value(addr.clone(), addr.clone(), visible);
+        assert!(lookup_reply_may_contain_peer(&reply, &wanted));
+
+        let short_absent = encode_lookup_raw_reply_to_bytes(&LookupRawReply {
+            peers: vec![mk_peer(other); 19],
+            bump: 0,
+        })
+        .expect("encode short lookup");
+        let reply = query_reply_with_value(addr.clone(), addr.clone(), short_absent);
+        assert!(!lookup_reply_may_contain_peer(&reply, &wanted));
+
+        let full_page = encode_lookup_raw_reply_to_bytes(&LookupRawReply {
+            peers: vec![mk_peer(other); 20],
+            bump: 0,
+        })
+        .expect("encode full lookup");
+        let reply = query_reply_with_value(addr.clone(), addr, full_page);
+        assert!(lookup_reply_may_contain_peer(&reply, &wanted));
+    }
+
+    #[test]
+    fn mutable_get_selects_highest_valid_sequence_and_preserves_to() {
+        use crate::hyperdht_messages::{
+            encode_mutable_get_response_to_bytes, MutableGetResponse,
+        };
+
+        let key_pair = KeyPair::from_seed([0x77; 32]);
+        let make_reply = |seq: u64, host: &str, to_port: u16, valid: bool| {
+            let value = format!("value-{seq}").into_bytes();
+            let signable = mutable_signable(&NS_MUTABLE_PUT, seq, &value);
+            let mut signature = sign_detached(&signable, &key_pair.secret_key);
+            if !valid {
+                signature[0] ^= 0xff;
+            }
+            let encoded = encode_mutable_get_response_to_bytes(&MutableGetResponse {
+                seq,
+                value,
+                signature,
+            })
+            .expect("encode mutable response");
+            query_reply_with_value(
+                Ipv4Peer {
+                    host: host.into(),
+                    port: 49737,
+                },
+                Ipv4Peer {
+                    host: "198.51.100.30".into(),
+                    port: to_port,
+                },
+                encoded,
+            )
+        };
+
+        let replies = vec![
+            make_reply(2, "203.0.113.2", 42002, true),
+            make_reply(9, "203.0.113.9", 42009, false),
+            make_reply(5, "203.0.113.5", 42005, true),
+            make_reply(3, "203.0.113.3", 42003, true),
+        ];
+
+        let latest = select_latest_mutable_reply(replies, &key_pair.public_key, 2)
+            .expect("latest mutable value");
+        assert_eq!(latest.seq, 5);
+        assert_eq!(latest.value, b"value-5");
+        assert_eq!(latest.from.host, "203.0.113.5");
+        assert_eq!(latest.to.port, 42005);
+    }
+
+    fn make_server_handshake(
+        mode: u64,
+        peer_address: Option<Ipv4Peer>,
+    ) -> (ServerConfig, HandshakeMessage) {
+        let server = KeyPair::from_seed([0x61; 32]);
+        let client = KeyPair::from_seed([0x62; 32]);
+        let mut initiator = NoiseWrap::new_initiator(client.to_noise_keypair(), server.public_key);
+        let payload = NoisePayload {
+            version: 1,
+            error: 0,
+            firewall: FIREWALL_OPEN,
+            holepunch: None,
+            addresses4: vec![],
+            addresses6: vec![],
+            udx: Some(UdxInfo {
+                version: 1,
+                reusable_socket: true,
+                id: 7,
+                seq: 0,
+            }),
+            secret_stream: Some(SecretStreamInfo { version: 1 }),
+            relay_through: None,
+            relay_addresses: None,
+        };
+        let noise = initiator.send(&payload).expect("initiator noise message");
+        (
+            ServerConfig::new(server, FIREWALL_OPEN),
+            HandshakeMessage {
+                mode,
+                noise,
+                peer_address,
+                relay_address: None,
+            },
+        )
+    }
+
+    #[test]
+    fn low_level_server_direct_handshake_matches_hyperdht_reply_shape() {
+        let (config, msg) = make_server_handshake(
+            crate::hyperdht_messages::MODE_FROM_CLIENT,
+            None,
+        );
+        let from = Ipv4Peer {
+            host: "203.0.113.10".into(),
+            port: 4000,
+        };
+        let mut session = ServerSession {
+            holepunch_secrets: std::collections::HashMap::new(),
+        };
+        let encoded = handle_server_handshake(&config, &mut session, msg, &from, None, None)
+            .expect("direct handshake reply");
+        let reply = crate::hyperdht_messages::decode_handshake_from_bytes(&encoded)
+            .expect("decode direct reply");
+        assert_eq!(reply.mode, crate::hyperdht_messages::MODE_REPLY);
+        assert_eq!(reply.peer_address, None);
+    }
+
+    #[test]
+    fn low_level_server_relayed_handshake_matches_hyperdht_reply_shape() {
+        let client_address = Ipv4Peer {
+            host: "198.51.100.20".into(),
+            port: 5000,
+        };
+        let (config, msg) = make_server_handshake(
+            crate::hyperdht_messages::MODE_FROM_RELAY,
+            Some(client_address.clone()),
+        );
+        let relay = Ipv4Peer {
+            host: "203.0.113.30".into(),
+            port: 6000,
+        };
+        let mut session = ServerSession {
+            holepunch_secrets: std::collections::HashMap::new(),
+        };
+        let encoded = handle_server_handshake(
+            &config,
+            &mut session,
+            msg,
+            &relay,
+            Some(&client_address),
+            None,
+        )
+        .expect("relayed handshake reply");
+        let reply = crate::hyperdht_messages::decode_handshake_from_bytes(&encoded)
+            .expect("decode relayed reply");
+        assert_eq!(reply.mode, crate::hyperdht_messages::MODE_FROM_SERVER);
+        assert_eq!(reply.peer_address, Some(client_address));
+    }
+
+    #[test]
+    fn server_handshake_reply_route_matches_hyperdht_relay_chain() {
+        let from = Ipv4Peer {
+            host: "203.0.113.40".into(),
+            port: 7000,
+        };
+        let second_relay = Ipv4Peer {
+            host: "198.51.100.50".into(),
+            port: 8000,
+        };
+
+        assert_eq!(
+            server_handshake_reply_route(
+                crate::hyperdht_messages::MODE_FROM_CLIENT,
+                &from,
+                None,
+            ),
+            ServerHandshakeReplyRoute::Reply
+        );
+        assert_eq!(
+            server_handshake_reply_route(
+                crate::hyperdht_messages::MODE_FROM_RELAY,
+                &from,
+                None,
+            ),
+            ServerHandshakeReplyRoute::Relay(from.clone())
+        );
+        assert_eq!(
+            server_handshake_reply_route(
+                crate::hyperdht_messages::MODE_FROM_SECOND_RELAY,
+                &from,
+                Some(&second_relay),
+            ),
+            ServerHandshakeReplyRoute::Relay(second_relay)
+        );
+        assert_eq!(
+            server_handshake_reply_route(
+                crate::hyperdht_messages::MODE_FROM_SECOND_RELAY,
+                &from,
+                None,
+            ),
+            ServerHandshakeReplyRoute::Silent
+        );
     }
 
     #[test]
@@ -3416,12 +4021,44 @@ mod tests {
 mod passive_holepunch_helper_tests {
     use super::*;
     use crate::hyperdht_messages::{
-        decode_holepunch_msg_from_bytes, FIREWALL_CONSISTENT, FIREWALL_OPEN,
+        decode_holepunch_msg_from_bytes, encode_holepunch_msg_to_bytes, FIREWALL_CONSISTENT,
+        FIREWALL_OPEN,
     };
     use crate::messages::Ipv4Peer;
     use crate::secure_payload::SecurePayload;
     use libudx::UdxRuntime;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn relayed_server_holepunch_reply_matches_hyperdht_shape() {
+        let peer_addr = Ipv4Peer {
+            host: "1.2.3.4".to_string(),
+            port: 9876,
+        };
+        let direct = HolepunchMessage {
+            mode: crate::hyperdht_messages::MODE_REPLY,
+            id: 42,
+            payload: vec![1, 2, 3],
+            peer_address: Some(peer_addr.clone()),
+        };
+        let direct_bytes = encode_holepunch_msg_to_bytes(&direct).expect("encode direct reply");
+        let relayed_bytes = server_holepunch_reply_bytes(
+            crate::hyperdht_messages::MODE_FROM_RELAY,
+            &peer_addr,
+            &direct_bytes,
+        )
+        .expect("rewrap relayed reply");
+        let relayed = decode_holepunch_msg_from_bytes(&relayed_bytes)
+            .expect("decode relayed reply");
+
+        assert_eq!(
+            relayed.mode,
+            crate::hyperdht_messages::MODE_FROM_SERVER
+        );
+        assert_eq!(relayed.id, 0);
+        assert_eq!(relayed.payload, vec![1, 2, 3]);
+        assert_eq!(relayed.peer_address, Some(peer_addr));
+    }
 
     #[tokio::test]
     async fn passive_holepunch_helper_roundtrip() {

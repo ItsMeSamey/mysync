@@ -1471,14 +1471,14 @@ impl SwarmActor {
         // ReplyTo back to the original client. A direct FROM_CLIENT inbound
         // (currently unused for holepunch, but kept for symmetry) is
         // answered with MODE_REPLY.
-        let reply_mode = match msg.mode {
-            MODE_FROM_RELAY | MODE_FROM_SECOND_RELAY => MODE_FROM_SERVER,
-            _ => MODE_REPLY,
+        let (reply_mode, reply_id) = match msg.mode {
+            MODE_FROM_RELAY | MODE_FROM_SECOND_RELAY => (MODE_FROM_SERVER, 0),
+            _ => (MODE_REPLY, msg.id),
         };
 
         let reply_msg = HolepunchMessage {
             mode: reply_mode,
-            id: msg.id,
+            id: reply_id,
             payload: encrypted,
             peer_address: Some(peer_address),
         };

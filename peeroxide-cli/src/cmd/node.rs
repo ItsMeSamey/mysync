@@ -97,7 +97,11 @@ pub async fn run(args: NodeArgs, cfg: &ResolvedConfig) -> i32 {
         persistent.max_record_age = Duration::from_secs(v);
     }
     if let Some(v) = args.max_lru_age.or(cfg.node.max_lru_age) {
-        persistent.max_lru_age = Duration::from_secs(v);
+        let age = Duration::from_secs(v);
+        persistent.max_lru_age = age;
+        // An explicit CLI max-age mirrors HyperDHT's single `maxAge` option:
+        // it applies to routing caches and stored mutable/immutable values.
+        persistent.max_value_age = Some(age);
     }
 
     let bootstrap = resolve_bootstrap(cfg);

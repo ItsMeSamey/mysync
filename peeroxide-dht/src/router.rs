@@ -89,6 +89,7 @@ impl Router {
     }
 
     pub fn set(&mut self, target: &[u8; 32], entry: ForwardEntry) {
+        self.gc();
         self.forwards.insert(*target, entry);
     }
 
@@ -119,6 +120,7 @@ impl Router {
         reply_value: &[u8],
         expected_from: &Ipv4Peer,
         actual_from: &Ipv4Peer,
+        actual_to: &Ipv4Peer,
     ) -> Result<HandshakeResult> {
         let hs = hyperdht_messages::decode_handshake_from_bytes(reply_value)
             .map_err(|_| RouterError::BadHandshakeReply)?;
@@ -138,7 +140,7 @@ impl Router {
             noise: hs.noise,
             relayed,
             server_address,
-            client_address: actual_from.clone(),
+            client_address: actual_to.clone(),
         })
     }
 
@@ -528,6 +530,32 @@ mod tests {
         assert_eq!(router.forwards.len(), 1, "expired entry should be removed by gc");
     }
 
+
+    #[test]
+    fn set_prunes_expired_forward_entries() {
+        let mut router = Router::new();
+        let expired = [0x31u8; 32];
+        let fresh = [0x32u8; 32];
+        router.forwards.insert(
+            expired,
+            ForwardEntry {
+                relay: Some(peer("1.1.1.1", 1000)),
+                has_server: false,
+                inserted: Instant::now() - Duration::from_secs(21 * 60),
+            },
+        );
+        router.set(
+            &fresh,
+            ForwardEntry {
+                relay: Some(peer("2.2.2.2", 2000)),
+                has_server: false,
+                inserted: Instant::now(),
+            },
+        );
+        assert!(!router.forwards.contains_key(&expired));
+        assert!(router.forwards.contains_key(&fresh));
+    }
+
     #[test]
     fn default_ttl_matches_nodejs_20_minutes() {
         let router = Router::new();
@@ -643,11 +671,12 @@ mod tests {
 
         let router = Router::new();
         let result = router
-            .validate_handshake_reply(&encoded, &from, &from)
+            .validate_handshake_reply(&encoded, &from, &from, &peer("9.9.9.9", 9999))
             .unwrap();
         assert_eq!(result.noise, vec![1, 2, 3]);
         assert!(!result.relayed);
         assert_eq!(result.server_address.host, "1.2.3.4");
+        assert_eq!(result.client_address, peer("9.9.9.9", 9999));
     }
 
     #[test]
@@ -662,7 +691,7 @@ mod tests {
         let from = peer("1.2.3.4", 1000);
 
         let router = Router::new();
-        assert!(router.validate_handshake_reply(&encoded, &from, &from).is_err());
+        assert!(router.validate_handshake_reply(&encoded, &from, &from, &peer("9.9.9.9", 9999)).is_err());
     }
 
     #[test]
@@ -677,7 +706,7 @@ mod tests {
 
         let router = Router::new();
         assert!(router
-            .validate_handshake_reply(&encoded, &peer("1.2.3.4", 1000), &peer("5.6.7.8", 2000))
+            .validate_handshake_reply(&encoded, &peer("1.2.3.4", 1000), &peer("5.6.7.8", 2000), &peer("9.9.9.9", 9999))
             .is_err());
     }
 

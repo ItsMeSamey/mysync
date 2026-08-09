@@ -97,10 +97,10 @@ All stored values are ephemeral — they expire from node storage.
 | Storage type | TTL (default) |
 |---|---|
 | Announcement records (`RecordCache`) | 20 minutes (`max_record_age`) |
-| Mutable / immutable LRU cache | 20 minutes (`max_lru_age`) |
+| Mutable / immutable value cache | 48 hours |
 | Router forward entries | 20 minutes (`DEFAULT_FORWARD_TTL`) |
 
-Clients must periodically re-announce / re-put to keep data alive. The 20-minute default matches the Node.js reference implementation. Both `cp` and `dd` issue periodic refreshes during long-running operations for exactly this reason.
+Clients must periodically re-announce / re-put to keep data alive. Announcement/routing state defaults to 20 minutes, while mutable and immutable values use HyperDHT's 48-hour default. Both `cp` and `dd` issue periodic refreshes during long-running operations for exactly this reason.
 
 ## Size Budget for `mutable_put`
 

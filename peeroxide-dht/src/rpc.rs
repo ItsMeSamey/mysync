@@ -126,6 +126,8 @@ pub struct PingResponse {
 pub struct ResponseData {
     /// Remote peer that replied.
     pub from: Ipv4Peer,
+    /// Reflexive address: our address as observed by the remote node.
+    pub to: Ipv4Peer,
     /// Optional peer id reported by the remote node.
     pub id: Option<NodeId>,
     /// Optional response token.
@@ -193,21 +195,35 @@ pub struct UserRequest {
     pub target: Option<NodeId>,
     /// Optional request payload.
     pub value: Option<Vec<u8>>,
-    reply_tx: Option<oneshot::Sender<(u64, Option<Vec<u8>>)>>,
+    reply_tx: Option<oneshot::Sender<(u64, Option<Vec<u8>>, bool, bool)>>,
 }
 
 impl UserRequest {
     /// Replies to the request with a value and success code.
     pub fn reply(&mut self, value: Option<Vec<u8>>) {
         if let Some(tx) = self.reply_tx.take() {
-            let _ = tx.send((0, value));
+            let _ = tx.send((0, value, true, true));
         }
     }
 
     /// Replies to the request with an error code.
     pub fn error(&mut self, code: u64) {
         if let Some(tx) = self.reply_tx.take() {
-            let _ = tx.send((code, None));
+            let _ = tx.send((code, None, false, true));
+        }
+    }
+
+    /// Reply without adding a token or closer-node list.
+    pub(crate) fn reply_without_metadata(&mut self, value: Option<Vec<u8>>) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send((0, value, false, false));
+        }
+    }
+
+    /// Reply with closer nodes but without generating a token.
+    pub(crate) fn reply_with_closer_nodes_only(&mut self, value: Option<Vec<u8>>) {
+        if let Some(tx) = self.reply_tx.take() {
+            let _ = tx.send((0, value, false, true));
         }
     }
 
@@ -226,7 +242,7 @@ impl UserRequest {
     /// the client to match on the first arrival (typically an error).
     pub fn release(&mut self) {
         if let Some(tx) = self.reply_tx.take() {
-            let _ = tx.send((SUPPRESS_REPLY_SENTINEL, None));
+            let _ = tx.send((SUPPRESS_REPLY_SENTINEL, None, false, false));
         }
     }
 }
@@ -328,6 +344,8 @@ struct DeferredReply {
     target: Option<NodeId>,
     error: u64,
     value: Option<Vec<u8>>,
+    include_token: bool,
+    include_closer_nodes: bool,
 }
 
 // ── DhtHandle (user-facing, Send + Sync + Clone) ──────────────────────────────
@@ -812,6 +830,7 @@ impl DhtNode {
 
                 let data = IoResponseData {
                     from: from.clone(),
+                    to: to.clone(),
                     from_id: id,
                     token,
                     closer_nodes: closer_nodes.clone(),
@@ -851,6 +870,7 @@ impl DhtNode {
                 } else if let Some(standalone) = self.standalone_tids.remove(&tid) {
                     self.handle_standalone_response(standalone, ResponseData {
                         from,
+                        to: to.clone(),
                         id,
                         token,
                         closer_nodes,
@@ -924,6 +944,8 @@ impl DhtNode {
             target: req.target,
             error: 0,
             value: None,
+            include_token: true,
+            include_closer_nodes: true,
         };
         tokio::spawn(async move {
             tokio::time::sleep(duration).await;
@@ -995,7 +1017,7 @@ impl DhtNode {
     }
 
     fn forward_user_request(&mut self, req: crate::io::IncomingRequest) {
-        let (reply_tx, reply_rx) = oneshot::channel::<(u64, Option<Vec<u8>>)>();
+        let (reply_tx, reply_rx) = oneshot::channel::<(u64, Option<Vec<u8>>, bool, bool)>();
 
         let user_req = UserRequest {
             from: req.from.clone(),
@@ -1033,11 +1055,13 @@ impl DhtNode {
             let target = req.target;
             tokio::spawn(async move {
                 let outcome = match reply_rx.await {
-                    Ok((SUPPRESS_REPLY_SENTINEL, _)) => None,
-                    Ok((error, value)) => Some((error, value)),
-                    Err(_) => Some((ERR_UNKNOWN_COMMAND, None)),
+                    Ok((SUPPRESS_REPLY_SENTINEL, _, _, _)) => None,
+                    Ok((error, value, include_token, include_closer_nodes)) => {
+                        Some((error, value, include_token, include_closer_nodes))
+                    }
+                    Err(_) => Some((ERR_UNKNOWN_COMMAND, None, false, true)),
                 };
-                if let Some((error, value)) = outcome {
+                if let Some((error, value, include_token, include_closer_nodes)) = outcome {
                     let _ = deferred_tx.send(DeferredReply {
                         from,
                         reply_ctx,
@@ -1045,6 +1069,8 @@ impl DhtNode {
                         target,
                         error,
                         value,
+                        include_token,
+                        include_closer_nodes,
                     });
                 }
             });
@@ -1719,6 +1745,8 @@ impl DhtNode {
             reply.target,
             reply.error,
             reply.value.as_deref(),
+            reply.include_token,
+            reply.include_closer_nodes,
         );
     }
 
@@ -1858,6 +1886,48 @@ pub async fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_user_request(
+        reply_tx: oneshot::Sender<(u64, Option<Vec<u8>>, bool, bool)>,
+    ) -> UserRequest {
+        UserRequest {
+            from: Ipv4Peer {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+            },
+            id: None,
+            tid: 1,
+            token: None,
+            command: 0,
+            target: Some([0x11; 32]),
+            value: None,
+            reply_tx: Some(reply_tx),
+        }
+    }
+
+    #[tokio::test]
+    async fn user_request_reply_metadata_options_are_preserved() {
+        let (tx, rx) = oneshot::channel();
+        let mut req = make_user_request(tx);
+        req.reply_without_metadata(Some(vec![1]));
+        assert_eq!(rx.await.expect("reply"), (0, Some(vec![1]), false, false));
+
+        let (tx, rx) = oneshot::channel();
+        let mut req = make_user_request(tx);
+        req.reply_with_closer_nodes_only(None);
+        assert_eq!(rx.await.expect("reply"), (0, None, false, true));
+    }
+
+    #[tokio::test]
+    async fn user_request_release_suppresses_all_reply_metadata() {
+        let (tx, rx) = oneshot::channel();
+        let mut req = make_user_request(tx);
+        req.release();
+        assert_eq!(
+            rx.await.expect("release sentinel"),
+            (SUPPRESS_REPLY_SENTINEL, None, false, false)
+        );
+    }
 
     #[test]
     fn test_dht_config_defaults() {

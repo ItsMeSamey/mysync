@@ -1,32 +1,102 @@
 use compact_encoding::{EncodingError, FixedWidthEncoding, as_array, to_encoded_bytes};
 
-// These the output of, see `hash_namespace` test below for how they are produced
-// https://github.com/holepunchto/hypercore/blob/cf08b72f14ed7d9ef6d497ebb3071ee0ae20967e/lib/caps.js#L16
-const TREE: [u8; 32] = [
-    0x9F, 0xAC, 0x70, 0xB5, 0xC, 0xA1, 0x4E, 0xFC, 0x4E, 0x91, 0xC8, 0x33, 0xB2, 0x4, 0xE7, 0x5B,
+/// Hypercore tree-signature domain separator (`crypto.namespace('hypercore', 6)[0]`).
+pub const TREE_NAMESPACE: [u8; 32] = [
+    0x9F, 0xAC, 0x70, 0xB5, 0x0C, 0xA1, 0x4E, 0xFC, 0x4E, 0x91, 0xC8, 0x33, 0xB2, 0x04, 0xE7, 0x5B,
     0x8B, 0x5A, 0xAD, 0x8B, 0x58, 0x81, 0xBF, 0xC0, 0xAD, 0xB5, 0xEF, 0x38, 0xA3, 0x27, 0x5B, 0x9C,
 ];
 
-// const DEFAULT_NAMESPACE: [u8; 32] = [
-//     0x41, 0x44, 0xEE, 0xA5, 0x31, 0xE4, 0x83, 0xD5, 0x4E, 0x0C, 0x14, 0xF4, 0xCA, 0x68, 0xE0, 0x64,
-//     0x4F, 0x35, 0x53, 0x43, 0xFF, 0x6F, 0xCB, 0x0F, 0x00, 0x52, 0x00, 0xE1, 0x2C, 0xD7, 0x47, 0xCB,
-// ];
-
-// const MANIFEST: [u8; 32] = [
-//     0xE6, 0x4B, 0x71, 0x08, 0xEA, 0xCC, 0xE4, 0x7C, 0xFC, 0x61, 0xAC, 0x85, 0x05, 0x68, 0xF5, 0x5F,
-//     0x8B, 0x15, 0xB8, 0x2E, 0xC5, 0xED, 0x78, 0xC4, 0xEC, 0x59, 0x7B, 0x03, 0x6E, 0x2A, 0x14, 0x98,
-// ];
-
-/// Create a signable buffer for tree. This is treeSignable in Javascript.
-/// See https://github.com/hypercore-protocol/hypercore/blob/70b271643c4e4b1e5ecae5bb579966dfe6361ff3/lib/caps.js#L17
-pub(crate) fn signable_tree(hash: &[u8], length: u64, fork: u64) -> Box<[u8]> {
+/// Hypercore 11 signable tree buffer.
+///
+/// Layout: TREE(32) || manifest_hash(32) || tree_hash(32) || length(u64-le) || fork(u64-le).
+pub(crate) fn signable_tree(
+    manifest_hash: &[u8; 32],
+    tree_hash: &[u8],
+    length: u64,
+    fork: u64,
+) -> Box<[u8]> {
     (|| {
         Ok::<_, EncodingError>(to_encoded_bytes!(
-            &TREE,
-            as_array::<32>(hash)?,
+            &TREE_NAMESPACE,
+            manifest_hash,
+            as_array::<32>(tree_hash)?,
             length.as_fixed_width(),
             fork.as_fixed_width()
         ))
     })()
-    .expect("Encoding should not fail")
+    .expect("fixed-size tree signable encoding cannot fail")
+}
+
+/// Hypercore compat/v10 signable tree buffer.
+pub(crate) fn signable_tree_compat(
+    tree_hash: &[u8],
+    length: u64,
+    fork: u64,
+    legacy_no_header: bool,
+) -> Box<[u8]> {
+    if legacy_no_header {
+        (|| {
+            Ok::<_, EncodingError>(to_encoded_bytes!(
+                as_array::<32>(tree_hash)?,
+                length.as_fixed_width(),
+                fork.as_fixed_width()
+            ))
+        })()
+        .expect("fixed-size compat tree signable encoding cannot fail")
+    } else {
+        (|| {
+            Ok::<_, EncodingError>(to_encoded_bytes!(
+                &TREE_NAMESPACE,
+                as_array::<32>(tree_hash)?,
+                length.as_fixed_width(),
+                fork.as_fixed_width()
+            ))
+        })()
+        .expect("fixed-size compat tree signable encoding cannot fail")
+    }
+}
+
+
+/// `crypto.namespace('hypercore', 6)[1]`.
+pub const REPLICATE_INITIATOR_NAMESPACE: [u8; 32] = [
+    0x51,0x81,0x2a,0x2a,0x35,0x9b,0x50,0x36,0x95,0x36,0x77,0x5d,0xf8,0x9e,0x18,0xe4,
+    0x77,0x40,0xf3,0xdb,0x72,0xac,0x0a,0xe7,0x0b,0x29,0x59,0x4c,0x19,0x4d,0xc3,0x16,
+];
+
+/// `crypto.namespace('hypercore', 6)[2]`.
+pub const REPLICATE_RESPONDER_NAMESPACE: [u8; 32] = [
+    0x04,0x38,0x49,0x2d,0x02,0x97,0x0c,0xc1,0x35,0x28,0xac,0x02,0x62,0xbc,0xa0,0x07,
+    0x4e,0x09,0x26,0x26,0x02,0x56,0x86,0x5a,0xcc,0xc0,0xbf,0x15,0xbd,0x79,0x12,0x7d,
+];
+
+/// Compute Hypercore's per-channel capability from the Noise handshake hash.
+pub fn replicate_capability(is_initiator: bool, key: &[u8; 32], handshake_hash: &[u8]) -> [u8; 32] {
+    use blake2::{Blake2bMac, digest::{KeyInit, Mac, consts::U32}};
+    type Blake2bMac256 = Blake2bMac<U32>;
+    let mut mac = <Blake2bMac256 as KeyInit>::new_from_slice(handshake_hash)
+        .expect("Noise handshake hashes fit Blake2b's key limit");
+    let namespace = if is_initiator { &REPLICATE_INITIATOR_NAMESPACE } else { &REPLICATE_RESPONDER_NAMESPACE };
+    Mac::update(&mut mac, namespace);
+    Mac::update(&mut mac, key);
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+/// Derive the public discovery key used by Hypercore peers.
+///
+/// This is libsodium's keyed BLAKE2b-256 with the Hypercore key as the BLAKE2 key and the
+/// ASCII string `hypercore` as the message.
+pub fn discovery_key(key: &[u8; 32]) -> [u8; 32] {
+    use blake2::{Blake2bMac, digest::{KeyInit, Mac, consts::U32}};
+
+    type Blake2bMac256 = Blake2bMac<U32>;
+    let mut mac = <Blake2bMac256 as KeyInit>::new_from_slice(key)
+        .expect("Hypercore discovery keys always use a valid 32-byte BLAKE2 key");
+    Mac::update(&mut mac, b"hypercore");
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    out
 }

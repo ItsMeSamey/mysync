@@ -1,20 +1,12 @@
-use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
-use std::convert::TryFrom;
+use ed25519_dalek::SigningKey;
 
-use crate::{
-    HypercoreError,
-    crypto::{signable_tree, verify},
-    sign,
-};
+use crate::{HypercoreError, crypto::Verifier};
 use hypercore_schema::{Hash, Node};
 
-/// Changeset for a `MerkleTree`. This allows to incrementally change a `MerkleTree` in two steps:
-/// first create the changes to this changeset, get out information from this to put to the oplog,
-/// and the commit the changeset to the tree.
-///
-/// This is called "MerkleTreeBatch" in Javascript, source
-/// [here](https://github.com/holepunchto/hypercore/blob/88a1a2f1ebe6e33102688225516c4e882873f710/lib/merkle-tree.js#L44).
-#[derive(Debug)]
+use super::merkle_tree::MAX_TREE_INDEX;
+
+/// Incremental Merkle-tree mutation batch (Hypercore JS `MerkleTreeBatch`).
+#[derive(Debug, Clone)]
 pub(crate) struct MerkleTreeChangeset {
     pub(crate) length: u64,
     pub(crate) ancestors: u64,
@@ -24,21 +16,14 @@ pub(crate) struct MerkleTreeChangeset {
     pub(crate) roots: Vec<Node>,
     pub(crate) nodes: Vec<Node>,
     pub(crate) hash: Option<Box<[u8]>>,
-    pub(crate) signature: Option<Signature>,
+    pub(crate) signature: Option<Box<[u8]>>,
     pub(crate) upgraded: bool,
-
-    // Safeguarding values
     pub(crate) original_tree_length: u64,
     pub(crate) original_tree_fork: u64,
 }
 
 impl MerkleTreeChangeset {
-    pub(crate) fn new(
-        length: u64,
-        byte_length: u64,
-        fork: u64,
-        roots: Vec<Node>,
-    ) -> MerkleTreeChangeset {
+    pub(crate) fn new(length: u64, byte_length: u64, fork: u64, roots: Vec<Node>) -> Self {
         Self {
             length,
             ancestors: length,
@@ -55,79 +40,120 @@ impl MerkleTreeChangeset {
         }
     }
 
-    pub(crate) fn append(&mut self, data: &[u8]) -> usize {
+    pub(crate) fn append(&mut self, data: &[u8]) -> Result<usize, HypercoreError> {
         let len = data.len();
-        let head = self.length * 2;
+        let batch_length = self.batch_length.checked_add(1).ok_or_else(|| {
+            HypercoreError::InvalidOperation { context: "Merkle batch length overflow".into() }
+        })?;
+        let head = self.length.checked_mul(2).ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "Merkle tree length overflow".into(),
+        })?;
+        if head > MAX_TREE_INDEX {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Merkle tree exceeds storage address space".into(),
+            });
+        }
         let mut iter = flat_tree::Iterator::new(head);
         let node = Node::new(head, Hash::data(data).as_bytes().to_vec(), len as u64);
-        self.append_root(node, &mut iter);
-        self.batch_length += 1;
-        len
+        self.append_root(node, &mut iter)?;
+        self.batch_length = batch_length;
+        Ok(len)
     }
 
-    pub(crate) fn append_root(&mut self, node: Node, iter: &mut flat_tree::Iterator) {
-        self.upgraded = true;
-        self.length += iter.factor() / 2;
-        self.byte_length += node.length;
-        self.roots.push(node.clone());
-        self.nodes.push(node);
+    pub(crate) fn append_root(
+        &mut self,
+        node: Node,
+        iter: &mut flat_tree::Iterator,
+    ) -> Result<(), HypercoreError> {
+        if node.index > MAX_TREE_INDEX {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Merkle node exceeds storage address space".into(),
+            });
+        }
+        let length = self.length.checked_add(iter.factor() / 2).ok_or_else(|| {
+            HypercoreError::InvalidOperation { context: "Merkle tree length overflow".into() }
+        })?;
+        let head = length.checked_mul(2).ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "Merkle tree length overflow".into(),
+        })?;
+        if head > MAX_TREE_INDEX {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Merkle tree exceeds storage address space".into(),
+            });
+        }
+        let byte_length = self.byte_length.checked_add(node.length).ok_or_else(|| {
+            HypercoreError::InvalidOperation { context: "Merkle tree byte length overflow".into() }
+        })?;
 
-        while self.roots.len() > 1 {
-            let a = &self.roots[self.roots.len() - 1];
-            let b = &self.roots[self.roots.len() - 2];
+        // Stage the merge chain before mutating the batch. A malformed remote
+        // proof can overflow while hashing a parent; do not leave a half-mutated
+        // batch in that case. Only the O(log n) new parent chain is cloned, not
+        // the existing root set on every append.
+        let mut nodes = vec![node.clone()];
+        let mut root = node;
+        let mut merged_roots = 0usize;
+
+        while merged_roots < self.roots.len() {
+            let b = &self.roots[self.roots.len() - 1 - merged_roots];
             if iter.sibling() != b.index {
-                iter.sibling(); // unset so it always points to last root
+                iter.sibling();
                 break;
             }
 
+            let parent_length = root.length.checked_add(b.length).ok_or_else(|| {
+                HypercoreError::InvalidOperation { context: "Merkle parent byte length overflow".into() }
+            })?;
             let node = Node::new(
                 iter.parent(),
-                Hash::parent(a, b).as_bytes().into(),
-                a.length + b.length,
+                Hash::parent(&root, b).as_bytes().into(),
+                parent_length,
             );
-            let _ = &self.nodes.push(node.clone());
-            let _ = &self.roots.pop();
-            let _ = &self.roots.pop();
-            let _ = &self.roots.push(node);
+            if node.index > MAX_TREE_INDEX {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Merkle parent exceeds storage address space".into(),
+                });
+            }
+            nodes.push(node.clone());
+            root = node;
+            merged_roots += 1;
         }
+
+        self.upgraded = true;
+        self.length = length;
+        self.byte_length = byte_length;
+        self.roots.truncate(self.roots.len() - merged_roots);
+        self.roots.push(root);
+        self.nodes.extend(nodes);
+        Ok(())
     }
 
-    /// Hashes and signs the changeset
-    pub(crate) fn hash_and_sign(&mut self, signing_key: &SigningKey) {
-        let hash = self.hash();
-        let signable = self.signable(&hash);
-        let signature = sign(signing_key, &signable);
-        self.hash = Some(hash);
-        self.signature = Some(signature);
-    }
-
-    /// Verify and set signature with given public key
-    pub(crate) fn verify_and_set_signature(
+    /// Hash and sign using the core's manifest verifier.
+    pub(crate) fn hash_and_sign(
         &mut self,
-        signature: &[u8],
-        public_key: &VerifyingKey,
+        verifier: &Verifier,
+        signing_key: &SigningKey,
     ) -> Result<(), HypercoreError> {
-        // Verify that the received signature matches the public key
-        let signature =
-            Signature::try_from(signature).map_err(|_| HypercoreError::InvalidSignature {
-                context: "Could not parse signature".to_string(),
-            })?;
         let hash = self.hash();
-        verify(public_key, &self.signable(&hash), Some(&signature))?;
-
-        // Set values to changeset
+        let signature = verifier.sign(self, signing_key)?.into_boxed_slice();
         self.hash = Some(hash);
         self.signature = Some(signature);
         Ok(())
     }
 
-    /// Calculates a hash of the current set of roots
-    pub(crate) fn hash(&self) -> Box<[u8]> {
-        Hash::tree(&self.roots).as_bytes().into()
+    /// Verify and attach an encoded Hypercore signature/multisignature.
+    pub(crate) fn verify_and_set_signature(
+        &mut self,
+        signature: &[u8],
+        verifier: &Verifier,
+    ) -> Result<(), HypercoreError> {
+        verifier.verify(self, signature)?;
+        self.hash = Some(self.hash());
+        self.signature = Some(signature.to_vec().into_boxed_slice());
+        Ok(())
     }
 
-    /// Creates a signable slice from given hash
-    pub(crate) fn signable(&self, hash: &[u8]) -> Box<[u8]> {
-        signable_tree(hash, self.length, self.fork)
+    /// Calculate the tree hash for this batch.
+    pub(crate) fn hash(&self) -> Box<[u8]> {
+        Hash::tree(&self.roots).as_bytes().into()
     }
 }

@@ -9,6 +9,12 @@ pub enum Store {
     Bitfield,
     /// Oplog
     Oplog,
+    /// External oplog headers used when a header exceeds the 4096-byte inline page.
+    Header,
+    /// Mark-and-sweep block marks
+    Mark,
+    /// Persistent Hypercore group registration.
+    Group,
 }
 
 impl std::fmt::Display for Store {
@@ -18,6 +24,9 @@ impl std::fmt::Display for Store {
             Store::Data => write!(f, "data"),
             Store::Bitfield => write!(f, "bitfield"),
             Store::Oplog => write!(f, "oplog"),
+            Store::Header => write!(f, "header"),
+            Store::Mark => write!(f, "mark"),
+            Store::Group => write!(f, "group"),
         }
     }
 }

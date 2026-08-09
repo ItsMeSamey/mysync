@@ -7,7 +7,10 @@ use random_access_memory::RandomAccessMemory;
 use random_access_storage::{RandomAccess, RandomAccessError};
 use std::fmt::Debug;
 #[cfg(not(target_arch = "wasm32"))]
-use std::path::PathBuf;
+use std::{
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
 use tracing::instrument;
 
 use crate::{
@@ -22,10 +25,15 @@ impl<T: RandomAccess + Debug> StorageTraits for T {}
 /// Save data to a desired storage backend.
 #[derive(Debug)]
 pub struct Storage {
+    #[cfg(not(target_arch = "wasm32"))]
+    disk_dir: Option<PathBuf>,
     tree: Box<dyn StorageTraits + Send>,
     data: Box<dyn StorageTraits + Send>,
     bitfield: Box<dyn StorageTraits + Send>,
     oplog: Box<dyn StorageTraits + Send>,
+    header: Box<dyn StorageTraits + Send>,
+    mark: Box<dyn StorageTraits + Send>,
+    group: Box<dyn StorageTraits + Send>,
 }
 
 pub(crate) fn map_random_access_err(err: RandomAccessError) -> HypercoreError {
@@ -52,6 +60,37 @@ pub(crate) fn map_random_access_err(err: RandomAccessError) -> HypercoreError {
     }
 }
 
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compact_sparse_file(path: &Path) -> Result<(), HypercoreError> {
+    if !path.exists() { return Ok(()); }
+    let mut source = std::fs::File::open(path)?;
+    let length = source.metadata()?.len();
+    let tmp = path.with_extension("compact-tmp");
+    if tmp.exists() { std::fs::remove_file(&tmp)?; }
+    let mut target = std::fs::File::create(&tmp)?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut remaining = length;
+    while remaining != 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        source.read_exact(&mut buffer[..want])?;
+        if buffer[..want].iter().all(|&byte| byte == 0) {
+            target.seek(SeekFrom::Current(want as i64))?;
+        } else {
+            target.write_all(&buffer[..want])?;
+        }
+        remaining -= want as u64;
+    }
+    target.set_len(length)?;
+    target.sync_all()?;
+    drop(target);
+    drop(source);
+    #[cfg(windows)]
+    std::fs::remove_file(path)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 impl Storage {
     /// Create a new instance. Takes a callback to create new storage instances and overwrite flag.
     pub async fn open<Cb>(create: Cb, overwrite: bool) -> Result<Self, HypercoreError>
@@ -72,6 +111,9 @@ impl Storage {
             .await
             .map_err(map_random_access_err)?;
         let mut oplog = create(Store::Oplog).await.map_err(map_random_access_err)?;
+        let mut header = create(Store::Header).await.map_err(map_random_access_err)?;
+        let mut mark = create(Store::Mark).await.map_err(map_random_access_err)?;
+        let mut group = create(Store::Group).await.map_err(map_random_access_err)?;
 
         if overwrite {
             if tree.len().await.map_err(map_random_access_err)? > 0 {
@@ -86,13 +128,27 @@ impl Storage {
             if oplog.len().await.map_err(map_random_access_err)? > 0 {
                 oplog.truncate(0).await.map_err(map_random_access_err)?;
             }
+            if header.len().await.map_err(map_random_access_err)? > 0 {
+                header.truncate(0).await.map_err(map_random_access_err)?;
+            }
+            if mark.len().await.map_err(map_random_access_err)? > 0 {
+                mark.truncate(0).await.map_err(map_random_access_err)?;
+            }
+            if group.len().await.map_err(map_random_access_err)? > 0 {
+                group.truncate(0).await.map_err(map_random_access_err)?;
+            }
         }
 
         let instance = Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            disk_dir: None,
             tree,
             data,
             bitfield,
             oplog,
+            header,
+            mark,
+            group,
         };
 
         Ok(instance)
@@ -222,7 +278,9 @@ impl Storage {
                             .await
                             .map_err(map_random_access_err)?;
                     } else {
-                        panic!("Flushing a size that isn't miss, is not supported");
+                        return Err(HypercoreError::InvalidOperation {
+                            context: "storage size records may only truncate".into(),
+                        });
                     }
                 }
             }
@@ -236,7 +294,121 @@ impl Storage {
             Store::Data => &mut self.data,
             Store::Bitfield => &mut self.bitfield,
             Store::Oplog => &mut self.oplog,
+            Store::Header => &mut self.header,
+            Store::Mark => &mut self.mark,
+            Store::Group => &mut self.group,
         }
+    }
+
+    async fn copy_into(&mut self, target: &mut Self) -> Result<(), HypercoreError> {
+        for store in [Store::Tree, Store::Data, Store::Bitfield, Store::Oplog, Store::Header, Store::Mark, Store::Group] {
+            let source = self.get_random_access_mut(&store);
+            let len = source.len().await.map_err(map_random_access_err)?;
+            let destination = target.get_random_access_mut(&store);
+            if destination.len().await.map_err(map_random_access_err)? != 0 {
+                destination.truncate(0).await.map_err(map_random_access_err)?;
+            }
+            if len == 0 { continue; }
+            let bytes = source.read(0, len).await.map_err(map_random_access_err)?;
+            destination.write(0, &bytes).await.map_err(map_random_access_err)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn read_group(&mut self) -> Result<Option<[u8; 32]>, HypercoreError> {
+        let len = self.group.len().await.map_err(map_random_access_err)?;
+        if len == 0 { return Ok(None); }
+        if len != 32 {
+            return Err(HypercoreError::CorruptStorage {
+                store: Store::Group,
+                context: Some(format!("Expected 32-byte group key, found {len} bytes")),
+            });
+        }
+        let bytes = self.group.read(0, 32).await.map_err(map_random_access_err)?;
+        Ok(Some(bytes.as_ref().try_into().expect("validated group key length")))
+    }
+
+    pub(crate) async fn write_group(&mut self, group: [u8; 32]) -> Result<(), HypercoreError> {
+        self.group.write(0, &group).await.map_err(map_random_access_err)?;
+        if self.group.len().await.map_err(map_random_access_err)? != 32 {
+            self.group.truncate(32).await.map_err(map_random_access_err)?;
+        }
+        Ok(())
+    }
+
+    /// Clone the complete storage image into independent in-memory random-access stores.
+    pub(crate) async fn clone_memory(&mut self) -> Result<Self, HypercoreError> {
+        let mut target = Self::new_memory().await?;
+        self.copy_into(&mut target).await?;
+        Ok(target)
+    }
+
+    /// Clone the complete storage image to an independent disk directory.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn clone_disk(&mut self, dir: &PathBuf) -> Result<Self, HypercoreError> {
+        std::fs::create_dir_all(dir)?;
+        let mut target = Self::new_disk(dir, true).await?;
+        self.copy_into(&mut target).await?;
+        Ok(target)
+    }
+
+    /// Backing disk directory, when this storage was opened with `new_disk`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disk_dir(&self) -> Option<&PathBuf> { self.disk_dir.as_ref() }
+
+    /// Rewrite persisted stores into compact sparse files and reopen them.
+    ///
+    /// Memory and opaque custom backends have no filesystem fragmentation to reclaim and are
+    /// left unchanged. Disk-backed stores preserve every logical byte while zero runs are emitted
+    /// as sparse holes.
+    pub async fn compact(&mut self) -> Result<(), HypercoreError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = self.disk_dir.clone() {
+            // Drop every RandomAccessDisk handle before replacing its inode. This also makes the
+            // operation work on platforms that reject renaming open files.
+            self.tree = Box::new(RandomAccessMemory::default());
+            self.data = Box::new(RandomAccessMemory::default());
+            self.bitfield = Box::new(RandomAccessMemory::default());
+            self.oplog = Box::new(RandomAccessMemory::default());
+            self.header = Box::new(RandomAccessMemory::default());
+            self.mark = Box::new(RandomAccessMemory::default());
+            self.group = Box::new(RandomAccessMemory::default());
+
+            for name in ["tree", "data", "bitfield", "oplog", "header", "mark", "group"] {
+                compact_sparse_file(&dir.join(name))?;
+            }
+            *self = Self::new_disk(&dir, false).await?;
+        }
+        Ok(())
+    }
+
+    /// Destroy every persisted store while keeping the configured root directory usable.
+    pub async fn purge(&mut self) -> Result<(), HypercoreError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = self.disk_dir.clone() {
+            self.tree = Box::new(RandomAccessMemory::default());
+            self.data = Box::new(RandomAccessMemory::default());
+            self.bitfield = Box::new(RandomAccessMemory::default());
+            self.oplog = Box::new(RandomAccessMemory::default());
+            self.header = Box::new(RandomAccessMemory::default());
+            self.mark = Box::new(RandomAccessMemory::default());
+            self.group = Box::new(RandomAccessMemory::default());
+            if dir.exists() {
+                for entry in std::fs::read_dir(&dir)? {
+                    let path = entry?.path();
+                    if path.is_dir() { std::fs::remove_dir_all(path)?; } else { std::fs::remove_file(path)?; }
+                }
+            }
+            return Ok(());
+        }
+
+        for store in [Store::Tree, Store::Data, Store::Bitfield, Store::Oplog, Store::Header, Store::Mark, Store::Group] {
+            let storage = self.get_random_access_mut(&store);
+            if storage.len().await.map_err(map_random_access_err)? != 0 {
+                storage.truncate(0).await.map_err(map_random_access_err)?;
+            }
+        }
+        Ok(())
     }
 
     /// New storage backed by a `RandomAccessMemory` instance.
@@ -262,6 +434,9 @@ impl Storage {
                     Store::Data => "data",
                     Store::Bitfield => "bitfield",
                     Store::Oplog => "oplog",
+                    Store::Header => "header",
+                    Store::Mark => "mark",
+                    Store::Group => "group",
                 };
                 Ok(
                     Box::new(RandomAccessDisk::open(dir.as_path().join(name)).await?)
@@ -270,6 +445,39 @@ impl Storage {
             }
             .boxed()
         };
-        Self::open(storage, overwrite).await
+        let mut opened = Self::open(storage, overwrite).await?;
+        opened.disk_dir = Some(dir.clone());
+        Ok(opened)
     }
+
+    /// Physical allocated bytes for stores when the backend exposes filesystem allocation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disk_usage(&self) -> Option<(u64, u64, u64, u64)> {
+        let dir = self.disk_dir.as_ref()?;
+        fn used(path: &std::path::Path) -> std::io::Result<u64> {
+            let metadata = std::fs::metadata(path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                return Ok(metadata.blocks().saturating_mul(512));
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(metadata.len())
+            }
+        }
+        let oplog = used(&dir.join("oplog")).unwrap_or(0)
+            .saturating_add(used(&dir.join("header")).unwrap_or(0))
+            .saturating_add(used(&dir.join("group")).unwrap_or(0));
+        Some((
+            oplog,
+            used(&dir.join("tree")).unwrap_or(0),
+            used(&dir.join("data")).unwrap_or(0),
+            used(&dir.join("bitfield")).unwrap_or(0),
+        ))
+    }
+
+    /// Non-filesystem backends cannot report physical allocation.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) const fn disk_usage(&self) -> Option<(u64, u64, u64, u64)> { None }
 }

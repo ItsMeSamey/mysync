@@ -48,6 +48,18 @@ pub enum HypercoreError {
         /// Context for the error
         context: String,
     },
+    /// Operation attempted on a closed session/core.
+    #[error("Session closed. {context}")]
+    SessionClosed {
+        /// Context for the error.
+        context: String,
+    },
+    /// Replication request exceeded its timeout.
+    #[error("Request timeout")]
+    RequestTimeout,
+    /// Replication request was cancelled.
+    #[error("Request cancelled")]
+    RequestCancelled,
     /// Unexpected IO error occured
     #[error("Unrecoverable input/output error occured.{}",
           .context.as_ref().map_or_else(String::new, |ctx| format!(" {ctx}.")))]

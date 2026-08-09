@@ -1,14 +1,22 @@
 //! Hypercore to Hypercore replication
 pub mod events;
+pub mod peer;
+pub mod protomux;
+pub mod wire;
+pub mod wants;
+#[cfg(feature = "shared-core")]
+pub mod streams;
 #[cfg(feature = "shared-core")]
 pub mod shared_core;
 
 #[cfg(feature = "shared-core")]
-pub use shared_core::SharedCore;
+pub use shared_core::{FindingPeers, ReadOptions, SessionOptions, SharedCore, UpdateOptions};
+#[cfg(feature = "shared-core")]
+pub use streams::{ByteStreamOptions, Download, DownloadOptions, ReadStreamOptions, WriteStream};
 
 use crate::{AppendOutcome, HypercoreError, Info, PartialKeypair};
 
-use hypercore_schema::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
+use crate::messages::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
 
 pub use events::Event;
 
@@ -20,7 +28,7 @@ pub trait CoreInfo {
     /// Get core info (see: [`crate::Hypercore::info`]
     fn info(&self) -> impl Future<Output = Info> + Send;
     /// Get the key_pair (see: [`crate::Hypercore::key_pair`]
-    fn key_pair(&self) -> impl Future<Output = PartialKeypair> + Send;
+    fn key_pair(&self) -> impl Future<Output = Option<PartialKeypair>> + Send;
 }
 
 /// Error for ReplicationMethods trait

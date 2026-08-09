@@ -25,8 +25,28 @@ pub struct Have {
     pub start: u64,
     /// The number of blocks
     pub length: u64,
-    /// TODO
+    /// True when this range was cleared locally rather than downloaded.
     pub drop: bool,
+}
+
+/// Authenticated group head advertised after a tree-head change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupHead {
+    /// Hypercore key whose head changed.
+    pub key: [u8; 32],
+    /// New authenticated length.
+    pub length: u64,
+    /// New authenticated fork.
+    pub fork: u64,
+}
+
+/// Group membership head update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupUpdate {
+    /// Registered group key.
+    pub group: [u8; 32],
+    /// Updated member head.
+    pub head: GroupHead,
 }
 
 impl From<&BitfieldUpdate> for Have {
@@ -54,6 +74,8 @@ pub enum Event {
     DataUpgrade(DataUpgrade),
     /// Emmitted when core gets new blocks
     Have(Have),
+    /// Emitted when a grouped core changes authenticated head.
+    GroupUpdate(GroupUpdate),
 }
 
 /// Derive From<msg> for Enum where enum variant and msg have the same name
@@ -70,6 +92,7 @@ macro_rules! impl_from_for_enum_variant {
 impl_from_for_enum_variant!(Event, Get);
 impl_from_for_enum_variant!(Event, DataUpgrade);
 impl_from_for_enum_variant!(Event, Have);
+impl_from_for_enum_variant!(Event, GroupUpdate);
 
 #[derive(Debug)]
 pub(crate) struct Events {
@@ -90,9 +113,7 @@ impl Events {
         Self { channel, _receiver }
     }
 
-    /// The internal channel errors on send when no replicators are subscribed,
-    /// For now we don't consider that an error, but just in case, we return a Result in case
-    /// we want to change this or add another fail path later.
+    /// Broadcast a replication event. Delivery is best effort when no replicator is subscribed.
     pub(crate) fn send<T: Into<Event>>(&self, evt: T) -> Result<(), HypercoreError> {
         let _errs_when_no_replicators_subscribed = self.channel.try_broadcast(evt.into());
         Ok(())

@@ -10,8 +10,9 @@ use std::convert::TryInto;
 /// see:
 /// https://github.com/holepunchto/bits-to-bytes/blob/main/index.js
 /// for implementations.
-/// TODO: This has been split into segments on the Javascript side "for improved disk performance":
-/// https://github.com/hypercore-protocol/hypercore/commit/6392021b11d53041a446e9021c7d79350a052d3d
+/// One 32,768-bit availability page. `DynamicBitfield` keeps pages sparse;
+/// Hypercore JS additionally groups pages into in-memory search segments, which
+/// does not change the persisted page representation.
 #[derive(Debug)]
 pub(crate) struct FixedBitfield {
     pub(crate) dirty: bool,
@@ -36,7 +37,7 @@ impl FixedBitfield {
                     | ((data[i + 1] as u32) << 8)
                     | ((data[i + 2] as u32) << 16)
                     | ((data[i + 3] as u32) << 24);
-                bitfield[i / 4] = value;
+                bitfield[(i - data_index) / 4] = value;
                 i += 4;
             }
         }
@@ -58,6 +59,11 @@ impl FixedBitfield {
             i += 4;
         }
         data.into()
+    }
+
+    #[inline]
+    pub(crate) fn word(&self, index: usize) -> u32 {
+        self.bitfield[index]
     }
 
     pub(crate) fn get(&self, index: u32) -> bool {
@@ -131,15 +137,76 @@ impl FixedBitfield {
         changed
     }
 
-    /// Finds the first index of the value after given position. Returns None if not found.
+    /// Finds the first index of `value` at or after `position`.
     pub(crate) fn index_of(&self, value: bool, position: u32) -> Option<u32> {
-        (position..FIXED_BITFIELD_BITS_LENGTH as u32).find(|&i| self.get(i) == value)
+        if position >= FIXED_BITFIELD_BITS_LENGTH as u32 {
+            return None;
+        }
+
+        let mut word = (position / 32) as usize;
+        let bit = position & 31;
+        let mut candidate = if value { self.bitfield[word] } else { !self.bitfield[word] };
+        candidate &= u32::MAX << bit;
+
+        loop {
+            if candidate != 0 {
+                return Some(word as u32 * 32 + candidate.trailing_zeros());
+            }
+            word += 1;
+            if word == FIXED_BITFIELD_LENGTH {
+                return None;
+            }
+            candidate = if value { self.bitfield[word] } else { !self.bitfield[word] };
+        }
     }
 
-    /// Finds the last index of the value before given position. Returns None if not found.
+    /// Finds the last index of `value` at or before `position`.
     pub(crate) fn last_index_of(&self, value: bool, position: u32) -> Option<u32> {
-        (0..position + 1).rev().find(|&i| self.get(i) == value)
+        if FIXED_BITFIELD_BITS_LENGTH == 0 {
+            return None;
+        }
+
+        let position = position.min(FIXED_BITFIELD_BITS_LENGTH as u32 - 1);
+        let mut word = (position / 32) as usize;
+        let bit = position & 31;
+        let mut candidate = if value { self.bitfield[word] } else { !self.bitfield[word] };
+        let mask = if bit == 31 { u32::MAX } else { (1u32 << (bit + 1)) - 1 };
+        candidate &= mask;
+
+        loop {
+            if candidate != 0 {
+                return Some(word as u32 * 32 + (31 - candidate.leading_zeros()));
+            }
+            if word == 0 {
+                return None;
+            }
+            word -= 1;
+            candidate = if value { self.bitfield[word] } else { !self.bitfield[word] };
+        }
     }
+
+    /// Count set bits in `[start, start + length)`.
+    pub(crate) fn count(&self, start: u32, length: u32) -> u64 {
+        if length == 0 || start >= FIXED_BITFIELD_BITS_LENGTH as u32 {
+            return 0;
+        }
+        let end = start.saturating_add(length).min(FIXED_BITFIELD_BITS_LENGTH as u32);
+        let mut word = (start / 32) as usize;
+        let last_word = ((end - 1) / 32) as usize;
+        let mut total = 0u64;
+
+        while word <= last_word {
+            let word_start = word as u32 * 32;
+            let lo = start.saturating_sub(word_start).min(32);
+            let hi = end.saturating_sub(word_start).min(32);
+            let low_mask = if lo == 0 { u32::MAX } else { u32::MAX << lo };
+            let high_mask = if hi == 32 { u32::MAX } else { (1u32 << hi) - 1 };
+            total += (self.bitfield[word] & low_mask & high_mask).count_ones() as u64;
+            word += 1;
+        }
+        total
+    }
+
 }
 
 #[cfg(test)]

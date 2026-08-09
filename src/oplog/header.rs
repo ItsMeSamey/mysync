@@ -1,68 +1,211 @@
 use compact_encoding::{
-    CompactEncoding, EncodingError, decode_usize, map_decode, take_array, write_array,
+    CompactEncoding, EncodingError, decode_usize, map_decode, map_encode, sum_encoded_size,
+    take_array, write_array,
 };
-use compact_encoding::{map_encode, sum_encoded_size};
 use ed25519_dalek::{PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SigningKey};
 
-use crate::PartialKeypair;
-use crate::VerifyingKey;
-use crate::crypto::Manifest;
-use crate::crypto::default_signer_manifest;
+use crate::{PartialKeypair, VerifyingKey};
+use crate::crypto::{Manifest, ManifestSigner, DEFAULT_NAMESPACE, default_signer_manifest};
+use crate::HypercoreError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyValue {
+    pub(crate) key: String,
+    pub(crate) value: Vec<u8>,
+}
+
+impl CompactEncoding for KeyValue {
+    fn encoded_size(&self) -> Result<usize, EncodingError> {
+        Ok(sum_encoded_size!(self.key, self.value))
+    }
+
+    fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
+        Ok(map_encode!(buffer, self.key, self.value))
+    }
+
+    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
+        let ((key, value), rest) = map_decode!(buffer, [String, Vec<u8>]);
+        Ok((Self { key, value }, rest))
+    }
+}
+
+impl compact_encoding::VecEncodable for KeyValue {}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExternalHeader {
+    pub(crate) start: u64,
+    pub(crate) length: u64,
+}
+
+impl CompactEncoding for ExternalHeader {
+    fn encoded_size(&self) -> Result<usize, EncodingError> {
+        Ok(sum_encoded_size!(self.start, self.length))
+    }
+
+    fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
+        Ok(map_encode!(buffer, self.start, self.length))
+    }
+
+    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
+        let ((start, length), rest) = map_decode!(buffer, [u64, u64]);
+        Ok((Self { start, length }, rest))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum HeaderDescriptor {
+    Inline(Header),
+    External(ExternalHeader),
+}
 
 /// Oplog header.
 #[derive(Debug, Clone)]
 pub(crate) struct Header {
-    // TODO: v11 has external
-    // pub(crate) external: Option<bool>,
-    // NB: This is the manifest hash in v11, right now
-    // just the public key,
     pub(crate) key: [u8; 32],
-    pub(crate) manifest: Manifest,
-    pub(crate) key_pair: PartialKeypair,
-    // TODO: This is a keyValueArray in JS
-    pub(crate) user_data: Vec<String>,
+    pub(crate) manifest: Option<Manifest>,
+    pub(crate) key_pair: Option<PartialKeypair>,
+    pub(crate) user_data: Vec<KeyValue>,
     pub(crate) tree: HeaderTree,
     pub(crate) hints: HeaderHints,
 }
 
 impl Header {
-    /// Creates a new Header from given key pair
-    pub(crate) fn new(key_pair: PartialKeypair) -> Self {
-        let key = key_pair.public.to_bytes();
-        let manifest = default_signer_manifest(key);
-        Self {
+    /// Create a Hypercore 11 header using the same key/manifest defaults as JS.
+    pub(crate) fn new(
+        key: Option<[u8; 32]>,
+        key_pair: Option<PartialKeypair>,
+        manifest: Option<Manifest>,
+        compat: bool,
+        explicit_compat: bool,
+    ) -> Result<Self, HypercoreError> {
+        if compat
+            && let (Some(key), Some(key_pair)) = (key.as_ref(), key_pair.as_ref())
+            && key != &key_pair.public.to_bytes()
+        {
+            return Err(HypercoreError::BadArgument {
+                context: "Key must match publicKey when in compat mode".into(),
+            });
+        }
+
+        let default_manifest = manifest.is_none()
+            && (explicit_compat
+                || key.is_none()
+                || key_pair
+                    .as_ref()
+                    .zip(key.as_ref())
+                    .is_some_and(|(key_pair, key)| key_pair.public.to_bytes() == *key));
+        let manifest = if default_manifest {
+            let public_key = key.or_else(|| key_pair.as_ref().map(|key_pair| key_pair.public.to_bytes()))
+                .ok_or_else(|| HypercoreError::BadArgument {
+                    context: "Default manifest requires a key or key pair".into(),
+                })?;
+            Some(default_signer_manifest(public_key))
+        } else {
+            manifest
+        };
+
+        if let Some(manifest) = manifest.as_ref() {
+            manifest.validate()?;
+        }
+
+        let key = match key {
+            Some(key) => key,
+            None => {
+                let manifest = manifest.as_ref().ok_or_else(|| HypercoreError::BadArgument {
+                    context: "Creating a core without a key requires a manifest".into(),
+                })?;
+                manifest.key(compat)?
+            }
+        };
+
+        Ok(Self {
             key,
             manifest,
             key_pair,
             user_data: vec![],
             tree: HeaderTree::new(),
-            hints: HeaderHints {
-                reorgs: vec![],
-                contiguous_length: 0,
-            },
+            hints: HeaderHints::default(),
+        })
+    }
+
+    pub(crate) fn decode_descriptor(buffer: &[u8]) -> Result<(HeaderDescriptor, &[u8]), EncodingError> {
+        let (version, rest) = u64::decode(buffer)?;
+        if version > 1 {
+            return Err(EncodingError::invalid_data(&format!(
+                "Invalid oplog header version {version}"
+            )));
         }
-        // Javascript side, initial header
-        // header = {
-        //    external: null,
-        //    key: opts.key || (compat ? manifest.signer.publicKey : manifestHash(manifest)),
-        //    manifest,
-        //    keyPair,
-        //    userData: [],
-        //    tree: {
-        //      fork: 0,
-        //      length: 0,
-        //      rootHash: null,
-        //      signature: null
-        //    },
-        //    hints: {
-        //      reorgs: [],
-        //      contiguousLength: 0
-        //    }
-        //  }
+        if version == 0 {
+            let (header, rest) = decode_legacy_v0(rest)?;
+            return Ok((HeaderDescriptor::Inline(header), rest));
+        }
+
+        let (flags, rest) = u64::decode(rest)?;
+        if flags & 1 != 0 {
+            let (external, rest) = ExternalHeader::decode(rest)?;
+            return Ok((HeaderDescriptor::External(external), rest));
+        }
+
+        let (key, rest) = take_array::<32>(rest)?;
+        let (manifest, rest) = if flags & 2 != 0 {
+            let (manifest, rest) = Manifest::decode(rest)?;
+            (Some(manifest), rest)
+        } else {
+            (None, rest)
+        };
+        let (key_pair, rest) = if flags & 4 != 0 {
+            let (key_pair, rest) = PartialKeypair::decode(rest)?;
+            (Some(key_pair), rest)
+        } else {
+            (None, rest)
+        };
+        let (user_data, rest) = Vec::<KeyValue>::decode(rest)?;
+        let (tree, rest) = HeaderTree::decode(rest)?;
+        let (hints, rest) = HeaderHints::decode(rest)?;
+        Ok((
+            HeaderDescriptor::Inline(Header {
+                key,
+                manifest,
+                key_pair,
+                user_data,
+                tree,
+                hints,
+            }),
+            rest,
+        ))
+    }
+
+    pub(crate) fn encode_external_descriptor(
+        external: ExternalHeader,
+    ) -> Result<Vec<u8>, EncodingError> {
+        let size = 1u64.encoded_size()? + 1u64.encoded_size()? + external.encoded_size()?;
+        let mut encoded = vec![0u8; size];
+        let rest = 1u64.encode(&mut encoded)?;
+        let rest = 1u64.encode(rest)?;
+        let rest = external.encode(rest)?;
+        debug_assert!(rest.is_empty());
+        Ok(encoded)
+    }
+
+    pub(crate) fn user_data(&self, key: &str) -> Option<&[u8]> {
+        self.user_data.iter().find(|entry| entry.key == key).map(|entry| entry.value.as_slice())
+    }
+
+    pub(crate) fn set_user_data(&mut self, key: String, value: Option<Vec<u8>>) {
+        if let Some(index) = self.user_data.iter().position(|entry| entry.key == key) {
+            if let Some(value) = value {
+                self.user_data[index].value = value;
+            } else {
+                self.user_data.remove(index);
+            }
+        } else if let Some(value) = value {
+            self.user_data.push(KeyValue { key, value });
+        }
     }
 }
 
-/// Oplog header tree
+/// Oplog header tree.
 #[derive(Debug, PartialEq, Clone)]
 pub(crate) struct HeaderTree {
     pub(crate) fork: u64,
@@ -73,64 +216,30 @@ pub(crate) struct HeaderTree {
 
 impl HeaderTree {
     pub(crate) fn new() -> Self {
-        Self {
-            fork: 0,
-            length: 0,
-            root_hash: Box::new([]),
-            signature: Box::new([]),
-        }
+        Self { fork: 0, length: 0, root_hash: Box::new([]), signature: Box::new([]) }
     }
 }
 
 impl CompactEncoding for HeaderTree {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        Ok(sum_encoded_size!(
-            self.fork,
-            self.length,
-            self.root_hash,
-            self.signature
-        ))
+        Ok(sum_encoded_size!(self.fork, self.length, self.root_hash, self.signature))
     }
 
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        Ok(map_encode!(
-            buffer,
-            self.fork,
-            self.length,
-            self.root_hash,
-            self.signature
-        ))
+        Ok(map_encode!(buffer, self.fork, self.length, self.root_hash, self.signature))
     }
 
-    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError>
-    where
-        Self: Sized,
-    {
+    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
         let ((fork, length, root_hash, signature), rest) =
             map_decode!(buffer, [u64, u64, Box<[u8]>, Box<[u8]>]);
-        Ok((
-            Self {
-                fork,
-                length,
-                root_hash,
-                signature,
-            },
-            rest,
-        ))
+        Ok((Self { fork, length, root_hash, signature }, rest))
     }
 }
 
-/// NB: In Javascript's sodium the secret key contains in itself also the public key, so to
-/// maintain binary compatibility, we store the public key in the oplog now twice.
+/// JS/libsodium stores an Ed25519 secret as secret(32) || public(32).
 impl CompactEncoding for PartialKeypair {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        Ok(1 // len of public key 
-            + PUBLIC_KEY_LENGTH // public key bytes
-            + match self.secret {
-            // Secret key contains the public key
-            Some(_) => 1 + SECRET_KEY_LENGTH + PUBLIC_KEY_LENGTH,
-            None => 1,
-        })
+        Ok(1 + PUBLIC_KEY_LENGTH + match self.secret { Some(_) => 1 + SECRET_KEY_LENGTH + PUBLIC_KEY_LENGTH, None => 1 })
     }
 
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
@@ -141,216 +250,196 @@ impl CompactEncoding for PartialKeypair {
                 let sk_bytes = [&sk.to_bytes()[..], &public_key[..]].concat();
                 sk_bytes.encode(rest)
             }
-            None => write_array(&[0], rest),
+            None => Vec::<u8>::new().encode(rest),
         }
     }
 
-    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError>
-    where
-        Self: Sized,
-    {
-        // the ful secret/private key contains the public key duplicated in it
+    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
         const FULL_SIGNING_KEY_LENGTH: usize = SECRET_KEY_LENGTH + PUBLIC_KEY_LENGTH;
         let (pk_len, rest) = decode_usize(buffer)?;
         let (public, rest) = match pk_len {
             PUBLIC_KEY_LENGTH => {
                 let (pk_bytes, rest) = take_array::<PUBLIC_KEY_LENGTH>(rest)?;
-                let public = VerifyingKey::from_bytes(&pk_bytes).map_err(|e| {
-                    EncodingError::invalid_data(&format!(
-                        "Could not decode public key. error: [{e}]"
-                    ))
-                })?;
+                let public = VerifyingKey::from_bytes(&pk_bytes)
+                    .map_err(|e| EncodingError::invalid_data(&format!("Could not decode public key: {e}")))?;
                 (public, rest)
             }
-            len => {
-                return Err(EncodingError::invalid_data(&format!(
-                    "Incorrect public key length while decoding. length = [{len}] expected [{PUBLIC_KEY_LENGTH}]"
-                )));
-            }
+            len => return Err(EncodingError::invalid_data(&format!(
+                "Incorrect public key length: {len}, expected {PUBLIC_KEY_LENGTH}"
+            ))),
         };
         let (sk_len, rest) = decode_usize(rest)?;
         let (secret, rest) = match sk_len {
             0 => (None, rest),
-            // full signing key = secret_key.cocat(public_key)
             FULL_SIGNING_KEY_LENGTH => {
-                let (full_key_bytes, rest) = take_array::<FULL_SIGNING_KEY_LENGTH>(rest)?;
-                let (sk_bytes, _pk_bytes) = take_array::<SECRET_KEY_LENGTH>(&full_key_bytes)?;
-                (Some(SigningKey::from_bytes(&sk_bytes)), rest)
+                let (full, rest) = take_array::<FULL_SIGNING_KEY_LENGTH>(rest)?;
+                let (secret, public_suffix) = full.split_at(SECRET_KEY_LENGTH);
+                if public_suffix != public.as_bytes() {
+                    return Err(EncodingError::invalid_data("Secret key public suffix does not match public key"));
+                }
+                let secret: [u8; SECRET_KEY_LENGTH] = secret.try_into()
+                    .map_err(|_| EncodingError::invalid_data("Invalid Ed25519 secret key length"))?;
+                (Some(SigningKey::from_bytes(&secret)), rest)
             }
-            len => {
-                return Err(EncodingError::invalid_data(&format!(
-                    "Incorrect secret key length while decoding. length = [{len}] expected [{FULL_SIGNING_KEY_LENGTH}]"
-                )));
-            }
+            len => return Err(EncodingError::invalid_data(&format!(
+                "Incorrect secret key length: {len}, expected {FULL_SIGNING_KEY_LENGTH}"
+            ))),
         };
         Ok((PartialKeypair { public, secret }, rest))
     }
 }
 
-/// Oplog header hints
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReorgHint {
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+    pub(crate) ancestors: u64,
+}
+
+impl CompactEncoding for ReorgHint {
+    fn encoded_size(&self) -> Result<usize, EncodingError> {
+        Ok(sum_encoded_size!(self.from, self.to, self.ancestors))
+    }
+    fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
+        Ok(map_encode!(buffer, self.from, self.to, self.ancestors))
+    }
+    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
+        let ((from, to, ancestors), rest) = map_decode!(buffer, [u64, u64, u64]);
+        Ok((Self { from, to, ancestors }, rest))
+    }
+}
+
+impl compact_encoding::VecEncodable for ReorgHint {}
+
+/// Oplog header hints.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct HeaderHints {
-    pub(crate) reorgs: Vec<String>,
+    pub(crate) reorgs: Vec<ReorgHint>,
     pub(crate) contiguous_length: u64,
+    pub(crate) remote_contiguous_length: u64,
+    pub(crate) recovering: u64,
 }
 
 impl CompactEncoding for HeaderHints {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
+        // `messages.oplog.header` remains the legacy Hypercore storage codec and
+        // only contains these two fields. Current CoreStorage 3.x persists
+        // remoteContiguousLength/recovering in its separate core hints record.
         Ok(sum_encoded_size!(self.reorgs, self.contiguous_length))
     }
-
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
         Ok(map_encode!(buffer, self.reorgs, self.contiguous_length))
     }
-
-    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError>
-    where
-        Self: Sized,
-    {
-        let ((reorgs, contiguous_length), rest) = map_decode!(buffer, [Vec<String>, u64]);
-        Ok((
-            Self {
-                reorgs,
-                contiguous_length,
-            },
-            rest,
-        ))
+    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
+        let (reorgs, rest) = Vec::<ReorgHint>::decode(buffer)?;
+        let (contiguous_length, rest) = if rest.is_empty() { (0, rest) } else { u64::decode(rest)? };
+        Ok((Self {
+            reorgs,
+            contiguous_length,
+            remote_contiguous_length: 0,
+            recovering: 0,
+        }, rest))
     }
+}
+
+fn decode_legacy_v0(rest: &[u8]) -> Result<(Header, &[u8]), EncodingError> {
+    let (tree_type, rest) = String::decode(rest)?;
+    let (_bitfield_type, rest) = String::decode(rest)?;
+    let (signer_type, rest) = String::decode(rest)?;
+    if tree_type != "blake2b" || signer_type != "ed25519" {
+        return Err(EncodingError::invalid_data("Unsupported legacy Hypercore algorithms"));
+    }
+    let (user_data, rest) = Vec::<KeyValue>::decode(rest)?;
+    let (tree, rest) = HeaderTree::decode(rest)?;
+    let (key_pair, rest) = PartialKeypair::decode(rest)?;
+    let (hints, rest) = HeaderHints::decode(rest)?;
+    let key = key_pair.public.to_bytes();
+    Ok((Header {
+        key,
+        manifest: Some(Manifest {
+            version: 0,
+            allow_patch: false,
+            quorum: 1,
+            signers: vec![ManifestSigner { namespace: DEFAULT_NAMESPACE, public_key: key }],
+            prologue: None,
+            linked: None,
+            user_data: None,
+        }),
+        key_pair: if key_pair.secret.is_some() { Some(key_pair) } else { None },
+        user_data,
+        tree,
+        hints,
+    }, rest))
 }
 
 impl CompactEncoding for Header {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        Ok(1 + 1
-            + 32
-            + sum_encoded_size!(
-                self.manifest,
-                self.key_pair,
-                self.user_data,
-                self.tree,
-                self.hints
-            ))
+        let flags = (if self.manifest.is_some() { 2 } else { 0 }) | if self.key_pair.is_some() { 4 } else { 0 };
+        let mut size = 1u64.encoded_size()? + flags.encoded_size()? + 32;
+        if let Some(manifest) = &self.manifest { size += manifest.encoded_size()?; }
+        if let Some(kp) = &self.key_pair { size += kp.encoded_size()?; }
+        size += self.user_data.encoded_size()?;
+        size += self.tree.encoded_size()?;
+        size += self.hints.encoded_size()?;
+        Ok(size)
     }
 
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let rest = write_array(&[1, 2 | 4], buffer)?;
-        Ok(map_encode!(
-            rest,
-            self.key,
-            self.manifest,
-            self.key_pair,
-            self.user_data,
-            self.tree,
-            self.hints
-        ))
+        let rest = 1u64.encode(buffer)?;
+        let flags = (if self.manifest.is_some() { 2 } else { 0 }) | if self.key_pair.is_some() { 4 } else { 0 };
+        let rest = flags.encode(rest)?;
+        let mut rest = write_array(&self.key, rest)?;
+        if let Some(manifest) = &self.manifest { rest = manifest.encode(rest)?; }
+        if let Some(kp) = &self.key_pair { rest = kp.encode(rest)?; }
+        rest = self.user_data.encode(rest)?;
+        rest = self.tree.encode(rest)?;
+        self.hints.encode(rest)
     }
 
-    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError>
-    where
-        Self: Sized,
-    {
-        let ([_version, _flags], rest) = take_array::<2>(buffer)?;
-        let (key, rest) = take_array::<32>(rest)?;
-        let ((manifest, key_pair, user_data, tree, hints), rest) = map_decode!(
-            rest, [
-                Manifest, PartialKeypair, Vec<String>, HeaderTree, HeaderHints
-            ]
-        );
-        Ok((
-            Header {
-                key,
-                manifest,
-                key_pair,
-                user_data,
-                tree,
-                hints,
-            },
-            rest,
-        ))
+    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
+        match Self::decode_descriptor(buffer)? {
+            (HeaderDescriptor::Inline(header), rest) => Ok((header, rest)),
+            (HeaderDescriptor::External(_), _) => Err(EncodingError::invalid_data(
+                "External oplog header requires the sibling header store",
+            )),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use compact_encoding::{map_decode, to_encoded_bytes};
-
     use super::*;
-
-    use crate::crypto::generate_signing_key;
+    use crate::crypto::manifest_hash;
+    use compact_encoding::to_encoded_bytes;
+    use ed25519_dalek::SigningKey;
 
     #[test]
-    fn encode_partial_key_pair() -> Result<(), EncodingError> {
-        let signing_key = generate_signing_key();
-        let key_pair = PartialKeypair {
-            public: signing_key.verifying_key(),
-            secret: Some(signing_key),
+    fn oplog_hints_do_not_encode_corestorage_only_fields() {
+        let hints = HeaderHints {
+            reorgs: vec![],
+            contiguous_length: 300,
+            remote_contiguous_length: 123,
+            recovering: 456,
         };
-
-        // sizeof(pk.len()) + sizeof(pk) + sizeof(sk.len() + sizeof(sk)
-        let expected_len = 1 + 32 + 1 + 64;
-        let encoded = to_encoded_bytes!(&key_pair);
-        assert_eq!(encoded.len(), expected_len);
-        let ((dec_kp,), rest) = map_decode!(&encoded, [PartialKeypair]);
+        let encoded = to_encoded_bytes!(hints);
+        assert_eq!(encoded, vec![0, 0xfd, 0x2c, 0x01]);
+        let (decoded, rest) = HeaderHints::decode(&encoded).unwrap();
         assert!(rest.is_empty());
-        assert_eq!(key_pair.public, dec_kp.public);
-        assert_eq!(
-            key_pair.secret.unwrap().to_bytes(),
-            dec_kp.secret.unwrap().to_bytes()
-        );
-        Ok(())
+        assert_eq!(decoded.contiguous_length, 300);
+        assert_eq!(decoded.remote_contiguous_length, 0);
+        assert_eq!(decoded.recovering, 0);
     }
 
     #[test]
-    fn encode_tree() -> Result<(), EncodingError> {
-        let tree = HeaderTree::new();
-        let encoded = to_encoded_bytes!(tree);
-        // all sizeof(0) + sizeof(0) + sizeof(vec![]) + sizeof(vec![]) == 4
-        assert_eq!(encoded.len(), 4);
-        let ((dec_tree,), rest) = map_decode!(&encoded, [HeaderTree]);
+    fn header_roundtrip_uses_manifest_key() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let kp = PartialKeypair { public: sk.verifying_key(), secret: Some(sk) };
+        let header = Header::new(None, Some(kp), None, false, false).unwrap();
+        assert_eq!(header.key, manifest_hash(header.manifest.as_ref().unwrap()).unwrap());
+        let encoded = to_encoded_bytes!(header);
+        let (decoded, rest) = Header::decode(&encoded).unwrap();
         assert!(rest.is_empty());
-        assert_eq!(dec_tree, tree);
-        Ok(())
-    }
-
-    #[test]
-    fn encode_tree_with_data() -> Result<(), EncodingError> {
-        let tree = HeaderTree {
-            fork: 520,
-            length: 647,
-            root_hash: vec![12; 464].into_boxed_slice(),
-            signature: vec![46; 22].into_boxed_slice(),
-        };
-        let encoded = to_encoded_bytes!(&tree);
-        let ((dec_tree,), rest) = map_decode!(&encoded, [HeaderTree]);
-        assert!(rest.is_empty());
-        assert_eq!(dec_tree, tree);
-        Ok(())
-    }
-
-    #[test]
-    fn encode_header() -> Result<(), EncodingError> {
-        //let mut enc_state = State::new();
-        let signing_key = generate_signing_key();
-        let signing_key = PartialKeypair {
-            public: signing_key.verifying_key(),
-            secret: Some(signing_key),
-        };
-        let header = Header::new(signing_key);
-        let encoded = to_encoded_bytes!(&header);
-        let ((dec_header,), rest) = map_decode!(&encoded, [Header]);
-        assert!(rest.is_empty());
-        assert_eq!(header.key_pair.public, dec_header.key_pair.public);
-        assert_eq!(header.tree.fork, dec_header.tree.fork);
-        assert_eq!(header.tree.length, dec_header.tree.length);
-        assert_eq!(header.tree.length, dec_header.tree.length);
-        assert_eq!(header.manifest.hash, dec_header.manifest.hash);
-        assert_eq!(
-            header.manifest.signer.public_key,
-            dec_header.manifest.signer.public_key
-        );
-        assert_eq!(
-            header.manifest.signer.signature,
-            dec_header.manifest.signer.signature
-        );
-        Ok(())
+        assert_eq!(decoded.key, header.key);
+        assert_eq!(decoded.manifest, header.manifest);
     }
 }

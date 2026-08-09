@@ -84,7 +84,7 @@ pub fn hash_file(file: String) -> Option<String> {
 }
 
 pub fn storage_contains_data(dir: &Path, data: &[u8]) -> bool {
-    for file_name in ["bitfield", "data", "oplog", "tree"] {
+    for file_name in ["bitfield", "data", "oplog", "header", "tree"] {
         let file_path = dir.join(file_name);
         let mut file = std::fs::File::open(file_path).unwrap();
         let mut buffer = Vec::new();

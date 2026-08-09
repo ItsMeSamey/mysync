@@ -2,13 +2,11 @@
 [![crates.io version][1]][2] [![build status][3]][4]
 [![downloads][5]][6] [![docs.rs docs][7]][8]
 
-Hypercore is a secure, distributed append-only log. This crate is a limited Rust
-port of the original Javascript
-[holepunchto/hypercore](https://github.com/holepunchto/hypercore). The goal is to
-maintain binary compatibility with the LTS version with regards to disk storage.
-
-See [hypercore-protocol-rs](https://github.com/datrs/hypercore-protocol-rs) for the
-corresponding wire protocol implementation.
+Hypercore is a secure, distributed append-only log. This crate is a Rust port of
+[holepunchto/hypercore](https://github.com/holepunchto/hypercore), targeting
+interoperability with Hypercore JS 11.35.1. It includes current manifest,
+proof/message encoding, replication primitives, encryption, and compatible
+Merkle/oplog semantics alongside the original storage API.
 
 - [Documentation][8]
 - [Crates.io][2]
@@ -19,12 +17,12 @@ corresponding wire protocol implementation.
 - [x] Append to hypercore either a single entry or a batch of entries
 - [x] Get entries from hypercore
 - [x] Clear range from hypercore, with optional support for sparse files
-- [x] Support basic replication by creating proofs in a source hypercore and verifying and applying them to a destination hypercore
+- [x] Support Hypercore 11 proof/message replication, including manifests, seeks, upgrades, reorgs, push mode, and extensions
 - [x] Support `tokio` or `async-std` runtimes
 - [x] Support WASM for in-memory storage
 - [x] Test Javascript interoperability for supported features
 - [x] Add optional read cache
-- [ ] Support the new [manifest](https://github.com/holepunchto/hypercore/blob/main/lib/manifest.js) in the wire protocol to remain compatible with upcoming v11
+- [x] Support Hypercore 11 manifests and manifest-hash identities
 - [ ] Finalize documentation and release v1.0.0
 
 ## Usage
@@ -61,7 +59,7 @@ cargo add hypercore
 
 ## Safety
 
-This crate uses ``#![forbid(unsafe_code)]`` to ensure everythong is implemented in
+This crate uses ``#![forbid(unsafe_code)]`` to ensure everything is implemented in
 100% Safe Rust.
 
 ## Development

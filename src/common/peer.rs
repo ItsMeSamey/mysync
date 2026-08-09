@@ -2,7 +2,7 @@
 //! hypercore-protocol-rs uses these types and wraps them
 //! into wire messages.
 
-use hypercore_schema::{DataBlock, DataHash, DataSeek, DataUpgrade, Proof};
+use crate::messages::{DataBlock, DataHash, DataSeek, DataUpgrade, Proof};
 
 #[derive(Debug, Clone, PartialEq)]
 /// Valueless proof generated from corresponding requests
@@ -21,7 +21,7 @@ impl ValuelessProof {
         let block = self.block.take().map(|block| DataBlock {
             index: block.index,
             nodes: block.nodes,
-            value: block_value.expect("Data block needs to be given"),
+            value: Some(block_value.expect("Data block needs to be given")),
         });
         Proof {
             fork: self.fork,
@@ -29,6 +29,7 @@ impl ValuelessProof {
             hash: self.hash.take(),
             seek: self.seek.take(),
             upgrade: self.upgrade.take(),
+            manifest: None,
         }
     }
 }

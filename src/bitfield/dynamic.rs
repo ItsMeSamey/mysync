@@ -1,12 +1,22 @@
-use super::fixed::{FIXED_BITFIELD_BITS_LENGTH, FIXED_BITFIELD_LENGTH, FixedBitfield};
+use super::fixed::{FIXED_BITFIELD_BYTES_LENGTH, FixedBitfield};
 use crate::{
     Store,
     common::{BitfieldUpdate, StoreInfo, StoreInfoInstruction, StoreInfoType},
 };
 use futures::future::Either;
-use std::{cell::RefCell, convert::TryInto};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    convert::TryInto,
+    ops::Bound::{Excluded, Unbounded},
+};
 
 const DYNAMIC_BITFIELD_PAGE_SIZE: usize = 32768;
+const PAGES_PER_SEGMENT: u64 = 64;
+const WORDS_PER_PAGE: usize = FIXED_BITFIELD_BYTES_LENGTH / 4;
+const WORDS_PER_SEGMENT: usize = WORDS_PER_PAGE * PAGES_PER_SEGMENT as usize;
+const INITIAL_WORDS_PER_SEGMENT: usize = 1024;
+const SEGMENT_GROWTH_FACTOR: usize = 4;
 
 /// Dynamic sized bitfield, uses a map of `FixedBitfield` elements.
 /// See:
@@ -14,57 +24,102 @@ const DYNAMIC_BITFIELD_PAGE_SIZE: usize = 32768;
 /// for reference.
 #[derive(Debug)]
 pub(crate) struct DynamicBitfield {
-    pages: intmap::IntMap<RefCell<FixedBitfield>>,
-    biggest_page_index: u64,
+    store: Store,
+    pages: BTreeMap<u64, RefCell<FixedBitfield>>,
+    // JS keeps one growable Uint32Array per 2,097,152-bit segment. Segment 0
+    // starts at 1,024 words and grows x4; later segments are allocated at their
+    // full 65,536-word size. This allocation length is observable in `want()`.
+    segment_words: BTreeMap<u64, usize>,
     unflushed: Vec<u64>,
+}
+
+
+#[inline]
+fn grow_segment0_words(required: usize) -> usize {
+    let mut target = INITIAL_WORDS_PER_SEGMENT;
+    while target < required {
+        target = target.saturating_mul(SEGMENT_GROWTH_FACTOR).min(WORDS_PER_SEGMENT);
+        if target == WORDS_PER_SEGMENT { break; }
+    }
+    target
 }
 
 impl DynamicBitfield {
     pub(crate) fn open(info: Option<StoreInfo>) -> Either<StoreInfoInstruction, Self> {
+        Self::open_for(Store::Bitfield, info)
+    }
+
+    pub(crate) fn open_for(
+        store: Store,
+        info: Option<StoreInfo>,
+    ) -> Either<StoreInfoInstruction, Self> {
         match info {
-            None => Either::Left(StoreInfoInstruction::new_size(Store::Bitfield, 0)),
+            None => Either::Left(StoreInfoInstruction::new_size(store, 0)),
             Some(info) => {
                 if info.info_type == StoreInfoType::Size {
                     let bitfield_store_length = info.length.unwrap();
                     // Read only multiples of 4 bytes.
                     let length = bitfield_store_length - (bitfield_store_length & 3);
                     return Either::Left(StoreInfoInstruction::new_content(
-                        Store::Bitfield,
+                        store.clone(),
                         0,
                         length,
                     ));
                 }
                 let data = info.data.expect("Did not receive bitfield store content");
                 let resumed = data.len() >= 4;
-                let mut biggest_page_index = 0;
                 if resumed {
-                    let mut pages: intmap::IntMap<RefCell<FixedBitfield>> = intmap::IntMap::new();
+                    let mut pages = BTreeMap::new();
                     let mut data_index = 0;
                     while data_index < data.len() {
-                        let parent_index: u64 = (data_index / FIXED_BITFIELD_LENGTH) as u64;
+                        let parent_index: u64 = (data_index / FIXED_BITFIELD_BYTES_LENGTH) as u64;
                         pages.insert(
                             parent_index,
                             RefCell::new(FixedBitfield::from_data(data_index, &data)),
                         );
-                        if parent_index > biggest_page_index {
-                            biggest_page_index = parent_index;
+                        data_index += FIXED_BITFIELD_BYTES_LENGTH;
+                    }
+                    let mut segment_words = BTreeMap::new();
+                    let words = data.len() / 4;
+                    if words == 0 {
+                        segment_words.insert(0, INITIAL_WORDS_PER_SEGMENT);
+                    } else {
+                        let segment_count = words.div_ceil(WORDS_PER_SEGMENT);
+                        for segment in 0..segment_count {
+                            let allocated = if segment == 0 {
+                                let present = words.min(WORDS_PER_SEGMENT);
+                                grow_segment0_words(present)
+                            } else {
+                                WORDS_PER_SEGMENT
+                            };
+                            segment_words.insert(segment as u64, allocated);
                         }
-                        data_index += FIXED_BITFIELD_LENGTH;
                     }
                     Either::Right(Self {
+                        store,
                         pages,
+                        segment_words,
                         unflushed: vec![],
-                        biggest_page_index,
                     })
                 } else {
                     Either::Right(Self {
-                        pages: intmap::IntMap::new(),
+                        store,
+                        pages: BTreeMap::new(),
+                        segment_words: BTreeMap::from([(0, INITIAL_WORDS_PER_SEGMENT)]),
                         unflushed: vec![],
-                        biggest_page_index,
                     })
                 }
             }
         }
+    }
+
+    /// Drop every bit and truncate the backing store.
+    pub(crate) fn clear_all(&mut self) -> StoreInfo {
+        self.pages.clear();
+        self.segment_words.clear();
+        self.segment_words.insert(0, INITIAL_WORDS_PER_SEGMENT);
+        self.unflushed.clear();
+        StoreInfo::new_truncate(self.store.clone(), 0)
     }
 
     /// Flushes pending changes, returns info slices to write to storage.
@@ -74,7 +129,7 @@ impl DynamicBitfield {
             let mut p = self.pages.get_mut(*unflushed_id).unwrap().borrow_mut();
             let data = p.to_bytes();
             infos_to_flush.push(StoreInfo::new_content(
-                Store::Bitfield,
+                self.store.clone(),
                 *unflushed_id * data.len() as u64,
                 &data,
             ));
@@ -82,6 +137,61 @@ impl DynamicBitfield {
         }
         self.unflushed = vec![];
         infos_to_flush.into_boxed_slice()
+    }
+
+    /// Ensure the in-memory segment allocation matches what Hypercore JS would
+    /// construct when opening a bitfield for a tree of `length` blocks.
+    pub(crate) fn ensure_length(&mut self, length: u64) {
+        if length == 0 {
+            self.segment_words.entry(0).or_insert(INITIAL_WORDS_PER_SEGMENT);
+            return;
+        }
+
+        let pages = length.div_ceil(DYNAMIC_BITFIELD_PAGE_SIZE as u64);
+        let segment_count = pages.div_ceil(PAGES_PER_SEGMENT);
+        for segment in 0..segment_count {
+            let allocated = if segment == 0 {
+                let first_segment_pages = pages.min(PAGES_PER_SEGMENT) as usize;
+                grow_segment0_words(first_segment_pages.saturating_mul(WORDS_PER_PAGE))
+            } else {
+                WORDS_PER_SEGMENT
+            };
+            self.segment_words
+                .entry(segment)
+                .and_modify(|current| *current = (*current).max(allocated))
+                .or_insert(allocated);
+        }
+    }
+
+    /// Number of currently allocated 32-bit words in a JS-compatible segment.
+    /// `None` means the segment does not exist and `Bitfield.want()` skips it.
+    #[inline]
+    pub(crate) fn segment_word_length(&self, segment: u64) -> Option<usize> {
+        self.segment_words.get(&segment).copied()
+    }
+
+    fn ensure_page_segment(&mut self, page: u64) {
+        let segment = page / PAGES_PER_SEGMENT;
+        if segment == 0 {
+            let page_in_segment = page as usize;
+            let required = (page_in_segment + 1).saturating_mul(WORDS_PER_PAGE);
+            let allocated = grow_segment0_words(required.min(WORDS_PER_SEGMENT));
+            self.segment_words
+                .entry(0)
+                .and_modify(|current| *current = (*current).max(allocated))
+                .or_insert(allocated);
+        } else {
+            self.segment_words.entry(segment).or_insert(WORDS_PER_SEGMENT);
+        }
+    }
+
+    /// Return one 32-bit availability word. Missing sparse pages are zero.
+    #[inline]
+    pub(crate) fn word(&self, word_index: u64) -> u32 {
+        const WORDS_PER_PAGE: u64 = (DYNAMIC_BITFIELD_PAGE_SIZE / 32) as u64;
+        let page = word_index / WORDS_PER_PAGE;
+        let offset = (word_index % WORDS_PER_PAGE) as usize;
+        self.pages.get(&page).map_or(0, |p| p.borrow().word(offset))
     }
 
     pub(crate) fn get(&self, index: u64) -> bool {
@@ -103,10 +213,8 @@ impl DynamicBitfield {
 
         if !self.pages.contains_key(i) {
             if value {
+                self.ensure_page_segment(i);
                 self.pages.insert(i, RefCell::new(FixedBitfield::new()));
-                if i > self.biggest_page_index {
-                    self.biggest_page_index = i;
-                }
             } else {
                 // The page does not exist, but when setting false, that doesn't matter
                 return false;
@@ -132,138 +240,159 @@ impl DynamicBitfield {
     }
 
     pub(crate) fn set_range(&mut self, start: u64, length: u64, value: bool) {
-        let mut j = start & (DYNAMIC_BITFIELD_PAGE_SIZE as u64 - 1);
-        let mut i = (start - j) / (DYNAMIC_BITFIELD_PAGE_SIZE as u64);
-        let mut length = length;
+        let mut offset = start & (DYNAMIC_BITFIELD_PAGE_SIZE as u64 - 1);
+        let mut page = start / DYNAMIC_BITFIELD_PAGE_SIZE as u64;
+        let mut remaining = length;
 
-        while length > 0 {
-            if !self.pages.contains_key(i) {
-                self.pages.insert(i, RefCell::new(FixedBitfield::new()));
-                if i > self.biggest_page_index {
-                    self.biggest_page_index = i;
+        while remaining > 0 {
+            let chunk = remaining.min(DYNAMIC_BITFIELD_PAGE_SIZE as u64 - offset);
+
+            if !self.pages.contains_key(page) {
+                if !value {
+                    remaining -= chunk;
+                    offset = 0;
+                    page += 1;
+                    continue;
                 }
+                self.ensure_page_segment(page);
+                self.pages.insert(page, RefCell::new(FixedBitfield::new()));
             }
-            let mut p = self.pages.get_mut(i).unwrap().borrow_mut();
 
-            let end = std::cmp::min(j + length, DYNAMIC_BITFIELD_PAGE_SIZE as u64);
-
-            let range_start: u32 = j
-                .try_into()
-                .expect("Range start should have fit into a u32");
-            let range_end: u32 = (end - j)
-                .try_into()
-                .expect("Range end should have fit into a u32");
-
-            let changed = p.set_range(range_start, range_end, value);
+            let mut p = self.pages.get_mut(page).expect("page was inserted").borrow_mut();
+            let changed = p.set_range(offset as u32, chunk as u32, value);
             if changed && !p.dirty {
                 p.dirty = true;
-                self.unflushed.push(i);
+                self.unflushed.push(page);
             }
 
-            j = 0;
-            i += 1;
-            length -= range_end as u64;
+            remaining -= chunk;
+            offset = 0;
+            page += 1;
         }
     }
 
-    /// Finds the first index of the value after given position. Returns None if not found.
+    /// Finds the first index of `value` at or after `position`.
     pub(crate) fn index_of(&self, value: bool, position: u64) -> Option<u64> {
-        let first_index = position & (DYNAMIC_BITFIELD_PAGE_SIZE as u64 - 1);
-        let first_page = (position - first_index) / (DYNAMIC_BITFIELD_PAGE_SIZE as u64);
+        let page_bits = DYNAMIC_BITFIELD_PAGE_SIZE as u64;
+        let first_page = position / page_bits;
+        let first_index = (position % page_bits) as u32;
 
         if value {
-            // For finding the first positive value, we only care about pages that are set,
-            // not pages that don't exist, as they can't possibly contain the value.
-
-            // To keep the common case fast, first try the same page as the position
-            if let Some(p) = self.pages.get(first_page)
-                && let Some(index) = p.borrow().index_of(value, first_index as u32)
+            if let Some(page) = self.pages.get(&first_page)
+                && let Some(index) = page.borrow().index_of(true, first_index)
             {
-                return Some(first_page * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
-            };
-
-            // It wasn't found on the first page, now get the keys that are bigger
-            // than the given index and sort them.
-            let mut keys: Vec<&u64> = self.pages.keys().filter(|key| **key > first_page).collect();
-            keys.sort();
-            for key in keys {
-                if let Some(p) = self.pages.get(*key)
-                    && let Some(index) = p.borrow().index_of(value, 0)
-                {
-                    return Some(key * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
-                };
+                return Some(first_page * page_bits + index as u64);
             }
-        } else {
-            // Searching for the false value is easier as it is automatically hit on
-            // a missing page.
-            let mut i = first_page;
-            let mut j = first_index as u32;
-            while i == first_page || i <= self.biggest_page_index {
-                if let Some(p) = self.pages.get(i) {
-                    if let Some(index) = p.borrow().index_of(value, j) {
-                        return Some(i * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
-                    };
-                } else {
-                    return Some(i * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + j as u64);
+
+            for (&page_index, page) in self.pages.range((Excluded(first_page), Unbounded)) {
+                if let Some(index) = page.borrow().index_of(true, 0) {
+                    return Some(page_index * page_bits + index as u64);
                 }
-                i += 1;
-                j = 0; // We start at the beginning of each page
+            }
+            return None;
+        }
+
+        match self.pages.get(&first_page) {
+            None => return Some(position),
+            Some(page) => {
+                if let Some(index) = page.borrow().index_of(false, first_index) {
+                    return Some(first_page * page_bits + index as u64);
+                }
             }
         }
-        None
+
+        let mut expected_page = first_page + 1;
+        for (&page_index, page) in self.pages.range(expected_page..) {
+            if page_index != expected_page {
+                return Some(expected_page * page_bits);
+            }
+            if let Some(index) = page.borrow().index_of(false, 0) {
+                return Some(page_index * page_bits + index as u64);
+            }
+            expected_page += 1;
+        }
+        Some(expected_page * page_bits)
     }
 
-    /// Finds the last index of the value before given position. Returns None if not found.
+    /// Finds the last index of `value` at or before `position`.
     pub(crate) fn last_index_of(&self, value: bool, position: u64) -> Option<u64> {
-        let last_index = position & (DYNAMIC_BITFIELD_PAGE_SIZE as u64 - 1);
-        let last_page = (position - last_index) / (DYNAMIC_BITFIELD_PAGE_SIZE as u64);
+        let page_bits = DYNAMIC_BITFIELD_PAGE_SIZE as u64;
+        let first_page = position / page_bits;
+        let first_index = (position % page_bits) as u32;
 
         if value {
-            // For finding the last positive value, we only care about pages that are set,
-            // not pages that don't exist, as they can't possibly contain the value.
-
-            // To keep the common case fast, first try the same page as the position
-            if let Some(p) = self.pages.get(last_page)
-                && let Some(index) = p.borrow().last_index_of(value, last_index as u32)
+            if let Some(page) = self.pages.get(&first_page)
+                && let Some(index) = page.borrow().last_index_of(true, first_index)
             {
-                return Some(last_page * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
-            };
-
-            // It wasn't found on the last page, now get the keys that are smaller
-            // than the given index and sort them.
-            let mut keys: Vec<&u64> = self.pages.keys().filter(|key| **key < last_page).collect();
-            keys.sort();
-            keys.reverse();
-
-            for key in keys {
-                if let Some(p) = self.pages.get(*key)
-                    && let Some(index) = p
-                        .borrow()
-                        .last_index_of(value, FIXED_BITFIELD_BITS_LENGTH as u32 - 1)
-                {
-                    return Some(key * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
-                };
+                return Some(first_page * page_bits + index as u64);
             }
-        } else {
-            // Searching for the false value is easier as it is automatically hit on
-            // a missing page.
-            let mut i = last_page;
-            let mut j = last_index as u32;
-            while i == last_page || i == 0 {
-                if let Some(p) = self.pages.get(i) {
-                    if let Some(index) = p.borrow().last_index_of(value, j) {
-                        return Some(i * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
-                    };
-                } else {
-                    return Some(i * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + j as u64);
+            for (&page_index, page) in self.pages.range(..first_page).rev() {
+                if let Some(index) = page
+                    .borrow()
+                    .last_index_of(true, DYNAMIC_BITFIELD_PAGE_SIZE as u32 - 1)
+                {
+                    return Some(page_index * page_bits + index as u64);
                 }
-                i -= 1;
-                j = FIXED_BITFIELD_BITS_LENGTH as u32 - 1; // We start at end of each page
+            }
+            return None;
+        }
+
+        match self.pages.get(&first_page) {
+            None => return Some(position),
+            Some(page) => {
+                if let Some(index) = page.borrow().last_index_of(false, first_index) {
+                    return Some(first_page * page_bits + index as u64);
+                }
             }
         }
 
-        None
+        if first_page == 0 {
+            return None;
+        }
+        let mut expected_page = first_page - 1;
+        for (&page_index, page) in self.pages.range(..first_page).rev() {
+            if page_index != expected_page {
+                return Some((expected_page + 1) * page_bits - 1);
+            }
+            if let Some(index) = page
+                .borrow()
+                .last_index_of(false, DYNAMIC_BITFIELD_PAGE_SIZE as u32 - 1)
+            {
+                return Some(page_index * page_bits + index as u64);
+            }
+            if expected_page == 0 {
+                return None;
+            }
+            expected_page -= 1;
+        }
+        Some((expected_page + 1) * page_bits - 1)
     }
+
+    /// Return true when every bit in `[start, end)` is set.
+    pub(crate) fn has_range(&self, start: u64, end: u64) -> bool {
+        start >= end || self.index_of(false, start).is_none_or(|index| index >= end)
+    }
+
+    /// Count locally available blocks in `[start, end)` without scanning absent pages.
+    pub(crate) fn count(&self, start: u64, end: u64) -> u64 {
+        if start >= end {
+            return 0;
+        }
+
+        let page_bits = DYNAMIC_BITFIELD_PAGE_SIZE as u64;
+        let first_page = start / page_bits;
+        let last_page = (end - 1) / page_bits;
+        let mut total = 0;
+
+        for (&page_index, page) in self.pages.range(first_page..=last_page) {
+            let page_start = page_index * page_bits;
+            let lo = start.saturating_sub(page_start).min(page_bits);
+            let hi = end.saturating_sub(page_start).min(page_bits);
+            total += page.borrow().count(lo as u32, (hi - lo) as u32);
+        }
+        total
+    }
+
 }
 
 #[cfg(test)]
@@ -333,6 +462,37 @@ mod tests {
         assert_eq!(bitfield.index_of(false, 32767), Some(32769));
         assert_eq!(bitfield.index_of(true, 32769), Some(10000000));
         assert_eq!(bitfield.last_index_of(true, 9999999), Some(32768));
+    }
+
+    #[test]
+    fn resumed_pages_are_aligned_to_4096_bytes() {
+        let mut bitfield = get_dynamic_bitfield();
+        bitfield.set(1, true);
+        bitfield.set(DYNAMIC_BITFIELD_PAGE_SIZE as u64 + 7, true);
+        bitfield.set(DYNAMIC_BITFIELD_PAGE_SIZE as u64 * 2 + 19, true);
+
+        let infos = bitfield.flush();
+        assert_eq!(infos.len(), 3);
+
+        let mut data = vec![0u8; FIXED_BITFIELD_BYTES_LENGTH * 3];
+        for info in infos.iter() {
+            let offset = usize::try_from(info.index).unwrap();
+            let bytes = info.data.as_ref().unwrap();
+            data[offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
+
+        let resumed = match DynamicBitfield::open(Some(StoreInfo::new_content(
+            Store::Bitfield,
+            0,
+            &data,
+        ))) {
+            Either::Right(bitfield) => bitfield,
+            Either::Left(_) => panic!("content should resume immediately"),
+        };
+        assert!(resumed.get(1));
+        assert!(resumed.get(DYNAMIC_BITFIELD_PAGE_SIZE as u64 + 7));
+        assert!(resumed.get(DYNAMIC_BITFIELD_PAGE_SIZE as u64 * 2 + 19));
+        assert!(!resumed.get(DYNAMIC_BITFIELD_PAGE_SIZE as u64 + 8));
     }
 
     #[test]

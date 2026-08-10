@@ -3,9 +3,10 @@ use hypercore_schema::Node;
 
 use crate::HypercoreError;
 
-/// One signer proof in Hypercore's version 1+ multisignature encoding.
+//// One signer proof in Hypercore's version 1+ multisignature encoding.
 const MAX_COMPACT_ARRAY_LEN: usize = 0x100000;
 
+/// One signer proof in Hypercore's version 1+ multisignature encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiSignatureProof {
     /// Index of the signer in the manifest.
@@ -210,10 +211,12 @@ fn decode_nodes(buffer: &[u8]) -> Result<(Vec<Node>, &[u8]), EncodingError> {
 }
 
 impl MultiSignature {
+    /// Construct a single-signer multisignature.
     pub fn single(signature: [u8; 64]) -> Self {
         Self { proofs: vec![MultiSignatureProof { signer: 0, signature, patch: 0 }], patch: vec![] }
     }
 
+    /// Encode this multisignature using Hypercore compact encoding.
     pub fn encode_vec(&self) -> Result<Vec<u8>, HypercoreError> {
         let mut size = (self.proofs.len() as u64).encoded_size()?;
         for p in &self.proofs {
@@ -232,6 +235,7 @@ impl MultiSignature {
         Ok(out)
     }
 
+    /// Decode a Hypercore multisignature.
     pub fn decode(data: &[u8]) -> Result<Self, HypercoreError> {
         let (len, mut rest) = u64::decode(data)?;
         let len = usize::try_from(len).map_err(|_| HypercoreError::BadArgument { context: "multisig proof array too large".into() })?;
@@ -259,6 +263,7 @@ impl MultiSignature {
 }
 
 impl MultiSignatureV0 {
+    /// Encode this multisignature using Hypercore compact encoding.
     pub fn encode_vec(&self) -> Result<Vec<u8>, HypercoreError> {
         let mut size = (self.proofs.len() as u64).encoded_size()?;
         for proof in &self.proofs {
@@ -290,6 +295,7 @@ impl MultiSignatureV0 {
         Ok(out)
     }
 
+    /// Decode a Hypercore multisignature.
     pub fn decode(data: &[u8]) -> Result<Self, HypercoreError> {
         let (len, mut rest) = u64::decode(data)?;
         let len = usize::try_from(len).map_err(|_| HypercoreError::BadArgument { context: "multisig proof array too large".into() })?;
@@ -384,4 +390,25 @@ mod tests {
         assert_eq!(decoded.proofs[0].patch.as_ref().unwrap().nodes, vec![0, 1]);
         assert_eq!(decoded.proofs[1].patch.as_ref().unwrap().nodes, vec![1]);
     }
+
+    #[test]
+    fn arbitrary_multisignature_payloads_never_panic() {
+        let mut state = 0xa076_1d64_78bd_642fu64;
+        for _ in 0..10_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let len = (state as usize) & 0xff;
+            let mut bytes = vec![0u8; len];
+            for byte in &mut bytes {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            let _ = MultiSignature::decode(&bytes);
+            let _ = MultiSignatureV0::decode(&bytes);
+        }
+    }
+
 }

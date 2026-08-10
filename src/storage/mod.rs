@@ -325,7 +325,7 @@ impl Storage {
             });
         }
         let bytes = self.group.read(0, 32).await.map_err(map_random_access_err)?;
-        Ok(Some(bytes.as_ref().try_into().expect("validated group key length")))
+        Ok(Some(bytes[..].try_into().expect("validated group key length")))
     }
 
     pub(crate) async fn write_group(&mut self, group: [u8; 32]) -> Result<(), HypercoreError> {

@@ -58,19 +58,32 @@ fn encode_exact<T: CompactEncoding>(value: &T) -> Result<Vec<u8>, EncodingError>
 pub enum Frame {
     /// Open a logical channel. `handshake` is the protocol-specific remainder.
     Open {
+        /// Logical channel identifier.
         channel_id: u64,
+        /// Protocol name.
         protocol: String,
+        /// Optional channel identifier payload.
         id: Option<Vec<u8>>,
+        /// Protocol-specific handshake payload.
         handshake: Vec<u8>,
     },
     /// Reject a locally opened channel.
-    Reject { channel_id: u64 },
+    Reject {
+        /// Rejected logical channel identifier.
+        channel_id: u64,
+    },
     /// Close a logical channel.
-    Close { channel_id: u64 },
+    Close {
+        /// Closed logical channel identifier.
+        channel_id: u64,
+    },
     /// A logical-channel message. `payload` is protocol-specific.
     Message {
+        /// Logical channel identifier.
         channel_id: u64,
+        /// Protocol message identifier.
         message_id: u64,
+        /// Protocol-specific message payload.
         payload: Vec<u8>,
     },
 }

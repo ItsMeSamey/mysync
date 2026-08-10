@@ -180,4 +180,25 @@ mod tests {
         roundtrip(WireMessage::NoData(WireNoData { request: 7, reason: 2 }));
         roundtrip(WireMessage::Extension(WireExtension { name: "x".into(), message: vec![1,2,3] }));
     }
+
+    #[test]
+    fn arbitrary_wire_payloads_never_panic() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for case in 0..10_000u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let len = (state as usize) & 0xff;
+            let mut bytes = vec![0u8; len];
+            for byte in &mut bytes {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            let message_id = case % 12;
+            let _ = WireMessage::decode(message_id, &bytes);
+        }
+    }
+
 }

@@ -2,6 +2,8 @@
 use compact_encoding::CompactEncoding;
 use futures::future::Either;
 use std::fmt::Debug;
+#[cfg(feature = "shared-core")]
+use std::sync::{Arc, Mutex as StdMutex, Weak, atomic::{AtomicU64, Ordering}};
 use tracing::instrument;
 
 #[cfg(feature = "cache")]
@@ -164,6 +166,8 @@ pub struct Hypercore {
     header: Header,
     #[cfg(feature = "replication")]
     events: crate::replication::events::Events,
+    #[cfg(feature = "shared-core")]
+    snapshot_reorg_limits: StdMutex<Vec<Weak<AtomicU64>>>,
 }
 
 #[cfg(feature = "replication")]
@@ -253,6 +257,7 @@ impl Hypercore {
             &options.manifest,
             creation_compat,
             explicit_compat,
+            options.open,
             None,
         )? {
             Either::Right(value) => value,
@@ -264,6 +269,7 @@ impl Hypercore {
                     &options.manifest,
                     creation_compat,
                     explicit_compat,
+                    options.open,
                     Some(&infos),
                 )? {
                     Either::Right(value) => value,
@@ -375,7 +381,7 @@ impl Hypercore {
 
         // Open persisted mark-and-sweep pages. Marks are deliberately separate from block
         // availability so GC never perturbs replication state while it is tracing live blocks.
-        let mut marks = match Bitfield::open_for(crate::Store::Mark, None) {
+        let marks = match Bitfield::open_for(crate::Store::Mark, None) {
             Either::Right(value) => value,
             Either::Left(instruction) => {
                 let info = storage.read_info(instruction).await?;
@@ -486,6 +492,7 @@ impl Hypercore {
             key,
             manifest,
             key_pair,
+            group,
             verifier,
             writable,
             readonly,
@@ -513,7 +520,30 @@ impl Hypercore {
             skip_flush_count: 0,
             #[cfg(feature = "replication")]
             events: crate::replication::events::Events::new(),
+            #[cfg(feature = "shared-core")]
+            snapshot_reorg_limits: StdMutex::new(Vec::new()),
         })
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn register_snapshot_reorg_limit(&self, limit: &Arc<AtomicU64>) {
+        self.snapshot_reorg_limits
+            .lock()
+            .expect("snapshot reorg registry poisoned")
+            .push(Arc::downgrade(limit));
+    }
+
+    #[cfg(feature = "shared-core")]
+    fn lower_snapshot_reorg_limits(&self, length: u64) {
+        let mut limits = self
+            .snapshot_reorg_limits
+            .lock()
+            .expect("snapshot reorg registry poisoned");
+        limits.retain(|limit| {
+            let Some(limit) = limit.upgrade() else { return false; };
+            limit.fetch_min(length, Ordering::AcqRel);
+            true
+        });
     }
 
     /// Wait until the core is ready. `HypercoreBuilder::build` opens eagerly, so this only
@@ -699,19 +729,6 @@ impl Hypercore {
         Ok(AppendOutcome { length: self.tree.length, byte_length: self.tree.byte_length })
     }
 
-    pub(crate) async fn append_branch<A: AsRef<[u8]>, B: AsRef<[A]>>(
-        &mut self,
-        batch: B,
-    ) -> Result<AppendOutcome, HypercoreError> {
-        let key_pair = self.key_pair.take();
-        let result = self.append_batch_with_options(
-            batch,
-            AppendOptions { writable: true, ..AppendOptions::default() },
-        ).await;
-        self.key_pair = key_pair;
-        result
-    }
-
     pub(crate) async fn append_session<A: AsRef<[u8]>, B: AsRef<[A]>>(
         &mut self,
         batch: B,
@@ -762,7 +779,7 @@ impl Hypercore {
             byte_length: self.byte_length(),
             contiguous_length: self.header.hints.contiguous_length,
             fork: self.tree.fork,
-            padding: self.padding(),
+            padding: self.padding() as u64,
             storage: None,
         }
     }
@@ -952,9 +969,7 @@ impl Hypercore {
     /// Check whether every block in `[start, end)` is locally available.
     #[instrument(ret, skip(self))]
     pub fn has_range(&self, start: u64, end: u64) -> Result<bool, HypercoreError> {
-        if end < start {
-            return Err(HypercoreError::BadArgument { context: "has range end is before start".into() });
-        }
+        if end <= start { return Ok(true); }
         Ok(self.bitfield.has_range(start, end))
     }
 
@@ -962,11 +977,6 @@ impl Hypercore {
     /// scheduler to answer large wants without scanning absent blocks one by one.
     pub(crate) fn next_available(&self, start: u64) -> Option<u64> {
         self.bitfield.index_of(true, start)
-    }
-
-    /// First locally unavailable block at or after `start`.
-    pub(crate) fn next_missing(&self, start: u64) -> Option<u64> {
-        self.bitfield.index_of(false, start)
     }
 
     /// Encode local availability exactly like `Bitfield.want()` in Hypercore JS.
@@ -1047,6 +1057,13 @@ impl Hypercore {
         }
 
         let byte_range = self.byte_range(index, None).await?;
+        // Zero-length blocks are valid Hypercore values. In the packed Rust data
+        // store their logical offset can sit beyond the current physical EOF after
+        // earlier sparse clears; no storage read is necessary to recover an empty
+        // value, and Hypercore JS returns the empty block directly in this state.
+        if byte_range.length == 0 {
+            return Ok(Some(Vec::new()));
+        }
         let data = match self.block_store.read(&byte_range, None) {
             Either::Right(value) => value,
             Either::Left(instruction) => {
@@ -1067,9 +1084,8 @@ impl Hypercore {
     /// Persist mark bits for `[start, end)`. Marks are independent of block availability.
     pub async fn mark_block(&mut self, start: u64, end: u64) -> Result<(), HypercoreError> {
         self.ensure_open()?;
-        if end < start {
-            return Err(HypercoreError::BadArgument { context: "mark range end is before start".into() });
-        }
+        // Hypercore JS treats an empty or reversed mark range as a no-op.
+        if end <= start { return Ok(()); }
         self.marks.set_range(start, end - start, true);
         let infos = self.marks.flush();
         self.storage.flush_infos(&infos).await
@@ -1100,11 +1116,11 @@ impl Hypercore {
         let mut prev = self.tree.length;
         while prev > 0 {
             let Some(mark) = self.marks.last_index_of(true, prev - 1) else {
-                removed += self.clear_with_diff(0, prev).await?.blocks;
+                removed += self.clear_inner(0, prev).await?;
                 break;
             };
             if mark + 1 < prev {
-                removed += self.clear_with_diff(mark + 1, prev).await?.blocks;
+                removed += self.clear_inner(mark + 1, prev).await?;
             }
             prev = mark;
         }
@@ -1117,30 +1133,32 @@ impl Hypercore {
     #[instrument(err, skip(self))]
     pub async fn clear(&mut self, start: u64, end: u64) -> Result<(), HypercoreError> {
         self.ensure_open()?;
-        self.clear_with_diff(start, end).await.map(|_| ())
+        self.clear_inner(start, end).await.map(|_| ())
     }
 
-    /// Clear local block data and report how many available blocks were removed.
+    /// Clear local block data using Hypercore JS's current `{ diff: true }` semantics.
+    ///
+    /// Hypercore 11.35.1 initializes the returned diff to `{ blocks: 0 }` but does not
+    /// update it in `SessionState.clear`, so the observable block count is always zero.
     #[instrument(err, skip(self))]
     pub async fn clear_with_diff(&mut self, start: u64, end: u64) -> Result<ClearOutcome, HypercoreError> {
+        self.clear_inner(start, end).await?;
+        Ok(ClearOutcome { blocks: 0 })
+    }
+
+    async fn clear_inner(&mut self, start: u64, end: u64) -> Result<u64, HypercoreError> {
         self.ensure_open()?;
-        if end < start {
-            return Err(HypercoreError::BadArgument { context: "clear range end is before start".into() });
-        }
         if start >= end || start >= self.tree.length {
-            return Ok(ClearOutcome { blocks: 0 });
+            return Ok(0);
         }
         let end = end.min(self.tree.length);
         let blocks = self.bitfield.count(start, end);
-        if blocks == 0 {
-            return Ok(ClearOutcome { blocks: 0 });
-        }
 
         // Match SessionState.clear in Hypercore JS: drop tree nodes along the
         // cleared block's proof path while neither side is needed by any locally
         // available block. This matters for sparse semantics and prevents a cleared
         // core from continuing to serve proof nodes that JS would have discarded.
-        let mut tree_deletes = Vec::new();
+        let mut tree_delete_indices = Vec::new();
         let mut iter = flat_tree::Iterator::new(start * 2);
         while !self.tree.roots.iter().any(|root| root.index == iter.index()) {
             let a = iter.index();
@@ -1154,17 +1172,14 @@ impl Hypercore {
                 break;
             }
 
-            tree_deletes.push(self.tree.clear_node(a));
-            tree_deletes.push(self.tree.clear_node(b));
-        }
-        let infos_to_flush = self.oplog.clear(start, end)?;
-        self.storage.flush_infos(&infos_to_flush).await?;
-        self.bitfield.set_range(start, end - start, false);
-
-        if start < self.header.hints.contiguous_length {
-            self.header.hints.contiguous_length = start;
+            tree_delete_indices.push(a);
+            tree_delete_indices.push(b);
         }
 
+        // The Rust data store is byte-packed, unlike CoreStorage's index-addressed
+        // block store. Resolve byte boundaries while every authenticated size node is
+        // still visible; deleting tree nodes first can make surviving packed blocks
+        // impossible to locate.
         let clear_start = if start == 0 {
             0
         } else if let Some(index) = self.bitfield.last_index_of(true, start - 1) {
@@ -1173,26 +1188,51 @@ impl Hypercore {
             0
         };
         let clear_end = self.bitfield.index_of(true, end).unwrap_or(self.tree.length);
-
-        if clear_start < clear_end {
-            // Resolve byte offsets before deleting Merkle proof nodes; the packed
-            // random-access block store needs the tree to locate block boundaries.
+        let clear_byte_range = if clear_start < clear_end {
             let clear_offset = self.byte_offset(clear_start).await?;
             let end_offset = if clear_end == self.tree.length {
                 self.tree.byte_length
             } else {
                 self.byte_offset(clear_end).await?
             };
-            if end_offset > clear_offset {
-                self.storage.flush_info(self.block_store.clear(clear_offset, end_offset - clear_offset)).await?;
-            }
+            Some((clear_offset, end_offset.saturating_sub(clear_offset)))
+        } else {
+            None
+        };
+
+        // Capture every proof-path node before mutating storage. Cleared nodes remain
+        // logically absent, but their lengths are persisted as zero-hash markers so
+        // the packed data store can still address surviving blocks after this clear.
+        let mut tree_clear_nodes = Vec::with_capacity(tree_delete_indices.len());
+        for index in tree_delete_indices {
+            let node = self.tree_storage_node(index).await?;
+            tree_clear_nodes.push((index, node));
         }
+
+        let infos_to_flush = self.oplog.clear(start, end)?;
+        self.storage.flush_infos(&infos_to_flush).await?;
+        self.bitfield.set_range(start, end - start, false);
+
+        if start < self.header.hints.contiguous_length {
+            self.header.hints.contiguous_length = start;
+        }
+
+        if let Some((clear_offset, clear_length)) = clear_byte_range
+            && clear_length != 0
+        {
+            self.storage.flush_info(self.block_store.clear(clear_offset, clear_length)).await?;
+        }
+
+        let tree_deletes = tree_clear_nodes
+            .iter()
+            .map(|(index, node)| self.tree.clear_node(*index, node.as_ref()))
+            .collect::<Vec<_>>();
         self.storage.flush_infos(&tree_deletes).await?;
 
         if self.should_flush_bitfield_and_tree_and_oplog() {
             self.flush_bitfield_and_tree_and_oplog(false).await?;
         }
-        Ok(ClearOutcome { blocks })
+        Ok(blocks)
     }
 
     /// Return this core's z-base-32 Hypercore ID.
@@ -1515,44 +1555,24 @@ impl Hypercore {
     /// Encryption padding is excluded, matching Hypercore JS.
     pub async fn seek(&mut self, bytes: u64) -> Result<Option<(u64, u64)>, HypercoreError> {
         self.ensure_open()?;
-        let logical_length = self.byte_length();
-        if bytes > logical_length {
-            return Ok(None);
-        }
-        if bytes == logical_length {
-            return Ok(Some((self.tree.length, 0)));
-        }
-        if self.tree.length == 0 {
+        if bytes > self.byte_length() {
             return Ok(None);
         }
 
         let padding = self.padding() as u64;
-        let mut lo = 0u64;
-        let mut hi = self.tree.length;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let range = self.byte_range(mid, None).await?;
-            let physical_padding = mid.checked_mul(padding).ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Seek padding offset overflow".into(),
-            })?;
-            let start = range.index.checked_sub(physical_padding).ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Invalid encrypted tree byte offset".into(),
-            })?;
-            let length = range.length.checked_sub(padding).ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Encrypted block is shorter than its padding".into(),
-            })?;
-            let end = start.checked_add(length).ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Block byte range overflow".into(),
-            })?;
-            if bytes < start {
-                hi = mid;
-            } else if bytes >= end {
-                lo = mid + 1;
-            } else {
-                return Ok(Some((mid, bytes - start)));
+        match self.tree.logical_seek(bytes, padding, None)? {
+            Either::Right(value) => Ok(value),
+            Either::Left(mut instructions) => {
+                let mut infos = Vec::new();
+                loop {
+                    infos.extend(self.storage.read_infos_to_vec(&instructions).await?);
+                    match self.tree.logical_seek(bytes, padding, Some(&infos))? {
+                        Either::Right(value) => return Ok(value),
+                        Either::Left(next) => instructions = next,
+                    }
+                }
             }
         }
-        Ok(Some((lo, 0)))
     }
 
     /// Truncate to `length` and increment the fork, matching Hypercore JS defaults.
@@ -1594,17 +1614,21 @@ impl Hypercore {
                 context: "Cannot verify a truncation signature before the core manifest is known".into(),
             })?;
             changeset.verify_and_set_signature(signature, verifier)?;
+        } else if length == 0 && fork == self.tree.fork
+            && options.key_pair.or(self.key_pair.as_ref()).and_then(|pair| pair.secret.as_ref()).is_none()
+        {
+            // Hypercore JS permits the one non-writable truncation that cannot create a
+            // new authenticated history: truncating to zero without changing the fork.
+            // Test this before trying the public-only default key pair: SessionState.truncate
+            // only signs when an actual secret key exists.
+            changeset.hash = Some(changeset.hash());
+            changeset.signature = None;
         } else if let Some(key_pair) = options.key_pair.or(self.key_pair.as_ref()) {
             let secret = key_pair.secret.as_ref().ok_or(HypercoreError::NotWritable)?;
             let verifier = self.verifier.as_ref().ok_or_else(|| HypercoreError::InvalidSignature {
                 context: "Cannot sign a truncation before the core manifest is known".into(),
             })?;
             changeset.hash_and_sign(verifier, secret)?;
-        } else if length == 0 && fork == self.tree.fork {
-            // Hypercore JS permits the one non-writable truncation that cannot create a
-            // new authenticated history: truncating to zero without changing the fork.
-            changeset.hash = Some(changeset.hash());
-            changeset.signature = None;
         } else {
             return Err(HypercoreError::NotWritable);
         }
@@ -1947,7 +1971,7 @@ impl Hypercore {
         Self::validate_prologue_upgrade(proof, &verifier)?;
 
         let mut infos = Vec::new();
-        let batch = loop {
+        let mut batch = loop {
             let input = (!infos.is_empty()).then_some(infos.as_slice());
             match self.tree.verify_reorg(proof, input)? {
                 Either::Right(batch) => break batch,
@@ -1961,6 +1985,7 @@ impl Hypercore {
             &batch.changeset,
             batch.changeset.signature.as_deref().unwrap_or(&[]),
         )?;
+        batch.changeset.hash = Some(batch.changeset.hash());
 
         if self.manifest.is_none() {
             if let Some(manifest) = proof.manifest.as_ref() {
@@ -2045,6 +2070,9 @@ impl Hypercore {
         self.tree.commit(changeset)?;
         self.flush_bitfield_and_tree_and_oplog(false).await?;
 
+        #[cfg(feature = "shared-core")]
+        self.lower_snapshot_reorg_limits(ancestors);
+
         #[cfg(feature = "replication")]
         {
             let _ = self.events.send(crate::replication::events::DataUpgrade {});
@@ -2089,6 +2117,7 @@ impl Hypercore {
 
         if changeset.upgraded {
             verifier_for_shape.verify(&changeset, changeset.signature.as_deref().unwrap_or(&[]))?;
+            changeset.hash = Some(changeset.hash());
         } else if learned_manifest {
             // Shared proofs are authenticated by an existing local Merkle root, but
             // JS still refuses to persist a supplied manifest whose hash is not the
@@ -2268,6 +2297,24 @@ impl Hypercore {
         // Clear both header slots so the secret cannot survive in the stale slot.
         self.flush_bitfield_and_tree_and_oplog(true).await?;
         Ok(true)
+    }
+
+    async fn tree_storage_node(
+        &mut self,
+        index: u64,
+    ) -> Result<Option<hypercore_schema::Node>, HypercoreError> {
+        match self.tree.storage_node(index, None)? {
+            Either::Right(node) => Ok(node),
+            Either::Left(mut instruction) => {
+                loop {
+                    let infos = self.storage.read_infos_to_vec(&[instruction]).await?;
+                    match self.tree.storage_node(index, Some(&infos))? {
+                        Either::Right(node) => return Ok(node),
+                        Either::Left(next) => instruction = next,
+                    }
+                }
+            }
+        }
     }
 
     async fn byte_offset(&mut self, index: u64) -> Result<u64, HypercoreError> {
@@ -2923,7 +2970,7 @@ pub(crate) mod tests {
     }
 
     #[async_std::test]
-    async fn known_upgrade_downgrades_without_verifying_remote_signature() -> Result<(), HypercoreError> {
+    async fn shorter_upgrade_rejects_before_signature_verification_like_js() -> Result<(), HypercoreError> {
         let signing_key = generate_signing_key();
         let key_pair = PartialKeypair {
             public: signing_key.verifying_key(),
@@ -2943,9 +2990,10 @@ pub(crate) mod tests {
             .expect("signed upgrade");
         signature[0] ^= 0x80;
 
-        // Hypercore JS downgrades this because the resulting head is already
-        // covered by the local tree, whose stored roots authenticate the proof.
-        assert!(local.verify_and_apply_proof(&proof).await?);
+        // Hypercore JS 11.35.1 rejects this shape in MerkleTree.verify before it
+        // reaches downgrade/signature verification: `Expected node 5, got node 0`.
+        let error = local.verify_and_apply_proof(&proof).await.expect_err("shorter upgrade should reject");
+        assert!(matches!(error, HypercoreError::InvalidOperation { ref context } if context == "Expected node 5, got node 0"));
         assert_eq!(local.length(), 2);
         Ok(())
     }

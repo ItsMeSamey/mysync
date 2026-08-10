@@ -1,24 +1,26 @@
 use std::collections::HashMap;
-use std::fs::{remove_dir_all, remove_file};
 use std::path::Path;
 use std::process::Command;
 
-pub fn cleanup() {
-    if Path::new("tests/js/node_modules").exists() {
-        remove_dir_all("tests/js/node_modules").expect("Unable to remove node_modules");
-    }
-    if Path::new("tests/js/package-lock.json").exists() {
-        remove_file("tests/js/package-lock.json").expect("Unable to remove package-lock.json");
-    }
-}
+pub fn cleanup() {}
 
 pub fn install() {
+    let bundled = Path::new("tests/js/node_modules/hypercore/package.json");
+    if bundled.exists() { return; }
     let status = Command::new("npm")
         .current_dir("tests/js")
-        .args(["install", "--ignore-scripts"])
+        .args(["install", "--ignore-scripts", "--offline"])
         .status()
         .expect("Unable to run npm install");
-    assert!(status.success(), "npm install did not run successfully");
+    assert!(status.success(), "offline npm install did not run successfully");
+}
+
+pub fn run_script(script: &str, args: &[&str]) -> String {
+    let mut command = Command::new("node");
+    command.current_dir("tests/js").arg(script).args(args);
+    let output = command.output().expect("Unable to run Hypercore JS script");
+    assert!(output.status.success(), "JS script {script} failed: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).expect("JS script output is UTF-8")
 }
 
 pub fn vectors() -> HashMap<String, String> {

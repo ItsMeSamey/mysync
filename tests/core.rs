@@ -3,6 +3,8 @@ pub mod common;
 use anyhow::Result;
 use common::{create_hypercore, get_test_key_pair, open_hypercore, storage_contains_data};
 use hypercore::{AppendOptions, HypercoreBuilder, Storage, TruncateOptions, MAX_SUGGESTED_BLOCK_SIZE};
+#[cfg(feature = "shared-core")]
+use hypercore::replication::{SessionOptions, SharedCore};
 use tempfile::Builder;
 use test_log::test;
 
@@ -10,6 +12,33 @@ use test_log::test;
 use async_std::test as async_test;
 #[cfg(feature = "tokio")]
 use tokio::test as async_test;
+
+
+#[cfg(feature = "shared-core")]
+#[test(async_test)]
+async fn persistent_named_batch_reopens_with_uncommitted_tail() -> Result<()> {
+    let dir = Builder::new().prefix("hypercore_named_batch").tempdir()?;
+    let path = dir.path().to_path_buf();
+    let mut root = HypercoreBuilder::new(Storage::new_disk(&path, true).await?).build().await?;
+    root.append_batch([b"a".as_slice(), b"b", b"c"]).await?;
+    let core = SharedCore::from(root);
+    let batch = core.session(SessionOptions { name: Some("batch".into()), ..SessionOptions::default() }).await?;
+    batch.append_batch([b"d".as_slice(), b"e", b"f"]).await?;
+    assert_eq!(batch.length().await?, 6);
+    batch.close().await?;
+    core.close().await?;
+
+    let reopened = SharedCore::from(
+        HypercoreBuilder::new(Storage::new_disk(&path, false).await?).open(true).build().await?
+    );
+    let batch = reopened.session(SessionOptions { name: Some("batch".into()), ..SessionOptions::default() }).await?;
+    assert_eq!(batch.length().await?, 6);
+    assert_eq!(batch.byte_length().await?, 6);
+    assert_eq!(batch.get(5).await?.as_deref(), Some(b"f".as_slice()));
+    batch.close().await?;
+    reopened.close().await?;
+    Ok(())
+}
 
 #[test(async_test)]
 async fn hypercore_new() -> Result<()> {
@@ -221,7 +250,7 @@ async fn writable_override_allows_unsigned_append() -> Result<()> {
 
     assert_eq!(outcome.length, 1);
     assert_eq!(core.get(0).await?.as_deref(), Some(b"unsigned-local".as_slice()));
-    assert_eq!(core.signed_length(), 0);
+    assert_eq!(core.signed_length(), 1);
     Ok(())
 }
 
@@ -256,13 +285,37 @@ async fn unsigned_local_head_reopens_from_disk() -> Result<()> {
             &[b"unsigned".as_slice()],
             AppendOptions { writable: true, ..AppendOptions::default() },
         ).await?;
-        assert_eq!(core.signed_length(), 0);
+        assert_eq!(core.signed_length(), 1);
     }
 
     let mut reopened = open_hypercore(&dir.path().to_string_lossy()).await?;
     assert_eq!(reopened.length(), 1);
-    assert_eq!(reopened.signed_length(), 0);
+    assert_eq!(reopened.signed_length(), 1);
     assert_eq!(reopened.get(0).await?.as_deref(), Some(b"unsigned".as_slice()));
+    Ok(())
+}
+
+#[test(async_test)]
+async fn zero_length_block_survives_prefix_clear_and_reopen() -> Result<()> {
+    let dir = Builder::new().prefix("hypercore_empty_after_clear").tempdir()?;
+    let path = dir.path().to_path_buf();
+
+    {
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut core = HypercoreBuilder::new(storage).build().await?;
+        core.append(b"abc").await?;
+        core.append(b"").await?;
+        assert!(core.has(1));
+        core.clear(0, 1).await?;
+        assert!(core.has(1));
+        assert_eq!(core.get(1).await?, Some(Vec::new()));
+        core.close().await?;
+    }
+
+    let storage = Storage::new_disk(&path, false).await?;
+    let mut reopened = HypercoreBuilder::new(storage).open(true).build().await?;
+    assert!(reopened.has(1));
+    assert_eq!(reopened.get(1).await?, Some(Vec::new()));
     Ok(())
 }
 
@@ -306,6 +359,7 @@ async fn missing_tree_roots_open_in_repair_mode_and_block_mutations() -> Result<
         core.append(b"one").await?;
         core.append(b"two").await?;
         assert_eq!(core.length(), 2);
+        core.flush().await?;
     }
 
     // Hypercore JS enters repair mode when the authenticated head is non-empty but
@@ -381,9 +435,10 @@ async fn purge_removes_all_persisted_state() -> Result<()> {
         key
     };
 
-    for name in ["tree", "data", "bitfield", "oplog", "header", "mark"] {
-        assert_eq!(std::fs::metadata(dir.path().join(name))?.len(), 0, "{name}");
+    for name in ["tree", "data", "bitfield", "oplog", "header", "mark", "group"] {
+        assert!(!dir.path().join(name).exists(), "{name}");
     }
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
 
     let storage = Storage::new_disk(&dir.path().to_path_buf(), false).await?;
     assert!(HypercoreBuilder::new(storage).key(key).open(true).build().await.is_err());
@@ -435,7 +490,7 @@ async fn snapshot_isolated_from_source_truncation_and_append() -> Result<()> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[async_std::test]
+#[test(async_test)]
 async fn group_is_persistent_and_immutable() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().to_path_buf();
@@ -457,7 +512,7 @@ async fn group_is_persistent_and_immutable() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "replication")]
-#[async_std::test]
+#[test(async_test)]
 async fn group_head_updates_follow_append_and_truncate() -> anyhow::Result<()> {
     use hypercore::replication::events::Event;
     let group = [9u8; 32];

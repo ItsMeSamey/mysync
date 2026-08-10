@@ -10,7 +10,7 @@ pub mod streams;
 pub mod shared_core;
 
 #[cfg(feature = "shared-core")]
-pub use shared_core::{FindingPeers, ReadOptions, SessionOptions, SharedCore, UpdateOptions};
+pub use shared_core::{FindingPeers, ReadOptions, SessionOptions, SharedAtom, SharedCore, UpdateOptions};
 #[cfg(feature = "shared-core")]
 pub use streams::{ByteStreamOptions, Download, DownloadOptions, ReadStreamOptions, WriteStream};
 
@@ -93,7 +93,7 @@ pub trait CoreMethods: CoreInfo {
     ) -> impl Future<Output = Result<AppendOutcome, CoreMethodsError>> + Send;
 
     /// Append a batch of data to the core
-    fn append_batch<A: AsRef<[u8]>, B: AsRef<[A]> + Send>(
+    fn append_batch<A: AsRef<[u8]> + Sync, B: AsRef<[A]> + Send>(
         &self,
         batch: B,
     ) -> impl Future<Output = Result<AppendOutcome, CoreMethodsError>> + Send;

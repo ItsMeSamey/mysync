@@ -4,7 +4,7 @@ use salsa20::{XSalsa20, cipher::{KeyIvInit, StreamCipher}};
 use crate::HypercoreError;
 
 /// `crypto.namespace('hypercore', 6)[5]`.
-pub const DEFAULT_ENCRYPTION_NAMESPACE: [u8; 32] = [
+const DEFAULT_ENCRYPTION_NAMESPACE: [u8; 32] = [
     0x9a, 0xed, 0xb6, 0xf1, 0xde, 0xa8, 0x48, 0x7c, 0xc1, 0xe1, 0x69, 0x8f, 0x97, 0xeb, 0x2f, 0x06,
     0x3f, 0x6d, 0xb4, 0xc6, 0x49, 0x69, 0x56, 0x22, 0xe7, 0xb6, 0x75, 0xe2, 0xce, 0xaf, 0xa6, 0xe9,
 ];
@@ -67,7 +67,7 @@ impl DefaultEncryption {
         self.compat = compat;
     }
 
-    pub fn block_encryption_key(
+    pub(crate) fn block_encryption_key(
         hypercore_key: &[u8; 32],
         encryption_key: &[u8; 32],
     ) -> [u8; 32] {

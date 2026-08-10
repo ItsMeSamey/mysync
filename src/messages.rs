@@ -210,7 +210,7 @@ impl CompactEncoding for WireRequest {
     }
 
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let flags = (if self.block.is_some() { 1 } else { 0 })
+        let flags: u64 = (if self.block.is_some() { 1 } else { 0 })
             | (if self.hash.is_some() { 2 } else { 0 })
             | (if self.seek.is_some() { 4 } else { 0 })
             | (if self.upgrade.is_some() { 8 } else { 0 })
@@ -414,7 +414,7 @@ impl CompactEncoding for WireData {
     }
 
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let flags = (if self.block.is_some() { 1 } else { 0 })
+        let flags: u64 = (if self.block.is_some() { 1 } else { 0 })
             | (if self.hash.is_some() { 2 } else { 0 })
             | (if self.seek.is_some() { 4 } else { 0 })
             | (if self.upgrade.is_some() { 8 } else { 0 })
@@ -558,7 +558,7 @@ impl CompactEncoding for WireRange {
         Ok(0u64.encoded_size()? + self.start.encoded_size()? + if self.length == 1 { 0 } else { self.length.encoded_size()? })
     }
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let flags = (if self.drop { 1 } else { 0 }) | (if self.length == 1 { 2 } else { 0 });
+        let flags: u64 = (if self.drop { 1 } else { 0 }) | (if self.length == 1 { 2 } else { 0 });
         let rest = flags.encode(buffer)?;
         let rest = self.start.encode(rest)?;
         if self.length == 1 { Ok(rest) } else { self.length.encode(rest) }
@@ -577,7 +577,7 @@ impl CompactEncoding for WireSync {
         Ok(0u64.encoded_size()? + self.fork.encoded_size()? + self.length.encoded_size()? + self.remote_length.encoded_size()?)
     }
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let flags = (if self.can_upgrade { 1 } else { 0 }) | (if self.uploading { 2 } else { 0 })
+        let flags: u64 = (if self.can_upgrade { 1 } else { 0 }) | (if self.uploading { 2 } else { 0 })
             | (if self.downloading { 4 } else { 0 }) | (if self.has_manifest { 8 } else { 0 })
             | (if self.allow_push { 16 } else { 0 });
         let rest = flags.encode(buffer)?;

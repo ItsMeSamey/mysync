@@ -21,7 +21,7 @@ pub(crate) struct Verifier {
 }
 
 impl Verifier {
-    pub fn new(manifest: Manifest, key: [u8; 32], compat: bool, legacy: bool) -> Result<Self, HypercoreError> {
+    pub(crate) fn new(manifest: Manifest, key: [u8; 32], compat: bool, legacy: bool) -> Result<Self, HypercoreError> {
         manifest.validate()?;
         let hash = manifest_hash(&manifest)?;
         if !compat && hash != key {
@@ -33,7 +33,7 @@ impl Verifier {
         Ok(Self { key, manifest_hash: hash, manifest, compat, legacy })
     }
 
-    pub fn manifest(&self) -> &Manifest { &self.manifest }
+    pub(crate) fn manifest(&self) -> &Manifest { &self.manifest }
 
     fn signer_key(&self, index: usize) -> Result<VerifyingKey, HypercoreError> {
         let bytes = self.manifest.signers.get(index).ok_or_else(|| HypercoreError::InvalidSignature {
@@ -102,9 +102,9 @@ impl Verifier {
                 while iter.index() != root {
                     let sibling = iter.sibling();
                     if sibling > target {
-                        nodes.push(patch.get(&sibling).ok_or_else(|| HypercoreError::InvalidSignature {
+                        nodes.push(patch.get(&sibling).copied().cloned().ok_or_else(|| HypercoreError::InvalidSignature {
                             context: format!("Missing multisig patch node {sibling}"),
-                        })?.clone().clone());
+                        })?);
                     }
                     iter.parent();
                 }
@@ -114,9 +114,9 @@ impl Verifier {
 
             started = true;
             let index = iter.index();
-            nodes.push(patch.get(&index).ok_or_else(|| HypercoreError::InvalidSignature {
+            nodes.push(patch.get(&index).copied().cloned().ok_or_else(|| HypercoreError::InvalidSignature {
                 context: format!("Missing multisig patch root {index}"),
-            })?.clone().clone());
+            })?);
             iter.next_tree();
         }
 
@@ -186,7 +186,7 @@ impl Verifier {
         crate::verify(&key, &msg, Some(&Signature::from_bytes(&raw)))
     }
 
-    pub fn sign(&self, batch: &MerkleTreeChangeset, key: &SigningKey) -> Result<Vec<u8>, HypercoreError> {
+    pub(crate) fn sign(&self, batch: &MerkleTreeChangeset, key: &SigningKey) -> Result<Vec<u8>, HypercoreError> {
         let public = key.verifying_key().to_bytes();
         let signer = self.manifest.signers.iter().position(|s| s.public_key == public).ok_or_else(|| HypercoreError::BadArgument {
             context: "Public key is not a declared signer".into(),
@@ -213,7 +213,7 @@ impl Verifier {
         }.encode_vec()
     }
 
-    pub fn verify(&self, batch: &MerkleTreeChangeset, signature: &[u8]) -> Result<(), HypercoreError> {
+    pub(crate) fn verify(&self, batch: &MerkleTreeChangeset, signature: &[u8]) -> Result<(), HypercoreError> {
         if self.manifest.version != 0 && let Some(p) = &self.manifest.prologue {
             if batch.length <= p.length {
                 if batch.length == p.length && batch.hash().as_ref() == p.hash {

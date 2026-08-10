@@ -60,6 +60,12 @@ pub enum HypercoreError {
     /// Replication request was cancelled.
     #[error("Request cancelled")]
     RequestCancelled,
+    /// A snapshot cannot safely read a block beyond its compatibility boundary.
+    #[error("Snapshot not available. {context}")]
+    SnapshotNotAvailable {
+        /// Context for the unavailable snapshot read.
+        context: String,
+    },
     /// Unexpected IO error occured
     #[error("Unrecoverable input/output error occured.{}",
           .context.as_ref().map_or_else(String::new, |ctx| format!(" {ctx}.")))]

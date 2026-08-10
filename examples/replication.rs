@@ -1,7 +1,6 @@
 #[cfg(feature = "async-std")]
 use async_std::main as async_main;
-use hypercore::{Hypercore, HypercoreBuilder, HypercoreError, PartialKeypair, Storage};
-use hypercore_schema::{RequestBlock, RequestUpgrade};
+use hypercore::{Hypercore, HypercoreBuilder, HypercoreError, PartialKeypair, RequestBlock, RequestUpgrade, Storage};
 use tempfile::Builder;
 #[cfg(feature = "tokio")]
 use tokio::main as async_main;
@@ -36,7 +35,7 @@ async fn main() {
     origin_hypercore.append_batch(batch).await.unwrap();
 
     // Store the public key
-    let origin_public_key = origin_hypercore.key_pair().public;
+    let origin_public_key = origin_hypercore.key_pair().expect("origin core should have a key pair").public;
 
     // Create a peer of the origin hypercore using the public key
     let mut replicated_hypercore = HypercoreBuilder::new(

@@ -33,13 +33,13 @@
 //!
 //! When using disk storage, clearing values may create sparse files. On by default.
 //!
-//! ### `async-std` (default)
+//! ### `tokio` (default)
 //!
-//! Use the async-std runtime, on by default. Either this or `tokio` is mandatory.
+//! Use the Tokio runtime, on by default. Either this or `async-std` is mandatory.
 //!
-//! ### `tokio`
+//! ### `async-std`
 //!
-//! Use the tokio runtime. Either this or `async_std` is mandatory.
+//! Use the async-std runtime. Either this or `tokio` is mandatory.
 //!
 //! ### `cache`
 //!
@@ -170,5 +170,5 @@ pub fn parse_manifest(
 /// This is the Rust equivalent of `Hypercore.key(rawManifest)`.
 pub fn hypercore_key_from_encoded(encoded: &[u8]) -> Result<[u8; 32], HypercoreError> {
     let manifest = parse_manifest(encoded, None)?;
-    manifest_hash(&manifest)
+    Ok(manifest_hash(&manifest)?)
 }

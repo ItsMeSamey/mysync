@@ -29,7 +29,13 @@ impl CompactEncoding for KeyValue {
     }
 }
 
-impl compact_encoding::VecEncodable for KeyValue {}
+impl compact_encoding::VecEncodable for KeyValue {
+    fn vec_encoded_size(vec: &[Self]) -> Result<usize, EncodingError> {
+        let mut size = vec.len().encoded_size()?;
+        for value in vec { size += value.encoded_size()?; }
+        Ok(size)
+    }
+}
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,7 +315,13 @@ impl CompactEncoding for ReorgHint {
     }
 }
 
-impl compact_encoding::VecEncodable for ReorgHint {}
+impl compact_encoding::VecEncodable for ReorgHint {
+    fn vec_encoded_size(vec: &[Self]) -> Result<usize, EncodingError> {
+        let mut size = vec.len().encoded_size()?;
+        for value in vec { size += value.encoded_size()?; }
+        Ok(size)
+    }
+}
 
 /// Oplog header hints.
 #[derive(Debug, Clone, Default)]
@@ -374,7 +386,7 @@ fn decode_legacy_v0(rest: &[u8]) -> Result<(Header, &[u8]), EncodingError> {
 
 impl CompactEncoding for Header {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        let flags = (if self.manifest.is_some() { 2 } else { 0 }) | if self.key_pair.is_some() { 4 } else { 0 };
+        let flags: u64 = (if self.manifest.is_some() { 2 } else { 0 }) | if self.key_pair.is_some() { 4 } else { 0 };
         let mut size = 1u64.encoded_size()? + flags.encoded_size()? + 32;
         if let Some(manifest) = &self.manifest { size += manifest.encoded_size()?; }
         if let Some(kp) = &self.key_pair { size += kp.encoded_size()?; }
@@ -386,7 +398,7 @@ impl CompactEncoding for Header {
 
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
         let rest = 1u64.encode(buffer)?;
-        let flags = (if self.manifest.is_some() { 2 } else { 0 }) | if self.key_pair.is_some() { 4 } else { 0 };
+        let flags: u64 = (if self.manifest.is_some() { 2 } else { 0 }) | if self.key_pair.is_some() { 4 } else { 0 };
         let rest = flags.encode(rest)?;
         let mut rest = write_array(&self.key, rest)?;
         if let Some(manifest) = &self.manifest { rest = manifest.encode(rest)?; }
@@ -414,7 +426,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     #[test]
-    fn oplog_hints_do_not_encode_corestorage_only_fields() {
+    fn oplog_hints_do_not_encode_corestorage_only_fields() -> Result<(), EncodingError> {
         let hints = HeaderHints {
             reorgs: vec![],
             contiguous_length: 300,
@@ -422,16 +434,17 @@ mod tests {
             recovering: 456,
         };
         let encoded = to_encoded_bytes!(hints);
-        assert_eq!(encoded, vec![0, 0xfd, 0x2c, 0x01]);
+        assert_eq!(encoded.as_ref(), &[0, 0xfd, 0x2c, 0x01]);
         let (decoded, rest) = HeaderHints::decode(&encoded).unwrap();
         assert!(rest.is_empty());
         assert_eq!(decoded.contiguous_length, 300);
         assert_eq!(decoded.remote_contiguous_length, 0);
         assert_eq!(decoded.recovering, 0);
+        Ok(())
     }
 
     #[test]
-    fn header_roundtrip_uses_manifest_key() {
+    fn header_roundtrip_uses_manifest_key() -> Result<(), EncodingError> {
         let sk = SigningKey::from_bytes(&[7u8; 32]);
         let kp = PartialKeypair { public: sk.verifying_key(), secret: Some(sk) };
         let header = Header::new(None, Some(kp), None, false, false).unwrap();
@@ -441,5 +454,6 @@ mod tests {
         assert!(rest.is_empty());
         assert_eq!(decoded.key, header.key);
         assert_eq!(decoded.manifest, header.manifest);
+        Ok(())
     }
 }

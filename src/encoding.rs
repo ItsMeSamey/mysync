@@ -296,4 +296,24 @@ mod tests {
         push_uint(&mut encoded, 1024); // user data length
         assert!(Manifest::decode(&encoded).is_err());
     }
+
+    #[test]
+    fn arbitrary_manifest_payloads_never_panic() {
+        let mut state = 0xd1b5_4a32_d192_ed03u64;
+        for _ in 0..10_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let len = (state as usize) & 0xff;
+            let mut bytes = vec![0u8; len];
+            for byte in &mut bytes {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            let _ = Manifest::decode(&bytes);
+        }
+    }
+
 }

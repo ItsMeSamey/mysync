@@ -29,13 +29,33 @@ pub enum PeerEvent {
     /// Remote synchronization state changed.
     Sync,
     /// A requested proof was authenticated and committed locally.
-    Data { request: u64, applied: bool },
+    Data {
+        /// Request identifier associated with the proof.
+        request: u64,
+        /// Whether the proof changed local state.
+        applied: bool,
+    },
     /// A request could not be satisfied by the remote.
-    NoData { request: u64, reason: u64 },
+    NoData {
+        /// Request identifier that could not be satisfied.
+        request: u64,
+        /// Hypercore no-data reason code.
+        reason: u64,
+    },
     /// A signed same-fork head conflicts with local authenticated history.
-    Conflict { length: u64, fork: u64 },
+    Conflict {
+        /// Conflicting authenticated length.
+        length: u64,
+        /// Fork on which the conflict was detected.
+        fork: u64,
+    },
     /// Remote proof data failed protocol/authentication verification.
-    InvalidData { request: u64, error: String },
+    InvalidData {
+        /// Request identifier associated with the invalid proof.
+        request: u64,
+        /// Verification error description.
+        error: String,
+    },
     /// Legacy Hypercore extension message.
     Extension(WireExtension),
 }
@@ -77,6 +97,7 @@ struct RemoteWants {
 }
 
 impl RemoteWants {
+    #[cfg(test)]
     fn has_any(&self, start: u64, length: u64) -> bool {
         let Some(any) = self.any.as_ref() else { return self.all };
         let e = start.saturating_add(length);
@@ -88,6 +109,7 @@ impl RemoteWants {
         self.all
     }
 
+    #[cfg(test)]
     fn has_range(&self, start: u64, length: u64) -> bool {
         if self.any.is_some() && self.has_any(start, length) { return true; }
         if length == 1 { return self.has(start); }
@@ -107,6 +129,7 @@ impl RemoteWants {
         self.all
     }
 
+    #[cfg(test)]
     fn has(&self, index: u64) -> bool {
         for batch in &self.batches {
             let block = (index - (index & (batch.length - 1))) / batch.length;
@@ -1067,6 +1090,83 @@ fn local_availability(core: &Hypercore, want: WireWant) -> Vec<WireMessage> {
 mod tests {
     use super::*;
 
+    async fn compatible_writer_and_reader() -> (Hypercore, Hypercore) {
+        let writer = crate::HypercoreBuilder::new(crate::Storage::new_memory().await.unwrap()).build().await.unwrap();
+        let key = *writer.key();
+        let manifest = writer.manifest().expect("generated manifest").clone();
+        let reader = crate::HypercoreBuilder::new(crate::Storage::new_memory().await.unwrap())
+            .key(key)
+            .manifest(manifest)
+            .build()
+            .await
+            .unwrap();
+        (writer, reader)
+    }
+
+    #[async_std::test]
+    async fn peers_complete_handshake_upgrade_and_block_transfer() {
+        let (mut writer, mut reader) = compatible_writer_and_reader().await;
+        writer.append_batch([b"hello".as_slice(), b"world"]).await.unwrap();
+        assert_eq!(reader.length(), 0);
+
+        let handshake_hash = [0x42; 32];
+        let mut writer_peer = Peer::new(true, handshake_hash);
+        let mut reader_peer = Peer::new(false, handshake_hash);
+        let writer_handshake = writer_peer.local_handshake(&writer);
+        let reader_handshake = reader_peer.local_handshake(&reader);
+        writer_peer.accept_handshake(&writer, &reader_handshake).unwrap();
+        reader_peer.accept_handshake(&reader, &writer_handshake).unwrap();
+
+        let writer_sync = writer_peer.sync(&writer, true, false).expect("writer sync");
+        let reader_step = reader_peer.on_message(&mut reader, writer_sync).await.unwrap();
+        let upgrade_request = reader_step.outgoing.into_iter().find(|message| matches!(message, WireMessage::Request(_))).expect("upgrade request");
+        writer_peer.on_message(&mut writer, upgrade_request).await.unwrap();
+        let uploads = writer_peer.drain_uploads(&mut writer, 8).await.unwrap();
+        assert_eq!(uploads.len(), 1);
+        let applied = reader_peer.on_message(&mut reader, uploads.into_iter().next().unwrap()).await.unwrap();
+        assert!(applied.events.iter().any(|event| matches!(event, PeerEvent::Data { applied: true, .. })));
+        assert_eq!(reader.length(), 2);
+        assert!(!reader.has(0));
+
+        let nodes = reader.missing_nodes(0).await.unwrap();
+        let block_request = reader_peer.request_block(&reader, 0, nodes, 0);
+        writer_peer.on_message(&mut writer, block_request).await.unwrap();
+        let uploads = writer_peer.drain_uploads(&mut writer, 8).await.unwrap();
+        assert_eq!(uploads.len(), 1);
+        let applied = reader_peer.on_message(&mut reader, uploads.into_iter().next().unwrap()).await.unwrap();
+        assert!(applied.events.iter().any(|event| matches!(event, PeerEvent::Data { .. })));
+        assert_eq!(reader.get(0).await.unwrap(), Some(b"hello".to_vec()));
+        assert_eq!(reader.get(1).await.unwrap(), None);
+    }
+
+    #[async_std::test]
+    async fn negotiated_push_transfers_unrequested_block() {
+        let (mut writer, mut reader) = compatible_writer_and_reader().await;
+        writer.append_batch([b"hello".as_slice(), b"world"]).await.unwrap();
+        let head = writer.create_proof(None, None, None, Some(RequestUpgrade { start: 0, length: 2 })).await.unwrap().unwrap();
+        assert!(reader.verify_and_apply_proof(&head).await.unwrap());
+        assert_eq!(reader.length(), 2);
+        assert!(!reader.has(0));
+
+        let handshake_hash = [0x24; 32];
+        let mut writer_peer = Peer::new(true, handshake_hash);
+        let mut reader_peer = Peer::new(false, handshake_hash);
+        writer_peer.accept_handshake(&writer, &reader_peer.local_handshake(&reader)).unwrap();
+        reader_peer.accept_handshake(&reader, &writer_peer.local_handshake(&writer)).unwrap();
+
+        // Learn each other's current head and explicitly negotiate push from writer to reader.
+        let writer_sync = writer_peer.sync(&writer, true, false).unwrap();
+        reader_peer.on_message(&mut reader, writer_sync).await.unwrap();
+        let reader_sync = reader_peer.sync(&reader, true, true).unwrap();
+        writer_peer.on_message(&mut writer, reader_sync).await.unwrap();
+
+        let pushed = writer_peer.push(&mut writer, 0).await.unwrap().expect("push proof");
+        let step = reader_peer.on_message(&mut reader, pushed).await.unwrap();
+        assert!(step.events.iter().any(|event| matches!(event, PeerEvent::Data { request: 0, .. })));
+        assert_eq!(reader.get(0).await.unwrap(), Some(b"hello".to_vec()));
+        assert_eq!(reader.get(1).await.unwrap(), None);
+    }
+
     #[test]
     fn availability_merges_and_splits_without_per_bit_storage() {
         let mut a = RemoteAvailability::default();
@@ -1219,4 +1319,123 @@ mod tests {
         }));
         assert!(!oversized.all);
     }
+    #[async_std::test]
+    async fn peers_replicate_upgrade_block_reorg_and_push_end_to_end() -> Result<(), HypercoreError> {
+        use crate::{HypercoreBuilder, Storage};
+        use std::collections::VecDeque;
+
+        async fn pump(
+            writer: &mut Hypercore,
+            writer_peer: &mut Peer,
+            receiver: &mut Hypercore,
+            receiver_peer: &mut Peer,
+            first_to_writer: bool,
+            first: WireMessage,
+        ) -> Result<(), HypercoreError> {
+            let mut queue = VecDeque::from([(first_to_writer, first)]);
+            let mut turns = 0usize;
+            while let Some((to_writer, message)) = queue.pop_front() {
+                turns += 1;
+                assert!(turns < 128, "peer message pump failed to converge");
+                if to_writer {
+                    let step = writer_peer.on_message(writer, message).await?;
+                    queue.extend(step.outgoing.into_iter().map(|message| (false, message)));
+                    let uploads = writer_peer.drain_uploads(writer, 64).await?;
+                    queue.extend(uploads.into_iter().map(|message| (false, message)));
+                } else {
+                    let step = receiver_peer.on_message(receiver, message).await?;
+                    queue.extend(step.outgoing.into_iter().map(|message| (true, message)));
+                    let uploads = receiver_peer.drain_uploads(receiver, 64).await?;
+                    queue.extend(uploads.into_iter().map(|message| (true, message)));
+                }
+            }
+            Ok(())
+        }
+
+        let mut writer = HypercoreBuilder::new(Storage::new_memory().await?)
+            .build()
+            .await?;
+        writer.append_batch([b"a".as_slice(), b"b".as_slice(), b"c".as_slice()]).await?;
+        let key = *writer.key();
+        let mut receiver = HypercoreBuilder::new(Storage::new_memory().await?)
+            .key(key)
+            .compat(writer.compat())
+            .build()
+            .await?;
+
+        let handshake_hash = [42; 32];
+        let mut writer_peer = Peer::new(true, handshake_hash);
+        let mut receiver_peer = Peer::new(false, handshake_hash);
+        let writer_handshake = writer_peer.local_handshake(&writer);
+        let receiver_handshake = receiver_peer.local_handshake(&receiver);
+        receiver_peer.accept_handshake(&receiver, &writer_handshake)?;
+        writer_peer.accept_handshake(&writer, &receiver_handshake)?;
+
+        let sync = writer_peer.sync(&writer, true, false).expect("writer sync");
+        pump(
+            &mut writer,
+            &mut writer_peer,
+            &mut receiver,
+            &mut receiver_peer,
+            false,
+            sync,
+        ).await?;
+        assert_eq!((receiver.fork(), receiver.length()), (0, 3));
+        assert!(receiver.manifest().is_some());
+
+        let nodes = receiver.missing_nodes(1).await?;
+        let request = receiver_peer.request_block(&receiver, 1, nodes, 0);
+        pump(
+            &mut writer,
+            &mut writer_peer,
+            &mut receiver,
+            &mut receiver_peer,
+            true,
+            request,
+        ).await?;
+        assert_eq!(receiver.get(1).await?.as_deref(), Some(b"b".as_slice()));
+
+        writer.truncate(1).await?;
+        writer.append_batch([b"B".as_slice(), b"C".as_slice()]).await?;
+        let sync = writer_peer.sync(&writer, true, false).expect("fork sync");
+        pump(
+            &mut writer,
+            &mut writer_peer,
+            &mut receiver,
+            &mut receiver_peer,
+            false,
+            sync,
+        ).await?;
+        assert_eq!((receiver.fork(), receiver.length()), (1, 3));
+        assert_eq!(receiver.get(0).await?.as_deref(), None);
+        assert_eq!(receiver.get(1).await?.as_deref(), None);
+
+        // Negotiate push in the receiver -> writer sync, then push a newly
+        // appended block without a request id. The pushed proof also upgrades
+        // the receiver's authenticated length.
+        let sync = receiver_peer.sync(&receiver, true, true).expect("receiver sync");
+        pump(
+            &mut writer,
+            &mut writer_peer,
+            &mut receiver,
+            &mut receiver_peer,
+            true,
+            sync,
+        ).await?;
+        assert!(writer_peer.remote_allow_push);
+        writer.append(b"D").await?;
+        let pushed = writer_peer.push(&mut writer, 3).await?.expect("push proof");
+        pump(
+            &mut writer,
+            &mut writer_peer,
+            &mut receiver,
+            &mut receiver_peer,
+            false,
+            pushed,
+        ).await?;
+        assert_eq!((receiver.fork(), receiver.length()), (1, 4));
+        assert_eq!(receiver.get(3).await?.as_deref(), Some(b"D".as_slice()));
+        Ok(())
+    }
+
 }

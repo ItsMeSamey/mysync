@@ -297,7 +297,7 @@ mod tests {
     #[async_std::test]
     async fn read_stream_snapshots_length() {
         let core = core().await;
-        let mut stream = core.create_read_stream(ReadStreamOptions::default()).await.unwrap();
+        let stream = core.create_read_stream(ReadStreamOptions::default()).await.unwrap();
         core.append(b"later").await.unwrap();
         let blocks: Vec<Vec<u8>> = stream.try_collect().await.unwrap();
         assert_eq!(blocks, [b"abc".to_vec(), Vec::new(), b"defg".to_vec(), b"hi".to_vec()]);

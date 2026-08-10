@@ -3,7 +3,7 @@ use compact_encoding::{
     get_slices_mut_checked, map_decode, take_array_mut,
 };
 use futures::future::Either;
-use std::convert::{TryFrom, TryInto};
+use std::convert::TryFrom;
 
 use crate::common::{BitfieldUpdate, Store, StoreInfo, StoreInfoInstruction};
 use crate::tree::MerkleTreeChangeset;
@@ -105,6 +105,7 @@ impl Oplog {
         manifest: &Option<Manifest>,
         compat: bool,
         explicit_compat: bool,
+        require_existing: bool,
         infos: Option<&[StoreInfo]>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, OplogOpenOutcome>, HypercoreError> {
         let Some(infos) = infos else {
@@ -192,6 +193,8 @@ impl Oplog {
                 header,
                 Box::new([]),
             )
+        } else if require_existing {
+            return Err(HypercoreError::EmptyStorage { store: Store::Oplog });
         } else if key.is_some() || key_pair.is_some() || manifest.is_some() {
             Self::fresh(
                 *key,

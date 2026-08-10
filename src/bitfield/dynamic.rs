@@ -126,7 +126,7 @@ impl DynamicBitfield {
     pub(crate) fn flush(&mut self) -> Box<[StoreInfo]> {
         let mut infos_to_flush: Vec<StoreInfo> = Vec::with_capacity(self.unflushed.len());
         for unflushed_id in &self.unflushed {
-            let mut p = self.pages.get_mut(*unflushed_id).unwrap().borrow_mut();
+            let mut p = self.pages.get_mut(unflushed_id).unwrap().borrow_mut();
             let data = p.to_bytes();
             infos_to_flush.push(StoreInfo::new_content(
                 self.store.clone(),
@@ -198,10 +198,10 @@ impl DynamicBitfield {
         let j = index & (DYNAMIC_BITFIELD_PAGE_SIZE as u64 - 1);
         let i = (index - j) / DYNAMIC_BITFIELD_PAGE_SIZE as u64;
 
-        if !self.pages.contains_key(i) {
+        if !self.pages.contains_key(&i) {
             false
         } else {
-            let p = self.pages.get(i).unwrap().borrow();
+            let p = self.pages.get(&i).unwrap().borrow();
             p.get(j.try_into().expect("Index should have fit into u32"))
         }
     }
@@ -211,7 +211,7 @@ impl DynamicBitfield {
         let j = index & (DYNAMIC_BITFIELD_PAGE_SIZE as u64 - 1);
         let i = (index - j) / DYNAMIC_BITFIELD_PAGE_SIZE as u64;
 
-        if !self.pages.contains_key(i) {
+        if !self.pages.contains_key(&i) {
             if value {
                 self.ensure_page_segment(i);
                 self.pages.insert(i, RefCell::new(FixedBitfield::new()));
@@ -221,7 +221,7 @@ impl DynamicBitfield {
             }
         }
 
-        let mut p = self.pages.get_mut(i).unwrap().borrow_mut();
+        let mut p = self.pages.get_mut(&i).unwrap().borrow_mut();
         let changed: bool = p.set(j.try_into().expect("Index should have fit into u32"), value);
 
         if changed && !p.dirty {
@@ -247,7 +247,7 @@ impl DynamicBitfield {
         while remaining > 0 {
             let chunk = remaining.min(DYNAMIC_BITFIELD_PAGE_SIZE as u64 - offset);
 
-            if !self.pages.contains_key(page) {
+            if !self.pages.contains_key(&page) {
                 if !value {
                     remaining -= chunk;
                     offset = 0;
@@ -258,7 +258,7 @@ impl DynamicBitfield {
                 self.pages.insert(page, RefCell::new(FixedBitfield::new()));
             }
 
-            let mut p = self.pages.get_mut(page).expect("page was inserted").borrow_mut();
+            let mut p = self.pages.get_mut(&page).expect("page was inserted").borrow_mut();
             let changed = p.set_range(offset as u32, chunk as u32, value);
             if changed && !p.dirty {
                 p.dirty = true;

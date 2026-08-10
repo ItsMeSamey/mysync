@@ -200,6 +200,75 @@ impl MerkleTree {
         infos_to_flush.into_boxed_slice()
     }
 
+    /// Resolve a logical byte seek using only Merkle nodes that are logically present.
+    ///
+    /// This is a direct translation of Hypercore JS `ByteSeeker._seek`: zero-hash
+    /// packed-storage metadata is deliberately invisible here, because a missing
+    /// child means the seek is unresolved until replication supplies that tree node.
+    pub(crate) fn logical_seek(
+        &self,
+        bytes: u64,
+        padding: u64,
+        infos: Option<&[StoreInfo]>,
+    ) -> Result<Either<Box<[StoreInfoInstruction]>, Option<(u64, u64)>>, HypercoreError> {
+        if bytes == 0 {
+            return Ok(Either::Right(Some((0, 0))));
+        }
+
+        let nodes = self.infos_to_nodes(infos)?;
+        let mut remaining = bytes;
+        for root in &self.roots {
+            let size = unpadded_node_length(root, padding)?;
+            if remaining == size {
+                let next = flat_tree::right_span(root.index)
+                    .checked_add(2)
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "Seek index overflow".into(),
+                    })? / 2;
+                return Ok(Either::Right(Some((next, 0))));
+            }
+            if remaining > size {
+                remaining -= size;
+                continue;
+            }
+
+            let mut iter = flat_tree::Iterator::new(root.index);
+            while iter.index() & 1 != 0 {
+                let left = iter.left_child();
+                match self.optional_node(left, &nodes)? {
+                    Either::Left(instruction) => {
+                        return Ok(Either::Left(vec![instruction].into_boxed_slice()));
+                    }
+                    Either::Right(Some(node)) => {
+                        let size = unpadded_node_length_with_leaves(
+                            &node,
+                            padding,
+                            iter.factor() / 2,
+                        )?;
+                        if size == remaining {
+                            let next = iter
+                                .right_span()
+                                .checked_add(2)
+                                .ok_or_else(|| HypercoreError::InvalidOperation {
+                                    context: "Seek index overflow".into(),
+                                })? / 2;
+                            return Ok(Either::Right(Some((next, 0))));
+                        }
+                        if size > remaining {
+                            continue;
+                        }
+                        remaining -= size;
+                        iter.sibling();
+                    }
+                    Either::Right(None) => return Ok(Either::Right(None)),
+                }
+            }
+            return Ok(Either::Right(Some((iter.index() / 2, remaining))));
+        }
+
+        Ok(Either::Right(None))
+    }
+
     /// Get storage byte range of given hypercore index
     pub(crate) fn byte_range(
         &self,
@@ -212,7 +281,7 @@ impl MerkleTree {
 
         // Start with getting the requested node, which will get the length
         // of the byte range
-        let length_result = self.required_node(index, &nodes)?;
+        let length_result = self.required_storage_node(index, &nodes)?;
 
         // As for the offset, that might require fetching a lot more nodes whose
         // lengths to sum
@@ -270,7 +339,7 @@ impl MerkleTree {
         }
         let index = hypercore_index_into_merkle_tree_index(hypercore_index)?;
         let mut iter = flat_tree::Iterator::new(index);
-        let mut tree_offset = 0;
+        let mut tree_offset: u64 = 0;
         let mut is_right = false;
         let mut parent: Option<Node> = None;
         for node in &changeset.nodes {
@@ -364,19 +433,45 @@ impl MerkleTree {
         }
     }
 
-    /// Forget a sparse Merkle node locally and return the matching storage deletion.
+    /// Forget a sparse Merkle node logically while retaining its byte length for the
+    /// Rust packed block store.
     ///
-    /// Hypercore JS removes proof-only tree nodes when clearing blocks. Keeping an
-    /// in-memory/cache copy after deleting the storage record would make the cleared
-    /// node observable until process restart, so invalidate all local representations
-    /// in the same operation.
-    pub(crate) fn clear_node(&mut self, index: u64) -> StoreInfo {
+    /// Hypercore JS can delete the tree record outright because CoreStorage addresses
+    /// blocks by index. This implementation stores blocks in one packed byte file, so
+    /// later surviving blocks still need the cleared subtree's authenticated byte
+    /// length to calculate their offsets. A zero-hash node is therefore persisted as
+    /// address metadata; all logical Merkle lookups continue to treat it as missing.
+    pub(crate) fn clear_node(&mut self, index: u64, node: Option<&Node>) -> StoreInfo {
         self.unflushed.remove(index);
         #[cfg(feature = "cache")]
         if let Some(cache) = &self.node_cache {
             cache.invalidate(&index);
         }
-        StoreInfo::new_delete(Store::Tree, index * NODE_SIZE, NODE_SIZE)
+
+        let Some(node) = node else {
+            return StoreInfo::new_delete(Store::Tree, index * NODE_SIZE, NODE_SIZE);
+        };
+        let blank = Node::new(index, vec![0; 32], node.length);
+        let buffer = (|| {
+            let hash = as_array::<32>(&blank.hash)?;
+            Ok::<Box<[u8]>, EncodingError>(to_encoded_bytes!(
+                blank.length.as_fixed_width(),
+                hash
+            ))
+        })()
+        .expect("blank node encoding has fixed widths");
+        StoreInfo::new_content(Store::Tree, index * NODE_SIZE, &buffer)
+    }
+
+    /// Load a raw tree node for packed-storage address calculations. Unlike normal
+    /// Merkle lookups, zero-hash metadata nodes are returned instead of hidden.
+    pub(crate) fn storage_node(
+        &self,
+        index: u64,
+        infos: Option<&[StoreInfo]>,
+    ) -> Result<Either<StoreInfoInstruction, Option<Node>>, HypercoreError> {
+        let nodes = self.infos_to_nodes(infos)?;
+        self.raw_node(index, &nodes, true)
     }
 
     pub(crate) fn truncate(
@@ -1002,7 +1097,7 @@ impl MerkleTree {
                 loop {
                     let index = iter.index();
                     if iter.contains(head) && index < head {
-                        self.unflushed.insert(index, Node::new_blank(index));
+                        self.unflushed.insert(index, Node::new(index, vec![0; 32], 0));
                     }
 
                     if iter.offset() == 0 {
@@ -1145,7 +1240,7 @@ impl MerkleTree {
                     iter.left_child();
                 } else {
                     let left_child = iter.left_child();
-                    let node_or_instruction = self.required_node(left_child, nodes)?;
+                    let node_or_instruction = self.required_storage_node(left_child, nodes)?;
                     match node_or_instruction {
                         Either::Left(instruction) => {
                             instructions.push(instruction);
@@ -1192,6 +1287,20 @@ impl MerkleTree {
         }
     }
 
+    fn required_storage_node(
+        &self,
+        index: u64,
+        nodes: &IntMap<Option<Node>>,
+    ) -> Result<Either<StoreInfoInstruction, Node>, HypercoreError> {
+        match self.raw_node(index, nodes, true)? {
+            Either::Left(value) => Ok(Either::Left(value)),
+            Either::Right(Some(node)) => Ok(Either::Right(node)),
+            Either::Right(None) => Err(HypercoreError::InvalidOperation {
+                context: format!("Packed-storage node at {} is unavailable", index),
+            }),
+        }
+    }
+
     fn optional_node(
         &self,
         index: u64,
@@ -1206,12 +1315,55 @@ impl MerkleTree {
         nodes: &IntMap<Option<Node>>,
         allow_miss: bool,
     ) -> Result<Either<StoreInfoInstruction, Option<Node>>, HypercoreError> {
+        match self.raw_node(index, nodes, allow_miss)? {
+            Either::Left(info) => Ok(Either::Left(info)),
+            Either::Right(Some(node))
+                if node.blank || (self.truncated && node.index >= 2 * self.truncate_to) =>
+            {
+                if allow_miss {
+                    Ok(Either::Right(None))
+                } else {
+                    Err(HypercoreError::InvalidOperation {
+                        context: format!("Could not load logical node: {}, store {}", index, Store::Tree),
+                    })
+                }
+            }
+            Either::Right(value) => Ok(Either::Right(value)),
+        }
+    }
+
+    fn raw_node(
+        &self,
+        index: u64,
+        nodes: &IntMap<Option<Node>>,
+        allow_miss: bool,
+    ) -> Result<Either<StoreInfoInstruction, Option<Node>>, HypercoreError> {
         if index > MAX_TREE_INDEX {
             return Err(HypercoreError::InvalidOperation {
                 context: "Merkle node index exceeds storage address space".into(),
             });
         }
-        // First check the cache
+
+        // The in-memory overlay is authoritative over both the cache and persisted
+        // input. This is important for staged clears/truncations.
+        if let Some(node) = self.unflushed.get(index) {
+            return Ok(Either::Right(Some(node.clone())));
+        }
+
+        // Explicitly supplied storage data is newer than any cached node.
+        if let Some(node_maybe) = nodes.get(index) {
+            if let Some(node) = node_maybe {
+                return Ok(Either::Right(Some(node.clone())));
+            }
+            return if allow_miss {
+                Ok(Either::Right(None))
+            } else {
+                Err(HypercoreError::InvalidOperation {
+                    context: format!("Could not load node: {}, store {}, empty", index, Store::Tree),
+                })
+            };
+        }
+
         #[cfg(feature = "cache")]
         if let Some(node_cache) = &self.node_cache
             && let Some(node) = node_cache.get(&index)
@@ -1219,63 +1371,11 @@ impl MerkleTree {
             return Ok(Either::Right(Some(node)));
         }
 
-        // Then check if unflushed has the node
-        if let Some(node) = self.unflushed.get(index) {
-            if node.blank || (self.truncated && node.index >= 2 * self.truncate_to) {
-                // The node is either blank or being deleted
-                return if allow_miss {
-                    Ok(Either::Right(None))
-                } else {
-                    Err(HypercoreError::InvalidOperation {
-                        context: format!(
-                            "Could not load node: {}, store {}, unflushed",
-                            index,
-                            Store::Tree
-                        ),
-                    })
-                };
-            }
-            return Ok(Either::Right(Some(node.clone())));
-        }
-
-        // Then check if it's in the incoming nodes
-        let result = nodes.get(index);
-        if let Some(node_maybe) = result {
-            if let Some(node) = node_maybe {
-                if node.blank {
-                    return if allow_miss {
-                        Ok(Either::Right(None))
-                    } else {
-                        Err(HypercoreError::InvalidOperation {
-                            context: format!(
-                                "Could not load node: {}, store {}, blank",
-                                index,
-                                Store::Tree
-                            ),
-                        })
-                    };
-                }
-                return Ok(Either::Right(Some(node.clone())));
-            } else if allow_miss {
-                return Ok(Either::Right(None));
-            } else {
-                return Err(HypercoreError::InvalidOperation {
-                    context: format!(
-                        "Could not load node: {}, store {}, empty",
-                        index,
-                        Store::Tree
-                    ),
-                });
-            }
-        }
-
-        // If not, return an instruction
         let offset = NODE_SIZE * index;
-        let length = NODE_SIZE;
         let info = if allow_miss {
-            StoreInfoInstruction::new_content_allow_miss(Store::Tree, offset, length)
+            StoreInfoInstruction::new_content_allow_miss(Store::Tree, offset, NODE_SIZE)
         } else {
-            StoreInfoInstruction::new_content(Store::Tree, offset, length)
+            StoreInfoInstruction::new_content(Store::Tree, offset, NODE_SIZE)
         };
         Ok(Either::Left(info))
     }
@@ -1940,7 +2040,7 @@ fn verify_upgrade(
 ) -> Result<bool, HypercoreError> {
     let valid = apply_upgrade_to_changeset(upgrade, block_root, changeset)?;
     changeset.fork = fork;
-    changeset.signature = upgrade.signature.clone();
+    changeset.signature = upgrade.signature.clone().map(Vec::into_boxed_slice);
     Ok(valid)
 }
 

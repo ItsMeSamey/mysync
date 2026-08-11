@@ -105,10 +105,10 @@ impl JsSwarm {
                     }
                 }
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for JS reply id={id}"
-            );
+            if std::time::Instant::now() >= deadline {
+                let snapshot = self.lines.lock().unwrap().clone();
+                panic!("timed out waiting for JS reply id={id}; lines={snapshot:?}");
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -175,6 +175,14 @@ impl JsSwarm {
         }));
         let reply = self.wait_reply(id);
         assert!(reply["ok"].as_bool().unwrap_or(false), "JS joinPeer failed: {reply}");
+    }
+
+    fn find_peer(&mut self, public_key_hex: &str) -> Value {
+        let id = self.send_cmd(serde_json::json!({
+            "cmd": "find_peer",
+            "publicKey": public_key_hex,
+        }));
+        self.wait_reply(id)
     }
 }
 
@@ -303,7 +311,7 @@ async fn rust_join_peer_connects_to_js_listener() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn js_join_peer_connects_to_rust_listener() -> Result<(), Box<dyn std::error::Error>> {
     let mut js = JsSwarm::start();
     let (bs_port, _) = js.read_ready();
@@ -311,13 +319,32 @@ async fn js_join_peer_connects_to_rust_listener() -> Result<(), Box<dyn std::err
     let (_task, handle, mut conn_rx) = spawn(rust_config(bs_port)).await?;
     handle.listen().await?;
     let rust_pk_hex = hex::encode(handle.key_pair().public_key);
+    let found = js.find_peer(&rust_pk_hex);
+    assert!(
+        found["replies"]
+            .as_array()
+            .is_some_and(|replies| replies.iter().any(|reply| {
+                reply["publicKey"].as_str() == Some(rust_pk_hex.as_str())
+            })),
+        "JS DHT could not resolve Rust listener announcement: {found}"
+    );
     js.join_peer(&rust_pk_hex);
 
-    let conn = tokio::time::timeout(Duration::from_secs(30), conn_rx.recv())
+    let mut conn = tokio::time::timeout(Duration::from_secs(30), conn_rx.recv())
         .await
         .map_err(|_| "timed out waiting for explicit JS→Rust connection")?
         .ok_or("connection channel closed")?;
     assert!(!conn.is_initiator);
+
+    let connected = js.wait_event("connected");
+    assert_eq!(connected["remotePk"].as_str(), Some(rust_pk_hex.as_str()));
+    assert_eq!(connected["isInitiator"].as_bool(), Some(true));
+
+    let data = tokio::time::timeout(Duration::from_secs(10), conn.peer.stream.read())
+        .await
+        .map_err(|_| "timed out reading explicit JS→Rust payload")??
+        .ok_or("explicit JS→Rust stream closed without data")?;
+    assert_eq!(data.as_slice(), b"hello from node");
 
     handle.destroy().await?;
     drop(js);
@@ -325,6 +352,37 @@ async fn js_join_peer_connects_to_rust_listener() -> Result<(), Box<dyn std::err
 }
 
 #[tokio::test]
+async fn rust_listener_unannounces_on_destroy() -> Result<(), Box<dyn std::error::Error>> {
+    let mut js = JsSwarm::start();
+    let (bs_port, _) = js.read_ready();
+
+    let (_task, handle, _conn_rx) = spawn(rust_config(bs_port)).await?;
+    handle.listen().await?;
+    let rust_pk_hex = hex::encode(handle.key_pair().public_key);
+
+    let before = js.find_peer(&rust_pk_hex);
+    assert!(
+        before["replies"]
+            .as_array()
+            .is_some_and(|replies| !replies.is_empty()),
+        "Rust listener was not announced before destroy: {before}"
+    );
+
+    handle.destroy().await?;
+
+    let after = js.find_peer(&rust_pk_hex);
+    assert!(
+        after["replies"]
+            .as_array()
+            .is_some_and(|replies| replies.is_empty()),
+        "Rust listener remained announced after destroy: {after}"
+    );
+
+    drop(js);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rust_topic_server_accepts_js_client() -> Result<(), Box<dyn std::error::Error>> {
     let mut js = JsSwarm::start();
     let (bs_port, _) = js.read_ready();
@@ -339,11 +397,20 @@ async fn rust_topic_server_accepts_js_client() -> Result<(), Box<dyn std::error:
 
     js.join_client(&topic_hex);
 
-    let conn = tokio::time::timeout(Duration::from_secs(30), conn_rx.recv())
+    let mut conn = tokio::time::timeout(Duration::from_secs(30), conn_rx.recv())
         .await
         .map_err(|_| "timed out waiting for JS→Rust topic connection")?
         .ok_or("connection channel closed")?;
     assert!(!conn.is_initiator);
+
+    let connected = js.wait_event("connected");
+    assert_eq!(connected["isInitiator"].as_bool(), Some(true));
+
+    let data = tokio::time::timeout(Duration::from_secs(10), conn.peer.stream.read())
+        .await
+        .map_err(|_| "timed out reading JS→Rust topic payload")??
+        .ok_or("JS→Rust topic stream closed without data")?;
+    assert_eq!(data.as_slice(), b"hello from node");
 
     handle.destroy().await?;
     drop(js);

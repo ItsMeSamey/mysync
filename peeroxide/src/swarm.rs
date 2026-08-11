@@ -18,9 +18,9 @@ use peeroxide_dht::hyperdht::{
 };
 use peeroxide_dht::hyperdht_messages::{
     encode_handshake_to_bytes, encode_holepunch_msg_to_bytes, HandshakeMessage, HolepunchInfo,
-    HolepunchMessage, HolepunchPayload, NoisePayload, RelayInfo, RelayThroughInfo,
+    HolepunchMessage, HolepunchPayload, NoisePayload, RelayThroughInfo,
     SecretStreamInfo, UdxInfo, ERROR_ABORTED, ERROR_NONE, ERROR_VERSION_MISMATCH,
-    FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
+    FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
     MODE_FROM_RELAY, MODE_FROM_SECOND_RELAY, MODE_FROM_SERVER, MODE_REPLY,
 };
 use peeroxide_dht::messages::Ipv4Peer;
@@ -1101,21 +1101,18 @@ impl SwarmActor {
             return Ok(());
         }
 
+        // `listen()` should not return before the initial public-key route can
+        // actually be committed. An empty pre-bootstrap query would otherwise
+        // make an immediate JavaScript `joinPeer(publicKey)` miss this server.
+        self.dht.bootstrapped().await?;
+
         let target = hash(&self.key_pair.public_key);
         if !self.server_registered {
             self.dht.register_server(&target);
             self.server_registered = true;
         }
 
-        // HyperDHT's public-key announcer stores an empty peer relay list.
-        // The successful DHT nodes themselves become `server.relayAddresses`
-        // and are tracked by HyperDhtHandle::current_relay_addresses().
-        let self_record_relays: Vec<Ipv4Peer> = Vec::new();
-        if let Err(err) = self
-            .dht
-            .announce(target, &self.key_pair, &self_record_relays)
-            .await
-        {
+        if let Err(err) = self.dht.announce_self(&self.key_pair).await {
             self.dht.unregister_server(&target);
             self.server_registered = false;
             return Err(err.into());
@@ -1135,7 +1132,7 @@ impl SwarmActor {
                 let delay = Duration::from_secs(300);
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {
-                        let _ = dht.announce(target, &key_pair, &[]).await;
+                        let _ = dht.announce_self(&key_pair).await;
                     }
                     _ = &mut cancel_rx => break,
                 }
@@ -2999,6 +2996,7 @@ async fn create_server_relay_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use peeroxide_dht::hyperdht_messages::FIREWALL_CONSISTENT;
 
     #[test]
     fn retry_delay_first_attempt_unproven() {

@@ -793,11 +793,48 @@ impl HyperDhtHandle {
             self.unannounce(target, key_pair).await?;
         }
 
+        self.announce_from_query(
+            target,
+            key_pair,
+            relay_addresses,
+            options.bump,
+            LOOKUP,
+            false,
+        )
+        .await
+    }
+
+    /// Announce this node as a HyperDHT server under `hash(public_key)`.
+    ///
+    /// The JavaScript server announcer discovers forwarding nodes with
+    /// `FIND_PEER` rather than the public `announce()` API's `LOOKUP`, and
+    /// commits to at most the three closest replies.
+    pub async fn announce_self(&self, key_pair: &KeyPair) -> Result<AnnounceResult, HyperDhtError> {
+        self.announce_from_query(
+            hash(&key_pair.public_key),
+            key_pair,
+            &[],
+            0,
+            FIND_PEER,
+            true,
+        )
+        .await
+    }
+
+    async fn announce_from_query(
+        &self,
+        target: [u8; 32],
+        key_pair: &KeyPair,
+        relay_addresses: &[Ipv4Peer],
+        bump: u64,
+        query_command: u64,
+        server_announce: bool,
+    ) -> Result<AnnounceResult, HyperDhtError> {
         let replies = self
             .dht
             .query(UserQueryParams {
                 target,
-                command: LOOKUP,
+                command: query_command,
                 value: None,
                 commit: false,
                 concurrency: None,
@@ -808,7 +845,13 @@ impl HyperDhtHandle {
         let mut accepted_relays: Vec<Ipv4Peer> = Vec::new();
         let mut accepted_relay_infos: Vec<RelayInfo> = Vec::new();
 
-        for reply in &replies {
+        let commit_replies = if server_announce {
+            &replies[..replies.len().min(3)]
+        } else {
+            replies.as_slice()
+        };
+
+        for reply in commit_replies {
             closest_nodes.push(reply.from.clone());
 
             let token = match &reply.token {
@@ -837,7 +880,7 @@ impl HyperDhtHandle {
                 peer: Some(peer),
                 refresh: None,
                 signature: Some(signature),
-                bump: options.bump,
+                bump,
             };
             let ann_bytes = encode_announce_to_bytes(&ann)?;
 
@@ -877,7 +920,7 @@ impl HyperDhtHandle {
         // — when parallel announces race on the shared Mutex — would corrupt
         // the relay list the topic-announce reads on a subsequent refresh.
         // See peer_discovery::do_refresh for the parallel-join order.
-        if target == hash(&key_pair.public_key) {
+        if server_announce || target == hash(&key_pair.public_key) {
             // HyperDHT Announcer.relayAddresses prepends our own reflexive
             // address when the DHT is openly reachable, then fills the list
             // with successful FE-holder nodes up to three entries.
@@ -2102,7 +2145,6 @@ impl HyperDhtHandle {
         // State carried between probe rounds.
         let mut cached_reply_token: Option<[u8; 32]> = None;
         let mut verified_remote_addr: Option<Ipv4Peer> = None;
-        let mut stable = false;
         let mut last_round: u64 = 0;
 
         for round in 0u64..=u64::from(HOLEPUNCH_MAX_PROBE_ROUNDS) {
@@ -2233,7 +2275,6 @@ impl HyperDhtHandle {
                 && puncher.nat.is_settled()
                 && reply_hp.firewall != FIREWALL_UNKNOWN
             {
-                stable = true;
                 tracing::info!(
                     target: "peeroxide::_events::holepunch::nat_settled",
                     round,
@@ -2249,7 +2290,7 @@ impl HyperDhtHandle {
         // still UNKNOWN or both sides are randomized. `auto_sample()` now
         // always settles its analyzer after its bounded sampling budget, so
         // these awaits cannot hang merely because too few DHT nodes replied.
-        stable = puncher
+        let mut stable = puncher
             .analyze_with_reopen(false, &pool, runtime, &self.dht)
             .await;
         if !stable {

@@ -113,8 +113,22 @@ async function main () {
       } else if (cmd === 'join_peer') {
         const publicKey = b4a.from(req.publicKey, 'hex')
         swarm.joinPeer(publicKey)
-        await swarm.flush()
+        // Hyperswarm 4.17.0 can leave flush() pending after an explicit
+        // connection is already open. Interop is asserted by the connection
+        // event and data path instead of that reference bookkeeping bug.
         process.stdout.write(JSON.stringify({ id, ok: true }) + '\n')
+
+      } else if (cmd === 'find_peer') {
+        const publicKey = b4a.from(req.publicKey, 'hex')
+        const query = serverDht.findPeer(publicKey)
+        const replies = []
+        for await (const reply of query) replies.push({
+          publicKey: b4a.toString(reply.peer.publicKey, 'hex'),
+          relays: reply.peer.relayAddresses.map((addr) => `${addr.host}:${addr.port}`),
+          from: `${reply.from.host}:${reply.from.port}`,
+          to: reply.to ? `${reply.to.host}:${reply.to.port}` : null
+        })
+        process.stdout.write(JSON.stringify({ id, ok: true, replies }) + '\n')
 
       } else if (cmd === 'leave') {
         const topic = b4a.from(req.topic, 'hex')

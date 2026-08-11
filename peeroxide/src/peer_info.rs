@@ -144,10 +144,6 @@ impl PeerInfo {
         true
     }
 
-    pub(crate) fn disconnected_elapsed(&self) -> Option<std::time::Duration> {
-        self.disconnected_at.map(|at| at.elapsed())
-    }
-
     /// Whether the most recent established connection was server-side.
     pub fn server(&self) -> bool {
         !self.client

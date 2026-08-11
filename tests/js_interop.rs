@@ -368,11 +368,17 @@ mod encryption_compat {
 
     #[cfg(feature = "tokio")]
     #[tokio::test]
-    async fn encryption_modes_match_js() -> Result<()> { run().await }
+    async fn encryption_modes_match_js() -> Result<()> {
+        run().await?;
+        Ok(())
+    }
 
     #[cfg(all(feature = "async-std", not(feature = "tokio")))]
     #[async_std::test]
-    async fn encryption_modes_match_js() -> Result<()> { run().await }
+    async fn encryption_modes_match_js() -> Result<()> {
+        run().await?;
+        Ok(())
+    }
 
     async fn run() -> Result<()> {
         init();

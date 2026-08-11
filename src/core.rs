@@ -10,13 +10,16 @@ use tracing::instrument;
 use crate::common::cache::CacheOptions;
 use crate::{
     bitfield::Bitfield,
-    common::{BitfieldUpdate, HypercoreError, NodeByteRange, StoreInfo, StoreInfoInstruction, ValuelessProof},
+    common::{BitfieldUpdate, HypercoreError, NodeByteRange, StoreInfo, ValuelessProof},
     crypto::{DefaultEncryption, Manifest, MultiSignature, PartialKeypair, PartialSignature, Verifier, generate_signing_key},
     data::BlockStore,
     oplog::{Header, MAX_OPLOG_ENTRIES_BYTE_SIZE, Oplog},
     storage::Storage,
-    tree::{MerkleTree, MerkleTreeChangeset, ReorgBatch},
+    tree::{MerkleTree, MerkleTreeChangeset},
 };
+
+#[cfg(feature = "replication")]
+use crate::{common::StoreInfoInstruction, tree::ReorgBatch};
 
 use crate::messages::{Proof, RequestBlock, RequestSeek, RequestUpgrade, WireData};
 
@@ -656,6 +659,7 @@ impl Hypercore {
         Ok(snapshot)
     }
 
+    #[cfg(feature = "shared-core")]
     pub(crate) async fn branch_copy(
         &mut self,
         #[cfg(not(target_arch = "wasm32"))] disk_dir: Option<&std::path::PathBuf>,
@@ -687,17 +691,19 @@ impl Hypercore {
         Self::new(storage, options).await
     }
 
+    #[cfg(feature = "shared-core")]
     pub(crate) fn encryption_configuration(&self) -> Option<([u8; 32], bool)> {
         self.encryption.as_ref().map(DefaultEncryption::configuration)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
     pub(crate) fn named_session_dir(&self, name: &str) -> Option<std::path::PathBuf> {
         let root = self.storage.disk_dir()?;
         let encoded: String = name.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
         Some(root.join("sessions").join(encoded))
     }
 
+    #[cfg(feature = "shared-core")]
     pub(crate) async fn truncate_branch(&mut self, length: u64) -> Result<AppendOutcome, HypercoreError> {
         self.ensure_open()?;
         if length > self.tree.length {
@@ -729,6 +735,7 @@ impl Hypercore {
         Ok(AppendOutcome { length: self.tree.length, byte_length: self.tree.byte_length })
     }
 
+    #[cfg(feature = "shared-core")]
     pub(crate) async fn append_session<A: AsRef<[u8]>, B: AsRef<[A]>>(
         &mut self,
         batch: B,
@@ -745,6 +752,7 @@ impl Hypercore {
         result
     }
 
+    #[cfg(feature = "shared-core")]
     pub(crate) async fn truncate_session(
         &mut self,
         length: u64,
@@ -975,6 +983,7 @@ impl Hypercore {
 
     /// First locally available block at or after `start`. Used by the replication
     /// scheduler to answer large wants without scanning absent blocks one by one.
+    #[cfg(feature = "replication")]
     pub(crate) fn next_available(&self, start: u64) -> Option<u64> {
         self.bitfield.index_of(true, start)
     }
@@ -982,6 +991,7 @@ impl Hypercore {
     /// Encode local availability exactly like `Bitfield.want()` in Hypercore JS.
     /// Starts are 32-bit aligned and responses are split at 2,097,152-bit
     /// segment boundaries.
+    #[cfg(feature = "replication")]
     pub(crate) fn availability_bitfields(&self, mut start: u64, mut length: u64) -> Vec<crate::messages::WireBitfield> {
         const BITS_PER_SEGMENT: u64 = 2_097_152;
         if start & 31 != 0 {
@@ -1281,6 +1291,7 @@ impl Hypercore {
         self.repair_mode
     }
 
+    #[cfg(feature = "replication")]
     pub(crate) async fn update_remote_contiguous_length(&mut self, length: u64) -> Result<bool, HypercoreError> {
         if length <= self.header.hints.remote_contiguous_length {
             return Ok(false);
@@ -1455,6 +1466,7 @@ impl Hypercore {
     /// This is Hypercore JS `MerkleTree.upgradeable(state, length)`: it deliberately
     /// checks root availability only. A sparse core must not advertise `canUpgrade`
     /// merely because its signed head is longer than the peer's.
+    #[cfg(feature = "replication")]
     pub(crate) async fn upgradeable(&mut self, length: u64) -> Result<bool, HypercoreError> {
         if length == 0 {
             return Ok(true);
@@ -3156,6 +3168,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "replication")]
     #[async_std::test]
     async fn availability_bitfields_match_js_segment_growth() -> Result<(), HypercoreError> {
         let storage = Storage::new_memory().await?;

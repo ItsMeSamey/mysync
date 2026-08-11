@@ -165,6 +165,7 @@ impl DynamicBitfield {
 
     /// Number of currently allocated 32-bit words in a JS-compatible segment.
     /// `None` means the segment does not exist and `Bitfield.want()` skips it.
+    #[cfg(feature = "replication")]
     #[inline]
     pub(crate) fn segment_word_length(&self, segment: u64) -> Option<usize> {
         self.segment_words.get(&segment).copied()
@@ -186,6 +187,7 @@ impl DynamicBitfield {
     }
 
     /// Return one 32-bit availability word. Missing sparse pages are zero.
+    #[cfg(feature = "replication")]
     #[inline]
     pub(crate) fn word(&self, word_index: u64) -> u32 {
         const WORDS_PER_PAGE: u64 = (DYNAMIC_BITFIELD_PAGE_SIZE / 32) as u64;

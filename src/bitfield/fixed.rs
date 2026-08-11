@@ -61,6 +61,7 @@ impl FixedBitfield {
         data.into()
     }
 
+    #[cfg(feature = "replication")]
     #[inline]
     pub(crate) fn word(&self, index: usize) -> u32 {
         self.bitfield[index]

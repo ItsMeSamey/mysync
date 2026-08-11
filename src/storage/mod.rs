@@ -344,7 +344,7 @@ impl Storage {
     }
 
     /// Clone the complete storage image to an independent disk directory.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
     pub(crate) async fn clone_disk(&mut self, dir: &PathBuf) -> Result<Self, HypercoreError> {
         std::fs::create_dir_all(dir)?;
         let mut target = Self::new_disk(dir, true).await?;
@@ -353,7 +353,7 @@ impl Storage {
     }
 
     /// Backing disk directory, when this storage was opened with `new_disk`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
     pub(crate) fn disk_dir(&self) -> Option<&PathBuf> { self.disk_dir.as_ref() }
 
     /// Rewrite persisted stores into compact sparse files and reopen them.

@@ -17,7 +17,9 @@ use crate::messages::{
     DataBlock, DataHash, DataSeek, DataUpgrade, Proof, RequestBlock, RequestSeek, RequestUpgrade,
 };
 
-use super::{MerkleTreeChangeset, ReorgBatch, ReorgWant};
+use super::MerkleTreeChangeset;
+#[cfg(feature = "replication")]
+use super::{ReorgBatch, ReorgWant};
 
 /// Merkle tree.
 /// See https://github.com/hypercore-protocol/hypercore/blob/master/lib/merkle-tree.js
@@ -830,6 +832,7 @@ impl MerkleTree {
     }
 
     /// Verify the signed head of a newer fork and initialize common-ancestor discovery.
+    #[cfg(feature = "replication")]
     pub(crate) fn verify_reorg(
         &self,
         proof: &Proof,
@@ -906,6 +909,7 @@ impl MerkleTree {
     }
 
     /// Refine a reorg batch with a hash proof requested from its current diff range.
+    #[cfg(feature = "replication")]
     pub(crate) fn update_reorg(
         &self,
         batch: &mut ReorgBatch,
@@ -944,6 +948,7 @@ impl MerkleTree {
         Ok(refined)
     }
 
+    #[cfg(feature = "replication")]
     fn refine_reorg_from_nodes(
         &self,
         batch: &mut ReorgBatch,

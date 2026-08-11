@@ -83,7 +83,10 @@ impl UdxAsyncStream {
         }
     }
 
-    pub(crate) fn take_close_receiver(&mut self) -> Option<oneshot::Receiver<()>> {
+    /// Take the receiver that resolves when the transport closes.
+    ///
+    /// Returns `None` if the receiver has already been taken.
+    pub fn take_close_receiver(&mut self) -> Option<oneshot::Receiver<()>> {
         self.close_rx.take()
     }
 

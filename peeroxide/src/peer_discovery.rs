@@ -103,7 +103,8 @@ async fn do_refresh(
         // FE-holder addresses here. A configured blind `relayThrough` node is
         // a different concept and must never be published as a topic relay.
         let topic_relays = dht.current_relay_addresses();
-        let opts = AnnounceOptions { clear, bump: 0 };
+        let mut opts = AnnounceOptions::default();
+        opts.clear = clear;
         match dht
             .announce_with_options(config.topic, key_pair, &topic_relays, opts)
             .await

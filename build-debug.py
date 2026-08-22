@@ -15,6 +15,7 @@ import re
 
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "centeral"
+TUI_APP_NAME = "centeral-tui"
 HAS_ANDROID_RUST = True
 ANDROID_PLATFORM = "37.1"
 ANDROID_BUILD_TOOLS = "36.0.0"
@@ -203,7 +204,7 @@ def build_android() -> Path:
     return artifact
 
 
-def build_desktop(os_name: str, arch: str) -> Path:
+def build_desktop(os_name: str, arch: str) -> list[Path]:
     target = rust_target(os_name, arch)
     ensure_rust_target(target)
     validate_cross_linker(os_name, arch)
@@ -215,7 +216,25 @@ def build_desktop(os_name: str, arch: str) -> Path:
         build_env[f"CARGO_TARGET_{arch.upper()}_UNKNOWN_LINUX_GNU_LINKER"] = f"{arch}-linux-gnu-gcc"
     run(["cargo", "build", "--target", target], env=build_env)
     suffix = ".exe" if os_name == "windows" else ""
-    return ROOT / "target" / target / "debug" / f"{APP_NAME}{suffix}"
+    output = ROOT / "target" / target / "debug"
+    return [output / f"{APP_NAME}{suffix}", output / f"{TUI_APP_NAME}{suffix}"]
+
+
+def install_native_linux_debug(artifacts: list[Path], target: str, arch: str) -> list[Path]:
+    host_arch = "aarch64" if platform.machine() in {"aarch64", "arm64"} else "x86_64"
+    if target != "linux" or platform.system() != "Linux" or arch != host_arch:
+        return []
+    destination = Path.home() / ".local" / "bin"
+    destination.mkdir(parents=True, exist_ok=True)
+    installed = []
+    for artifact in artifacts:
+        output = destination / f"{artifact.name}-debug"
+        temporary = destination / f".{output.name}.{os.getpid()}.tmp"
+        shutil.copy2(artifact, temporary)
+        temporary.chmod(temporary.stat().st_mode | 0o111)
+        os.replace(temporary, output)
+        installed.append(output)
+    return installed
 
 
 def main() -> None:
@@ -230,10 +249,18 @@ def main() -> None:
     args = parser.parse_args()
     global BUILD_ARCH
     BUILD_ARCH = args.arch
-    artifact = build_android() if args.target == "android" else build_desktop(args.target, args.arch)
-    if not artifact.exists():
-        fail(f"build completed but artifact was not found at {artifact}")
-    print(f"\nBuilt: {artifact}")
+    artifacts = [build_android()] if args.target == "android" else build_desktop(args.target, args.arch)
+    for artifact in artifacts:
+        if not artifact.exists():
+            fail(f"build completed but artifact was not found at {artifact}")
+    installed = install_native_linux_debug(artifacts, args.target, args.arch)
+    print("\nBuilt:")
+    for artifact in artifacts:
+        print(f"  {artifact}")
+    if installed:
+        print("Installed:")
+        for artifact in installed:
+            print(f"  {artifact}")
 
 
 if __name__ == "__main__":

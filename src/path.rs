@@ -27,20 +27,18 @@ struct ParsedPath<'a> {
 }
 
 fn parse(input: &str) -> ParsedPath<'_> {
-    let mut names: Vec<&str> = input.split(|c| c == '/' || c == '\\').collect();
-    let mut absolute = false;
-
-    if names.len() > 1 && names[0].ends_with(':') {
-        absolute = true;
+    let mut names: Vec<&str> = input.split(['/', '\\']).collect();
+    let absolute = if names.len() > 1 && names[0].ends_with(':') {
         if names[0].len() == 2 || names[0] == "file:" {
             names = names.into_iter().skip(1).collect();
         } else {
             // Mirrors unix-path-resolve's handling of other URI schemes.
             names = names.into_iter().skip(3).collect();
         }
+        true
     } else {
-        absolute = input.starts_with('/') || input.starts_with('\\');
-    }
+        input.starts_with('/') || input.starts_with('\\')
+    };
 
     ParsedPath { absolute, names }
 }
@@ -100,8 +98,14 @@ mod tests {
         assert!(normalize("../../a", false).is_err());
         assert!(normalize("/", false).is_err());
         assert_eq!(normalize("/", true).unwrap(), "");
-        assert_eq!(normalize(r"C:\examples\a.txt", false).unwrap(), "/examples/a.txt");
-        assert_eq!(normalize(r"\examples\a.txt", false).unwrap(), "/examples/a.txt");
+        assert_eq!(
+            normalize(r"C:\examples\a.txt", false).unwrap(),
+            "/examples/a.txt"
+        );
+        assert_eq!(
+            normalize(r"\examples\a.txt", false).unwrap(),
+            "/examples/a.txt"
+        );
         assert_eq!(normalize("a\0b", false).unwrap(), "/a\0b");
         assert_eq!(normalize("file:///tmp/a", false).unwrap(), "/tmp/a");
         assert_eq!(normalize("https://example.com/a", false).unwrap(), "/a");

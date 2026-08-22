@@ -14,6 +14,8 @@ pub enum Error {
     InvalidBlockMap(String),
     #[error("drive storage already contains incompatible data: {0}")]
     Incompatible(PathBuf),
+    #[error("replication error: {0}")]
+    Replication(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Hypercore error: {0}")]

@@ -6,12 +6,15 @@ description = "Rust implementation of the Hyperdrive filesystem data model"
 license = "Apache-2.0"
 repository = "https://github.com/SmallThingz/hyperdrive"
 
+[features]
+js_interop_tests = []
+
 [dependencies]
 blake2 = "0.10"
 futures-lite = "2"
-hyperbee = { git = "https://github.com/cowlicks/hyperbee", rev = "82809168f3ff0cfcf0be0f1c0c4ab8b1b6b16dbf", default-features = false }
-hypercore = { version = "0.14", default-features = false, features = ["tokio", "sparse", "replication"] }
-prost = "0.12.1"
+hyperbee = { path = "../hyperbee", default-features = false }
+hypercore = { path = "../hypercore", default-features = false, features = ["tokio", "sparse", "replication", "shared-core", "corestore"] }
+peeroxide = { path = "../peeroxide/peeroxide" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"

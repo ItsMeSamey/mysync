@@ -11,7 +11,7 @@ mod error;
 mod path;
 mod types;
 
-pub use crypto::discovery_key;
+pub use crypto::{content_manifest, discovery_key};
 pub use error::{Error, Result};
 pub use types::{BlobId, Entry, FileValue, ListOptions, PutOptions};
 
@@ -19,10 +19,11 @@ use futures_lite::StreamExt;
 use hyperbee::prefixed::PrefixedConfig;
 use hyperbee::traverse::TraverseConfig;
 use hyperbee::{Hyperbee, Metadata};
-use hypercore::{Hypercore, HypercoreBuilder, Storage};
-use prost::Message;
+use hypercore::replication::protomux::Frame;
+use hypercore::replication::{ReadOptions, SharedCore};
+use hypercore::{CorestoreHandle, Hypercore, HypercoreBuilder, Manifest, Storage};
+use peeroxide::SwarmConnection;
 use std::path::{Path, PathBuf};
-use tokio::sync::Mutex;
 
 pub const BLOB_BLOCK_SIZE: usize = 64 * 1024;
 const FILES_PREFIX: &[u8] = b"files";
@@ -30,7 +31,8 @@ const FILES_PREFIX: &[u8] = b"files";
 /// A writable Hyperdrive backed by a metadata Hyperbee and content Hypercore.
 pub struct Hyperdrive {
     db: Hyperbee,
-    content: Mutex<Hypercore>,
+    metadata: SharedCore,
+    content: SharedCore,
     key: [u8; 32],
     content_key: [u8; 32],
     base_path: Option<PathBuf>,
@@ -42,60 +44,122 @@ impl Hyperdrive {
         path::normalize(name, false)
     }
 
-    /// Create or reopen a drive using the legacy/compat Hypercore layout supported
-    /// by the current Rust Hypercore dependency. This is not the default core
-    /// identity used by JavaScript Hyperdrive 13.3.3 / Corestore 7.
+    /// Create or reopen a modern, manifest-keyed Hyperdrive.
     pub async fn create(path: impl AsRef<Path>) -> Result<Self> {
         let base = path.as_ref().to_path_buf();
         tokio::fs::create_dir_all(&base).await?;
         let content_path = base.join("content");
         let db_path = base.join("db");
 
-        let content = open_core(&content_path).await?;
-        let content_key = content.key_pair().public.to_bytes();
-        let mut metadata_core = open_core(&db_path).await?;
-        let key = metadata_core.key_pair().public.to_bytes();
-        validate_compat_content_feed(&mut metadata_core, &content_key, &base).await?;
-        let db = Hyperbee::from_hypercore(metadata_core)?;
-        if db.version().await == 0 {
+        let metadata_core = open_core(&db_path).await?;
+        let is_new = metadata_core.info().length == 0;
+        let key = *metadata_core.key();
+        let manifest = metadata_core
+            .manifest()
+            .cloned()
+            .ok_or_else(|| Error::Incompatible(base.clone()))?;
+        let key_pair = metadata_core.key_pair().cloned();
+        let blobs_manifest =
+            content_manifest(&manifest, &key).ok_or_else(|| Error::Incompatible(base.clone()))?;
+        let content_core = open_manifest_core(&content_path, blobs_manifest, key_pair).await?;
+        let content_key = *content_core.key();
+        let metadata = SharedCore::from_hypercore(metadata_core);
+        let content = SharedCore::from_hypercore(content_core);
+        let db = Hyperbee::from_hypercore(metadata.clone())?;
+        if is_new {
             db.create_header(Some(Metadata {
-                content_feed: Some(content_key.to_vec()),
+                content_feed: None,
                 user_data: None,
             }))
             .await?;
         }
         Ok(Self {
             db,
-            content: Mutex::new(content),
+            metadata,
+            content,
             key,
             content_key,
             base_path: Some(base),
         })
     }
 
-    /// Create an in-memory drive using the same legacy/compat core layout as
-    /// [`Self::create`].
+    /// Create an in-memory modern, manifest-keyed drive.
     pub async fn memory() -> Result<Self> {
-        let content = HypercoreBuilder::new(Storage::new_memory().await?)
-            .build()
-            .await?;
-        let content_key = content.key_pair().public.to_bytes();
         let metadata_core = HypercoreBuilder::new(Storage::new_memory().await?)
             .build()
             .await?;
-        let key = metadata_core.key_pair().public.to_bytes();
-        let db = Hyperbee::from_hypercore(metadata_core)?;
+        let key = *metadata_core.key();
+        let manifest = metadata_core
+            .manifest()
+            .cloned()
+            .expect("new modern core has a manifest");
+        let key_pair = metadata_core.key_pair().cloned();
+        let blobs_manifest =
+            content_manifest(&manifest, &key).expect("v1 manifest has content manifest");
+        let content_core = HypercoreBuilder::new(Storage::new_memory().await?)
+            .manifest(blobs_manifest)
+            .key_pair(key_pair.expect("new writable core has a key pair"))
+            .build()
+            .await?;
+        let content_key = *content_core.key();
+        let metadata = SharedCore::from_hypercore(metadata_core);
+        let content = SharedCore::from_hypercore(content_core);
+        let db = Hyperbee::from_hypercore(metadata.clone())?;
         db.create_header(Some(Metadata {
-            content_feed: Some(content_key.to_vec()),
+            content_feed: None,
             user_data: None,
         }))
         .await?;
         Ok(Self {
             db,
-            content: Mutex::new(content),
+            metadata,
+            content,
             key,
             content_key,
             base_path: None,
+        })
+    }
+
+    /// Open a JavaScript Corestore-backed Hyperdrive by its metadata key.
+    ///
+    /// The Corestore must not be open concurrently in another process. Both
+    /// cores are resolved from their Hypercore discovery keys and use the same
+    /// RocksDB schema as `corestore@7` / `hypercore-storage@3`.
+    pub async fn open_corestore(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+        let base = path.as_ref().to_path_buf();
+        let store = CorestoreHandle::open(&base)?;
+        let metadata_storage = Storage::new_corestore(&store, Some(discovery_key(&key))).await?;
+        let metadata_core = HypercoreBuilder::new(metadata_storage)
+            .key(key)
+            .build()
+            .await?;
+        let manifest = metadata_core
+            .manifest()
+            .cloned()
+            .ok_or_else(|| Error::Incompatible(base.clone()))?;
+        let key_pair = metadata_core.key_pair().cloned();
+        let blobs_manifest =
+            content_manifest(&manifest, &key).ok_or_else(|| Error::Incompatible(base.clone()))?;
+        let content_key = hypercore::hypercore_key(&blobs_manifest, false)?;
+        let content_storage =
+            Storage::new_corestore(&store, Some(discovery_key(&content_key))).await?;
+        let mut builder = HypercoreBuilder::new(content_storage)
+            .key(content_key)
+            .manifest(blobs_manifest);
+        if let Some(key_pair) = key_pair {
+            builder = builder.key_pair(key_pair);
+        }
+        let content_core = builder.build().await?;
+        let metadata = SharedCore::from_hypercore(metadata_core);
+        let content = SharedCore::from_hypercore(content_core);
+        let db = Hyperbee::from_hypercore(metadata.clone())?;
+        Ok(Self {
+            db,
+            metadata,
+            content,
+            key,
+            content_key,
+            base_path: Some(base),
         })
     }
 
@@ -105,6 +169,103 @@ impl Hyperdrive {
 
     pub fn content_key(&self) -> [u8; 32] {
         self.content_key
+    }
+
+    /// The metadata Hypercore used by Hyperbee and replication.
+    pub fn metadata_core(&self) -> &SharedCore {
+        &self.metadata
+    }
+
+    /// The Hyperblobs content Hypercore used by replication.
+    pub fn content_core(&self) -> &SharedCore {
+        &self.content
+    }
+
+    /// Replicate both Hyperdrive cores over one Peeroxide/Hyperswarm connection.
+    pub async fn replicate(
+        &self,
+        mut connection: SwarmConnection,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        let handshake_hash = *connection.peer.stream.handshake_hash();
+        let (metadata, metadata_open) = self
+            .metadata
+            .create_protocol_channel(1, connection.is_initiator, handshake_hash)
+            .await?;
+        let (content, content_open) = self
+            .content
+            .create_protocol_channel(2, connection.is_initiator, handshake_hash)
+            .await?;
+        connection
+            .peer
+            .stream
+            .write(&metadata_open)
+            .await
+            .map_err(|error| Error::Replication(error.to_string()))?;
+        connection
+            .peer
+            .stream
+            .write(&content_open)
+            .await
+            .map_err(|error| Error::Replication(error.to_string()))?;
+
+        let metadata_key = self.discovery_key();
+        let content_key = discovery_key(&self.content_key);
+        Ok(tokio::spawn(async move {
+            loop {
+                for packet in metadata.drain()? {
+                    connection
+                        .peer
+                        .stream
+                        .write(&packet)
+                        .await
+                        .map_err(|error| Error::Replication(error.to_string()))?;
+                }
+                for packet in content.drain()? {
+                    connection
+                        .peer
+                        .stream
+                        .write(&packet)
+                        .await
+                        .map_err(|error| Error::Replication(error.to_string()))?;
+                }
+
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(20),
+                    connection.peer.stream.read(),
+                )
+                .await
+                {
+                    Ok(Ok(Some(packet))) => {
+                        let frames = Frame::decode(&packet)
+                            .map_err(|error| Error::Replication(error.to_string()))?;
+                        let metadata_packet = frames.iter().any(|frame| match frame {
+                            Frame::Open { id, .. } => {
+                                id.as_deref() == Some(metadata_key.as_slice())
+                            }
+                            Frame::Message { channel_id, .. }
+                            | Frame::Reject { channel_id }
+                            | Frame::Close { channel_id } => *channel_id == metadata.channel_id(),
+                        });
+                        let content_packet = frames.iter().any(|frame| match frame {
+                            Frame::Open { id, .. } => id.as_deref() == Some(content_key.as_slice()),
+                            Frame::Message { channel_id, .. }
+                            | Frame::Reject { channel_id }
+                            | Frame::Close { channel_id } => *channel_id == content.channel_id(),
+                        });
+                        if metadata_packet {
+                            metadata.receive(&packet).await?;
+                        }
+                        if content_packet {
+                            content.receive(&packet).await?;
+                        }
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(error)) => return Err(Error::Replication(error.to_string())),
+                    Err(_) => {}
+                }
+            }
+            Ok(())
+        }))
     }
 
     pub fn discovery_key(&self) -> [u8; 32] {
@@ -253,15 +414,14 @@ impl Hyperdrive {
         let Some(blob) = entry.value.blob else {
             return Ok(false);
         };
-        let mut content = self.content.lock().await;
-        if blob.is_block_map() {
-            if let Some(map) = read_block_map_optional(&mut content, &blob).await? {
-                for block in map {
-                    content.clear(block.index, block.index + 1).await?;
-                }
+        if blob.is_block_map()
+            && let Some(map) = read_block_map_optional(&self.content, &blob).await?
+        {
+            for block in map {
+                self.content.clear(block.index, block.index + 1).await?;
             }
         }
-        content
+        self.content
             .clear(blob.block_offset, blob.block_offset + blob.block_length)
             .await?;
         Ok(true)
@@ -279,6 +439,9 @@ impl Hyperdrive {
     /// Return the content-core length required by the current metadata tree.
     pub async fn get_blobs_length(&self) -> Result<u64> {
         let mut length = 0;
+        if self.db.version().await <= 1 {
+            return Ok(0);
+        }
         // JS scans the root Hyperbee, not only the `files` sub-database. Values
         // without a `blob` property are ignored.
         let mut stream = self.db.traverse(TraverseConfig::default()).await?;
@@ -286,7 +449,9 @@ impl Hyperdrive {
             let item = item?;
             let Some(value) = item.value else { continue };
             let value: serde_json::Value = serde_json::from_slice(&value)?;
-            let Some(blob) = value.get("blob") else { continue };
+            let Some(blob) = value.get("blob") else {
+                continue;
+            };
             if blob.is_null() {
                 continue;
             }
@@ -297,26 +462,25 @@ impl Hyperdrive {
     }
 
     async fn put_blob(&self, bytes: &[u8]) -> Result<BlobId> {
-        let mut content = self.content.lock().await;
-        let info = content.info();
+        let info = self.content.info().await?;
         let id = BlobId {
             block_offset: info.length,
             block_length: bytes.chunks(BLOB_BLOCK_SIZE).len() as u64,
-            byte_offset: info.byte_length,
+            byte_offset: u64::try_from(info.byte_length)
+                .map_err(|_| Error::InvalidBlockMap("negative content byte length".into()))?,
             byte_length: bytes.len() as u64,
             block_map: None,
         };
         if !bytes.is_empty() {
             let blocks: Vec<&[u8]> = bytes.chunks(BLOB_BLOCK_SIZE).collect();
-            content.append_batch(&blocks).await?;
+            self.content.append_batch(&blocks).await?;
         }
         Ok(id)
     }
 
     async fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>> {
-        let mut content = self.content.lock().await;
         if id.is_block_map() {
-            let map = read_block_map_optional(&mut content, id)
+            let map = read_block_map_optional(&self.content, id)
                 .await?
                 .ok_or(Error::BlockNotAvailable)?;
             let capacity = map
@@ -326,15 +490,19 @@ impl Hyperdrive {
                         .ok()
                         .and_then(|len| total.checked_add(len))
                 })
-                .ok_or_else(|| Error::InvalidBlockMap("logical blob length overflows usize".into()))?;
+                .ok_or_else(|| {
+                    Error::InvalidBlockMap("logical blob length overflows usize".into())
+                })?;
             let mut output = Vec::with_capacity(capacity);
             for mapped in map {
-                let block = content
-                    .get(mapped.index)
+                let block = self
+                    .content
+                    .get_with_options(mapped.index, nowait())
                     .await?
                     .ok_or(Error::BlockNotAvailable)?;
-                let length = usize::try_from(mapped.byte_length)
-                    .map_err(|_| Error::InvalidBlockMap("block byteLength overflows usize".into()))?;
+                let length = usize::try_from(mapped.byte_length).map_err(|_| {
+                    Error::InvalidBlockMap("block byteLength overflows usize".into())
+                })?;
                 if block.len() < length {
                     return Err(Error::InvalidBlockMap(
                         "mapped block is shorter than its byteLength".into(),
@@ -348,7 +516,11 @@ impl Hyperdrive {
         let capacity = usize::try_from(id.byte_length).unwrap_or(usize::MAX);
         let mut output = Vec::with_capacity(capacity.min(BLOB_BLOCK_SIZE.saturating_mul(16)));
         for index in id.block_offset..id.block_offset + id.block_length {
-            let block = content.get(index).await?.ok_or(Error::BlockNotAvailable)?;
+            let block = self
+                .content
+                .get_with_options(index, nowait())
+                .await?
+                .ok_or(Error::BlockNotAvailable)?;
             output.extend_from_slice(&block);
         }
         output.truncate(
@@ -392,49 +564,6 @@ impl Hyperdrive {
     fn files(&self) -> hyperbee::prefixed::Prefixed {
         self.db.sub(FILES_PREFIX, PrefixedConfig::default())
     }
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct CompatHyperbeeHeader {
-    #[prost(string, tag = "1")]
-    protocol: String,
-    #[prost(message, optional, tag = "2")]
-    metadata: Option<CompatHyperbeeMetadata>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct CompatHyperbeeMetadata {
-    #[prost(bytes = "vec", optional, tag = "1")]
-    content_feed: Option<Vec<u8>>,
-    #[prost(bytes = "vec", optional, tag = "2")]
-    user_data: Option<Vec<u8>>,
-}
-
-async fn validate_compat_content_feed(
-    metadata_core: &mut Hypercore,
-    content_key: &[u8; 32],
-    base: &Path,
-) -> Result<()> {
-    if metadata_core.info().length == 0 {
-        return Ok(());
-    }
-
-    let block = metadata_core
-        .get(0)
-        .await?
-        .ok_or_else(|| Error::Incompatible(base.to_path_buf()))?;
-    let header = CompatHyperbeeHeader::decode(block.as_slice())
-        .map_err(|_| Error::Incompatible(base.to_path_buf()))?;
-    let content_feed = header
-        .metadata
-        .and_then(|metadata| metadata.content_feed)
-        .ok_or_else(|| Error::Incompatible(base.to_path_buf()))?;
-
-    if header.protocol != "hyperbee" || content_feed.get(..32) != Some(&content_key[..]) {
-        return Err(Error::Incompatible(base.to_path_buf()));
-    }
-
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -481,7 +610,7 @@ fn shallow_items(folder: &str, entries: Vec<Entry>) -> Result<Vec<(String, Entry
 }
 
 async fn read_block_map_optional(
-    content: &mut Hypercore,
+    content: &SharedCore,
     id: &BlobId,
 ) -> Result<Option<Vec<BlockMapEntry>>> {
     if id.block_length > 64 {
@@ -490,7 +619,7 @@ async fn read_block_map_optional(
 
     let mut entries = Vec::new();
     for index in id.block_offset..id.block_offset + id.block_length {
-        let Some(buffer) = content.get(index).await? else {
+        let Some(buffer) = content.get_with_options(index, nowait()).await? else {
             return Ok(None);
         };
         let mut cursor = 0usize;
@@ -502,7 +631,9 @@ async fn read_block_map_optional(
         }
         let count = decode_compact_uint(&buffer, &mut cursor)?;
         if count > 0x10_0000 {
-            return Err(Error::InvalidBlockMap("block map array is too large".into()));
+            return Err(Error::InvalidBlockMap(
+                "block map array is too large".into(),
+            ));
         }
         for _ in 0..count {
             entries.push(BlockMapEntry {
@@ -512,6 +643,13 @@ async fn read_block_map_optional(
         }
     }
     Ok(Some(entries))
+}
+
+fn nowait() -> ReadOptions {
+    ReadOptions {
+        wait: Some(false),
+        ..ReadOptions::default()
+    }
 }
 
 fn decode_compact_uint(buffer: &[u8], cursor: &mut usize) -> Result<u64> {
@@ -546,6 +684,20 @@ async fn open_core(path: &Path) -> Result<Hypercore> {
     tokio::fs::create_dir_all(path).await?;
     let storage = Storage::new_disk(&path.to_path_buf(), false).await?;
     Ok(HypercoreBuilder::new(storage).build().await?)
+}
+
+async fn open_manifest_core(
+    path: &Path,
+    manifest: Manifest,
+    key_pair: Option<hypercore::PartialKeypair>,
+) -> Result<Hypercore> {
+    tokio::fs::create_dir_all(path).await?;
+    let storage = Storage::new_disk(&path.to_path_buf(), false).await?;
+    let mut builder = HypercoreBuilder::new(storage).manifest(manifest);
+    if let Some(key_pair) = key_pair {
+        builder = builder.key_pair(key_pair);
+    }
+    Ok(builder.build().await?)
 }
 
 #[cfg(test)]
@@ -683,7 +835,6 @@ mod tests {
         assert_eq!(drive.get("/absolute").await.unwrap(), None);
     }
 
-
     #[tokio::test]
     async fn follow_revalidates_root_like_javascript() {
         let drive = Hyperdrive::memory().await.unwrap();
@@ -701,7 +852,7 @@ mod tests {
             drive.put("/", b"orphan", PutOptions::default()).await,
             Err(Error::InvalidPath(_))
         ));
-        assert_eq!(drive.content.lock().await.info().length, 1);
+        assert_eq!(drive.content.info().await.unwrap().length, 1);
     }
 
     #[test]
@@ -779,8 +930,14 @@ mod tests {
     #[tokio::test]
     async fn shallow_listing_matches_javascript_prefix_bump_collision() {
         let drive = Hyperdrive::memory().await.unwrap();
-        drive.put("/a/x", b"nested", PutOptions::default()).await.unwrap();
-        drive.put("/a0", b"sibling", PutOptions::default()).await.unwrap();
+        drive
+            .put("/a/x", b"nested", PutOptions::default())
+            .await
+            .unwrap();
+        drive
+            .put("/a0", b"sibling", PutOptions::default())
+            .await
+            .unwrap();
 
         assert_eq!(drive.readdir("/").await.unwrap(), ["a"]);
         assert_eq!(
@@ -806,7 +963,14 @@ mod tests {
             .put("/dir/nested/b", b"b", PutOptions::default())
             .await
             .unwrap();
-        assert_eq!(drive.list("/dir", ListOptions::default()).await.unwrap().len(), 2);
+        assert_eq!(
+            drive
+                .list("/dir", ListOptions::default())
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -831,7 +995,12 @@ mod tests {
             Err(Error::SymlinkLoop)
         ));
         assert_eq!(
-            drive.entry("/file.15.txt", true).await.unwrap().unwrap().key,
+            drive
+                .entry("/file.15.txt", true)
+                .await
+                .unwrap()
+                .unwrap()
+                .key,
             "/file.0.txt"
         );
     }
@@ -856,11 +1025,10 @@ mod tests {
     async fn reads_and_clears_javascript_hyperblobs_block_maps() {
         let drive = Hyperdrive::memory().await.unwrap();
         {
-            let mut content = drive.content.lock().await;
-            content.append(b"hello").await.unwrap();
-            content.append(b"world").await.unwrap();
+            drive.content.append(b"hello").await.unwrap();
+            drive.content.append(b"world").await.unwrap();
             // block-map v0, two entries: (block 0, 5 bytes), (block 1, 5 bytes)
-            content.append(&[0, 2, 0, 5, 1, 5]).await.unwrap();
+            drive.content.append(&[0, 2, 0, 5, 1, 5]).await.unwrap();
         }
         drive
             .put_entry(
@@ -881,7 +1049,10 @@ mod tests {
             .unwrap();
         assert_eq!(drive.get("/dedup").await.unwrap().unwrap(), b"helloworld");
         assert!(drive.clear("/dedup").await.unwrap());
-        assert!(matches!(drive.get("/dedup").await, Err(Error::BlockNotAvailable)));
+        assert!(matches!(
+            drive.get("/dedup").await,
+            Err(Error::BlockNotAvailable)
+        ));
     }
 
     #[tokio::test]
@@ -943,18 +1114,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disk_reopen_rejects_a_replaced_content_core() {
+    async fn disk_reopen_recreates_the_deterministic_content_core() {
         let temp = tempfile::tempdir().unwrap();
+        let content_key;
         {
             let drive = Hyperdrive::create(temp.path()).await.unwrap();
-            drive.put("/persisted", b"yes", PutOptions::default()).await.unwrap();
+            drive
+                .put("/persisted", b"yes", PutOptions::default())
+                .await
+                .unwrap();
+            content_key = drive.content_key();
         }
         tokio::fs::remove_dir_all(temp.path().join("content"))
             .await
             .unwrap();
+        let drive = Hyperdrive::create(temp.path()).await.unwrap();
+        assert_eq!(drive.content_key(), content_key);
         assert!(matches!(
-            Hyperdrive::create(temp.path()).await,
-            Err(Error::Incompatible(_))
+            drive.get("/persisted").await,
+            Err(Error::BlockNotAvailable)
         ));
     }
 

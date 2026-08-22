@@ -1,8 +1,12 @@
 # hyperdrive-rs
 
-Rust implementation of the Hyperdrive filesystem **data model**, compared against the uploaded JavaScript `hyperdrive` **13.3.3** source.
+Rust implementation of Hyperdrive, wire- and storage-compatible with JavaScript
+`hyperdrive` **13.3.3**.
 
-This crate now matches the JS-side Hyperdrive/Hyperblobs representation for the implemented filesystem operations: `files\0` Hyperbee keys, JSON entry shape and property names/order, 64 KiB Hyperblobs blocks and IDs, block-map reads/clears, path normalization, symlink resolution/limit behavior, list/readdir ordering, and discovery-key derivation.
+It uses the sibling Rust `hypercore`, `hyperbee`, and `peeroxide` crates. New
+drives use Hypercore 11 manifest-keyed identities, derive the blobs manifest in
+the same way as JavaScript, reuse the metadata signer, and replicate both cores
+over one Hyperswarm connection.
 
 ```rust
 use hyperdrive_rs::{Hyperdrive, ListOptions, PutOptions};
@@ -18,10 +22,28 @@ assert_eq!(files[0].key, "/hello.txt");
 # }
 ```
 
-## Important compatibility boundary
+To open a drive stored by JavaScript Corestore 7 directly:
 
-The current dependency stack uses Rust `hypercore 0.14` and `hypercore-protocol 0.6.x`, which implement the Hypercore 10/legacy single-signer identity and protocol. JavaScript Hyperdrive 13.3.3 with Corestore 7 creates **non-compat Hypercore v11 manifest-keyed cores by default** and deterministically derives the blobs-core manifest/key from the metadata core.
+```rust
+# use hyperdrive_rs::Hyperdrive;
+# async fn example(path: &std::path::Path, key: [u8; 32]) -> hyperdrive_rs::Result<()> {
+let drive = Hyperdrive::open_corestore(path, key).await?;
+# Ok(())
+# }
+```
 
-Therefore `Hyperdrive::create` and `Hyperdrive::memory` currently create the legacy `contentFeed` layout. They are not yet able to create/open/replicate the default non-compat cores produced by JS Hyperdrive 13.3.3. This is a dependency-layer incompatibility, not a filesystem-encoding workaround.
+Do not open the same Corestore concurrently from JavaScript and Rust; Corestore
+uses an exclusive database lock.
 
-See [`COMPATIBILITY.md`](COMPATIBILITY.md) for the completed fixes, verified semantics, remaining API gaps, and the exact dependency work required for full two-way JS 13.3.3 interoperability.
+## Verification
+
+```bash
+cargo test
+HYPERDRIVE_JS_DIR=/path/to/hyperdrive-13.3.3 \
+  cargo test --features js_interop_tests --test js_interop
+```
+
+The cross-language test creates and writes a drive in JavaScript, opens and
+mutates the same Corestore in Rust, then reopens and verifies the Rust mutation
+in JavaScript. See [`COMPATIBILITY.md`](COMPATIBILITY.md) for the exact covered
+surface and remaining convenience-API gaps.

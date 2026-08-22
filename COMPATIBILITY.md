@@ -41,6 +41,15 @@ same-directory sequence:
 Both metadata and content `SharedCore`s are exposed and
 `Hyperdrive::replicate` multiplexes them over one Peeroxide connection.
 
+The live-wire suite also connects Rust directly to the JavaScript reference
+over TCP, Noise SecretStream, and Protomux. It exercises upload and download in
+both directions, including key-only remote bootstrap: Rust first downloads the
+metadata manifest and Hyperbee, derives the JavaScript blobs manifest and key,
+then opens the second Hypercore channel. The fixture covers empty and
+multi-block files, 13 boundary payload sizes, executable bits, nested/spaced
+and Unicode paths, JSON metadata, overwrites, tombstones, and absolute and
+relative symlinks.
+
 ## Filesystem encoding covered
 
 - `files\0` SubEncoder key prefix and UTF-8 paths;
@@ -75,4 +84,11 @@ Hyperdrive 13.3.3 checkout:
 ```bash
 HYPERDRIVE_JS_DIR=/path/to/hyperdrive-13.3.3 \
   cargo test --features js_interop_tests --test js_interop
+```
+
+Run the real encrypted live-wire suite:
+
+```bash
+HYPERDRIVE_JS_DIR=/path/to/hyperdrive-13.3.3 \
+  cargo test --features js_interop_tests --test wire_interop
 ```

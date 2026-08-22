@@ -163,6 +163,38 @@ impl Hyperdrive {
         })
     }
 
+    /// Assemble a drive from already-open metadata and content cores.
+    ///
+    /// This is useful for remote bootstrap: replicate the metadata core by key,
+    /// derive and open the content core after its manifest arrives, then attach
+    /// both cores here. The content identity is checked before the drive is
+    /// exposed.
+    pub async fn from_cores(metadata: SharedCore, content: SharedCore) -> Result<Self> {
+        let key = metadata.key().await?;
+        let manifest = metadata
+            .manifest()
+            .await?
+            .ok_or_else(|| Error::Replication("metadata manifest is not available".into()))?;
+        let blobs_manifest = content_manifest(&manifest, &key)
+            .ok_or_else(|| Error::Replication("metadata core is compat/legacy".into()))?;
+        let expected_content_key = hypercore::hypercore_key(&blobs_manifest, false)?;
+        let content_key = content.key().await?;
+        if content_key != expected_content_key {
+            return Err(Error::Replication(
+                "content core does not match the metadata manifest".into(),
+            ));
+        }
+        let db = Hyperbee::from_hypercore(metadata.clone())?;
+        Ok(Self {
+            db,
+            metadata,
+            content,
+            key,
+            content_key,
+            base_path: None,
+        })
+    }
+
     pub fn key(&self) -> [u8; 32] {
         self.key
     }
@@ -1153,6 +1185,40 @@ mod tests {
         assert_eq!(drive.key(), key);
         assert_eq!(drive.content_key(), content_key);
         assert_eq!(drive.get("/persisted").await.unwrap().unwrap(), b"yes");
+    }
+
+    #[tokio::test]
+    async fn from_cores_accepts_the_exact_derived_content_identity() {
+        let original = Hyperdrive::memory().await.unwrap();
+        original
+            .put("/assembled", b"yes", PutOptions::default())
+            .await
+            .unwrap();
+        let assembled = Hyperdrive::from_cores(
+            original.metadata_core().clone(),
+            original.content_core().clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(assembled.key(), original.key());
+        assert_eq!(assembled.content_key(), original.content_key());
+        assert_eq!(assembled.get("/assembled").await.unwrap().unwrap(), b"yes");
+    }
+
+    #[tokio::test]
+    async fn from_cores_rejects_an_unrelated_content_identity() {
+        let metadata_drive = Hyperdrive::memory().await.unwrap();
+        let unrelated_drive = Hyperdrive::memory().await.unwrap();
+        let result = Hyperdrive::from_cores(
+            metadata_drive.metadata_core().clone(),
+            unrelated_drive.content_core().clone(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(Error::Replication(message))
+                if message == "content core does not match the metadata manifest"
+        ));
     }
 
     #[test]

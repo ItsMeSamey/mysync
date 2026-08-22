@@ -13,6 +13,7 @@ mod blocks;
 mod changes;
 mod del;
 mod error;
+mod extension;
 #[cfg(feature = "ffi")]
 pub mod ffi;
 mod hb;

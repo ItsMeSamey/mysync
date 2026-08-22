@@ -134,8 +134,6 @@ impl Batch {
     pub async fn flush(&self) -> Result<(), HyperbeeError> {
         self.ensure_open()?;
         self.atom.flush().await?;
-        self.closed.store(true, Ordering::Release);
-        self.core.close().await?;
         Ok(())
     }
 
@@ -513,6 +511,7 @@ impl Hyperbee {
         &self,
         mut connection: SwarmConnection,
     ) -> Result<ReplicationTask, HyperbeeError> {
+        self.register_extension().await?;
         let core = self.core().await;
         let handshake_hash = *connection.peer.stream.handshake_hash();
         let (channel, open) = core
@@ -577,6 +576,7 @@ mod tests {
         assert_eq!(batch.get(b"a").await?.unwrap().value, Some(b"one".to_vec()));
         batch.flush().await?;
         assert_eq!(bee.version().await, 3);
+        assert_eq!(batch.get(b"a").await?.unwrap().value, Some(b"one".to_vec()));
 
         let old = bee.checkout(2).await?;
         assert!(old.get(b"a").await?.is_some());
@@ -647,6 +647,119 @@ mod tests {
             bee.get_entry(b"a").await?.unwrap().value,
             Some(b"new".to_vec())
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_matches_javascript_bounds_and_reverse() -> Result<(), HyperbeeError> {
+        let bee = Hyperbee::from_ram().await?;
+        for index in 0..10 {
+            bee.put(format!("{index:02}").as_bytes(), None).await?;
+        }
+
+        async fn seqs(bee: &Hyperbee, options: HistoryOptions) -> Result<Vec<u64>, HyperbeeError> {
+            let stream = bee.create_history_stream(options).await?;
+            futures_lite::pin!(stream);
+            let mut result = Vec::new();
+            while let Some(entry) = stream.next().await {
+                result.push(entry?.entry.seq);
+            }
+            Ok(result)
+        }
+
+        assert_eq!(
+            seqs(&bee, HistoryOptions::default()).await?,
+            (1..=10).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            seqs(
+                &bee,
+                HistoryOptions {
+                    gte: Some(3),
+                    ..Default::default()
+                }
+            )
+            .await?,
+            (3..=10).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            seqs(
+                &bee,
+                HistoryOptions {
+                    gte: Some(3),
+                    lte: Some(5),
+                    ..Default::default()
+                }
+            )
+            .await?,
+            vec![3, 4, 5]
+        );
+        assert_eq!(
+            seqs(
+                &bee,
+                HistoryOptions {
+                    gt: Some(3),
+                    lt: Some(5),
+                    ..Default::default()
+                }
+            )
+            .await?,
+            vec![4]
+        );
+        assert_eq!(
+            seqs(
+                &bee,
+                HistoryOptions {
+                    reverse: true,
+                    ..Default::default()
+                }
+            )
+            .await?,
+            (1..=10).rev().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            seqs(
+                &bee,
+                HistoryOptions {
+                    gte: Some(3),
+                    lte: Some(5),
+                    reverse: true,
+                    ..Default::default()
+                }
+            )
+            .await?,
+            vec![5, 4, 3]
+        );
+        assert_eq!(
+            seqs(
+                &bee,
+                HistoryOptions {
+                    gte: Some(-2),
+                    ..Default::default()
+                }
+            )
+            .await?,
+            vec![9, 10]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_close_discards_and_parallel_batches_publish() -> Result<(), HyperbeeError> {
+        let bee = Hyperbee::from_ram().await?;
+        let discarded = bee.batch().await?;
+        discarded.put(b"discarded", Some(b"value")).await?;
+        discarded.close().await?;
+        assert!(bee.get(b"discarded").await?.is_none());
+
+        let first = bee.batch().await?;
+        let second = bee.batch().await?;
+        first.put(b"a", Some(b"one")).await?;
+        second.put(b"b", Some(b"two")).await?;
+        first.flush().await?;
+        second.flush().await?;
+        assert_eq!(bee.get(b"a").await?.unwrap().1, Some(b"one".to_vec()));
+        assert_eq!(bee.get(b"b").await?.unwrap().1, Some(b"two".to_vec()));
         Ok(())
     }
 }

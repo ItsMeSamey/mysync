@@ -105,7 +105,7 @@ async fn check_version() -> Result<()> {
 async def main():
     hb = await hyperbee_from_ram()
     x = await hb.version()
-    assert(x == 0)
+    assert(x == 1)
     await hb.put(b'foo', None)
     x = await hb.version()
     assert(x == 2)
@@ -120,6 +120,8 @@ async fn zero_to_one_hundred() -> Result<()> {
     let storage_dir = tempfile::tempdir()?;
     let hb = Hyperbee::from_storage_dir(&storage_dir).await?;
     let keys = write_range_to_hb!(&hb);
+    hb.close().await?;
+    drop(hb);
     let code = format!(
         "
 async def main():

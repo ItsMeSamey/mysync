@@ -77,6 +77,10 @@ impl Tree {
         value: Option<&[u8]>,
         cas: impl FnOnce(Option<&KeyValueData>, &KeyValueData) -> bool,
     ) -> Result<(Option<u64>, Option<u64>), HyperbeeError> {
+        if self.checkout.is_some() {
+            return Err(HyperbeeError::ReadOnly);
+        }
+        self.blocks.read().await.clear_cache().await;
         // NB: do this before we call `version` because it can add the header block
         let maybe_root = self.get_root(true).await?;
 

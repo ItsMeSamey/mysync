@@ -22,6 +22,8 @@ async fn hello_world() -> Result<()> {
     hb.put(key, Some(b"world")).await?;
     let res = hb.get(b"hello").await?;
     assert_eq!(res, Some((1u64, Some(value.to_vec()))));
+    hb.close().await?;
+    drop(hb);
     let output = run_js(
         &storage_dir_path,
         "
@@ -38,6 +40,8 @@ async fn zero_to_one_hundred() -> Result<()> {
     let storage_dir_path = format!("{}", storage_dir.path().display());
     let hb = Hyperbee::from_storage_dir(&storage_dir).await?;
     let keys = write_range_to_hb!(&hb);
+    hb.close().await?;
+    drop(hb);
     let output = run_js(
         &storage_dir_path,
         "
@@ -65,6 +69,8 @@ async fn stream_in_same_order() -> Result<()> {
     let _ = write_range_to_hb!(&hb);
 
     let rust_res: Vec<Vec<u8>> = collect(hb.traverse(Default::default()).await?).await?;
+    hb.close().await?;
+    drop(hb);
 
     let output = run_js(
         &storage_dir_path,
@@ -94,6 +100,9 @@ async fn sub_database() -> Result<()> {
     let _ = write_range_to_hb!(&sub);
     let traverse_config = TraverseConfig::default();
     let rust_res: Vec<Vec<u8>> = collect(sub.traverse(&traverse_config).await?).await?;
+    drop(sub);
+    hb.close().await?;
+    drop(hb);
 
     let output = run_js(
         &storage_dir_path,

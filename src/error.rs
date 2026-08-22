@@ -1,4 +1,3 @@
-use replicator::ReplicatorError;
 use std::{num::TryFromIntError, string::FromUtf8Error};
 use thiserror::Error;
 
@@ -49,8 +48,14 @@ pub enum HyperbeeError {
     NoRootError,
     #[error("The tree already has a header")]
     HeaderAlreadyExists,
-    #[error("Replication error: {0}")]
-    ReplicationError(#[from] ReplicatorError),
     #[error("Error in CoreMethods: {0}")]
     CoreMethodsError(#[from] CoreMethodsError),
+    #[error("Peeroxide replication failed: {0}")]
+    PeeroxideReplication(String),
+    #[error("This Hyperbee view is read-only")]
+    ReadOnly,
+    #[error("This batch is already closed")]
+    BatchClosed,
+    #[error("Invalid argument: {0}")]
+    InvalidArgument(String),
 }

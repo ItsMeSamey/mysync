@@ -1,6 +1,8 @@
 use derive_builder::Builder;
-use futures_lite::{AsyncRead, AsyncWrite, Stream, StreamExt};
-use hypercore::{replication::SharedCore, AppendOutcome, HypercoreBuilder, Storage};
+use futures_lite::{stream, StreamExt};
+use hypercore::{
+    replication::SharedCore, AppendOutcome, CorestoreHandle, HypercoreBuilder, Storage,
+};
 use prost::Message;
 
 use crate::{
@@ -8,7 +10,7 @@ use crate::{
     error::HyperbeeError,
     messages::{header::Metadata, Header},
     nearest_node,
-    traverse::{KeyDataResult, Traverse, TraverseConfig},
+    traverse::{KeyDataStream, Traverse, TraverseConfig},
     Node, Shared, PROTOCOL,
 };
 use std::{
@@ -25,28 +27,20 @@ use tokio::sync::RwLock;
 #[builder(pattern = "owned", derive(Debug))]
 pub struct Tree {
     pub blocks: Shared<Blocks>,
+    #[builder(default)]
+    pub(crate) checkout: Option<u64>,
 }
 
 impl Tree {
-    /// add replication stream
-    pub async fn add_stream<S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static>(
-        &self,
-        stream: S,
-        is_initiator: bool,
-    ) -> Result<(), HyperbeeError> {
-        self.blocks
-            .read()
-            .await
-            .add_stream(stream, is_initiator)
-            .await
-    }
-
     /// The number of blocks in the hypercore.
     /// The first block is always the header block so:
     /// `version` would be the `seq` of the next block
     /// `version - 1` is most recent block
     pub async fn version(&self) -> u64 {
-        self.blocks.read().await.info().await.length
+        match self.checkout {
+            Some(version) => version.max(1),
+            None => self.blocks.read().await.info().await.length.max(1),
+        }
     }
     /// Gets the root of the tree.
     /// When `ensure_header == true` write the hyperbee header onto the hypercore if it does not exist.
@@ -55,9 +49,10 @@ impl Tree {
         ensure_header: bool,
     ) -> Result<Option<Shared<Node>>, HyperbeeError> {
         let blocks = self.blocks.read().await;
-        let version = self.version().await;
+        let core_length = blocks.info().await.length;
+        let version = self.checkout.unwrap_or(core_length).max(1);
         if version <= 1 {
-            if version == 0 && ensure_header {
+            if core_length == 0 && ensure_header && self.checkout.is_none() {
                 self.ensure_header().await?;
             }
             return Ok(None);
@@ -120,6 +115,9 @@ impl Tree {
         &self,
         metadata: Option<Metadata>,
     ) -> Result<AppendOutcome, HyperbeeError> {
+        if self.checkout.is_some() {
+            return Err(HyperbeeError::ReadOnly);
+        }
         if self.blocks.read().await.info().await.length != 0 {
             return Err(HyperbeeError::HeaderAlreadyExists);
         }
@@ -137,32 +135,37 @@ impl Tree {
     #[cfg(feature = "debug")]
     /// Returs a string representing the structure of the tree showing the keys in each node
     pub async fn print(&self) -> Result<String, HyperbeeError> {
-        let root = self
-            .get_root(false)
-            .await?
-            .ok_or(HyperbeeError::NoRootError)?;
+        let Some(root) = self.get_root(false).await? else {
+            return Ok(String::new());
+        };
         let out = crate::traverse::print(root).await?;
         Ok(out)
     }
 
     /// Traverse the tree based on the given [`TraverseConfig`]
-    pub async fn traverse<'a>(
-        &self,
-        conf: TraverseConfig,
-    ) -> Result<impl Stream<Item = KeyDataResult> + 'a, HyperbeeError> {
-        let root = self
-            .get_root(false)
-            .await?
-            .ok_or(HyperbeeError::NoRootError)?;
+    pub async fn traverse(&self, conf: TraverseConfig) -> Result<KeyDataStream, HyperbeeError> {
+        let limit = conf.limit.unwrap_or(usize::MAX);
+        let Some(root) = self.get_root(false).await? else {
+            return Ok(Box::pin(stream::empty()));
+        };
         let stream = Traverse::new(root, conf);
-        Ok(stream.map(move |kv_and_node| kv_and_node.0))
+        Ok(Box::pin(
+            stream.map(move |kv_and_node| kv_and_node.0).take(limit),
+        ))
     }
 
     pub async fn from_storage_dir<T: AsRef<Path>>(
         path_to_storage_dir: T,
     ) -> Result<Tree, HyperbeeError> {
         let p: PathBuf = path_to_storage_dir.as_ref().to_owned();
-        let storage = Storage::new_disk(&p, false).await?;
+        let storage =
+            if p.join("CORESTORE").exists() || p.join("db").exists() || !p.join("oplog").exists() {
+                let store = CorestoreHandle::open(&p)?;
+                let discovery_key = store.default_discovery_key()?;
+                Storage::new_corestore(&store, discovery_key).await?
+            } else {
+                Storage::new_disk(&p, false).await?
+            };
         let hc = SharedCore::from_hypercore(HypercoreBuilder::new(storage).build().await?);
         let blocks = BlocksBuilder::default().core(hc).build()?;
         Self::from_blocks(blocks)
@@ -193,6 +196,7 @@ impl Clone for Tree {
     fn clone(&self) -> Self {
         Self {
             blocks: self.blocks.clone(),
+            checkout: self.checkout,
         }
     }
 }

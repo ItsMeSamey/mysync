@@ -51,6 +51,10 @@ Distributable python packages are still a work-in-progress. Currently only Pytho
 
 ## Parity with JS Hyperbee
 
+The compatibility baseline is JavaScript Hyperbee **2.27.3** with Hypercore
+**11.35.2**. New disk stores use HypercoreStorage/Corestore; legacy seven-file
+Hypercore stores remain readable.
+
 - [x] full functional interoperability with JS Hyperbee files
 - [x] read, write, and delete operations
 - [x] in-order key streaming like JS's [`createReadStream`](https://docs.pears.com/building-blocks/hyperbee#db.createreadstream)
@@ -58,6 +62,12 @@ Distributable python packages are still a work-in-progress. Currently only Pytho
 - [x] accept compare-and-swap for `put` and `del`.
 - [x] support prefixed key operations like JS's [`sub`](https://docs.pears.com/building-blocks/hyperbee#db.sub)
 - [x] one-to-one binary output [#23](https://github.com/cowlicks/hyperbee/pull/23/)
+- [x] atomic write batches
+- [x] checkout and snapshot views
+- [x] history, diff, and peek queries
+- [x] `getBySeq`, header, identity, and lifecycle APIs
+- [x] key and version watchers
+- [x] Hypercore 11 replication over Peeroxide/Hyperswarm
 
 ## Future work
 

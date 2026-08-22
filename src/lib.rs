@@ -4,9 +4,11 @@
 // TODO explain whyt Hyperebee is separate from Tree
 // it is the interface for using a hb directly
 
+#[allow(dead_code)]
 mod messages {
     include!(concat!(env!("OUT_DIR"), "/_.rs"));
 }
+mod api;
 mod blocks;
 mod changes;
 mod del;
@@ -38,9 +40,13 @@ use messages::yolo_index;
 
 use tree::Tree;
 
+pub use api::{
+    Batch, ChangeType, ClearOptions, DiffEntry, EntryWatcher, HistoryEntry, HistoryOptions,
+    ReplicationTask, WatchEvent,
+};
 pub use error::HyperbeeError;
 pub use hb::Hyperbee;
-pub use messages::header::Metadata;
+pub use messages::{header::Metadata, Header as HyperbeeHeader};
 
 type Shared<T> = Arc<RwLock<T>>;
 type SharedNode = Shared<Node>;
@@ -55,7 +61,7 @@ fn min_keys(max_keys: usize) -> usize {
     max_keys >> 1
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 /// Reference used within a [`Node`] of the [Hypercore](hypercore::Hypercore) block where a
 /// key-value  pair is stored.
 struct KeyValue {
@@ -70,7 +76,7 @@ impl KeyValue {
 }
 
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 /// Data related to a key value pair within the [`Hyperbee`].
 pub struct KeyValueData {
     /// The index of the block within the [`Hypercore`](hypercore::Hypercore) where this data is stored.

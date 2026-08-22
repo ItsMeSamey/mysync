@@ -414,6 +414,10 @@ impl Tree {
         key: &[u8],
         compare_and_swap: impl FnOnce(&KeyValueData) -> bool,
     ) -> Result<Option<(bool, u64)>, HyperbeeError> {
+        if self.checkout.is_some() {
+            return Err(HyperbeeError::ReadOnly);
+        }
+        self.blocks.read().await.clear_cache().await;
         let Some(root) = self.get_root(false).await? else {
             return Ok(None);
         };

@@ -1,12 +1,12 @@
 //! Implementation of [`Prefixed`] a "sub" [`Hyperbee`](crate::Hyperbee) used for grouping data.
 
 use derive_builder::Builder;
-use futures_lite::{Stream, StreamExt};
+use futures_lite::StreamExt;
 
 use crate::{
     error::HyperbeeError,
     traverse::{
-        KeyDataResult,
+        KeyDataStream,
         LimitValue::{Finite, Infinite},
         TraverseConfig,
     },
@@ -131,14 +131,12 @@ impl Prefixed {
     /// [`TraverseConfig::max_value`] it should not include the prefix.
     /// Note that the key that is yielded has [`Self::prefix`] + [`PrefixedConfig::seperator`]
     /// stripped (which is the same behavior as JavaScript [Hyperbee's](https://docs.pears.com/building-blocks/hyperbee) method [`.sub`](https://docs.pears.com/building-blocks/hyperbee#const-sub-db.sub-sub-prefix-options)
-    pub async fn traverse<'a>(
-        &self,
-        conf: &TraverseConfig,
-    ) -> Result<impl Stream<Item = KeyDataResult> + 'a, HyperbeeError> {
-        let end_of_prefix = increment_bytes(&self.prefix);
+    pub async fn traverse(&self, conf: &TraverseConfig) -> Result<KeyDataStream, HyperbeeError> {
+        let namespace = [self.prefix.as_slice(), self.conf.seperator.as_slice()].concat();
+        let end_of_prefix = increment_bytes(&namespace);
 
         let (min_value, min_inclusive) = match &conf.min_value {
-            Infinite(_) => (Finite(self.prefix.clone()), true),
+            Infinite(_) => (Finite(namespace), false),
             Finite(key) => (
                 Finite(with_key_prefix!(self, key.as_slice()).to_vec()),
                 conf.min_inclusive,
@@ -160,19 +158,31 @@ impl Prefixed {
             max_value,
             max_inclusive,
             reversed: conf.reversed,
+            limit: conf.limit,
         };
 
         let stream = self.tree.read().await.traverse(bounded_conf).await?;
         let len_drain = self.prefix.len() + self.conf.seperator.len();
         // strip `self.prefix + self.conf.seperator` from the beggining of the key
-        Ok(stream.map(move |res| {
+        Ok(Box::pin(stream.map(move |res| {
             let len_drain = len_drain;
             let stripped_kv = res.map(|mut x| {
                 x.key.drain(..len_drain);
                 x
             });
             stripped_kv
-        }))
+        })))
+    }
+
+    /// Create a nested sub-database.
+    pub fn sub(&self, prefix: &[u8], config: PrefixedConfig) -> Self {
+        let nested = [
+            self.prefix.as_slice(),
+            self.conf.seperator.as_slice(),
+            prefix,
+        ]
+        .concat();
+        Self::new(&nested, self.tree.clone(), config)
     }
 }
 
@@ -186,11 +196,7 @@ fn increment_bytes(pref: &[u8]) -> Vec<u8> {
 
     let last_byte = &mut out[len - 1];
 
-    if *last_byte == u8::MAX {
-        out.push(0u8);
-        return out;
-    }
-    *last_byte += 1;
+    *last_byte = last_byte.wrapping_add(1);
     out
 }
 #[cfg(test)]
@@ -224,7 +230,7 @@ mod test {
 
         let orig: Vec<u8> = vec![1, 2, u8::MAX];
         let res = increment_bytes(&orig);
-        assert_eq!(res, vec![1, 2, u8::MAX, 0]);
+        assert_eq!(res, vec![1, 2, 0]);
         Ok(())
     }
 

@@ -1,44 +1,23 @@
 mod common;
 
-use std::{
-    path::Path,
-    process::{Command, Output},
-};
+use std::path::Path;
 
 use hyperbee::Hyperbee;
 use tempfile::{tempdir, TempDir};
 
-use common::{check_cmd_output, i32_key_vec, js::run_js_writable, write_range_to_hb, Rand, Result};
+use common::{i32_key_vec, js::run_js_writable, write_range_to_hb, Rand, Result};
 
-fn run_command(cmd: impl AsRef<str>) -> Result<Output> {
-    let s = cmd.as_ref();
-    check_cmd_output(Command::new("sh").arg("-c").arg(s).output()?)
-}
-
-fn create_initialized_storage_dir<T: AsRef<Path>>(dir: T) -> Result<Output> {
-    run_js_writable(dir, "")
-}
-
-fn cp_dirs<T: AsRef<Path>>(a: T, b: T) -> Result<Output> {
-    let a = a.as_ref().to_string_lossy();
-    let b = b.as_ref().to_string_lossy();
-    let cmd = format!("cp -r {a}/. {b}/.");
-    run_command(cmd)
-}
-
-fn diff_dirs<T: AsRef<Path>>(a: T, b: T) -> Result<Output> {
-    let astr = a.as_ref().to_string_lossy();
-    let bstr = b.as_ref().to_string_lossy();
-    let cmd = format!("diff {astr} {bstr}");
-    run_command(cmd)
+fn diff_dirs<T: AsRef<Path>>(a: T, b: T) -> Result<()> {
+    let dump = "const out = []; for (let i = 0; i < core.length; i++) out.push((await core.get(i)).toString('hex')); write(JSON.stringify(out));";
+    let left = common::js::run_js(a.as_ref().to_string_lossy().as_ref(), dump)?;
+    let right = common::js::run_js(b.as_ref().to_string_lossy().as_ref(), dump)?;
+    assert_eq!(left.stdout, right.stdout, "Hyperbee block bytes differ");
+    Ok(())
 }
 
 fn create_storage_dirs_with_same_keys() -> Result<(TempDir, TempDir)> {
     let rdir = tempdir()?;
     let jsdir = tempdir()?;
-
-    let _ = create_initialized_storage_dir(&jsdir)?;
-    let _ = cp_dirs(&jsdir, &rdir)?;
 
     Ok((jsdir, rdir))
 }
@@ -88,6 +67,8 @@ async fn compare_disk_hello_world() -> Result<()> {
     await hb.put('hello', 'world');
     ",
     )?;
+    hb.close().await?;
+    drop(hb);
 
     // compare directies
     diff_dirs(&jsdir, &rdir)?;
@@ -97,7 +78,9 @@ async fn compare_disk_hello_world() -> Result<()> {
 #[tokio::test]
 async fn compare_trees_of_some_ranges() -> Result<()> {
     for n_keys in (8..12).chain(47..53) {
-        let (_hb, jsdir, rdir) = put_rs_and_js_range!(0..n_keys);
+        let (hb, jsdir, rdir) = put_rs_and_js_range!(0..n_keys);
+        hb.close().await?;
+        drop(hb);
         diff_dirs(&jsdir, &rdir)?;
     }
     Ok(())
@@ -108,6 +91,8 @@ async fn rotate_from_right_the_same() -> Result<()> {
     let delete_me = 37;
     let (hb, jsdir, rdir) = put_rs_and_js_range!(0..48, format!("await hb.del('{}')", delete_me));
     hb.del(&i32_key_vec(delete_me)).await?;
+    hb.close().await?;
+    drop(hb);
     diff_dirs(&jsdir, &rdir)?;
     Ok(())
 }
@@ -116,6 +101,8 @@ async fn rotate_from_left_the_same() -> Result<()> {
     let delete_me = 6;
     let (hb, jsdir, rdir) = put_rs_and_js_range!(0..48, format!("await hb.del('{}')", delete_me));
     hb.del(&i32_key_vec(delete_me)).await?;
+    hb.close().await?;
+    drop(hb);
     diff_dirs(&jsdir, &rdir)?;
     Ok(())
 }
@@ -125,6 +112,8 @@ async fn merge_from_left_the_same() -> Result<()> {
     let delete_me = 13;
     let (hb, jsdir, rdir) = put_rs_and_js_range!(0..48, format!("await hb.del('{}')", delete_me));
     hb.del(&i32_key_vec(delete_me)).await?;
+    hb.close().await?;
+    drop(hb);
     diff_dirs(&jsdir, &rdir)?;
     Ok(())
 }
@@ -134,6 +123,8 @@ async fn merge_from_right_the_same() -> Result<()> {
     let delete_me = 0;
     let (hb, jsdir, rdir) = put_rs_and_js_range!(0..48, format!("await hb.del('{}')", delete_me));
     hb.del(&i32_key_vec(delete_me)).await?;
+    hb.close().await?;
+    drop(hb);
     diff_dirs(&jsdir, &rdir)?;
     Ok(())
 }
@@ -159,6 +150,8 @@ async fn double_merge_replace_root() -> Result<()> {
         let key = i32_key_vec(*key);
         hb.del(&key).await?;
     }
+    hb.close().await?;
+    drop(hb);
     diff_dirs(&jsdir, &rdir)?;
     Ok(())
 }
@@ -187,6 +180,9 @@ async fn order_via_depth_first_search() -> Result<()> {
         assert_eq!(hb.print().await?, jshb.print().await?);
     }
 
+    hb.close().await?;
+    drop(hb);
+
     diff_dirs(&jsdir, &rsdir)?;
     Ok(())
 }
@@ -197,6 +193,8 @@ async fn pulls_from_child_with_more_keys() -> Result<()> {
     let range = (10..20).chain(1..2);
     let (hb, jsdir, rdir) = put_rs_and_js_range!(range, format!("await hb.del('{}')", delete_me));
     hb.del(&i32_key_vec(delete_me)).await?;
+    hb.close().await?;
+    drop(hb);
     diff_dirs(&jsdir, &rdir)?;
     Ok(())
 }
@@ -230,6 +228,9 @@ async fn big_random_test() -> Result<()> {
         let jshb = Hyperbee::from_storage_dir(&jsdir).await?;
         assert_eq!(hb.print().await?, jshb.print().await?);
     }
+
+    hb.close().await?;
+    drop(hb);
 
     diff_dirs(&jsdir, &rsdir)?;
     Ok(())

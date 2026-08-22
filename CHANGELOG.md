@@ -12,7 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - CI checks for pull requests
-- Enable basic replication
+- Hyperbee 2.27.3 API parity: atomic batches, checkouts/snapshots, history and
+  diff streams, peek, `get_by_seq`, headers, identity/lifecycle accessors, and
+  key/version watchers.
+- Peeroxide/Hyperswarm replication through the local `peeroxide` stack.
+- Native Hypercore 11 Corestore storage support alongside legacy disk stores.
 
 ### Changed
 
@@ -20,9 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bumped upstream dependencies.
 - Fixed broken python tests. FFI requires tokio now.
 - Work around some broken python & FFI tests
+- Use the local Hypercore 11-compatible `../hypercore` implementation and
+  current JS Hyperbee 2.27.3 / Hypercore 11.35.2 interoperability fixtures.
+- Hyperbee versions now match JS semantics and are never lower than 1.
 
 ### Removed
 
+- The obsolete external `replicator` dependency and its legacy raw-stream API.
 
 
 ## [0.5.0] - 2024-08-25

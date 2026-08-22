@@ -1,7 +1,6 @@
 use std::{fmt::Debug, path::Path, sync::Arc};
 
 use derive_builder::Builder;
-use futures_lite::{AsyncRead, AsyncWrite, Stream};
 use hypercore::{replication::SharedCore, AppendOutcome};
 use tokio::sync::RwLock;
 
@@ -9,7 +8,7 @@ use crate::{
     error::HyperbeeError,
     messages::header::Metadata,
     prefixed::{Prefixed, PrefixedConfig},
-    traverse::{KeyDataResult, TraverseConfig},
+    traverse::{KeyDataStream, TraverseConfig},
     tree::Tree,
     KeyValueData, Shared,
 };
@@ -20,26 +19,13 @@ use crate::{
 /// [getting](Hyperbee::get), and [deleting](Hyperbee::del) key-value pair. As well as creating
 /// [sorted iterators](Hyperbee::traverse), and ["sub" B-Trees](Hyperbee::sub) for grouping related
 /// data.
-#[derive(Debug, Builder)]
+#[derive(Clone, Debug, Builder)]
 #[builder(pattern = "owned", derive(Debug))]
 pub struct Hyperbee {
-    tree: Shared<Tree>,
+    pub(crate) tree: Shared<Tree>,
 }
 
 impl Hyperbee {
-    /// add replication stream
-    pub async fn add_stream<S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static>(
-        &self,
-        stream: S,
-        is_initiator: bool,
-    ) -> Result<(), HyperbeeError> {
-        self.tree
-            .read()
-            .await
-            .add_stream(stream, is_initiator)
-            .await
-    }
-
     /// The number of blocks in the hypercore.
     /// The first block is always the header block so:
     /// `version` would be the `seq` of the next block
@@ -130,10 +116,7 @@ impl Hyperbee {
     }
 
     /// Traverse the tree based on the given [`TraverseConfig`]
-    pub async fn traverse<'a>(
-        &self,
-        conf: TraverseConfig,
-    ) -> Result<impl Stream<Item = KeyDataResult> + 'a, HyperbeeError> {
+    pub async fn traverse(&self, conf: TraverseConfig) -> Result<KeyDataStream, HyperbeeError> {
         self.tree.read().await.traverse(conf).await
     }
 
@@ -161,7 +144,7 @@ impl Hyperbee {
         Self::from_tree(Tree::from_hypercore(hypercore)?)
     }
 
-    fn from_tree(tree: Tree) -> Result<Self, HyperbeeError> {
+    pub(crate) fn from_tree(tree: Tree) -> Result<Self, HyperbeeError> {
         Ok(HyperbeeBuilder::default()
             .tree(Arc::new(RwLock::new(tree)))
             .build()?)

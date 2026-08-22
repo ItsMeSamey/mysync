@@ -17,6 +17,8 @@ type PinnedFut<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 /// Value yielded from the [`Stream`] created by traverse methods
 pub type KeyDataResult = Result<KeyValueData, HyperbeeError>;
+/// Owned asynchronous stream of Hyperbee entries.
+pub type KeyDataStream = Pin<Box<dyn Stream<Item = KeyDataResult>>>;
 /// Value yielded from the [`Stream`] created by [`Traverse`].
 type TreeItem = (KeyDataResult, SharedNode);
 
@@ -113,6 +115,9 @@ pub struct TraverseConfig {
     #[builder(default = "false")]
     /// traverse in reverse
     pub reversed: bool,
+    #[builder(default)]
+    /// Maximum number of entries to yield. `None` means unlimited.
+    pub limit: Option<usize>,
 }
 
 impl Default for TraverseConfig {
@@ -123,6 +128,7 @@ impl Default for TraverseConfig {
             max_value: Infinite(Positive),
             max_inclusive: true,
             reversed: false,
+            limit: None,
         }
     }
 }

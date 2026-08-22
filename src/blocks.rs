@@ -1,13 +1,8 @@
 use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
 
 use derive_builder::Builder;
-use futures_lite::{AsyncRead, AsyncWrite};
-use hypercore::{
-    replication::{CoreInfo, CoreMethods},
-    AppendOutcome,
-};
+use hypercore::{replication::SharedCore, AppendOutcome};
 use prost::{bytes::Buf, DecodeError, Message};
-use replicator::ReplicatingCore;
 use tokio::sync::RwLock;
 use tracing::trace;
 
@@ -22,27 +17,21 @@ use crate::{
 /// Interface to the underlying Hypercore
 pub struct Blocks {
     #[builder(default)]
-    // TODO make the cache smarter. Allow setting max size and strategy
     cache: Shared<BTreeMap<u64, Shared<BlockEntry>>>,
     #[builder(setter(custom))]
-    core: ReplicatingCore,
+    pub(crate) core: SharedCore,
 }
 
 impl BlocksBuilder {
-    pub fn core<T: Into<ReplicatingCore>>(mut self, core: T) -> Self {
+    pub fn core<T: Into<SharedCore>>(mut self, core: T) -> Self {
         self.core = Some(core.into());
         self
     }
 }
 
 impl Blocks {
-    pub async fn add_stream<S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static>(
-        &self,
-        stream: S,
-        is_initiator: bool,
-    ) -> Result<(), HyperbeeError> {
-        self.core.add_stream(stream, is_initiator).await;
-        Ok(())
+    pub(crate) fn core(&self) -> SharedCore {
+        self.core.clone()
     }
 
     /// Get a BlockEntry for the given `seq`
@@ -55,22 +44,21 @@ impl Blocks {
         seq: &u64,
         blocks: Shared<Self>,
     ) -> Result<Shared<BlockEntry>, HyperbeeError> {
-        if let Some(block) = self.get_from_cache(seq).await {
-            trace!("from cache");
-            Ok(block)
-        } else {
-            trace!("from Hypercore");
-            let block_entry = self
-                .get_from_core(seq, blocks)
-                .await?
-                .ok_or(HyperbeeError::NoBlockAtSeqError(*seq))?;
-            let block_entry = Arc::new(RwLock::new(block_entry));
-            self.cache.write().await.insert(*seq, block_entry.clone());
-            Ok(block_entry)
+        if let Some(block) = self.cache.read().await.get(seq).cloned() {
+            return Ok(block);
         }
+        trace!("from Hypercore");
+        let block_entry = Arc::new(RwLock::new(
+            self.get_from_core(seq, blocks)
+                .await?
+                .ok_or(HyperbeeError::NoBlockAtSeqError(*seq))?,
+        ));
+        self.cache.write().await.insert(*seq, block_entry.clone());
+        Ok(block_entry)
     }
-    async fn get_from_cache(&self, seq: &u64) -> Option<Shared<BlockEntry>> {
-        self.cache.read().await.get(seq).cloned()
+
+    pub async fn clear_cache(&self) {
+        self.cache.write().await.clear();
     }
 
     async fn get_from_core(
@@ -88,7 +76,10 @@ impl Blocks {
     }
 
     pub async fn info(&self) -> hypercore::Info {
-        self.core.info().await
+        self.core
+            .info()
+            .await
+            .expect("an open Hyperbee always has readable Hypercore info")
     }
 
     pub async fn append(&self, value: &[u8]) -> Result<AppendOutcome, HyperbeeError> {
@@ -127,7 +118,9 @@ impl Blocks {
         let mut node_schema_buf = Vec::with_capacity(node_schema.encoded_len());
         NodeSchema::encode(&node_schema, &mut node_schema_buf)
             .map_err(HyperbeeError::NodeEncodingError)?;
-        self.append(&node_schema_buf).await
+        let outcome = self.append(&node_schema_buf).await;
+        self.clear_cache().await;
+        outcome
     }
 }
 
@@ -204,7 +197,7 @@ pub(crate) struct BlockEntry {
 }
 
 impl BlockEntry {
-    fn new(entry: NodeSchema, blocks: Shared<Blocks>) -> Result<Self, HyperbeeError> {
+    pub(crate) fn new(entry: NodeSchema, blocks: Shared<Blocks>) -> Result<Self, HyperbeeError> {
         Ok(BlockEntry {
             nodes: make_node_vec(&entry.index[..], blocks)?,
             key: entry.key,
@@ -223,6 +216,18 @@ impl BlockEntry {
             )
             .expect("offset *should* always point to a real node")
             .clone())
+    }
+
+    pub async fn is_deletion(&self, seq: u64) -> bool {
+        if self.value.is_some() {
+            return false;
+        }
+        for node in &self.nodes {
+            if node.read().await.keys.iter().any(|key| key.seq == seq) {
+                return false;
+            }
+        }
+        true
     }
 }
 

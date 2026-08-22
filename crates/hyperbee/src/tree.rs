@@ -1,8 +1,8 @@
 use derive_builder::Builder;
 use futures_lite::{stream, StreamExt};
-use hypercore::{replication::SharedCore, AppendOutcome, HypercoreBuilder, Storage};
 #[cfg(feature = "corestore")]
 use hypercore::CorestoreHandle;
+use hypercore::{replication::SharedCore, AppendOutcome, HypercoreBuilder, Storage};
 use prost::Message;
 
 use crate::{
@@ -161,16 +161,14 @@ impl Tree {
     ) -> Result<Tree, HyperbeeError> {
         let p: PathBuf = path_to_storage_dir.as_ref().to_owned();
         #[cfg(feature = "corestore")]
-        let storage = if p.join("CORESTORE").exists()
-            || p.join("db").exists()
-            || !p.join("oplog").exists()
-        {
-            let store = CorestoreHandle::open(&p)?;
-            let discovery_key = store.default_discovery_key()?;
-            Storage::new_corestore(&store, discovery_key).await?
-        } else {
-            Storage::new_disk(&p, false).await?
-        };
+        let storage =
+            if p.join("CORESTORE").exists() || p.join("db").exists() || !p.join("oplog").exists() {
+                let store = CorestoreHandle::open(&p)?;
+                let discovery_key = store.default_discovery_key()?;
+                Storage::new_corestore(&store, discovery_key).await?
+            } else {
+                Storage::new_disk(&p, false).await?
+            };
         #[cfg(not(feature = "corestore"))]
         let storage = Storage::new_disk(&p, false).await?;
         let hc = SharedCore::from_hypercore(HypercoreBuilder::new(storage).build().await?);

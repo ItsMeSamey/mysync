@@ -124,7 +124,7 @@ impl Swarm {
         };
         self.handle
             .dht()
-            .server_noise_addresses4(port, true)
+            .noise_addresses4(port)
             .await
             .into_iter()
             .filter_map(|address| {
@@ -188,6 +188,14 @@ pub async fn start_for_account(
     let (swarm_task, handle, mut connection_rx) = spawn(config)
         .await
         .map_err(|error| format!("swarm spawn: {error}"))?;
+
+    // Device invites carry direct endpoint hints for same-LAN pairing. Make
+    // this transport identity resolvable through HyperDHT's explicit-peer
+    // path as well as through account and pairing-code rendezvous topics.
+    handle
+        .listen()
+        .await
+        .map_err(|error| format!("listen for explicit peers: {error}"))?;
 
     let mut options = JoinOpts::default();
     options.server = true;
@@ -336,5 +344,40 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(bytes, b"encrypted ping");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires access to the public HyperDHT bootstrap nodes"]
+    async fn explicit_lan_endpoint_connects_without_topic_discovery() {
+        let first_key = peeroxide::KeyPair::from_seed([51; 32]);
+        let first_public = first_key.public_key;
+        let second_key = peeroxide::KeyPair::from_seed([52; 32]);
+        let second_public = second_key.public_key;
+        let first = start(first_key).await.unwrap();
+        let second = start(second_key).await.unwrap();
+        let endpoints = first
+            .local_endpoints()
+            .await
+            .into_iter()
+            .filter(|endpoint| endpoint.starts_with("192.168.1."))
+            .collect::<Vec<_>>();
+        assert!(!endpoints.is_empty());
+        second
+            .connect_peer_at(first_public, &endpoints)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if let Some(NetworkEvent::Connected { peer }) = second.receive().await
+                    && peer == first_public
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("explicit endpoint did not connect");
+        assert!(first.connected_keys().contains(&second_public));
     }
 }

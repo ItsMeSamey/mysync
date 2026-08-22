@@ -42,8 +42,8 @@ enum Command {
 }
 
 enum Backend {
-    Core(centeral_core::log::CoreLog),
-    Drive(Hyperdrive),
+    Core(Box<centeral_core::log::CoreLog>),
+    Drive(Box<Hyperdrive>),
 }
 
 #[derive(Clone)]
@@ -189,16 +189,16 @@ async fn ensure_backend(
 ) -> Result<&mut Backend, String> {
     if !backends.contains_key(&path) {
         let backend = match kind {
-            ResourceKind::Hyperdrive | ResourceKind::BlobStore => Backend::Drive(
+            ResourceKind::Hyperdrive | ResourceKind::BlobStore => Backend::Drive(Box::new(
                 Hyperdrive::create(path.join("drive"))
                     .await
                     .map_err(|error| error.to_string())?,
-            ),
-            ResourceKind::KeyValue | ResourceKind::AppendOnlyLog => Backend::Core(
+            )),
+            ResourceKind::KeyValue | ResourceKind::AppendOnlyLog => Backend::Core(Box::new(
                 centeral_core::log::CoreLog::create(path.join("core"))
                     .await
                     .map_err(|error| error.to_string())?,
-            ),
+            )),
         };
         backends.insert(path.clone(), backend);
     }

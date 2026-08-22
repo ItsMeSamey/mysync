@@ -7,8 +7,8 @@ use centeral_sdk::protocol::{
     DeviceInvite, DevicePairingRequestRecord, DeviceRecord, Event, EventRecord, FileEntry,
     GroupMember, GroupRecord, GroupRole, LocalForwardRecord, NotificationRequest, Request,
     ResourceKey, ResourceKind, ResourceRecord, Response, SessionRecord, SessionStatus,
-    SessionTransport, Target, TunnelRecord,
-    TunnelTransport, validate_protocol, validate_resource_id,
+    SessionTransport, Target, TunnelRecord, TunnelTransport, validate_protocol,
+    validate_resource_id,
 };
 use centeral_sdk::{Handler, Server};
 use chacha20poly1305::{
@@ -349,8 +349,13 @@ impl CenteralService {
                     self.handle_peer_disconnected(peer).await;
                 }
                 crate::net::NetworkEvent::Frame { peer, bytes } => {
-                    if let Ok(frame) = serde_json::from_slice(&bytes) {
-                        self.handle_peer_frame(peer, frame).await;
+                    match serde_json::from_slice(&bytes) {
+                        Ok(frame) => self.handle_peer_frame(peer, frame).await,
+                        Err(error) => tracing::debug!(
+                            peer = %hex::encode(peer),
+                            %error,
+                            "ignored invalid peer frame"
+                        ),
                     }
                 }
             }
@@ -457,11 +462,15 @@ impl CenteralService {
             platform,
         } = &frame
         {
+            tracing::debug!(peer = %hex::encode(peer), "received device pairing request frame");
             self.handle_device_pair_request(peer, code, device_name, platform)
                 .await;
             return;
         }
-        if matches!(frame, PeerFrame::DevicePairApproved { .. } | PeerFrame::DevicePairDenied { .. }) {
+        if matches!(
+            frame,
+            PeerFrame::DevicePairApproved { .. } | PeerFrame::DevicePairDenied { .. }
+        ) {
             return;
         }
         if let PeerFrame::SessionRequest { session, .. } = &frame
@@ -611,26 +620,31 @@ impl CenteralService {
         }
         let now = unix_millis();
         let mut state = self.state.lock().await;
-        let Some(invite) = state.device_invites.iter().find(|invite| {
-            invite.expires_at > now && invite.code_hash == hash_device_invite(code)
-        }) else {
+        let Some(invite) = state
+            .device_invites
+            .iter()
+            .find(|invite| invite.expires_at > now && invite.code_hash == hash_device_invite(code))
+        else {
             return;
         };
         let id = hex::encode(peer);
         let expires_at = invite.expires_at;
         let code_hash = invite.code_hash.clone();
-        state.device_pairing_requests.retain(|request| {
-            request.expires_at > now && request.id != id
-        });
-        state.device_pairing_requests.push(StoredDevicePairingRequest {
-            id,
-            device_name: fallback_name(device_name, "Device"),
-            platform: fallback_name(platform, "Android"),
-            requested_at: now,
-            expires_at,
-            code_hash,
-        });
-        if self.persist(&state).is_err() {
+        state
+            .device_pairing_requests
+            .retain(|request| request.expires_at > now && request.id != id);
+        state
+            .device_pairing_requests
+            .push(StoredDevicePairingRequest {
+                id,
+                device_name: fallback_name(device_name, "Device"),
+                platform: fallback_name(platform, "Android"),
+                requested_at: now,
+                expires_at,
+                code_hash,
+            });
+        if let Err(error) = self.persist(&state) {
+            tracing::warn!(%error, "failed to persist device pairing request");
             return;
         }
         self.event_notify.notify_waiters();
@@ -2520,7 +2534,10 @@ impl Handler for CenteralService {
                     .iter()
                     .position(|request| request.id == request_id)
                 else {
-                    return rejected("not_found", "device pairing request does not exist or expired");
+                    return rejected(
+                        "not_found",
+                        "device pairing request does not exist or expired",
+                    );
                 };
                 let request = state.device_pairing_requests.remove(index);
                 let peer = match decode_public_key(&request.id) {
@@ -4967,7 +4984,10 @@ mod tests {
         .unwrap()
         .with_network(first_swarm.clone())
         .with_pairing_seed(Some(first_seed));
-        first.set_local_public_key(first_public.clone()).await.unwrap();
+        first
+            .set_local_public_key(first_public.clone())
+            .await
+            .unwrap();
         tokio::spawn(first.clone().run_peer_events());
 
         let Response::DeviceInvite(invite) = first
@@ -4987,7 +5007,10 @@ mod tests {
         let second_public = hex::encode(second_key.public_key);
         let second_swarm = crate::net::start(second_key).await.unwrap();
 
-        second_swarm.connect_pairing_code(&invite.code).await.unwrap();
+        second_swarm
+            .connect_pairing_code(&invite.code)
+            .await
+            .unwrap();
 
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
@@ -5033,16 +5056,15 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Some(crate::net::NetworkEvent::Frame { peer, bytes }) = second_swarm.receive().await {
-                    if peer == first_peer {
-                        if let Ok(PeerFrame::DevicePairApproved { seed, devices }) =
-                            serde_json::from_slice(&bytes)
-                        {
-                            assert_eq!(seed, first_seed.to_vec());
-                            assert!(devices.iter().any(|d| d.id == second_public));
-                            break;
-                        }
-                    }
+                if let Some(crate::net::NetworkEvent::Frame { peer, bytes }) =
+                    second_swarm.receive().await
+                    && peer == first_peer
+                    && let Ok(PeerFrame::DevicePairApproved { seed, devices }) =
+                        serde_json::from_slice(&bytes)
+                {
+                    assert_eq!(seed, first_seed.to_vec());
+                    assert!(devices.iter().any(|d| d.id == second_public));
+                    break;
                 }
             }
         })

@@ -19,11 +19,11 @@ use futures_lite::StreamExt;
 use hyperbee::prefixed::PrefixedConfig;
 use hyperbee::traverse::TraverseConfig;
 use hyperbee::{Hyperbee, Metadata};
+#[cfg(feature = "corestore")]
+use hypercore::CorestoreHandle;
 use hypercore::replication::protomux::Frame;
 use hypercore::replication::{ReadOptions, SharedCore};
 use hypercore::{Hypercore, HypercoreBuilder, Manifest, Storage};
-#[cfg(feature = "corestore")]
-use hypercore::CorestoreHandle;
 use peeroxide::SwarmConnection;
 use std::path::{Path, PathBuf};
 

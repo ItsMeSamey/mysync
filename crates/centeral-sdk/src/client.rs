@@ -240,11 +240,7 @@ impl Client {
     }
 
     /// Accepts or rejects a device that redeemed a pairing invite.
-    pub async fn respond_to_device_pairing(
-        &self,
-        request_id: &str,
-        accept: bool,
-    ) -> Result<()> {
+    pub async fn respond_to_device_pairing(&self, request_id: &str, accept: bool) -> Result<()> {
         self.expect_applied(Request::RespondToDevicePairing {
             request_id: request_id.into(),
             accept,

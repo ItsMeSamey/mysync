@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -6743,12 +6743,38 @@ impl HyperDhtHandle {
             self.stats_counters
                 .punch_open
                 .fetch_add(1, Ordering::Relaxed);
-            let connect_addr = remote_payload
-                .addresses4
-                .iter()
-                .find(|a| !is_addr_private(&a.host))
-                .cloned()
-                .unwrap_or_else(|| hs_result.server_address.clone());
+            // When both peers have the same observed public address, prefer
+            // the advertised LAN route. Choosing the public address here
+            // forces NAT hairpinning and breaks otherwise reachable devices
+            // on routers without loopback support.
+            let handshake_is_loopback = hs_result
+                .server_address
+                .host
+                .parse::<IpAddr>()
+                .is_ok_and(|address| address.is_loopback());
+            let private_handshake_route = is_addr_private(&hs_result.server_address.host);
+            let connect_addr = if handshake_is_loopback {
+                Some(hs_result.server_address.clone())
+            } else if opts.local_connection && (same_host || private_handshake_route) {
+                let lan_candidates = remote_payload
+                    .addresses4
+                    .iter()
+                    .filter(|address| usable_lan_address(address))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let local = Holepuncher::local_addresses(0);
+                match_address(&local, &lan_candidates).or_else(|| lan_candidates.first().cloned())
+            } else {
+                None
+            }
+            .or_else(|| {
+                remote_payload
+                    .addresses4
+                    .iter()
+                    .find(|address| !is_addr_private(&address.host))
+                    .cloned()
+            })
+            .unwrap_or_else(|| hs_result.server_address.clone());
             return Ok(ConnectResult {
                 remote_public_key: nw_result.remote_public_key,
                 server_address: connect_addr,

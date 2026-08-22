@@ -944,11 +944,31 @@ fn view_dashboard(state: &State) -> Element<'_, Message> {
 }
 
 fn view_shell(state: &State, compact: bool) -> Element<'_, Message> {
-    let base =
-        container(column![view_topbar(state, compact), view_page(state, compact),].spacing(12))
+    let workspace = column![
+        if compact {
+            view_topbar(state, true)
+        } else {
+            Space::new().height(0).into()
+        },
+        container(column![view_page_header(state), view_page(state, compact)].spacing(8))
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding([0, if compact { 12 } else { 28 }]);
+            .padding(if compact { 8 } else { 12 }),
+    ]
+    .spacing(0)
+    .width(Length::Fill)
+    .height(Length::Fill);
+    let base: Element<'_, Message> = if compact {
+        container(workspace)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        row![view_sidebar(state), workspace]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    };
     if compact && state.navigation_open {
         let scrim = mouse_area(
             container(Space::new())
@@ -965,7 +985,7 @@ fn view_shell(state: &State, compact: bool) -> Element<'_, Message> {
             .style(sidebar_style);
         stack![base, scrim, panel].into()
     } else {
-        base.into()
+        base
     }
 }
 
@@ -1002,56 +1022,99 @@ fn view_topbar(state: &State, compact: bool) -> Element<'_, Message> {
             .align_y(alignment::Vertical::Center)
             .into()
     };
-    let action: Element<'_, Message> = if let Some(label) = primary_action_label(state.tab) {
-        button(label)
-            .style(button::primary)
-            .padding([8, 12])
-            .on_press(Message::PrimaryAction)
-            .into()
-    } else {
-        Space::new().width(0).into()
-    };
-    let edges = row![brand, Space::new().width(Length::Fill), action, account]
+    let edges = row![brand, Space::new().width(Length::Fill), account]
         .spacing(10)
         .align_y(alignment::Vertical::Center);
-    let content: Element<'_, Message> = if compact {
-        edges.into()
-    } else {
-        stack![
-            container(view_top_tabs(state))
-                .width(Length::Fill)
-                .center_x(Length::Fill),
-            edges,
-        ]
-        .into()
-    };
-    container(content)
+    container(edges)
         .width(Length::Fill)
-        .padding([10, 12])
+        .padding([10, 16])
         .style(topbar_style)
         .into()
 }
 
-fn view_top_tabs(state: &State) -> Element<'_, Message> {
-    let mut tabs = row![].spacing(2);
+fn view_sidebar(state: &State) -> Element<'_, Message> {
+    let mut navigation = column![
+        row![logo_mark(state.accent, 30.0), text("Centeral").size(15)]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
+        Space::new().height(8),
+    ]
+    .spacing(5);
     for (tab, label) in [
         (Tab::Overview, "Overview"),
         (Tab::Apps, "Apps"),
         (Tab::People, "People"),
         (Tab::Tunnels, "Tunnels"),
     ] {
-        tabs = tabs.push(
-            button(label)
-                .style(if tab == state.tab {
-                    selected_button_style
-                } else {
-                    button::text
-                })
-                .padding([8, 12])
-                .on_press(Message::TabChanged(tab)),
-        );
+        navigation = navigation.push(navigation_button(state, tab, label));
     }
-    tabs.into()
+    navigation = navigation
+        .push(Space::new().height(Length::Fill))
+        .push(navigation_button(state, Tab::Account, "Account"));
+    container(navigation)
+        .width(220)
+        .height(Length::Fill)
+        .padding([10, 6])
+        .style(sidebar_style)
+        .into()
+}
+
+fn navigation_button<'a>(state: &State, tab: Tab, label: &'a str) -> Element<'a, Message> {
+    button(
+        row![
+            container(text(tab_symbol(tab)).size(13))
+                .width(22)
+                .center_x(22),
+            text(label).size(13)
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center),
+    )
+    .style(if tab == state.tab {
+        selected_button_style
+    } else {
+        navigation_button_style
+    })
+    .padding([8, 9])
+    .width(Length::Fill)
+    .on_press(Message::TabChanged(tab))
+    .into()
+}
+
+fn tab_symbol(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Overview => "⌂",
+        Tab::Apps => "▦",
+        Tab::People => "♙",
+        Tab::Tunnels => "⇄",
+        Tab::Account => "●",
+    }
+}
+
+fn view_page_header(state: &State) -> Element<'_, Message> {
+    let title = match state.tab {
+        Tab::Overview => "Overview",
+        Tab::Apps => "Apps",
+        Tab::People => "People",
+        Tab::Tunnels => "Tunnels",
+        Tab::Account => "Account",
+    };
+    let action: Element<'_, Message> = if let Some(label) = primary_action_label(state.tab) {
+        button(label)
+            .style(button::primary)
+            .padding([9, 13])
+            .on_press(Message::PrimaryAction)
+            .into()
+    } else {
+        Space::new().width(0).into()
+    };
+    row![
+        text(title).size(18),
+        Space::new().width(Length::Fill),
+        action
+    ]
+    .align_y(alignment::Vertical::Center)
+    .into()
 }
 
 fn view_navigation_panel(state: &State) -> Element<'_, Message> {
@@ -1120,20 +1183,20 @@ fn view_page(state: &State, compact: bool) -> Element<'_, Message> {
 }
 
 fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
-    let stats: Element<'_, Message> = if compact {
+    let stats_content: Element<'_, Message> = if compact {
         column![
             row![
                 stat("Apps", state.snapshot.apps.len()),
                 stat("Groups", state.snapshot.groups.len())
             ]
-            .spacing(24),
+            .spacing(0),
             row![
                 stat("Connections", connected_count(state)),
                 stat("Tunnels", state.snapshot.tunnels.len())
             ]
-            .spacing(24),
+            .spacing(0),
         ]
-        .spacing(20)
+        .spacing(0)
         .into()
     } else {
         row![
@@ -1142,9 +1205,12 @@ fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
             stat("Connections", connected_count(state)),
             stat("Tunnels", state.snapshot.tunnels.len()),
         ]
-        .spacing(24)
+        .spacing(0)
         .into()
     };
+    let stats = container(stats_content)
+        .width(Length::Fill)
+        .style(elevated_surface_style);
     let connectivity = column![
         section_label("Connection"),
         key_value_row(
@@ -1203,7 +1269,7 @@ fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
                 .padding(16)
                 .style(elevated_surface_style)
         ]
-        .spacing(16)
+        .spacing(10)
         .into()
     } else {
         row![
@@ -1216,13 +1282,11 @@ fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
                 .padding(16)
                 .style(elevated_surface_style)
         ]
-        .spacing(48)
+        .spacing(10)
         .align_y(alignment::Vertical::Top)
         .into()
     };
-    column![stats, Space::new().height(8), middle,]
-        .spacing(12)
-        .into()
+    column![stats, middle].spacing(10).into()
 }
 
 fn view_apps(state: &State, compact: bool) -> Element<'_, Message> {
@@ -1854,7 +1918,7 @@ fn view_account(state: &State, compact: bool) -> Element<'_, Message> {
                 .style(elevated_surface_style),
             container(right).width(Length::FillPortion(3))
         ]
-        .spacing(40)
+        .spacing(18)
         .align_y(alignment::Vertical::Top)
         .into()
     }
@@ -1874,7 +1938,7 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                     .filter(|request| request.incoming)
                     .count()
                     + state.snapshot.device_pairing_requests.len())
-                    .to_string()
+                .to_string()
             )
             .size(11)
             .style(text::secondary),
@@ -1885,11 +1949,16 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
     ]
     .spacing(8);
     let mut visible = 0;
-    for request in state.snapshot.device_pairing_requests.iter().filter(|request| {
-        query.is_empty()
-            || request.device_name.to_lowercase().contains(&query)
-            || request.platform.to_lowercase().contains(&query)
-    }) {
+    for request in state
+        .snapshot
+        .device_pairing_requests
+        .iter()
+        .filter(|request| {
+            query.is_empty()
+                || request.device_name.to_lowercase().contains(&query)
+                || request.platform.to_lowercase().contains(&query)
+        })
+    {
         visible += 1;
         requests = requests.push(
             row![
@@ -2296,11 +2365,14 @@ fn split_layout<'a>(
 }
 
 fn stat(label: &'static str, value: usize) -> Element<'static, Message> {
-    column![
-        text(format!("{value:02}")).size(27),
-        text(label.to_uppercase()).size(10).style(text::secondary)
-    ]
-    .spacing(3)
+    container(
+        column![
+            text(format!("{value:02}")).size(24),
+            text(label.to_uppercase()).size(10).style(muted_text_style)
+        ]
+        .spacing(4),
+    )
+    .padding([12, 14])
     .width(Length::Fill)
     .into()
 }
@@ -2308,7 +2380,7 @@ fn stat(label: &'static str, value: usize) -> Element<'static, Message> {
 fn section_label(label: &str) -> Element<'_, Message> {
     text(label.to_uppercase())
         .size(11)
-        .style(text::secondary)
+        .style(muted_text_style)
         .into()
 }
 
@@ -2323,7 +2395,7 @@ fn key_value_row<'a>(
         if success {
             text(value).size(12).style(text::success)
         } else {
-            text(value).size(12).style(text::secondary)
+            text(value).size(12).style(muted_text_style)
         }
     ]
     .padding([12, 0])
@@ -2343,7 +2415,7 @@ fn list_button(
             circle_label(icon, 32.0),
             column![
                 text(name).size(13),
-                text(subtitle).size(11).style(text::secondary)
+                text(subtitle).size(11).style(muted_text_style)
             ]
             .spacing(2)
             .width(Length::Fill)
@@ -2367,7 +2439,7 @@ fn detail_hero(icon: String, name: String, subtitle: String) -> Element<'static,
         circle_label(icon, 42.0),
         column![
             text(name).size(17),
-            text(subtitle).size(11).style(text::secondary)
+            text(subtitle).size(11).style(muted_text_style)
         ]
         .spacing(3)
     ]
@@ -2392,7 +2464,7 @@ fn meta_grid<'a>(
 
 fn meta(label: &str, value: String) -> Element<'_, Message> {
     column![
-        text(label.to_uppercase()).size(10).style(text::secondary),
+        text(label.to_uppercase()).size(10).style(muted_text_style),
         text(value).size(13)
     ]
     .spacing(4)
@@ -2409,7 +2481,7 @@ fn access_row(
     row![
         column![
             text(name).size(13),
-            text(subtitle).size(11).style(text::secondary)
+            text(subtitle).size(11).style(muted_text_style)
         ]
         .spacing(2)
         .width(Length::Fill),
@@ -2434,11 +2506,11 @@ fn implicit_access_row(name: String, subtitle: String) -> Element<'static, Messa
     row![
         column![
             text(name).size(13),
-            text(subtitle).size(11).style(text::secondary)
+            text(subtitle).size(11).style(muted_text_style)
         ]
         .spacing(2)
         .width(Length::Fill),
-        text("Automatic").size(11).style(text::secondary),
+        text("Automatic").size(11).style(muted_text_style),
     ]
     .padding([10, 0])
     .align_y(alignment::Vertical::Center)
@@ -2446,14 +2518,14 @@ fn implicit_access_row(name: String, subtitle: String) -> Element<'static, Messa
 }
 
 fn field<'a>(label: &'a str, control: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    column![text(label).size(11).style(text::secondary), control.into()]
+    column![text(label).size(11).style(muted_text_style), control.into()]
         .spacing(6)
         .width(Length::Fill)
         .into()
 }
 
 fn empty(message: &str) -> Element<'_, Message> {
-    container(text(message).size(12).style(text::secondary))
+    container(text(message).size(12).style(muted_text_style))
         .padding([12, 0])
         .into()
 }
@@ -2531,13 +2603,58 @@ fn policy_button(
         .into()
 }
 
+#[derive(Clone, Copy)]
+struct UiTones {
+    canvas: Color,
+    surface: Color,
+    raised: Color,
+    soft: Color,
+    pressed: Color,
+    text: Color,
+    muted: Color,
+    line: Color,
+}
+
+fn ui_tones(theme: &Theme) -> UiTones {
+    if theme.extended_palette().is_dark {
+        UiTones {
+            canvas: Color::from_rgb8(0x11, 0x12, 0x14),
+            surface: Color::from_rgb8(0x18, 0x19, 0x1c),
+            raised: Color::from_rgb8(0x1d, 0x1f, 0x23),
+            soft: Color::from_rgb8(0x23, 0x25, 0x2a),
+            pressed: Color::from_rgb8(0x2a, 0x2d, 0x33),
+            text: Color::from_rgb8(0xe7, 0xe8, 0xeb),
+            muted: Color::from_rgb8(0x92, 0x95, 0x9d),
+            line: Color::from_rgb8(0x2b, 0x2e, 0x34),
+        }
+    } else {
+        UiTones {
+            canvas: Color::from_rgb8(0xee, 0xf0, 0xf3),
+            surface: Color::from_rgb8(0xf8, 0xf9, 0xfb),
+            raised: Color::WHITE,
+            soft: Color::from_rgb8(0xf0, 0xf2, 0xf5),
+            pressed: Color::from_rgb8(0xe6, 0xe9, 0xee),
+            text: Color::from_rgb8(0x24, 0x27, 0x2d),
+            muted: Color::from_rgb8(0x73, 0x77, 0x80),
+            line: Color::from_rgb8(0xd9, 0xdd, 0xe4),
+        }
+    }
+}
+
+fn muted_text_style(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(ui_tones(theme).muted),
+    }
+}
+
 fn surface_style(theme: &Theme) -> container::Style {
-    let palette = theme.extended_palette();
+    let tones = ui_tones(theme);
     container::Style {
-        background: Some(palette.background.weak.color.into()),
+        background: Some(tones.soft.into()),
         border: Border {
             radius: 12.into(),
-            ..Default::default()
+            width: 1.0,
+            color: tones.line,
         },
         shadow: Shadow {
             offset: Vector::new(0.0, 4.0),
@@ -2549,17 +2666,18 @@ fn surface_style(theme: &Theme) -> container::Style {
 }
 
 fn selected_button_style(theme: &Theme, status: button::Status) -> button::Style {
-    let palette = theme.extended_palette();
+    let tones = ui_tones(theme);
     let color = match status {
-        button::Status::Hovered | button::Status::Pressed => palette.background.strong.color,
-        button::Status::Active | button::Status::Disabled => palette.background.weak.color,
+        button::Status::Hovered | button::Status::Pressed => tones.pressed,
+        button::Status::Active | button::Status::Disabled => tones.surface,
     };
     button::Style {
         background: Some(color.into()),
-        text_color: theme.palette().text,
+        text_color: tones.text,
         border: Border {
             radius: 6.into(),
-            ..Default::default()
+            width: 1.0,
+            color: tones.line,
         },
         shadow: Shadow {
             offset: Vector::new(0.0, 2.0),
@@ -2570,18 +2688,39 @@ fn selected_button_style(theme: &Theme, status: button::Status) -> button::Style
     }
 }
 
+fn navigation_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let tones = ui_tones(theme);
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed => Some(tones.soft.into()),
+        button::Status::Active | button::Status::Disabled => None,
+    };
+    button::Style {
+        background,
+        text_color: match status {
+            button::Status::Hovered | button::Status::Pressed => tones.text,
+            button::Status::Active | button::Status::Disabled => tones.muted,
+        },
+        border: Border {
+            radius: 7.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 fn subtle_button_style(theme: &Theme, status: button::Status) -> button::Style {
-    let palette = theme.extended_palette();
+    let tones = ui_tones(theme);
     let color = match status {
-        button::Status::Hovered | button::Status::Pressed => palette.background.strong.color,
-        button::Status::Active | button::Status::Disabled => palette.background.weak.color,
+        button::Status::Hovered | button::Status::Pressed => tones.pressed,
+        button::Status::Active | button::Status::Disabled => tones.soft,
     };
     button::Style {
         background: Some(color.into()),
-        text_color: theme.palette().text,
+        text_color: tones.text,
         border: Border {
             radius: 6.into(),
-            ..Default::default()
+            width: 1.0,
+            color: tones.line,
         },
         shadow: Shadow {
             offset: Vector::new(0.0, 2.0),
@@ -2593,24 +2732,27 @@ fn subtle_button_style(theme: &Theme, status: button::Status) -> button::Style {
 }
 
 fn account_button_style(theme: &Theme, status: button::Status, active: bool) -> button::Style {
-    let palette = theme.extended_palette();
-    let pair = if active {
-        match status {
-            button::Status::Hovered | button::Status::Pressed => palette.primary.strong,
-            button::Status::Active | button::Status::Disabled => palette.primary.base,
-        }
+    let tones = ui_tones(theme);
+    let (background, text_color) = if active {
+        let color = match status {
+            button::Status::Hovered | button::Status::Pressed => tones.pressed,
+            button::Status::Active | button::Status::Disabled => tones.surface,
+        };
+        (color, tones.text)
     } else {
-        match status {
-            button::Status::Hovered | button::Status::Pressed => palette.background.strong,
-            button::Status::Active | button::Status::Disabled => palette.background.weak,
-        }
+        let color = match status {
+            button::Status::Hovered | button::Status::Pressed => tones.soft,
+            button::Status::Active | button::Status::Disabled => tones.surface,
+        };
+        (color, tones.muted)
     };
     button::Style {
-        background: Some(pair.color.into()),
-        text_color: pair.text,
+        background: Some(background.into()),
+        text_color,
         border: Border {
             radius: 8.into(),
-            ..Default::default()
+            width: if active { 1.0 } else { 0.0 },
+            color: if active { tones.line } else { tones.canvas },
         },
         shadow: Shadow {
             offset: Vector::new(0.0, 2.0),
@@ -2622,12 +2764,13 @@ fn account_button_style(theme: &Theme, status: button::Status, active: bool) -> 
 }
 
 fn topbar_style(theme: &Theme) -> container::Style {
-    let palette = theme.extended_palette();
+    let tones = ui_tones(theme);
     container::Style {
-        background: Some(palette.background.base.color.into()),
+        background: Some(tones.surface.into()),
         border: Border {
             radius: 10.into(),
-            ..Default::default()
+            width: 1.0,
+            color: tones.line,
         },
         shadow: Shadow {
             offset: Vector::new(0.0, 5.0),
@@ -2639,34 +2782,36 @@ fn topbar_style(theme: &Theme) -> container::Style {
 }
 
 fn elevated_surface_style(theme: &Theme) -> container::Style {
-    let palette = theme.extended_palette();
+    let tones = ui_tones(theme);
     container::Style {
-        background: Some(palette.background.base.color.into()),
+        background: Some(tones.raised.into()),
         border: Border {
-            radius: 10.into(),
-            ..Default::default()
+            radius: 12.into(),
+            width: 1.0,
+            color: tones.line,
         },
         shadow: Shadow {
             offset: Vector::new(0.0, 5.0),
             blur_radius: 16.0,
-            color: shadow_color(theme, 0.10),
+            color: shadow_color(theme, 0.14),
         },
         ..Default::default()
     }
 }
 
 fn sidebar_style(theme: &Theme) -> container::Style {
-    let palette = theme.extended_palette();
+    let tones = ui_tones(theme);
     container::Style {
-        background: Some(palette.background.base.color.into()),
+        background: Some(tones.surface.into()),
         border: Border {
-            width: 0.0,
+            width: 1.0,
+            color: tones.line,
             ..Default::default()
         },
         shadow: Shadow {
-            offset: Vector::new(8.0, 0.0),
-            blur_radius: 24.0,
-            color: shadow_color(theme, 0.18),
+            offset: Vector::new(5.0, 0.0),
+            blur_radius: 18.0,
+            color: shadow_color(theme, 0.14),
         },
         ..Default::default()
     }
@@ -2699,13 +2844,13 @@ fn accent_surface_style(theme: &Theme) -> container::Style {
 }
 
 fn modal_style(theme: &Theme) -> container::Style {
-    let palette = theme.extended_palette();
+    let tones = ui_tones(theme);
     container::Style {
-        background: Some(palette.background.base.color.into()),
+        background: Some(tones.raised.into()),
         border: Border {
             radius: 12.into(),
             width: 1.0,
-            color: palette.background.strong.color,
+            color: tones.line,
         },
         shadow: Shadow {
             offset: Vector::new(0.0, 12.0),
@@ -2911,17 +3056,25 @@ pub fn theme(state: &State) -> Theme {
         ThemeMode::Dark => true,
     };
     let base = if dark {
-        Theme::Dark.palette()
-    } else {
-        Theme::Light.palette()
-    };
-    Theme::custom(
-        if dark { "System Dark" } else { "System Light" },
         Palette {
+            background: Color::from_rgb8(0x11, 0x12, 0x14),
+            text: Color::from_rgb8(0xe7, 0xe8, 0xeb),
             primary: state.accent,
-            ..base
-        },
-    )
+            success: Color::from_rgb8(0x7d, 0xb8, 0x8b),
+            warning: Color::from_rgb8(0xd4, 0x9a, 0x55),
+            danger: Color::from_rgb8(0xd9, 0x6f, 0x76),
+        }
+    } else {
+        Palette {
+            background: Color::from_rgb8(0xee, 0xf0, 0xf3),
+            text: Color::from_rgb8(0x24, 0x27, 0x2d),
+            primary: state.accent,
+            success: Color::from_rgb8(0x48, 0x7c, 0x56),
+            warning: Color::from_rgb8(0x9a, 0x69, 0x24),
+            danger: Color::from_rgb8(0xb5, 0x4f, 0x58),
+        }
+    };
+    Theme::custom(if dark { "System Dark" } else { "System Light" }, base)
 }
 
 pub fn subscription(state: &State) -> Subscription<Message> {

@@ -349,7 +349,6 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                     // topic. Existing devices normally use device-specific
                     // transport keys, so their encrypted peer key is not the
                     // account public key carried in a QR payload.
-                    swarm.connect_pairing_code(&code).await?;
                     if let Some(account_key) = account_key {
                         // The first account device uses the account identity as
                         // its transport identity. Explicit peer lookup is a
@@ -361,6 +360,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                             let _ = swarm.connect_peer_at(account_key, &endpoints).await;
                         }
                     }
+                    swarm.connect_pairing_code(&code).await?;
                     let mut pairing_peer = None;
                     loop {
                         match swarm.receive().await {
@@ -385,7 +385,8 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                                         "received account seed is invalid".to_string()
                                     })?;
                                     if let Some(expected) = account_key
-                                        && peeroxide::KeyPair::from_seed(seed).public_key != expected
+                                        && peeroxide::KeyPair::from_seed(seed).public_key
+                                            != expected
                                     {
                                         return Err(
                                             "paired device returned the wrong account identity"

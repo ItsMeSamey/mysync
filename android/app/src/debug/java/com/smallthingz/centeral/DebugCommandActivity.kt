@@ -12,6 +12,7 @@ class DebugCommandActivity : Activity() {
         super.onCreate(savedInstanceState)
         RustBridge.initialize(this)
         runCatching { CenteralBackgroundService.start(this) }
+        File(filesDir, RESULT_FILE).delete()
         Thread {
             val result = runCatching {
                 RustBridge.nativeBootstrap(filesDir.absolutePath)

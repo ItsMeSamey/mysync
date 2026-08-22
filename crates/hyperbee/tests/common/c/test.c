@@ -100,9 +100,10 @@ int test() {
         return 1;
     }
 
-    run_command("git rev-parse --show-toplevel", git_root, sizeof(git_root));
-    // trim trailing whitespace https://stackoverflow.com/a/71442959/1609380
-    strtok(git_root, "\r\t\n ");
+    if (getcwd(git_root, sizeof(git_root)) == NULL) {
+        printf("Failed to resolve test directory\n");
+        return 1;
+    }
     sprintf(storage_dir, "%s/%s", git_root, REL_PATH_TO_BASIC_DATA);
 
     void* hyperbee = hyperbee_from_storage_directory(runtime, storage_dir);

@@ -4,6 +4,7 @@
 #![allow(unused_macros)]
 
 use std::{
+    env,
     fs::File,
     io::Write,
     path::PathBuf,
@@ -45,15 +46,36 @@ macro_rules! join_paths {
 pub(crate) use join_paths;
 
 pub fn git_root() -> Result<String> {
-    let x = Command::new("sh")
-        .arg("-c")
-        .arg("git rev-parse --show-toplevel")
-        .output()?;
-    Ok(String::from_utf8(x.stdout)?.trim().to_string())
+    // These fixtures belong to the Hyperbee crate, which may itself be nested in
+    // a larger workspace/git repository.
+    Ok(env!("CARGO_MANIFEST_DIR").to_owned())
 }
 
 pub fn path_to_c_lib() -> Result<PathBuf> {
-    Ok(join_paths!(git_root()?, PATH_TO_C_LIB).parse()?)
+    Ok(target_debug_dir()?.join("libhyperbee.so"))
+}
+
+pub fn target_debug_dir() -> Result<PathBuf> {
+    if let Some(target) = env::var_os("CARGO_TARGET_DIR") {
+        return Ok(PathBuf::from(target).join("debug"));
+    }
+
+    let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for ancestor in crate_root.ancestors() {
+        let manifest = ancestor.join("Cargo.toml");
+        if std::fs::read_to_string(&manifest).is_ok_and(|contents| contents.contains("[workspace]"))
+        {
+            return Ok(ancestor.join("target/debug"));
+        }
+    }
+    for ancestor in crate_root.ancestors() {
+        let candidate = ancestor.join("target/debug");
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+
+    Ok(crate_root.join("target/debug"))
 }
 
 pub fn get_data_dir() -> Result<String> {
@@ -113,7 +135,13 @@ pub fn run_code(
 pub fn run_make_from_dir_with_arg(dir: &str, arg: &str) -> Result<Output> {
     let path = join_paths!(git_root()?, dir);
     let cmd = format!("cd {path} && flock make.lock make {arg} && rm -f make.lock ");
-    let out = check_cmd_output(Command::new("sh").arg("-c").arg(cmd).output()?)?;
+    let out = check_cmd_output(
+        Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .env("TARGET_DEBUG_DIR", target_debug_dir()?)
+            .output()?,
+    )?;
     Ok(out)
 }
 

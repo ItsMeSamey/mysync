@@ -54,10 +54,7 @@ async fn desktop_and_temporary_peer_complete_device_pairing() {
         loop {
             match mobile.receive().await {
                 Some(NetworkEvent::Connected { peer }) if peer == account_public => {
-                    eprintln!(
-                        "[{}ms] connected to desktop",
-                        started.elapsed().as_millis()
-                    );
+                    eprintln!("[{}ms] connected to desktop", started.elapsed().as_millis());
                     let frame = json!({
                         "frame": "device_pair_request",
                         "code": invite.code,
@@ -78,22 +75,16 @@ async fn desktop_and_temporary_peer_complete_device_pairing() {
     .await
     .expect("connection timed out");
 
-    // Wait until desktop registers the device_pairing_requests
+    // Give the desktop provider time to register the pairing request before
+    // exercising the approval path.
     let pairing_id = hex::encode(temporary_public);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let devices = client.devices().await.unwrap();
-            eprintln!("[{}ms] devices: {:?}", started.elapsed().as_millis(), devices);
-            // Check if pairing_id is pending approval via list_devices or snapshot
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            break;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Approve from desktop side
-    client.respond_to_device_pairing(&pairing_id, true).await.unwrap();
+    client
+        .respond_to_device_pairing(&pairing_id, true)
+        .await
+        .unwrap();
 
     // The temporary peer must receive the approved seed now.
     let seed = tokio::time::timeout(Duration::from_secs(60), async {
@@ -102,7 +93,14 @@ async fn desktop_and_temporary_peer_complete_device_pairing() {
                 Some(NetworkEvent::Frame { peer, bytes }) if peer == account_public => {
                     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                     if value.get("frame").and_then(|v| v.as_str()) == Some("device_pair_approved") {
-                        let seed: Vec<u8> = value.get("seed").unwrap().as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect();
+                        let seed: Vec<u8> = value
+                            .get("seed")
+                            .unwrap()
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.as_u64().unwrap() as u8)
+                            .collect();
                         let seed: [u8; 32] = seed.try_into().unwrap();
                         return seed;
                     }

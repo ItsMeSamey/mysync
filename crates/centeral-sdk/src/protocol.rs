@@ -110,6 +110,9 @@ pub struct DeviceRecord {
 pub struct DeviceInvite {
     /// Account to contact when redeeming this invite on another device.
     pub account_public_key: String,
+    /// Transport identity of the device that created the invite. Direct
+    /// endpoint hints are authenticated against this key.
+    pub device_public_key: String,
     pub code: String,
     pub expires_at: u64,
     /// Direct endpoint hints tried before public DHT discovery. These are

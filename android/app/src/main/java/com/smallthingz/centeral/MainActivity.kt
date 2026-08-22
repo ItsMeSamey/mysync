@@ -3,6 +3,7 @@ package com.smallthingz.centeral
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -105,10 +106,22 @@ class MainActivity : ComponentActivity() {
                 1001,
             )
         }
+        val debuggable = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         setContent {
             var themeMode by rememberSaveable { mutableStateOf(ThemeMode.System) }
             CenteralTheme(themeMode) {
-                CenteralApp(filesDir.absolutePath, themeMode, onThemeMode = { themeMode = it })
+                CenteralApp(
+                    filesDir = filesDir.absolutePath,
+                    themeMode = themeMode,
+                    onThemeMode = { themeMode = it },
+                    debugInitialTab = if (debuggable) {
+                        intent.getStringExtra("debug_tab")
+                    } else {
+                        null
+                    },
+                    debugConfirmLogout = debuggable &&
+                        intent.getBooleanExtra("debug_confirm_logout", false),
+                )
             }
         }
     }
@@ -136,7 +149,13 @@ private fun CenteralTheme(mode: ThemeMode, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun CenteralApp(filesDir: String, themeMode: ThemeMode, onThemeMode: (ThemeMode) -> Unit) {
+private fun CenteralApp(
+    filesDir: String,
+    themeMode: ThemeMode,
+    onThemeMode: (ThemeMode) -> Unit,
+    debugInitialTab: String? = null,
+    debugConfirmLogout: Boolean = false,
+) {
     var identity by remember { mutableStateOf<Identity?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var accountOperationRunning by remember { mutableStateOf(false) }
@@ -171,6 +190,8 @@ private fun CenteralApp(filesDir: String, themeMode: ThemeMode, onThemeMode: (Th
                 onLogout = { runNative(RustBridge::nativeLogout) },
                 themeMode = themeMode,
                 onThemeMode = onThemeMode,
+                debugInitialTab = debugInitialTab,
+                debugConfirmLogout = debugConfirmLogout,
             )
             else -> OnboardingScreen(
                 error = error,
@@ -348,9 +369,16 @@ private fun DashboardScreen(
     onLogout: () -> Unit,
     themeMode: ThemeMode,
     onThemeMode: (ThemeMode) -> Unit,
+    debugInitialTab: String? = null,
+    debugConfirmLogout: Boolean = false,
 ) {
     val clipboard = LocalClipboardManager.current
-    var tab by rememberSaveable { mutableStateOf(MobileTab.Overview) }
+    var tab by rememberSaveable {
+        mutableStateOf(
+            MobileTab.entries.firstOrNull { it.name.equals(debugInitialTab, ignoreCase = true) }
+                ?: MobileTab.Overview,
+        )
+    }
     var snapshot by remember { mutableStateOf<JSONObject?>(null) }
     var secretOpen by remember { mutableStateOf(false) }
     var invitePayload by remember { mutableStateOf<String?>(null) }
@@ -476,6 +504,7 @@ private fun DashboardScreen(
                                         JSONObject().apply {
                                             put("type", "centeral_device_invite")
                                             put("account_public_key", invite.getString("account_public_key"))
+                                            put("device_public_key", invite.getString("device_public_key"))
                                             put("code", invite.getString("code"))
                                             put("expires_at", invite.getLong("expires_at"))
                                             put("endpoints", invite.optJSONArray("endpoints") ?: org.json.JSONArray())
@@ -508,6 +537,7 @@ private fun DashboardScreen(
                         onExport = { secretOpen = true },
                         onLogout = onLogout,
                         onCopy = { clipboard.setText(AnnotatedString(it)) },
+                        debugConfirmLogout = debugConfirmLogout,
                     )
                 }
                 InlineError(error, onClearError)
@@ -681,8 +711,10 @@ private fun AccountPage(
     onExport: () -> Unit,
     onLogout: () -> Unit,
     onCopy: (String) -> Unit,
+    debugConfirmLogout: Boolean = false,
 ) {
     var search by rememberSaveable { mutableStateOf("") }
+    var logoutConfirmationOpen by rememberSaveable { mutableStateOf(debugConfirmLogout) }
     SectionTitle("Public connection ID")
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -761,7 +793,30 @@ private fun AccountPage(
         }
     }
     OutlinedButton(onClick = onExport, modifier = Modifier.fillMaxWidth()) { Text("Export recovery key") }
-    OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth()) { Text("Log out") }
+    OutlinedButton(
+        onClick = { logoutConfirmationOpen = true },
+        modifier = Modifier.fillMaxWidth(),
+    ) { Text("Log out") }
+    if (logoutConfirmationOpen) {
+        AlertDialog(
+            onDismissRequest = { logoutConfirmationOpen = false },
+            title = { Text("Log out of Centeral?") },
+            text = {
+                Text("This removes the account credential from this device. Synced data is kept.")
+            },
+            dismissButton = {
+                TextButton(onClick = { logoutConfirmationOpen = false }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        logoutConfirmationOpen = false
+                        onLogout()
+                    },
+                ) { Text("Log out") }
+            },
+        )
+    }
 }
 
 @Composable

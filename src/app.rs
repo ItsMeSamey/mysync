@@ -34,6 +34,26 @@ pub enum Tab {
     Account,
 }
 
+impl Tab {
+    const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Apps,
+        Self::People,
+        Self::Tunnels,
+        Self::Account,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Overview => 0,
+            Self::Apps => 1,
+            Self::People => 2,
+            Self::Tunnels => 3,
+            Self::Account => 4,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
     System,
@@ -73,6 +93,8 @@ pub struct State {
     pub navigation_open: bool,
     pub page_transition: f32,
     pub navigation_transition: f32,
+    pub hovered_navigation: Option<Tab>,
+    pub navigation_highlights: [f32; 5],
     pub modal: Option<Modal>,
     pub modal_error: Option<String>,
     pub theme_mode: ThemeMode,
@@ -114,6 +136,7 @@ pub enum Message {
     Poll,
     SystemAppearance(SystemAppearance),
     AnimationTick,
+    NavigationHovered(Option<Tab>),
     TabChanged(Tab),
     ThemeChanged(ThemeMode),
     ToggleNavigation,
@@ -160,6 +183,39 @@ pub enum Message {
     AsyncFinished(Result<String, String>),
 }
 
+fn device_seed_path(base_path: &std::path::Path) -> std::path::PathBuf {
+    base_path.join("device-seed")
+}
+
+fn ensure_device_transport_identity(base_path: &std::path::Path) -> Result<(), String> {
+    if device_seed_path(base_path).is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(base_path).map_err(|error| error.to_string())?;
+    let seed: [u8; 32] = rand::random();
+    std::fs::write(device_seed_path(base_path), hex::encode(seed))
+        .map_err(|error| error.to_string())
+}
+
+async fn start_account_swarm(
+    account: peeroxide::KeyPair,
+    base_path: std::path::PathBuf,
+) -> Result<Arc<net::Swarm>, String> {
+    ensure_device_transport_identity(&base_path)?;
+    let account_public_key = account.public_key;
+    let transport = std::fs::read_to_string(device_seed_path(&base_path))
+        .ok()
+        .and_then(|value| hex::decode(value.trim()).ok())
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .map(peeroxide::KeyPair::from_seed)
+        .unwrap_or(account);
+    let swarm = net::start_for_account(transport, account_public_key).await?;
+    if swarm.local_public_key() != account_public_key {
+        swarm.connect_account(account_public_key).await?;
+    }
+    Ok(swarm)
+}
+
 pub fn boot() -> (State, Task<Message>) {
     let data_root = directories::BaseDirs::new()
         .map(|dirs| dirs.data_dir().join("centeral"))
@@ -203,6 +259,8 @@ pub fn boot() -> (State, Task<Message>) {
         navigation_open: false,
         page_transition: 1.0,
         navigation_transition: 1.0,
+        hovered_navigation: None,
+        navigation_highlights: [1.0, 0.0, 0.0, 0.0, 0.0],
         modal: None,
         modal_error: None,
         theme_mode: ThemeMode::System,
@@ -227,8 +285,9 @@ pub fn boot() -> (State, Task<Message>) {
 
     let mut tasks = Vec::new();
     if let Some(keypair) = keypair {
+        let swarm_base_path = base_path;
         tasks.push(Task::perform(
-            async move { net::start(keypair).await },
+            start_account_swarm(keypair, swarm_base_path),
             Message::SwarmStarted,
         ));
     }
@@ -248,8 +307,9 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.snapshot = service::load_ui_snapshot(&state.base_path);
                 state.screen = Screen::Dashboard;
                 state.status = None;
+                let swarm_base_path = state.base_path.clone();
                 Task::perform(
-                    async move { net::start(keypair).await },
+                    start_account_swarm(keypair, swarm_base_path),
                     Message::SwarmStarted,
                 )
             }
@@ -267,8 +327,13 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.modal = None;
                 state.modal_error = None;
                 state.status = None;
+                if let Err(error) = ensure_device_transport_identity(&state.base_path) {
+                    state.modal_error = Some(error);
+                    return Task::none();
+                }
+                let swarm_base_path = state.base_path.clone();
                 Task::perform(
-                    async move { net::start(keypair).await },
+                    start_account_swarm(keypair, swarm_base_path),
                     Message::SwarmStarted,
                 )
             }
@@ -323,6 +388,22 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::AnimationTick => {
             state.page_transition = (state.page_transition + 0.14).min(1.0);
             state.navigation_transition = (state.navigation_transition + 0.16).min(1.0);
+            for tab in Tab::ALL {
+                let target = if state.tab == tab || state.hovered_navigation == Some(tab) {
+                    1.0
+                } else {
+                    0.0
+                };
+                let highlight = &mut state.navigation_highlights[tab.index()];
+                *highlight += (target - *highlight) * 0.22;
+                if (*highlight - target).abs() < 0.01 {
+                    *highlight = target;
+                }
+            }
+            Task::none()
+        }
+        Message::NavigationHovered(tab) => {
+            state.hovered_navigation = tab;
             Task::none()
         }
         Message::TabChanged(tab) => {
@@ -716,6 +797,7 @@ async fn create_device_invite() -> Result<String, String> {
     serde_json::to_string(&serde_json::json!({
         "type": "centeral_device_invite",
         "account_public_key": invite.account_public_key,
+        "device_public_key": invite.device_public_key,
         "code": invite.code,
         "expires_at": invite.expires_at,
         "endpoints": invite.endpoints,
@@ -939,7 +1021,7 @@ fn view_welcome(state: &State) -> Element<'_, Message> {
 fn view_dashboard(state: &State) -> Element<'_, Message> {
     with_modal(
         state,
-        responsive(move |size| view_shell(state, size.width < 860.0)).into(),
+        responsive(move |size| view_shell(state, size.width < 680.0)).into(),
     )
 }
 
@@ -1060,7 +1142,9 @@ fn view_sidebar(state: &State) -> Element<'_, Message> {
 }
 
 fn navigation_button<'a>(state: &State, tab: Tab, label: &'a str) -> Element<'a, Message> {
-    button(
+    let selected = tab == state.tab;
+    let highlight = state.navigation_highlights[tab.index()];
+    let control = button(
         row![
             container(text(tab_symbol(tab)).size(13))
                 .width(22)
@@ -1070,15 +1154,16 @@ fn navigation_button<'a>(state: &State, tab: Tab, label: &'a str) -> Element<'a,
         .spacing(8)
         .align_y(alignment::Vertical::Center),
     )
-    .style(if tab == state.tab {
-        selected_button_style
-    } else {
-        navigation_button_style
+    .style(move |theme, status| {
+        animated_navigation_button_style(theme, status, highlight, selected)
     })
     .padding([8, 9])
     .width(Length::Fill)
-    .on_press(Message::TabChanged(tab))
-    .into()
+    .on_press(Message::TabChanged(tab));
+    mouse_area(control)
+        .on_enter(Message::NavigationHovered(Some(tab)))
+        .on_exit(Message::NavigationHovered(None))
+        .into()
 }
 
 fn tab_symbol(tab: Tab) -> &'static str {
@@ -1132,17 +1217,7 @@ fn view_navigation_panel(state: &State) -> Element<'_, Message> {
         (Tab::Tunnels, "Tunnels"),
         (Tab::Account, "Account"),
     ] {
-        items = items.push(
-            button(label)
-                .style(if tab == state.tab {
-                    selected_button_style
-                } else {
-                    button::text
-                })
-                .padding([10, 12])
-                .width(Length::Fill)
-                .on_press(Message::TabChanged(tab)),
-        );
+        items = items.push(navigation_button(state, tab, label));
     }
     items.into()
 }
@@ -2688,23 +2763,47 @@ fn selected_button_style(theme: &Theme, status: button::Status) -> button::Style
     }
 }
 
-fn navigation_button_style(theme: &Theme, status: button::Status) -> button::Style {
+fn animated_navigation_button_style(
+    theme: &Theme,
+    status: button::Status,
+    highlight: f32,
+    selected: bool,
+) -> button::Style {
     let tones = ui_tones(theme);
-    let background = match status {
-        button::Status::Hovered | button::Status::Pressed => Some(tones.soft.into()),
-        button::Status::Active | button::Status::Disabled => None,
+    let interaction = match status {
+        button::Status::Hovered | button::Status::Pressed => 0.12,
+        button::Status::Active | button::Status::Disabled => 0.0,
+    };
+    let progress = (highlight + interaction).min(1.0);
+    let border_color = Color {
+        a: tones.line.a * progress,
+        ..tones.line
     };
     button::Style {
-        background,
-        text_color: match status {
-            button::Status::Hovered | button::Status::Pressed => tones.text,
-            button::Status::Active | button::Status::Disabled => tones.muted,
-        },
+        background: (progress > 0.01 || selected)
+            .then(|| mix_color(tones.surface, tones.pressed, progress * 0.72).into()),
+        text_color: mix_color(tones.muted, tones.text, progress),
         border: Border {
-            radius: 7.into(),
-            ..Default::default()
+            radius: 8.into(),
+            width: progress,
+            color: border_color,
+        },
+        shadow: Shadow {
+            offset: Vector::new(0.0, 1.0 + progress),
+            blur_radius: 5.0 * progress,
+            color: shadow_color(theme, 0.16 * progress),
         },
         ..Default::default()
+    }
+}
+
+fn mix_color(from: Color, to: Color, amount: f32) -> Color {
+    let amount = amount.clamp(0.0, 1.0);
+    Color {
+        r: from.r + (to.r - from.r) * amount,
+        g: from.g + (to.g - from.g) * amount,
+        b: from.b + (to.b - from.b) * amount,
+        a: from.a + (to.a - from.a) * amount,
     }
 }
 
@@ -3083,8 +3182,17 @@ pub fn subscription(state: &State) -> Subscription<Message> {
     } else {
         Subscription::none()
     };
+    let navigation_highlight_animating = Tab::ALL.into_iter().any(|tab| {
+        let target = if state.tab == tab || state.hovered_navigation == Some(tab) {
+            1.0
+        } else {
+            0.0
+        };
+        (state.navigation_highlights[tab.index()] - target).abs() >= 0.01
+    });
     let animation = if state.page_transition < 1.0
         || (state.navigation_open && state.navigation_transition < 1.0)
+        || navigation_highlight_animating
     {
         iced::time::every(std::time::Duration::from_millis(16)).map(|_| Message::AnimationTick)
     } else {

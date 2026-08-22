@@ -57,6 +57,15 @@ impl MobileRuntime {
         self.files_dir.join("device-seed")
     }
 
+    fn ensure_device_transport_identity(&self) -> Result<(), String> {
+        if self.device_seed_path().is_file() {
+            return Ok(());
+        }
+        let seed: [u8; 32] = rand::random();
+        std::fs::write(self.device_seed_path(), hex::encode(seed))
+            .map_err(|error| error.to_string())
+    }
+
     fn transport_keypair(&self, account_seed: [u8; 32]) -> peeroxide::KeyPair {
         std::fs::read_to_string(self.device_seed_path())
             .ok()
@@ -234,6 +243,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeBootstrap(
         let mut runtime = MobileRuntime::new(PathBuf::from(path))?;
         let response = match runtime.account_store().load() {
             Ok(identity) => {
+                runtime.ensure_device_transport_identity()?;
                 runtime.start_provider(identity.keypair())?;
                 runtime.identity_json()?
             }
@@ -258,6 +268,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeCreateAcco
             .account_store()
             .create()
             .map_err(|error| error.to_string())?;
+        runtime.ensure_device_transport_identity()?;
         runtime.start_provider(identity.keypair())?;
         runtime.identity_json()
     });
@@ -280,6 +291,10 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRestoreAcc
                 .account_store()
                 .import_seed(seed)
                 .map_err(|error| error.to_string())?;
+            // A recovery key restores the account, not the old machine's
+            // transport identity. Give this installation its own device key;
+            // the signed account hello enrolls it in the linked-device list.
+            runtime.ensure_device_transport_identity()?;
             runtime.start_provider(identity.keypair())?;
             runtime.identity_json()
         })
@@ -298,7 +313,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
     let result = rust_string(&mut env, &payload).and_then(|payload| {
         let payload = payload.trim();
         let parsed = serde_json::from_str::<serde_json::Value>(payload).ok();
-        let (account_key, code, endpoints) = if let Some(payload) = parsed {
+        let (account_key, device_key, code, endpoints) = if let Some(payload) = parsed {
             let invite_type = payload.get("type").and_then(|value| value.as_str());
             if invite_type.is_some() && invite_type != Some("centeral_device_invite") {
                 return Err("this QR code is not a Centeral device invite".to_string());
@@ -317,6 +332,17 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                 .and_then(|value| value.as_str())
                 .ok_or_else(|| "invite is missing its code".to_string())?
                 .to_string();
+            let device_key = payload
+                .get("device_public_key")
+                .and_then(|value| value.as_str())
+                .map(|value| {
+                    hex::decode(value)
+                        .map_err(|error| error.to_string())?
+                        .try_into()
+                        .map_err(|_| "invite device public key is invalid".to_string())
+                })
+                .transpose()?
+                .unwrap_or(account_key);
             let endpoints = payload
                 .get("endpoints")
                 .and_then(|value| value.as_array())
@@ -324,7 +350,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                 .flatten()
                 .filter_map(|value| value.as_str().map(str::to_owned))
                 .collect();
-            (Some(account_key), code, endpoints)
+            (Some(account_key), Some(device_key), code, endpoints)
         } else {
             let code = payload
                 .strip_prefix("centeral://device/")
@@ -334,7 +360,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
             if !code.starts_with("CNT-") {
                 return Err("enter a Centeral pairing code or scan its QR code".to_string());
             }
-            (None, code, Vec::new())
+            (None, None, code, Vec::new())
         };
         let device_name = rust_string(&mut env, &device_name)?;
         let platform = rust_string(&mut env, &platform)?;
@@ -349,15 +375,24 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                     // topic. Existing devices normally use device-specific
                     // transport keys, so their encrypted peer key is not the
                     // account public key carried in a QR payload.
-                    if let Some(account_key) = account_key {
-                        // The first account device uses the account identity as
-                        // its transport identity. Explicit peer lookup is a
-                        // useful second route when both devices sit behind the
-                        // same NAT and topic hole-punching cannot hairpin.
+                    if let Some(device_key) = device_key {
+                        // Explicit endpoint hints are tied to the inviting
+                        // device's transport identity, which is distinct from
+                        // the account identity on every installation.
                         if endpoints.is_empty() {
-                            let _ = swarm.connect_peer(account_key).await;
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(4),
+                                swarm.connect_peer(device_key),
+                            )
+                            .await;
                         } else {
-                            let _ = swarm.connect_peer_at(account_key, &endpoints).await;
+                            // A broken or filtered LAN route must never
+                            // prevent the pairing-code rendezvous fallback.
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(4),
+                                swarm.connect_peer_at(device_key, &endpoints),
+                            )
+                            .await;
                         }
                     }
                     swarm.connect_pairing_code(&code).await?;

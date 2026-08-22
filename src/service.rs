@@ -65,6 +65,8 @@ enum PeerFrame {
     AccountHello {
         account_public_key: String,
         device_id: String,
+        device_name: String,
+        platform: String,
         signature: String,
     },
     ConnectionRequest {
@@ -184,14 +186,24 @@ fn default_connection_policy() -> ConnectionPolicy {
     ConnectionPolicy::Open
 }
 
-fn account_hello_bytes(account_public_key: &str, device_id: &str) -> Vec<u8> {
-    format!("centeral-account-device-alpha\0{account_public_key}\0{device_id}").into_bytes()
+fn account_hello_bytes(
+    account_public_key: &str,
+    device_id: &str,
+    device_name: &str,
+    platform: &str,
+) -> Vec<u8> {
+    format!(
+        "centeral-account-device-alpha\0{account_public_key}\0{device_id}\0{device_name}\0{platform}"
+    )
+    .into_bytes()
 }
 
 fn verify_account_hello(
     peer: [u8; 32],
     account_public_key: &str,
     device_id: &str,
+    device_name: &str,
+    platform: &str,
     signature: &str,
 ) -> bool {
     if device_id != hex::encode(peer) {
@@ -213,7 +225,7 @@ fn verify_account_hello(
     };
     VerifyingKey::from_bytes(&public).is_ok_and(|key| {
         key.verify(
-            &account_hello_bytes(account_public_key, device_id),
+            &account_hello_bytes(account_public_key, device_id, device_name, platform),
             &Signature::from_bytes(&signature),
         )
         .is_ok()
@@ -367,19 +379,67 @@ impl CenteralService {
             PeerFrame::AccountHello {
                 account_public_key,
                 device_id,
+                device_name,
+                platform,
                 signature,
             } => {
-                if verify_account_hello(peer, account_public_key, device_id, signature) {
+                if verify_account_hello(
+                    peer,
+                    account_public_key,
+                    device_id,
+                    device_name,
+                    platform,
+                    signature,
+                ) {
                     if let Ok(mut accounts) = self.peer_accounts.write() {
                         accounts.insert(peer, account_public_key.clone());
                     }
                     let trusted = {
-                        let state = self.state.lock().await;
-                        account_public_key == &state.local_public_key
-                            && state
+                        let mut state = self.state.lock().await;
+                        let same_account = account_public_key == &state.local_public_key;
+                        let mut changed = None;
+                        let own_device = if same_account {
+                            if let Some(device) = state
                                 .devices
-                                .iter()
-                                .any(|device| device.id == *device_id && !device.revoked)
+                                .iter_mut()
+                                .find(|device| device.id == *device_id)
+                            {
+                                if !device.revoked {
+                                    device.last_seen_at = unix_millis();
+                                    if !device_name.trim().is_empty() {
+                                        device.name = device_name.trim().into();
+                                    }
+                                    if !platform.trim().is_empty() {
+                                        device.platform = platform.trim().into();
+                                    }
+                                    changed = Some(device.clone());
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                let now = unix_millis();
+                                let device = DeviceRecord {
+                                    id: device_id.clone(),
+                                    name: fallback_name(device_name, "Recovered device"),
+                                    platform: fallback_name(platform, "Unknown"),
+                                    added_at: now,
+                                    last_seen_at: now,
+                                    current: false,
+                                    revoked: false,
+                                };
+                                state.devices.push(device.clone());
+                                changed = Some(device);
+                                true
+                            }
+                        } else {
+                            false
+                        };
+                        if let Some(device) = changed {
+                            broadcast_event(&mut state, Event::DeviceChanged(device));
+                            let _ = self.persist(&state);
+                        }
+                        own_device
                             || state.people.iter().any(|person| {
                                 person.public_key == *account_public_key
                                     && person.status == ConnectionStatus::Connected
@@ -1027,19 +1087,36 @@ impl CenteralService {
 
     async fn handle_peer_connected(&self, peer: [u8; 32]) {
         if let (Some(network), Some(seed)) = (&self.network, self.pairing_seed) {
-            let (account_public_key, device_id) = {
+            let (account_public_key, device_id, device_name, platform) = {
                 let state = self.state.lock().await;
+                let current = state
+                    .devices
+                    .iter()
+                    .find(|device| device.id == state.current_device_id);
                 (
                     state.local_public_key.clone(),
                     state.current_device_id.clone(),
+                    current
+                        .map(|device| device.name.clone())
+                        .unwrap_or_else(local_device_name),
+                    current
+                        .map(|device| device.platform.clone())
+                        .unwrap_or_else(|| std::env::consts::OS.into()),
                 )
             };
             let signature = SigningKey::from_bytes(&seed)
-                .sign(&account_hello_bytes(&account_public_key, &device_id))
+                .sign(&account_hello_bytes(
+                    &account_public_key,
+                    &device_id,
+                    &device_name,
+                    &platform,
+                ))
                 .to_bytes();
             if let Ok(bytes) = serde_json::to_vec(&PeerFrame::AccountHello {
                 account_public_key,
                 device_id,
+                device_name,
+                platform,
                 signature: hex::encode(signature),
             }) {
                 let _ = network.send(peer, bytes).await;
@@ -2466,6 +2543,7 @@ impl Handler for CenteralService {
                     .retain(|invite| invite.expires_at > now);
                 let mut invite = DeviceInvite {
                     account_public_key: state.local_public_key.clone(),
+                    device_public_key: state.current_device_id.clone(),
                     code: format_device_invite_code(),
                     expires_at: now + expires_in_ms.min(MAX_DEVICE_INVITE_LIFETIME_MS),
                     endpoints: Vec::new(),
@@ -5083,17 +5161,79 @@ fn account_device_proofs_bind_the_transport_key_to_the_account() {
     let device = [23; 32];
     let account_id = hex::encode(account.verifying_key().to_bytes());
     let device_id = hex::encode(device);
-    let signature = account.sign(&account_hello_bytes(&account_id, &device_id));
+    let signature = account.sign(&account_hello_bytes(
+        &account_id,
+        &device_id,
+        "Workstation",
+        "linux",
+    ));
     assert!(verify_account_hello(
         device,
         &account_id,
         &device_id,
+        "Workstation",
+        "linux",
         &hex::encode(signature.to_bytes())
     ));
     assert!(!verify_account_hello(
         [24; 32],
         &account_id,
         &device_id,
+        "Workstation",
+        "linux",
         &hex::encode(signature.to_bytes())
     ));
+}
+
+#[tokio::test]
+async fn signed_recovery_device_hello_enrolls_a_visible_linked_device() {
+    let temp = tempfile::tempdir().unwrap();
+    let account_seed = [51; 32];
+    let account = SigningKey::from_bytes(&account_seed);
+    let account_id = hex::encode(account.verifying_key().to_bytes());
+    let service = CenteralService::open_with_state_key(
+        temp.path().to_path_buf(),
+        Some(derive_state_key(&account_seed)),
+    )
+    .unwrap()
+    .with_pairing_seed(Some(account_seed));
+    service
+        .set_local_public_key(account_id.clone())
+        .await
+        .unwrap();
+
+    let device = peeroxide::KeyPair::from_seed([52; 32]);
+    let device_id = hex::encode(device.public_key);
+    let device_name = "Recovered laptop";
+    let platform = "linux";
+    let signature = account.sign(&account_hello_bytes(
+        &account_id,
+        &device_id,
+        device_name,
+        platform,
+    ));
+
+    service
+        .handle_peer_frame(
+            device.public_key,
+            PeerFrame::AccountHello {
+                account_public_key: account_id,
+                device_id: device_id.clone(),
+                device_name: device_name.into(),
+                platform: platform.into(),
+                signature: hex::encode(signature.to_bytes()),
+            },
+        )
+        .await;
+
+    let state = service.state.lock().await;
+    let linked = state
+        .devices
+        .iter()
+        .find(|entry| entry.id == device_id)
+        .expect("signed recovery device should be enrolled");
+    assert_eq!(linked.name, device_name);
+    assert_eq!(linked.platform, platform);
+    assert!(!linked.current);
+    assert!(!linked.revoked);
 }

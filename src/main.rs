@@ -8,6 +8,10 @@ fn main() -> iced::Result {
     iced::application(app::boot, app::update, app::view)
         .theme(app::theme)
         .subscription(app::subscription)
+        // Iced already multiplies this by the compositor scale. Centeral uses
+        // a deliberately roomier 1.5x application scale on top so controls
+        // remain comfortably sized on high-density desktop displays.
+        .scale_factor(|_| 1.5)
         .font(include_bytes!("../assets/SpaceGrotesk.ttf").as_slice())
         .default_font(iced::Font::with_name("Space Grotesk"))
         .window(iced::window::Settings {

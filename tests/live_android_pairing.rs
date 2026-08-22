@@ -171,6 +171,7 @@ async fn live_physical_android_device_pairs_with_host() {
     let invite_json = serde_json::json!({
         "type": "centeral_device_invite",
         "account_public_key": invite.account_public_key,
+        "device_public_key": invite.device_public_key,
         "code": invite.code,
         "endpoints": invite.endpoints,
     })
@@ -266,6 +267,26 @@ async fn live_physical_android_device_pairs_with_host() {
     })
     .await
     .expect("android device debug result timed out");
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let host_devices = client.devices().await.unwrap_or_default();
+            let android_devices = android_request(
+                adb_device,
+                "com.centeral.live-android-test",
+                &Request::ListDevices,
+            )
+            .await;
+            if host_devices.len() >= 2
+                && matches!(android_devices, Ok(Response::Devices(devices)) if devices.len() >= 2)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("linked devices were not visible on both desktop and Android");
 
     tokio::time::timeout(Duration::from_secs(90), async {
         loop {

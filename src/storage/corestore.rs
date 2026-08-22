@@ -1,0 +1,6002 @@
+//! Native HypercoreStorage/Corestore RocksDB backend.
+//!
+//! HypercoreStorage's `corestore` column family is the durable authority.
+//! The current core engine still consumes byte-oriented `StoreInfo` codecs, so
+//! this module exposes transient byte views where necessary, but those views do
+//! not define Corestore session, transaction, migration, or snapshot semantics.
+//! Blocks and Merkle nodes remain keyed records and are fetched lazily.
+
+use async_trait::async_trait;
+use compact_encoding::CompactEncoding;
+use futures::future::Either;
+use rocksdb::{
+    BlockBasedOptions, ColumnFamilyDescriptor, DB, DBCompressionType, Direction, IteratorMode,
+    Options, WriteBatch as RocksWriteBatch, WriteOptions,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt,
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex as StdMutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread::JoinHandle,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use crate::{
+    HypercoreError, PartialKeypair,
+    bitfield::BitfieldPageProvider,
+    common::{Store, StoreInfo, StoreInfoInstruction, StoreInfoType},
+    crypto::{Manifest, discovery_key},
+    oplog::{Header, HeaderHints, HeaderTree, Oplog},
+};
+use hypercore_schema::{Hash, Node};
+
+use super::{Storage, map_random_access_err};
+use random_access_storage::{RandomAccess, RandomAccessError};
+
+const COLUMN_FAMILY: &str = "corestore";
+const SCHEMA_VERSION: u64 = 2;
+const CORE_VERSION: u64 = 2;
+const TREE_NODE_SIZE: u64 = 40;
+const BITFIELD_PAGE_BYTES: u64 = 4096;
+const JS_MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
+
+const TL_HEAD: u64 = 0;
+const TL_CORE_BY_DKEY: u64 = 1;
+const TL_CORE_BY_ALIAS: u64 = 2;
+const TL_CORE: u64 = 3;
+const TL_DATA: u64 = 4;
+const TL_GROUP_BY_TOPIC: u64 = 5;
+const TL_GROUP: u64 = 6;
+
+const CORE_AUTH: u64 = 0;
+const CORE_SESSIONS: u64 = 1;
+const CORE_GROUP: u64 = 2;
+
+const DATA_HEAD: u64 = 0;
+const DATA_DEPENDENCY: u64 = 1;
+const DATA_HINTS: u64 = 2;
+const DATA_BLOCK: u64 = 3;
+const DATA_TREE: u64 = 4;
+const DATA_BITFIELD: u64 = 5;
+const DATA_USER_DATA: u64 = 6;
+const DATA_LOCAL: u64 = 7;
+const DATA_MARK: u64 = 8;
+
+/// RocksDB settings used by the native Corestore backend.
+#[derive(Debug, Clone)]
+pub struct CorestoreConfig {
+    /// Request an fsync-backed RocksDB write for every Hypercore storage flush.
+    /// RocksDB WAL durability is still enabled when this is false.
+    pub sync: bool,
+    /// Integrated BlobDB file size. HypercoreStorage defaults to 256 MiB.
+    pub blob_file_size: u64,
+    /// Optional Corestore DeviceFile id. Existing non-empty ids must match.
+    pub id: Option<String>,
+    /// Wait for the `CORESTORE` DeviceFile lock instead of failing fast.
+    pub wait: bool,
+    /// Skip DeviceFile validation/locking for an explicitly backup-safe open.
+    pub allow_backup: bool,
+    /// Create a recovery marker for any RocksDB open error, not only backwards
+    /// sequence-number errors.
+    pub always_recover: bool,
+}
+
+/// Authentication metadata stored by HypercoreStorage for one core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorestoreAuth {
+    /// Public Hypercore key.
+    pub key: [u8; 32],
+    /// Discovery key derived from `key`.
+    pub discovery_key: [u8; 32],
+    /// Optional manifest governing signature verification.
+    pub manifest: Option<Manifest>,
+    /// Persisted public or secret signing key pair.
+    pub key_pair: Option<PartialKeypair>,
+    /// Optional persisted block-encryption key.
+    pub encryption_key: Option<Vec<u8>>,
+}
+
+/// Persisted Hypercore head metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorestoreHead {
+    /// Current fork identifier.
+    pub fork: u64,
+    /// Authenticated block length.
+    pub length: u64,
+    /// Aggregate Merkle root hash.
+    pub root_hash: [u8; 32],
+    /// Optional authenticated head signature.
+    pub signature: Option<Vec<u8>>,
+    /// Storage group timestamp for this head.
+    pub timestamp: u64,
+}
+
+/// Persisted Hypercore hints metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorestoreHints {
+    /// Largest locally contiguous block prefix.
+    pub contiguous_length: u64,
+    /// Persisted remote contiguous-length hint.
+    pub remote_contiguous_length: u64,
+    /// Non-zero while recovery is active.
+    pub recovering: u64,
+}
+
+/// Store-level information for one discovery key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorestoreInfo {
+    /// Discovery key used to locate the core.
+    pub discovery_key: [u8; 32],
+    /// Persisted core-record schema version.
+    pub version: u64,
+    /// Store-wide core namespace pointer.
+    pub core_pointer: u64,
+    /// Current logical data namespace pointer.
+    pub data_pointer: u64,
+    /// Authentication metadata, when initialized.
+    pub auth: Option<CorestoreAuth>,
+    /// Authenticated head, when non-empty.
+    pub head: Option<CorestoreHead>,
+    /// Persisted performance and recovery hints.
+    pub hints: Option<CorestoreHints>,
+}
+
+impl Default for CorestoreConfig {
+    fn default() -> Self {
+        Self {
+            sync: false,
+            blob_file_size: 256 * 1024 * 1024,
+            id: None,
+            wait: false,
+            allow_backup: false,
+            always_recover: false,
+        }
+    }
+}
+
+/// Shared handle to one Corestore database.
+///
+/// Reusing this handle avoids attempting to acquire RocksDB's process lock more
+/// than once and is the preferred way to open multiple cores from one store.
+#[derive(Clone)]
+pub struct CorestoreHandle {
+    inner: Arc<CorestoreDb>,
+}
+
+impl fmt::Debug for CorestoreHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CorestoreHandle")
+            .field("path", &self.inner.root)
+            .finish()
+    }
+}
+
+/// Bounded cursor over Corestore discovery-key records.
+///
+/// Each `next()` seeks from the last returned key, so iteration does not retain
+/// the full store index in memory.
+#[derive(Debug, Clone)]
+pub struct DiscoveryKeyCursor {
+    db: Arc<CorestoreDb>,
+    prefix: Vec<u8>,
+    after: Option<Vec<u8>>,
+    done: bool,
+}
+
+impl DiscoveryKeyCursor {
+    /// Return the next discovery key in Corestore key order.
+    pub fn next(&mut self) -> Result<Option<[u8; 32]>, HypercoreError> {
+        if self.done {
+            return Ok(None);
+        }
+        let cf = self.db.cf()?;
+        let start = self.after.as_deref().unwrap_or(&self.prefix);
+        for row in self
+            .db
+            .db
+            .iterator_cf(cf, IteratorMode::From(start, Direction::Forward))
+        {
+            let (key, _) = row.map_err(rocks_error)?;
+            if !key.starts_with(&self.prefix) {
+                self.done = true;
+                return Ok(None);
+            }
+            if self
+                .after
+                .as_deref()
+                .is_some_and(|after| key.as_ref() <= after)
+            {
+                continue;
+            }
+            let tail = key
+                .get(self.prefix.len()..)
+                .ok_or_else(|| corrupt_key("short discovery-key index"))?;
+            let discovery_key = tail
+                .try_into()
+                .map_err(|_| corrupt_key("discovery-key index is not 32 bytes"))?;
+            self.after = Some(key.into_vec());
+            return Ok(Some(discovery_key));
+        }
+        self.done = true;
+        Ok(None)
+    }
+}
+
+/// Bounded cursor over aliases in one Corestore namespace.
+#[derive(Debug, Clone)]
+pub struct AliasCursor {
+    db: Arc<CorestoreDb>,
+    prefix: Vec<u8>,
+    after: Option<Vec<u8>>,
+    done: bool,
+}
+
+impl AliasCursor {
+    /// Return the next `(name, discovery_key)` pair in Corestore key order.
+    pub fn next(&mut self) -> Result<Option<(String, [u8; 32])>, HypercoreError> {
+        if self.done {
+            return Ok(None);
+        }
+        let cf = self.db.cf()?;
+        let start = self.after.as_deref().unwrap_or(&self.prefix);
+        for row in self
+            .db
+            .db
+            .iterator_cf(cf, IteratorMode::From(start, Direction::Forward))
+        {
+            let (key, value) = row.map_err(rocks_error)?;
+            if !key.starts_with(&self.prefix) {
+                self.done = true;
+                return Ok(None);
+            }
+            if self
+                .after
+                .as_deref()
+                .is_some_and(|after| key.as_ref() <= after)
+            {
+                continue;
+            }
+            let name = decode_index_string_tail(&key, self.prefix.len())?;
+            let discovery_key = value
+                .as_ref()
+                .try_into()
+                .map_err(|_| corrupt_value("alias discovery key is not 32 bytes"))?;
+            self.after = Some(key.into_vec());
+            return Ok(Some((name, discovery_key)));
+        }
+        self.done = true;
+        Ok(None)
+    }
+}
+
+impl CorestoreHandle {
+    /// Open or create a HypercoreStorage/Corestore directory.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, HypercoreError> {
+        Self::open_with_config(path, CorestoreConfig::default())
+    }
+
+    /// Open with explicit RocksDB durability/storage settings.
+    pub fn open_with_config(
+        path: impl AsRef<Path>,
+        config: CorestoreConfig,
+    ) -> Result<Self, HypercoreError> {
+        let root = absolute_path(path.as_ref())?;
+        std::fs::create_dir_all(&root)?;
+        let registry = DB_REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()));
+        let mut registry = registry.lock().expect("corestore registry poisoned");
+        registry.retain(|_, weak| weak.strong_count() != 0);
+        if let Some(existing) = registry.get(&root).and_then(Weak::upgrade) {
+            if existing.sync != config.sync
+                || existing.blob_file_size != config.blob_file_size
+                || existing.id != config.id
+                || existing.allow_backup != config.allow_backup
+            {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Corestore path is already open with different RocksDB settings"
+                        .into(),
+                });
+            }
+            return Ok(Self { inner: existing });
+        }
+        let db = Arc::new(CorestoreDb::open(root.clone(), &config)?);
+        registry.insert(root, Arc::downgrade(&db));
+        Ok(Self { inner: db })
+    }
+
+    /// Filesystem root containing the `db` directory used by HypercoreStorage.
+    pub fn path(&self) -> &Path {
+        &self.inner.root
+    }
+
+    /// Discovery key marked as the Corestore default core, if one exists.
+    pub fn default_discovery_key(&self) -> Result<Option<[u8; 32]>, HypercoreError> {
+        Ok(self
+            .inner
+            .read_store_head()?
+            .and_then(|head| head.default_discovery_key))
+    }
+
+    /// Corestore seed, if present.
+    pub fn seed(&self) -> Result<Option<[u8; 32]>, HypercoreError> {
+        Ok(self.inner.read_store_head()?.and_then(|head| head.seed))
+    }
+
+    /// Set the Corestore seed. If `overwrite` is false an existing seed wins.
+    pub fn set_seed(&self, seed: [u8; 32], overwrite: bool) -> Result<[u8; 32], HypercoreError> {
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .expect("corestore write lock poisoned");
+        let mut head = self.inner.read_store_head()?.unwrap_or(StoreHead {
+            version: SCHEMA_VERSION,
+            ..StoreHead::default()
+        });
+        if head.seed.is_none() || overwrite {
+            head.seed = Some(seed);
+        }
+        let result = head.seed.expect("seed is set");
+        let mut batch = CorestoreBatch::default();
+        batch.put_cf(self.inner.cf()?, key_store_head(), encode_store_head(&head));
+        self.inner.write(&batch)?;
+        Ok(result)
+    }
+
+    /// Set the default discovery key. If `overwrite` is false an existing key wins.
+    pub fn set_default_discovery_key(
+        &self,
+        discovery_key: [u8; 32],
+        overwrite: bool,
+    ) -> Result<[u8; 32], HypercoreError> {
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .expect("corestore write lock poisoned");
+        let mut head = self.inner.read_store_head()?.unwrap_or(StoreHead {
+            version: SCHEMA_VERSION,
+            ..StoreHead::default()
+        });
+        if head.default_discovery_key.is_none() || overwrite {
+            head.default_discovery_key = Some(discovery_key);
+        }
+        let result = head
+            .default_discovery_key
+            .expect("default discovery key is set");
+        let mut batch = CorestoreBatch::default();
+        batch.put_cf(self.inner.cf()?, key_store_head(), encode_store_head(&head));
+        self.inner.write(&batch)?;
+        Ok(result)
+    }
+
+    /// Test whether a discovery-key record exists.
+    pub fn has_core(
+        &self,
+        discovery_key: [u8; 32],
+        if_migrated: bool,
+    ) -> Result<bool, HypercoreError> {
+        let Some(record) = read_core_record(self.inner.as_ref(), &discovery_key)? else {
+            return Ok(false);
+        };
+        Ok(!if_migrated || record.version != 0)
+    }
+
+    /// Read a core's authentication record without opening the core.
+    pub fn get_auth(
+        &self,
+        discovery_key: [u8; 32],
+    ) -> Result<Option<CorestoreAuth>, HypercoreError> {
+        let Some(record) = read_core_record(self.inner.as_ref(), &discovery_key)? else {
+            return Ok(None);
+        };
+        self.inner
+            .get(&key_auth(record.core_pointer))?
+            .map(|raw| decode_auth(&raw).map(CorestoreAuth::from))
+            .transpose()
+    }
+
+    /// Read the store metadata for one core without opening it.
+    pub fn get_info(
+        &self,
+        discovery_key: [u8; 32],
+    ) -> Result<Option<CorestoreInfo>, HypercoreError> {
+        let Some(record) = read_core_record(self.inner.as_ref(), &discovery_key)? else {
+            return Ok(None);
+        };
+        let auth = self
+            .inner
+            .get(&key_auth(record.core_pointer))?
+            .map(|raw| decode_auth(&raw).map(CorestoreAuth::from))
+            .transpose()?;
+        let head = self
+            .inner
+            .get(&key_head(record.data_pointer))?
+            .map(|raw| decode_head(&raw).map(CorestoreHead::from))
+            .transpose()?;
+        let hints = self
+            .inner
+            .get(&key_hints(record.data_pointer))?
+            .map(|raw| decode_hints(&raw).map(CorestoreHints::from))
+            .transpose()?;
+        Ok(Some(CorestoreInfo {
+            discovery_key,
+            version: record.version,
+            core_pointer: record.core_pointer,
+            data_pointer: record.data_pointer,
+            auth,
+            head,
+            hints,
+        }))
+    }
+
+    /// Create a bounded cursor over discovery keys in Corestore key order.
+    pub fn discovery_key_cursor(&self) -> DiscoveryKeyCursor {
+        DiscoveryKeyCursor {
+            db: self.inner.clone(),
+            prefix: key_parts(&[TL_CORE_BY_DKEY]),
+            after: None,
+            done: false,
+        }
+    }
+
+    /// Enumerate all discovery keys in Corestore key order.
+    /// Prefer [`CorestoreHandle::discovery_key_cursor`] for large stores.
+    pub fn discovery_keys(&self) -> Result<Vec<[u8; 32]>, HypercoreError> {
+        let mut cursor = self.discovery_key_cursor();
+        let mut keys = Vec::new();
+        while let Some(key) = cursor.next()? {
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
+    /// Resolve one `{namespace, name}` alias.
+    pub fn get_alias(
+        &self,
+        namespace: [u8; 32],
+        name: &str,
+    ) -> Result<Option<[u8; 32]>, HypercoreError> {
+        let alias = CoreAlias {
+            name: name.to_owned(),
+            namespace,
+        };
+        self.inner
+            .get(&key_core_by_alias(&alias))?
+            .map(|raw| {
+                raw.as_slice()
+                    .try_into()
+                    .map_err(|_| corrupt_value("alias discovery key is not 32 bytes"))
+            })
+            .transpose()
+    }
+
+    /// Create a bounded cursor over aliases in one namespace.
+    pub fn alias_cursor(&self, namespace: [u8; 32]) -> AliasCursor {
+        AliasCursor {
+            db: self.inner.clone(),
+            prefix: key_core_by_alias_prefix(&namespace),
+            after: None,
+            done: false,
+        }
+    }
+
+    /// Enumerate aliases in one namespace.
+    /// Prefer [`CorestoreHandle::alias_cursor`] for large stores.
+    pub fn aliases(&self, namespace: [u8; 32]) -> Result<Vec<(String, [u8; 32])>, HypercoreError> {
+        let mut cursor = self.alias_cursor(namespace);
+        let mut aliases = Vec::new();
+        while let Some(alias) = cursor.next()? {
+            aliases.push(alias);
+        }
+        Ok(aliases)
+    }
+
+    /// Mark every stored core as recovering with one shared timestamp.
+    pub fn set_recovering(&self) -> Result<u64, HypercoreError> {
+        let recovering = now_millis();
+        let mut cursor = self.discovery_key_cursor();
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .expect("corestore write lock poisoned");
+        let cf = self.inner.cf()?;
+        let mut batch = CorestoreBatch::default();
+        let mut pending = 0usize;
+        while let Some(discovery_key) = cursor.next()? {
+            let Some(record) = read_core_record(self.inner.as_ref(), &discovery_key)? else {
+                continue;
+            };
+            let mut hints = self
+                .inner
+                .get(&key_hints(record.data_pointer))?
+                .map(|raw| decode_hints(&raw))
+                .transpose()?
+                .unwrap_or_default();
+            hints.recovering = recovering;
+            batch.put_cf(cf, key_hints(record.data_pointer), encode_hints(&hints));
+            pending += 1;
+            if pending >= 16 * 1024 {
+                self.inner.write(&batch)?;
+                batch = CorestoreBatch::default();
+                pending = 0;
+            }
+        }
+        if pending != 0 {
+            self.inner.write(&batch)?;
+        }
+        Ok(recovering)
+    }
+
+    /// Apply HypercoreStorage's manifest-v0 audit repair.
+    pub fn audit(&self) -> Result<usize, HypercoreError> {
+        let mut cursor = self.discovery_key_cursor();
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .expect("corestore write lock poisoned");
+        let cf = self.inner.cf()?;
+        let mut repaired = 0;
+        while let Some(discovery_key) = cursor.next()? {
+            let Some(record) = read_core_record(self.inner.as_ref(), &discovery_key)? else {
+                continue;
+            };
+            let Some(raw) = self.inner.get(&key_auth(record.core_pointer))? else {
+                continue;
+            };
+            let mut auth = decode_auth(&raw)?;
+            let Some(manifest) = auth.manifest.as_mut() else {
+                continue;
+            };
+            if manifest.version > 0 || manifest.linked.is_none() {
+                continue;
+            }
+            manifest.linked = None;
+            let mut batch = CorestoreBatch::default();
+            batch.put_cf(cf, key_auth(record.core_pointer), encode_auth(&auth)?);
+            self.inner.write(&batch)?;
+            repaired += 1;
+        }
+        Ok(repaired)
+    }
+
+    /// Delete a core with HypercoreStorage 3.2.0's observable semantics.
+    pub fn delete_core(&self, discovery_key: [u8; 32]) -> Result<bool, HypercoreError> {
+        let Some(record) = read_core_record(self.inner.as_ref(), &discovery_key)? else {
+            return Ok(false);
+        };
+        if self.inner.get(&key_auth(record.core_pointer))?.is_none() {
+            return Ok(false);
+        }
+        let sessions = self
+            .inner
+            .get(&key_core_sessions(record.core_pointer))?
+            .map(|raw| decode_sessions(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .expect("corestore write lock poisoned");
+        let cf = self.inner.cf()?;
+        let mut batch = CorestoreBatch::default();
+        batch.delete_cf(cf, key_core_by_dkey(&discovery_key));
+        batch.delete_range_cf(
+            cf,
+            key_parts(&[TL_CORE, record.core_pointer]),
+            key_parts(&[TL_CORE, record.core_pointer.saturating_add(1)]),
+        );
+        for session in sessions {
+            batch.delete_range_cf(
+                cf,
+                key_parts(&[TL_DATA, session.data_pointer]),
+                key_parts(&[TL_DATA, session.data_pointer.saturating_add(1)]),
+            );
+        }
+        self.inner.write(&batch)?;
+        Ok(true)
+    }
+}
+
+static DB_REGISTRY: OnceLock<StdMutex<HashMap<PathBuf, Weak<CorestoreDb>>>> = OnceLock::new();
+struct CorestoreDb {
+    root: PathBuf,
+    db: DB,
+    sync: bool,
+    blob_file_size: u64,
+    id: Option<String>,
+    allow_backup: bool,
+    _device_file: Option<CorestoreDeviceFile>,
+    write_lock: StdMutex<()>,
+}
+
+trait CorestoreReader: Send + Sync + fmt::Debug {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError>;
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError>;
+}
+
+#[derive(Debug)]
+struct CorestoreBitfieldProvider {
+    reader: Arc<dyn CorestoreReader>,
+    data_pointer: u64,
+    mark: bool,
+}
+
+impl BitfieldPageProvider for CorestoreBitfieldProvider {
+    fn load_page(&self, page: u64) -> Result<Option<Vec<u8>>, HypercoreError> {
+        let key = if self.mark {
+            key_mark(self.data_pointer, page)
+        } else {
+            key_bitfield(self.data_pointer, page)
+        };
+        let Some(value) = self.reader.get(&key)? else {
+            return Ok(None);
+        };
+        if value.len() != BITFIELD_PAGE_BYTES as usize {
+            return Err(HypercoreError::CorruptStorage {
+                store: if self.mark {
+                    Store::Mark
+                } else {
+                    Store::Bitfield
+                },
+                context: Some(format!("Corestore page {page} has {} bytes", value.len())),
+            });
+        }
+        Ok(Some(value))
+    }
+
+    fn load_all_pages(&self) -> Result<Vec<(u64, Vec<u8>)>, HypercoreError> {
+        read_pages(self.reader.as_ref(), self.data_pointer, self.mark)
+    }
+}
+
+#[derive(Debug)]
+enum SnapshotCommand {
+    Get {
+        key: Vec<u8>,
+        reply: mpsc::SyncSender<Result<Option<Vec<u8>>, String>>,
+    },
+    ScanPrefix {
+        prefix: Vec<u8>,
+        reply: mpsc::SyncSender<Result<Vec<(Vec<u8>, Vec<u8>)>, String>>,
+    },
+    Stop,
+}
+
+/// RocksDB snapshots borrow their DB handle. Keep both on a dedicated worker
+/// thread so the snapshot can own one stable sequence point without unsafe
+/// self-references or checkpoint-directory copies.
+struct CorestoreSnapshotReader {
+    tx: mpsc::Sender<SnapshotCommand>,
+    worker: StdMutex<Option<JoinHandle<()>>>,
+}
+
+impl fmt::Debug for CorestoreSnapshotReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CorestoreSnapshotReader")
+            .finish_non_exhaustive()
+    }
+}
+
+impl CorestoreSnapshotReader {
+    fn new(db: Arc<CorestoreDb>) -> Result<Arc<Self>, HypercoreError> {
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("hypercore-corestore-snapshot".into())
+            .spawn(move || {
+                let snapshot = db.db.snapshot();
+                let Some(cf) = db.db.cf_handle(COLUMN_FAMILY) else {
+                    let _ = ready_tx
+                        .send(Err("Corestore RocksDB column family is missing".to_string()));
+                    return;
+                };
+                let _ = ready_tx.send(Ok(()));
+                while let Ok(command) = rx.recv() {
+                    match command {
+                        SnapshotCommand::Get { key, reply } => {
+                            let result =
+                                snapshot.get_cf(cf, key).map_err(|error| error.to_string());
+                            let _ = reply.send(result);
+                        }
+                        SnapshotCommand::ScanPrefix { prefix, reply } => {
+                            let mut rows = Vec::new();
+                            let mut failed = None;
+                            for row in snapshot
+                                .iterator_cf(cf, IteratorMode::From(&prefix, Direction::Forward))
+                            {
+                                match row {
+                                    Ok((key, value)) => {
+                                        if !key.starts_with(&prefix) {
+                                            break;
+                                        }
+                                        rows.push((key.into_vec(), value.into_vec()));
+                                    }
+                                    Err(error) => {
+                                        failed = Some(error.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = reply.send(failed.map_or_else(|| Ok(rows), Err));
+                        }
+                        SnapshotCommand::Stop => break,
+                    }
+                }
+            })?;
+        ready_rx
+            .recv()
+            .map_err(|_| HypercoreError::InvalidOperation {
+                context: "Corestore snapshot worker exited during initialization".into(),
+            })?
+            .map_err(|context| HypercoreError::InvalidOperation { context })?;
+        Ok(Arc::new(Self {
+            tx,
+            worker: StdMutex::new(Some(worker)),
+        }))
+    }
+
+    fn request<T>(
+        &self,
+        build: impl FnOnce(mpsc::SyncSender<Result<T, String>>) -> SnapshotCommand,
+    ) -> Result<T, HypercoreError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(build(reply_tx))
+            .map_err(|_| HypercoreError::InvalidOperation {
+                context: "Corestore snapshot worker is closed".into(),
+            })?;
+        reply_rx
+            .recv()
+            .map_err(|_| HypercoreError::InvalidOperation {
+                context: "Corestore snapshot worker closed before replying".into(),
+            })?
+            .map_err(|context| HypercoreError::InvalidOperation { context })
+    }
+}
+
+impl CorestoreReader for CorestoreSnapshotReader {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.request(|reply| SnapshotCommand::Get {
+            key: key.to_vec(),
+            reply,
+        })
+    }
+
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+        let rows = self.request(|reply| SnapshotCommand::ScanPrefix {
+            prefix: prefix.to_vec(),
+            reply,
+        })?;
+        Ok(rows
+            .into_iter()
+            .map(|(key, value)| (key.into_boxed_slice(), value.into_boxed_slice()))
+            .collect())
+    }
+}
+
+impl Drop for CorestoreSnapshotReader {
+    fn drop(&mut self) {
+        let _ = self.tx.send(SnapshotCommand::Stop);
+        if let Some(worker) = self
+            .worker
+            .lock()
+            .expect("snapshot worker lock poisoned")
+            .take()
+        {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CorestoreOp {
+    Put(Vec<u8>, Vec<u8>),
+    Delete(Vec<u8>),
+    DeleteRange(Vec<u8>, Vec<u8>),
+}
+
+/// Logical RocksDB batch kept in safe Rust until the actual database commit.
+///
+/// Keeping the operations here instead of inside RocksDB's opaque WriteBatch
+/// lets SharedAtom concatenate several per-core publications into one physical
+/// write without using the native FFI from this crate.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CorestoreBatch {
+    ops: Vec<CorestoreOp>,
+}
+
+impl CorestoreBatch {
+    fn put_cf<K: AsRef<[u8]>, V: AsRef<[u8]>>(
+        &mut self,
+        _cf: &rocksdb::ColumnFamily,
+        key: K,
+        value: V,
+    ) {
+        self.ops.push(CorestoreOp::Put(
+            key.as_ref().to_vec(),
+            value.as_ref().to_vec(),
+        ));
+    }
+
+    fn delete_cf<K: AsRef<[u8]>>(&mut self, _cf: &rocksdb::ColumnFamily, key: K) {
+        self.ops.push(CorestoreOp::Delete(key.as_ref().to_vec()));
+    }
+
+    fn delete_range_cf<K: AsRef<[u8]>>(&mut self, _cf: &rocksdb::ColumnFamily, from: K, to: K) {
+        self.ops.push(CorestoreOp::DeleteRange(
+            from.as_ref().to_vec(),
+            to.as_ref().to_vec(),
+        ));
+    }
+
+    fn extend(&mut self, other: &Self) {
+        self.ops.extend(other.ops.iter().cloned());
+    }
+    fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+}
+
+/// Read-through view used by HypercoreStorage atoms. Each participating core
+/// owns one logical batch, while all atomized sessions in the same Corestore
+/// read through the union of those unflushed batches before falling back to
+/// RocksDB. This is the storage-level equivalent of hypercore-storage's View.
+#[derive(Debug)]
+struct CorestoreOverlayReader {
+    base: Arc<dyn CorestoreReader>,
+    batches: StdMutex<BTreeMap<u64, (u64, CorestoreBatch)>>,
+    sequence: AtomicU64,
+    owners: AtomicU64,
+}
+
+impl CorestoreOverlayReader {
+    fn new(base: Arc<dyn CorestoreReader>) -> Arc<Self> {
+        Arc::new(Self {
+            base,
+            batches: StdMutex::new(BTreeMap::new()),
+            sequence: AtomicU64::new(0),
+            owners: AtomicU64::new(1),
+        })
+    }
+
+    fn allocate_owner(&self) -> u64 {
+        self.owners.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn replace(&self, owner: u64, batch: CorestoreBatch) {
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        self.batches
+            .lock()
+            .expect("corestore atom view poisoned")
+            .insert(owner, (sequence, batch));
+    }
+
+    fn remove(&self, owner: u64) {
+        self.batches
+            .lock()
+            .expect("corestore atom view poisoned")
+            .remove(&owner);
+    }
+
+    fn snapshot_batches(&self) -> Vec<(u64, CorestoreBatch)> {
+        let batches = self.batches.lock().expect("corestore atom view poisoned");
+        let mut ordered = batches
+            .iter()
+            .map(|(owner, (sequence, batch))| (*sequence, *owner, batch.clone()))
+            .collect::<Vec<_>>();
+        ordered.sort_by_key(|(sequence, _, _)| *sequence);
+        ordered
+            .into_iter()
+            .map(|(_, owner, batch)| (owner, batch))
+            .collect()
+    }
+}
+
+impl CorestoreReader for CorestoreOverlayReader {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
+        let batches = self.batches.lock().expect("corestore atom view poisoned");
+        let mut ordered = batches.values().collect::<Vec<_>>();
+        ordered.sort_by_key(|(sequence, _)| *sequence);
+        for (_, batch) in ordered.into_iter().rev() {
+            for op in batch.ops.iter().rev() {
+                match op {
+                    CorestoreOp::Put(candidate, value) if candidate.as_slice() == key => {
+                        return Ok(Some(value.clone()));
+                    }
+                    CorestoreOp::Delete(candidate) if candidate.as_slice() == key => {
+                        return Ok(None);
+                    }
+                    CorestoreOp::DeleteRange(from, to)
+                        if from.as_slice() <= key && key < to.as_slice() =>
+                    {
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        drop(batches);
+        self.base.get(key)
+    }
+
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+        let mut rows = self
+            .base
+            .scan_prefix(prefix)?
+            .into_iter()
+            .map(|(key, value)| (key.into_vec(), value.into_vec()))
+            .collect::<BTreeMap<_, _>>();
+        let batches = self.batches.lock().expect("corestore atom view poisoned");
+        let mut ordered = batches.values().collect::<Vec<_>>();
+        ordered.sort_by_key(|(sequence, _)| *sequence);
+        for (_, batch) in ordered {
+            for op in &batch.ops {
+                match op {
+                    CorestoreOp::Put(key, value) if key.starts_with(prefix) => {
+                        rows.insert(key.clone(), value.clone());
+                    }
+                    CorestoreOp::Delete(key) if key.starts_with(prefix) => {
+                        rows.remove(key);
+                    }
+                    CorestoreOp::DeleteRange(from, to) => {
+                        rows.retain(|key, _| !(from <= key && key < to))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(rows
+            .into_iter()
+            .map(|(key, value)| (key.into_boxed_slice(), value.into_boxed_slice()))
+            .collect())
+    }
+}
+
+/// Opaque shared atom handle. A SharedAtom creates one of these per physical
+/// Corestore and reuses it for every core participating in the transaction.
+#[derive(Debug, Clone)]
+pub(crate) struct CorestoreAtom {
+    db: Arc<CorestoreDb>,
+    view: Arc<CorestoreOverlayReader>,
+}
+
+#[derive(Debug, Clone)]
+struct StagedCommit {
+    batch: CorestoreBatch,
+    binding: CoreBinding,
+    timestamp: u64,
+    tree_length: u64,
+    data_length: u64,
+    user_data: HashMap<String, Vec<u8>>,
+    group: Option<GroupRecord>,
+}
+
+#[derive(Debug)]
+struct BlockCommitChanges {
+    truncate_from: Option<u64>,
+    blocks: Vec<(u64, Option<Box<[u8]>>)>,
+}
+
+#[derive(Debug, Clone)]
+enum PendingBlockOp {
+    Put(u64, Vec<u8>),
+    DeleteRange(u64, Option<u64>),
+}
+
+#[derive(Debug)]
+struct CorestoreTransaction {
+    tree_undo: BTreeMap<u64, Option<TreeMeta>>,
+    group_key_before: Option<[u8; 32]>,
+    pending_len: usize,
+    data_overlay_checkpoint: Option<(usize, u64)>,
+    staged: Option<StagedCommit>,
+    direct: CorestoreBatch,
+}
+
+/// Opaque prepared Corestore publication used by SharedAtom.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedCorestoreCommit {
+    db: Arc<CorestoreDb>,
+    batch: CorestoreBatch,
+}
+
+#[derive(Debug)]
+struct CorestoreDeviceFile {
+    file: File,
+}
+
+impl CorestoreDeviceFile {
+    fn open(root: &Path, config: &CorestoreConfig) -> Result<Option<Self>, HypercoreError> {
+        // device-file's backup escape hatch is only lock-free when the caller
+        // is not explicitly waiting. `wait + allowBackup` still opens/locks the
+        // DeviceFile in HypercoreStorage, so preserve that observable blocking
+        // behavior here.
+        if config.allow_backup && !config.wait {
+            return Ok(None);
+        }
+        let path = root.join("CORESTORE");
+        let mut file = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(file) => {
+                        Self::lock(&file, config.wait)?;
+                        let mut device = Self { file };
+                        device.write_new(config)?;
+                        return Ok(Some(device));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        OpenOptions::new().read(true).write(true).open(&path)?
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Self::lock(&file, config.wait)?;
+        Self::verify(&mut file, config)?;
+        Ok(Some(Self { file }))
+    }
+
+    fn lock(file: &File, wait: bool) -> Result<(), HypercoreError> {
+        if wait {
+            file.lock().map_err(|source| HypercoreError::IO {
+                context: Some("Could not acquire CORESTORE DeviceFile lock".into()),
+                source,
+            })
+        } else {
+            file.try_lock().map_err(|error| HypercoreError::IO {
+                context: Some("Could not acquire CORESTORE DeviceFile lock".into()),
+                source: std::io::Error::new(std::io::ErrorKind::WouldBlock, error),
+            })
+        }
+    }
+
+    fn write_new(&mut self, config: &CorestoreConfig) -> Result<(), HypercoreError> {
+        let metadata = self.file.metadata()?;
+        let created = now_millis();
+        let mut body = String::new();
+        if let Some(id) = config.id.as_deref() {
+            body.push_str(&format!("id={id}\n"));
+        }
+        body.push_str(&format!("device/platform={}\n", device_platform()));
+        body.push_str(&format!("device/inode={}\n", device_inode(&metadata)));
+        body.push_str(&format!("device/created={created}\n"));
+        // device-file treats xattrs as optional. Rust creates the valid
+        // no-xattr form so no extra native dependency is needed here.
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(body.as_bytes())?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    fn verify(file: &mut File, config: &CorestoreConfig) -> Result<(), HypercoreError> {
+        let mut text = String::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_string(&mut text)?;
+        let mut values = HashMap::<String, String>::new();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            values.insert(key.trim().to_string(), value.trim().to_string());
+        }
+
+        if let Some(expected) = config.id.as_deref()
+            && let Some(actual) = values.get("id")
+            && actual != expected
+        {
+            return Err(device_file_error(format!(
+                "id has changed. Was {actual}, is {expected}"
+            )));
+        }
+        if let Some(platform) = values.get("device/platform")
+            && !platform.is_empty()
+            && platform != device_platform()
+        {
+            return Err(device_file_error("was made on different platform"));
+        }
+
+        let metadata = file.metadata()?;
+        if let Some(inode) = values
+            .get("device/inode")
+            .and_then(|value| value.parse::<u64>().ok())
+            && inode != 0
+            && inode != device_inode(&metadata)
+        {
+            return Err(device_file_error("was moved unsafely"));
+        }
+        if let Some(created) = values
+            .get("device/created")
+            .and_then(|value| value.parse::<u64>().ok())
+            && created != 0
+        {
+            let modified = metadata.modified().ok().and_then(system_time_millis);
+            let born = metadata.created().ok().and_then(system_time_millis);
+            let observed = match (modified, born) {
+                (Some(modified), Some(born)) => modified.max(born),
+                (Some(modified), None) => modified,
+                (None, Some(born)) => born,
+                (None, None) => created,
+            };
+            if observed.abs_diff(created) >= 5_000 {
+                return Err(device_file_error("was modified"));
+            }
+        }
+
+        // A JS-created Linux DeviceFile may contain device/attribute=original.
+        // The attribute is an optional tamper signal in device-file; accepting
+        // it without weakening the mandatory id/platform/inode/time checks is
+        // preferable to requiring a non-vendored xattr crate in this backend.
+        Ok(())
+    }
+}
+
+fn device_file_error(message: impl AsRef<str>) -> HypercoreError {
+    HypercoreError::InvalidOperation {
+        context: format!("Invalid CORESTORE DeviceFile, {}", message.as_ref()),
+    }
+}
+
+fn device_platform() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    }
+}
+
+#[cfg(unix)]
+fn device_inode(metadata: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.ino()
+}
+
+#[cfg(not(unix))]
+fn device_inode(_metadata: &std::fs::Metadata) -> u64 {
+    0
+}
+
+fn system_time_millis(time: SystemTime) -> Option<u64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+}
+
+impl fmt::Debug for CorestoreDb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CorestoreDb")
+            .field("root", &self.root)
+            .field("sync", &self.sync)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CorestoreDb {
+    fn open(root: PathBuf, config: &CorestoreConfig) -> Result<Self, HypercoreError> {
+        std::fs::create_dir_all(&root)?;
+        let device_file = CorestoreDeviceFile::open(&root, config)?;
+        let db_path = root.join("db");
+
+        let mut db_options = Options::default();
+        db_options.create_if_missing(true);
+        db_options.create_missing_column_families(true);
+
+        let mut block_options = BlockBasedOptions::default();
+        block_options.set_block_size(8192);
+        block_options.set_cache_index_and_filter_blocks(true);
+        block_options.set_format_version(6);
+
+        let mut cf_options = Options::default();
+        cf_options.set_compression_type(DBCompressionType::None);
+        cf_options.set_enable_blob_files(true);
+        cf_options.set_min_blob_size(4096);
+        cf_options.set_blob_file_size(config.blob_file_size);
+        cf_options.set_enable_blob_gc(true);
+        cf_options.set_blob_gc_age_cutoff(0.25);
+        cf_options.set_blob_gc_force_threshold(1.0);
+        cf_options.set_block_based_table_factory(&block_options);
+
+        let mut default_cf_options = Options::default();
+        default_cf_options.set_compression_type(DBCompressionType::None);
+        let descriptors = [
+            ColumnFamilyDescriptor::new("default", default_cf_options),
+            ColumnFamilyDescriptor::new(COLUMN_FAMILY, cf_options),
+        ];
+        let db = match DB::open_cf_descriptors(&db_options, &db_path, descriptors) {
+            Ok(db) => db,
+            Err(error) => {
+                maybe_recover_later(&db_path, &error.to_string(), config.always_recover)?;
+                return Err(rocks_error(error));
+            }
+        };
+        let this = Self {
+            root,
+            db,
+            sync: config.sync,
+            blob_file_size: config.blob_file_size,
+            id: config.id.clone(),
+            allow_backup: config.allow_backup,
+            _device_file: device_file,
+            write_lock: StdMutex::new(()),
+        };
+        // Recovery is entered before migration in HypercoreStorage. This
+        // ordering matters for crash recovery markers and old-schema stores.
+        this.maybe_recover()?;
+
+        // hypercore-storage migration 0 is intentionally split in two. Store
+        // open migrates only the legacy oplog metadata and leaves each core at
+        // record version 0. The potentially large tree/bitfield/data files are
+        // migrated lazily when that core is resumed below.
+        this.migrate_legacy_store_v0()?;
+        if let Some(head) = this.read_store_head()? {
+            if head.version != SCHEMA_VERSION {
+                return Err(HypercoreError::InvalidOperation {
+                    context: format!("Unsupported Corestore schema version {}", head.version),
+                });
+            }
+        }
+        Ok(this)
+    }
+
+    fn migrate_legacy_store_v0(&self) -> Result<(), HypercoreError> {
+        if self.get(&key_store_head())?.is_some() {
+            return Ok(());
+        }
+
+        let core_dirs = legacy_core_directories(&self.root.join("cores"))?;
+
+        let seed = match std::fs::read(self.root.join("primary-key")) {
+            Ok(seed) => Some(
+                seed.try_into()
+                    .map_err(|_| HypercoreError::CorruptStorage {
+                        store: Store::Oplog,
+                        context: Some("Legacy Corestore primary-key must be 32 bytes".into()),
+                    })?,
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+
+        let cf = self.cf()?;
+        let mut batch = CorestoreBatch::default();
+        let mut store_head = StoreHead {
+            version: SCHEMA_VERSION,
+            seed,
+            ..StoreHead::default()
+        };
+        for directory in core_dirs {
+            let Some((header, entries)) = read_legacy_oplog(&directory)? else {
+                continue;
+            };
+            let dkey = discovery_key(&header.key);
+            if store_head.default_discovery_key.is_none() {
+                store_head.default_discovery_key = Some(dkey);
+            }
+
+            let core_pointer = store_head.cores;
+            let data_pointer = store_head.datas;
+            store_head.cores = advance_index_pointer(store_head.cores, "core pointer")?;
+            store_head.datas = advance_index_pointer(store_head.datas, "data pointer")?;
+
+            let mut user_data = header
+                .user_data
+                .iter()
+                .map(|entry| (entry.key.clone(), entry.value.clone()))
+                .collect::<BTreeMap<_, _>>();
+            let mut tree_nodes = BTreeMap::<u64, TreeMeta>::new();
+
+            let mut tree = HeadRecord {
+                fork: header.tree.fork,
+                length: header.tree.length,
+                root_hash: header.tree.root_hash.as_ref().try_into().unwrap_or([0; 32]),
+                signature: (!header.tree.signature.is_empty())
+                    .then(|| header.tree.signature.to_vec()),
+                timestamp: 0,
+            };
+
+            for entry in entries.iter() {
+                if let Some(user) = &entry.user_data {
+                    user_data.insert(user.key.clone(), user.value.clone());
+                }
+                for node in &entry.tree_nodes {
+                    let meta = tree_meta_from_node(node)?;
+                    tree_nodes.insert(node.index, meta);
+                    batch.put_cf(
+                        cf,
+                        key_tree(data_pointer, node.index),
+                        encode_tree_node(node.index, &meta),
+                    );
+                }
+                if let Some(upgrade) = &entry.tree_upgrade {
+                    if upgrade.ancestors != tree.length {
+                        return Err(HypercoreError::InvalidOperation {
+                            context: "Unflushed truncations not migrate-able atm".into(),
+                        });
+                    }
+                    tree.length = upgrade.length;
+                    tree.fork = upgrade.fork;
+                    tree.root_hash = [0; 32];
+                    tree.signature = Some(upgrade.signature.to_vec());
+                }
+            }
+
+            let alias = match (
+                user_data.remove("corestore/name"),
+                user_data.remove("corestore/namespace"),
+            ) {
+                (Some(name), Some(namespace)) => Some(CoreAlias {
+                    name: String::from_utf8_lossy(&name).into_owned(),
+                    namespace: namespace.try_into().map_err(|_| {
+                        HypercoreError::CorruptStorage {
+                            store: Store::Oplog,
+                            context: Some(
+                                "Legacy Corestore alias namespace must be 32 bytes".into(),
+                            ),
+                        }
+                    })?,
+                }),
+                (name, namespace) => {
+                    if let Some(name) = name {
+                        user_data.insert("corestore/name".into(), name);
+                    }
+                    if let Some(namespace) = namespace {
+                        user_data.insert("corestore/namespace".into(), namespace);
+                    }
+                    None
+                }
+            };
+
+            for (key, value) in user_data {
+                batch.put_cf(cf, key_user_data(data_pointer, &key), value);
+            }
+
+            let auth = AuthRecord {
+                key: header.key,
+                discovery_key: dkey,
+                manifest: header.manifest.clone(),
+                key_pair: header.key_pair.clone(),
+                encryption_key: None,
+            };
+            batch.put_cf(cf, key_auth(core_pointer), encode_auth(&auth)?);
+
+            if tree.length != 0 {
+                if tree.root_hash == [0; 32] {
+                    let mut roots = Vec::new();
+                    let mut root_indices = Vec::new();
+                    flat_tree::full_roots(
+                        tree.length
+                            .checked_mul(2)
+                            .ok_or_else(|| overflow("legacy tree length"))?,
+                        &mut root_indices,
+                    );
+                    for index in root_indices {
+                        let meta = match tree_nodes.get(&index).copied() {
+                            Some(meta) => meta,
+                            None => read_legacy_tree_meta(&directory.join("tree"), index)?
+                                .ok_or_else(|| HypercoreError::CorruptStorage {
+                                    store: Store::Tree,
+                                    context: Some(format!("Missing legacy root tree node {index}")),
+                                })?,
+                        };
+                        roots.push(Node::new(index, meta.hash.to_vec(), meta.size));
+                    }
+                    tree.root_hash
+                        .copy_from_slice(Hash::tree(&roots).as_bytes());
+                }
+                batch.put_cf(cf, key_head(data_pointer), encode_head(&tree));
+            }
+
+            let record = CoreRecord {
+                version: 0,
+                core_pointer,
+                data_pointer,
+                alias: alias.clone(),
+            };
+            batch.put_cf(cf, key_core_by_dkey(&dkey), encode_core_record(&record));
+            if let Some(alias) = &alias {
+                batch.put_cf(cf, key_core_by_alias(alias), dkey.to_vec());
+            }
+        }
+        // Migration 0 always materializes the target store head, including
+        // empty stores and stores whose legacy core oplogs cannot be resumed.
+        // Returning without a v2 head leaves Rust unable to reopen a store JS
+        // considers migrated.
+        batch.put_cf(cf, key_store_head(), encode_store_head(&store_head));
+        self.write(&batch)?;
+
+        match std::fs::remove_file(self.root.join("primary-key")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    fn cf(&self) -> Result<&rocksdb::ColumnFamily, HypercoreError> {
+        self.db
+            .cf_handle(COLUMN_FAMILY)
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Corestore RocksDB column family is missing".into(),
+            })
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.db.get_cf(self.cf()?, key).map_err(rocks_error)
+    }
+
+    fn write(&self, batch: &CorestoreBatch) -> Result<(), HypercoreError> {
+        let cf = self.cf()?;
+        let mut rocks = RocksWriteBatch::default();
+        for op in &batch.ops {
+            match op {
+                CorestoreOp::Put(key, value) => rocks.put_cf(cf, key, value),
+                CorestoreOp::Delete(key) => rocks.delete_cf(cf, key),
+                CorestoreOp::DeleteRange(from, to) => rocks.delete_range_cf(cf, from, to),
+            }
+        }
+        let mut opts = WriteOptions::default();
+        opts.set_sync(self.sync);
+        self.db.write_opt(&rocks, &opts).map_err(rocks_error)
+    }
+
+    fn compact_range(&self, start: &[u8], end: &[u8]) -> Result<(), HypercoreError> {
+        let cf = self.cf()?;
+        self.db.compact_range_cf(cf, Some(start), Some(end));
+        Ok(())
+    }
+
+    fn config(&self) -> CorestoreConfig {
+        CorestoreConfig {
+            sync: self.sync,
+            blob_file_size: self.blob_file_size,
+            id: self.id.clone(),
+            wait: false,
+            allow_backup: self.allow_backup,
+            always_recover: false,
+        }
+    }
+
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+        let cf = self.cf()?;
+        let mut rows = Vec::new();
+        for row in self
+            .db
+            .iterator_cf(cf, IteratorMode::From(prefix, Direction::Forward))
+        {
+            let (key, value) = row.map_err(rocks_error)?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            rows.push((key, value));
+        }
+        Ok(rows)
+    }
+
+    fn read_store_head(&self) -> Result<Option<StoreHead>, HypercoreError> {
+        self.get(&key_store_head())?
+            .map(|value| decode_store_head(&value))
+            .transpose()
+    }
+
+    fn maybe_recover(&self) -> Result<(), HypercoreError> {
+        let marker = self.root.join("db").join("RECOVERING");
+        if !marker.exists() {
+            return Ok(());
+        }
+        let recovering = now_millis();
+        let cf = self.cf()?;
+        let prefix = key_parts(&[TL_CORE_BY_DKEY]);
+        let mut batch = CorestoreBatch::default();
+        let mut pending = 0usize;
+        for row in self
+            .db
+            .iterator_cf(cf, IteratorMode::From(&prefix, Direction::Forward))
+        {
+            let (key, value) = row.map_err(rocks_error)?;
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            let core = decode_core_record(&value)?;
+            let hints_key = key_hints(core.data_pointer);
+            let mut hints = self
+                .get(&hints_key)?
+                .map(|value| decode_hints(&value))
+                .transpose()?
+                .unwrap_or_default();
+            hints.recovering = recovering;
+            batch.put_cf(cf, hints_key, encode_hints(&hints));
+            pending += 1;
+            if pending >= 16 * 1024 {
+                self.write(&batch)?;
+                batch = CorestoreBatch::default();
+                pending = 0;
+            }
+        }
+        if pending != 0 {
+            self.write(&batch)?;
+        }
+        std::fs::remove_file(marker)?;
+        Ok(())
+    }
+}
+
+fn should_recover(error: &str) -> bool {
+    error
+        .to_ascii_lowercase()
+        .contains("sequence number is being set backwards")
+}
+
+fn maybe_recover_later(
+    db_path: &Path,
+    error: &str,
+    always_recover: bool,
+) -> Result<(), HypercoreError> {
+    if !always_recover && !should_recover(error) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(db_path)?;
+    std::fs::write(db_path.join("RECOVERING"), [])?;
+    for entry in std::fs::read_dir(db_path)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().ends_with(".log") {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+impl CorestoreReader for CorestoreDb {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
+        CorestoreDb::get(self, key)
+    }
+
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+        CorestoreDb::scan_prefix(self, prefix)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DataPatch {
+    Write { offset: u64, data: Box<[u8]> },
+    Zero { start: u64, end: u64 },
+}
+
+#[derive(Debug)]
+struct DataOverlay {
+    base_len: u64,
+    len: u64,
+    patches: Vec<DataPatch>,
+}
+
+impl DataOverlay {
+    fn new(len: u64) -> Self {
+        Self {
+            base_len: len,
+            len,
+            patches: Vec::new(),
+        }
+    }
+
+    fn checkpoint(&self) -> (usize, u64) {
+        (self.patches.len(), self.len)
+    }
+
+    fn restore(&mut self, checkpoint: (usize, u64)) {
+        self.patches.truncate(checkpoint.0);
+        self.len = checkpoint.1;
+    }
+
+    fn commit(&mut self, len: u64) {
+        self.base_len = len;
+        self.len = len;
+        self.patches.clear();
+    }
+
+    fn covers(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return true;
+        }
+        let mut cursor = start;
+        while cursor < end {
+            let mut covered_to = cursor;
+            for patch in &self.patches {
+                let (patch_start, patch_end) = match patch {
+                    DataPatch::Write { offset, data } => {
+                        (*offset, offset.saturating_add(data.len() as u64))
+                    }
+                    DataPatch::Zero { start, end } => (*start, *end),
+                };
+                if patch_start <= cursor && patch_end > covered_to {
+                    covered_to = patch_end;
+                }
+            }
+            if covered_to == cursor {
+                return false;
+            }
+            cursor = covered_to.min(end);
+        }
+        true
+    }
+
+    fn apply(&self, offset: u64, bytes: &mut [u8]) {
+        let end = offset.saturating_add(bytes.len() as u64);
+        for patch in &self.patches {
+            match patch {
+                DataPatch::Write {
+                    offset: patch_start,
+                    data,
+                } => {
+                    let patch_end = patch_start.saturating_add(data.len() as u64);
+                    let start = offset.max(*patch_start);
+                    let stop = end.min(patch_end);
+                    if start >= stop {
+                        continue;
+                    }
+                    let dst = (start - offset) as usize;
+                    let src = (start - patch_start) as usize;
+                    let amount = (stop - start) as usize;
+                    bytes[dst..dst + amount].copy_from_slice(&data[src..src + amount]);
+                }
+                DataPatch::Zero {
+                    start: patch_start,
+                    end: patch_end,
+                } => {
+                    let start = offset.max(*patch_start);
+                    let stop = end.min(*patch_end);
+                    if start >= stop {
+                        continue;
+                    }
+                    let dst = (start - offset) as usize;
+                    let amount = (stop - start) as usize;
+                    bytes[dst..dst + amount].fill(0);
+                }
+            }
+        }
+    }
+}
+
+/// Lazy view of Hypercore's packed Data store.
+///
+/// Corestore already stores blocks as individually keyed values, so copying
+/// every block into RandomAccessMemory on open wastes RAM and turns sparse
+/// cores into dense byte buffers. This adapter resolves the byte range against
+/// the current Merkle-size map and fetches only the blocks a caller reads.
+/// Uncommitted writes stay in a small ordered overlay until CorestoreRuntime
+/// publishes the matching authenticated checkpoint.
+#[derive(Debug)]
+struct CorestoreDataView {
+    reader: Arc<dyn CorestoreReader>,
+    data_pointer: u64,
+    dependencies: Arc<StdMutex<Vec<DependencyRecord>>>,
+    tree: Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    tree_length: Arc<StdMutex<u64>>,
+    overlay: Arc<StdMutex<DataOverlay>>,
+}
+
+impl CorestoreDataView {
+    fn new(
+        reader: Arc<dyn CorestoreReader>,
+        data_pointer: u64,
+        dependencies: Arc<StdMutex<Vec<DependencyRecord>>>,
+        tree: Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+        tree_length: Arc<StdMutex<u64>>,
+        overlay: Arc<StdMutex<DataOverlay>>,
+    ) -> Self {
+        Self {
+            reader,
+            data_pointer,
+            dependencies,
+            tree,
+            tree_length,
+            overlay,
+        }
+    }
+
+    fn base_read(&self, offset: u64, length: u64) -> Result<Vec<u8>, RandomAccessError> {
+        let amount = usize::try_from(length).map_err(|_| RandomAccessError::OutOfBounds {
+            offset,
+            end: offset.checked_add(length),
+            length: usize::MAX as u64,
+        })?;
+        let mut out = vec![0u8; amount];
+        if length == 0 {
+            return Ok(out);
+        }
+
+        let overlay = self
+            .overlay
+            .lock()
+            .expect("corestore data overlay poisoned");
+        let logical_len = overlay.len;
+        let base_len = overlay.base_len;
+        drop(overlay);
+        let end = offset
+            .checked_add(length)
+            .ok_or(RandomAccessError::OutOfBounds {
+                offset,
+                end: None,
+                length: logical_len,
+            })?;
+        if offset >= base_len {
+            return Ok(out);
+        }
+        let base_end = end.min(base_len);
+        let dependencies = self
+            .dependencies
+            .lock()
+            .expect("corestore dependency view poisoned")
+            .clone();
+        let tree_length = *self
+            .tree_length
+            .lock()
+            .expect("corestore tree length poisoned");
+        let spans = data_spans_lazy(
+            self.reader.as_ref(),
+            self.data_pointer,
+            &dependencies,
+            &self.tree,
+            tree_length,
+            offset,
+            base_end,
+        )
+        .map_err(random_access_error)?;
+        for (index, block_start, block_size) in spans {
+            if self
+                .overlay
+                .lock()
+                .expect("corestore data overlay poisoned")
+                .covers(block_start, block_start.saturating_add(block_size))
+            {
+                continue;
+            }
+            let data_pointer = find_block_dependency(
+                &self
+                    .dependencies
+                    .lock()
+                    .expect("corestore dependency view poisoned"),
+                index,
+            )
+            .map_or(self.data_pointer, |dependency| dependency.data_pointer);
+            let Some(block) = self
+                .reader
+                .get(&key_block(data_pointer, index))
+                .map_err(random_access_error)?
+            else {
+                continue;
+            };
+            if block.len() as u64 != block_size {
+                return Err(RandomAccessError::IO {
+                    return_code: None,
+                    context: Some(format!(
+                        "Corestore block {index} has {} bytes, expected {block_size}",
+                        block.len(),
+                    )),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Corestore block size mismatch",
+                    ),
+                });
+            }
+            let start = offset.max(block_start);
+            let stop = base_end.min(block_start.saturating_add(block_size));
+            if start >= stop {
+                continue;
+            }
+            let dst = (start - offset) as usize;
+            let src = (start - block_start) as usize;
+            let count = (stop - start) as usize;
+            out[dst..dst + count].copy_from_slice(&block[src..src + count]);
+        }
+        Ok(out)
+    }
+}
+
+#[async_trait]
+impl RandomAccess for CorestoreDataView {
+    async fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), RandomAccessError> {
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(RandomAccessError::OutOfBounds {
+                offset,
+                end: None,
+                length: self
+                    .overlay
+                    .lock()
+                    .expect("corestore data overlay poisoned")
+                    .len,
+            })?;
+        let mut overlay = self
+            .overlay
+            .lock()
+            .expect("corestore data overlay poisoned");
+        overlay.patches.push(DataPatch::Write {
+            offset,
+            data: data.to_vec().into_boxed_slice(),
+        });
+        overlay.len = overlay.len.max(end);
+        Ok(())
+    }
+
+    async fn read(&mut self, offset: u64, length: u64) -> Result<Vec<u8>, RandomAccessError> {
+        let end = offset
+            .checked_add(length)
+            .ok_or(RandomAccessError::OutOfBounds {
+                offset,
+                end: None,
+                length: self
+                    .overlay
+                    .lock()
+                    .expect("corestore data overlay poisoned")
+                    .len,
+            })?;
+        let logical_len = self
+            .overlay
+            .lock()
+            .expect("corestore data overlay poisoned")
+            .len;
+        if end > logical_len {
+            return Err(RandomAccessError::OutOfBounds {
+                offset,
+                end: Some(end),
+                length: logical_len,
+            });
+        }
+        let mut out = self.base_read(offset, length)?;
+        self.overlay
+            .lock()
+            .expect("corestore data overlay poisoned")
+            .apply(offset, &mut out);
+        Ok(out)
+    }
+
+    async fn del(&mut self, offset: u64, length: u64) -> Result<(), RandomAccessError> {
+        let mut overlay = self
+            .overlay
+            .lock()
+            .expect("corestore data overlay poisoned");
+        let end = offset
+            .checked_add(length)
+            .ok_or(RandomAccessError::OutOfBounds {
+                offset,
+                end: None,
+                length: overlay.len,
+            })?;
+        if end > overlay.len {
+            return Err(RandomAccessError::OutOfBounds {
+                offset,
+                end: Some(end),
+                length: overlay.len,
+            });
+        }
+        if length != 0 {
+            overlay.patches.push(DataPatch::Zero { start: offset, end });
+        }
+        if end >= overlay.len {
+            overlay.len = offset;
+        }
+        Ok(())
+    }
+
+    async fn truncate(&mut self, length: u64) -> Result<(), RandomAccessError> {
+        let mut overlay = self
+            .overlay
+            .lock()
+            .expect("corestore data overlay poisoned");
+        let old_len = overlay.len;
+        if length != old_len {
+            overlay.patches.push(DataPatch::Zero {
+                start: length.min(old_len),
+                end: length.max(old_len),
+            });
+            overlay.len = length;
+        }
+        Ok(())
+    }
+
+    async fn len(&mut self) -> Result<u64, RandomAccessError> {
+        Ok(self
+            .overlay
+            .lock()
+            .expect("corestore data overlay poisoned")
+            .len)
+    }
+
+    async fn is_empty(&mut self) -> Result<bool, RandomAccessError> {
+        Ok(self
+            .overlay
+            .lock()
+            .expect("corestore data overlay poisoned")
+            .len
+            == 0)
+    }
+
+    async fn sync_all(&mut self) -> Result<(), RandomAccessError> {
+        Ok(())
+    }
+}
+
+fn random_access_error(error: HypercoreError) -> RandomAccessError {
+    RandomAccessError::IO {
+        return_code: None,
+        context: Some("Corestore lazy Data read failed".into()),
+        source: std::io::Error::other(error.to_string()),
+    }
+}
+
+fn effective_tree_meta(
+    reader: &dyn CorestoreReader,
+    data_pointer: u64,
+    dependencies: &[DependencyRecord],
+    cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    index: u64,
+) -> Result<Option<TreeMeta>, HypercoreError> {
+    if let Some(node) = cache
+        .lock()
+        .expect("corestore tree map poisoned")
+        .get(&index)
+        .copied()
+    {
+        return Ok(Some(node));
+    }
+    let pointer = find_tree_dependency(dependencies, index)
+        .map_or(data_pointer, |dependency| dependency.data_pointer);
+    let Some(raw) = reader.get(&key_tree(pointer, index))? else {
+        return Ok(None);
+    };
+    let (encoded_index, node) = decode_tree_node(&raw)?;
+    if encoded_index != index {
+        return Err(HypercoreError::CorruptStorage {
+            store: Store::Tree,
+            context: Some("Corestore tree key/value index mismatch".into()),
+        });
+    }
+    cache
+        .lock()
+        .expect("corestore tree map poisoned")
+        .insert(index, node);
+    Ok(Some(node))
+}
+
+fn tree_node_size_lazy(
+    reader: &dyn CorestoreReader,
+    data_pointer: u64,
+    dependencies: &[DependencyRecord],
+    cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    index: u64,
+) -> Result<u64, HypercoreError> {
+    if let Some(node) = effective_tree_meta(reader, data_pointer, dependencies, cache, index)? {
+        return Ok(node.size);
+    }
+    if index & 1 == 0 {
+        return Err(HypercoreError::CorruptStorage {
+            store: Store::Tree,
+            context: Some(format!("Missing leaf size for Corestore tree node {index}")),
+        });
+    }
+    let mut iter = flat_tree::Iterator::new(index);
+    let left = iter.left_child();
+    let right = iter.right_child();
+    tree_node_size_lazy(reader, data_pointer, dependencies, cache, left)?
+        .checked_add(tree_node_size_lazy(
+            reader,
+            data_pointer,
+            dependencies,
+            cache,
+            right,
+        )?)
+        .ok_or_else(|| overflow("tree size"))
+}
+
+fn tree_prefix_byte_length_lazy(
+    reader: &dyn CorestoreReader,
+    data_pointer: u64,
+    dependencies: &[DependencyRecord],
+    cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    block_index: u64,
+) -> Result<u64, HypercoreError> {
+    if block_index == 0 {
+        return Ok(0);
+    }
+    let head = block_index
+        .checked_mul(2)
+        .ok_or_else(|| overflow("tree index"))?;
+    let mut roots = Vec::new();
+    flat_tree::full_roots(head, &mut roots);
+    roots.into_iter().try_fold(0u64, |sum, root| {
+        sum.checked_add(tree_node_size_lazy(
+            reader,
+            data_pointer,
+            dependencies,
+            cache,
+            root,
+        )?)
+        .ok_or_else(|| overflow("byte length"))
+    })
+}
+
+fn tree_block_for_offset_lazy(
+    reader: &dyn CorestoreReader,
+    data_pointer: u64,
+    dependencies: &[DependencyRecord],
+    cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    tree_length: u64,
+    offset: u64,
+) -> Result<Option<u64>, HypercoreError> {
+    if tree_length == 0 {
+        return Ok(None);
+    }
+    let mut lo = 0;
+    let mut hi = tree_length;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let start = tree_prefix_byte_length_lazy(reader, data_pointer, dependencies, cache, mid)?;
+        let size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, mid * 2)?;
+        if offset < start || (size != 0 && offset < start.saturating_add(size)) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    if lo >= tree_length {
+        return Ok(None);
+    }
+    let start = tree_prefix_byte_length_lazy(reader, data_pointer, dependencies, cache, lo)?;
+    let size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, lo * 2)?;
+    Ok((size != 0 && offset >= start && offset < start.saturating_add(size)).then_some(lo))
+}
+
+fn data_spans_lazy(
+    reader: &dyn CorestoreReader,
+    data_pointer: u64,
+    dependencies: &[DependencyRecord],
+    cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    tree_length: u64,
+    start: u64,
+    end: u64,
+) -> Result<Vec<(u64, u64, u64)>, HypercoreError> {
+    if start >= end {
+        return Ok(Vec::new());
+    }
+    let Some(mut index) = tree_block_for_offset_lazy(
+        reader,
+        data_pointer,
+        dependencies,
+        cache,
+        tree_length,
+        start,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut spans = Vec::new();
+    while index < tree_length {
+        let block_start =
+            tree_prefix_byte_length_lazy(reader, data_pointer, dependencies, cache, index)?;
+        if block_start >= end {
+            break;
+        }
+        let size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, index * 2)?;
+        if size != 0 && block_start.saturating_add(size) > start {
+            spans.push((index, block_start, size));
+        }
+        index = index
+            .checked_add(1)
+            .ok_or_else(|| overflow("block index"))?;
+    }
+    Ok(spans)
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf, HypercoreError> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(std::env::current_dir()?.join(path))
+}
+
+fn rocks_error(error: rocksdb::Error) -> HypercoreError {
+    HypercoreError::IO {
+        context: Some("RocksDB/Corestore operation failed".into()),
+        source: std::io::Error::other(error.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct StoreHead {
+    version: u64,
+    cores: u64,
+    datas: u64,
+    groups: u64,
+    seed: Option<[u8; 32]>,
+    default_discovery_key: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone)]
+struct CoreRecord {
+    version: u64,
+    core_pointer: u64,
+    data_pointer: u64,
+    alias: Option<CoreAlias>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoreAlias {
+    name: String,
+    namespace: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+struct CoreBinding {
+    discovery_key: [u8; 32],
+    core_pointer: u64,
+    data_pointer: u64,
+    default_data_pointer: u64,
+    dependencies: Vec<DependencyRecord>,
+}
+
+impl CoreBinding {
+    fn is_default(&self) -> bool {
+        self.data_pointer == self.default_data_pointer
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionRecord {
+    name: String,
+    data_pointer: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DependencyRecord {
+    data_pointer: u64,
+    length: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AuthRecord {
+    key: [u8; 32],
+    discovery_key: [u8; 32],
+    manifest: Option<Manifest>,
+    key_pair: Option<PartialKeypair>,
+    encryption_key: Option<Vec<u8>>,
+}
+
+impl From<AuthRecord> for CorestoreAuth {
+    fn from(value: AuthRecord) -> Self {
+        Self {
+            key: value.key,
+            discovery_key: value.discovery_key,
+            manifest: value.manifest,
+            key_pair: value.key_pair,
+            encryption_key: value.encryption_key,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct HeadRecord {
+    fork: u64,
+    length: u64,
+    root_hash: [u8; 32],
+    signature: Option<Vec<u8>>,
+    timestamp: u64,
+}
+
+impl From<HeadRecord> for CorestoreHead {
+    fn from(value: HeadRecord) -> Self {
+        Self {
+            fork: value.fork,
+            length: value.length,
+            root_hash: value.root_hash,
+            signature: value.signature,
+            timestamp: value.timestamp,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct HintsRecord {
+    contiguous_length: u64,
+    remote_contiguous_length: u64,
+    recovering: u64,
+}
+
+impl From<HintsRecord> for CorestoreHints {
+    fn from(value: HintsRecord) -> Self {
+        Self {
+            contiguous_length: value.contiguous_length,
+            remote_contiguous_length: value.remote_contiguous_length,
+            recovering: value.recovering,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TreeMeta {
+    size: u64,
+    hash: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+struct GroupRecord {
+    key: Option<[u8; 32]>,
+    pointer: u64,
+}
+
+/// Per-core logical Corestore state plus transient codec-facing caches.
+#[derive(Debug)]
+pub(crate) struct CorestoreRuntime {
+    db: Arc<CorestoreDb>,
+    reader: Arc<dyn CorestoreReader>,
+    snapshotted: bool,
+    binding: Option<CoreBinding>,
+    tree: Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    tree_length: Arc<StdMutex<u64>>,
+    dependencies: Arc<StdMutex<Vec<DependencyRecord>>>,
+    data_overlay: Option<Arc<StdMutex<DataOverlay>>>,
+    user_data: HashMap<String, Vec<u8>>,
+    group: Option<GroupRecord>,
+    group_key: Option<[u8; 32]>,
+    head_timestamp: u64,
+    pending: Vec<StoreInfo>,
+    pending_blocks: Vec<PendingBlockOp>,
+    transaction: Option<CorestoreTransaction>,
+    atom_view: Option<Arc<CorestoreOverlayReader>>,
+    atom_owner: Option<u64>,
+}
+
+pub(crate) async fn open_storage(
+    handle: &CorestoreHandle,
+    discovery_key: Option<[u8; 32]>,
+) -> Result<Storage, HypercoreError> {
+    open_runtime_storage(CorestoreRuntime::new(handle.inner.clone(), discovery_key)?).await
+}
+
+async fn open_runtime_storage(mut runtime: CorestoreRuntime) -> Result<Storage, HypercoreError> {
+    let mut storage = Storage::new_memory().await?;
+    if runtime.binding.is_some() {
+        runtime.materialize(&mut storage).await?;
+    }
+    storage.corestore = Some(runtime);
+    Ok(storage)
+}
+
+impl CorestoreRuntime {
+    pub(crate) fn has_binding(&self) -> bool {
+        self.binding.is_some()
+    }
+
+    fn from_binding(
+        db: Arc<CorestoreDb>,
+        reader: Arc<dyn CorestoreReader>,
+        binding: CoreBinding,
+        snapshotted: bool,
+    ) -> Result<Self, HypercoreError> {
+        let group = read_group(reader.as_ref(), &binding)?;
+        let head = read_head(reader.as_ref(), &binding)?.unwrap_or_default();
+        let head_timestamp = head.timestamp;
+        let tree_length = head.length;
+        let dependencies = binding.dependencies.clone();
+        Ok(Self {
+            db,
+            reader,
+            snapshotted,
+            binding: Some(binding),
+            tree: Arc::new(StdMutex::new(BTreeMap::new())),
+            tree_length: Arc::new(StdMutex::new(tree_length)),
+            dependencies: Arc::new(StdMutex::new(dependencies)),
+            data_overlay: None,
+            user_data: HashMap::new(),
+            group_key: group.as_ref().and_then(|group| group.key),
+            group,
+            head_timestamp,
+            pending: Vec::new(),
+            pending_blocks: Vec::new(),
+            transaction: None,
+            atom_view: None,
+            atom_owner: None,
+        })
+    }
+
+    fn new(db: Arc<CorestoreDb>, requested: Option<[u8; 32]>) -> Result<Self, HypercoreError> {
+        // `None` deliberately means a fresh/unbound core. Callers that want to
+        // reopen an existing core should pass its discovery key. This is needed
+        // to create a second core in a non-empty Corestore.
+        let selected = requested;
+        let binding = selected
+            .map(|key| lookup_core(&db, key))
+            .transpose()?
+            .flatten();
+        if let Some(key) = selected
+            && binding.is_none()
+        {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!("Corestore has no core for discovery key {}", hex_key(&key)),
+            });
+        }
+        if let Some(binding) = binding {
+            return Self::from_binding(db.clone(), db, binding, false);
+        }
+        Ok(Self {
+            reader: db.clone(),
+            db,
+            snapshotted: false,
+            binding: None,
+            tree: Arc::new(StdMutex::new(BTreeMap::new())),
+            tree_length: Arc::new(StdMutex::new(0)),
+            dependencies: Arc::new(StdMutex::new(Vec::new())),
+            data_overlay: None,
+            user_data: HashMap::new(),
+            group: None,
+            group_key: None,
+            head_timestamp: 0,
+            pending: Vec::new(),
+            pending_blocks: Vec::new(),
+            transaction: None,
+            atom_view: None,
+            atom_owner: None,
+        })
+    }
+
+    pub(crate) fn database_identity(&self) -> usize {
+        Arc::as_ptr(&self.db) as usize
+    }
+
+    pub(crate) fn create_atom(&self) -> Result<CorestoreAtom, HypercoreError> {
+        if self.snapshotted {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot atomize a Corestore snapshot".into(),
+            });
+        }
+        Ok(CorestoreAtom {
+            db: self.db.clone(),
+            view: CorestoreOverlayReader::new(self.db.clone()),
+        })
+    }
+
+    pub(crate) async fn atomize(&self, atom: &CorestoreAtom) -> Result<Storage, HypercoreError> {
+        if self.snapshotted {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot atomize a Corestore snapshot".into(),
+            });
+        }
+        if !Arc::ptr_eq(&self.db, &atom.db) {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Corestore atom belongs to a different database".into(),
+            });
+        }
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot atomize an uninitialized Corestore core".into(),
+            })?
+            .clone();
+        let owner = atom.view.allocate_owner();
+        let mut runtime = Self::from_binding(self.db.clone(), atom.view.clone(), binding, false)?;
+        runtime.atom_view = Some(atom.view.clone());
+        runtime.atom_owner = Some(owner);
+        let mut storage = open_runtime_storage(runtime).await?;
+        storage.begin_transaction()?;
+        Ok(storage)
+    }
+
+    pub(crate) fn is_default_view(&self) -> bool {
+        self.binding.as_ref().is_none_or(CoreBinding::is_default)
+    }
+
+    pub(crate) fn dependency_length(&self) -> Option<u64> {
+        self.binding
+            .as_ref()?
+            .dependencies
+            .last()
+            .map(|dependency| dependency.length)
+    }
+
+    pub(crate) fn bitfield_page_provider(
+        &self,
+        mark: bool,
+    ) -> Option<Arc<dyn BitfieldPageProvider>> {
+        let binding = self.binding.as_ref()?;
+        Some(Arc::new(CorestoreBitfieldProvider {
+            reader: self.reader.clone(),
+            // Hypercore owns one availability/mark bitfield on the default
+            // SessionState. Named-session suffix blocks are read directly
+            // from their keyed block namespace before that bitfield is used.
+            data_pointer: binding.default_data_pointer,
+            mark,
+        }))
+    }
+
+    fn refresh_atom_transaction_view(&self) {
+        let (Some(view), Some(owner), Some(transaction)) =
+            (&self.atom_view, self.atom_owner, self.transaction.as_ref())
+        else {
+            return;
+        };
+        let mut batch = transaction
+            .staged
+            .as_ref()
+            .map_or_else(CorestoreBatch::default, |staged| staged.batch.clone());
+        batch.extend(&transaction.direct);
+        if batch.is_empty() {
+            view.remove(owner);
+        } else {
+            view.replace(owner, batch);
+        }
+    }
+
+    pub(crate) fn stage_block_put(
+        &mut self,
+        index: u64,
+        value: &[u8],
+    ) -> Result<(), HypercoreError> {
+        self.stage_block_op(PendingBlockOp::Put(index, value.to_vec()))
+    }
+
+    pub(crate) fn stage_block_delete_range(
+        &mut self,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<(), HypercoreError> {
+        self.stage_block_op(PendingBlockOp::DeleteRange(start, end))
+    }
+
+    fn stage_block_op(&mut self, op: PendingBlockOp) -> Result<(), HypercoreError> {
+        if self.snapshotted {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot write through a Corestore snapshot".into(),
+            });
+        }
+        if let Some(transaction) = self.transaction.as_mut() {
+            let binding =
+                self.binding
+                    .as_ref()
+                    .ok_or_else(|| {
+                        HypercoreError::InvalidOperation {
+                    context:
+                        "Cannot stage a transactional Corestore block before core initialization"
+                            .into(),
+                }
+                    })?;
+            match op {
+                PendingBlockOp::Put(index, value) => transaction.direct.ops.push(CorestoreOp::Put(
+                    key_block(binding.data_pointer, index),
+                    value,
+                )),
+                PendingBlockOp::DeleteRange(start, end) => {
+                    transaction.direct.ops.push(CorestoreOp::DeleteRange(
+                        key_block(binding.data_pointer, start),
+                        end.map_or_else(
+                            || key_block_infinity(binding.data_pointer),
+                            |end| key_block(binding.data_pointer, end),
+                        ),
+                    ))
+                }
+            }
+            self.refresh_atom_transaction_view();
+        } else {
+            self.pending_blocks.push(op);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_block(&self, index: u64) -> Result<Option<Vec<u8>>, HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot read Corestore block data before core initialization".into(),
+            })?;
+        let data_pointer = find_block_dependency(&binding.dependencies, index)
+            .map_or(binding.data_pointer, |dependency| dependency.data_pointer);
+        self.reader.get(&key_block(data_pointer, index))
+    }
+
+    pub(crate) fn get_local(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot read Corestore local data before core initialization".into(),
+            })?;
+        self.reader.get(&key_local(binding.data_pointer, key)?)
+    }
+
+    pub(crate) fn get_user_data(&self, name: &str) -> Result<Option<Vec<u8>>, HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot read Corestore user data before core initialization".into(),
+            })?;
+        self.reader.get(&key_user_data(binding.data_pointer, name))
+    }
+
+    pub(crate) fn user_data_entries(&self) -> Result<Vec<(String, Vec<u8>)>, HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot enumerate Corestore user data before core initialization".into(),
+            })?;
+        read_user_data(self.reader.as_ref(), binding.data_pointer)
+    }
+
+    pub(crate) fn set_user_data(
+        &mut self,
+        name: &str,
+        value: Option<&[u8]>,
+    ) -> Result<(), HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot write Corestore user data before core initialization".into(),
+            })?;
+        let key = key_user_data(binding.data_pointer, name);
+        let mut batch = CorestoreBatch::default();
+        match value {
+            Some(value) => batch.ops.push(CorestoreOp::Put(key, value.to_vec())),
+            None => batch.ops.push(CorestoreOp::Delete(key)),
+        }
+        self.apply_direct_batch(batch)
+    }
+
+    pub(crate) fn clear_user_data(&mut self) -> Result<(), HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot clear Corestore user data before core initialization".into(),
+            })?;
+        let prefix = key_user_data_prefix(binding.data_pointer);
+        // DATA_USER_DATA is followed by DATA_LOCAL in the schema, so use the
+        // next subspace as the exclusive end exactly like the JS range key.
+        let end = key_parts(&[TL_DATA, binding.data_pointer, DATA_LOCAL]);
+        let mut batch = CorestoreBatch::default();
+        batch.ops.push(CorestoreOp::DeleteRange(prefix, end));
+        self.apply_direct_batch(batch)
+    }
+
+    pub(crate) fn put_local(&mut self, key: &[u8], value: &[u8]) -> Result<(), HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot write Corestore local data before core initialization".into(),
+            })?;
+        let mut batch = CorestoreBatch::default();
+        batch.ops.push(CorestoreOp::Put(
+            key_local(binding.data_pointer, key)?,
+            value.to_vec(),
+        ));
+        self.apply_direct_batch(batch)
+    }
+
+    pub(crate) fn delete_local(&mut self, key: &[u8]) -> Result<(), HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot delete Corestore local data before core initialization".into(),
+            })?;
+        let mut batch = CorestoreBatch::default();
+        batch
+            .ops
+            .push(CorestoreOp::Delete(key_local(binding.data_pointer, key)?));
+        self.apply_direct_batch(batch)
+    }
+
+    pub(crate) fn delete_local_range(
+        &mut self,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<(), HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot clear Corestore local data before core initialization".into(),
+            })?;
+        let mut batch = CorestoreBatch::default();
+        batch.ops.push(CorestoreOp::DeleteRange(
+            key_local(binding.data_pointer, start)?,
+            match end {
+                Some(end) => key_local(binding.data_pointer, end)?,
+                None => key_local_end(binding.data_pointer),
+            },
+        ));
+        self.apply_direct_batch(batch)
+    }
+
+    fn apply_direct_batch(&mut self, batch: CorestoreBatch) -> Result<(), HypercoreError> {
+        if self.snapshotted {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot write through a Corestore snapshot".into(),
+            });
+        }
+        if let Some(transaction) = self.transaction.as_mut() {
+            transaction.direct.extend(&batch);
+            self.refresh_atom_transaction_view();
+            return Ok(());
+        }
+        let _guard = self
+            .db
+            .write_lock
+            .lock()
+            .expect("corestore write lock poisoned");
+        self.db.write(&batch)
+    }
+
+    pub(crate) async fn resume_named_session(
+        &self,
+        name: &str,
+    ) -> Result<Option<Storage>, HypercoreError> {
+        let parent = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot resume a named Corestore session before the core is initialized"
+                    .into(),
+            })?;
+        let sessions = self
+            .reader
+            .get(&key_core_sessions(parent.core_pointer))?
+            .map(|raw| decode_sessions(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        let Some(session) = sessions.into_iter().find(|session| session.name == name) else {
+            return Ok(None);
+        };
+        let dependencies = load_dependency_chain(self.reader.as_ref(), session.data_pointer)?;
+        let binding = CoreBinding {
+            discovery_key: parent.discovery_key,
+            core_pointer: parent.core_pointer,
+            data_pointer: session.data_pointer,
+            default_data_pointer: parent.default_data_pointer,
+            dependencies,
+        };
+        let runtime = Self::from_binding(
+            self.db.clone(),
+            self.reader.clone(),
+            binding,
+            self.snapshotted,
+        )?;
+        Ok(Some(open_runtime_storage(runtime).await?))
+    }
+
+    pub(crate) async fn create_named_session(&self, name: &str) -> Result<Storage, HypercoreError> {
+        if self.snapshotted {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot create a named session from a Corestore snapshot".into(),
+            });
+        }
+        let parent = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot create a named Corestore session before the core is initialized"
+                    .into(),
+            })?;
+        let head = read_head(self.reader.as_ref(), parent)?;
+        let length = head.as_ref().map_or(0, |head| head.length);
+        let mut sessions = self
+            .reader
+            .get(&key_core_sessions(parent.core_pointer))?
+            .map(|raw| decode_sessions(&raw))
+            .transpose()?
+            .unwrap_or_default();
+
+        let db = self.db.clone();
+        let _guard = db.write_lock.lock().expect("corestore write lock poisoned");
+        let cf = db.cf()?;
+        let mut batch = CorestoreBatch::default();
+        let mut store_head = self.db.read_store_head()?.unwrap_or(StoreHead {
+            version: SCHEMA_VERSION,
+            ..StoreHead::default()
+        });
+        if store_head.version != SCHEMA_VERSION {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "Unsupported Corestore schema version {}",
+                    store_head.version
+                ),
+            });
+        }
+
+        let (data_pointer, fresh) =
+            if let Some(session) = sessions.iter().find(|session| session.name == name) {
+                (session.data_pointer, false)
+            } else {
+                let data_pointer = store_head.datas;
+                store_head.datas = advance_index_pointer(store_head.datas, "data pointer")?;
+                // HypercoreStorage allocates the data pointer in its own store-head
+                // publication before the session record is written. Preserve that
+                // crash boundary rather than combining both mutations.
+                let mut allocation = CorestoreBatch::default();
+                allocation.put_cf(cf, key_store_head(), encode_store_head(&store_head));
+                self.db.write(&allocation)?;
+                sessions.push(SessionRecord {
+                    name: name.to_owned(),
+                    data_pointer,
+                });
+                (data_pointer, true)
+            };
+        batch.put_cf(
+            cf,
+            key_core_sessions(parent.core_pointer),
+            encode_sessions(&sessions),
+        );
+
+        let dependencies = add_dependency(
+            &parent.dependencies,
+            Some(DependencyRecord {
+                data_pointer: parent.data_pointer,
+                length,
+            }),
+        );
+        let dependency =
+            dependencies
+                .last()
+                .copied()
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "Named Corestore session has no dependency head".into(),
+                })?;
+        if let Some(head) = head.as_ref()
+            && length != 0
+        {
+            batch.put_cf(cf, key_head(data_pointer), encode_head(head));
+        }
+        batch.put_cf(
+            cf,
+            key_dependency(data_pointer),
+            encode_dependency(dependency),
+        );
+        if !fresh {
+            batch.delete_range_cf(
+                cf,
+                key_block(data_pointer, 0),
+                key_block_infinity(data_pointer),
+            );
+            batch.delete_range_cf(
+                cf,
+                key_tree(data_pointer, 0),
+                key_tree_infinity(data_pointer),
+            );
+            batch.delete_range_cf(
+                cf,
+                key_bitfield(data_pointer, 0),
+                key_bitfield_infinity(data_pointer),
+            );
+        }
+        self.db.write(&batch)?;
+        drop(_guard);
+
+        let binding = CoreBinding {
+            discovery_key: parent.discovery_key,
+            core_pointer: parent.core_pointer,
+            data_pointer,
+            default_data_pointer: parent.default_data_pointer,
+            dependencies,
+        };
+        let runtime = Self::from_binding(self.db.clone(), self.db.clone(), binding, false)?;
+        open_runtime_storage(runtime).await
+    }
+
+    pub(crate) fn delete_sessions(&self) -> Result<(), HypercoreError> {
+        if self.snapshotted {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot delete sessions through a Corestore snapshot".into(),
+            });
+        }
+        let parent = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot delete Corestore sessions before the core is initialized".into(),
+            })?;
+        let sessions = self
+            .db
+            .get(&key_core_sessions(parent.core_pointer))?
+            .map(|raw| decode_sessions(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        let _guard = self
+            .db
+            .write_lock
+            .lock()
+            .expect("corestore write lock poisoned");
+        let cf = self.db.cf()?;
+        // JS publishes the empty CORE_SESSIONS list first, then removes each
+        // session namespace. A crash between these writes is observable and
+        // recoverable, so keep the same two-step lifecycle.
+        let mut detach = CorestoreBatch::default();
+        detach.put_cf(
+            cf,
+            key_core_sessions(parent.core_pointer),
+            encode_sessions(&[]),
+        );
+        self.db.write(&detach)?;
+        let mut batch = CorestoreBatch::default();
+        for session in sessions {
+            let end = session
+                .data_pointer
+                .checked_add(1)
+                .ok_or_else(|| overflow("data pointer"))?;
+            batch.delete_range_cf(
+                cf,
+                key_parts(&[TL_DATA, session.data_pointer]),
+                key_parts(&[TL_DATA, end]),
+            );
+        }
+        self.db.write(&batch)
+    }
+
+    pub(crate) fn advance_named_dependency(
+        &mut self,
+        gc_start: u64,
+        length: u64,
+    ) -> Result<(), HypercoreError> {
+        if self.snapshotted {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot update dependency through a Corestore snapshot".into(),
+            });
+        }
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot update Corestore dependency before the core is initialized".into(),
+            })?
+            .clone();
+        if binding.is_default() {
+            return Ok(());
+        }
+        let Some(dependency) = binding
+            .dependencies
+            .iter()
+            .rev()
+            .find(|dependency| dependency.length <= length)
+            .copied()
+            .map(|dependency| DependencyRecord {
+                data_pointer: dependency.data_pointer,
+                length,
+            })
+        else {
+            return Ok(());
+        };
+
+        let _guard = self
+            .db
+            .write_lock
+            .lock()
+            .expect("corestore write lock poisoned");
+        let cf = self.db.cf()?;
+        let mut batch = CorestoreBatch::default();
+        if gc_start < length {
+            batch.delete_range_cf(
+                cf,
+                key_block(binding.data_pointer, gc_start),
+                key_block(binding.data_pointer, length),
+            );
+        }
+        batch.put_cf(
+            cf,
+            key_dependency(binding.data_pointer),
+            encode_dependency(dependency),
+        );
+        self.db.write(&batch)?;
+
+        let dependencies = set_dependency_head(&binding.dependencies, dependency);
+        if let Some(binding) = self.binding.as_mut() {
+            binding.dependencies = dependencies.clone();
+        }
+        *self
+            .dependencies
+            .lock()
+            .expect("corestore dependency view poisoned") = dependencies;
+        Ok(())
+    }
+
+    pub(crate) fn transaction_active(&self) -> bool {
+        self.transaction.is_some()
+    }
+
+    pub(crate) async fn clone_snapshot(&self) -> Result<Storage, HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot snapshot an uninitialized Corestore core".into(),
+            })?;
+        let physical: Arc<dyn CorestoreReader> = CorestoreSnapshotReader::new(self.db.clone())?;
+        // HypercoreStorage snapshots the logical View as well as the physical
+        // RocksDB sequence point. Freeze the current atom/transaction overlay
+        // onto the snapshot base so later writes cannot leak in while staged
+        // writes remain visible to the snapshot.
+        let reader: Arc<dyn CorestoreReader> = if let Some(view) = self.atom_view.as_ref() {
+            let frozen = CorestoreOverlayReader::new(physical);
+            for (owner, batch) in view.snapshot_batches() {
+                frozen.replace(owner, batch);
+            }
+            frozen
+        } else if let Some(staged) = self
+            .transaction
+            .as_ref()
+            .and_then(|transaction| transaction.staged.as_ref())
+        {
+            let frozen = CorestoreOverlayReader::new(physical);
+            frozen.replace(1, staged.batch.clone());
+            frozen
+        } else {
+            physical
+        };
+        let mut storage = Storage::new_memory().await?;
+        let mut runtime = Self {
+            db: self.db.clone(),
+            reader,
+            snapshotted: true,
+            binding: Some(binding.clone()),
+            tree: Arc::new(StdMutex::new(BTreeMap::new())),
+            tree_length: Arc::new(StdMutex::new(0)),
+            dependencies: Arc::new(StdMutex::new(binding.dependencies.clone())),
+            data_overlay: None,
+            user_data: HashMap::new(),
+            group: None,
+            group_key: None,
+            head_timestamp: 0,
+            pending: Vec::new(),
+            pending_blocks: Vec::new(),
+            transaction: None,
+            atom_view: None,
+            atom_owner: None,
+        };
+        runtime.materialize(&mut storage).await?;
+        storage.corestore = Some(runtime);
+        Ok(storage)
+    }
+
+    pub(crate) fn compact(&self) -> Result<(), HypercoreError> {
+        if self.snapshotted {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot compact a Corestore snapshot".into(),
+            });
+        }
+        let Some(binding) = self.binding.as_ref() else {
+            return Ok(());
+        };
+        if self.transaction.is_some() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot compact a Corestore core while a storage transaction is active"
+                    .into(),
+            });
+        }
+        let core_end = binding
+            .core_pointer
+            .checked_add(1)
+            .ok_or_else(|| overflow("core pointer"))?;
+        let data_end = binding
+            .data_pointer
+            .checked_add(1)
+            .ok_or_else(|| overflow("data pointer"))?;
+        let _guard = self
+            .db
+            .write_lock
+            .lock()
+            .expect("corestore write lock poisoned");
+        self.db.compact_range(
+            &key_parts(&[TL_CORE, binding.core_pointer]),
+            &key_parts(&[TL_CORE, core_end]),
+        )?;
+        self.db.compact_range(
+            &key_parts(&[TL_DATA, binding.data_pointer]),
+            &key_parts(&[TL_DATA, data_end]),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn purge(&mut self) -> Result<(), HypercoreError> {
+        if self.snapshotted {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot purge a Corestore snapshot".into(),
+            });
+        }
+        let Some(binding) = self.binding.clone() else {
+            return Ok(());
+        };
+        if self.transaction.is_some() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot purge a Corestore core while a storage transaction is active"
+                    .into(),
+            });
+        }
+
+        let db = self.db.clone();
+        let _guard = db.write_lock.lock().expect("corestore write lock poisoned");
+        let cf = db.cf()?;
+        let session_data = self
+            .db
+            .get(&key_core_sessions(binding.core_pointer))?
+            .map(|raw| decode_sessions(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        let mut batch = CorestoreBatch::default();
+        batch.delete_cf(cf, key_core_by_dkey(&binding.discovery_key));
+
+        let core_end = binding
+            .core_pointer
+            .checked_add(1)
+            .ok_or_else(|| overflow("core pointer"))?;
+        batch.delete_range_cf(
+            cf,
+            key_parts(&[TL_CORE, binding.core_pointer]),
+            key_parts(&[TL_CORE, core_end]),
+        );
+
+        let mut data_pointers = BTreeSet::new();
+        data_pointers.insert(binding.data_pointer);
+        data_pointers.extend(session_data.into_iter().map(|session| session.data_pointer));
+        for data_pointer in data_pointers {
+            let data_end = data_pointer
+                .checked_add(1)
+                .ok_or_else(|| overflow("data pointer"))?;
+            batch.delete_range_cf(
+                cf,
+                key_parts(&[TL_DATA, data_pointer]),
+                key_parts(&[TL_DATA, data_end]),
+            );
+        }
+
+        if let Some(group) = self.group.as_ref()
+            && self.head_timestamp != 0
+        {
+            batch.delete_cf(
+                cf,
+                key_group_entry(group.pointer, self.head_timestamp, binding.core_pointer),
+            );
+        }
+
+        if let Some(mut head) = self.db.read_store_head()?
+            && head.default_discovery_key == Some(binding.discovery_key)
+        {
+            head.default_discovery_key = None;
+            batch.put_cf(cf, key_store_head(), encode_store_head(&head));
+        }
+
+        self.db.write(&batch)?;
+        self.binding = None;
+        self.tree
+            .lock()
+            .expect("corestore tree map poisoned")
+            .clear();
+        self.data_overlay = None;
+        self.user_data.clear();
+        self.group = None;
+        self.group_key = None;
+        self.head_timestamp = 0;
+        self.pending.clear();
+        self.pending_blocks.clear();
+        Ok(())
+    }
+
+    pub(crate) fn begin_transaction(&mut self) -> Result<(), HypercoreError> {
+        if self.snapshotted {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot write through a Corestore snapshot".into(),
+            });
+        }
+        if self.transaction.is_some() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Corestore transaction already active".into(),
+            });
+        }
+        if self.binding.is_none() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot start a Corestore storage transaction before the core has been initialized".into(),
+            });
+        }
+        self.transaction = Some(CorestoreTransaction {
+            tree_undo: BTreeMap::new(),
+            group_key_before: self.group_key,
+            pending_len: self.pending.len(),
+            data_overlay_checkpoint: self.data_overlay.as_ref().map(|overlay| {
+                overlay
+                    .lock()
+                    .expect("corestore data overlay poisoned")
+                    .checkpoint()
+            }),
+            staged: None,
+            direct: CorestoreBatch::default(),
+        });
+        if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
+            view.remove(owner);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_transaction(&mut self) -> Result<(), HypercoreError> {
+        let Some(transaction) = self.transaction.as_ref() else {
+            return Err(HypercoreError::InvalidOperation {
+                context: "No Corestore storage transaction is active".into(),
+            });
+        };
+        let mut batch = transaction
+            .staged
+            .as_ref()
+            .map_or_else(CorestoreBatch::default, |staged| staged.batch.clone());
+        batch.extend(&transaction.direct);
+        if !batch.is_empty() {
+            let _guard = self
+                .db
+                .write_lock
+                .lock()
+                .expect("corestore write lock poisoned");
+            self.db.write(&batch)?;
+        }
+        self.finalize_transaction_after_external_commit()
+    }
+
+    pub(crate) fn prepared_transaction(&self) -> Option<PreparedCorestoreCommit> {
+        let transaction = self.transaction.as_ref()?;
+        let mut batch = transaction
+            .staged
+            .as_ref()
+            .map_or_else(CorestoreBatch::default, |staged| staged.batch.clone());
+        batch.extend(&transaction.direct);
+        (!batch.is_empty()).then(|| PreparedCorestoreCommit {
+            db: self.db.clone(),
+            batch,
+        })
+    }
+
+    pub(crate) fn finalize_transaction_after_external_commit(
+        &mut self,
+    ) -> Result<(), HypercoreError> {
+        let transaction =
+            self.transaction
+                .take()
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "No Corestore storage transaction is active".into(),
+                })?;
+        if let Some(staged) = transaction.staged {
+            self.apply_staged(staged);
+        }
+        if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
+            view.remove(owner);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback_transaction(&mut self) -> Result<(), HypercoreError> {
+        let transaction =
+            self.transaction
+                .take()
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "No Corestore storage transaction is active".into(),
+                })?;
+        {
+            let mut tree = self.tree.lock().expect("corestore tree map poisoned");
+            for (index, old) in transaction.tree_undo {
+                match old {
+                    Some(node) => {
+                        tree.insert(index, node);
+                    }
+                    None => {
+                        tree.remove(&index);
+                    }
+                }
+            }
+        }
+        if let (Some(overlay), Some(checkpoint)) =
+            (&self.data_overlay, transaction.data_overlay_checkpoint)
+        {
+            overlay
+                .lock()
+                .expect("corestore data overlay poisoned")
+                .restore(checkpoint);
+        }
+        self.group_key = transaction.group_key_before;
+        self.pending.truncate(transaction.pending_len);
+        if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
+            view.remove(owner);
+        }
+        Ok(())
+    }
+
+    fn remember_tree(&mut self, index: u64) {
+        let old = self
+            .tree
+            .lock()
+            .expect("corestore tree map poisoned")
+            .get(&index)
+            .copied();
+        if let Some(transaction) = self.transaction.as_mut() {
+            transaction.tree_undo.entry(index).or_insert(old);
+        }
+    }
+
+    fn apply_staged(&mut self, staged: StagedCommit) {
+        self.binding = Some(staged.binding);
+        self.head_timestamp = staged.timestamp;
+        *self
+            .tree_length
+            .lock()
+            .expect("corestore tree length poisoned") = staged.tree_length;
+        self.user_data = staged.user_data;
+        self.group = staged.group;
+        self.pending.clear();
+        self.pending_blocks.clear();
+        if let Some(overlay) = &self.data_overlay {
+            overlay
+                .lock()
+                .expect("corestore data overlay poisoned")
+                .commit(staged.data_length);
+        }
+    }
+
+    fn install_data_view(&mut self, storage: &mut Storage, binding: &CoreBinding, len: u64) {
+        let overlay = Arc::new(StdMutex::new(DataOverlay::new(len)));
+        storage.data = Box::new(CorestoreDataView::new(
+            self.reader.clone(),
+            binding.data_pointer,
+            self.dependencies.clone(),
+            self.tree.clone(),
+            self.tree_length.clone(),
+            overlay.clone(),
+        ));
+        self.data_overlay = Some(overlay);
+    }
+
+    pub(crate) async fn materialize(
+        &mut self,
+        storage: &mut Storage,
+    ) -> Result<(), HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .expect("materialize requires binding")
+            .clone();
+        let auth = read_auth(self.reader.as_ref(), &binding)?;
+        if auth.discovery_key != binding.discovery_key
+            || discovery_key(&auth.key) != binding.discovery_key
+        {
+            return Err(HypercoreError::InvalidChecksum {
+                context: "Corestore auth/discovery key mapping is inconsistent".into(),
+            });
+        }
+        let head = read_head(self.reader.as_ref(), &binding)?.unwrap_or_default();
+        let hints = read_hints(self.reader.as_ref(), &binding)?.unwrap_or_default();
+        let group = read_group(self.reader.as_ref(), &binding)?;
+        // Opening a sparse core must not scan its complete Merkle namespace.
+        // Hypercore needs only the authenticated roots to construct the live
+        // tree; every other node is fetched by logical key on demand.
+        let mut root_indices = Vec::new();
+        flat_tree::full_roots(
+            head.length
+                .checked_mul(2)
+                .ok_or_else(|| overflow("tree length"))?,
+            &mut root_indices,
+        );
+        let mut tree_rows = Vec::with_capacity(root_indices.len());
+        for index in root_indices {
+            if let Some(node) = effective_tree_meta(
+                self.reader.as_ref(),
+                binding.data_pointer,
+                &binding.dependencies,
+                &self.tree,
+                index,
+            )? {
+                tree_rows.push((index, node));
+            }
+        }
+        *self.tree.lock().expect("corestore tree map poisoned") =
+            tree_rows.iter().copied().collect();
+        *self
+            .tree_length
+            .lock()
+            .expect("corestore tree length poisoned") = head.length;
+        *self
+            .dependencies
+            .lock()
+            .expect("corestore dependency view poisoned") = binding.dependencies.clone();
+        // User data is keyed local metadata in HypercoreStorage. Do not scan
+        // the complete namespace during open; point reads and explicit
+        // enumeration use the logical Corestore reader on demand.
+        self.user_data.clear();
+        self.group = group.clone();
+        self.group_key = group.as_ref().and_then(|g| g.key);
+        self.head_timestamp = head.timestamp;
+        let data_len = self.prefix_byte_length(head.length)?;
+
+        let header = Header {
+            key: auth.key,
+            manifest: auth.manifest,
+            key_pair: auth.key_pair,
+            user_data: Vec::new(),
+            tree: HeaderTree {
+                fork: head.fork,
+                length: head.length,
+                root_hash: if head.length == 0 && head.root_hash == [0; 32] {
+                    Box::new([])
+                } else {
+                    head.root_hash.to_vec().into_boxed_slice()
+                },
+                signature: head.signature.unwrap_or_default().into_boxed_slice(),
+            },
+            hints: HeaderHints {
+                reorgs: Vec::new(),
+                contiguous_length: hints.contiguous_length,
+                remote_contiguous_length: hints.remote_contiguous_length,
+                recovering: hints.recovering,
+            },
+        };
+
+        for info in Oplog::materialize_header_infos(&header)? {
+            apply_memory_info(storage, &info).await?;
+        }
+        for (index, node) in tree_rows {
+            let mut bytes = [0u8; TREE_NODE_SIZE as usize];
+            bytes[..8].copy_from_slice(&node.size.to_le_bytes());
+            bytes[8..].copy_from_slice(&node.hash);
+            apply_memory_info(
+                storage,
+                &StoreInfo::new_content(Store::Tree, index * TREE_NODE_SIZE, &bytes),
+            )
+            .await?;
+        }
+        if let Some(topic) = group.and_then(|g| g.key) {
+            apply_memory_info(storage, &StoreInfo::new_content(Store::Group, 0, &topic)).await?;
+        }
+        self.install_data_view(storage, &binding, data_len);
+        Ok(())
+    }
+
+    pub(crate) async fn commit(
+        &mut self,
+        storage: &mut Storage,
+        infos: &[StoreInfo],
+    ) -> Result<(), HypercoreError> {
+        if infos.is_empty() {
+            return Ok(());
+        }
+        self.observe(infos)?;
+        self.pending.extend(infos.iter().cloned());
+
+        let wrote_header_checkpoint = infos.iter().any(|info| {
+            info.store == Store::Oplog
+                && info.info_type == StoreInfoType::Content
+                && !info.miss
+                && info.index < 8192
+        });
+        let has_uncheckpointed_oplog = self.pending.iter().any(|info| {
+            info.store == Store::Oplog
+                && info.info_type == StoreInfoType::Content
+                && !info.miss
+                && info.index >= 8192
+        });
+        // Data and tree writes normally arrive before the oplog entry that
+        // authenticates them. Publishing either one immediately would expose
+        // an intermediate state that HypercoreStorage never exposes. A
+        // bitfield write is the end of a standalone remote-block availability
+        // update, while local append/truncate already has an uncheckpointed
+        // oplog entry by then and waits for the header checkpoint below.
+        let standalone_state = infos.iter().any(|info| {
+            matches!(info.store, Store::Group | Store::Mark)
+                || (info.store == Store::Bitfield && !has_uncheckpointed_oplog)
+        });
+        if !wrote_header_checkpoint && !standalone_state {
+            return Ok(());
+        }
+
+        // Oplog entries can carry the new logical head until a later flush. The
+        // The transient byte codec view contains the current logical Header
+        // until the final Corestore batch is assembled.
+        let header = read_runtime_header(storage).await?;
+        // Data reads are asynchronous. Collect their logical results before
+        // taking the per-database allocation/write mutex so this path never
+        // holds a synchronous mutex guard across `.await`.
+        let block_changes = self
+            .collect_block_changes(storage, &self.pending, header.tree.length)
+            .await?;
+        let db = self.db.clone();
+        let _guard = db.write_lock.lock().expect("corestore write lock poisoned");
+        let cf = db.cf()?;
+        let mut batch = CorestoreBatch::default();
+        let mut store_head = self.db.read_store_head()?.unwrap_or(StoreHead {
+            version: SCHEMA_VERSION,
+            ..StoreHead::default()
+        });
+        if store_head.version == 0 {
+            store_head.version = SCHEMA_VERSION;
+        }
+        if store_head.version != SCHEMA_VERSION {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "Unsupported Corestore schema version {}",
+                    store_head.version
+                ),
+            });
+        }
+        let mut store_head_dirty = false;
+        let binding = self.ensure_binding(
+            &header,
+            &mut batch,
+            cf,
+            &mut store_head,
+            &mut store_head_dirty,
+        )?;
+
+        let next_timestamp = now_millis();
+        self.write_header_records(&mut batch, cf, &binding, &header, next_timestamp)?;
+        self.write_tree_changes(&mut batch, cf, &binding, &self.pending)?;
+        self.write_page_changes(&mut batch, cf, &binding, &self.pending)?;
+        self.write_block_changes(&mut batch, cf, &binding, block_changes);
+        for op in &self.pending_blocks {
+            match op {
+                PendingBlockOp::Put(index, value) => {
+                    batch.put_cf(cf, key_block(binding.data_pointer, *index), value)
+                }
+                PendingBlockOp::DeleteRange(start, end) => batch.delete_range_cf(
+                    cf,
+                    key_block(binding.data_pointer, *start),
+                    end.map_or_else(
+                        || key_block_infinity(binding.data_pointer),
+                        |end| key_block(binding.data_pointer, end),
+                    ),
+                ),
+            }
+        }
+        let next_group = self.write_group_record(
+            &mut batch,
+            cf,
+            &binding,
+            &header,
+            next_timestamp,
+            &mut store_head,
+            &mut store_head_dirty,
+        )?;
+        if store_head_dirty {
+            batch.put_cf(cf, key_store_head(), encode_store_head(&store_head));
+        }
+
+        let staged = StagedCommit {
+            batch,
+            binding,
+            timestamp: next_timestamp,
+            tree_length: header.tree.length,
+            data_length: self.prefix_byte_length(header.tree.length)?,
+            user_data: header
+                .user_data
+                .iter()
+                .map(|kv| (kv.key.clone(), kv.value.clone()))
+                .collect(),
+            group: next_group,
+        };
+        if let Some(transaction) = self.transaction.as_mut() {
+            // Keep all RandomAccess-visible changes private until the outer
+            // storage transaction publishes. `pending` intentionally remains
+            // intact, so a later checkpoint rebuilds one final batch from the
+            // committed Corestore state to the latest in-memory state.
+            transaction.staged = Some(staged);
+            self.refresh_atom_transaction_view();
+        } else {
+            let binding = staged.binding.clone();
+            let data_length = staged.data_length;
+            self.db.write(&staged.batch)?;
+            self.apply_staged(staged);
+            if self.data_overlay.is_none() {
+                self.install_data_view(storage, &binding, data_length);
+            }
+        }
+        Ok(())
+    }
+
+    fn observe(&mut self, infos: &[StoreInfo]) -> Result<(), HypercoreError> {
+        for info in infos {
+            if info.store == Store::Group {
+                match info.info_type {
+                    StoreInfoType::Content if !info.miss => {
+                        let Some(data) = info.data.as_deref() else {
+                            continue;
+                        };
+                        if info.index != 0 || data.len() != 32 {
+                            return Err(HypercoreError::CorruptStorage {
+                                store: Store::Group,
+                                context: Some(
+                                    "Corestore group record must be exactly 32 bytes".into(),
+                                ),
+                            });
+                        }
+                        self.group_key = Some(data.try_into().expect("32-byte group key"));
+                    }
+                    StoreInfoType::Content => self.group_key = None,
+                    StoreInfoType::Size if info.index == 0 => self.group_key = None,
+                    StoreInfoType::Size if info.index == 32 => {}
+                    StoreInfoType::Size => {
+                        return Err(HypercoreError::CorruptStorage {
+                            store: Store::Group,
+                            context: Some(format!(
+                                "Corestore group truncate must be 0 or 32 bytes, found {}",
+                                info.index
+                            )),
+                        });
+                    }
+                }
+                continue;
+            }
+            if info.store != Store::Tree {
+                continue;
+            }
+            match info.info_type {
+                StoreInfoType::Content if !info.miss => {
+                    let Some(data) = info.data.as_deref() else {
+                        continue;
+                    };
+                    if info.index % TREE_NODE_SIZE != 0 || data.len() as u64 % TREE_NODE_SIZE != 0 {
+                        return Err(HypercoreError::CorruptStorage {
+                            store: Store::Tree,
+                            context: Some("unaligned Corestore tree write".into()),
+                        });
+                    }
+                    for (slot, record) in data.chunks_exact(TREE_NODE_SIZE as usize).enumerate() {
+                        let index = info.index / TREE_NODE_SIZE + slot as u64;
+                        let size = u64::from_le_bytes(record[..8].try_into().expect("tree size"));
+                        let hash = record[8..40].try_into().expect("tree hash");
+                        self.remember_tree(index);
+                        self.tree
+                            .lock()
+                            .expect("corestore tree map poisoned")
+                            .insert(index, TreeMeta { size, hash });
+                    }
+                }
+                StoreInfoType::Content => {
+                    let length = info.length.unwrap_or(0);
+                    let start = info.index / TREE_NODE_SIZE;
+                    let end = info.index.saturating_add(length).div_ceil(TREE_NODE_SIZE);
+                    let removed = self
+                        .tree
+                        .lock()
+                        .expect("corestore tree map poisoned")
+                        .range(start..end)
+                        .map(|(index, _)| *index)
+                        .collect::<Vec<_>>();
+                    for index in removed {
+                        self.remember_tree(index);
+                        self.tree
+                            .lock()
+                            .expect("corestore tree map poisoned")
+                            .remove(&index);
+                    }
+                }
+                StoreInfoType::Size => {
+                    let start = info.index.div_ceil(TREE_NODE_SIZE);
+                    let removed = self
+                        .tree
+                        .lock()
+                        .expect("corestore tree map poisoned")
+                        .range(start..)
+                        .map(|(index, _)| *index)
+                        .collect::<Vec<_>>();
+                    for index in removed {
+                        self.remember_tree(index);
+                        self.tree
+                            .lock()
+                            .expect("corestore tree map poisoned")
+                            .remove(&index);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_binding(
+        &self,
+        header: &Header,
+        batch: &mut CorestoreBatch,
+        cf: &rocksdb::ColumnFamily,
+        store_head: &mut StoreHead,
+        store_head_dirty: &mut bool,
+    ) -> Result<CoreBinding, HypercoreError> {
+        let dkey = discovery_key(&header.key);
+        if let Some(existing) = self.binding.as_ref() {
+            if existing.discovery_key != dkey {
+                return Err(HypercoreError::InvalidChecksum {
+                    context: "Corestore discovery key changed while storage was open".into(),
+                });
+            }
+            return Ok(existing.clone());
+        }
+        if let Some(existing) = lookup_core(&self.db, dkey)? {
+            return Ok(existing);
+        }
+
+        let core_pointer = store_head.cores;
+        let data_pointer = store_head.datas;
+        store_head.cores = advance_index_pointer(store_head.cores, "core pointer")?;
+        store_head.datas = advance_index_pointer(store_head.datas, "data pointer")?;
+        if store_head.default_discovery_key.is_none() {
+            store_head.default_discovery_key = Some(dkey);
+        }
+        *store_head_dirty = true;
+        let binding = CoreBinding {
+            discovery_key: dkey,
+            core_pointer,
+            data_pointer,
+            default_data_pointer: data_pointer,
+            dependencies: Vec::new(),
+        };
+
+        batch.put_cf(
+            cf,
+            key_core_by_dkey(&dkey),
+            encode_core_record(&CoreRecord {
+                version: CORE_VERSION,
+                core_pointer,
+                data_pointer,
+                alias: None,
+            }),
+        );
+        Ok(binding)
+    }
+
+    fn write_header_records(
+        &self,
+        batch: &mut CorestoreBatch,
+        cf: &rocksdb::ColumnFamily,
+        binding: &CoreBinding,
+        header: &Header,
+        timestamp: u64,
+    ) -> Result<(), HypercoreError> {
+        let auth = AuthRecord {
+            key: header.key,
+            discovery_key: binding.discovery_key,
+            manifest: header.manifest.clone(),
+            key_pair: header.key_pair.clone(),
+            // Hypercore 11's Core currently does not update this legacy auth field
+            // after initial creation. Preserve an existing value instead of
+            // fabricating one from the Rust encryption provider.
+            encryption_key: self
+                .db
+                .get(&key_auth(binding.core_pointer))?
+                .map(|raw| decode_auth(&raw))
+                .transpose()?
+                .and_then(|a| a.encryption_key),
+        };
+        batch.put_cf(cf, key_auth(binding.core_pointer), encode_auth(&auth)?);
+
+        let mut root_hash = [0u8; 32];
+        if header.tree.root_hash.len() == 32 {
+            root_hash.copy_from_slice(&header.tree.root_hash);
+        }
+        let head = HeadRecord {
+            fork: header.tree.fork,
+            length: header.tree.length,
+            root_hash,
+            signature: (!header.tree.signature.is_empty()).then(|| header.tree.signature.to_vec()),
+            timestamp,
+        };
+        batch.put_cf(cf, key_head(binding.data_pointer), encode_head(&head));
+        batch.put_cf(
+            cf,
+            key_hints(binding.data_pointer),
+            encode_hints(&HintsRecord {
+                contiguous_length: header.hints.contiguous_length,
+                remote_contiguous_length: header.hints.remote_contiguous_length,
+                recovering: header.hints.recovering,
+            }),
+        );
+
+        let next: HashMap<_, _> = header
+            .user_data
+            .iter()
+            .map(|kv| (kv.key.clone(), kv.value.clone()))
+            .collect();
+        for key in self.user_data.keys() {
+            if !next.contains_key(key) {
+                batch.delete_cf(cf, key_user_data(binding.data_pointer, key));
+            }
+        }
+        for (key, value) in &next {
+            if self.user_data.get(key) != Some(value) {
+                batch.put_cf(cf, key_user_data(binding.data_pointer, key), value);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_tree_changes(
+        &self,
+        batch: &mut CorestoreBatch,
+        cf: &rocksdb::ColumnFamily,
+        binding: &CoreBinding,
+        infos: &[StoreInfo],
+    ) -> Result<(), HypercoreError> {
+        let tree = self.tree.lock().expect("corestore tree map poisoned");
+        for info in infos.iter().filter(|info| info.store == Store::Tree) {
+            match info.info_type {
+                StoreInfoType::Content if !info.miss => {
+                    let Some(data) = info.data.as_deref() else {
+                        continue;
+                    };
+                    let base = info.index / TREE_NODE_SIZE;
+                    for (slot, _) in data.chunks_exact(TREE_NODE_SIZE as usize).enumerate() {
+                        let index = base + slot as u64;
+                        let Some(node) = tree.get(&index) else {
+                            continue;
+                        };
+                        batch.put_cf(
+                            cf,
+                            key_tree(binding.data_pointer, index),
+                            encode_tree_node(index, node),
+                        );
+                    }
+                }
+                StoreInfoType::Content => {
+                    let start = info.index / TREE_NODE_SIZE;
+                    let end = info
+                        .index
+                        .saturating_add(info.length.unwrap_or(0))
+                        .div_ceil(TREE_NODE_SIZE);
+                    batch.delete_range_cf(
+                        cf,
+                        key_tree(binding.data_pointer, start),
+                        key_tree(binding.data_pointer, end),
+                    );
+                }
+                StoreInfoType::Size => {
+                    let start = info.index.div_ceil(TREE_NODE_SIZE);
+                    batch.delete_range_cf(
+                        cf,
+                        key_tree(binding.data_pointer, start),
+                        key_tree_infinity(binding.data_pointer),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_page_changes(
+        &self,
+        batch: &mut CorestoreBatch,
+        cf: &rocksdb::ColumnFamily,
+        binding: &CoreBinding,
+        infos: &[StoreInfo],
+    ) -> Result<(), HypercoreError> {
+        if !binding.is_default() {
+            // Hypercore 11.35.2 does not persist bitfield/mark pages for named
+            // SessionState storage; its keyed suffix blocks remain directly
+            // readable through SessionState.getBlock.
+            return Ok(());
+        }
+        for info in infos {
+            let (is_mark, is_page) = (
+                info.store == Store::Mark,
+                info.store == Store::Bitfield || info.store == Store::Mark,
+            );
+            if !is_page {
+                continue;
+            }
+            let key = |index| {
+                if is_mark {
+                    key_mark(binding.data_pointer, index)
+                } else {
+                    key_bitfield(binding.data_pointer, index)
+                }
+            };
+            let infinity = || {
+                if is_mark {
+                    key_mark_infinity(binding.data_pointer)
+                } else {
+                    key_bitfield_infinity(binding.data_pointer)
+                }
+            };
+            match info.info_type {
+                StoreInfoType::Content if !info.miss => {
+                    let Some(data) = info.data.as_deref() else {
+                        continue;
+                    };
+                    if info.index % BITFIELD_PAGE_BYTES != 0
+                        || data.len() as u64 % BITFIELD_PAGE_BYTES != 0
+                    {
+                        return Err(HypercoreError::CorruptStorage {
+                            store: info.store.clone(),
+                            context: Some("unaligned Corestore bitfield page write".into()),
+                        });
+                    }
+                    let base = info.index / BITFIELD_PAGE_BYTES;
+                    for (slot, page) in data.chunks_exact(BITFIELD_PAGE_BYTES as usize).enumerate()
+                    {
+                        let index = base + slot as u64;
+                        if page.iter().any(|b| *b != 0) {
+                            batch.put_cf(cf, key(index), page);
+                        } else {
+                            batch.delete_cf(cf, key(index));
+                        }
+                    }
+                }
+                StoreInfoType::Content => {
+                    let start = info.index / BITFIELD_PAGE_BYTES;
+                    let end = info
+                        .index
+                        .saturating_add(info.length.unwrap_or(0))
+                        .div_ceil(BITFIELD_PAGE_BYTES);
+                    batch.delete_range_cf(cf, key(start), key(end));
+                }
+                StoreInfoType::Size => {
+                    let start = info.index.div_ceil(BITFIELD_PAGE_BYTES);
+                    batch.delete_range_cf(cf, key(start), infinity());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn collect_block_changes(
+        &self,
+        storage: &mut Storage,
+        infos: &[StoreInfo],
+        logical_length: u64,
+    ) -> Result<BlockCommitChanges, HypercoreError> {
+        // Native Corestore mutations are staged by logical block index and are
+        // appended to the final RocksDB batch separately. Only translate an
+        // actual legacy packed-Data StoreInfo here. Tree writes alone must not
+        // trigger a packed byte-range read, otherwise a native append would try
+        // to read its not-yet-published block back through CorestoreDataView.
+        let mut candidates = BTreeSet::new();
+        let mut truncate_offset = None;
+        for info in infos.iter().filter(|info| info.store == Store::Data) {
+            match info.info_type {
+                StoreInfoType::Content => {
+                    let length = info
+                        .length
+                        .unwrap_or_else(|| info.data.as_deref().map_or(0, |d| d.len() as u64));
+                    let end = info.index.saturating_add(length);
+                    if let Some(first) = self.block_for_offset(info.index)? {
+                        let mut index = first;
+                        while index <= JS_MAX_SAFE_UINT {
+                            let start = self.prefix_byte_length(index)?;
+                            if start >= end && length != 0 {
+                                break;
+                            }
+                            candidates.insert(index);
+                            if length == 0 || index == JS_MAX_SAFE_UINT {
+                                break;
+                            }
+                            index += 1;
+                        }
+                    }
+                }
+                StoreInfoType::Size => truncate_offset = Some(info.index),
+            }
+        }
+        let mut blocks = Vec::with_capacity(candidates.len());
+        for index in candidates {
+            if !block_available(storage, index).await? {
+                blocks.push((index, None));
+                continue;
+            }
+            let size =
+                self.node_size(index.checked_mul(2).ok_or_else(|| overflow("tree index"))?)?;
+            let offset = self.prefix_byte_length(index)?;
+            let bytes = if size == 0 {
+                Box::<[u8]>::default()
+            } else {
+                storage
+                    .data
+                    .read(offset, size)
+                    .await
+                    .map_err(map_random_access_err)?
+                    .into_boxed_slice()
+            };
+            blocks.push((index, Some(bytes)));
+        }
+        Ok(BlockCommitChanges {
+            truncate_from: truncate_offset.map(|_| logical_length),
+            blocks,
+        })
+    }
+
+    fn write_block_changes(
+        &self,
+        batch: &mut CorestoreBatch,
+        cf: &rocksdb::ColumnFamily,
+        binding: &CoreBinding,
+        changes: BlockCommitChanges,
+    ) {
+        if let Some(logical_length) = changes.truncate_from {
+            batch.delete_range_cf(
+                cf,
+                key_block(binding.data_pointer, logical_length),
+                key_block_infinity(binding.data_pointer),
+            );
+        }
+        for (index, bytes) in changes.blocks {
+            let key = key_block(binding.data_pointer, index);
+            if let Some(bytes) = bytes {
+                batch.put_cf(cf, key, bytes);
+            } else {
+                batch.delete_cf(cf, key);
+            }
+        }
+    }
+
+    fn write_group_record(
+        &self,
+        batch: &mut CorestoreBatch,
+        cf: &rocksdb::ColumnFamily,
+        binding: &CoreBinding,
+        header: &Header,
+        timestamp: u64,
+        store_head: &mut StoreHead,
+        store_head_dirty: &mut bool,
+    ) -> Result<Option<GroupRecord>, HypercoreError> {
+        if !binding.is_default() {
+            return Ok(self.group.clone());
+        }
+        let topic = self.group_key;
+        let Some(topic) = topic else {
+            if let Some(old) = self.group.as_ref() {
+                // hypercore-storage 3.2.1 fixed setGroup/deleteGroup to use the
+                // core pointer, matching CoreRX.getGroup.
+                batch.delete_cf(cf, key_core_group(binding.core_pointer));
+                if self.head_timestamp != 0 {
+                    batch.delete_cf(
+                        cf,
+                        key_group_entry(old.pointer, self.head_timestamp, binding.core_pointer),
+                    );
+                }
+            }
+            return Ok(None);
+        };
+        // A staged storage transaction can live for longer than one RocksDB
+        // write lock. Reserving a new group pointer while it is staged would
+        // allow an unrelated writer to reserve the same pointer before this
+        // transaction publishes. Existing groups are safe because their
+        // pointer is already durable and immutable.
+        if self.transaction.is_some() && self.db.get(&key_group_by_topic(&topic))?.is_none() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot create a new Corestore group inside a staged storage \
+                          transaction; create the group before starting the transaction"
+                    .into(),
+            });
+        }
+        let group = ensure_group(&self.db, batch, cf, topic, store_head, store_head_dirty)?;
+        batch.put_cf(
+            cf,
+            key_core_group(binding.core_pointer),
+            encode_group(&group),
+        );
+        if let Some(old) = self.group.as_ref()
+            && self.head_timestamp != 0
+            && (old.pointer != group.pointer || self.head_timestamp != timestamp)
+        {
+            batch.delete_cf(
+                cf,
+                key_group_entry(old.pointer, self.head_timestamp, binding.core_pointer),
+            );
+        }
+        batch.put_cf(
+            cf,
+            key_group_entry(group.pointer, timestamp, binding.core_pointer),
+            header.key,
+        );
+        Ok(Some(group))
+    }
+
+    fn node_size(&self, index: u64) -> Result<u64, HypercoreError> {
+        // A brand-new core builds its first authenticated tree before the
+        // Corestore core/data pointers are allocated. All nodes needed for
+        // that first commit are already present in the transient tree cache;
+        // pointer zero is only a harmless reader fallback for corrupt/missing
+        // cache entries.
+        let data_pointer = self
+            .binding
+            .as_ref()
+            .map_or(0, |binding| binding.data_pointer);
+        let dependencies = self
+            .dependencies
+            .lock()
+            .expect("corestore dependency view poisoned")
+            .clone();
+        tree_node_size_lazy(
+            self.reader.as_ref(),
+            data_pointer,
+            &dependencies,
+            &self.tree,
+            index,
+        )
+    }
+
+    fn prefix_byte_length(&self, block_index: u64) -> Result<u64, HypercoreError> {
+        let data_pointer = self
+            .binding
+            .as_ref()
+            .map_or(0, |binding| binding.data_pointer);
+        let dependencies = self
+            .dependencies
+            .lock()
+            .expect("corestore dependency view poisoned")
+            .clone();
+        tree_prefix_byte_length_lazy(
+            self.reader.as_ref(),
+            data_pointer,
+            &dependencies,
+            &self.tree,
+            block_index,
+        )
+    }
+
+    fn block_for_offset(&self, offset: u64) -> Result<Option<u64>, HypercoreError> {
+        let data_pointer = self
+            .binding
+            .as_ref()
+            .map_or(0, |binding| binding.data_pointer);
+        let dependencies = self
+            .dependencies
+            .lock()
+            .expect("corestore dependency view poisoned")
+            .clone();
+        let tree_length = *self
+            .tree_length
+            .lock()
+            .expect("corestore tree length poisoned");
+        tree_block_for_offset_lazy(
+            self.reader.as_ref(),
+            data_pointer,
+            &dependencies,
+            &self.tree,
+            tree_length,
+            offset,
+        )
+    }
+
+    pub(crate) fn read_instruction(
+        &self,
+        instruction: &StoreInfoInstruction,
+    ) -> Result<Option<StoreInfo>, HypercoreError> {
+        if instruction.store != Store::Tree
+            || instruction.info_type != StoreInfoType::Content
+            || instruction.length != Some(TREE_NODE_SIZE)
+            || instruction.index % TREE_NODE_SIZE != 0
+        {
+            return Ok(None);
+        }
+        let index = instruction.index / TREE_NODE_SIZE;
+        let Some(binding) = self.binding.as_ref() else {
+            return Ok(None);
+        };
+        let dependencies = self
+            .dependencies
+            .lock()
+            .expect("corestore dependency view poisoned")
+            .clone();
+        let node = effective_tree_meta(
+            self.reader.as_ref(),
+            binding.data_pointer,
+            &dependencies,
+            &self.tree,
+            index,
+        )?;
+        match node {
+            Some(node) => {
+                let mut bytes = [0u8; TREE_NODE_SIZE as usize];
+                bytes[..8].copy_from_slice(&node.size.to_le_bytes());
+                bytes[8..].copy_from_slice(&node.hash);
+                Ok(Some(StoreInfo::new_content(
+                    Store::Tree,
+                    instruction.index,
+                    &bytes,
+                )))
+            }
+            None if instruction.allow_miss => Ok(Some(StoreInfo::new_content_miss(
+                Store::Tree,
+                instruction.index,
+            ))),
+            None => Err(HypercoreError::InvalidOperation {
+                context: format!("Missing Corestore tree node {index}"),
+            }),
+        }
+    }
+}
+
+/// Commit several staged root-core publications as one RocksDB write.
+///
+/// Every prepared publication must belong to the same open Corestore. The
+/// caller performs that preflight before mutating any participant, but keep the
+/// check here as a final invariant so this function can never silently degrade
+/// a SharedAtom into multiple database transactions.
+pub(crate) fn commit_prepared(commits: &[PreparedCorestoreCommit]) -> Result<(), HypercoreError> {
+    let Some(first) = commits.first() else {
+        return Ok(());
+    };
+    if commits
+        .iter()
+        .skip(1)
+        .any(|commit| !Arc::ptr_eq(&first.db, &commit.db))
+    {
+        return Err(HypercoreError::InvalidOperation {
+            context: "Prepared Corestore commits belong to different databases".into(),
+        });
+    }
+
+    let _guard = first
+        .db
+        .write_lock
+        .lock()
+        .expect("corestore write lock poisoned");
+    let mut combined = CorestoreBatch::default();
+    for commit in commits {
+        combined.extend(&commit.batch);
+    }
+    first.db.write(&combined)
+}
+
+async fn block_available(storage: &mut Storage, index: u64) -> Result<bool, HypercoreError> {
+    let byte_index = index >> 3;
+    let len = storage
+        .bitfield
+        .len()
+        .await
+        .map_err(map_random_access_err)?;
+    if byte_index >= len {
+        return Ok(false);
+    }
+    let byte = storage
+        .bitfield
+        .read(byte_index, 1)
+        .await
+        .map_err(map_random_access_err)?;
+    Ok(byte.first().is_some_and(|b| b & (1 << (index & 7)) != 0))
+}
+
+async fn read_runtime_header(storage: &mut Storage) -> Result<Header, HypercoreError> {
+    let instructions = match Oplog::open(&None, &None, &None, false, false, true, None)? {
+        Either::Left(instructions) => instructions,
+        Either::Right(_) => unreachable!("oplog without infos must request storage"),
+    };
+    let infos = storage.read_infos(&instructions).await?;
+    match Oplog::open(&None, &None, &None, false, false, true, Some(&infos))? {
+        Either::Right(outcome) => Ok(outcome.header),
+        Either::Left(_) => Err(HypercoreError::InvalidOperation {
+            context: "Could not decode in-memory Corestore header view".into(),
+        }),
+    }
+}
+
+async fn apply_memory_info(storage: &mut Storage, info: &StoreInfo) -> Result<(), HypercoreError> {
+    let target = storage.get_random_access_mut(&info.store);
+    match info.info_type {
+        StoreInfoType::Content if !info.miss => {
+            if let Some(data) = info.data.as_deref() {
+                target
+                    .write(info.index, data)
+                    .await
+                    .map_err(map_random_access_err)?;
+            }
+        }
+        StoreInfoType::Content => {
+            target
+                .del(info.index, info.length.unwrap_or(0))
+                .await
+                .map_err(map_random_access_err)?;
+        }
+        StoreInfoType::Size => {
+            target
+                .truncate(info.index)
+                .await
+                .map_err(map_random_access_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn lookup_core(db: &CorestoreDb, dkey: [u8; 32]) -> Result<Option<CoreBinding>, HypercoreError> {
+    let Some(mut record) = read_core_record(db, &dkey)? else {
+        return Ok(None);
+    };
+    if record.version == 0 {
+        migrate_legacy_core_v0(db, dkey, &mut record)?;
+    }
+    if record.version == 1 {
+        // migrations/1 updates only the Corestore core record version after
+        // confirming auth exists. The auth check also protects an incomplete
+        // allocation from being promoted.
+        if db.get(&key_auth(record.core_pointer))?.is_some() {
+            record.version = CORE_VERSION;
+            let mut batch = CorestoreBatch::default();
+            batch.put_cf(
+                db.cf()?,
+                key_core_by_dkey(&dkey),
+                encode_core_record(&record),
+            );
+            if let Some(alias) = &record.alias {
+                batch.put_cf(db.cf()?, key_core_by_alias(alias), dkey.to_vec());
+            }
+            db.write(&batch)?;
+        }
+    }
+    if record.version != CORE_VERSION {
+        return Err(HypercoreError::InvalidOperation {
+            context: format!("Unsupported Corestore core version {}", record.version),
+        });
+    }
+    let mut binding = CoreBinding {
+        discovery_key: dkey,
+        core_pointer: record.core_pointer,
+        data_pointer: record.data_pointer,
+        default_data_pointer: record.data_pointer,
+        dependencies: Vec::new(),
+    };
+    binding.dependencies = load_dependency_chain(db, binding.data_pointer)?;
+    Ok(Some(binding))
+}
+
+fn read_core_record(
+    db: &CorestoreDb,
+    dkey: &[u8; 32],
+) -> Result<Option<CoreRecord>, HypercoreError> {
+    db.get(&key_core_by_dkey(dkey))?
+        .map(|raw| decode_core_record(&raw))
+        .transpose()
+}
+
+fn read_legacy_oplog(
+    directory: &Path,
+) -> Result<Option<(Header, Box<[crate::oplog::Entry]>)>, HypercoreError> {
+    let oplog = match std::fs::read(directory.join("oplog")) {
+        Ok(oplog) => oplog,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let external = match std::fs::read(directory.join("header")) {
+        Ok(header) => header,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    Oplog::open_legacy_migration(&oplog, &external)
+}
+
+fn legacy_core_directories(root: &Path) -> Result<Vec<PathBuf>, HypercoreError> {
+    let mut result = Vec::new();
+    let first = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(result),
+        Err(error) => return Err(error.into()),
+    };
+    for a in first {
+        let a = a?;
+        if !a.file_type()?.is_dir() {
+            continue;
+        }
+        for b in std::fs::read_dir(a.path())? {
+            let b = b?;
+            if !b.file_type()?.is_dir() {
+                continue;
+            }
+            for core in std::fs::read_dir(b.path())? {
+                let core = core?;
+                if core.file_type()?.is_dir() {
+                    result.push(core.path());
+                }
+            }
+        }
+    }
+    // Migration 0 fills a stack from readdir order and consumes it with pop().
+    // Preserve that ordering instead of sorting, because core/data pointer
+    // allocation is persisted and therefore observable in the logical DB.
+    result.reverse();
+    Ok(result)
+}
+
+fn legacy_core_path(root: &Path, dkey: &[u8; 32]) -> PathBuf {
+    let hex = hex_lower(dkey);
+    root.join("cores")
+        .join(&hex[..2])
+        .join(&hex[2..4])
+        .join(hex)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}
+
+fn tree_meta_from_node(node: &Node) -> Result<TreeMeta, HypercoreError> {
+    let hash: [u8; 32] =
+        node.hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| HypercoreError::CorruptStorage {
+                store: Store::Tree,
+                context: Some(format!(
+                    "Legacy tree node {} hash must be 32 bytes",
+                    node.index
+                )),
+            })?;
+    Ok(TreeMeta {
+        size: node.length,
+        hash,
+    })
+}
+
+fn read_legacy_tree_meta(path: &Path, index: u64) -> Result<Option<TreeMeta>, HypercoreError> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let offset = index
+        .checked_mul(TREE_NODE_SIZE)
+        .ok_or_else(|| overflow("legacy tree offset"))?;
+    if file.metadata()?.len() < offset.saturating_add(TREE_NODE_SIZE) {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut raw = [0u8; TREE_NODE_SIZE as usize];
+    file.read_exact(&mut raw)?;
+    if raw.iter().all(|byte| *byte == 0) {
+        return Ok(None);
+    }
+    Ok(Some(TreeMeta {
+        size: u64::from_le_bytes(raw[..8].try_into().expect("8-byte tree size")),
+        hash: raw[8..].try_into().expect("32-byte tree hash"),
+    }))
+}
+
+fn migrate_legacy_core_v0(
+    db: &CorestoreDb,
+    dkey: [u8; 32],
+    record: &mut CoreRecord,
+) -> Result<(), HypercoreError> {
+    let Some(auth_raw) = db.get(&key_auth(record.core_pointer))? else {
+        return Ok(());
+    };
+    let auth = decode_auth(&auth_raw)?;
+    let head = db
+        .get(&key_head(record.data_pointer))?
+        .map(|raw| decode_head(&raw))
+        .transpose()?;
+    let directory = legacy_core_path(&db.root, &dkey);
+
+    if head.as_ref().is_none_or(|head| head.length == 0) {
+        commit_legacy_core_version(db, dkey, record)?;
+        gc_legacy_core_path(&db.root, &directory);
+        return Ok(());
+    }
+    let head = head.expect("checked non-empty head");
+
+    let Some((_oplog_header, entries)) = read_legacy_oplog(&directory)? else {
+        if auth.key_pair.is_some() {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "No oplog available writable core for {}, length = {}",
+                    directory.join("oplog").display(),
+                    head.length
+                ),
+            });
+        }
+        let cf = db.cf()?;
+        let mut batch = CorestoreBatch::default();
+        batch.delete_range_cf(
+            cf,
+            key_block(record.data_pointer, 0),
+            key_block_infinity(record.data_pointer),
+        );
+        batch.delete_range_cf(
+            cf,
+            key_tree(record.data_pointer, 0),
+            key_tree_infinity(record.data_pointer),
+        );
+        batch.delete_range_cf(
+            cf,
+            key_bitfield(record.data_pointer, 0),
+            key_bitfield_infinity(record.data_pointer),
+        );
+        batch.delete_cf(cf, key_head(record.data_pointer));
+        // JS publishes the destructive repair first and promotes the core
+        // version in a later write. A crash between them must remain retryable.
+        db.write(&batch)?;
+        commit_legacy_core_version(db, dkey, record)?;
+        gc_legacy_core_path(&db.root, &directory);
+        return Ok(());
+    };
+
+    migrate_legacy_tree_file(db, record.data_pointer, &directory.join("tree"))?;
+
+    let mut header_bits = BTreeMap::<u64, bool>::new();
+    for entry in entries.iter() {
+        let Some(update) = &entry.bitfield else {
+            continue;
+        };
+        let end = update
+            .start
+            .checked_add(update.length)
+            .ok_or_else(|| overflow("legacy bitfield update"))?;
+        for index in update.start..end {
+            header_bits.insert(index, !update.drop);
+        }
+    }
+
+    let bitfield = match std::fs::read(directory.join("bitfield")) {
+        Ok(bitfield) => bitfield,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let roots = legacy_roots_from_storage(db, record.data_pointer, head.length)?;
+    let mut pages = BTreeMap::<u64, Vec<u8>>::new();
+    let mut available = BTreeSet::<u64>::new();
+    let mut data = File::open(directory.join("data"))?;
+
+    for (byte_index, byte) in bitfield.iter().copied().enumerate() {
+        if byte == 0 {
+            continue;
+        }
+        for bit in 0..8u64 {
+            if byte & (1u8 << bit) == 0 {
+                continue;
+            }
+            let index = (byte_index as u64)
+                .checked_mul(8)
+                .and_then(|n| n.checked_add(bit))
+                .ok_or_else(|| overflow("legacy bitfield index"))?;
+            if index >= head.length || header_bits.get(&index) == Some(&false) {
+                continue;
+            }
+            migrate_legacy_block(db, record.data_pointer, index, &roots, &mut data)?;
+            set_page_bit(&mut pages, index);
+            available.insert(index);
+        }
+    }
+
+    for (&index, &present) in &header_bits {
+        if !present || index >= head.length {
+            continue;
+        }
+        migrate_legacy_block(db, record.data_pointer, index, &roots, &mut data)?;
+        set_page_bit(&mut pages, index);
+        available.insert(index);
+    }
+
+    let cf = db.cf()?;
+    let mut pages_batch = CorestoreBatch::default();
+    for (index, page) in pages {
+        pages_batch.put_cf(cf, key_bitfield(record.data_pointer, index), page);
+    }
+    let mut contiguous = 0u64;
+    while available.contains(&contiguous) {
+        contiguous += 1;
+    }
+    if contiguous != 0 {
+        pages_batch.put_cf(
+            cf,
+            key_hints(record.data_pointer),
+            encode_hints(&HintsRecord {
+                contiguous_length: contiguous,
+                ..HintsRecord::default()
+            }),
+        );
+    }
+    db.write(&pages_batch)?;
+
+    commit_legacy_core_version(db, dkey, record)?;
+    gc_legacy_core_path(&db.root, &directory);
+    Ok(())
+}
+
+fn migrate_legacy_tree_file(
+    db: &CorestoreDb,
+    data_pointer: u64,
+    path: &Path,
+) -> Result<(), HypercoreError> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let cf = db.cf()?;
+    let mut index = 0u64;
+    loop {
+        let mut raw = [0u8; TREE_NODE_SIZE as usize];
+        let mut filled = 0usize;
+        while filled < raw.len() {
+            match file.read(&mut raw[filled..])? {
+                0 if filled == 0 => return Ok(()),
+                0 => {
+                    return Err(HypercoreError::CorruptStorage {
+                        store: Store::Tree,
+                        context: Some("Partial legacy tree record during migration".into()),
+                    });
+                }
+                count => filled += count,
+            }
+        }
+        if raw.iter().any(|byte| *byte != 0) {
+            let meta = TreeMeta {
+                size: u64::from_le_bytes(raw[..8].try_into().expect("8-byte tree size")),
+                hash: raw[8..].try_into().expect("32-byte tree hash"),
+            };
+            let mut batch = CorestoreBatch::default();
+            batch.put_cf(
+                cf,
+                key_tree(data_pointer, index),
+                encode_tree_node(index, &meta),
+            );
+            db.write(&batch)?;
+        }
+        index = index
+            .checked_add(1)
+            .ok_or_else(|| overflow("legacy tree index"))?;
+    }
+}
+
+fn legacy_roots_from_storage(
+    db: &CorestoreDb,
+    data_pointer: u64,
+    length: u64,
+) -> Result<Vec<(u64, TreeMeta)>, HypercoreError> {
+    let mut indices = Vec::new();
+    flat_tree::full_roots(
+        length
+            .checked_mul(2)
+            .ok_or_else(|| overflow("legacy root length"))?,
+        &mut indices,
+    );
+    let mut roots = Vec::with_capacity(indices.len());
+    for index in indices {
+        let meta = legacy_tree_meta_db(db, data_pointer, index)?.ok_or_else(|| {
+            HypercoreError::CorruptStorage {
+                store: Store::Tree,
+                context: Some(format!("Node not found during migration: {index}")),
+            }
+        })?;
+        roots.push((index, meta));
+    }
+    Ok(roots)
+}
+
+fn legacy_tree_meta_db(
+    db: &CorestoreDb,
+    data_pointer: u64,
+    index: u64,
+) -> Result<Option<TreeMeta>, HypercoreError> {
+    db.get(&key_tree(data_pointer, index))?
+        .map(|raw| decode_tree_node(&raw).map(|(_, meta)| meta))
+        .transpose()
+}
+
+fn legacy_byte_range(
+    db: &CorestoreDb,
+    data_pointer: u64,
+    mut index: u64,
+    roots: &[(u64, TreeMeta)],
+) -> Result<(u64, u64), HypercoreError> {
+    let node = legacy_tree_meta_db(db, data_pointer, index)?.ok_or_else(|| {
+        HypercoreError::CorruptStorage {
+            store: Store::Tree,
+            context: Some(format!("Node not found during migration: {index}")),
+        }
+    })?;
+    if index == 0 {
+        return Ok((0, node.size));
+    }
+    if index & 1 == 1 {
+        index = flat_tree::left_span(index);
+    }
+
+    let mut head = 0u64;
+    let mut offset = 0u64;
+    for (root_index, root) in roots {
+        let delta = root_index
+            .checked_sub(head)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| overflow("legacy tree offset"))?;
+        head = head
+            .checked_add(
+                delta
+                    .checked_mul(2)
+                    .ok_or_else(|| overflow("legacy tree offset"))?,
+            )
+            .ok_or_else(|| overflow("legacy tree offset"))?;
+        if index >= head {
+            offset = offset
+                .checked_add(root.size)
+                .ok_or_else(|| overflow("legacy byte offset"))?;
+            continue;
+        }
+        let mut iter = flat_tree::Iterator::new(*root_index);
+        while iter.index() != index {
+            if index < iter.index() {
+                iter.left_child();
+            } else {
+                let left = iter.left_child();
+                let left = legacy_tree_meta_db(db, data_pointer, left)?.ok_or_else(|| {
+                    HypercoreError::CorruptStorage {
+                        store: Store::Tree,
+                        context: Some(format!("Node not found during migration: {left}")),
+                    }
+                })?;
+                offset = offset
+                    .checked_add(left.size)
+                    .ok_or_else(|| overflow("legacy byte offset"))?;
+                iter.sibling();
+            }
+        }
+        return Ok((offset, node.size));
+    }
+    Err(HypercoreError::CorruptStorage {
+        store: Store::Tree,
+        context: Some("Failed to find offset during legacy migration".into()),
+    })
+}
+
+fn migrate_legacy_block(
+    db: &CorestoreDb,
+    data_pointer: u64,
+    block_index: u64,
+    roots: &[(u64, TreeMeta)],
+    data: &mut File,
+) -> Result<(), HypercoreError> {
+    let tree_index = block_index
+        .checked_mul(2)
+        .ok_or_else(|| overflow("legacy block tree index"))?;
+    let (offset, size) = legacy_byte_range(db, data_pointer, tree_index, roots)?;
+    let size = usize::try_from(size).map_err(|_| HypercoreError::InvalidOperation {
+        context: "Legacy block exceeds addressable memory".into(),
+    })?;
+    let mut block = vec![0u8; size];
+    data.seek(SeekFrom::Start(offset))?;
+    data.read_exact(&mut block)?;
+    let mut batch = CorestoreBatch::default();
+    batch.put_cf(db.cf()?, key_block(data_pointer, block_index), block);
+    db.write(&batch)
+}
+
+fn set_page_bit(pages: &mut BTreeMap<u64, Vec<u8>>, index: u64) {
+    let page_index = index / (BITFIELD_PAGE_BYTES * 8);
+    let local = index % (BITFIELD_PAGE_BYTES * 8);
+    let page = pages
+        .entry(page_index)
+        .or_insert_with(|| vec![0u8; BITFIELD_PAGE_BYTES as usize]);
+    page[(local / 8) as usize] |= 1u8 << (local & 7);
+}
+
+fn commit_legacy_core_version(
+    db: &CorestoreDb,
+    dkey: [u8; 32],
+    record: &mut CoreRecord,
+) -> Result<(), HypercoreError> {
+    record.version = CORE_VERSION;
+    let mut batch = CorestoreBatch::default();
+    batch.put_cf(
+        db.cf()?,
+        key_core_by_dkey(&dkey),
+        encode_core_record(record),
+    );
+    db.write(&batch)
+}
+
+fn gc_legacy_core_path(root: &Path, directory: &Path) {
+    let _ = std::fs::remove_dir_all(directory);
+    if let Some(parent) = directory.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+    if let Some(parent) = directory.parent().and_then(Path::parent) {
+        let _ = std::fs::remove_dir(parent);
+    }
+    let _ = std::fs::remove_dir(root.join("cores"));
+}
+
+fn load_dependency_chain(
+    reader: &dyn CorestoreReader,
+    data_pointer: u64,
+) -> Result<Vec<DependencyRecord>, HypercoreError> {
+    let mut dependencies = Vec::new();
+    let mut current = data_pointer;
+    let mut seen = BTreeSet::new();
+    loop {
+        if !seen.insert(current) {
+            return Err(corrupt_value("cyclic Corestore dependency chain"));
+        }
+        let Some(raw) = reader.get(&key_dependency(current))? else {
+            break;
+        };
+        let dependency = decode_dependency(&raw)?;
+        current = dependency.data_pointer;
+        dependencies.push(dependency);
+    }
+    Ok(dependencies)
+}
+
+fn add_dependency(
+    existing: &[DependencyRecord],
+    dependency: Option<DependencyRecord>,
+) -> Vec<DependencyRecord> {
+    let mut dependencies = Vec::new();
+    for current in existing {
+        if let Some(dependency) = dependency
+            && current.length > dependency.length
+        {
+            if current.data_pointer != dependency.data_pointer {
+                dependencies.push(DependencyRecord {
+                    data_pointer: current.data_pointer,
+                    length: dependency.length,
+                });
+            }
+            return dependencies;
+        }
+        dependencies.push(*current);
+    }
+    if let Some(dependency) = dependency
+        && dependencies
+            .last()
+            .is_none_or(|current| current.data_pointer != dependency.data_pointer)
+    {
+        dependencies.push(dependency);
+    }
+    dependencies
+}
+
+fn set_dependency_head(
+    existing: &[DependencyRecord],
+    dependency: DependencyRecord,
+) -> Vec<DependencyRecord> {
+    for index in (0..existing.len()).rev() {
+        if existing[index].data_pointer != dependency.data_pointer {
+            continue;
+        }
+        if existing[index] == dependency && index + 1 == existing.len() {
+            return existing.to_vec();
+        }
+        let mut next = existing[..=index].to_vec();
+        next[index] = dependency;
+        return next;
+    }
+    vec![dependency]
+}
+
+fn find_block_dependency(
+    dependencies: &[DependencyRecord],
+    index: u64,
+) -> Option<DependencyRecord> {
+    dependencies
+        .iter()
+        .copied()
+        .find(|dependency| index < dependency.length)
+}
+
+fn find_tree_dependency(dependencies: &[DependencyRecord], index: u64) -> Option<DependencyRecord> {
+    dependencies.iter().copied().find(|dependency| {
+        dependency.length != 0
+            && flat_tree::right_span(index) <= (dependency.length - 1).saturating_mul(2)
+    })
+}
+
+fn read_auth(
+    db: &dyn CorestoreReader,
+    binding: &CoreBinding,
+) -> Result<AuthRecord, HypercoreError> {
+    let raw =
+        db.get(&key_auth(binding.core_pointer))?
+            .ok_or_else(|| HypercoreError::CorruptStorage {
+                store: Store::Oplog,
+                context: Some("Corestore auth record is missing".into()),
+            })?;
+    decode_auth(&raw)
+}
+
+fn read_head(
+    db: &dyn CorestoreReader,
+    binding: &CoreBinding,
+) -> Result<Option<HeadRecord>, HypercoreError> {
+    db.get(&key_head(binding.data_pointer))?
+        .map(|v| decode_head(&v))
+        .transpose()
+}
+
+fn read_hints(
+    db: &dyn CorestoreReader,
+    binding: &CoreBinding,
+) -> Result<Option<HintsRecord>, HypercoreError> {
+    db.get(&key_hints(binding.data_pointer))?
+        .map(|v| decode_hints(&v))
+        .transpose()
+}
+
+fn read_group(
+    db: &dyn CorestoreReader,
+    binding: &CoreBinding,
+) -> Result<Option<GroupRecord>, HypercoreError> {
+    db.get(&key_core_group(binding.core_pointer))?
+        .map(|value| decode_group(&value))
+        .transpose()
+}
+
+fn read_user_data(
+    db: &dyn CorestoreReader,
+    data: u64,
+) -> Result<Vec<(String, Vec<u8>)>, HypercoreError> {
+    let prefix = key_user_data_prefix(data);
+    db.scan_prefix(&prefix)?
+        .into_iter()
+        .map(|(key, value)| {
+            let name = decode_index_string_tail(&key, prefix.len())?;
+            Ok((name, value.into_vec()))
+        })
+        .collect()
+}
+
+fn read_pages(
+    db: &dyn CorestoreReader,
+    data: u64,
+    mark: bool,
+) -> Result<Vec<(u64, Vec<u8>)>, HypercoreError> {
+    let prefix = if mark {
+        key_mark_prefix(data)
+    } else {
+        key_bitfield_prefix(data)
+    };
+    db.scan_prefix(&prefix)?
+        .into_iter()
+        .map(|(key, value)| {
+            let index = if mark {
+                decode_index_uint_tail(&key, prefix.len())?
+            } else {
+                let (index, kind) = decode_two_index_uints_tail(&key, prefix.len())?;
+                if kind != 0 {
+                    return Err(corrupt_key("unsupported bitfield page type"));
+                }
+                index
+            };
+            if value.len() != BITFIELD_PAGE_BYTES as usize {
+                return Err(HypercoreError::CorruptStorage {
+                    store: if mark { Store::Mark } else { Store::Bitfield },
+                    context: Some(format!("Corestore page {index} has {} bytes", value.len())),
+                });
+            }
+            Ok((index, value.into_vec()))
+        })
+        .collect()
+}
+
+fn ensure_group(
+    db: &CorestoreDb,
+    batch: &mut CorestoreBatch,
+    cf: &rocksdb::ColumnFamily,
+    topic: [u8; 32],
+    store_head: &mut StoreHead,
+    store_head_dirty: &mut bool,
+) -> Result<GroupRecord, HypercoreError> {
+    if let Some(raw) = db.get(&key_group_by_topic(&topic))? {
+        let mut r = CompactReader::new(&raw);
+        let pointer = persisted_index_pointer(r.uint()?, "group topic pointer")?;
+        r.finish()?;
+        return Ok(GroupRecord {
+            key: Some(topic),
+            pointer,
+        });
+    }
+    let pointer = store_head.groups;
+    store_head.groups = advance_index_pointer(store_head.groups, "group pointer")?;
+    *store_head_dirty = true;
+    let mut value = CompactWriter::default();
+    value.uint(pointer);
+    batch.put_cf(cf, key_group_by_topic(&topic), value.finish());
+    Ok(GroupRecord {
+        key: Some(topic),
+        pointer,
+    })
+}
+
+fn overflow(what: &str) -> HypercoreError {
+    HypercoreError::BadArgument {
+        context: format!("Corestore {what} overflow"),
+    }
+}
+
+fn advance_index_pointer(pointer: u64, what: &str) -> Result<u64, HypercoreError> {
+    let next = pointer.checked_add(1).ok_or_else(|| overflow(what))?;
+    if pointer > JS_MAX_SAFE_UINT || next > JS_MAX_SAFE_UINT {
+        return Err(HypercoreError::BadArgument {
+            context: format!("Corestore {what} exceeds JavaScript's maximum safe integer"),
+        });
+    }
+    Ok(next)
+}
+
+fn persisted_index_pointer(pointer: u64, what: &str) -> Result<u64, HypercoreError> {
+    if pointer > JS_MAX_SAFE_UINT {
+        return Err(corrupt_value(&format!(
+            "{what} exceeds JavaScript's maximum safe integer"
+        )));
+    }
+    Ok(pointer)
+}
+
+fn hex_key(key: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in key {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+// ---------------------------------------------------------------------------
+// index-encoder keys. These are intentionally separate from compact-encoding:
+// index-encoder uses sortable big-endian integer tails.
+
+fn index_uint(out: &mut Vec<u8>, n: u64) {
+    match n {
+        0..=0xfb => out.push(n as u8),
+        0xfc..=0xffff => {
+            out.push(0xfc);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        0x1_0000..=0xffff_ffff => {
+            out.push(0xfd);
+            out.extend_from_slice(&(n as u32).to_be_bytes());
+        }
+        _ if n <= JS_MAX_SAFE_UINT => {
+            out.push(0xfe);
+            out.extend_from_slice(&((n >> 32) as u32).to_be_bytes());
+            out.extend_from_slice(&(n as u32).to_be_bytes());
+        }
+        _ => panic!("index-encoder integer exceeds JavaScript safe integer"),
+    }
+}
+
+fn index_infinity(out: &mut Vec<u8>) {
+    out.push(0xff);
+}
+
+fn index_string(out: &mut Vec<u8>, value: &str) {
+    out.push(0);
+    for byte in value.as_bytes() {
+        if *byte == 0 {
+            out.extend_from_slice(&[0, 2]);
+        } else {
+            out.push(*byte);
+        }
+    }
+    out.extend_from_slice(&[0, 1]);
+}
+
+fn decode_index_uint_tail(key: &[u8], offset: usize) -> Result<u64, HypercoreError> {
+    let mut i = offset;
+    let value = decode_index_uint_at(key, &mut i)?;
+    if i != key.len() {
+        return Err(corrupt_key("trailing bytes after integer"));
+    }
+    Ok(value)
+}
+
+fn decode_two_index_uints_tail(key: &[u8], offset: usize) -> Result<(u64, u64), HypercoreError> {
+    let mut i = offset;
+    let first = decode_index_uint_at(key, &mut i)?;
+    let second = decode_index_uint_at(key, &mut i)?;
+    if i != key.len() {
+        return Err(corrupt_key("trailing bytes after integer pair"));
+    }
+    Ok((first, second))
+}
+
+fn decode_index_uint_at(key: &[u8], i: &mut usize) -> Result<u64, HypercoreError> {
+    let first = *key.get(*i).ok_or_else(|| corrupt_key("missing integer"))?;
+    *i += 1;
+    match first {
+        0..=0xfb => Ok(first as u64),
+        0xfc => Ok(u16::from_be_bytes(take_key::<2>(key, i)?) as u64),
+        0xfd => Ok(u32::from_be_bytes(take_key::<4>(key, i)?) as u64),
+        0xfe => {
+            let hi = u32::from_be_bytes(take_key::<4>(key, i)?) as u64;
+            let lo = u32::from_be_bytes(take_key::<4>(key, i)?) as u64;
+            let value = (hi << 32) | lo;
+            if value > JS_MAX_SAFE_UINT {
+                return Err(corrupt_key("integer exceeds JavaScript safe integer"));
+            }
+            Ok(value)
+        }
+        0xff => Err(corrupt_key("unexpected infinity")),
+    }
+}
+
+fn decode_index_string_tail(key: &[u8], offset: usize) -> Result<String, HypercoreError> {
+    let mut i = offset;
+    if key.get(i) != Some(&0) {
+        return Err(corrupt_key("missing string marker"));
+    }
+    i += 1;
+    let mut out = Vec::new();
+    loop {
+        let byte = *key
+            .get(i)
+            .ok_or_else(|| corrupt_key("unterminated string"))?;
+        i += 1;
+        if byte != 0 {
+            out.push(byte);
+            continue;
+        }
+        match key.get(i).copied() {
+            Some(1) => {
+                i += 1;
+                break;
+            }
+            Some(2) => {
+                i += 1;
+                out.push(0);
+            }
+            _ => return Err(corrupt_key("invalid string escape")),
+        }
+    }
+    if i != key.len() {
+        return Err(corrupt_key("trailing bytes after string"));
+    }
+    String::from_utf8(out).map_err(|_| corrupt_key("user-data key is not UTF-8"))
+}
+
+fn take_key<const N: usize>(key: &[u8], i: &mut usize) -> Result<[u8; N], HypercoreError> {
+    let end = i
+        .checked_add(N)
+        .ok_or_else(|| corrupt_key("key offset overflow"))?;
+    let bytes = key
+        .get(*i..end)
+        .ok_or_else(|| corrupt_key("short integer"))?;
+    *i = end;
+    Ok(bytes.try_into().expect("fixed key slice"))
+}
+
+fn corrupt_key(context: &str) -> HypercoreError {
+    HypercoreError::CorruptStorage {
+        store: Store::Oplog,
+        context: Some(format!("Invalid Corestore key: {context}")),
+    }
+}
+
+fn key_store_head() -> Vec<u8> {
+    key_parts(&[TL_HEAD])
+}
+fn key_core_by_dkey(dkey: &[u8; 32]) -> Vec<u8> {
+    let mut k = key_parts(&[TL_CORE_BY_DKEY]);
+    k.extend_from_slice(dkey);
+    k
+}
+fn key_core_by_alias(alias: &CoreAlias) -> Vec<u8> {
+    let mut key = key_parts(&[TL_CORE_BY_ALIAS]);
+    key.extend_from_slice(&alias.namespace);
+    index_string(&mut key, &alias.name);
+    key
+}
+fn key_core_by_alias_prefix(namespace: &[u8; 32]) -> Vec<u8> {
+    let mut key = key_parts(&[TL_CORE_BY_ALIAS]);
+    key.extend_from_slice(namespace);
+    key
+}
+fn key_auth(core: u64) -> Vec<u8> {
+    key_parts(&[TL_CORE, core, CORE_AUTH])
+}
+fn key_core_sessions(core: u64) -> Vec<u8> {
+    key_parts(&[TL_CORE, core, CORE_SESSIONS])
+}
+fn key_core_group(core: u64) -> Vec<u8> {
+    key_parts(&[TL_CORE, core, CORE_GROUP])
+}
+fn key_head(data: u64) -> Vec<u8> {
+    key_parts(&[TL_DATA, data, DATA_HEAD])
+}
+fn key_dependency(data: u64) -> Vec<u8> {
+    key_parts(&[TL_DATA, data, DATA_DEPENDENCY])
+}
+fn key_hints(data: u64) -> Vec<u8> {
+    key_parts(&[TL_DATA, data, DATA_HINTS])
+}
+fn key_block(data: u64, index: u64) -> Vec<u8> {
+    key_parts(&[TL_DATA, data, DATA_BLOCK, index])
+}
+fn key_block_prefix(data: u64) -> Vec<u8> {
+    key_parts(&[TL_DATA, data, DATA_BLOCK])
+}
+fn key_block_infinity(data: u64) -> Vec<u8> {
+    let mut k = key_block_prefix(data);
+    index_infinity(&mut k);
+    k
+}
+fn key_tree(data: u64, index: u64) -> Vec<u8> {
+    key_parts(&[TL_DATA, data, DATA_TREE, index])
+}
+fn key_tree_prefix(data: u64) -> Vec<u8> {
+    key_parts(&[TL_DATA, data, DATA_TREE])
+}
+fn key_tree_infinity(data: u64) -> Vec<u8> {
+    let mut k = key_tree_prefix(data);
+    index_infinity(&mut k);
+    k
+}
+fn key_bitfield(data: u64, index: u64) -> Vec<u8> {
+    let mut key = key_parts(&[TL_DATA, data, DATA_BITFIELD, index]);
+    index_uint(&mut key, 0);
+    key
+}
+fn key_bitfield_prefix(data: u64) -> Vec<u8> {
+    key_parts(&[TL_DATA, data, DATA_BITFIELD])
+}
+fn key_bitfield_infinity(data: u64) -> Vec<u8> {
+    let mut key = key_bitfield_prefix(data);
+    index_infinity(&mut key);
+    index_uint(&mut key, 0);
+    key
+}
+fn key_mark(data: u64, index: u64) -> Vec<u8> {
+    key_parts(&[TL_DATA, data, DATA_MARK, index])
+}
+fn key_mark_prefix(data: u64) -> Vec<u8> {
+    key_parts(&[TL_DATA, data, DATA_MARK])
+}
+fn key_mark_infinity(data: u64) -> Vec<u8> {
+    let mut k = key_mark_prefix(data);
+    index_infinity(&mut k);
+    k
+}
+fn key_user_data(data: u64, name: &str) -> Vec<u8> {
+    let mut key = key_parts(&[TL_DATA, data, DATA_USER_DATA]);
+    index_string(&mut key, name);
+    key
+}
+fn key_user_data_prefix(data: u64) -> Vec<u8> {
+    key_parts(&[TL_DATA, data, DATA_USER_DATA])
+}
+fn key_local(data: u64, bytes: &[u8]) -> Result<Vec<u8>, HypercoreError> {
+    if bytes.len() > 2048 {
+        return Err(HypercoreError::BadArgument {
+            context: "local keys has an upper limit of 2048 bytes atm".into(),
+        });
+    }
+    let mut key = key_parts(&[TL_DATA, data, DATA_LOCAL]);
+    key.extend_from_slice(bytes);
+    Ok(key)
+}
+fn key_local_end(data: u64) -> Vec<u8> {
+    key_parts(&[TL_DATA, data, DATA_LOCAL + 1])
+}
+fn key_group_by_topic(topic: &[u8; 32]) -> Vec<u8> {
+    let mut k = key_parts(&[TL_GROUP_BY_TOPIC]);
+    k.extend_from_slice(topic);
+    k
+}
+fn key_group_entry(group: u64, timestamp: u64, core: u64) -> Vec<u8> {
+    let mut key = key_parts(&[TL_GROUP, group]);
+    key.extend_from_slice(&timestamp.to_be_bytes());
+    index_uint(&mut key, core);
+    key
+}
+fn key_parts(parts: &[u64]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(parts.len() * 2);
+    for part in parts {
+        index_uint(&mut key, *part);
+    }
+    key
+}
+
+// ---------------------------------------------------------------------------
+// compact-encoding values.
+
+#[derive(Default)]
+struct CompactWriter(Vec<u8>);
+impl CompactWriter {
+    fn uint(&mut self, n: u64) {
+        match n {
+            0..=0xfc => self.0.push(n as u8),
+            0xfd..=0xffff => {
+                self.0.push(0xfd);
+                self.0.extend_from_slice(&(n as u16).to_le_bytes());
+            }
+            0x1_0000..=0xffff_ffff => {
+                self.0.push(0xfe);
+                self.0.extend_from_slice(&(n as u32).to_le_bytes());
+            }
+            _ => {
+                self.0.push(0xff);
+                self.0.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+    }
+    fn fixed32(&mut self, value: &[u8; 32]) {
+        self.0.extend_from_slice(value);
+    }
+    fn buffer(&mut self, value: &[u8]) {
+        self.uint(value.len() as u64);
+        self.0.extend_from_slice(value);
+    }
+    fn optional_buffer(&mut self, value: Option<&[u8]>) {
+        self.buffer(value.unwrap_or_default());
+    }
+    fn uint64(&mut self, value: u64) {
+        self.0.extend_from_slice(&value.to_le_bytes());
+    }
+    fn finish(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+struct CompactReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+impl<'a> CompactReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+    fn uint(&mut self) -> Result<u64, HypercoreError> {
+        let tag = self.byte()?;
+        match tag {
+            0..=0xfc => Ok(tag as u64),
+            0xfd => Ok(u16::from_le_bytes(self.take::<2>()?) as u64),
+            0xfe => Ok(u32::from_le_bytes(self.take::<4>()?) as u64),
+            0xff => Ok(u64::from_le_bytes(self.take::<8>()?)),
+        }
+    }
+    fn fixed32(&mut self) -> Result<[u8; 32], HypercoreError> {
+        self.take::<32>()
+    }
+    fn buffer(&mut self) -> Result<Vec<u8>, HypercoreError> {
+        let len = usize::try_from(self.uint()?).map_err(|_| corrupt_value("buffer length"))?;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| corrupt_value("buffer length overflow"))?;
+        let bytes = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| corrupt_value("short buffer"))?;
+        self.pos = end;
+        Ok(bytes.to_vec())
+    }
+    fn optional_buffer(&mut self) -> Result<Option<Vec<u8>>, HypercoreError> {
+        let value = self.buffer()?;
+        Ok((!value.is_empty()).then_some(value))
+    }
+    fn uint64(&mut self) -> Result<u64, HypercoreError> {
+        Ok(u64::from_le_bytes(self.take::<8>()?))
+    }
+    fn byte(&mut self) -> Result<u8, HypercoreError> {
+        let b = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| corrupt_value("unexpected end"))?;
+        self.pos += 1;
+        Ok(b)
+    }
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], HypercoreError> {
+        let end = self
+            .pos
+            .checked_add(N)
+            .ok_or_else(|| corrupt_value("offset overflow"))?;
+        let bytes = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| corrupt_value("unexpected end"))?;
+        self.pos = end;
+        Ok(bytes.try_into().expect("fixed compact slice"))
+    }
+    fn slice(&mut self, len: usize) -> Result<&'a [u8], HypercoreError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| corrupt_value("slice overflow"))?;
+        let bytes = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| corrupt_value("short framed value"))?;
+        self.pos = end;
+        Ok(bytes)
+    }
+    fn finish(&self) -> Result<(), HypercoreError> {
+        if self.pos == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(corrupt_value("trailing bytes"))
+        }
+    }
+}
+
+fn encode_sessions(sessions: &[SessionRecord]) -> Vec<u8> {
+    let mut w = CompactWriter::default();
+    w.uint(sessions.len() as u64);
+    for session in sessions {
+        w.buffer(session.name.as_bytes());
+        w.uint(session.data_pointer);
+    }
+    w.finish()
+}
+
+fn decode_sessions(raw: &[u8]) -> Result<Vec<SessionRecord>, HypercoreError> {
+    let mut r = CompactReader::new(raw);
+    let count = usize::try_from(r.uint()?).map_err(|_| corrupt_value("session count"))?;
+    let mut sessions = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = r.buffer()?;
+        let name = std::str::from_utf8(&name)
+            .map_err(|_| corrupt_value("session name is not UTF-8"))?
+            .to_owned();
+        sessions.push(SessionRecord {
+            name,
+            data_pointer: persisted_index_pointer(r.uint()?, "session data pointer")?,
+        });
+    }
+    r.finish()?;
+    Ok(sessions)
+}
+
+fn encode_dependency(dependency: DependencyRecord) -> Vec<u8> {
+    let mut w = CompactWriter::default();
+    w.uint(dependency.data_pointer);
+    w.uint(dependency.length);
+    w.finish()
+}
+
+fn decode_dependency(raw: &[u8]) -> Result<DependencyRecord, HypercoreError> {
+    let mut r = CompactReader::new(raw);
+    let dependency = DependencyRecord {
+        data_pointer: persisted_index_pointer(r.uint()?, "dependency data pointer")?,
+        length: r.uint()?,
+    };
+    r.finish()?;
+    Ok(dependency)
+}
+
+fn corrupt_value(context: &str) -> HypercoreError {
+    HypercoreError::CorruptStorage {
+        store: Store::Oplog,
+        context: Some(format!("Invalid Corestore value: {context}")),
+    }
+}
+
+fn encode_store_head(head: &StoreHead) -> Vec<u8> {
+    let mut w = CompactWriter::default();
+    w.uint(SCHEMA_VERSION);
+    w.uint(head.cores);
+    w.uint(head.datas);
+    w.uint(head.groups);
+    let flags =
+        u64::from(head.seed.is_some()) | (u64::from(head.default_discovery_key.is_some()) << 1);
+    w.uint(flags);
+    if let Some(seed) = &head.seed {
+        w.fixed32(seed);
+    }
+    if let Some(key) = &head.default_discovery_key {
+        w.fixed32(key);
+    }
+    w.finish()
+}
+
+fn decode_store_head(raw: &[u8]) -> Result<StoreHead, HypercoreError> {
+    let mut r = CompactReader::new(raw);
+    let version = r.uint()?;
+    match version {
+        1 => {
+            // @corestore/head-v1. The public @corestore/head decoder maps this
+            // shape to a logical v2 head, and v1 migration is implicit on the
+            // next write.
+            let flags = r.uint()?;
+            let (cores, datas) = if flags & 1 != 0 {
+                (
+                    persisted_index_pointer(r.uint()?, "store core pointer")?,
+                    persisted_index_pointer(r.uint()?, "store data pointer")?,
+                )
+            } else {
+                (0, 0)
+            };
+            let seed = if flags & 2 != 0 {
+                Some(r.fixed32()?)
+            } else {
+                None
+            };
+            let default_discovery_key = if flags & 4 != 0 {
+                Some(r.fixed32()?)
+            } else {
+                None
+            };
+            r.finish()?;
+            Ok(StoreHead {
+                version: SCHEMA_VERSION,
+                cores,
+                datas,
+                groups: 0,
+                seed,
+                default_discovery_key,
+            })
+        }
+        SCHEMA_VERSION => {
+            let cores = persisted_index_pointer(r.uint()?, "store core pointer")?;
+            let datas = persisted_index_pointer(r.uint()?, "store data pointer")?;
+            let groups = persisted_index_pointer(r.uint()?, "store group pointer")?;
+            let flags = r.uint()?;
+            let seed = if flags & 1 != 0 {
+                Some(r.fixed32()?)
+            } else {
+                None
+            };
+            let default_discovery_key = if flags & 2 != 0 {
+                Some(r.fixed32()?)
+            } else {
+                None
+            };
+            r.finish()?;
+            Ok(StoreHead {
+                version,
+                cores,
+                datas,
+                groups,
+                seed,
+                default_discovery_key,
+            })
+        }
+        version => Ok(StoreHead {
+            version,
+            ..StoreHead::default()
+        }),
+    }
+}
+
+fn encode_core_record(core: &CoreRecord) -> Vec<u8> {
+    let mut w = CompactWriter::default();
+    w.uint(core.version);
+    w.uint(core.core_pointer);
+    w.uint(core.data_pointer);
+    w.uint(u64::from(core.alias.is_some()));
+    if let Some(alias) = &core.alias {
+        w.buffer(alias.name.as_bytes());
+        w.fixed32(&alias.namespace);
+    }
+    w.finish()
+}
+
+fn decode_core_record(raw: &[u8]) -> Result<CoreRecord, HypercoreError> {
+    let mut r = CompactReader::new(raw);
+    let version = r.uint()?;
+    let core_pointer = persisted_index_pointer(r.uint()?, "core record pointer")?;
+    let data_pointer = persisted_index_pointer(r.uint()?, "core record data pointer")?;
+    let flags = r.uint()?;
+    if flags & !1 != 0 {
+        return Err(corrupt_value("unknown Corestore core flags"));
+    }
+    let alias = if flags & 1 != 0 {
+        let name = String::from_utf8(r.buffer()?)
+            .map_err(|_| corrupt_value("core alias name is not UTF-8"))?;
+        Some(CoreAlias {
+            name,
+            namespace: r.fixed32()?,
+        })
+    } else {
+        None
+    };
+    r.finish()?;
+    Ok(CoreRecord {
+        version,
+        core_pointer,
+        data_pointer,
+        alias,
+    })
+}
+
+fn encode_auth(auth: &AuthRecord) -> Result<Vec<u8>, HypercoreError> {
+    let mut w = CompactWriter::default();
+    w.fixed32(&auth.key);
+    w.fixed32(&auth.discovery_key);
+    let flags = u64::from(auth.manifest.is_some())
+        | (u64::from(auth.key_pair.is_some()) << 1)
+        | (u64::from(auth.encryption_key.is_some()) << 2);
+    w.uint(flags);
+    if let Some(manifest) = &auth.manifest {
+        let mut bytes = vec![0u8; manifest.encoded_size()?];
+        let rest = manifest.encode(&mut bytes)?;
+        debug_assert!(rest.is_empty());
+        w.buffer(&bytes); // c.frame
+    }
+    if let Some(key_pair) = &auth.key_pair {
+        let mut bytes = vec![0u8; key_pair.encoded_size()?];
+        let rest = key_pair.encode(&mut bytes)?;
+        debug_assert!(rest.is_empty());
+        w.0.extend_from_slice(&bytes);
+    }
+    if let Some(key) = &auth.encryption_key {
+        w.buffer(key);
+    }
+    Ok(w.finish())
+}
+
+fn decode_auth(raw: &[u8]) -> Result<AuthRecord, HypercoreError> {
+    let mut r = CompactReader::new(raw);
+    let key = r.fixed32()?;
+    let discovery_key = r.fixed32()?;
+    let flags = r.uint()?;
+    let manifest = if flags & 1 != 0 {
+        let framed = r.buffer()?;
+        let (manifest, rest) = Manifest::decode(&framed)?;
+        if !rest.is_empty() {
+            return Err(corrupt_value("trailing manifest frame bytes"));
+        }
+        Some(manifest)
+    } else {
+        None
+    };
+    let key_pair = if flags & 2 != 0 {
+        let start = r.pos;
+        let (key_pair, rest) = PartialKeypair::decode(&raw[start..])?;
+        let consumed = raw[start..].len() - rest.len();
+        r.pos += consumed;
+        Some(key_pair)
+    } else {
+        None
+    };
+    let encryption_key = if flags & 4 != 0 {
+        Some(r.buffer()?)
+    } else {
+        None
+    };
+    r.finish()?;
+    Ok(AuthRecord {
+        key,
+        discovery_key,
+        manifest,
+        key_pair,
+        encryption_key,
+    })
+}
+
+fn encode_head(head: &HeadRecord) -> Vec<u8> {
+    let mut w = CompactWriter::default();
+    w.uint(head.fork);
+    w.uint(head.length);
+    w.fixed32(&head.root_hash);
+    w.optional_buffer(head.signature.as_deref());
+    w.uint(u64::from(head.timestamp != 0));
+    if head.timestamp != 0 {
+        w.uint64(head.timestamp);
+    }
+    w.finish()
+}
+
+fn decode_head(raw: &[u8]) -> Result<HeadRecord, HypercoreError> {
+    let mut r = CompactReader::new(raw);
+    let fork = r.uint()?;
+    let length = r.uint()?;
+    let root_hash = r.fixed32()?;
+    let signature = r.optional_buffer()?;
+    let flags = if r.pos < raw.len() { r.uint()? } else { 0 };
+    let timestamp = if flags & 1 != 0 { r.uint64()? } else { 0 };
+    r.finish()?;
+    Ok(HeadRecord {
+        fork,
+        length,
+        root_hash,
+        signature,
+        timestamp,
+    })
+}
+
+fn encode_hints(hints: &HintsRecord) -> Vec<u8> {
+    let mut w = CompactWriter::default();
+    let flags = u64::from(hints.contiguous_length != 0)
+        | (u64::from(hints.remote_contiguous_length != 0) << 1)
+        | (u64::from(hints.recovering != 0) << 2);
+    w.uint(flags);
+    if hints.contiguous_length != 0 {
+        w.uint(hints.contiguous_length);
+    }
+    if hints.remote_contiguous_length != 0 {
+        w.uint(hints.remote_contiguous_length);
+    }
+    if hints.recovering != 0 {
+        w.uint(hints.recovering);
+    }
+    w.finish()
+}
+
+fn decode_hints(raw: &[u8]) -> Result<HintsRecord, HypercoreError> {
+    let mut r = CompactReader::new(raw);
+    let flags = r.uint()?;
+    let contiguous_length = if flags & 1 != 0 { r.uint()? } else { 0 };
+    let remote_contiguous_length = if flags & 2 != 0 { r.uint()? } else { 0 };
+    let recovering = if flags & 4 != 0 { r.uint()? } else { 0 };
+    r.finish()?;
+    Ok(HintsRecord {
+        contiguous_length,
+        remote_contiguous_length,
+        recovering,
+    })
+}
+
+fn encode_tree_node(index: u64, node: &TreeMeta) -> Vec<u8> {
+    let mut w = CompactWriter::default();
+    w.uint(index);
+    w.uint(node.size);
+    w.fixed32(&node.hash);
+    w.finish()
+}
+
+fn decode_tree_node(raw: &[u8]) -> Result<(u64, TreeMeta), HypercoreError> {
+    let mut r = CompactReader::new(raw);
+    let index = r.uint()?;
+    let size = r.uint()?;
+    let hash = r.fixed32()?;
+    r.finish()?;
+    Ok((index, TreeMeta { size, hash }))
+}
+
+fn encode_group(group: &GroupRecord) -> Vec<u8> {
+    let mut w = CompactWriter::default();
+    let flags = u64::from(group.key.is_some()) | (u64::from(group.pointer != 0) << 1);
+    w.uint(flags);
+    if let Some(key) = &group.key {
+        w.fixed32(key);
+    }
+    if group.pointer != 0 {
+        w.uint(group.pointer);
+    }
+    w.finish()
+}
+
+fn decode_group(raw: &[u8]) -> Result<GroupRecord, HypercoreError> {
+    let mut r = CompactReader::new(raw);
+    let flags = r.uint()?;
+    let key = if flags & 1 != 0 {
+        Some(r.fixed32()?)
+    } else {
+        None
+    };
+    let pointer = if flags & 2 != 0 {
+        persisted_index_pointer(r.uint()?, "group pointer")?
+    } else {
+        0
+    };
+    r.finish()?;
+    Ok(GroupRecord { key, pointer })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HypercoreBuilder;
+
+    #[test]
+    fn data_overlay_checkpoint_restores_length_and_patches() {
+        let mut overlay = DataOverlay::new(10);
+        overlay.patches.push(DataPatch::Write {
+            offset: 2,
+            data: vec![1, 2, 3].into_boxed_slice(),
+        });
+        let checkpoint = overlay.checkpoint();
+        overlay.patches.push(DataPatch::Zero { start: 0, end: 10 });
+        overlay.len = 4;
+        overlay.restore(checkpoint);
+
+        assert_eq!(overlay.len, 10);
+        assert_eq!(overlay.patches.len(), 1);
+        let mut bytes = vec![0; 5];
+        overlay.apply(0, &mut bytes);
+        assert_eq!(bytes, vec![0, 0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn data_overlay_detects_ranges_fully_shadowed_from_rocksdb() {
+        let mut overlay = DataOverlay::new(20);
+        overlay.patches.push(DataPatch::Write {
+            offset: 4,
+            data: vec![1; 4].into_boxed_slice(),
+        });
+        overlay.patches.push(DataPatch::Zero { start: 8, end: 12 });
+        assert!(overlay.covers(4, 12));
+        assert!(!overlay.covers(3, 12));
+        assert!(!overlay.covers(4, 13));
+    }
+
+    #[test]
+    fn data_overlay_native_commit_advances_synthetic_packed_length() {
+        let mut overlay = DataOverlay::new(4);
+        overlay.patches.push(DataPatch::Write {
+            offset: 4,
+            data: vec![1, 2, 3].into_boxed_slice(),
+        });
+        overlay.commit(7);
+
+        assert_eq!(overlay.base_len, 7);
+        assert_eq!(overlay.len, 7);
+        assert!(overlay.patches.is_empty());
+    }
+
+    #[test]
+    fn index_uint_matches_index_encoder_boundaries() {
+        let cases = [
+            (0, vec![0]),
+            (0xfb, vec![0xfb]),
+            (0xfc, vec![0xfc, 0, 0xfc]),
+            (0xffff, vec![0xfc, 0xff, 0xff]),
+            (0x1_0000, vec![0xfd, 0, 1, 0, 0]),
+            (0xffff_ffff, vec![0xfd, 0xff, 0xff, 0xff, 0xff]),
+            (0x1_0000_0000, vec![0xfe, 0, 0, 0, 1, 0, 0, 0, 0]),
+        ];
+        for (value, expected) in cases {
+            let mut encoded = Vec::new();
+            index_uint(&mut encoded, value);
+            assert_eq!(encoded, expected);
+        }
+    }
+
+    #[test]
+    fn persisted_index_keys_reject_unsafe_javascript_integers() {
+        let value = JS_MAX_SAFE_UINT + 1;
+        let mut encoded = vec![0xfe];
+        encoded.extend_from_slice(&((value >> 32) as u32).to_be_bytes());
+        encoded.extend_from_slice(&(value as u32).to_be_bytes());
+        assert!(decode_index_uint_tail(&encoded, 0).is_err());
+    }
+
+    #[test]
+    fn store_head_rejects_unsafe_persisted_pointers() {
+        let mut writer = CompactWriter::default();
+        writer.uint(SCHEMA_VERSION);
+        writer.uint(JS_MAX_SAFE_UINT + 1);
+        writer.uint(0);
+        writer.uint(0);
+        writer.uint(0);
+        assert!(decode_store_head(&writer.finish()).is_err());
+    }
+
+    #[test]
+    fn pointer_allocation_stops_before_index_encoder_would_panic() {
+        assert_eq!(
+            advance_index_pointer(JS_MAX_SAFE_UINT - 1, "test").unwrap(),
+            JS_MAX_SAFE_UINT
+        );
+        assert!(advance_index_pointer(JS_MAX_SAFE_UINT, "test").is_err());
+    }
+
+    #[test]
+    fn store_head_v2_round_trip() {
+        let head = StoreHead {
+            version: 2,
+            cores: 3,
+            datas: 4,
+            groups: 2,
+            seed: Some([7; 32]),
+            default_discovery_key: Some([9; 32]),
+        };
+        let encoded = encode_store_head(&head);
+        let decoded = decode_store_head(&encoded).unwrap();
+        assert_eq!(decoded.version, 2);
+        assert_eq!(decoded.cores, 3);
+        assert_eq!(decoded.datas, 4);
+        assert_eq!(decoded.groups, 2);
+        assert_eq!(decoded.seed, Some([7; 32]));
+        assert_eq!(decoded.default_discovery_key, Some([9; 32]));
+        assert_eq!(
+            encoded,
+            [vec![2, 3, 4, 2, 3], vec![7; 32], vec![9; 32]].concat(),
+            "fixture generated by hypercore-storage 3.2.0 hyperschema",
+        );
+    }
+
+    #[test]
+    fn store_head_v1_is_logically_mapped_to_v2() {
+        // Generated by hypercore-storage 3.2.0 @corestore/head for a v1 head.
+        let encoded = [vec![1, 7, 3, 4], vec![7; 32], vec![9; 32]].concat();
+        let decoded = decode_store_head(&encoded).unwrap();
+        assert_eq!(decoded.version, 2);
+        assert_eq!(decoded.cores, 3);
+        assert_eq!(decoded.datas, 4);
+        assert_eq!(decoded.groups, 0);
+        assert_eq!(decoded.seed, Some([7; 32]));
+        assert_eq!(decoded.default_discovery_key, Some([9; 32]));
+    }
+
+    #[test]
+    fn core_alias_encoding_matches_hypercore_storage_fixture() {
+        let record = CoreRecord {
+            version: 1,
+            core_pointer: 1,
+            data_pointer: 5,
+            alias: Some(CoreAlias {
+                name: "alpha".into(),
+                namespace: [3; 32],
+            }),
+        };
+        let encoded = encode_core_record(&record);
+        assert_eq!(
+            encoded,
+            [vec![1, 1, 5, 1, 5], b"alpha".to_vec(), vec![3; 32]].concat(),
+        );
+        assert_eq!(decode_core_record(&encoded).unwrap().alias, record.alias);
+        assert_eq!(
+            key_core_by_alias(record.alias.as_ref().unwrap()),
+            [
+                vec![2],
+                vec![3; 32],
+                vec![0, b'a', b'l', b'p', b'h', b'a', 0, 1]
+            ]
+            .concat(),
+        );
+    }
+
+    #[test]
+    fn user_data_index_string_handles_zero() {
+        let value = "a\0b";
+        let key = key_user_data(4, value);
+        let prefix = key_user_data_prefix(4);
+        assert_eq!(decode_index_string_tail(&key, prefix.len()).unwrap(), value);
+    }
+
+    #[test]
+    fn keys_match_hypercore_storage_index_encoder_fixtures() {
+        assert_eq!(key_store_head(), vec![0]);
+        assert_eq!(key_core_by_dkey(&[9; 32]), [vec![1], vec![9; 32]].concat());
+        assert_eq!(key_auth(1), vec![3, 1, 0]);
+        assert_eq!(key_core_sessions(1), vec![3, 1, 1]);
+        assert_eq!(key_head(5), vec![4, 5, 0]);
+        assert_eq!(key_block(5, 70_000), vec![4, 5, 3, 0xfd, 0, 1, 0x11, 0x70]);
+        assert_eq!(key_tree(5, 70_000), vec![4, 5, 4, 0xfd, 0, 1, 0x11, 0x70]);
+        assert_eq!(key_bitfield(5, 2), vec![4, 5, 5, 2, 0]);
+        assert_eq!(
+            key_user_data(5, "a\0b"),
+            vec![4, 5, 6, 0, b'a', 0, 2, b'b', 0, 1]
+        );
+        assert_eq!(
+            key_group_entry(2, 123_456_789, 1),
+            vec![6, 2, 0, 0, 0, 0, 7, 0x5b, 0xcd, 0x15, 1],
+        );
+    }
+
+    #[test]
+    fn sessions_match_hypercore_storage_hyperschema_fixture() {
+        // Generated with hypercore-storage 3.2.0 for:
+        // [{ name: "alpha", dataPointer: 7 }, { name: "β", dataPointer: 300 }]
+        let encoded = [
+            0x02, 0x05, b'a', b'l', b'p', b'h', b'a', 0x07, 0x02, 0xce, 0xb2, 0xfd, 0x2c, 0x01,
+        ];
+        assert_eq!(
+            decode_sessions(&encoded).unwrap(),
+            vec![
+                SessionRecord {
+                    name: "alpha".into(),
+                    data_pointer: 7
+                },
+                SessionRecord {
+                    name: "β".into(),
+                    data_pointer: 300
+                },
+            ],
+        );
+    }
+
+    #[async_std::test]
+    async fn native_purge_removes_core_and_default_mapping() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = CorestoreHandle::open(directory.path()).unwrap();
+        let storage = open_storage(&handle, None).await.unwrap();
+        let mut core = HypercoreBuilder::new(storage).build().await.unwrap();
+        core.append(b"persisted").await.unwrap();
+        let discovery_key = core.discovery_key();
+        assert_eq!(handle.default_discovery_key().unwrap(), Some(discovery_key));
+
+        core.purge().await.unwrap();
+        assert_eq!(handle.default_discovery_key().unwrap(), None);
+        assert!(open_storage(&handle, Some(discovery_key)).await.is_err());
+    }
+
+    #[async_std::test]
+    async fn native_snapshot_isolated_from_later_mutation() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = CorestoreHandle::open(directory.path()).unwrap();
+        let storage = open_storage(&handle, None).await.unwrap();
+        let mut core = HypercoreBuilder::new(storage).build().await.unwrap();
+        core.append(b"before").await.unwrap();
+
+        let mut snapshot = core.snapshot().await.unwrap();
+        core.append(b"after").await.unwrap();
+
+        assert_eq!(snapshot.length(), 1);
+        assert_eq!(
+            snapshot.get(0).await.unwrap().as_deref(),
+            Some(&b"before"[..])
+        );
+        assert!(snapshot.compact().await.is_err());
+    }
+
+    #[test]
+    fn values_match_hypercore_storage_hyperschema_fixtures() {
+        assert_eq!(
+            encode_core_record(&CoreRecord {
+                version: 2,
+                core_pointer: 1,
+                data_pointer: 5,
+                alias: None
+            }),
+            vec![2, 1, 5, 0],
+        );
+
+        let auth = AuthRecord {
+            key: [1; 32],
+            discovery_key: [2; 32],
+            manifest: None,
+            key_pair: None,
+            encryption_key: None,
+        };
+        assert_eq!(
+            encode_auth(&auth).unwrap(),
+            [vec![1; 32], vec![2; 32], vec![0]].concat(),
+        );
+
+        let tree = TreeMeta {
+            size: 70_000,
+            hash: [0xaa; 32],
+        };
+        assert_eq!(
+            encode_tree_node(7, &tree),
+            [vec![7, 0xfe, 0x70, 0x11, 1, 0], vec![0xaa; 32]].concat(),
+        );
+
+        let group = GroupRecord {
+            key: Some([3; 32]),
+            pointer: 0,
+        };
+        assert_eq!(encode_group(&group), [vec![1], vec![3; 32]].concat());
+
+        let head = HeadRecord {
+            fork: 2,
+            length: 5,
+            root_hash: [4; 32],
+            signature: Some(vec![1, 2, 3]),
+            timestamp: 123_456_789,
+        };
+        assert_eq!(
+            encode_head(&head),
+            [
+                vec![2, 5],
+                vec![4; 32],
+                vec![3, 1, 2, 3, 1, 0x15, 0xcd, 0x5b, 0x07, 0, 0, 0, 0],
+            ]
+            .concat(),
+        );
+
+        assert_eq!(
+            encode_hints(&HintsRecord {
+                contiguous_length: 5,
+                remote_contiguous_length: 7,
+                recovering: 9,
+            }),
+            vec![7, 5, 7, 9],
+        );
+    }
+}

@@ -1,0 +1,65 @@
+{
+  "oracle": {
+    "hypercore": "11.35.2",
+    "hypercore-storage": "3.2.1"
+  },
+  "policy": "Only oracle-backed rows may be marked exact. No partial compatibility state exists.",
+  "rows": [
+    {
+      "id": "storage.root",
+      "status": "exact",
+      "test": "corestore_js_interop::alternates_one_corestore_directory_between_js_and_rust"
+    },
+    {
+      "id": "storage.named-session",
+      "status": "exact",
+      "test": "corestore_js_interop::alternates_one_corestore_directory_between_js_and_rust"
+    },
+    {
+      "id": "storage.atom",
+      "status": "exact",
+      "test": "corestore_js_interop::alternates_one_corestore_directory_between_js_and_rust"
+    },
+    {
+      "id": "storage.snapshot",
+      "status": "exact",
+      "test": "session_trace_interop::snapshot_session_trace_matches_javascript"
+    },
+    {
+      "id": "storage.utility-surface",
+      "status": "exact",
+      "test": "corestore_js_interop::corestore_utility_surface_matches_javascript_records"
+    },
+    {
+      "id": "storage.migration-v0",
+      "status": "differential-failing",
+      "test": "migration_v0_trace",
+      "oracle_error": "hypercore-storage 3.2.1 migrations/0 reads head.allocated although initStoreHead creates head.cores/head.datas; the pinned JS oracle aborts before a result"
+    },
+    {
+      "id": "storage.migration-v1",
+      "status": "exact",
+      "test": "corestore_js_interop::v1_corestore_migration_matches_javascript"
+    },
+    {
+      "id": "storage.recovery",
+      "status": "exact",
+      "test": "corestore_js_interop::recovery_marker_lifecycle_matches_javascript"
+    },
+    {
+      "id": "replicator.scheduler",
+      "status": "exact",
+      "test": "live_wire_interop::{rust_respects_live_javascript_sparse_availability,rust_follows_live_javascript_fork_and_redownloads_replaced_blocks}"
+    },
+    {
+      "id": "replicator.transport",
+      "status": "exact",
+      "test": "js_interop::hypercore_11_35_2_vectors_match_js + live_wire_interop::{rust_downloads_from_live_javascript_hypercore_channel,javascript_downloads_from_live_rust_hypercore_channel,rust_respects_live_javascript_sparse_availability,rust_follows_live_javascript_fork_and_redownloads_replaced_blocks}"
+    },
+    {
+      "id": "session.surface",
+      "status": "exact",
+      "test": "session_trace_interop::snapshot_session_trace_matches_javascript + corestore_js_interop::alternates_one_corestore_directory_between_js_and_rust"
+    }
+  ]
+}

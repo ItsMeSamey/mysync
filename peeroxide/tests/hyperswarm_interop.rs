@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use peeroxide::{discovery_key, spawn, JoinOpts, SwarmConfig};
+use peeroxide::{JoinOpts, SwarmConfig, discovery_key, spawn};
 use peeroxide_dht::hyperdht::HyperDhtConfig;
 use peeroxide_dht::rpc::DhtConfig;
 use serde_json::Value;
@@ -67,7 +67,10 @@ impl JsSwarm {
                     let v: Value = serde_json::from_str(line).expect("invalid JSON from JS");
                     assert!(v["ready"].as_bool().unwrap_or(false), "JS not ready");
                     let port = v["port"].as_u64().expect("missing port") as u16;
-                    let pk = v["publicKey"].as_str().expect("missing publicKey").to_string();
+                    let pk = v["publicKey"]
+                        .as_str()
+                        .expect("missing publicKey")
+                        .to_string();
                     return (port, pk);
                 }
             }
@@ -134,6 +137,29 @@ impl JsSwarm {
         }
     }
 
+    fn wait_event_payload(&self, event_name: &str, payload_hex: &str) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            {
+                let lines = self.lines.lock().unwrap();
+                for line in lines.iter() {
+                    if let Ok(v) = serde_json::from_str::<Value>(line) {
+                        if v["event"].as_str() == Some(event_name)
+                            && v["payload"].as_str() == Some(payload_hex)
+                        {
+                            return v;
+                        }
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for JS event '{event_name}' with payload {payload_hex}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn join_server(&mut self, topic_hex: &str) {
         let id = self.send_cmd(serde_json::json!({ "cmd": "join", "topic": topic_hex }));
         let reply = self.wait_reply(id);
@@ -142,7 +168,6 @@ impl JsSwarm {
             "JS join failed: {reply}"
         );
     }
-
 
     fn join_client(&mut self, topic_hex: &str) {
         let id = self.send_cmd(serde_json::json!({ "cmd": "join_client", "topic": topic_hex }));
@@ -165,7 +190,10 @@ impl JsSwarm {
     fn listen(&mut self) {
         let id = self.send_cmd(serde_json::json!({ "cmd": "listen" }));
         let reply = self.wait_reply(id);
-        assert!(reply["ok"].as_bool().unwrap_or(false), "JS listen failed: {reply}");
+        assert!(
+            reply["ok"].as_bool().unwrap_or(false),
+            "JS listen failed: {reply}"
+        );
     }
 
     fn join_peer(&mut self, public_key_hex: &str) {
@@ -174,7 +202,10 @@ impl JsSwarm {
             "publicKey": public_key_hex,
         }));
         let reply = self.wait_reply(id);
-        assert!(reply["ok"].as_bool().unwrap_or(false), "JS joinPeer failed: {reply}");
+        assert!(
+            reply["ok"].as_bool().unwrap_or(false),
+            "JS joinPeer failed: {reply}"
+        );
     }
 
     fn find_peer(&mut self, public_key_hex: &str) -> Value {
@@ -184,13 +215,35 @@ impl JsSwarm {
         }));
         self.wait_reply(id)
     }
+
+    fn send_unordered(&mut self, payload: &[u8]) {
+        let id = self.send_cmd(serde_json::json!({
+            "cmd": "send_unordered",
+            "payload": hex::encode(payload),
+        }));
+        let reply = self.wait_reply(id);
+        assert!(
+            reply["ok"].as_bool().unwrap_or(false),
+            "JS unordered send failed: {reply}"
+        );
+    }
+
+    fn try_send_unordered(&mut self, payload: &[u8]) {
+        let id = self.send_cmd(serde_json::json!({
+            "cmd": "try_send_unordered",
+            "payload": hex::encode(payload),
+        }));
+        let reply = self.wait_reply(id);
+        assert!(
+            reply["ok"].as_bool().unwrap_or(false),
+            "JS unordered trySend failed: {reply}"
+        );
+    }
 }
 
 impl Drop for JsSwarm {
     fn drop(&mut self) {
-        let _ = self
-            .stdin
-            .write_all(b"{\"cmd\":\"shutdown\",\"id\":0}\n");
+        let _ = self.stdin.write_all(b"{\"cmd\":\"shutdown\",\"id\":0}\n");
         let _ = self.stdin.flush();
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -242,14 +295,11 @@ async fn run_interop() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Rust swarm started");
 
     handle
-        .join(
-            topic,
-            {
-                let mut opts = JoinOpts::default();
-                opts.server = false;
-                opts
-            },
-        )
+        .join(topic, {
+            let mut opts = JoinOpts::default();
+            opts.server = false;
+            opts
+        })
         .await?;
     tracing::info!("Rust joined topic as client");
 
@@ -278,6 +328,26 @@ async fn run_interop() -> Result<(), Box<dyn std::error::Error>> {
     let msg = String::from_utf8_lossy(&data);
     tracing::info!(msg = %msg, "Rust read message from JS");
     assert_eq!(msg, "hello from node", "unexpected message from JS");
+
+    conn.peer.stream.send(b"unordered from rust").await?;
+    js.wait_event_payload("message", &hex::encode(b"unordered from rust"));
+
+    conn.peer.stream.try_send(b"try unordered from rust")?;
+    js.wait_event_payload("message", &hex::encode(b"try unordered from rust"));
+
+    js.send_unordered(b"unordered from node");
+    let unordered = tokio::time::timeout(Duration::from_secs(10), conn.peer.stream.recv_message())
+        .await
+        .map_err(|_| "timed out waiting for Node unordered message")??
+        .ok_or("unordered message channel closed")?;
+    assert_eq!(unordered, b"unordered from node");
+
+    js.try_send_unordered(b"try unordered from node");
+    let unordered = tokio::time::timeout(Duration::from_secs(10), conn.peer.stream.recv_message())
+        .await
+        .map_err(|_| "timed out waiting for Node trySend message")??
+        .ok_or("unordered message channel closed")?;
+    assert_eq!(unordered, b"try unordered from node");
 
     handle.destroy().await?;
     drop(js);
@@ -321,11 +391,9 @@ async fn js_join_peer_connects_to_rust_listener() -> Result<(), Box<dyn std::err
     let rust_pk_hex = hex::encode(handle.key_pair().public_key);
     let found = js.find_peer(&rust_pk_hex);
     assert!(
-        found["replies"]
-            .as_array()
-            .is_some_and(|replies| replies.iter().any(|reply| {
-                reply["publicKey"].as_str() == Some(rust_pk_hex.as_str())
-            })),
+        found["replies"].as_array().is_some_and(|replies| replies
+            .iter()
+            .any(|reply| { reply["publicKey"].as_str() == Some(rust_pk_hex.as_str()) })),
         "JS DHT could not resolve Rust listener announcement: {found}"
     );
     js.join_peer(&rust_pk_hex);
@@ -418,7 +486,8 @@ async fn rust_topic_server_accepts_js_client() -> Result<(), Box<dyn std::error:
 }
 
 #[tokio::test]
-async fn rust_client_reconnects_after_js_closes_connection() -> Result<(), Box<dyn std::error::Error>> {
+async fn rust_client_reconnects_after_js_closes_connection()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut js = JsSwarm::start();
     let (bs_port, _) = js.read_ready();
     let topic = discovery_key(b"peeroxide-hyperswarm-reconnect");

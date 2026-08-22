@@ -31,7 +31,7 @@ xsalsa20poly1305 = "0.9"
 if-addrs = "0.13"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "signal"] }
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

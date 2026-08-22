@@ -17,8 +17,8 @@ use tokio::sync::oneshot;
 
 use crate::io::RequestParams;
 use crate::messages::{Command, Ipv4Peer};
-use crate::peer::{peer_id, NodeId};
-use crate::routing_table::{RoutingTable, K};
+use crate::peer::{NodeId, peer_id};
+use crate::routing_table::{K, RoutingTable};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -60,12 +60,18 @@ pub struct QueryReply {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct QueryResult {
+    /// Every successful phase-one reply, in arrival order. This is the data
+    /// dht-rpc exposes through the Query readable stream.
+    pub replies: Vec<QueryReply>,
     /// Up to K closest nodes found, sorted by XOR distance to target.
     pub closest_replies: Vec<QueryReply>,
     /// Number of successful replies received.
     pub successes: u32,
     /// Number of error / timeout replies.
     pub errors: u32,
+    /// For commit queries, whether at least one phase-2 commit completed
+    /// successfully. Always true for non-commit queries.
+    pub commit_ok: bool,
 }
 
 /// Response data forwarded from the IO layer to the query engine.
@@ -130,8 +136,13 @@ pub(crate) struct Query {
     /// Concurrency limit (mutable — callers may lower/raise it).
     pub concurrency: usize,
     commit: bool,
+    retries: u32,
+    force: bool,
+    only_closest_nodes: bool,
+    filter_node: Option<fn(&Ipv4Peer) -> bool>,
 
     inflight: usize,
+    slow: usize,
     slowdown: bool,
     /// Successful replies received.
     pub successes: u32,
@@ -140,11 +151,14 @@ pub(crate) struct Query {
     from_table: bool,
     committing: bool,
     commit_inflight: usize,
+    commit_successes: usize,
 
     seen: HashMap<String, SeenState>,
     pending: Vec<QueryNode>,
     /// Closest replies sorted by XOR distance; at most K entries.
     pub closest_replies: Vec<QueryReply>,
+    /// Every successful phase-one reply, matching dht-rpc's streamed values.
+    replies: Vec<QueryReply>,
 
     finished: bool,
     result_tx: Option<oneshot::Sender<QueryResult>>,
@@ -180,16 +194,27 @@ impl Query {
             k: K,
             concurrency,
             commit,
+            retries: if internal && command == DOWN_HINT_CMD {
+                3
+            } else {
+                5
+            },
+            force: false,
+            only_closest_nodes: false,
+            filter_node: None,
             inflight: 0,
+            slow: 0,
             slowdown: false,
             successes: 0,
             errors: 0,
             from_table: false,
             committing: false,
             commit_inflight: 0,
+            commit_successes: 0,
             seen: HashMap::new(),
             pending: Vec::new(),
             closest_replies: Vec::new(),
+            replies: Vec::new(),
             finished: false,
             result_tx: Some(result_tx),
             table,
@@ -199,6 +224,9 @@ impl Query {
 
     /// Populate the pending list from the routing table's closest nodes.
     pub(crate) fn add_from_table(&mut self) {
+        if self.only_closest_nodes {
+            return;
+        }
         if self.pending.len() >= self.k {
             return;
         }
@@ -231,8 +259,65 @@ impl Query {
             if id == self.own_id {
                 continue;
             }
-            self.add_pending_impl(QueryNode { id, host: host.clone(), port: *port }, None);
+            self.add_pending_impl(
+                QueryNode {
+                    id,
+                    host: host.clone(),
+                    port: *port,
+                },
+                None,
+            );
         }
+    }
+
+    /// Add explicit starting nodes in caller order. Pending is a LIFO stack,
+    /// so seed in reverse to match dht-rpc Query constructor semantics.
+    pub(crate) fn add_seed_nodes(&mut self, nodes: &[(String, u16)]) {
+        for (host, port) in nodes.iter().rev() {
+            let id = peer_id(host, *port);
+            if id != self.own_id {
+                self.add_pending_impl(
+                    QueryNode {
+                        id,
+                        host: host.clone(),
+                        port: *port,
+                    },
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Seed a query from prior replies, preserving reply order.
+    pub(crate) fn add_replies(&mut self, replies: &[QueryReply]) {
+        for reply in replies.iter().rev() {
+            let id = reply
+                .from_id
+                .unwrap_or_else(|| peer_id(&reply.from.host, reply.from.port));
+            if id != self.own_id {
+                self.add_pending_impl(
+                    QueryNode {
+                        id,
+                        host: reply.from.host.clone(),
+                        port: reply.from.port,
+                    },
+                    None,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn set_force(&mut self, force: bool) {
+        self.force = force;
+    }
+    pub(crate) fn set_retries(&mut self, retries: u32) {
+        self.retries = retries;
+    }
+    pub(crate) fn set_only_closest_nodes(&mut self, enabled: bool) {
+        self.only_closest_nodes = enabled;
+    }
+    pub(crate) fn set_filter_node(&mut self, filter: Option<fn(&Ipv4Peer) -> bool>) {
+        self.filter_node = filter;
     }
 
     /// Generate the initial set of requests to send.
@@ -256,33 +341,38 @@ impl Query {
         }
 
         if data.error == 0 {
-            self.successes += 1;
+            self.successes = self.successes.saturating_add(1);
         } else {
-            self.errors += 1;
+            self.errors = self.errors.saturating_add(1);
         }
 
-        // Add to closest_replies if the peer proved its ID and it's closer.
+        // dht-rpc streams every successful phase-one reply to the caller,
+        // while only ID-proven K-closest replies participate in commit.
         if data.error == 0 {
+            let reply = QueryReply {
+                from: data.from.clone(),
+                to: data.to.clone(),
+                from_id: data.from_id,
+                token: data.token,
+                closer_nodes: data.closer_nodes.clone(),
+                error: data.error,
+                value: data.value,
+                rtt: data.rtt,
+            };
             if let Some(id) = data.from_id {
                 if self.is_closer(&id) {
-                    let reply = QueryReply {
-                        from: data.from.clone(),
-                        to: data.to.clone(),
-                        from_id: data.from_id,
-                        token: data.token,
-                        closer_nodes: data.closer_nodes.clone(),
-                        error: data.error,
-                        value: data.value,
-                        rtt: data.rtt,
-                    };
-                    self.push_closest(reply);
+                    self.push_closest(reply.clone());
                 }
             }
+            self.replies.push(reply);
         }
 
         // Add suggested closer nodes.  Stop when one is not closer (JS break).
         let mut extra: Vec<QueryRequest> = Vec::new();
         for node in &data.closer_nodes {
+            if self.filter_node.is_some_and(|filter| !filter(node)) {
+                continue;
+            }
             let node_id = peer_id(&node.host, node.port);
             if node_id == self.own_id {
                 continue;
@@ -302,7 +392,9 @@ impl Query {
         }
 
         // End initial slowdown once we have enough results.
-        if !self.from_table && self.successes + self.errors >= self.concurrency as u32 {
+        if !self.from_table
+            && (self.successes as usize).saturating_add(self.errors as usize) >= self.concurrency
+        {
             self.slowdown = false;
         }
 
@@ -332,7 +424,7 @@ impl Query {
         if self.inflight > 0 {
             self.inflight -= 1;
         }
-        self.errors += 1;
+        self.errors = self.errors.saturating_add(1);
 
         if !self.committing {
             requests.extend(self.read_more());
@@ -343,7 +435,10 @@ impl Query {
 
     /// Called when a commit-phase request completes (response or timeout).
     /// Returns `true` if the query is now fully finished.
-    pub(crate) fn on_commit_done(&mut self) -> bool {
+    pub(crate) fn on_commit_done(&mut self, success: bool) -> bool {
+        if success {
+            self.commit_successes = self.commit_successes.saturating_add(1);
+        }
         if self.commit_inflight > 0 {
             self.commit_inflight -= 1;
         }
@@ -352,6 +447,22 @@ impl Query {
             return true;
         }
         false
+    }
+
+    /// Mark one inflight phase-1 request as having entered its first retry
+    /// cycle. Mirrors dht-rpc Query._oncycle().
+    pub(crate) fn on_cycle(&mut self) -> Vec<QueryRequest> {
+        if self.finished || self.committing {
+            return vec![];
+        }
+        self.slow = self.slow.saturating_add(1);
+        self.read_more()
+    }
+
+    /// Remove a previously slow request from the slow-tail count when it
+    /// finally responds or times out.
+    pub(crate) fn on_slow_done(&mut self) {
+        self.slow = self.slow.saturating_sub(1);
     }
 
     /// Returns `true` if this query has completed and the result was sent.
@@ -368,11 +479,8 @@ impl Query {
         }
 
         // Effective concurrency: slow down to 3 when in slowdown mode.
-        let effective_concurrency = if self.slowdown {
-            3_usize.min(self.concurrency)
-        } else {
-            self.concurrency
-        };
+        let effective_concurrency =
+            if self.slowdown { 3 } else { self.concurrency }.saturating_add(self.slow);
 
         let mut requests = Vec::new();
 
@@ -397,7 +505,9 @@ impl Query {
                 target: Some(self.target),
                 value: self.value.clone(),
                 timeout_ms: None,
-                retries: None,
+                retries: Some(self.retries),
+                ttl: None,
+                force: self.force,
             }));
         }
 
@@ -411,10 +521,12 @@ impl Query {
         }
 
         // All pending drained — check finish condition.
-        if self.inflight == 0 {
+        if self.inflight == 0
+            || (self.slow == self.inflight && self.closest_replies.len() >= self.k)
+        {
             // Fallback: if we got very few successes and haven't queried the
             // routing table yet, try populating from it.
-            if !self.from_table && self.successes < self.k as u32 / 4 {
+            if !self.from_table && (self.successes as usize) < self.k / 4 {
                 self.add_from_table();
                 if !self.pending.is_empty() {
                     requests.extend(self.read_more());
@@ -454,6 +566,8 @@ impl Query {
                     value: self.value.clone(),
                     timeout_ms: None,
                     retries: None,
+                    ttl: None,
+                    force: false,
                 })
             })
             .collect();
@@ -480,9 +594,11 @@ impl Query {
         self.finished = true;
         if let Some(tx) = self.result_tx.take() {
             let _ = tx.send(QueryResult {
+                replies: self.replies.clone(),
                 closest_replies: self.closest_replies.clone(),
                 successes: self.successes,
                 errors: self.errors,
+                commit_ok: !self.commit || self.commit_successes > 0,
             });
         }
     }
@@ -559,6 +675,9 @@ impl Query {
         node: QueryNode,
         referrer: Option<Ipv4Peer>,
     ) -> (bool, Option<QueryRequest>) {
+        if self.only_closest_nodes {
+            return (true, None);
+        }
         let addr = format!("{}:{}", node.host, node.port);
         let is_closer = self.is_closer(&node.id);
 
@@ -633,6 +752,8 @@ fn make_down_hint(to: &Ipv4Peer, down: &Ipv4Peer) -> Option<QueryRequest> {
         value: Some(value),
         timeout_ms: None,
         retries: None,
+        ttl: None,
+        force: false,
     }))
 }
 
@@ -662,6 +783,52 @@ pub(crate) async fn resolve_bootstrap_nodes(raw: &[String]) -> Vec<String> {
         }
     }
     resolved
+}
+
+/// Resolve bootstrap nodes while retaining a DNS fallback for entries in
+/// `suggestedIP@hostname:port` form. The suggested address remains the first
+/// address queried; callers can activate the fallback if that request times
+/// out, matching dht-rpc's stale-suggested-IP recovery behavior.
+pub(crate) async fn resolve_bootstrap_nodes_with_fallbacks(
+    raw: &[String],
+) -> (Vec<String>, HashMap<(String, u16), (String, u16)>) {
+    let mut resolved = Vec::with_capacity(raw.len());
+    let mut fallbacks = HashMap::new();
+
+    for s in raw {
+        let Some(last_colon) = s.rfind(':') else {
+            continue;
+        };
+        let host_part = &s[..last_colon];
+        let Ok(port) = s[last_colon + 1..].parse::<u16>() else {
+            continue;
+        };
+
+        let Some(at_pos) = host_part.find('@') else {
+            if let Some((host, port)) = resolve_one_bootstrap(s).await {
+                resolved.push(format!("{host}:{port}"));
+            }
+            continue;
+        };
+
+        let suggested = &host_part[..at_pos];
+        let fallback_host = &host_part[at_pos + 1..];
+        if suggested.parse::<std::net::IpAddr>().is_err() {
+            if let Some((host, port)) = dns_resolve(fallback_host, port).await {
+                resolved.push(format!("{host}:{port}"));
+            }
+            continue;
+        }
+
+        resolved.push(format!("{suggested}:{port}"));
+        if let Some((fallback, fallback_port)) = dns_resolve(fallback_host, port).await {
+            if fallback != suggested {
+                fallbacks.insert((suggested.to_string(), port), (fallback, fallback_port));
+            }
+        }
+    }
+
+    (resolved, fallbacks)
 }
 
 async fn resolve_one_bootstrap(s: &str) -> Option<(String, u16)> {
@@ -844,7 +1011,10 @@ mod tests {
     fn test_is_closer_empty_set() {
         let target = [0u8; 32];
         let (q, _) = make_query(target);
-        assert!(q.is_closer(&[0xFFu8; 32]), "anything is closer when set is empty");
+        assert!(
+            q.is_closer(&[0xFFu8; 32]),
+            "anything is closer when set is empty"
+        );
     }
 
     #[test]
@@ -867,7 +1037,6 @@ mod tests {
         farther[0] = 0x08; // xor=8 > 4
         assert!(!q.is_closer(&farther));
     }
-
 
     #[test]
     fn on_response_preserves_reflexive_address() {
@@ -892,6 +1061,116 @@ mod tests {
         assert_eq!(q.closest_replies[0].to, reflexive);
     }
 
+    #[test]
+    fn slow_cycle_opens_an_extra_query_slot() {
+        let target = [0u8; 32];
+        let (mut q, _) = make_query_with_k(target, 20);
+        q.add_nodes(&[
+            ("127.0.0.1".into(), 10001),
+            ("127.0.0.1".into(), 10002),
+            ("127.0.0.1".into(), 10003),
+            ("127.0.0.1".into(), 10004),
+            ("127.0.0.1".into(), 10005),
+        ]);
+
+        let initial = q.poll_requests();
+        assert_eq!(initial.len(), 3);
+        assert_eq!(q.inflight, 3);
+
+        let extra = q.on_cycle();
+        assert_eq!(
+            extra.len(),
+            1,
+            "one slow request should open one extra slot"
+        );
+        assert_eq!(q.inflight, 4);
+    }
+
+    #[test]
+    fn full_closest_set_finishes_when_all_remaining_requests_are_slow() {
+        let target = [0u8; 32];
+        let (mut q, _) = make_query_with_k(target, 2);
+        let mut id1 = [0u8; 32];
+        id1[0] = 1;
+        let mut id2 = [0u8; 32];
+        id2[0] = 2;
+        q.push_closest(reply_with_id(id1, 1));
+        q.push_closest(reply_with_id(id2, 2));
+        q.inflight = 2;
+
+        assert!(!q.is_finished());
+        let _ = q.on_cycle();
+        assert!(!q.is_finished());
+        let _ = q.on_cycle();
+        assert!(
+            q.is_finished(),
+            "slow tail should not hold a complete K-result query open"
+        );
+    }
+
+    #[test]
+    fn commit_without_any_success_is_reported_as_failed() {
+        let target = [0u8; 32];
+        let (tx, mut rx) = oneshot::channel();
+        let mut q = Query::new(
+            1,
+            target,
+            false,
+            1,
+            Some(vec![1]),
+            3,
+            true,
+            tx,
+            make_table(),
+            [0u8; 32],
+        );
+        let mut id = [0u8; 32];
+        id[0] = 1;
+        let mut reply = reply_with_id(id, 1);
+        reply.token = Some([7u8; 32]);
+        q.push_closest(reply);
+
+        let commits = q.flush();
+        assert_eq!(commits.len(), 1);
+        assert!(q.on_commit_done(false));
+
+        let result = rx.try_recv().expect("query result");
+        assert!(!result.commit_ok);
+    }
+
+    #[test]
+    fn one_successful_commit_is_enough() {
+        let target = [0u8; 32];
+        let (tx, mut rx) = oneshot::channel();
+        let mut q = Query::new(
+            1,
+            target,
+            false,
+            1,
+            Some(vec![1]),
+            3,
+            true,
+            tx,
+            make_table(),
+            [0u8; 32],
+        );
+        for port in [1u16, 2] {
+            let mut id = [0u8; 32];
+            id[0] = port as u8;
+            let mut reply = reply_with_id(id, port);
+            reply.token = Some([port as u8; 32]);
+            q.push_closest(reply);
+        }
+
+        let commits = q.flush();
+        assert_eq!(commits.len(), 2);
+        assert!(!q.on_commit_done(false));
+        assert!(q.on_commit_done(true));
+
+        let result = rx.try_recv().expect("query result");
+        assert!(result.commit_ok);
+    }
+
     // ── DhtConfig defaults ────────────────────────────────────────────────────
 
     #[test]
@@ -899,6 +1178,88 @@ mod tests {
         let target = [0u8; 32];
         let (q, _) = make_query(target);
         assert_eq!(q.k, 20);
+    }
+
+    #[test]
+    fn normal_query_requests_use_five_retries_like_dht_rpc() {
+        let (mut q, _rx) = make_query([0u8; 32]);
+        q.add_nodes(&[("127.0.0.1".into(), 42001)]);
+        let requests = q.poll_requests();
+        let retries = requests.into_iter().find_map(|req| match req {
+            QueryRequest::Query(params) => params.retries,
+            _ => None,
+        });
+        assert_eq!(retries, Some(5));
+    }
+
+    #[test]
+    fn explicit_seed_nodes_are_visited_in_caller_order() {
+        let (mut q, _rx) = make_query_with_k([0u8; 32], 20);
+        q.add_seed_nodes(&[
+            ("127.0.0.1".into(), 10_001),
+            ("127.0.0.1".into(), 10_002),
+            ("127.0.0.1".into(), 10_003),
+        ]);
+
+        let ports = q
+            .poll_requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                QueryRequest::Query(params) => Some(params.to.port),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(ports, vec![10_001, 10_002, 10_003]);
+    }
+
+    #[test]
+    fn only_closest_nodes_keeps_explicit_seed_but_blocks_expansion() {
+        let (mut q, _rx) = make_query_with_k([0u8; 32], 20);
+        q.add_seed_nodes(&[("127.0.0.1".into(), 11_001)]);
+        q.set_only_closest_nodes(true);
+
+        let initial = q.poll_requests();
+        assert_eq!(initial.len(), 1);
+        assert!(matches!(
+            &initial[0],
+            QueryRequest::Query(params) if params.to.port == 11_001
+        ));
+
+        let mut responder_id = [0u8; 32];
+        responder_id[31] = 1;
+        let follow_up = q.on_response(IoResponseData {
+            from: peer("127.0.0.1", 11_001),
+            to: peer("127.0.0.1", 49_737),
+            from_id: Some(responder_id),
+            token: None,
+            closer_nodes: vec![peer("127.0.0.1", 11_002)],
+            error: 0,
+            value: None,
+            rtt: Duration::from_millis(1),
+        });
+
+        assert!(
+            follow_up.is_empty(),
+            "closer nodes must not expand the query"
+        );
+        assert!(q.is_finished());
+    }
+
+    #[test]
+    fn only_closest_nodes_keeps_prior_reply_seed() {
+        let (mut q, _rx) = make_query_with_k([0u8; 32], 20);
+        let mut id = [0u8; 32];
+        id[31] = 2;
+        q.add_replies(&[reply_with_id(id, 12_001)]);
+        q.set_only_closest_nodes(true);
+
+        let requests = q.poll_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(matches!(
+            &requests[0],
+            QueryRequest::Query(params) if params.to.port == 12_001
+        ));
     }
 
     // ── add_from_table ────────────────────────────────────────────────────────
@@ -923,7 +1284,9 @@ mod tests {
         });
 
         let table_arc = Arc::new(Mutex::new(table));
-        let mut q = Query::new(1, target, true, 2, None, 10, false, tx, table_arc, [0u8; 32]);
+        let mut q = Query::new(
+            1, target, true, 2, None, 10, false, tx, table_arc, [0u8; 32],
+        );
         assert!(q.pending.is_empty());
 
         q.add_from_table();
@@ -943,8 +1306,8 @@ mod tests {
 
     #[test]
     fn test_bootstrap_parse_with_suggested_ip() {
-        let (host, port) = parse_bootstrap_str("10.0.0.1@bootstrap.example.com:24242")
-            .expect("parse with @");
+        let (host, port) =
+            parse_bootstrap_str("10.0.0.1@bootstrap.example.com:24242").expect("parse with @");
         assert_eq!(port, 24242);
         assert_eq!(host, "10.0.0.1");
     }
@@ -962,9 +1325,20 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_bootstrap_suggested_ip_preferred() {
-        let result =
-            resolve_bootstrap_nodes(&["10.0.0.1@example.invalid:9999".to_string()]).await;
+        let result = resolve_bootstrap_nodes(&["10.0.0.1@example.invalid:9999".to_string()]).await;
         assert_eq!(result, vec!["10.0.0.1:9999"]);
+    }
+
+    #[tokio::test]
+    async fn suggested_bootstrap_keeps_dns_fallback_for_timeout_recovery() {
+        let (resolved, fallbacks) =
+            resolve_bootstrap_nodes_with_fallbacks(&["192.0.2.10@localhost:9999".to_string()])
+                .await;
+        assert_eq!(resolved, vec!["192.0.2.10:9999"]);
+        assert_eq!(
+            fallbacks.get(&("192.0.2.10".to_string(), 9999)),
+            Some(&("127.0.0.1".to_string(), 9999))
+        );
     }
 
     #[tokio::test]
@@ -975,8 +1349,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_bootstrap_bad_hostname_skipped() {
-        let result =
-            resolve_bootstrap_nodes(&["doesnotexist.invalid:1234".to_string()]).await;
+        let result = resolve_bootstrap_nodes(&["doesnotexist.invalid:1234".to_string()]).await;
         assert!(result.is_empty());
     }
 }

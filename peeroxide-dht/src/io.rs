@@ -5,28 +5,159 @@
 //! `tokio::select!` loop.
 
 #![allow(missing_docs)]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use blake2::digest::consts::U32;
-use blake2::digest::Mac;
 use blake2::Blake2bMac;
+use blake2::digest::Mac;
+use blake2::digest::consts::U32;
 use tokio::time::Instant;
 
-use libudx::{Datagram, UdxRuntime, UdxSocket};
+use libudx::{Datagram, RuntimeHandle, UdxRuntime, UdxSocket};
 
 use crate::messages::{self, Ipv4Peer, Response};
 use crate::peer::{self, NodeId};
-use crate::routing_table::{RoutingTable, K};
+use crate::routing_table::{K, RoutingTable};
 
 type Blake2bMac256 = Blake2bMac<U32>;
 
 const ERROR_INVALID_TOKEN: u64 = 2;
 const DEFAULT_TIMEOUT_MS: u64 = 1000;
 const DEFAULT_RETRIES: u32 = 3;
+
+/// Configuration for dht-rpc's optional `adaptiveTimeout` request estimator.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct AdaptiveTimeoutConfig {
+    pub max_size: usize,
+    pub max_age: Duration,
+    pub fallback: Vec<Duration>,
+    pub min: Duration,
+    pub max: Duration,
+    pub jitter: Duration,
+}
+
+impl Default for AdaptiveTimeoutConfig {
+    fn default() -> Self {
+        Self {
+            max_size: 65_536,
+            max_age: Duration::from_secs(10 * 60),
+            fallback: vec![
+                Duration::from_millis(250),
+                Duration::from_millis(500),
+                Duration::from_millis(1_000),
+                Duration::from_millis(2_000),
+                Duration::from_millis(4_000),
+            ],
+            min: Duration::from_millis(300),
+            max: Duration::from_millis(4_000),
+            jitter: Duration::from_millis(256),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdaptiveTimeoutSample {
+    avg_ms: i64,
+    variance_ms: i64,
+}
+
+struct AdaptiveTimeout {
+    config: AdaptiveTimeoutConfig,
+    latest: HashMap<String, AdaptiveTimeoutSample>,
+    oldest: HashMap<String, AdaptiveTimeoutSample>,
+    last_gc: Instant,
+}
+
+impl AdaptiveTimeout {
+    fn new(config: AdaptiveTimeoutConfig) -> Self {
+        Self {
+            config,
+            latest: HashMap::new(),
+            oldest: HashMap::new(),
+            last_gc: Instant::now(),
+        }
+    }
+
+    fn gc_if_needed(&mut self) {
+        if self.config.max_age.is_zero() || self.config.max_age == Duration::MAX {
+            return;
+        }
+        let age_ms = self.config.max_age.as_millis();
+        let tick_ms = age_ms.saturating_mul(2).div_ceil(3).max(1);
+        let tick = Duration::from_millis(tick_ms.min(u128::from(u64::MAX)) as u64);
+        let now = Instant::now();
+        while now.saturating_duration_since(self.last_gc) >= tick {
+            self.oldest = std::mem::take(&mut self.latest);
+            self.last_gc += tick;
+        }
+    }
+
+    fn get_sample(&mut self, key: &str) -> Option<AdaptiveTimeoutSample> {
+        self.gc_if_needed();
+        if let Some(sample) = self.latest.get(key).copied() {
+            return Some(sample);
+        }
+        if let Some(sample) = self.oldest.remove(key) {
+            self.latest.insert(key.to_string(), sample);
+            return Some(sample);
+        }
+        None
+    }
+
+    fn put(&mut self, key: String, value_ms: i64) -> AdaptiveTimeoutSample {
+        let sample = match self.get_sample(&key) {
+            None => AdaptiveTimeoutSample {
+                avg_ms: value_ms,
+                variance_ms: value_ms >> 1,
+            },
+            Some(mut sample) => {
+                sample.variance_ms += ((sample.avg_ms - value_ms).abs() - sample.variance_ms) >> 2;
+                sample.avg_ms += (value_ms - sample.avg_ms) >> 3;
+                sample
+            }
+        };
+        self.latest.insert(key, sample);
+        self.oldest.retain(|key, _| !self.latest.contains_key(key));
+        if self.config.max_size > 0 && self.latest.len() >= self.config.max_size {
+            self.oldest = std::mem::take(&mut self.latest);
+            self.last_gc = Instant::now();
+        }
+        sample
+    }
+
+    fn get(&mut self, key: &str, attempt: u32) -> Duration {
+        let jitter_max = self.config.jitter.as_millis().min(u128::from(u64::MAX)) as u64;
+        let jitter_ms = if jitter_max == 0 {
+            0
+        } else {
+            rand::random::<u64>() % jitter_max
+        };
+        if let Some(sample) = self.get_sample(key) {
+            let base = sample
+                .avg_ms
+                .saturating_add(sample.variance_ms.saturating_mul(2));
+            let backoff = base.saturating_mul(i64::from(attempt.max(1)));
+            let min_ms = self.config.min.as_millis().min(i64::MAX as u128) as i64;
+            let max_ms = self.config.max.as_millis().min(i64::MAX as u128) as i64;
+            let ms = backoff
+                .saturating_add(jitter_ms as i64)
+                .clamp(min_ms, max_ms.max(min_ms));
+            return Duration::from_millis(ms.max(0) as u64);
+        }
+
+        let fallback = if self.config.fallback.is_empty() {
+            Duration::from_millis(DEFAULT_TIMEOUT_MS)
+        } else {
+            let idx = attempt.saturating_sub(1) as usize;
+            self.config.fallback[idx.min(self.config.fallback.len() - 1)]
+        };
+        fallback.saturating_add(Duration::from_millis(jitter_ms))
+    }
+}
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -45,6 +176,10 @@ pub enum IoError {
 
 pub type IoResult<T> = Result<T, IoError>;
 
+fn bind_addr(host: &str, port: u16) -> Result<SocketAddr, std::net::AddrParseError> {
+    Ok(SocketAddr::new(host.parse()?, port))
+}
+
 // ── Public config / stats / types ─────────────────────────────────────────────
 
 /// IO layer configuration.
@@ -53,9 +188,15 @@ pub type IoResult<T> = Result<T, IoError>;
 pub struct IoConfig {
     pub max_window: usize,
     pub port: u16,
+    /// Optional half-open server-port range `[start, end)`.
+    pub port_range: Option<(u16, u16)>,
+    /// Whether binding may fall back to another/ephemeral port.
+    pub any_port: bool,
     pub host: String,
     pub firewalled: bool,
     pub ephemeral: bool,
+    /// Optional adaptive request timeout estimator.
+    pub adaptive_timeout: Option<AdaptiveTimeoutConfig>,
 }
 
 impl Default for IoConfig {
@@ -63,14 +204,27 @@ impl Default for IoConfig {
         Self {
             max_window: 80,
             port: 0,
+            port_range: None,
+            any_port: true,
             host: "0.0.0.0".to_string(),
             firewalled: true,
             ephemeral: true,
+            adaptive_timeout: None,
         }
     }
 }
 
 /// IO layer statistics.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct IoCommandStats {
+    /// Internal requests transmitted for this command.
+    pub tx: u64,
+    /// Matching responses received for this command.
+    pub rx: u64,
+}
+
+/// IO layer request statistics.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct IoStats {
@@ -79,6 +233,8 @@ pub struct IoStats {
     pub responses: u64,
     pub timeouts: u64,
     pub retries: u64,
+    /// Per-command counters for PING, PING_NAT, FIND_NODE and DOWN_HINT.
+    pub commands: [IoCommandStats; 4],
 }
 
 /// Wire-byte counters shared between the IO layer and consumers (e.g. progress
@@ -181,6 +337,12 @@ pub struct RequestParams {
     pub value: Option<Vec<u8>>,
     pub timeout_ms: Option<u64>,
     pub retries: Option<u32>,
+    /// Optional IPv4 packet TTL for this request and all of its retries.
+    /// `None` uses the socket/OS default, matching dht-rpc's `ttl: 0` path.
+    pub ttl: Option<u32>,
+    /// Send immediately even when the congestion window is full. Forced
+    /// requests also disable retries, matching dht-rpc's request force path.
+    pub force: bool,
 }
 
 /// A timeout event — emitted when a request exceeds all retries.
@@ -196,9 +358,10 @@ pub struct TimeoutEvent {
 
 // ── Private types ─────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct ReplyContext {
     pub(crate) socket_kind: SocketKind,
+    pub(crate) socket: UdxSocket,
 }
 
 /// Bundled parameters for `send_reply_internal` to stay under clippy's argument limit.
@@ -224,9 +387,11 @@ struct InflightEntry {
     socket_kind: SocketKind,
     sent: u32,
     retries: u32,
+    cycle_emitted: bool,
     deadline: Instant,
     timestamp: Instant,
-    timeout: Duration,
+    timeout: Option<Duration>,
+    ttl: Option<u32>,
 }
 
 struct PendingSend {
@@ -238,9 +403,9 @@ struct PendingSend {
 /// Congestion window — direct port of JS CongestionWindow class.
 pub struct CongestionWindow {
     i: usize,
-    total: i32,
-    window: [i32; 4],
-    max_window: i32,
+    total: usize,
+    window: [usize; 4],
+    max_window: usize,
 }
 
 impl CongestionWindow {
@@ -249,13 +414,13 @@ impl CongestionWindow {
             i: 0,
             total: 0,
             window: [0; 4],
-            max_window: max_window as i32,
+            max_window,
         }
     }
 
     /// Returns true if the window is full and no more sends should be attempted.
     pub fn is_full(&self) -> bool {
-        self.total >= 2 * self.max_window || self.window[self.i] >= self.max_window
+        self.total >= self.max_window.saturating_mul(2) || self.window[self.i] >= self.max_window
     }
 
     /// Decrement the current quarter (called on response received).
@@ -268,8 +433,8 @@ impl CongestionWindow {
 
     /// Increment the current quarter (called on send).
     pub fn send(&mut self) {
-        self.total += 1;
-        self.window[self.i] += 1;
+        self.total = self.total.saturating_add(1);
+        self.window[self.i] = self.window[self.i].saturating_add(1);
     }
 
     /// Advance to the next quarter, clearing the oldest.
@@ -290,13 +455,20 @@ impl CongestionWindow {
 // ── Io ────────────────────────────────────────────────────────────────────────
 
 pub struct Io {
+    runtime: Arc<RuntimeHandle>,
+    config: IoConfig,
     client_socket: UdxSocket,
     server_socket: UdxSocket,
-    client_rx: tokio::sync::mpsc::UnboundedReceiver<Datagram>,
-    server_rx: tokio::sync::mpsc::UnboundedReceiver<Datagram>,
+    client_rx: tokio::sync::mpsc::Receiver<Datagram>,
+    server_rx: tokio::sync::mpsc::Receiver<Datagram>,
+    client_rx_open: bool,
+    server_rx_open: bool,
+    bound_server_port: u16,
+    bound_client_port: u16,
     inflight: Vec<InflightEntry>,
     congestion: CongestionWindow,
     pending: VecDeque<PendingSend>,
+    cycle_events: Vec<u16>,
     tid: u16,
     secrets: Option<[[u8; 32]; 2]>,
     rotate_countdown: u32,
@@ -306,40 +478,48 @@ pub struct Io {
     pub wire: WireCounters,
     table: Arc<Mutex<RoutingTable>>,
     destroying: bool,
+    suspended: bool,
+    adaptive_timeout: Option<AdaptiveTimeout>,
 }
 
 impl Io {
+    pub(crate) fn inflight_len(&self) -> usize {
+        self.inflight.len()
+    }
+
     /// Create and bind the IO layer (two sockets).
     pub async fn bind(
         runtime: &UdxRuntime,
         table: Arc<Mutex<RoutingTable>>,
         config: IoConfig,
     ) -> IoResult<Self> {
-        let server_addr: SocketAddr = format!("{}:{}", config.host, config.port)
-            .parse()
-            .map_err(IoError::AddrParse)?;
-        let client_addr: SocketAddr = format!("{}:0", config.host)
-            .parse()
-            .map_err(IoError::AddrParse)?;
-
         let server_socket = runtime.create_socket().await?;
-        server_socket.bind(server_addr).await?;
-        let server_rx = server_socket.recv_start()?;
+        bind_server_socket(&server_socket, &config, None).await?;
+        let bound_server_port = server_socket.local_addr().await?.port();
+        let server_rx = server_socket.recv_start_bounded()?;
 
         let client_socket = runtime.create_socket().await?;
-        client_socket.bind(client_addr).await?;
-        let client_rx = client_socket.recv_start()?;
+        bind_client_socket(&client_socket, &config.host, None).await?;
+        let bound_client_port = client_socket.local_addr().await?.port();
+        let client_rx = client_socket.recv_start_bounded()?;
 
         let tid: u16 = rand::random();
 
         Ok(Io {
+            runtime: runtime.handle(),
+            config: config.clone(),
             client_socket,
             server_socket,
             client_rx,
             server_rx,
+            client_rx_open: true,
+            server_rx_open: true,
+            bound_server_port,
+            bound_client_port,
             inflight: Vec::new(),
             congestion: CongestionWindow::new(config.max_window),
             pending: VecDeque::new(),
+            cycle_events: Vec::new(),
             tid,
             secrets: None,
             rotate_countdown: 10,
@@ -349,6 +529,8 @@ impl Io {
             wire: WireCounters::default(),
             table,
             destroying: false,
+            suspended: false,
+            adaptive_timeout: config.adaptive_timeout.clone().map(AdaptiveTimeout::new),
         })
     }
 
@@ -359,6 +541,70 @@ impl Io {
 
     pub async fn server_local_addr(&self) -> IoResult<std::net::SocketAddr> {
         self.server_socket.local_addr().await.map_err(IoError::from)
+    }
+
+    /// Close DHT UDP sockets and cancel queued wire work while keeping the
+    /// routing table and higher-level protocol state intact.
+    pub(crate) async fn suspend(&mut self) -> IoResult<()> {
+        if self.suspended {
+            return Ok(());
+        }
+        self.suspended = true;
+
+        // Swap in fresh unbound handles before closing the old shared
+        // sockets. Every clone of the old UdxSocket observes the close, while
+        // resume has clean handles ready for a true rebind.
+        let runtime = UdxRuntime::shared(Arc::clone(&self.runtime));
+        let next_client = runtime.create_socket().await?;
+        let next_server = runtime.create_socket().await?;
+        let old_client = std::mem::replace(&mut self.client_socket, next_client);
+        let old_server = std::mem::replace(&mut self.server_socket, next_server);
+
+        let (client_tx, client_rx) = tokio::sync::mpsc::channel(1);
+        let (server_tx, server_rx) = tokio::sync::mpsc::channel(1);
+        drop(client_tx);
+        drop(server_tx);
+        self.client_rx = client_rx;
+        self.server_rx = server_rx;
+        self.client_rx_open = false;
+        self.server_rx_open = false;
+
+        self.inflight.clear();
+        self.pending.clear();
+        self.cycle_events.clear();
+        self.congestion.clear();
+
+        old_client.close().await?;
+        old_server.close().await?;
+        Ok(())
+    }
+
+    /// Rebind fresh UDP sockets after [`Self::suspend`].
+    pub(crate) async fn resume(&mut self) -> IoResult<()> {
+        if !self.suspended {
+            return Ok(());
+        }
+
+        bind_server_socket(
+            &self.server_socket,
+            &self.config,
+            Some(self.bound_server_port),
+        )
+        .await?;
+        self.bound_server_port = self.server_socket.local_addr().await?.port();
+        bind_client_socket(
+            &self.client_socket,
+            &self.config.host,
+            Some(self.bound_client_port),
+        )
+        .await?;
+        self.bound_client_port = self.client_socket.local_addr().await?.port();
+        self.server_rx = self.server_socket.recv_start_bounded()?;
+        self.client_rx = self.client_socket.recv_start_bounded()?;
+        self.server_rx_open = true;
+        self.client_rx_open = true;
+        self.suspended = false;
+        Ok(())
     }
 
     pub fn server_socket(&self) -> UdxSocket {
@@ -373,14 +619,45 @@ impl Io {
         }
     }
 
+    pub(crate) fn set_firewalled(&mut self, firewalled: bool) {
+        self.firewalled = firewalled;
+    }
+
+    pub(crate) fn is_firewalled(&self) -> bool {
+        self.firewalled
+    }
+
     /// Receive and decode the next message from either socket.
     /// Returns None only if both channels are closed.
     pub async fn recv(&mut self) -> Option<IoEvent> {
         loop {
-            let (datagram, socket_kind) = tokio::select! {
+            if !self.client_rx_open && !self.server_rx_open {
+                return None;
+            }
+
+            let received = tokio::select! {
                 biased;
-                msg = self.client_rx.recv() => (msg?, SocketKind::Client),
-                msg = self.server_rx.recv() => (msg?, SocketKind::Server),
+                msg = self.client_rx.recv(), if self.client_rx_open => {
+                    match msg {
+                        Some(datagram) => Some((datagram, SocketKind::Client)),
+                        None => {
+                            self.client_rx_open = false;
+                            None
+                        }
+                    }
+                },
+                msg = self.server_rx.recv(), if self.server_rx_open => {
+                    match msg {
+                        Some(datagram) => Some((datagram, SocketKind::Server)),
+                        None => {
+                            self.server_rx_open = false;
+                            None
+                        }
+                    }
+                },
+            };
+            let Some((datagram, socket_kind)) = received else {
+                continue;
             };
             self.wire
                 .bytes_received
@@ -434,6 +711,7 @@ impl Io {
     pub fn next_timeout_deadline(&self) -> Instant {
         self.inflight
             .iter()
+            .filter(|entry| entry.sent > 0)
             .map(|e| e.deadline)
             .min()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))
@@ -447,12 +725,30 @@ impl Io {
         let mut retry_indices: Vec<usize> = Vec::new();
 
         for (i, entry) in self.inflight.iter().enumerate() {
+            // dht-rpc starts the timeout in Request._sendNow(). Requests that
+            // are queued behind the congestion window have not been sent yet
+            // and therefore must not age or retry.
+            if entry.sent == 0 {
+                continue;
+            }
             if entry.deadline <= now {
                 if entry.sent > entry.retries {
                     timeout_indices.push(i);
                 } else {
                     retry_indices.push(i);
                 }
+            }
+        }
+
+        // dht-rpc exposes a one-shot `oncycle` callback on each request. A
+        // query uses it to stop waiting exclusively on a slow tail and open
+        // another concurrency slot. Record the first cycle before the retry
+        // is sent; callers drain these immediately after check_timeouts().
+        for &i in retry_indices.iter().chain(timeout_indices.iter()) {
+            let entry = &mut self.inflight[i];
+            if !entry.cycle_emitted {
+                entry.cycle_emitted = true;
+                self.cycle_events.push(entry.tid);
             }
         }
 
@@ -479,6 +775,25 @@ impl Io {
             });
         }
         events
+    }
+
+    pub(crate) fn take_cycle_events(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.cycle_events)
+    }
+
+    /// Cancel one inflight request without reporting a timeout/response.
+    /// Used when a query finishes early and destroys its request session,
+    /// matching dht-rpc's session cleanup semantics.
+    pub(crate) fn cancel_request(&mut self, tid: u16) -> bool {
+        self.pending.retain(|pending| pending.tid != tid);
+        self.cycle_events.retain(|cycle_tid| *cycle_tid != tid);
+        let Some(index) = self.inflight.iter().position(|entry| entry.tid == tid) else {
+            return false;
+        };
+        self.inflight.swap_remove(index);
+        self.congestion.recv();
+        self.stats.active = self.stats.active.saturating_sub(1);
+        true
     }
 
     /// Create an outgoing request.
@@ -529,11 +844,17 @@ impl Io {
 
         self.stats.active += 1;
         self.stats.total += 1;
+        if params.internal {
+            if let Some(stats) = self.stats.commands.get_mut(params.command as usize) {
+                stats.tx += 1;
+            }
+        }
 
         let now = Instant::now();
         let to_str = format!("{}:{}", params.to.host, params.to.port);
 
-        let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
+        let timeout = params.timeout_ms.map(Duration::from_millis);
+        let initial_timeout = timeout.unwrap_or(Duration::from_millis(DEFAULT_TIMEOUT_MS));
         let entry = InflightEntry {
             tid,
             to: params.to,
@@ -544,10 +865,16 @@ impl Io {
             buffer,
             socket_kind,
             sent: 0,
-            retries: params.retries.unwrap_or(DEFAULT_RETRIES),
-            deadline: now + timeout,
+            retries: if params.force {
+                0
+            } else {
+                params.retries.unwrap_or(DEFAULT_RETRIES)
+            },
+            cycle_emitted: false,
+            deadline: now + initial_timeout,
             timestamp: now,
             timeout,
+            ttl: params.ttl.filter(|ttl| *ttl > 0),
         };
 
         self.inflight.push(entry);
@@ -563,7 +890,7 @@ impl Io {
             "create_request: new inflight"
         );
 
-        if cong_full {
+        if cong_full && !params.force {
             self.pending.push_back(PendingSend { tid });
         } else {
             let idx = self.inflight.len() - 1;
@@ -621,17 +948,35 @@ impl Io {
         };
 
         let buffer_len = buffer.len() as u64;
-        if let Err(e) = socket.send_to(&buffer, addr) {
+        let send_result = match params.ttl.filter(|ttl| *ttl > 0) {
+            Some(ttl) => socket.send_to_with_ttl(&buffer, addr, ttl),
+            None => socket.send_to(&buffer, addr),
+        };
+        if let Err(e) = send_result {
             tracing::warn!(err = %e, "send_request_via_socket: send_to failed");
             return None;
         }
-        self.wire.bytes_sent.fetch_add(buffer_len, Ordering::Relaxed);
+        self.wire
+            .bytes_sent
+            .fetch_add(buffer_len, Ordering::Relaxed);
 
         self.stats.active += 1;
         self.stats.total += 1;
+        if params.internal {
+            if let Some(stats) = self.stats.commands.get_mut(params.command as usize) {
+                stats.tx += 1;
+            }
+        }
 
         let now = Instant::now();
-        let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
+        let timeout = params.timeout_ms.map(Duration::from_millis);
+        let key = format!("{}:{}", params.to.host, params.to.port);
+        let deadline_timeout = timeout.unwrap_or_else(|| {
+            self.adaptive_timeout
+                .as_mut()
+                .map(|adaptive| adaptive.get(&key, 1))
+                .unwrap_or(Duration::from_millis(DEFAULT_TIMEOUT_MS))
+        });
 
         self.inflight.push(InflightEntry {
             tid,
@@ -644,9 +989,11 @@ impl Io {
             socket_kind: SocketKind::Client,
             sent: 1,
             retries: 0,
-            deadline: now + timeout,
+            cycle_emitted: false,
+            deadline: now + deadline_timeout,
             timestamp: now,
             timeout,
+            ttl: params.ttl.filter(|ttl| *ttl > 0),
         });
 
         Some(tid)
@@ -675,7 +1022,7 @@ impl Io {
             &req.from,
             ReplyInternalParams {
                 socket_kind,
-                socket_override: None,
+                socket_override: Some(req.reply_ctx.socket.clone()),
                 tid: req.tid,
                 target: req.target,
                 error,
@@ -700,11 +1047,14 @@ impl Io {
         include_closer_nodes: bool,
         socket_override: Option<&UdxSocket>,
     ) {
+        let socket = socket_override
+            .cloned()
+            .unwrap_or_else(|| ctx.socket.clone());
         self.send_reply_internal(
             to,
             ReplyInternalParams {
                 socket_kind: ctx.socket_kind,
-                socket_override: socket_override.cloned(),
+                socket_override: Some(socket),
                 tid,
                 target,
                 error,
@@ -839,7 +1189,9 @@ impl Io {
             tracing::warn!(err = %e, "relay: send_to failed");
             return false;
         }
-        self.wire.bytes_sent.fetch_add(buffer_len, Ordering::Relaxed);
+        self.wire
+            .bytes_sent
+            .fetch_add(buffer_len, Ordering::Relaxed);
 
         true
     }
@@ -876,6 +1228,27 @@ impl Io {
         include_token: bool,
         include_closer_nodes: bool,
     ) -> bool {
+        self.reply_to_with_metadata_on_socket(
+            tid,
+            target,
+            to,
+            value,
+            include_token,
+            include_closer_nodes,
+            None,
+        )
+    }
+
+    pub(crate) fn reply_to_with_metadata_on_socket(
+        &mut self,
+        tid: u16,
+        target: Option<NodeId>,
+        to: &Ipv4Peer,
+        value: Option<Vec<u8>>,
+        include_token: bool,
+        include_closer_nodes: bool,
+        socket: Option<&UdxSocket>,
+    ) -> bool {
         if self.destroying {
             return false;
         }
@@ -890,7 +1263,7 @@ impl Io {
             to,
             ReplyInternalParams {
                 socket_kind,
-                socket_override: None,
+                socket_override: socket.cloned(),
                 tid,
                 target,
                 error: 0,
@@ -927,11 +1300,7 @@ impl Io {
     }
 
     /// Encode and send a response message.
-    fn send_reply_internal(
-        &mut self,
-        to: &Ipv4Peer,
-        params: ReplyInternalParams,
-    ) {
+    fn send_reply_internal(&mut self, to: &Ipv4Peer, params: ReplyInternalParams) {
         let include_id = !self.ephemeral
             && match params.socket_override.as_ref() {
                 Some(socket) => socket.is_same_socket(&self.server_socket),
@@ -1015,12 +1384,27 @@ impl Io {
 
     /// Actually send the inflight entry at index `idx`.
     fn send_inflight_at(&mut self, idx: usize) {
-        let (buffer, addr, socket_kind) = {
+        let (buffer, addr, socket_kind, key, sent, explicit_timeout, ttl) = {
             let entry = &mut self.inflight[idx];
             entry.sent += 1;
-            entry.deadline = Instant::now() + entry.timeout;
-            (entry.buffer.clone(), entry.addr, entry.socket_kind)
+            (
+                entry.buffer.clone(),
+                entry.addr,
+                entry.socket_kind,
+                format!("{}:{}", entry.to.host, entry.to.port),
+                entry.sent,
+                entry.timeout,
+                entry.ttl,
+            )
         };
+
+        let timeout = explicit_timeout.unwrap_or_else(|| {
+            self.adaptive_timeout
+                .as_mut()
+                .map(|adaptive| adaptive.get(&key, sent))
+                .unwrap_or(Duration::from_millis(DEFAULT_TIMEOUT_MS))
+        });
+        self.inflight[idx].deadline = Instant::now() + timeout;
 
         self.congestion.send();
 
@@ -1030,10 +1414,16 @@ impl Io {
         };
 
         let buffer_len = buffer.len() as u64;
-        if let Err(e) = socket.send_to(&buffer, addr) {
+        let send_result = match ttl {
+            Some(ttl) => socket.send_to_with_ttl(&buffer, addr, ttl),
+            None => socket.send_to(&buffer, addr),
+        };
+        if let Err(e) = send_result {
             tracing::warn!(err = %e, "send_inflight_at: send_to failed");
         } else {
-            self.wire.bytes_sent.fetch_add(buffer_len, Ordering::Relaxed);
+            self.wire
+                .bytes_sent
+                .fetch_add(buffer_len, Ordering::Relaxed);
         }
     }
 
@@ -1066,9 +1456,18 @@ impl Io {
                 None
             }
             Ok(messages::Message::Request(req)) => {
+                if req.internal {
+                    if let Some(stats) = self.stats.commands.get_mut(req.command as usize) {
+                        stats.rx += 1;
+                    }
+                }
+
                 // Validate token if present.
                 if req.token.is_some() {
-                    let token_val = req.token.as_ref().map(|t| self.validate_token(&from.host, t));
+                    let token_val = req
+                        .token
+                        .as_ref()
+                        .map(|t| self.validate_token(&from.host, t));
                     if token_val == Some(false) {
                         let tid = req.tid;
                         let target = req.target;
@@ -1093,13 +1492,13 @@ impl Io {
                 // Validate incoming ID.
                 let validated_id = req.id.and_then(|id| {
                     let expected = peer::peer_id(&from.host, from.port);
-                    if expected == id {
-                        Some(expected)
-                    } else {
-                        None
-                    }
+                    if expected == id { Some(expected) } else { None }
                 });
 
+                let socket = match socket_kind {
+                    SocketKind::Client => self.client_socket.clone(),
+                    SocketKind::Server => self.server_socket.clone(),
+                };
                 Some(IoEvent::IncomingRequest(IncomingRequest {
                     tid: req.tid,
                     from: from.clone(),
@@ -1110,7 +1509,10 @@ impl Io {
                     command: req.command,
                     target: req.target,
                     value: req.value,
-                    reply_ctx: ReplyContext { socket_kind },
+                    reply_ctx: ReplyContext {
+                        socket_kind,
+                        socket,
+                    },
                 }))
             }
 
@@ -1131,6 +1533,14 @@ impl Io {
 
                 let rtt = entry.timestamp.elapsed();
 
+                if entry.sent <= 2 {
+                    if let Some(adaptive) = self.adaptive_timeout.as_mut() {
+                        let key = format!("{}:{}", entry.to.host, entry.to.port);
+                        let rtt_ms = rtt.as_millis().min(i64::MAX as u128) as i64;
+                        adaptive.put(key, rtt_ms);
+                    }
+                }
+
                 self.congestion.recv();
                 self.stats.active = self.stats.active.saturating_sub(1);
                 self.stats.responses += 1;
@@ -1138,11 +1548,7 @@ impl Io {
                 // Validate incoming ID.
                 let validated_id = res.id.and_then(|id| {
                     let expected = peer::peer_id(&from.host, from.port);
-                    if expected == id {
-                        Some(expected)
-                    } else {
-                        None
-                    }
+                    if expected == id { Some(expected) } else { None }
                 });
 
                 let request = ResolvedRequest {
@@ -1166,9 +1572,68 @@ impl Io {
                     request,
                 })
             }
-
         }
     }
+}
+
+async fn bind_server_socket(
+    socket: &UdxSocket,
+    config: &IoConfig,
+    previous_port: Option<u16>,
+) -> IoResult<()> {
+    let mut candidates = Vec::new();
+    if let Some(port) = previous_port.filter(|port| *port != 0) {
+        candidates.push(port);
+    }
+
+    if let Some((start, end)) = config.port_range {
+        for port in start..end {
+            if !candidates.contains(&port) {
+                candidates.push(port);
+            }
+        }
+    } else if config.port != 0 {
+        let end = config.port.saturating_add(5);
+        for port in config.port..end {
+            if !candidates.contains(&port) {
+                candidates.push(port);
+            }
+        }
+    }
+
+    let mut last_error = None;
+    for port in candidates {
+        match socket.bind(bind_addr(&config.host, port)?).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if !config.any_port {
+                    return Err(err.into());
+                }
+                last_error = Some(err);
+            }
+        }
+    }
+
+    match socket.bind(bind_addr(&config.host, 0)?).await {
+        Ok(()) => Ok(()),
+        Err(err) => Err(last_error.unwrap_or(err).into()),
+    }
+}
+
+async fn bind_client_socket(
+    socket: &UdxSocket,
+    host: &str,
+    previous_port: Option<u16>,
+) -> IoResult<()> {
+    if let Some(port) = previous_port.filter(|port| *port != 0) {
+        if socket.bind(bind_addr(host, port)?).await.is_ok() {
+            return Ok(());
+        }
+    }
+    socket
+        .bind(bind_addr(host, 0)?)
+        .await
+        .map_err(IoError::from)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1176,6 +1641,72 @@ impl Io {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_address_supports_ipv6_hosts() {
+        assert_eq!(
+            bind_addr("::1", 4242).expect("IPv6 loopback should parse"),
+            "[::1]:4242".parse().unwrap()
+        );
+        assert_eq!(
+            bind_addr("::", 0).expect("IPv6 wildcard should parse"),
+            "[::]:0".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn adaptive_timeout_matches_reference_estimator_and_fallback() {
+        let config = AdaptiveTimeoutConfig {
+            jitter: Duration::ZERO,
+            ..AdaptiveTimeoutConfig::default()
+        };
+        let mut timeout = AdaptiveTimeout::new(config);
+        let peer = "203.0.113.10:49737";
+
+        assert_eq!(timeout.get(peer, 1), Duration::from_millis(250));
+        assert_eq!(timeout.get(peer, 2), Duration::from_millis(500));
+        assert_eq!(timeout.get(peer, 9), Duration::from_millis(4_000));
+
+        let first = timeout.put(peer.to_string(), 1_000);
+        assert_eq!(
+            first,
+            AdaptiveTimeoutSample {
+                avg_ms: 1_000,
+                variance_ms: 500,
+            }
+        );
+        assert_eq!(timeout.get(peer, 1), Duration::from_millis(2_000));
+
+        let second = timeout.put(peer.to_string(), 1_200);
+        assert_eq!(
+            second,
+            AdaptiveTimeoutSample {
+                avg_ms: 1_025,
+                variance_ms: 425,
+            }
+        );
+        assert_eq!(timeout.get(peer, 1), Duration::from_millis(1_875));
+        assert_eq!(timeout.get(peer, 2), Duration::from_millis(3_750));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adaptive_timeout_cache_expires_like_xache_generations() {
+        let config = AdaptiveTimeoutConfig {
+            max_age: Duration::from_millis(900),
+            jitter: Duration::ZERO,
+            ..AdaptiveTimeoutConfig::default()
+        };
+        let mut timeout = AdaptiveTimeout::new(config);
+        let peer = "198.51.100.20:49737";
+
+        timeout.put(peer.to_string(), 1_000);
+        assert_eq!(timeout.get(peer, 1), Duration::from_millis(2_000));
+
+        // xache rotates at 2/3 maxAge. Two untouched generations are enough
+        // to discard the entry.
+        tokio::time::advance(Duration::from_millis(1_200)).await;
+        assert_eq!(timeout.get(peer, 1), Duration::from_millis(250));
+    }
 
     // ── CongestionWindow tests ────────────────────────────────────────────────
 
@@ -1250,6 +1781,13 @@ mod tests {
         cw.clear();
         assert_eq!(cw.total, 0);
         assert!(!cw.is_full());
+    }
+
+    #[test]
+    fn congestion_window_large_public_limit_does_not_wrap_signed() {
+        let cw = CongestionWindow::new(i32::MAX as usize + 1);
+        assert!(!cw.is_full());
+        assert_eq!(cw.max_window, i32::MAX as usize + 1);
     }
 
     // ── TID wrap test ─────────────────────────────────────────────────────────
@@ -1335,5 +1873,4 @@ mod tests {
 
         assert!(!validate_wrong(&token));
     }
-
 }

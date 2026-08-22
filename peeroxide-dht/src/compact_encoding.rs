@@ -29,12 +29,20 @@ pub enum EncodingError {
     #[error("invalid IP family: {0}")]
     /// The encoded IP family tag was not recognized
     InvalidIpFamily(#[doc = "The invalid family tag value"] u8),
+    #[error("invalid DHT message type: 0x{0:02x}")]
+    /// The DHT packet type/version byte was not one of the protocol's exact
+    /// request or response identifiers.
+    InvalidMessageType(#[doc = "The invalid packet type/version byte"] u8),
     #[error("invalid IPv4 address: {0}")]
     /// The provided IPv4 address was invalid
     InvalidIpv4(#[doc = "The invalid IPv4 address string"] String),
     #[error("invalid IPv6 address: {0}")]
     /// The provided IPv6 address was invalid
     InvalidIpv6(#[doc = "The invalid IPv6 address string"] String),
+    #[error("missing required buffer: {0}")]
+    /// A compact-encoding buffer field that is required by the surrounding
+    /// protocol decoded as null.
+    MissingRequiredBuffer(#[doc = "The required field name"] &'static str),
 }
 
 /// Result type used by compact encoding operations
@@ -77,11 +85,11 @@ impl State {
         }
     }
 
-    fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.end.saturating_sub(self.start)
     }
 
-    fn check_remaining(&self, n: usize) -> Result<()> {
+    pub(crate) fn check_remaining(&self, n: usize) -> Result<()> {
         if self.remaining() < n {
             return Err(EncodingError::OutOfBounds {
                 need: n,
@@ -495,7 +503,11 @@ pub fn encode_buffer(state: &mut State, buf: Option<&[u8]>) {
 
 /// Decodes an optional buffer from the state buffer
 pub fn decode_buffer(state: &mut State) -> Result<Option<Vec<u8>>> {
-    let len = decode_uint(state)? as usize;
+    let raw_len = decode_uint(state)?;
+    let len = usize::try_from(raw_len).map_err(|_| EncodingError::OutOfBounds {
+        need: usize::MAX,
+        have: state.end.saturating_sub(state.start),
+    })?;
     if len == 0 {
         return Ok(None);
     }
@@ -522,7 +534,11 @@ pub fn encode_string(state: &mut State, s: &str) {
 
 /// Decodes a string value from the state buffer
 pub fn decode_string(state: &mut State) -> Result<String> {
-    let len = decode_uint(state)? as usize;
+    let raw_len = decode_uint(state)?;
+    let len = usize::try_from(raw_len).map_err(|_| EncodingError::OutOfBounds {
+        need: usize::MAX,
+        have: state.end.saturating_sub(state.start),
+    })?;
     state.check_remaining(len)?;
     let val = String::from_utf8_lossy(&state.buffer[state.start..state.start + len]).into_owned();
     state.start += len;
@@ -731,6 +747,16 @@ pub fn decode_ipv6_address(state: &mut State) -> Result<(String, u16)> {
 
 const MAX_ARRAY_LENGTH: usize = 0x100000;
 
+fn decode_array_length(state: &mut State) -> Result<usize> {
+    let raw_len = decode_uint(state)?;
+    if raw_len > MAX_ARRAY_LENGTH as u64 {
+        return Err(EncodingError::ArrayTooLarge(
+            usize::try_from(raw_len).unwrap_or(usize::MAX),
+        ));
+    }
+    Ok(raw_len as usize)
+}
+
 /// Pre-encodes a uint array, advancing the state cursor
 pub fn preencode_uint_array(state: &mut State, arr: &[u64]) {
     preencode_uint(state, arr.len() as u64);
@@ -749,10 +775,10 @@ pub fn encode_uint_array(state: &mut State, arr: &[u64]) {
 
 /// Decodes a uint array from the state buffer
 pub fn decode_uint_array(state: &mut State) -> Result<Vec<u64>> {
-    let len = decode_uint(state)? as usize;
-    if len > MAX_ARRAY_LENGTH {
-        return Err(EncodingError::ArrayTooLarge(len));
-    }
+    let len = decode_array_length(state)?;
+    // Every encoded uint consumes at least one byte. Reject impossible counts
+    // before reserving attacker-controlled capacity.
+    state.check_remaining(len)?;
     let mut arr = Vec::with_capacity(len);
     for _ in 0..len {
         arr.push(decode_uint(state)?);
@@ -778,10 +804,9 @@ pub fn encode_buffer_array(state: &mut State, arr: &[Option<&[u8]>]) {
 
 /// Decodes a buffer array from the state buffer
 pub fn decode_buffer_array(state: &mut State) -> Result<Vec<Option<Vec<u8>>>> {
-    let len = decode_uint(state)? as usize;
-    if len > MAX_ARRAY_LENGTH {
-        return Err(EncodingError::ArrayTooLarge(len));
-    }
+    let len = decode_array_length(state)?;
+    // Every buffer has at least a one-byte length prefix.
+    state.check_remaining(len)?;
     let mut arr = Vec::with_capacity(len);
     for _ in 0..len {
         arr.push(decode_buffer(state)?);
@@ -807,10 +832,9 @@ pub fn encode_string_array(state: &mut State, arr: &[&str]) {
 
 /// Decodes a string array from the state buffer
 pub fn decode_string_array(state: &mut State) -> Result<Vec<String>> {
-    let len = decode_uint(state)? as usize;
-    if len > MAX_ARRAY_LENGTH {
-        return Err(EncodingError::ArrayTooLarge(len));
-    }
+    let len = decode_array_length(state)?;
+    // Every string has at least a one-byte length prefix.
+    state.check_remaining(len)?;
     let mut arr = Vec::with_capacity(len);
     for _ in 0..len {
         arr.push(decode_string(state)?);

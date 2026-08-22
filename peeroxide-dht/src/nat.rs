@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
-use crate::hyperdht_messages::{FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN};
+use crate::hyperdht_messages::{
+    FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
+};
 use crate::messages::Ipv4Peer;
 use crate::rpc::DhtHandle;
 use libudx::{Datagram, UdxSocket};
@@ -83,6 +85,15 @@ impl Nat {
         self.update_addresses();
     }
 
+    pub(crate) fn mark_open(&mut self, external: Option<Ipv4Peer>) {
+        self.firewalled = false;
+        self.firewall = FIREWALL_OPEN;
+        if let Some(external) = external {
+            self.addresses = Some(vec![external]);
+        }
+        self.settle_analysis();
+    }
+
     pub fn add(&mut self, addr: &Ipv4Peer, from: &Ipv4Peer) {
         let from_ref = format!("{}:{}", from.host, from.port);
 
@@ -151,9 +162,11 @@ impl Nat {
     /// DHT pings out the supplied puncher socket. Mirrors Node's
     /// `lib/nat.js:25-79 autoSample()`.
     ///
-    /// Walks `dht.recent_nodes(max_samples + 5)`, fires up to 4 concurrent
+    /// Walks recent DHT nodes, fires up to `max_samples` concurrent
     /// `dht.ping_via_socket` calls, and feeds each pong's `(to, from)`
-    /// into [`Self::add`]. Returns the number of NEW samples added.
+    /// into [`Self::add`]. If too few replies arrive, makes the same one
+    /// retry pass as Node, selecting only nodes not visited by the first
+    /// pass. Returns the number of NEW samples added.
     ///
     /// Short-circuits with `0` if the NAT is already settled. Each ping
     /// is bound by a ~2s wall-clock timeout (Node-default); on failure
@@ -166,13 +179,40 @@ impl Nat {
         dht_reply_rx: mpsc::UnboundedReceiver<Datagram>,
         max_samples: usize,
     ) -> usize {
+        self.auto_sample_inner(
+            dht,
+            socket,
+            DhtReplyRx::Unbounded(dht_reply_rx),
+            max_samples,
+        )
+        .await
+    }
+
+    pub(crate) async fn auto_sample_bounded(
+        &mut self,
+        dht: &DhtHandle,
+        socket: UdxSocket,
+        dht_reply_rx: mpsc::Receiver<Datagram>,
+        max_samples: usize,
+    ) -> usize {
+        self.auto_sample_inner(dht, socket, DhtReplyRx::Bounded(dht_reply_rx), max_samples)
+            .await
+    }
+
+    async fn auto_sample_inner(
+        &mut self,
+        dht: &DhtHandle,
+        socket: UdxSocket,
+        dht_reply_rx: DhtReplyRx,
+        max_samples: usize,
+    ) -> usize {
         if self.firewall != FIREWALL_UNKNOWN {
             drop(dht_reply_rx);
             self.settle_analysis();
             return 0;
         }
 
-        let candidates = dht.recent_nodes(max_samples + 5);
+        let candidates = dht.recent_nodes(usize::MAX);
         if candidates.is_empty() {
             drop(dht_reply_rx);
             // Node's Nat.autoSample() resolves `analyzing` once its retry
@@ -185,55 +225,76 @@ impl Nat {
 
         let forwarder = spawn_dht_reply_forwarder(dht.clone(), dht_reply_rx);
 
-        let mut joinset: tokio::task::JoinSet<Result<crate::rpc::PingResponse, crate::rpc::DhtError>> =
-            tokio::task::JoinSet::new();
-        for node in candidates.into_iter().take(max_samples) {
-            let dht_clone = dht.clone();
-            let socket_clone = socket.clone();
-            joinset.spawn(async move {
-                tokio::time::timeout(
-                    Duration::from_millis(2000),
-                    dht_clone.ping_via_socket(node, socket_clone),
-                )
-                .await
-                .map_err(|_| crate::rpc::DhtError::ChannelClosed)?
-            });
-        }
-
         let mut added = 0usize;
         let before = self.sampled;
-        while let Some(joined) = joinset.join_next().await {
-            match joined {
-                Ok(Ok(resp)) => {
-                    let Some(to) = resp.to.as_ref() else {
-                        tracing::warn!(from = %format!("{}:{}", resp.from.host, resp.from.port), "auto_sample: ping reply missing reflexive `to`; skipping");
-                        continue;
-                    };
-                    self.add(to, &resp.from);
-                    if self.sampled > before + added as u32 {
-                        added = (self.sampled - before) as usize;
-                    }
-                    if self.firewall != FIREWALL_UNKNOWN {
-                        break;
-                    }
+        for pass in 0..2 {
+            if self.firewall != FIREWALL_UNKNOWN || self.sampled as usize >= max_samples {
+                break;
+            }
+
+            let mut joinset: tokio::task::JoinSet<
+                Result<crate::rpc::PingResponse, crate::rpc::DhtError>,
+            > = tokio::task::JoinSet::new();
+            let remaining = max_samples.saturating_sub(self.sampled as usize);
+            let mut pending = 0usize;
+            for node in &candidates {
+                if pending >= remaining {
+                    break;
                 }
-                Ok(Err(e)) => {
-                    tracing::warn!(err = ?e, "auto_sample: ping_via_socket failed");
+                if !self.mark_visited(&node.host, node.port) {
+                    continue;
                 }
-                Err(e) => {
-                    tracing::warn!(err = %e, "auto_sample: join error");
+                pending += 1;
+                let dht_clone = dht.clone();
+                let socket_clone = socket.clone();
+                let node = node.clone();
+                joinset.spawn(async move {
+                    tokio::time::timeout(
+                        Duration::from_millis(2000),
+                        dht_clone.ping_via_socket(node, socket_clone),
+                    )
+                    .await
+                    .map_err(|_| crate::rpc::DhtError::ChannelClosed)?
+                });
+            }
+
+            // Node makes exactly one retry pass. If this pass found no new
+            // candidates, there cannot be anything for the next one either.
+            if pending == 0 {
+                break;
+            }
+
+            while let Some(joined) = joinset.join_next().await {
+                match joined {
+                    Ok(Ok(resp)) => {
+                        let Some(to) = resp.to.as_ref() else {
+                            tracing::warn!(from = %format!("{}:{}", resp.from.host, resp.from.port), "auto_sample: ping reply missing reflexive `to`; skipping");
+                            continue;
+                        };
+                        self.add(to, &resp.from);
+                        if self.sampled > before + added as u32 {
+                            added = (self.sampled - before) as usize;
+                        }
+                        if self.firewall != FIREWALL_UNKNOWN {
+                            break;
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(pass, err = ?e, "auto_sample: ping_via_socket failed");
+                    }
+                    Err(e) => {
+                        tracing::warn!(pass, err = %e, "auto_sample: join error");
+                    }
                 }
             }
-        }
 
-        joinset.abort_all();
+            joinset.abort_all();
+        }
         forwarder.abort();
 
-        // The JS sampler makes one retry pass and then resolves its
-        // `analyzing` promise even when fewer than `_minSamples` replies
-        // arrived. This implementation has a bounded candidate/timeout
-        // pass instead; reaching the end is the equivalent exhaustion
-        // point. The firewall may intentionally remain UNKNOWN.
+        // Node resolves its `analyzing` promise after the second pass even
+        // when fewer than `_minSamples` replies arrived. The firewall may
+        // intentionally remain UNKNOWN.
         self.settle_analysis();
         added
     }
@@ -319,15 +380,26 @@ impl Nat {
 /// Bridge raw `dht_reply_rx` datagrams from the puncher socket into the
 /// `DhtNode` actor via [`DhtHandle::forward_inbound_reply_bytes`]. Spawned
 /// for the duration of one [`Nat::auto_sample`] run; aborted on return.
-fn spawn_dht_reply_forwarder(
-    dht: DhtHandle,
-    mut rx: mpsc::UnboundedReceiver<Datagram>,
-) -> tokio::task::JoinHandle<()> {
+fn spawn_dht_reply_forwarder(dht: DhtHandle, mut rx: DhtReplyRx) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(dgram) = rx.recv().await {
             dht.forward_inbound_reply_bytes(dgram.addr, dgram.data);
         }
     })
+}
+
+enum DhtReplyRx {
+    Bounded(mpsc::Receiver<Datagram>),
+    Unbounded(mpsc::UnboundedReceiver<Datagram>),
+}
+
+impl DhtReplyRx {
+    async fn recv(&mut self) -> Option<Datagram> {
+        match self {
+            Self::Bounded(rx) => rx.recv().await,
+            Self::Unbounded(rx) => rx.recv().await,
+        }
+    }
 }
 
 fn add_sample(samples: &mut Vec<Sample>, host: &str, port: u16) {
@@ -433,7 +505,8 @@ mod tests {
         let mut nat = Nat::new(true);
         let from = peer("10.0.0.1", 1);
         nat.add(&peer("1.2.3.4", 5000), &from);
-        nat.add(&peer("1.2.3.4", 5000), &from);         assert_eq!(nat.sampled, 1);
+        nat.add(&peer("1.2.3.4", 5000), &from);
+        assert_eq!(nat.sampled, 1);
     }
 
     #[test]
@@ -650,7 +723,9 @@ mod tests {
                 firewalled: false,
                 ..crate::rpc::DhtConfig::default()
             };
-            let (task, handle) = crate::rpc::spawn(&runtime, cfg).await.expect("spawn target");
+            let (task, handle) = crate::rpc::spawn(&runtime, cfg)
+                .await
+                .expect("spawn target");
             target_tasks.push(task);
             target_handles.push(handle);
         }
@@ -675,7 +750,10 @@ mod tests {
         // Acquire a puncher socket exactly as production code does, wiring
         // its DHT-reply lane through to `auto_sample`.
         let pool = SocketPool::new("127.0.0.1".to_string());
-        let mut socket_ref = pool.acquire(&runtime).await.expect("acquire puncher socket");
+        let mut socket_ref = pool
+            .acquire(&runtime)
+            .await
+            .expect("acquire puncher socket");
         let socket = socket_ref.socket.clone();
         let dht_reply_rx = socket_ref
             .take_dht_reply_rx()
@@ -709,6 +787,108 @@ mod tests {
 
         let _ = primary.destroy().await;
         for handle in &target_handles {
+            let _ = handle.destroy().await;
+        }
+    }
+
+    /// Node's sampler makes one second pass after an unsuccessful first
+    /// batch, and does not revisit nodes selected by the first pass. Keep
+    /// four silent recent nodes ahead of three live nodes to ensure the
+    /// retry is what supplies the samples.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_sample_retries_with_unvisited_nodes() {
+        use crate::routing_table::Node;
+        use crate::socket_pool::SocketPool;
+
+        let runtime = libudx::UdxRuntime::new().expect("runtime");
+        let primary_cfg = crate::rpc::DhtConfig {
+            bootstrap: vec![],
+            host: "127.0.0.1".to_string(),
+            ephemeral: Some(true),
+            firewalled: true,
+            ..crate::rpc::DhtConfig::default()
+        };
+        let (_primary_task, primary) = crate::rpc::spawn(&runtime, primary_cfg)
+            .await
+            .expect("spawn primary");
+
+        let mut live_tasks = Vec::new();
+        let mut live_handles = Vec::new();
+        for _ in 0..3 {
+            let cfg = crate::rpc::DhtConfig {
+                bootstrap: vec![],
+                host: "127.0.0.1".to_string(),
+                ephemeral: Some(true),
+                firewalled: false,
+                ..crate::rpc::DhtConfig::default()
+            };
+            let (task, handle) = crate::rpc::spawn(&runtime, cfg)
+                .await
+                .expect("spawn target");
+            live_tasks.push(task);
+            live_handles.push(handle);
+        }
+
+        // Bound ordinary UDP sockets consume the ports but never answer DHT
+        // requests, making deterministic first-pass timeout targets.
+        let mut silent_sockets = Vec::new();
+        for i in 0..4u64 {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind silent socket");
+            let port = socket.local_addr().expect("silent local addr").port();
+            silent_sockets.push(socket);
+            primary.insert_node_for_test(Node {
+                id: rand::random(),
+                host: "127.0.0.1".to_string(),
+                port,
+                token: None,
+                added_tick: 0,
+                seen_tick: 100 - i,
+                pinged_tick: 0,
+                down_hints: 0,
+            });
+        }
+
+        for (i, handle) in live_handles.iter().enumerate() {
+            let port = handle.local_port().await.expect("target local_port");
+            primary.insert_node_for_test(Node {
+                id: rand::random(),
+                host: "127.0.0.1".to_string(),
+                port,
+                token: None,
+                added_tick: 0,
+                seen_tick: 10 - i as u64,
+                pinged_tick: 0,
+                down_hints: 0,
+            });
+        }
+
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        let mut socket_ref = pool
+            .acquire(&runtime)
+            .await
+            .expect("acquire puncher socket");
+        let socket = socket_ref.socket.clone();
+        let dht_reply_rx = socket_ref
+            .take_dht_reply_rx()
+            .expect("dht_reply_rx available");
+
+        let mut nat = Nat::new(true);
+        let added = tokio::time::timeout(
+            Duration::from_secs(8),
+            nat.auto_sample(&primary, socket, dht_reply_rx, NAT_MIN_SAMPLES as usize),
+        )
+        .await
+        .expect("auto_sample retry timed out");
+
+        assert_eq!(
+            added, 3,
+            "second pass should collect all three live samples"
+        );
+        assert_eq!(nat.firewall, FIREWALL_CONSISTENT);
+
+        drop(silent_sockets);
+        let _ = primary.destroy().await;
+        for handle in &live_handles {
             let _ = handle.destroy().await;
         }
     }

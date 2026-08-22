@@ -19,14 +19,14 @@ function encodeOpen(localId, protocol, id, handshake) {
   c.uint.preencode(state, 1);
   c.uint.preencode(state, localId);
   c.string.preencode(state, protocol);
-  c.buffer.preencode(state, id);
+  c.optionalBuffer.preencode(state, id);
   if (handshake) state.end += handshake.byteLength;
   state.buffer = Buffer.allocUnsafe(state.end);
   c.uint.encode(state, 0);
   c.uint.encode(state, 1);
   c.uint.encode(state, localId);
   c.string.encode(state, protocol);
-  c.buffer.encode(state, id);
+  c.optionalBuffer.encode(state, id);
   if (handshake) handshake.copy(state.buffer, state.start);
   return state.buffer;
 }

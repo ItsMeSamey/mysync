@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-const EXPECTED_HYPERDHT_VERSION: &str = "6.33.0";
+const EXPECTED_HYPERDHT_VERSION: &str = "6.33.2";
 
 #[test]
 fn node_interop_harness_pins_hyperdht_6_33() {

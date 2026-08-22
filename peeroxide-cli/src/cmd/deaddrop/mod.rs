@@ -7,16 +7,16 @@ use libudx::UdxRuntime;
 use peeroxide::KeyPair;
 use peeroxide_dht::hyperdht::{self, HyperDhtHandle, MutablePutResult};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::signal;
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::config::ResolvedConfig;
 use super::{build_dht_config, to_hex};
 use crate::cmd::deaddrop::progress::reporter::ProgressReporter;
 use crate::cmd::deaddrop::progress::state::{Phase, ProgressState};
+use crate::config::ResolvedConfig;
 
 const MAX_PAYLOAD: usize = 1000;
 
@@ -185,7 +185,10 @@ async fn run_get(args: GetArgs, cfg: &ResolvedConfig) -> i32 {
     let root_data = match fetch_with_retry(&handle, &root_public_key, chunk_timeout).await {
         Some(d) => d,
         None => {
-            eprintln!("error: root chunk not found (timeout after {}s)", args.timeout);
+            eprintln!(
+                "error: root chunk not found (timeout after {}s)",
+                args.timeout
+            );
             let _ = handle.destroy().await;
             let _ = task_handle.await;
             return 1;
@@ -217,10 +220,18 @@ async fn run_get(args: GetArgs, cfg: &ResolvedConfig) -> i32 {
                 get_filename,
                 handle.wire_counters(),
             );
-            let reporter =
-                ProgressReporter::from_args(state.clone(), args.no_progress, args.json);
+            let reporter = ProgressReporter::from_args(state.clone(), args.no_progress, args.json);
             reporter.on_start();
-            v1::get_from_root(root_data, root_public_key, handle, task_handle, &args, state, reporter).await
+            v1::get_from_root(
+                root_data,
+                root_public_key,
+                handle,
+                task_handle,
+                &args,
+                state,
+                reporter,
+            )
+            .await
         }
         0x02 => {
             let get_filename: Arc<str> = match args.output.as_deref() {
@@ -239,10 +250,18 @@ async fn run_get(args: GetArgs, cfg: &ResolvedConfig) -> i32 {
                 get_filename,
                 handle.wire_counters(),
             );
-            let reporter =
-                ProgressReporter::from_args(state.clone(), args.no_progress, args.json);
+            let reporter = ProgressReporter::from_args(state.clone(), args.no_progress, args.json);
             reporter.on_start();
-            v2::get_from_root(root_data, root_public_key, handle, task_handle, &args, state, reporter).await
+            v2::get_from_root(
+                root_data,
+                root_public_key,
+                handle,
+                task_handle,
+                &args,
+                state,
+                reporter,
+            )
+            .await
         }
         v => {
             eprintln!("error: unknown dead drop version 0x{v:02x}");
@@ -280,13 +299,18 @@ fn rpassword_read() -> String {
         Err(_) => {
             let mut line = String::new();
             std::io::stdin().read_line(&mut line).unwrap_or(0);
-            return line.trim_end_matches('\n').trim_end_matches('\r').to_string();
+            return line
+                .trim_end_matches('\n')
+                .trim_end_matches('\r')
+                .to_string();
         }
     };
     let mut reader = BufReader::new(tty);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap_or(0);
-    line.trim_end_matches('\n').trim_end_matches('\r').to_string()
+    line.trim_end_matches('\n')
+        .trim_end_matches('\r')
+        .to_string()
 }
 
 fn derive_pk_from_passphrase(passphrase: &str) -> [u8; 32] {
@@ -305,17 +329,32 @@ async fn fetch_with_retry(
     let max_backoff = Duration::from_secs(30);
 
     loop {
-        match handle.mutable_get(public_key, 0).await {
-            Ok(Some(result)) => return Some(result.value),
-            Ok(None) => {}
-            Err(_) => {}
-        }
-
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return None;
         }
 
-        tokio::time::sleep(backoff.min(deadline - tokio::time::Instant::now())).await;
+        // A single DHT query can itself take longer than the CLI's requested
+        // timeout when several request/retry rounds are in flight. Bound the
+        // query by the remaining user-visible deadline rather than checking
+        // the deadline only after the query eventually returns.
+        match tokio::time::timeout(
+            deadline.saturating_duration_since(now),
+            handle.mutable_get(public_key, 0),
+        )
+        .await
+        {
+            Ok(Ok(Some(result))) => return Some(result.value),
+            Ok(Ok(None)) | Ok(Err(_)) => {}
+            Err(_) => return None,
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+
+        tokio::time::sleep(backoff.min(deadline.saturating_duration_since(now))).await;
         backoff = (backoff * 2).min(max_backoff);
     }
 }
@@ -383,7 +422,10 @@ async fn publish_chunks(
     let sem = Arc::new(Semaphore::new(initial_concurrency));
     let active_target = Arc::new(AtomicUsize::new(initial_concurrency));
     let permits_to_forget = Arc::new(AtomicUsize::new(0));
-    let controller = Arc::new(Mutex::new(AimdController::new(initial_concurrency, max_concurrency)));
+    let controller = Arc::new(Mutex::new(AimdController::new(
+        initial_concurrency,
+        max_concurrency,
+    )));
 
     let mut handles: Vec<tokio::task::JoinHandle<Result<MutablePutResult, String>>> = Vec::new();
     let mut chunk_byte_sizes: Vec<usize> = Vec::new();
@@ -486,4 +528,3 @@ async fn publish_chunks(
 
     Ok(())
 }
-

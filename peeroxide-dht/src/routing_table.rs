@@ -25,10 +25,7 @@ pub struct Node {
 #[derive(Debug)]
 pub enum TableEvent {
     /// A bucket reached capacity and rejected a node — ping oldest to decide eviction
-    BucketFull {
-        new_node: Node,
-        bucket_index: usize,
-    },
+    BucketFull { new_node: Node, bucket_index: usize },
 }
 
 /// A single k-bucket, nodes sorted by ID for binary search
@@ -257,25 +254,25 @@ impl RoutingTable {
             return None;
         }
 
-        let occupied: Vec<usize> = self
-            .buckets
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| match b {
-                Some(bucket) if !bucket.nodes.is_empty() => Some(i),
-                _ => None,
-            })
-            .collect();
+        let mut rng = rand::rng();
+        let mut index = rng.random_range(0..self.size);
 
-        if occupied.is_empty() {
-            return None;
+        // kademlia-routing-table chooses one index across the complete table,
+        // then walks rows until that index lands in a row. Choosing a row
+        // first biases nodes in sparse rows and changes refresh-target
+        // selection whenever bucket sizes differ.
+        for bucket in self.buckets.iter().flatten() {
+            if index < bucket.nodes.len() {
+                return Some(&bucket.nodes[index]);
+            }
+            index -= bucket.nodes.len();
         }
 
-        let mut rng = rand::rng();
-        let bucket_idx = occupied[rng.random_range(0..occupied.len())];
-        let bucket = self.buckets[bucket_idx].as_ref()?;
-        let node_idx = rng.random_range(0..bucket.nodes.len());
-        Some(&bucket.nodes[node_idx])
+        debug_assert!(
+            false,
+            "routing-table size is inconsistent with bucket contents"
+        );
+        None
     }
 
     /// Return up to `limit` nodes ordered by `seen_tick` descending (most
@@ -636,7 +633,11 @@ mod tests {
         assert_eq!(rt.len(), 20);
 
         let result = rt.recent(4);
-        assert_eq!(result.len(), 4, "recent(4) must cap at 4 (stub returns 0 — RED)");
+        assert_eq!(
+            result.len(),
+            4,
+            "recent(4) must cap at 4 (stub returns 0 — RED)"
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod common;
 use common::{create_bound_socket, create_connected_pair, create_runtime, with_timeout};
 use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 const LOCALHOST: &str = "127.0.0.1:0";
 
@@ -48,8 +49,7 @@ async fn destroy_during_write() {
 
     with_timeout(Duration::from_secs(10), async {
         let rt = create_runtime();
-        let (stream_a, _stream_b, _socket_a, _socket_b) =
-            create_connected_pair(&rt).await;
+        let (stream_a, _stream_b, _socket_a, _socket_b) = create_connected_pair(&rt).await;
 
         stream_a.write(b"data before destroy").await.expect("write");
         stream_a.destroy().await.expect("destroy after write");
@@ -63,8 +63,7 @@ async fn drop_runtime_with_active_streams() {
 
     with_timeout(Duration::from_secs(5), async {
         let rt = create_runtime();
-        let (stream_a, stream_b, socket_a, socket_b) =
-            create_connected_pair(&rt).await;
+        let (stream_a, stream_b, socket_a, socket_b) = create_connected_pair(&rt).await;
 
         stream_a.write(b"active data").await.expect("write");
 
@@ -99,31 +98,78 @@ async fn create_destroy_loop() {
 
 /// Connect to a port where no peer is listening. The write should eventually
 /// fail with a timeout error after RTO retries are exhausted.
-#[tokio::test]
+///
+/// Drive Tokio's clock explicitly instead of spending about a minute of wall
+/// time waiting through the production backoff. This tests the same timer
+/// sequence deterministically and keeps the error suite practical to run.
+#[tokio::test(start_paused = true)]
 async fn connect_unreachable() {
-    let _ = tracing_subscriber::fmt::try_init();
+    let rt = create_runtime();
+    let (socket, _addr) = create_bound_socket(&rt).await;
+    let stream = rt.create_stream(1).await.expect("create stream");
 
-    // RTO escalation: 1+2+4+8+16+30 = ~61s. Allow 120s.
-    with_timeout(Duration::from_secs(120), async {
-        let rt = create_runtime();
-        let (socket, _addr) = create_bound_socket(&rt).await;
-        let stream = rt.create_stream(1).await.expect("create stream");
+    // Connect to a port that nobody is listening on.
+    let unreachable: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    stream
+        .connect(&socket, 99, unreachable)
+        .await
+        .expect("connect sets state only, should not fail");
 
-        // Connect to a port that nobody is listening on.
-        let unreachable: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        stream
-            .connect(&socket, 99, unreachable)
-            .await
-            .expect("connect sets state only, should not fail");
+    let write_task = tokio::spawn(async move {
+        stream.write(b"hello unreachable").await?;
+        stream.flush().await
+    });
+    tokio::task::yield_now().await;
 
-        // Write data — no ACKs will arrive, so RTO retries will exhaust.
-        let result = stream.write(b"hello unreachable").await;
-        assert!(
-            result.is_err(),
-            "write to unreachable addr should fail after RTO retries"
-        );
-    })
-    .await;
+    // RTO escalation is 1, 2, 4, 8, 16, 30 seconds. Advance each stage
+    // separately because every timeout schedules the next deadline from the
+    // current Tokio instant.
+    for seconds in [1, 2, 4, 8, 16, 30] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+    }
+
+    let result = write_task.await.expect("writer task");
+    assert!(
+        result.is_err(),
+        "flush to unreachable addr should fail after RTO retries"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rto_exhaustion_closes_async_read_and_close_receiver() {
+    let rt = create_runtime();
+    let (socket, _addr) = create_bound_socket(&rt).await;
+    let stream = rt.create_stream(77).await.expect("create stream");
+    let unreachable: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    stream
+        .connect(&socket, 99, unreachable)
+        .await
+        .expect("connect");
+
+    let mut stream = stream.into_async_stream();
+    let close_rx = stream
+        .take_close_receiver()
+        .expect("close receiver should be available");
+    let io_task = tokio::spawn(async move {
+        stream.write_all(b"timeout me").await?;
+        stream.flush().await
+    });
+
+    // RTO escalation is 1, 2, 4, 8, 16, 30 seconds. Advance each stage
+    // separately because every timeout schedules the next deadline from the
+    // current Tokio instant.
+    for seconds in [1, 2, 4, 8, 16, 30] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+    }
+
+    let io_result = io_task.await.expect("writer task");
+    assert!(io_result.is_err(), "flush should fail after RTO exhaustion");
+    assert!(
+        close_rx.await.is_ok(),
+        "processor exit must resolve the close receiver"
+    );
 }
 
 /// Connect the same stream twice — second connect should fail because the
@@ -144,10 +190,60 @@ async fn double_connect() {
             .expect("first connect should succeed");
 
         let result = stream.connect(&socket, 20, target).await;
+        assert!(result.is_err(), "second connect on same stream should fail");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn failed_second_connect_does_not_redirect_live_stream() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    with_timeout(Duration::from_secs(10), async {
+        let rt = create_runtime();
+        let (stream_a, mut stream_b, socket_a, _socket_b) = create_connected_pair(&rt).await;
+
+        let bogus: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let result = stream_a.connect(&socket_a, 999, bogus).await;
+        assert!(result.is_err(), "second connect must fail");
+
+        stream_a
+            .write(b"still on original connection")
+            .await
+            .expect("original connection should remain usable");
+        let received = stream_b.read().await.expect("read").expect("EOF");
+        assert_eq!(received, b"still on original connection");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn duplicate_local_id_on_same_socket_is_rejected_and_reusable() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    with_timeout(Duration::from_secs(10), async {
+        let rt = create_runtime();
+        let (socket, _addr) = create_bound_socket(&rt).await;
+        let target: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        let stream_a = rt.create_stream(7).await.expect("stream_a");
+        stream_a
+            .connect(&socket, 10, target)
+            .await
+            .expect("first registration");
+
+        let stream_b = rt.create_stream(7).await.expect("stream_b");
         assert!(
-            result.is_err(),
-            "second connect on same stream should fail"
+            stream_b.connect(&socket, 11, target).await.is_err(),
+            "duplicate local stream id must not replace the live registration"
         );
+
+        stream_a.destroy().await.expect("destroy first stream");
+        stream_b
+            .connect(&socket, 11, target)
+            .await
+            .expect("failed registration must leave stream reusable");
+        stream_b.destroy().await.expect("destroy second stream");
     })
     .await;
 }
@@ -164,8 +260,7 @@ async fn shared_runtime_outlives_owner() {
         // owner dropped — shared runtime from handle must still work
         let shared = libudx::UdxRuntime::shared(handle);
 
-        let (stream_a, mut stream_b, _socket_a, _socket_b) =
-            create_connected_pair(&shared).await;
+        let (stream_a, mut stream_b, _socket_a, _socket_b) = create_connected_pair(&shared).await;
 
         stream_a.write(b"from shared runtime").await.expect("write");
         let received = stream_b.read().await.expect("read").expect("EOF");

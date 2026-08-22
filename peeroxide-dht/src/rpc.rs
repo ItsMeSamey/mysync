@@ -1,23 +1,26 @@
 #![deny(clippy::all)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::{interval, Instant};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::time::{Instant, interval};
 
 use libudx::{UdxRuntime, UdxSocket};
 
-use crate::io::{Io, IoConfig, IoEvent, ReplyContext, RequestParams, TimeoutEvent};
+use crate::io::{
+    AdaptiveTimeoutConfig, Io, IoConfig, IoEvent, IoStats, ReplyContext, RequestParams,
+    TimeoutEvent,
+};
 use crate::messages::{Command, Ipv4Peer};
 use crate::nat::Nat;
-use crate::peer::{peer_id, NodeId};
+use crate::peer::{NodeId, peer_id};
 use crate::query::{
-    parse_bootstrap_str, resolve_bootstrap_nodes, IoResponseData, Query, QueryReply, QueryRequest,
-    QueryResult,
+    IoResponseData, Query, QueryReply, QueryRequest, QueryResult, parse_bootstrap_str,
+    resolve_bootstrap_nodes_with_fallbacks,
 };
 use crate::routing_table::{Node, RoutingTable, TableEvent};
 
@@ -25,10 +28,15 @@ const TICK_INTERVAL_MS: u64 = 5_000;
 const DRAIN_INTERVAL_MS: u64 = 750;
 const SLEEPING_INTERVAL_MS: u64 = 3 * TICK_INTERVAL_MS;
 const REFRESH_TICKS: u64 = 60;
+const STABLE_TICKS: u64 = 240;
+const MORE_STABLE_TICKS: u64 = 3 * STABLE_TICKS;
 const RECENT_NODE: u64 = 12;
 const OLD_NODE: u64 = 360;
 const MAX_REPINGING: u32 = 3;
+const MAX_CHECKS: u32 = 10;
 const DOWN_HINTS_RATE_LIMIT: u32 = 50;
+const MAX_INFLIGHT_USER_REQUESTS: usize = 2048;
+const DELAYED_PING_NETWORK_OVERHEAD_MS: u64 = 1_000;
 
 const CMD_PING: u64 = Command::Ping as u64;
 const CMD_PING_NAT: u64 = Command::PingNat as u64;
@@ -66,6 +74,9 @@ pub enum DhtError {
     /// The DHT node has been destroyed.
     #[error("node destroyed")]
     Destroyed,
+    /// The DHT node is temporarily suspended.
+    #[error("node suspended")]
+    Suspended,
     /// The internal command channel is closed.
     #[error("command channel closed")]
     ChannelClosed,
@@ -85,30 +96,63 @@ pub enum DhtError {
 pub struct DhtConfig {
     /// Bootstrap node addresses.
     pub bootstrap: Vec<String>,
+    /// Explicit initial DHT nodes, matching dht-rpc's `nodes` option.
+    pub nodes: Vec<Ipv4Peer>,
     /// Local port to bind.
     pub port: u16,
+    /// Optional half-open server-port range `[start, end)`.
+    pub port_range: Option<(u16, u16)>,
+    /// Fall back to another/ephemeral port when the preferred port is busy.
+    pub any_port: bool,
     /// Local host to bind.
     pub host: String,
     /// Whether to force ephemeral mode.
     pub ephemeral: Option<bool>,
+    /// Enable dht-rpc's adaptive ephemeral-to-persistent transition when
+    /// [`Self::ephemeral`] is not explicitly set.
+    pub adaptive: bool,
+    /// Probe server-socket reachability during bootstrap before the full
+    /// adaptive stability interval elapses.
+    pub quick_firewall: bool,
     /// Whether to advertise as firewalled.
     pub firewalled: bool,
     /// Query concurrency limit.
     pub concurrency: usize,
     /// Maximum query window size.
     pub max_window: usize,
+    /// Maximum accepted DELAYED_PING delay. Zero uses the reference default.
+    pub max_ping_delay: Duration,
+    /// Emit down-hint requests during query maintenance.
+    pub send_down_hints: bool,
+    /// Maximum down-hint requests emitted per maintenance tick. `-1` in JS is
+    /// represented by `u32::MAX` here.
+    pub down_hints_rate_limit: u32,
+    /// Optional routing-table admission filter.
+    pub filter_node: Option<fn(&Ipv4Peer) -> bool>,
+    /// Optional adaptive per-peer request timeout estimator.
+    pub adaptive_timeout: Option<AdaptiveTimeoutConfig>,
 }
 
 impl Default for DhtConfig {
     fn default() -> Self {
         Self {
             bootstrap: vec![],
+            nodes: vec![],
             port: 0,
+            port_range: None,
+            any_port: true,
             host: "0.0.0.0".to_string(),
             ephemeral: None,
+            adaptive: true,
+            quick_firewall: true,
             firewalled: true,
             concurrency: 10,
             max_window: 80,
+            max_ping_delay: Duration::from_secs(10),
+            send_down_hints: true,
+            down_hints_rate_limit: DOWN_HINTS_RATE_LIMIT,
+            filter_node: None,
+            adaptive_timeout: None,
         }
     }
 }
@@ -127,6 +171,33 @@ pub struct PingResponse {
     pub to: Option<Ipv4Peer>,
     /// Nodes returned by the remote peer (closer nodes from its routing table).
     pub closer_nodes: Vec<Ipv4Peer>,
+}
+
+/// Options for [`DhtHandle::ping_with_options`] and
+/// [`DhtHandle::delayed_ping_with_options`].
+///
+/// These mirror the packet-affecting dht-rpc ping options. Session ownership
+/// is represented by Rust task/handle lifetimes rather than a JavaScript
+/// `Session` object.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PingOptions {
+    /// Optional zero-filled PING payload size.
+    pub size: usize,
+    /// Optional UDP TTL override. `None` or zero uses the socket default.
+    pub ttl: Option<u32>,
+    /// Whether normal request retries are enabled.
+    pub retry: bool,
+}
+
+impl Default for PingOptions {
+    fn default() -> Self {
+        Self {
+            size: 0,
+            ttl: None,
+            retry: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +236,39 @@ pub struct UserQueryParams {
     pub commit: bool,
     /// Optional per-query concurrency override.
     pub concurrency: Option<usize>,
+    /// Optional explicit starting nodes, preserving caller order.
+    pub nodes: Vec<Ipv4Peer>,
+    /// Optional prior replies to seed a closest-node query.
+    pub replies: Vec<QueryReply>,
+    /// Do not expand beyond explicit seed nodes/replies.
+    pub only_closest_nodes: bool,
+    /// Bypass congestion for the initial query requests.
+    pub force: bool,
+    /// Optional retry override for phase-one requests.
+    pub retries: Option<u32>,
+}
+
+/// dht-rpc query counters, matching `dht.stats.queries`.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct DhtQueryStats {
+    /// Queries that are currently active.
+    pub active: u64,
+    /// Queries created since this DHT instance started.
+    pub total: u64,
+}
+
+/// Snapshot of dht-rpc request and query statistics.
+///
+/// `requests.commands` contains the four internal command counters in the
+/// JavaScript order: PING, PING_NAT, FIND_NODE and DOWN_HINT.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct DhtRpcStats {
+    /// Query lifecycle counters.
+    pub queries: DhtQueryStats,
+    /// Request lifecycle and per-command counters.
+    pub requests: IoStats,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -183,6 +287,8 @@ pub struct UserRequestParams {
     pub timeout_ms: Option<u64>,
     /// Optional per-request retries override. Defaults to the dht-rpc DEFAULT_RETRIES.
     pub retries: Option<u32>,
+    /// Optional IPv4 packet TTL for the request and retries.
+    pub ttl: Option<u32>,
 }
 
 /// Options for replying to an incoming user request.
@@ -232,7 +338,9 @@ pub struct UserRequest {
     pub target: Option<NodeId>,
     /// Optional request payload.
     pub value: Option<Vec<u8>>,
+    pub(crate) inbound_socket: Option<UdxSocket>,
     reply_tx: Option<oneshot::Sender<UserReply>>,
+    _admission: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl UserRequest {
@@ -313,14 +421,7 @@ impl UserRequest {
     /// the client to match on the first arrival (typically an error).
     pub fn release(&mut self) {
         if let Some(tx) = self.reply_tx.take() {
-            let _ = tx.send((
-                SUPPRESS_REPLY_SENTINEL,
-                None,
-                false,
-                false,
-                None,
-                None,
-            ));
+            let _ = tx.send((SUPPRESS_REPLY_SENTINEL, None, false, false, None, None));
         }
     }
 }
@@ -334,20 +435,29 @@ enum DhtCommand {
     Ping {
         host: String,
         port: u16,
+        options: PingOptions,
         reply_tx: oneshot::Sender<Result<PingResponse, DhtError>>,
+    },
+    DelayedPing {
+        host: String,
+        port: u16,
+        delay: Duration,
+        options: PingOptions,
+        reply_tx: oneshot::Sender<Result<ResponseData, DhtError>>,
     },
     FindNode {
         target: NodeId,
-        reply_tx: oneshot::Sender<Result<Vec<QueryReply>, DhtError>>,
+        reply_tx: oneshot::Sender<Result<QueryResult, DhtError>>,
     },
     Query {
         params: UserQueryParams,
-        reply_tx: oneshot::Sender<Result<Vec<QueryReply>, DhtError>>,
+        reply_tx: oneshot::Sender<Result<QueryResult, DhtError>>,
     },
     Request {
         params: UserRequestParams,
         host: String,
         port: u16,
+        socket: Option<UdxSocket>,
         reply_tx: oneshot::Sender<Result<ResponseData, DhtError>>,
     },
     Relay {
@@ -365,12 +475,25 @@ enum DhtCommand {
         value: Option<Vec<u8>>,
         include_token: bool,
         include_closer_nodes: bool,
+        socket: Option<UdxSocket>,
     },
     SubscribeRequests {
         reply_tx: oneshot::Sender<mpsc::UnboundedReceiver<UserRequest>>,
     },
     TableSize {
         reply_tx: oneshot::Sender<usize>,
+    },
+    Stats {
+        reply_tx: oneshot::Sender<DhtRpcStats>,
+    },
+    Suspend {
+        reply_tx: oneshot::Sender<Result<(), DhtError>>,
+    },
+    Resume {
+        reply_tx: oneshot::Sender<Result<(), DhtError>>,
+    },
+    NetworkChanged {
+        reply_tx: oneshot::Sender<Result<(), DhtError>>,
     },
     Destroy {
         reply_tx: oneshot::Sender<Result<(), DhtError>>,
@@ -416,6 +539,17 @@ enum StandaloneRequest {
         node_id: NodeId,
         last_seen_tick: u64,
     },
+    AdaptiveProbe {
+        generation: u64,
+    },
+}
+
+struct AdaptiveProbeState {
+    generation: u64,
+    only_firewall: bool,
+    pending: usize,
+    total: usize,
+    responses: Vec<Ipv4Peer>,
 }
 
 struct DeferredReply {
@@ -438,6 +572,7 @@ pub struct DhtHandle {
     cmd_tx: mpsc::UnboundedSender<DhtCommand>,
     wire: crate::io::WireCounters,
     table: Arc<Mutex<RoutingTable>>,
+    max_ping_delay: Duration,
 }
 
 impl DhtHandle {
@@ -510,11 +645,67 @@ impl DhtHandle {
 
     /// Sends a ping to `host:port`.
     pub async fn ping(&self, host: &str, port: u16) -> Result<PingResponse, DhtError> {
+        self.ping_with_options(host, port, PingOptions::default())
+            .await
+    }
+
+    /// Sends a ping with dht-rpc-compatible payload, TTL, and retry options.
+    pub async fn ping_with_options(
+        &self,
+        host: &str,
+        port: u16,
+        options: PingOptions,
+    ) -> Result<PingResponse, DhtError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(DhtCommand::Ping {
                 host: host.to_string(),
                 port,
+                options,
+                reply_tx: tx,
+            })
+            .map_err(|_| DhtError::ChannelClosed)?;
+        rx.await.map_err(|_| DhtError::ChannelClosed)?
+    }
+
+    /// Sends a delayed ping to `host:port`.
+    ///
+    /// The sender adds one second of network overhead to the request timeout,
+    /// matching dht-rpc. Delays above the node's configured
+    /// [`DhtConfig::max_ping_delay`] are rejected locally.
+    pub async fn delayed_ping(
+        &self,
+        host: &str,
+        port: u16,
+        delay: Duration,
+    ) -> Result<ResponseData, DhtError> {
+        self.delayed_ping_with_options(host, port, delay, PingOptions::default())
+            .await
+    }
+
+    /// Sends a delayed ping with dht-rpc-compatible TTL/retry options.
+    /// `PingOptions::size` is ignored because DELAYED_PING's value is the
+    /// encoded delay, matching the JavaScript implementation.
+    pub async fn delayed_ping_with_options(
+        &self,
+        host: &str,
+        port: u16,
+        delay: Duration,
+        options: PingOptions,
+    ) -> Result<ResponseData, DhtError> {
+        if delay > self.max_ping_delay {
+            return Err(DhtError::RequestFailed(format!(
+                "delay exceeds max delay: {}ms",
+                self.max_ping_delay.as_millis()
+            )));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(DhtCommand::DelayedPing {
+                host: host.to_string(),
+                port,
+                delay,
+                options,
                 reply_tx: tx,
             })
             .map_err(|_| DhtError::ChannelClosed)?;
@@ -553,11 +744,28 @@ impl DhtHandle {
                 reply_tx: tx,
             })
             .map_err(|_| DhtError::ChannelClosed)?;
-        rx.await.map_err(|_| DhtError::ChannelClosed)?
+        Ok(rx
+            .await
+            .map_err(|_| DhtError::ChannelClosed)??
+            .closest_replies)
     }
 
     /// Runs a custom DHT query.
     pub async fn query(&self, params: UserQueryParams) -> Result<Vec<QueryReply>, DhtError> {
+        Ok(self.query_full(params).await?.replies)
+    }
+
+    pub(crate) async fn query_closest(
+        &self,
+        params: UserQueryParams,
+    ) -> Result<Vec<QueryReply>, DhtError> {
+        Ok(self.query_full(params).await?.closest_replies)
+    }
+
+    pub(crate) async fn query_full(
+        &self,
+        params: UserQueryParams,
+    ) -> Result<QueryResult, DhtError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(DhtCommand::Query {
@@ -581,10 +789,52 @@ impl DhtHandle {
                 params,
                 host: host.to_string(),
                 port,
+                socket: None,
                 reply_tx: tx,
             })
             .map_err(|_| DhtError::ChannelClosed)?;
         rx.await.map_err(|_| DhtError::ChannelClosed)?
+    }
+
+    pub(crate) async fn request_via_socket(
+        &self,
+        params: UserRequestParams,
+        host: &str,
+        port: u16,
+        socket: UdxSocket,
+    ) -> Result<ResponseData, DhtError> {
+        // Keep a socket handle alive on the caller side for the full pending
+        // request. The actor only needs ownership long enough to queue the
+        // datagram, and a freshly-created caller socket would otherwise be
+        // destroyed before its reply receiver sees the response.
+        let _socket_guard = socket.clone();
+        let mut datagrams = socket
+            .recv_start_bounded()
+            .map_err(|err| DhtError::RequestFailed(err.to_string()))?;
+        let (tx, mut rx) = oneshot::channel();
+        self.cmd_tx
+            .send(DhtCommand::Request {
+                params,
+                host: host.to_string(),
+                port,
+                socket: Some(socket),
+                reply_tx: tx,
+            })
+            .map_err(|_| DhtError::ChannelClosed)?;
+
+        loop {
+            tokio::select! {
+                result = &mut rx => return result.map_err(|_| DhtError::ChannelClosed)?,
+                datagram = datagrams.recv() => {
+                    let Some(datagram) = datagram else {
+                        return Err(DhtError::RequestFailed("route socket closed".into()));
+                    };
+                    if datagram.data.len() > 1 {
+                        self.forward_inbound_reply_bytes(datagram.addr, datagram.data);
+                    }
+                }
+            }
+        }
     }
 
     /// Fire-and-forget relay send (no response tracking).
@@ -679,6 +929,7 @@ impl DhtHandle {
                 value,
                 include_token: true,
                 include_closer_nodes: true,
+                socket: None,
             })
             .map_err(|_| DhtError::ChannelClosed)
     }
@@ -698,6 +949,28 @@ impl DhtHandle {
                 value,
                 include_token: false,
                 include_closer_nodes: false,
+                socket: None,
+            })
+            .map_err(|_| DhtError::ChannelClosed)
+    }
+
+    pub(crate) fn send_reply_to_without_metadata_on_socket(
+        &self,
+        tid: u16,
+        target: Option<NodeId>,
+        to: &Ipv4Peer,
+        value: Option<Vec<u8>>,
+        socket: &UdxSocket,
+    ) -> Result<(), DhtError> {
+        self.cmd_tx
+            .send(DhtCommand::SendReplyTo {
+                tid,
+                target,
+                to: to.clone(),
+                value,
+                include_token: false,
+                include_closer_nodes: false,
+                socket: Some(socket.clone()),
             })
             .map_err(|_| DhtError::ChannelClosed)
     }
@@ -720,11 +993,47 @@ impl DhtHandle {
         rx.await.map_err(|_| DhtError::ChannelClosed)
     }
 
+    /// Return a dht-rpc-compatible statistics snapshot.
+    pub async fn stats(&self) -> Result<DhtRpcStats, DhtError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(DhtCommand::Stats { reply_tx: tx })
+            .map_err(|_| DhtError::ChannelClosed)?;
+        rx.await.map_err(|_| DhtError::ChannelClosed)
+    }
+
     /// Destroys the running DHT node.
     pub async fn destroy(&self) -> Result<(), DhtError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(DhtCommand::Destroy { reply_tx: tx })
+            .map_err(|_| DhtError::ChannelClosed)?;
+        rx.await.map_err(|_| DhtError::ChannelClosed)?
+    }
+
+    /// Suspend DHT network I/O while retaining the routing table and handle.
+    pub async fn suspend(&self) -> Result<(), DhtError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(DhtCommand::Suspend { reply_tx: tx })
+            .map_err(|_| DhtError::ChannelClosed)?;
+        rx.await.map_err(|_| DhtError::ChannelClosed)?
+    }
+
+    /// Rebind network I/O after [`Self::suspend`].
+    pub async fn resume(&self) -> Result<(), DhtError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(DhtCommand::Resume { reply_tx: tx })
+            .map_err(|_| DhtError::ChannelClosed)?;
+        rx.await.map_err(|_| DhtError::ChannelClosed)?
+    }
+
+    /// Refresh network-dependent DHT state without closing live UDP sockets.
+    pub async fn network_changed(&self) -> Result<(), DhtError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(DhtCommand::NetworkChanged { reply_tx: tx })
             .map_err(|_| DhtError::ChannelClosed)?;
         rx.await.map_err(|_| DhtError::ChannelClosed)?
     }
@@ -766,7 +1075,7 @@ impl DhtHandle {
     }
 
     /// Returns the externally-observed IPv4 address of this node, as inferred
-    /// from the `to` field of inbound DHT responses (NAT consensus).
+    /// from the `to` field of inbound DHT messages (NAT consensus).
     ///
     /// Returns `None` if the NAT analysis hasn't yet settled — typically until
     /// at least 3 responses have been processed when running firewalled, or
@@ -806,27 +1115,52 @@ struct DhtNode {
     tick: u64,
     refresh_ticks: u64,
     repinging: u32,
+    checks: u32,
     bootstrapped: bool,
     bootstrap_waiters: Vec<oneshot::Sender<Result<(), DhtError>>>,
 
     active_queries: HashMap<u64, Query>,
+    query_total: u64,
     tid_to_query: HashMap<u16, (u64, bool)>,
+    slow_query_tids: HashSet<u16>,
     standalone_tids: HashMap<u16, StandaloneRequest>,
     next_query_id: u64,
 
     cmd_rx: mpsc::UnboundedReceiver<DhtCommand>,
     request_subscribers: Vec<mpsc::UnboundedSender<UserRequest>>,
+    request_admission: Arc<Semaphore>,
 
     destroyed: bool,
+    suspended: bool,
     last_tick_time: Instant,
     down_hints_per_tick: u32,
     bootstrap_query_id: Option<u64>,
+    bootstrap_fallbacks: HashMap<(String, u16), (String, u16)>,
     deferred_reply_tx: mpsc::UnboundedSender<DeferredReply>,
     deferred_reply_rx: mpsc::UnboundedReceiver<DeferredReply>,
 
     needs_id_update: bool,
     addr_samples: Vec<Ipv4Peer>,
     nat: Nat,
+    adaptive: bool,
+    stable_ticks: u64,
+    last_stable_host: Option<String>,
+    quick_firewall_done: bool,
+    adaptive_probe: Option<AdaptiveProbeState>,
+    next_adaptive_probe_generation: u64,
+}
+
+fn public_remote_address(
+    firewalled: bool,
+    server_port: u16,
+    observed: Option<&Ipv4Peer>,
+) -> Option<Ipv4Peer> {
+    if firewalled {
+        return None;
+    }
+    observed
+        .filter(|external| external.port == server_port)
+        .cloned()
 }
 
 impl DhtNode {
@@ -851,22 +1185,25 @@ impl DhtNode {
             tokio::select! {
                 biased;
 
-                Some(event) = self.io.recv() => {
+                Some(event) = self.io.recv(), if !self.suspended => {
                     self.handle_io_event(event);
                 },
 
-                _ = drain_interval.tick() => {
+                _ = drain_interval.tick(), if !self.suspended => {
                     self.io.drain();
                 },
 
-                _ = tokio::time::sleep_until(timeout_at) => {
+                _ = tokio::time::sleep_until(timeout_at), if !self.suspended => {
                     let timeouts = self.io.check_timeouts();
+                    for tid in self.io.take_cycle_events() {
+                        self.handle_request_cycle(tid);
+                    }
                     for evt in timeouts {
                         self.handle_timeout(evt);
                     }
                 },
 
-                _ = tick_interval.tick() => {
+                _ = tick_interval.tick(), if !self.suspended => {
                     self.handle_tick();
                 },
 
@@ -875,7 +1212,7 @@ impl DhtNode {
                 },
 
                 Some(cmd) = self.cmd_rx.recv() => {
-                    if self.handle_command(cmd) {
+                    if self.handle_command(cmd).await {
                         break;
                     }
                 },
@@ -911,17 +1248,17 @@ impl DhtNode {
             Arc::clone(&self.table),
             own_id,
         );
+        self.query_total = self.query_total.saturating_add(1);
 
         q.add_from_table();
         q.add_nodes(&bootstrap_nodes);
 
         let requests = q.poll_requests();
-        self.dispatch_query_requests(query_id, requests);
-
         if q.is_finished() {
             self.on_query_removed(query_id);
         } else {
             self.active_queries.insert(query_id, q);
+            self.dispatch_query_requests(query_id, requests);
         }
 
         tracing::debug!(query_id, "bootstrap query started");
@@ -930,7 +1267,26 @@ impl DhtNode {
     fn handle_io_event(&mut self, event: IoEvent) {
         match event {
             IoEvent::IncomingRequest(req) => {
-                self.add_node_from_network(req.from.clone(), req.id);
+                let accepted_node = self.accepts_node(&req.from);
+                if accepted_node
+                    && req.id.is_some()
+                    && req.to.port != 0
+                    && !req.to.host.is_empty()
+                    && req.reply_ctx.socket_kind
+                        == if self.config.firewalled {
+                            crate::io::SocketKind::Client
+                        } else {
+                            crate::io::SocketKind::Server
+                        }
+                {
+                    if self.needs_id_update {
+                        self.addr_samples.push(req.to.clone());
+                    }
+                    self.nat.add(&req.to, &req.from);
+                }
+                if accepted_node {
+                    self.add_node_from_network(req.from.clone(), req.id);
+                }
                 self.handle_incoming_request(req);
             }
             IoEvent::Response {
@@ -942,12 +1298,19 @@ impl DhtNode {
                 error,
                 value,
                 rtt,
-                request: _request,
+                request,
                 to,
             } => {
-                self.add_node_from_network(from.clone(), id);
+                let accepted_node = self.accepts_node(&from);
+                if accepted_node {
+                    self.add_node_from_network(from.clone(), id);
+                }
 
-                if to.port != 0 && !to.host.is_empty() {
+                if accepted_node
+                    && request.command != CMD_PING_NAT
+                    && to.port != 0
+                    && !to.host.is_empty()
+                {
                     if self.needs_id_update {
                         self.addr_samples.push(to.clone());
                     }
@@ -966,11 +1329,16 @@ impl DhtNode {
                 };
 
                 if let Some((query_id, is_commit)) = self.tid_to_query.remove(&tid) {
+                    if !is_commit && self.slow_query_tids.remove(&tid) {
+                        if let Some(query) = self.active_queries.get_mut(&query_id) {
+                            query.on_slow_done();
+                        }
+                    }
                     if is_commit {
                         let finished = self
                             .active_queries
                             .get_mut(&query_id)
-                            .map(|q| q.on_commit_done())
+                            .map(|q| q.on_commit_done(error == 0))
                             .unwrap_or(true);
                         if finished {
                             self.active_queries.remove(&query_id);
@@ -994,53 +1362,61 @@ impl DhtNode {
                         }
                     }
                 } else if let Some(standalone) = self.standalone_tids.remove(&tid) {
-                    self.handle_standalone_response(standalone, ResponseData {
-                        from,
-                        to: to.clone(),
-                        id,
-                        token,
-                        closer_nodes,
-                        error,
-                        value,
-                        rtt,
-                    }, to);
+                    self.handle_standalone_response(
+                        standalone,
+                        ResponseData {
+                            from,
+                            to: to.clone(),
+                            id,
+                            token,
+                            closer_nodes,
+                            error,
+                            value,
+                            rtt,
+                        },
+                        to,
+                    );
                 }
             }
         }
+    }
+
+    fn accepts_node(&self, peer: &Ipv4Peer) -> bool {
+        self.config.filter_node.is_none_or(|filter| filter(peer))
     }
 
     fn handle_incoming_request(&mut self, req: crate::io::IncomingRequest) {
         if req.internal {
             match req.command {
                 CMD_PING => {
-                    self.io.send_reply(&req, 0, None);
+                    self.send_internal_reply(&req, 0, false, false);
                 }
                 CMD_DELAYED_PING => {
                     self.handle_delayed_ping(req);
                 }
                 CMD_PING_NAT => {
+                    let mut req = req;
                     if let Some(ref val) = req.value {
                         if val.len() >= 2 {
                             let port = u16::from_le_bytes([val[0], val[1]]);
                             if port != 0 {
-                                self.io.send_reply(&req, 0, None);
+                                req.from.port = port;
+                                self.send_internal_reply(&req, 0, false, false);
                             }
                         }
                     }
                 }
                 CMD_FIND_NODE => {
                     if req.target.is_some() {
-                        self.io.send_reply(&req, 0, None);
+                        self.send_internal_reply(&req, 0, false, true);
                     }
                 }
                 CMD_DOWN_HINT => {
                     self.handle_down_hint_request(&req);
-                    self.io.send_reply(&req, 0, None);
+                    self.send_internal_reply(&req, 0, false, false);
                 }
                 _ => {
-                    let has_target = req.target.is_some();
-                    let _ = has_target;
-                    self.io.send_reply(&req, ERR_UNKNOWN_COMMAND, None);
+                    self.send_internal_reply(&req, ERR_UNKNOWN_COMMAND, false, true);
                 }
             }
         } else {
@@ -1048,16 +1424,38 @@ impl DhtNode {
         }
     }
 
+    fn send_internal_reply(
+        &mut self,
+        req: &crate::io::IncomingRequest,
+        error: u64,
+        include_token: bool,
+        include_closer_nodes: bool,
+    ) {
+        self.io.send_reply_deferred(
+            &req.from,
+            req.reply_ctx.clone(),
+            req.tid,
+            req.target,
+            error,
+            None,
+            include_token,
+            include_closer_nodes,
+            None,
+        );
+    }
+
     fn handle_delayed_ping(&mut self, req: crate::io::IncomingRequest) {
         let delay_ms = match &req.value {
-            Some(v) if v.len() >= 4 => {
-                u32::from_le_bytes([v[0], v[1], v[2], v[3]])
-            }
+            Some(v) if v.len() >= 4 => u32::from_le_bytes([v[0], v[1], v[2], v[3]]),
             _ => return,
         };
 
-        if delay_ms > 10_000 {
-            self.io.send_reply(&req, ERR_UNKNOWN_COMMAND, None);
+        let max_delay = if self.config.max_ping_delay.is_zero() {
+            DhtConfig::default().max_ping_delay
+        } else {
+            self.config.max_ping_delay
+        };
+        if Duration::from_millis(u64::from(delay_ms)) > max_delay {
             return;
         }
 
@@ -1071,8 +1469,8 @@ impl DhtNode {
             target: req.target,
             error: 0,
             value: None,
-            include_token: true,
-            include_closer_nodes: true,
+            include_token: false,
+            include_closer_nodes: false,
         };
         tokio::spawn(async move {
             tokio::time::sleep(duration).await;
@@ -1109,10 +1507,20 @@ impl DhtNode {
             }
         };
 
-        if pinged_tick < self.tick {
+        if self.checks < MAX_CHECKS
+            && (pinged_tick < self.tick || {
+                let table = match self.table.lock() {
+                    Ok(t) => t,
+                    Err(_) => return,
+                };
+                table
+                    .get(&found_id)
+                    .is_some_and(|node| node.down_hints == 0)
+            })
+        {
             if let Ok(mut table) = self.table.lock() {
                 if let Some(node) = table.get_mut(&found_id) {
-                    node.down_hints += 1;
+                    node.down_hints = node.down_hints.saturating_add(1);
                     node.pinged_tick = self.tick;
                 }
             }
@@ -1129,9 +1537,12 @@ impl DhtNode {
                 value: None,
                 timeout_ms: None,
                 retries: None,
+                ttl: None,
+                force: false,
             };
 
             if let Some(tid) = self.io.create_request(params) {
+                self.checks += 1;
                 self.standalone_tids.insert(
                     tid,
                     StandaloneRequest::Check {
@@ -1144,6 +1555,10 @@ impl DhtNode {
     }
 
     fn forward_user_request(&mut self, req: crate::io::IncomingRequest) {
+        let Ok(admission) = Arc::clone(&self.request_admission).try_acquire_owned() else {
+            self.io.send_reply(&req, ERR_UNKNOWN_COMMAND, None);
+            return;
+        };
         let (reply_tx, reply_rx) = oneshot::channel::<UserReply>();
 
         let user_req = UserRequest {
@@ -1154,7 +1569,9 @@ impl DhtNode {
             command: req.command,
             target: req.target,
             value: req.value.clone(),
+            inbound_socket: Some(req.reply_ctx.socket.clone()),
             reply_tx: Some(reply_tx),
+            _admission: Some(admission),
         };
 
         let mut maybe_req = Some(user_req);
@@ -1177,7 +1594,7 @@ impl DhtNode {
         } else {
             let deferred_tx = self.deferred_reply_tx.clone();
             let from = req.from.clone();
-            let reply_ctx = req.reply_ctx;
+            let reply_ctx = req.reply_ctx.clone();
             let tid = req.tid;
             let target = req.target;
             tokio::spawn(async move {
@@ -1198,14 +1615,7 @@ impl DhtNode {
                         to.unwrap_or_else(|| from.clone()),
                         socket_override,
                     )),
-                    Err(_) => Some((
-                        ERR_UNKNOWN_COMMAND,
-                        None,
-                        false,
-                        true,
-                        from.clone(),
-                        None,
-                    )),
+                    Err(_) => Some((ERR_UNKNOWN_COMMAND, None, false, true, from.clone(), None)),
                 };
                 if let Some((
                     error,
@@ -1279,6 +1689,7 @@ impl DhtNode {
                 node_id,
                 last_seen_tick,
             } => {
+                self.checks = self.checks.saturating_sub(1);
                 let stale = {
                     let table = self.table.lock().ok();
                     table
@@ -1291,22 +1702,49 @@ impl DhtNode {
                     }
                 }
             }
+            StandaloneRequest::AdaptiveProbe { generation } => {
+                let observation =
+                    (resp.error == 0 && resp.to.port != 0 && !resp.to.host.is_empty())
+                        .then_some(resp.to);
+                self.finish_adaptive_probe_request(generation, observation);
+            }
         }
     }
 
     fn handle_timeout(&mut self, evt: TimeoutEvent) {
         if let Some((query_id, is_commit)) = self.tid_to_query.remove(&evt.tid) {
+            if !is_commit && self.slow_query_tids.remove(&evt.tid) {
+                if let Some(query) = self.active_queries.get_mut(&query_id) {
+                    query.on_slow_done();
+                }
+            }
             if is_commit {
                 let finished = self
                     .active_queries
                     .get_mut(&query_id)
-                    .map(|q| q.on_commit_done())
+                    .map(|q| q.on_commit_done(false))
                     .unwrap_or(true);
                 if finished {
                     self.active_queries.remove(&query_id);
                     self.on_query_removed(query_id);
                 }
             } else {
+                // dht-rpc phase-1 query requests carry an identified peer and
+                // `_ontimeout` evicts that peer from the routing table. Commit
+                // requests use the public request path (`id: null`) and must
+                // not trigger this eviction.
+                let timed_out_id = peer_id(&evt.to.host, evt.to.port);
+                if let Ok(mut table) = self.table.lock() {
+                    table.remove(&timed_out_id);
+                }
+                if self.bootstrap_query_id == Some(query_id) {
+                    let key = (evt.to.host.clone(), evt.to.port);
+                    if let Some(fallback) = self.bootstrap_fallbacks.remove(&key) {
+                        if let Some(query) = self.active_queries.get_mut(&query_id) {
+                            query.add_nodes(std::slice::from_ref(&fallback));
+                        }
+                    }
+                }
                 let reqs = self
                     .active_queries
                     .get_mut(&query_id)
@@ -1325,6 +1763,29 @@ impl DhtNode {
             }
         } else if let Some(standalone) = self.standalone_tids.remove(&evt.tid) {
             self.handle_standalone_timeout(standalone);
+        }
+    }
+
+    fn handle_request_cycle(&mut self, tid: u16) {
+        let Some(&(query_id, is_commit)) = self.tid_to_query.get(&tid) else {
+            return;
+        };
+        if is_commit || !self.slow_query_tids.insert(tid) {
+            return;
+        }
+        let requests = self
+            .active_queries
+            .get_mut(&query_id)
+            .map(Query::on_cycle)
+            .unwrap_or_default();
+        self.dispatch_query_requests(query_id, requests);
+        if self
+            .active_queries
+            .get(&query_id)
+            .is_some_and(Query::is_finished)
+        {
+            self.active_queries.remove(&query_id);
+            self.on_query_removed(query_id);
         }
     }
 
@@ -1348,10 +1809,204 @@ impl DhtNode {
                 }
             }
             StandaloneRequest::Check { node_id, .. } => {
+                self.checks = self.checks.saturating_sub(1);
                 if let Ok(mut table) = self.table.lock() {
                     table.remove(&node_id);
                 }
             }
+            StandaloneRequest::AdaptiveProbe { generation } => {
+                self.finish_adaptive_probe_request(generation, None);
+            }
+        }
+    }
+
+    fn current_nat_address(&self) -> Option<Ipv4Peer> {
+        self.nat
+            .addresses
+            .as_ref()
+            .and_then(|addresses| addresses.first().cloned())
+            .filter(|address| address.port != 0 && !address.host.is_empty())
+    }
+
+    fn reset_adaptive_after_network_change(&mut self) {
+        self.stable_ticks = MORE_STABLE_TICKS;
+        self.last_stable_host = None;
+        self.adaptive_probe = None;
+        if self.adaptive && !self.io.ephemeral {
+            self.io.ephemeral = true;
+        }
+    }
+
+    fn start_adaptive_probe(&mut self, only_firewall: bool) {
+        if self.adaptive_probe.is_some() || !self.io.ephemeral {
+            return;
+        }
+        if only_firewall && !self.io.is_firewalled() {
+            return;
+        }
+
+        let Some(current) = self.current_nat_address() else {
+            if !only_firewall {
+                self.last_stable_host = None;
+                self.stable_ticks = MORE_STABLE_TICKS;
+            }
+            return;
+        };
+
+        if !only_firewall {
+            self.last_stable_host = Some(current.host.clone());
+            self.stable_ticks = MORE_STABLE_TICKS;
+        }
+
+        // Once the primary server socket is already known open, dht-rpc can
+        // promote directly from the stable NAT sample without another probe.
+        if !self.io.is_firewalled() {
+            if !only_firewall && current.port == self.local_port {
+                self.promote_persistent(current);
+            }
+            return;
+        }
+
+        let mut peers = {
+            let table = match self.table.lock() {
+                Ok(table) => table,
+                Err(_) => return,
+            };
+            table
+                .closest(table.id(), 5)
+                .into_iter()
+                .map(|node| Ipv4Peer {
+                    host: node.host.clone(),
+                    port: node.port,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        if peers.len() < 5 {
+            for bootstrap in &self.config.bootstrap {
+                let Some((host, port)) = parse_bootstrap_str(bootstrap) else {
+                    continue;
+                };
+                if peers
+                    .iter()
+                    .any(|peer| peer.host == host && peer.port == port)
+                {
+                    continue;
+                }
+                peers.push(Ipv4Peer { host, port });
+                if peers.len() == 5 {
+                    break;
+                }
+            }
+        }
+
+        if peers.is_empty() {
+            return;
+        }
+
+        let generation = self.next_adaptive_probe_generation;
+        self.next_adaptive_probe_generation = self.next_adaptive_probe_generation.wrapping_add(1);
+        let total = peers.len();
+        self.adaptive_probe = Some(AdaptiveProbeState {
+            generation,
+            only_firewall,
+            pending: 0,
+            total,
+            responses: Vec::new(),
+        });
+
+        let value = self.local_port.to_le_bytes().to_vec();
+        let server_socket = self.io.server_socket();
+        for peer in peers {
+            let params = RequestParams {
+                to: peer,
+                token: None,
+                internal: true,
+                command: CMD_PING_NAT,
+                target: None,
+                value: Some(value.clone()),
+                timeout_ms: None,
+                retries: Some(0),
+                ttl: None,
+                force: false,
+            };
+            if let Some(tid) = self.io.send_request_via_socket(params, &server_socket) {
+                if let Some(probe) = self.adaptive_probe.as_mut() {
+                    probe.pending += 1;
+                }
+                self.standalone_tids
+                    .insert(tid, StandaloneRequest::AdaptiveProbe { generation });
+            }
+        }
+
+        if self
+            .adaptive_probe
+            .as_ref()
+            .is_some_and(|probe| probe.pending == 0)
+        {
+            self.adaptive_probe = None;
+        }
+    }
+
+    fn finish_adaptive_probe_request(&mut self, generation: u64, observation: Option<Ipv4Peer>) {
+        let Some(probe) = self.adaptive_probe.as_mut() else {
+            return;
+        };
+        if probe.generation != generation {
+            return;
+        }
+        if let Some(observation) = observation {
+            probe.responses.push(observation);
+        }
+        probe.pending = probe.pending.saturating_sub(1);
+        if probe.pending != 0 {
+            return;
+        }
+
+        let probe = self.adaptive_probe.take().expect("adaptive probe present");
+        let threshold = if probe.total >= 5 { 3 } else { 1 };
+        let client_host = self.current_nat_address().map(|address| address.host);
+        let mut counts: HashMap<(String, u16), usize> = HashMap::new();
+        for response in probe.responses {
+            *counts.entry((response.host, response.port)).or_default() += 1;
+        }
+        let candidate = counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .filter(|(_, count)| *count >= threshold)
+            .map(|((host, port), _)| Ipv4Peer { host, port })
+            .filter(|candidate| candidate.port == self.local_port)
+            .filter(|candidate| client_host.as_ref() == Some(&candidate.host));
+
+        let Some(candidate) = candidate else {
+            if !probe.only_firewall {
+                self.last_stable_host = client_host;
+                self.stable_ticks = MORE_STABLE_TICKS;
+            }
+            return;
+        };
+
+        self.config.firewalled = false;
+        self.io.set_firewalled(false);
+        self.nat.mark_open(Some(candidate.clone()));
+        if !probe.only_firewall && self.adaptive && self.io.ephemeral {
+            self.promote_persistent(candidate);
+        }
+    }
+
+    fn promote_persistent(&mut self, address: Ipv4Peer) {
+        if !self.io.ephemeral {
+            return;
+        }
+        self.io.ephemeral = false;
+        let new_id = peer_id(&address.host, address.port);
+        if let Ok(mut table) = self.table.lock() {
+            table.rebuild_with_id(new_id);
+        }
+        self.last_stable_host = Some(address.host);
+        self.stable_ticks = MORE_STABLE_TICKS;
+        if self.bootstrapped {
+            self.run_refresh();
         }
     }
 
@@ -1360,11 +2015,11 @@ impl DhtNode {
         let elapsed = now.duration_since(self.last_tick_time).as_millis() as u64;
 
         if elapsed > SLEEPING_INTERVAL_MS {
-            self.tick += 2 * OLD_NODE;
-            self.tick += 8 - (self.tick & 7);
+            self.tick = tick_after_wakeup(self.tick);
             self.refresh_ticks = 1;
+            self.reset_adaptive_after_network_change();
         } else {
-            self.tick += 1;
+            self.tick = self.tick.saturating_add(1);
         }
 
         self.last_tick_time = now;
@@ -1372,6 +2027,21 @@ impl DhtNode {
 
         if !self.bootstrapped {
             return;
+        }
+
+        if self.adaptive && self.io.ephemeral {
+            self.stable_ticks = self.stable_ticks.saturating_sub(1);
+            if self.stable_ticks == 0 && self.adaptive_probe.is_none() {
+                let current_host = self.current_nat_address().map(|address| address.host);
+                if self.last_stable_host.is_some() && self.last_stable_host == current_host {
+                    self.stable_ticks = MORE_STABLE_TICKS;
+                } else {
+                    self.start_adaptive_probe(false);
+                    if self.stable_ticks == 0 {
+                        self.stable_ticks = MORE_STABLE_TICKS;
+                    }
+                }
+            }
         }
 
         if (self.tick & 7) == 0 {
@@ -1386,7 +2056,7 @@ impl DhtNode {
     }
 
     fn ping_some(&mut self) {
-        let cnt = if !self.standalone_tids.is_empty() {
+        let base_cnt = if self.io.inflight_len() > 2 {
             3usize
         } else {
             5
@@ -1403,6 +2073,11 @@ impl DhtNode {
                 return;
             }
             let all = table.closest(table.id(), table.len().min(50));
+            let cnt = all
+                .iter()
+                .min_by_key(|n| n.seen_tick)
+                .map(|oldest| maintenance_ping_limit(base_cnt, self.tick, oldest.pinged_tick))
+                .unwrap_or(base_cnt);
             let mut v: Vec<_> = all
                 .iter()
                 .filter(|n| n.pinged_tick < self.tick)
@@ -1428,8 +2103,11 @@ impl DhtNode {
                 value: None,
                 timeout_ms: None,
                 retries: None,
+                ttl: None,
+                force: false,
             };
             if let Some(tid) = self.io.create_request(params) {
+                self.checks += 1;
                 self.standalone_tids.insert(
                     tid,
                     StandaloneRequest::Check {
@@ -1478,18 +2156,21 @@ impl DhtNode {
             Arc::clone(&self.table),
             own_id,
         );
+        self.query_total = self.query_total.saturating_add(1);
         q.add_from_table();
 
         let reqs = q.poll_requests();
-        self.dispatch_query_requests(query_id, reqs);
-        self.active_queries.insert(query_id, q);
+        if !q.is_finished() {
+            self.active_queries.insert(query_id, q);
+            self.dispatch_query_requests(query_id, reqs);
+        }
 
         tokio::spawn(async move {
             let _ = result_rx.await;
         });
     }
 
-    fn handle_command(&mut self, cmd: DhtCommand) -> bool {
+    async fn handle_command(&mut self, cmd: DhtCommand) -> bool {
         match cmd {
             DhtCommand::Bootstrapped { reply_tx } => {
                 if self.bootstrapped {
@@ -1502,18 +2183,24 @@ impl DhtNode {
             DhtCommand::Ping {
                 host,
                 port,
+                options,
                 reply_tx,
             } => {
-                let target = self.table.lock().ok().map(|t| *t.id());
+                if self.suspended {
+                    let _ = reply_tx.send(Err(DhtError::Suspended));
+                    return false;
+                }
                 let params = RequestParams {
                     to: Ipv4Peer { host, port },
                     token: None,
                     internal: true,
-                    command: CMD_FIND_NODE,
-                    target,
-                    value: None,
+                    command: CMD_PING,
+                    target: None,
+                    value: (options.size > 0).then(|| vec![0; options.size]),
                     timeout_ms: None,
-                    retries: None,
+                    retries: (!options.retry).then_some(0),
+                    ttl: options.ttl,
+                    force: false,
                 };
                 if let Some(tid) = self.io.create_request(params) {
                     self.standalone_tids
@@ -1523,19 +2210,93 @@ impl DhtNode {
                 }
             }
 
+            DhtCommand::DelayedPing {
+                host,
+                port,
+                delay,
+                options,
+                reply_tx,
+            } => {
+                if self.suspended {
+                    let _ = reply_tx.send(Err(DhtError::Suspended));
+                    return false;
+                }
+                if delay > self.config.max_ping_delay {
+                    let _ = reply_tx.send(Err(DhtError::RequestFailed(format!(
+                        "delay exceeds max delay: {}ms",
+                        self.config.max_ping_delay.as_millis()
+                    ))));
+                    return false;
+                }
+                let delay_ms = match u32::try_from(delay.as_millis()) {
+                    Ok(delay_ms) => delay_ms,
+                    Err(_) => {
+                        let _ = reply_tx.send(Err(DhtError::RequestFailed(
+                            "delay exceeds uint32 wire range".into(),
+                        )));
+                        return false;
+                    }
+                };
+                let params = RequestParams {
+                    to: Ipv4Peer { host, port },
+                    token: None,
+                    internal: true,
+                    command: CMD_DELAYED_PING,
+                    target: None,
+                    value: Some(delay_ms.to_le_bytes().to_vec()),
+                    timeout_ms: Some(
+                        u64::from(delay_ms).saturating_add(DELAYED_PING_NETWORK_OVERHEAD_MS),
+                    ),
+                    retries: (!options.retry).then_some(0),
+                    ttl: options.ttl,
+                    force: false,
+                };
+                if let Some(tid) = self.io.create_request(params) {
+                    self.standalone_tids
+                        .insert(tid, StandaloneRequest::UserRequest(reply_tx));
+                } else {
+                    let _ = reply_tx.send(Err(DhtError::Destroyed));
+                }
+            }
+
             DhtCommand::FindNode { target, reply_tx } => {
-                self.start_query(target, true, CMD_FIND_NODE, None, false, None, reply_tx);
+                if self.suspended {
+                    let _ = reply_tx.send(Err(DhtError::Suspended));
+                    return false;
+                }
+                self.start_query(
+                    target,
+                    true,
+                    CMD_FIND_NODE,
+                    None,
+                    false,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                    false,
+                    None,
+                    reply_tx,
+                );
             }
 
             DhtCommand::Query { params, reply_tx } => {
-                let concurrency = params.concurrency.unwrap_or(self.config.concurrency);
+                if self.suspended {
+                    let _ = reply_tx.send(Err(DhtError::Suspended));
+                    return false;
+                }
                 self.start_query(
                     params.target,
                     false,
                     params.command,
                     params.value,
                     params.commit,
-                    Some(concurrency),
+                    params.concurrency,
+                    params.nodes,
+                    params.replies,
+                    params.only_closest_nodes,
+                    params.force,
+                    params.retries,
                     reply_tx,
                 );
             }
@@ -1544,8 +2305,13 @@ impl DhtNode {
                 params,
                 host,
                 port,
+                socket,
                 reply_tx,
             } => {
+                if self.suspended {
+                    let _ = reply_tx.send(Err(DhtError::Suspended));
+                    return false;
+                }
                 let rparams = RequestParams {
                     to: Ipv4Peer { host, port },
                     token: params.token,
@@ -1555,8 +2321,14 @@ impl DhtNode {
                     value: params.value,
                     timeout_ms: params.timeout_ms,
                     retries: params.retries,
+                    ttl: params.ttl,
+                    force: false,
                 };
-                if let Some(tid) = self.io.create_request(rparams) {
+                let tid = match socket.as_ref() {
+                    Some(socket) => self.io.send_request_via_socket(rparams, socket),
+                    None => self.io.create_request(rparams),
+                };
+                if let Some(tid) = tid {
                     self.standalone_tids
                         .insert(tid, StandaloneRequest::UserRequest(reply_tx));
                 } else {
@@ -1572,6 +2344,9 @@ impl DhtNode {
                 preserve_tid,
                 socket,
             } => {
+                if self.suspended {
+                    return false;
+                }
                 self.io.relay_with_socket(
                     command,
                     target,
@@ -1589,14 +2364,19 @@ impl DhtNode {
                 value,
                 include_token,
                 include_closer_nodes,
+                socket,
             } => {
-                self.io.reply_to_with_metadata(
+                if self.suspended {
+                    return false;
+                }
+                self.io.reply_to_with_metadata_on_socket(
                     tid,
                     target,
                     &to,
                     value,
                     include_token,
                     include_closer_nodes,
+                    socket.as_ref(),
                 );
             }
 
@@ -1607,12 +2387,94 @@ impl DhtNode {
             }
 
             DhtCommand::TableSize { reply_tx } => {
-                let size = self
-                    .table
-                    .lock()
-                    .map(|t| t.len())
-                    .unwrap_or(0);
+                let size = self.table.lock().map(|t| t.len()).unwrap_or(0);
                 let _ = reply_tx.send(size);
+            }
+
+            DhtCommand::Stats { reply_tx } => {
+                let _ = reply_tx.send(DhtRpcStats {
+                    queries: DhtQueryStats {
+                        active: self.active_queries.len() as u64,
+                        total: self.query_total,
+                    },
+                    requests: self.io.stats.clone(),
+                });
+            }
+
+            DhtCommand::Suspend { reply_tx } => {
+                if self.suspended {
+                    let _ = reply_tx.send(Ok(()));
+                    return false;
+                }
+
+                self.suspended = true;
+                self.bootstrap_query_id = None;
+                self.active_queries.clear();
+                self.tid_to_query.clear();
+                self.slow_query_tids.clear();
+                for (_, request) in self.standalone_tids.drain() {
+                    match request {
+                        StandaloneRequest::Ping(tx) => {
+                            let _ = tx.send(Err(DhtError::Suspended));
+                        }
+                        StandaloneRequest::UserRequest(tx) => {
+                            let _ = tx.send(Err(DhtError::Suspended));
+                        }
+                        StandaloneRequest::Reping { .. }
+                        | StandaloneRequest::Check { .. }
+                        | StandaloneRequest::AdaptiveProbe { .. } => {}
+                    }
+                }
+                self.adaptive_probe = None;
+                let result = self.io.suspend().await.map_err(DhtError::from);
+                let _ = reply_tx.send(result);
+            }
+
+            DhtCommand::Resume { reply_tx } => {
+                if !self.suspended {
+                    let _ = reply_tx.send(Ok(()));
+                    return false;
+                }
+                let result = self.io.resume().await.map_err(DhtError::from);
+                if result.is_ok() {
+                    self.local_port = self
+                        .io
+                        .server_local_addr()
+                        .await
+                        .map(|addr| addr.port())
+                        .unwrap_or(self.local_port);
+                    self.suspended = false;
+                    self.tick = tick_after_wakeup(self.tick);
+                    self.refresh_ticks = 0;
+                    self.last_tick_time = Instant::now();
+                    self.reset_adaptive_after_network_change();
+                    if !self.bootstrapped {
+                        let own_id = { self.table.lock().ok().map(|table| *table.id()) };
+                        if let Some(own_id) = own_id {
+                            self.start_bootstrap(own_id);
+                        }
+                    }
+                }
+                let _ = reply_tx.send(result);
+            }
+
+            DhtCommand::NetworkChanged { reply_tx } => {
+                // Interface/address changes invalidate NAT samples and should
+                // force routing/bootstrap maintenance, but existing sockets
+                // remain usable on platforms where the route itself survives.
+                self.addr_samples.clear();
+                self.nat = Nat::new(self.config.firewalled);
+                self.refresh_ticks = 0;
+                self.tick = tick_after_wakeup(self.tick);
+                self.last_tick_time = Instant::now();
+                self.reset_adaptive_after_network_change();
+                if !self.suspended {
+                    let own_id = self.table.lock().ok().map(|table| *table.id());
+                    if let Some(own_id) = own_id {
+                        self.start_bootstrap(own_id);
+                    }
+                }
+                let _ = reply_tx.send(Ok(()));
             }
 
             DhtCommand::Destroy { reply_tx } => {
@@ -1626,7 +2488,11 @@ impl DhtNode {
             }
 
             DhtCommand::TableId { reply_tx } => {
-                let id = self.table.lock().ok().map(|t| *t.id());
+                let id = if self.io.ephemeral {
+                    None
+                } else {
+                    self.table.lock().ok().map(|t| *t.id())
+                };
                 let _ = reply_tx.send(id);
             }
 
@@ -1641,11 +2507,14 @@ impl DhtNode {
             }
 
             DhtCommand::RemoteAddress { reply_tx } => {
-                let addr = self
-                    .nat
-                    .addresses
-                    .as_ref()
-                    .and_then(|addrs| addrs.first().cloned());
+                // dht-rpc remoteAddress() is deliberately stricter than the
+                // NAT sampler's best reflexive observation. It is exposed
+                // only after the server socket has been proven reachable and
+                // only while its bound port matches the observed external
+                // port. A firewalled/port-remapped node returns null.
+                let observed = self.nat.addresses.as_ref().and_then(|addrs| addrs.first());
+                let addr =
+                    public_remote_address(self.io.is_firewalled(), self.local_port, observed);
                 let firewall = self.nat.firewall;
                 let _ = reply_tx.send((addr, firewall));
             }
@@ -1659,16 +2528,17 @@ impl DhtNode {
                 socket,
                 reply_tx,
             } => {
-                let id_target = self.table.lock().ok().map(|t| *t.id());
                 let params = RequestParams {
                     to: target,
                     token: None,
                     internal: true,
-                    command: CMD_FIND_NODE,
-                    target: id_target,
+                    command: CMD_PING,
+                    target: None,
                     value: None,
                     timeout_ms: None,
                     retries: None,
+                    ttl: None,
+                    force: false,
                 };
                 if let Some(tid) = self.io.send_request_via_socket(params, &socket) {
                     self.standalone_tids
@@ -1690,7 +2560,12 @@ impl DhtNode {
         value: Option<Vec<u8>>,
         commit: bool,
         concurrency: Option<usize>,
-        reply_tx: oneshot::Sender<Result<Vec<QueryReply>, DhtError>>,
+        nodes: Vec<Ipv4Peer>,
+        closest_replies: Vec<QueryReply>,
+        only_closest_nodes: bool,
+        force: bool,
+        retries: Option<u32>,
+        reply_tx: oneshot::Sender<Result<QueryResult, DhtError>>,
     ) {
         let own_id = {
             let table = match self.table.lock() {
@@ -1703,7 +2578,13 @@ impl DhtNode {
             *table.id()
         };
 
-        let concurrency = concurrency.unwrap_or(self.config.concurrency);
+        // dht-rpc treats `0` as unset because JavaScript's `||` falls back to
+        // the configured concurrency. Taking zero literally leaves a query
+        // with pending nodes but no possible request slots, so it never
+        // finishes.
+        let concurrency = concurrency
+            .filter(|&value| value != 0)
+            .unwrap_or(self.config.concurrency);
         let (result_tx, result_rx) = oneshot::channel::<QueryResult>();
         let query_id = self.next_query_id;
         self.next_query_id += 1;
@@ -1720,17 +2601,43 @@ impl DhtNode {
             Arc::clone(&self.table),
             own_id,
         );
+        self.query_total = self.query_total.saturating_add(1);
 
-        q.add_from_table();
+        q.set_force(force);
+        q.set_filter_node(self.config.filter_node);
+        if let Some(retries) = retries {
+            q.set_retries(retries);
+        }
+        if !nodes.is_empty() {
+            let seeds = nodes
+                .iter()
+                .map(|node| (node.host.clone(), node.port))
+                .collect::<Vec<_>>();
+            q.add_seed_nodes(&seeds);
+        } else if !closest_replies.is_empty() {
+            q.add_replies(&closest_replies);
+        }
+        q.set_only_closest_nodes(only_closest_nodes);
+        if nodes.is_empty() && closest_replies.is_empty() && !only_closest_nodes {
+            q.add_from_table();
+        }
 
         let reqs = q.poll_requests();
-        self.dispatch_query_requests(query_id, reqs);
-        self.active_queries.insert(query_id, q);
+        if !q.is_finished() {
+            self.active_queries.insert(query_id, q);
+            self.dispatch_query_requests(query_id, reqs);
+        }
 
         tokio::spawn(async move {
             match result_rx.await {
                 Ok(result) => {
-                    let _ = reply_tx.send(Ok(result.closest_replies));
+                    if commit && !result.commit_ok {
+                        let _ = reply_tx.send(Err(DhtError::RequestFailed(
+                            "commit failed: no closest node accepted the update".into(),
+                        )));
+                    } else {
+                        let _ = reply_tx.send(Ok(result));
+                    }
                 }
                 Err(_) => {
                     let _ = reply_tx.send(Err(DhtError::ChannelClosed));
@@ -1740,24 +2647,43 @@ impl DhtNode {
     }
 
     fn dispatch_query_requests(&mut self, query_id: u64, requests: Vec<QueryRequest>) {
-        for req in requests {
+        let mut requests = std::collections::VecDeque::from(requests);
+        while let Some(req) = requests.pop_front() {
             match req {
                 QueryRequest::Query(params) => {
+                    let to = params.to.clone();
                     if let Some(tid) = self.io.create_request(params) {
                         self.tid_to_query.insert(tid, (query_id, false));
+                    } else if let Some(query) = self.active_queries.get_mut(&query_id) {
+                        requests.extend(query.on_timeout(&to));
                     }
                 }
                 QueryRequest::Commit(params) => {
                     if let Some(tid) = self.io.create_request(params) {
                         self.tid_to_query.insert(tid, (query_id, true));
+                    } else if let Some(query) = self.active_queries.get_mut(&query_id) {
+                        query.on_commit_done(false);
                     }
                 }
                 QueryRequest::DownHint(params) => {
-                    if self.down_hints_per_tick < DOWN_HINTS_RATE_LIMIT {
+                    if self.config.send_down_hints
+                        && (self.config.down_hints_rate_limit == u32::MAX
+                            || self.down_hints_per_tick < self.config.down_hints_rate_limit)
+                    {
                         self.down_hints_per_tick += 1;
                         let _ = self.io.create_request(params);
                     }
                 }
+            }
+
+            if self
+                .active_queries
+                .get(&query_id)
+                .is_some_and(Query::is_finished)
+            {
+                self.active_queries.remove(&query_id);
+                self.on_query_removed(query_id);
+                break;
             }
         }
     }
@@ -1849,18 +2775,21 @@ impl DhtNode {
                                 .cmp(&b.pinged_tick)
                                 .then(a.added_tick.cmp(&b.added_tick))
                         })
-                        .map(|n| (n.id, n.host.clone(), n.port, n.seen_tick))
+                        .map(|n| {
+                            (
+                                n.id,
+                                n.host.clone(),
+                                n.port,
+                                n.seen_tick,
+                                n.pinged_tick,
+                                n.added_tick,
+                            )
+                        })
                 };
 
-                if let Some((old_id, old_host, old_port, last_seen)) = oldest {
-                    if self.tick - last_seen < RECENT_NODE
-                        && self.tick.saturating_sub(
-                            self.table
-                                .lock()
-                                .ok()
-                                .and_then(|t| t.get(&old_id).map(|n| n.added_tick))
-                                .unwrap_or(0),
-                        ) > OLD_NODE
+                if let Some((old_id, old_host, old_port, last_seen, last_pinged, added)) = oldest {
+                    if self.tick.saturating_sub(last_pinged) < RECENT_NODE
+                        && self.tick.saturating_sub(added) > OLD_NODE
                     {
                         return;
                     }
@@ -1883,6 +2812,8 @@ impl DhtNode {
                         value: None,
                         timeout_ms: None,
                         retries: None,
+                        ttl: None,
+                        force: false,
                     };
                     if let Some(tid) = self.io.create_request(params) {
                         self.repinging += 1;
@@ -1903,6 +2834,17 @@ impl DhtNode {
     }
 
     fn on_query_removed(&mut self, query_id: u64) {
+        let tids: Vec<u16> = self
+            .tid_to_query
+            .iter()
+            .filter_map(|(tid, (owner, _))| (*owner == query_id).then_some(*tid))
+            .collect();
+        for tid in tids {
+            self.tid_to_query.remove(&tid);
+            self.slow_query_tids.remove(&tid);
+            self.io.cancel_request(tid);
+        }
+
         if self.bootstrap_query_id == Some(query_id) {
             self.bootstrap_query_id = None;
             self.mark_bootstrapped();
@@ -1947,6 +2889,10 @@ impl DhtNode {
         for tx in self.bootstrap_waiters.drain(..) {
             let _ = tx.send(Ok(()));
         }
+        if self.config.quick_firewall && self.io.ephemeral && self.io.is_firewalled() {
+            self.quick_firewall_done = true;
+            self.start_adaptive_probe(true);
+        }
     }
 
     fn determine_address_from_samples(&self) -> Option<Ipv4Peer> {
@@ -1973,28 +2919,63 @@ impl DhtNode {
     }
 }
 
+fn tick_after_wakeup(tick: u64) -> u64 {
+    // dht-rpc `_onwakeup()` first makes all existing nodes old, then aligns
+    // the tick to low bits `110`. That makes the normal `(tick & 7) === 0`
+    // maintenance ping happen two ticks later while the refresh counter is
+    // still forced to run immediately on the wakeup tick.
+    let aged = tick.saturating_add(2 * OLD_NODE);
+    (aged & !7).saturating_add(6)
+}
+
+fn maintenance_ping_limit(base: usize, tick: u64, oldest_pinged: u64) -> usize {
+    if tick.saturating_sub(oldest_pinged) < RECENT_NODE {
+        2
+    } else {
+        base
+    }
+}
+
 // ── Spawn ─────────────────────────────────────────────────────────────────────
 
 /// Spawns a DHT node and returns its join handle and public handle.
 pub async fn spawn(
     runtime: &UdxRuntime,
-    config: DhtConfig,
+    mut config: DhtConfig,
 ) -> Result<(tokio::task::JoinHandle<Result<(), DhtError>>, DhtHandle), DhtError> {
+    // Mirrors `opts.concurrency || 10` in dht-rpc. A configured zero must not
+    // become a permanent zero-slot scheduler.
+    if config.concurrency == 0 {
+        config.concurrency = DhtConfig::default().concurrency;
+    }
+    if config.max_ping_delay.is_zero() {
+        config.max_ping_delay = DhtConfig::default().max_ping_delay;
+    }
+
     let table_id: NodeId = rand::random();
     let table = Arc::new(Mutex::new(RoutingTable::new(table_id)));
     let table_for_handle = Arc::clone(&table);
 
-    let ephemeral = config.ephemeral.unwrap_or(!config.bootstrap.is_empty());
+    // Adaptive dht-rpc nodes begin ephemeral and promote only after the
+    // network has proved stable. Explicit `ephemeral: false` remains the
+    // fixed persistent/bootstrap-node mode.
+    let ephemeral = config.ephemeral.unwrap_or(true);
+    let adaptive = config.ephemeral.is_none() && config.adaptive;
     let io_config = IoConfig {
         max_window: config.max_window,
         port: config.port,
+        port_range: config.port_range,
+        any_port: config.any_port,
         host: config.host.clone(),
         firewalled: config.firewalled,
         ephemeral,
+        adaptive_timeout: config.adaptive_timeout.clone(),
     };
 
     let io = Io::bind(runtime, Arc::clone(&table), io_config).await?;
-    let local_port = io.server_local_addr().await
+    let local_port = io
+        .server_local_addr()
+        .await
         .map(|a| a.port())
         .unwrap_or(config.port);
 
@@ -2008,13 +2989,42 @@ pub async fn spawn(
         }
     }
 
-    let mut config = config;
-    config.bootstrap = resolve_bootstrap_nodes(&config.bootstrap).await;
+    if !config.nodes.is_empty() {
+        let own_id = table.lock().ok().map(|table| *table.id());
+        if let Some(own_id) = own_id {
+            for peer in &config.nodes {
+                if config.filter_node.is_some_and(|filter| !filter(peer)) {
+                    continue;
+                }
+                let id = peer_id(&peer.host, peer.port);
+                if id == own_id {
+                    continue;
+                }
+                if let Ok(mut table) = table.lock() {
+                    table.add(Node {
+                        id,
+                        host: peer.host.clone(),
+                        port: peer.port,
+                        token: None,
+                        added_tick: 0,
+                        seen_tick: 0,
+                        pinged_tick: 0,
+                        down_hints: 0,
+                    });
+                }
+            }
+        }
+    }
+
+    let (resolved_bootstrap, bootstrap_fallbacks) =
+        resolve_bootstrap_nodes_with_fallbacks(&config.bootstrap).await;
+    config.bootstrap = resolved_bootstrap;
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (deferred_reply_tx, deferred_reply_rx) = mpsc::unbounded_channel();
 
     let firewalled = config.firewalled;
+    let max_ping_delay = config.max_ping_delay;
 
     let node = DhtNode {
         io,
@@ -2024,23 +3034,35 @@ pub async fn spawn(
         tick: 0,
         refresh_ticks: REFRESH_TICKS,
         repinging: 0,
+        checks: 0,
         bootstrapped: false,
         bootstrap_waiters: Vec::new(),
         active_queries: HashMap::new(),
+        query_total: 0,
         tid_to_query: HashMap::new(),
+        slow_query_tids: HashSet::new(),
         standalone_tids: HashMap::new(),
         next_query_id: 0,
         cmd_rx,
         request_subscribers: Vec::new(),
+        request_admission: Arc::new(Semaphore::new(MAX_INFLIGHT_USER_REQUESTS)),
         destroyed: false,
+        suspended: false,
         last_tick_time: Instant::now(),
         down_hints_per_tick: 0,
         bootstrap_query_id: None,
+        bootstrap_fallbacks,
         deferred_reply_tx,
         deferred_reply_rx,
         needs_id_update,
         addr_samples: Vec::new(),
         nat: Nat::new(firewalled),
+        adaptive,
+        stable_ticks: if adaptive { STABLE_TICKS } else { 0 },
+        last_stable_host: None,
+        quick_firewall_done: false,
+        adaptive_probe: None,
+        next_adaptive_probe_generation: 0,
     };
 
     let wire = node.io.wire_counters();
@@ -2049,6 +3071,7 @@ pub async fn spawn(
         cmd_tx,
         wire,
         table: Arc::clone(&table_for_handle),
+        max_ping_delay,
     };
 
     Ok((handle, dht_handle))
@@ -2072,7 +3095,9 @@ mod tests {
             command: 0,
             target: Some([0x11; 32]),
             value: None,
+            inbound_socket: None,
             reply_tx: Some(reply_tx),
+            _admission: None,
         }
     }
 
@@ -2102,6 +3127,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stats_match_dht_rpc_request_command_and_query_semantics() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let mut responder_config = DhtConfig::default();
+        responder_config.host = "127.0.0.1".into();
+        responder_config.port = 0;
+        responder_config.bootstrap.clear();
+        responder_config.firewalled = false;
+        responder_config.ephemeral = Some(false);
+        let (responder_task, responder) =
+            spawn(&runtime, responder_config).await.expect("responder");
+        let responder_port = responder.local_port().await.expect("responder port");
+
+        let mut sender_config = DhtConfig::default();
+        sender_config.host = "127.0.0.1".into();
+        sender_config.port = 0;
+        sender_config.bootstrap.clear();
+        sender_config.firewalled = false;
+        sender_config.ephemeral = Some(false);
+        let (sender_task, sender) = spawn(&runtime, sender_config).await.expect("sender");
+
+        sender
+            .ping("127.0.0.1", responder_port)
+            .await
+            .expect("ping");
+        let _ = sender
+            .find_node([0x55; 32])
+            .await
+            .expect("empty find-node query");
+
+        let sender_stats = sender.stats().await.expect("sender stats");
+        assert_eq!(sender_stats.requests.total, 2);
+        assert_eq!(sender_stats.requests.responses, 2);
+        assert_eq!(sender_stats.requests.active, 0);
+        assert_eq!(sender_stats.requests.commands[CMD_PING as usize].tx, 1);
+        assert_eq!(sender_stats.requests.commands[CMD_PING as usize].rx, 0);
+        assert_eq!(sender_stats.requests.commands[CMD_FIND_NODE as usize].tx, 1);
+        // The initial bootstrap query is a real dht-rpc Query even with an
+        // empty bootstrap set, so it contributes to the lifetime total.
+        assert_eq!(sender_stats.queries.total, 2);
+        assert_eq!(sender_stats.queries.active, 0);
+
+        let responder_stats = responder.stats().await.expect("responder stats");
+        assert_eq!(responder_stats.requests.commands[CMD_PING as usize].tx, 0);
+        assert_eq!(responder_stats.requests.commands[CMD_PING as usize].rx, 1);
+        assert_eq!(
+            responder_stats.requests.commands[CMD_FIND_NODE as usize].rx,
+            1
+        );
+
+        sender.destroy().await.expect("destroy sender");
+        sender_task
+            .await
+            .expect("sender join")
+            .expect("sender result");
+        responder.destroy().await.expect("destroy responder");
+        responder_task
+            .await
+            .expect("responder join")
+            .expect("responder result");
+    }
+
+    #[tokio::test]
     async fn user_request_reply_options_match_node_defaults_and_overrides() {
         let (tx, rx) = oneshot::channel();
         let mut req = make_user_request(tx);
@@ -2112,7 +3199,10 @@ mod tests {
         assert!(token, "Node Request.reply defaults token=true");
         assert!(closer_nodes, "Node Request.reply defaults closerNodes=true");
         assert!(to.is_none(), "destination defaults to request.from");
-        assert!(socket.is_none(), "socket defaults to inbound request socket");
+        assert!(
+            socket.is_none(),
+            "socket defaults to inbound request socket"
+        );
 
         let runtime = UdxRuntime::new().expect("runtime");
         let reply_socket = runtime.create_socket().await.expect("socket");
@@ -2230,6 +3320,275 @@ mod tests {
         assert_eq!(OLD_NODE, 360);
     }
 
+    #[test]
+    fn wakeup_tick_matches_dht_rpc_two_tick_ping_alignment() {
+        for low_bits in 0..8u64 {
+            let before = 1_000u64 + low_bits;
+            let after = tick_after_wakeup(before);
+            assert_eq!(after & 7, 6, "low bits {low_bits}");
+            assert!(after >= before + 2 * OLD_NODE - 1);
+        }
+    }
+
+    #[test]
+    fn maintenance_ping_limit_matches_dht_rpc_recent_node_rule() {
+        assert_eq!(maintenance_ping_limit(5, 100, 99), 2);
+        assert_eq!(maintenance_ping_limit(3, 100, 89), 2);
+        assert_eq!(maintenance_ping_limit(5, 100, 88), 5);
+        assert_eq!(maintenance_ping_limit(3, 100, 0), 3);
+    }
+
+    #[tokio::test]
+    async fn ping_nat_replies_to_requested_alternate_port() {
+        use std::net::UdpSocket;
+
+        let runtime = UdxRuntime::new().expect("runtime");
+        let (task, handle) = spawn(
+            &runtime,
+            DhtConfig {
+                bootstrap: vec![],
+                host: "127.0.0.1".into(),
+                ..DhtConfig::default()
+            },
+        )
+        .await
+        .expect("spawn");
+        let dht_port = handle.local_port().await.expect("local port");
+
+        let source = UdpSocket::bind("127.0.0.1:0").expect("source");
+        let alternate = UdpSocket::bind("127.0.0.1:0").expect("alternate");
+        alternate
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let alternate_port = alternate.local_addr().expect("alternate addr").port();
+
+        let request = crate::messages::Request {
+            tid: 42,
+            to: Ipv4Peer {
+                host: "127.0.0.1".into(),
+                port: dht_port,
+            },
+            id: None,
+            token: None,
+            internal: true,
+            command: CMD_PING_NAT,
+            target: None,
+            value: Some(alternate_port.to_le_bytes().to_vec()),
+        };
+        let packet = crate::messages::encode_request_to_bytes(&request).expect("encode");
+        source
+            .send_to(&packet, ("127.0.0.1", dht_port))
+            .expect("send");
+
+        let received = tokio::task::spawn_blocking(move || {
+            let mut buf = [0u8; 2048];
+            alternate
+                .recv_from(&mut buf)
+                .map(|(n, _)| buf[..n].to_vec())
+        })
+        .await
+        .expect("join")
+        .expect("alternate-port reply");
+        let crate::messages::Message::Response(response) =
+            crate::messages::decode_message(&received).expect("decode response")
+        else {
+            panic!("expected response");
+        };
+        assert_eq!(response.tid, 42);
+        assert_eq!(response.to.port, alternate_port);
+        assert!(
+            response.token.is_none(),
+            "PING_NAT replies must not carry tokens"
+        );
+        assert!(response.closer_nodes.is_empty());
+
+        handle.destroy().await.expect("destroy");
+        task.await.expect("task join").expect("task result");
+    }
+
+    #[tokio::test]
+    async fn inbound_requests_on_primary_socket_update_nat_samples() {
+        use std::net::UdpSocket;
+
+        let runtime = UdxRuntime::new().expect("runtime");
+        let (task, handle) = spawn(
+            &runtime,
+            DhtConfig {
+                bootstrap: vec![],
+                host: "127.0.0.1".into(),
+                ..DhtConfig::default()
+            },
+        )
+        .await
+        .expect("spawn");
+
+        // A firewalled dht-rpc node samples requests received on its primary
+        // client socket. Three independent peers reporting the same observed
+        // address are enough for HyperDHT's NAT classifier to settle on a
+        // consistent mapping.
+        let primary = handle
+            .server_socket()
+            .await
+            .expect("primary socket")
+            .expect("primary socket present");
+        let primary_addr = primary.local_addr().await.expect("primary addr");
+        let observed = Ipv4Peer {
+            host: "203.0.113.9".into(),
+            port: primary_addr.port(),
+        };
+
+        for tid in 44..47u16 {
+            let source = UdpSocket::bind("127.0.0.1:0").expect("source");
+            let source_port = source.local_addr().expect("source addr").port();
+            let request = crate::messages::Request {
+                tid,
+                to: observed.clone(),
+                id: Some(peer_id("127.0.0.1", source_port)),
+                token: None,
+                internal: true,
+                command: CMD_PING,
+                target: None,
+                value: None,
+            };
+            let packet = crate::messages::encode_request_to_bytes(&request).expect("encode");
+            source.send_to(&packet, primary_addr).expect("send");
+        }
+
+        let firewall = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let firewall = handle.firewalled().await.expect("firewall state");
+                if firewall != crate::hyperdht_messages::FIREWALL_UNKNOWN {
+                    break firewall;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("NAT classification");
+        assert_eq!(firewall, crate::hyperdht_messages::FIREWALL_CONSISTENT);
+        assert!(
+            handle
+                .remote_address()
+                .await
+                .expect("remote address")
+                .is_none(),
+            "dht-rpc remoteAddress() stays hidden until inbound server reachability is proven"
+        );
+
+        handle.destroy().await.expect("destroy");
+        task.await.expect("task join").expect("task result");
+    }
+
+    #[tokio::test]
+    async fn delayed_ping_above_node_limit_is_ignored() {
+        use std::io::ErrorKind;
+        use std::net::UdpSocket;
+
+        let runtime = UdxRuntime::new().expect("runtime");
+        let (task, handle) = spawn(
+            &runtime,
+            DhtConfig {
+                bootstrap: vec![],
+                host: "127.0.0.1".into(),
+                ..DhtConfig::default()
+            },
+        )
+        .await
+        .expect("spawn");
+        let dht_port = handle.local_port().await.expect("local port");
+
+        let source = UdpSocket::bind("127.0.0.1:0").expect("source");
+        source
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .expect("timeout");
+        let request = crate::messages::Request {
+            tid: 43,
+            to: Ipv4Peer {
+                host: "127.0.0.1".into(),
+                port: dht_port,
+            },
+            id: None,
+            token: None,
+            internal: true,
+            command: CMD_DELAYED_PING,
+            target: None,
+            value: Some(10_001u32.to_le_bytes().to_vec()),
+        };
+        let packet = crate::messages::encode_request_to_bytes(&request).expect("encode");
+        source
+            .send_to(&packet, ("127.0.0.1", dht_port))
+            .expect("send");
+
+        let result = tokio::task::spawn_blocking(move || {
+            let mut buf = [0u8; 2048];
+            source.recv_from(&mut buf)
+        })
+        .await
+        .expect("join");
+        let err = result.expect_err("over-limit delayed ping must not reply");
+        assert!(matches!(
+            err.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut
+        ));
+
+        handle.destroy().await.expect("destroy");
+        task.await.expect("task join").expect("task result");
+    }
+
+    #[tokio::test]
+    async fn delayed_ping_obeys_configured_maximum_and_wire_delay() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let config = DhtConfig {
+            bootstrap: vec![],
+            host: "127.0.0.1".into(),
+            max_ping_delay: Duration::from_millis(100),
+            ..DhtConfig::default()
+        };
+        let (receiver_task, receiver) = spawn(&runtime, config.clone()).await.expect("receiver");
+        let (sender_task, sender) = spawn(&runtime, config).await.expect("sender");
+        let receiver_port = receiver.local_port().await.expect("receiver port");
+
+        let start = Instant::now();
+        let response = sender
+            .delayed_ping("127.0.0.1", receiver_port, Duration::from_millis(25))
+            .await
+            .expect("delayed ping");
+        assert_eq!(response.from.port, receiver_port);
+        assert!(start.elapsed() >= Duration::from_millis(20));
+
+        let err = sender
+            .delayed_ping("127.0.0.1", receiver_port, Duration::from_millis(101))
+            .await
+            .expect_err("over-limit delay must be rejected locally");
+        assert!(matches!(err, DhtError::RequestFailed(_)));
+
+        sender.destroy().await.expect("destroy sender");
+        receiver.destroy().await.expect("destroy receiver");
+        sender_task
+            .await
+            .expect("sender join")
+            .expect("sender task");
+        receiver_task
+            .await
+            .expect("receiver join")
+            .expect("receiver task");
+    }
+
+    #[test]
+    fn remote_address_requires_open_firewall_and_matching_server_port() {
+        let observed = Ipv4Peer {
+            host: "203.0.113.9".into(),
+            port: 49_737,
+        };
+        assert!(public_remote_address(true, 49_737, Some(&observed)).is_none());
+        assert!(public_remote_address(false, 49_738, Some(&observed)).is_none());
+        assert_eq!(
+            public_remote_address(false, 49_737, Some(&observed)),
+            Some(observed)
+        );
+        assert!(public_remote_address(false, 49_737, None).is_none());
+    }
+
     #[tokio::test]
     async fn remote_address_starts_unsettled() {
         use libudx::UdxRuntime;
@@ -2254,6 +3613,125 @@ mod tests {
             crate::hyperdht_messages::FIREWALL_UNKNOWN,
             "firewalled flag should start as UNKNOWN for a firewalled node"
         );
+
+        let _ = handle.destroy().await;
+    }
+
+    #[tokio::test]
+    async fn query_does_not_hang_when_request_creation_fails() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let (_task, handle) = spawn(
+            &runtime,
+            DhtConfig {
+                bootstrap: vec![],
+                ephemeral: Some(true),
+                ..DhtConfig::default()
+            },
+        )
+        .await
+        .expect("spawn");
+
+        handle.insert_node_for_test(Node {
+            id: [0x44; 32],
+            host: "not a socket address".into(),
+            port: 1234,
+            token: None,
+            added_tick: 0,
+            seen_tick: 0,
+            pinged_tick: 0,
+            down_hints: 0,
+        });
+
+        let replies =
+            tokio::time::timeout(Duration::from_millis(250), handle.find_node([0x55; 32]))
+                .await
+                .expect("query must resolve instead of keeping a phantom inflight request")
+                .expect("failed local dispatch is handled like an unreachable peer");
+        assert!(replies.is_empty());
+
+        let _ = handle.destroy().await;
+    }
+
+    #[tokio::test]
+    async fn zero_config_concurrency_falls_back_to_default() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let (_task, handle) = spawn(
+            &runtime,
+            DhtConfig {
+                bootstrap: vec![],
+                ephemeral: Some(true),
+                concurrency: 0,
+                ..DhtConfig::default()
+            },
+        )
+        .await
+        .expect("spawn");
+
+        handle.insert_node_for_test(Node {
+            id: [0x64; 32],
+            host: "not a socket address".into(),
+            port: 1234,
+            token: None,
+            added_tick: 0,
+            seen_tick: 0,
+            pinged_tick: 0,
+            down_hints: 0,
+        });
+
+        let replies =
+            tokio::time::timeout(Duration::from_millis(250), handle.find_node([0x65; 32]))
+                .await
+                .expect("zero configured concurrency must not stall the query")
+                .expect("failed local dispatch is handled like an unreachable peer");
+        assert!(replies.is_empty());
+
+        let _ = handle.destroy().await;
+    }
+
+    #[tokio::test]
+    async fn zero_query_concurrency_falls_back_to_configured_value() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let (_task, handle) = spawn(
+            &runtime,
+            DhtConfig {
+                bootstrap: vec![],
+                ephemeral: Some(true),
+                ..DhtConfig::default()
+            },
+        )
+        .await
+        .expect("spawn");
+
+        handle.insert_node_for_test(Node {
+            id: [0x74; 32],
+            host: "not a socket address".into(),
+            port: 1234,
+            token: None,
+            added_tick: 0,
+            seen_tick: 0,
+            pinged_tick: 0,
+            down_hints: 0,
+        });
+
+        let replies = tokio::time::timeout(
+            Duration::from_millis(250),
+            handle.query(UserQueryParams {
+                target: [0x75; 32],
+                command: CMD_FIND_NODE,
+                value: None,
+                commit: false,
+                concurrency: Some(0),
+                nodes: Vec::new(),
+                replies: Vec::new(),
+                only_closest_nodes: false,
+                force: false,
+                retries: None,
+            }),
+        )
+        .await
+        .expect("zero query concurrency must not stall the query")
+        .expect("failed local dispatch is handled like an unreachable peer");
+        assert!(replies.is_empty());
 
         let _ = handle.destroy().await;
     }

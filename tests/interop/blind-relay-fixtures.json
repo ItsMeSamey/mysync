@@ -1,6 +1,6 @@
 {
   "generated_by": "blind-relay golden fixture generator",
-  "blind_relay_version": "1.4.0",
+  "blind_relay_version": "1.6.1",
   "fixtures": [
     {
       "label": "pair: initiator, small ids",

@@ -95,7 +95,7 @@ The config file uses the TOML format.
 | `stats_interval` | `u64` | `60` | Interval in seconds for logging node statistics. |
 | `max_records` | `usize` | `65536` | Maximum number of DHT records to store. |
 | `max_lru_size` | `usize` | `65536` | Maximum size of the LRU cache for routing. |
-| `max_per_key` | `usize` | `20` | Maximum records allowed per key. |
+| `max_per_key` | `usize` | `usize::MAX` | Optional per-key storage cap. HyperDHT's 20-peer limit applies to each lookup reply, not stored records. |
 | `max_record_age` | `u64` | `1200` | Maximum age in seconds for DHT records. |
 | `max_lru_age` | `u64` | `1200` | Maximum age in seconds for LRU entries. |
 

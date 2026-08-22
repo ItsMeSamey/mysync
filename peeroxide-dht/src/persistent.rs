@@ -13,30 +13,35 @@
 #![allow(missing_docs)]
 #![deny(clippy::all)]
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::compact_encoding::{decode_uint, State};
+use rand::seq::index;
+
+use crate::compact_encoding::{State, decode_uint};
 use crate::crypto::{
-    ann_signable, hash, mutable_signable, verify_detached, NS_ANNOUNCE, NS_MUTABLE_PUT,
-    NS_UNANNOUNCE,
+    NS_ANNOUNCE, NS_MUTABLE_PUT, NS_UNANNOUNCE, ann_signable, hash, mutable_signable,
+    verify_detached,
 };
 use crate::hyperdht_messages::{
-    decode_announce_from_bytes, decode_mutable_get_response_from_bytes,
-    decode_mutable_put_request_from_bytes, encode_hyper_peer_to_bytes,
-    encode_lookup_raw_reply_to_bytes, encode_mutable_get_response_to_bytes, HyperPeer,
-    LookupRawReply, MutableGetResponse,
+    HyperPeer, LookupRawReply, MutableGetResponse, decode_announce_from_bytes,
+    decode_mutable_get_response_from_bytes, decode_mutable_put_request_from_bytes,
+    encode_hyper_peer_to_bytes, encode_lookup_raw_reply_to_bytes,
+    encode_mutable_get_response_to_bytes,
 };
 use crate::messages::Ipv4Peer;
 use crate::peer::NodeId;
 
 fn to_hex(bytes: impl AsRef<[u8]>) -> String {
     let bytes = bytes.as_ref();
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-        use std::fmt::Write;
-        write!(s, "{b:02x}").ok();
-        s
-    })
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            use std::fmt::Write;
+            write!(s, "{b:02x}").ok();
+            s
+        })
 }
 
 // ── Error codes ───────────────────────────────────────────────────────────────
@@ -71,7 +76,11 @@ impl Default for PersistentConfig {
         Self {
             max_records: 65536,
             max_record_age: Duration::from_secs(20 * 60),
-            max_per_key: 20,
+            // HyperDHT limits LOOKUP replies to 20 records, but record-cache
+            // itself does not impose a per-topic storage cap. Keep this
+            // extension effectively disabled by default so the global cache
+            // limit is the storage bound, like the JavaScript reference.
+            max_per_key: usize::MAX,
             max_lru_size: 65536,
             max_lru_age: DEFAULT_LRU_MAX_AGE,
             max_value_age: None,
@@ -110,6 +119,7 @@ struct RecordEntry {
     public_key: [u8; 32],
     record: Vec<u8>,
     inserted_at: Instant,
+    order: u64,
 }
 
 // ── RecordCache ───────────────────────────────────────────────────────────────
@@ -121,6 +131,8 @@ pub struct RecordCache {
     max_age: Duration,
     max_per_key: usize,
     total: usize,
+    order: VecDeque<(u64, String, [u8; 32])>,
+    next_order: u64,
 }
 
 impl RecordCache {
@@ -131,6 +143,8 @@ impl RecordCache {
             max_age,
             max_per_key,
             total: 0,
+            order: VecDeque::new(),
+            next_order: 0,
         }
     }
 
@@ -140,6 +154,8 @@ impl RecordCache {
         }
 
         let key_str = key.to_string();
+        let order = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
 
         if let Some(existing) = self
             .entries
@@ -148,21 +164,20 @@ impl RecordCache {
         {
             existing.record = record;
             existing.inserted_at = Instant::now();
+            existing.order = order;
+            self.order.push_back((order, key_str, public_key));
+            self.compact_order_if_needed();
             return;
         }
 
         let bucket_len = self.entries.get(&key_str).map_or(0, |b| b.len());
         if bucket_len >= self.max_per_key {
-            if let Some(oldest_idx) = self
-                .entries
-                .get(&key_str)
-                .and_then(|b| {
-                    b.iter()
-                        .enumerate()
-                        .min_by_key(|(_, e)| e.inserted_at)
-                        .map(|(i, _)| i)
-                })
-            {
+            if let Some(oldest_idx) = self.entries.get(&key_str).and_then(|b| {
+                b.iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.inserted_at)
+                    .map(|(i, _)| i)
+            }) {
                 self.entries.get_mut(&key_str).map(|b| b.remove(oldest_idx));
                 self.total = self.total.saturating_sub(1);
             }
@@ -176,8 +191,11 @@ impl RecordCache {
             public_key,
             record,
             inserted_at: Instant::now(),
+            order,
         });
+        self.order.push_back((order, key.to_string(), public_key));
         self.total += 1;
+        self.compact_order_if_needed();
     }
 
     /// Remove the record for `(key, public_key)`.
@@ -206,7 +224,12 @@ impl RecordCache {
             self.total = self.total.saturating_sub(removed);
             remove_bucket = bucket.is_empty();
 
-            bucket.iter().take(max).map(|e| e.record.clone()).collect()
+            let sample_len = max.min(bucket.len());
+            let mut rng = rand::rng();
+            index::sample(&mut rng, bucket.len(), sample_len)
+                .iter()
+                .map(|i| bucket[i].record.clone())
+                .collect()
         } else {
             vec![]
         };
@@ -220,6 +243,7 @@ impl RecordCache {
     /// Evict all entries.
     pub fn destroy(&mut self) {
         self.entries.clear();
+        self.order.clear();
         self.total = 0;
     }
 
@@ -232,36 +256,42 @@ impl RecordCache {
     }
 
     fn evict_oldest(&mut self) {
-        // Find the globally oldest entry.
-        let oldest_key = self
+        while let Some((order, key, public_key)) = self.order.pop_front() {
+            let Some(bucket) = self.entries.get_mut(&key) else {
+                continue;
+            };
+            let Some(index) = bucket
+                .iter()
+                .position(|entry| entry.public_key == public_key && entry.order == order)
+            else {
+                continue;
+            };
+            bucket.swap_remove(index);
+            self.total = self.total.saturating_sub(1);
+            if bucket.is_empty() {
+                self.entries.remove(&key);
+            }
+            break;
+        }
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        let threshold = self.total.saturating_mul(2).saturating_add(1024);
+        if self.order.len() <= threshold {
+            return;
+        }
+
+        let mut live: Vec<_> = self
             .entries
             .iter()
-            .filter_map(|(k, bucket)| {
+            .flat_map(|(key, bucket)| {
                 bucket
                     .iter()
-                    .map(|e| e.inserted_at)
-                    .min()
-                    .map(|t| (k.clone(), t))
+                    .map(move |entry| (entry.order, key.clone(), entry.public_key))
             })
-            .min_by_key(|(_, t)| *t)
-            .map(|(k, _)| k);
-
-        if let Some(k) = oldest_key {
-            if let Some(bucket) = self.entries.get_mut(&k) {
-                if let Some(oldest_idx) = bucket
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.inserted_at)
-                    .map(|(i, _)| i)
-                {
-                    bucket.remove(oldest_idx);
-                    self.total = self.total.saturating_sub(1);
-                }
-                if bucket.is_empty() {
-                    self.entries.remove(&k);
-                }
-            }
-        }
+            .collect();
+        live.sort_unstable_by_key(|entry| entry.0);
+        self.order = live.into();
     }
 }
 
@@ -270,6 +300,7 @@ impl RecordCache {
 struct CacheEntry {
     value: Vec<u8>,
     inserted_at: Instant,
+    order: u64,
 }
 
 /// Simple TTL cache for mutable/immutable data and bump timestamps.
@@ -277,6 +308,8 @@ pub struct LruCache {
     entries: HashMap<String, CacheEntry>,
     max_size: usize,
     max_age: Duration,
+    order: VecDeque<(u64, String)>,
+    next_order: u64,
 }
 
 impl LruCache {
@@ -285,6 +318,8 @@ impl LruCache {
             entries: HashMap::new(),
             max_size,
             max_age,
+            order: VecDeque::new(),
+            next_order: 0,
         }
     }
 
@@ -304,24 +339,22 @@ impl LruCache {
         }
 
         let key = key.into();
+        let order = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
         // Replacing an existing key does not consume additional capacity.
         if !self.entries.contains_key(&key) && self.entries.len() >= self.max_size {
-            if let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.inserted_at)
-                .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest_key);
-            }
+            self.evict_oldest();
         }
         self.entries.insert(
-            key,
+            key.clone(),
             CacheEntry {
                 value,
                 inserted_at: Instant::now(),
+                order,
             },
         );
+        self.order.push_back((order, key));
+        self.compact_order_if_needed();
     }
 
     pub fn delete(&mut self, key: &str) {
@@ -330,6 +363,7 @@ impl LruCache {
 
     pub fn destroy(&mut self) {
         self.entries.clear();
+        self.order.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -338,6 +372,33 @@ impl LruCache {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    fn evict_oldest(&mut self) {
+        while let Some((order, key)) = self.order.pop_front() {
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.order == order)
+            {
+                self.entries.remove(&key);
+                break;
+            }
+        }
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        let threshold = self.entries.len().saturating_mul(2).saturating_add(1024);
+        if self.order.len() <= threshold {
+            return;
+        }
+        let mut live: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (entry.order, key.clone()))
+            .collect();
+        live.sort_unstable_by_key(|entry| entry.0);
+        self.order = live.into();
     }
 }
 
@@ -354,12 +415,15 @@ struct RefreshState {
 struct RefreshEntry {
     state: RefreshState,
     inserted_at: Instant,
+    order: u64,
 }
 
 struct RefreshCache {
     entries: HashMap<String, RefreshEntry>,
     max_size: usize,
     max_age: Duration,
+    order: VecDeque<(u64, String)>,
+    next_order: u64,
 }
 
 impl RefreshCache {
@@ -368,6 +432,8 @@ impl RefreshCache {
             entries: HashMap::new(),
             max_size,
             max_age,
+            order: VecDeque::new(),
+            next_order: 0,
         }
     }
 
@@ -385,23 +451,21 @@ impl RefreshCache {
         }
 
         let key = key.into();
+        let order = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
         if !self.entries.contains_key(&key) && self.entries.len() >= self.max_size {
-            if let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.inserted_at)
-                .map(|(key, _)| key.clone())
-            {
-                self.entries.remove(&oldest_key);
-            }
+            self.evict_oldest();
         }
         self.entries.insert(
-            key,
+            key.clone(),
             RefreshEntry {
                 state,
                 inserted_at: Instant::now(),
+                order,
             },
         );
+        self.order.push_back((order, key));
+        self.compact_order_if_needed();
     }
 
     fn delete(&mut self, key: &str) {
@@ -410,6 +474,34 @@ impl RefreshCache {
 
     fn destroy(&mut self) {
         self.entries.clear();
+        self.order.clear();
+    }
+
+    fn evict_oldest(&mut self) {
+        while let Some((order, key)) = self.order.pop_front() {
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.order == order)
+            {
+                self.entries.remove(&key);
+                break;
+            }
+        }
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        let threshold = self.entries.len().saturating_mul(2).saturating_add(1024);
+        if self.order.len() <= threshold {
+            return;
+        }
+        let mut live: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (entry.order, key.clone()))
+            .collect();
+        live.sort_unstable_by_key(|entry| entry.0);
+        self.order = live.into();
     }
 }
 
@@ -444,6 +536,8 @@ pub struct Persistent {
     mutables: LruCache,
     immutables: LruCache,
     router: HashMap<String, RouterEntry>,
+    router_order: BinaryHeap<Reverse<(Instant, String)>>,
+    router_max_size: usize,
     router_max_age: Duration,
 }
 
@@ -476,6 +570,8 @@ impl Persistent {
                 value_cache_max_age(config.max_lru_age, config.max_value_age),
             ),
             router: HashMap::new(),
+            router_order: BinaryHeap::new(),
+            router_max_size: config.max_lru_size,
             router_max_age: config.max_lru_age,
         }
     }
@@ -487,9 +583,54 @@ impl Persistent {
     }
 
     fn gc_router(&mut self) {
-        let max_age = self.router_max_age;
-        self.router
-            .retain(|_, entry| entry.inserted_at.elapsed() < max_age);
+        while let Some(Reverse((inserted, key))) = self.router_order.peek().cloned() {
+            if inserted.elapsed() < self.router_max_age {
+                break;
+            }
+            self.router_order.pop();
+            if self
+                .router
+                .get(&key)
+                .is_some_and(|entry| entry.inserted_at == inserted)
+            {
+                self.router.remove(&key);
+            }
+        }
+    }
+
+    fn set_router(&mut self, key: String, relay: Ipv4Peer, record: Vec<u8>) {
+        self.gc_router();
+        if self.router_max_size == 0 {
+            self.router.remove(&key);
+            return;
+        }
+
+        if !self.router.contains_key(&key) {
+            while self.router.len() >= self.router_max_size {
+                let Some(Reverse((inserted, oldest_key))) = self.router_order.pop() else {
+                    break;
+                };
+                if self
+                    .router
+                    .get(&oldest_key)
+                    .is_some_and(|entry| entry.inserted_at == inserted)
+                {
+                    self.router.remove(&oldest_key);
+                    break;
+                }
+            }
+        }
+
+        let inserted_at = Instant::now();
+        self.router.insert(
+            key.clone(),
+            RouterEntry {
+                relay,
+                record,
+                inserted_at,
+            },
+        );
+        self.router_order.push(Reverse((inserted_at, key)));
     }
 
     pub(crate) fn has_router_entry(&self, target: &[u8; 32]) -> bool {
@@ -528,9 +669,7 @@ impl Persistent {
             .records
             .get(&key, MAX_RECORDS_PER_LOOKUP)
             .into_iter()
-            .filter_map(|bytes| {
-                crate::hyperdht_messages::decode_hyper_peer_from_bytes(&bytes).ok()
-            })
+            .filter_map(|bytes| crate::hyperdht_messages::decode_hyper_peer_from_bytes(&bytes).ok())
             .collect();
 
         // Append self-announce from router if we haven't hit the max.
@@ -567,11 +706,7 @@ impl Persistent {
     // ── ANNOUNCE ──────────────────────────────────────────────────────────────
 
     /// Handle an incoming ANNOUNCE request.
-    pub fn on_announce(
-        &mut self,
-        req: &IncomingHyperRequest,
-        node_id: &[u8; 32],
-    ) -> HandlerReply {
+    pub fn on_announce(&mut self, req: &IncomingHyperRequest, node_id: &[u8; 32]) -> HandlerReply {
         let target = match &req.target {
             Some(t) => *t,
             None => return HandlerReply::Silent,
@@ -632,15 +767,7 @@ impl Persistent {
         let target_key = to_hex(target);
         let announce_self = hash(&stored_peer.public_key) == target;
         if announce_self {
-            self.gc_router();
-            self.router.insert(
-                target_key.clone(),
-                RouterEntry {
-                    relay: req.from.clone(),
-                    record: record.clone(),
-                    inserted_at: Instant::now(),
-                },
-            );
+            self.set_router(target_key.clone(), req.from.clone(), record.clone());
             self.records.remove(&target_key, &stored_peer.public_key);
         } else {
             let current_bump = self
@@ -689,14 +816,10 @@ impl Persistent {
         };
 
         if state.announce_self {
-            self.gc_router();
-            self.router.insert(
+            self.set_router(
                 state.target_key.clone(),
-                RouterEntry {
-                    relay: req.from.clone(),
-                    record: state.record.clone(),
-                    inserted_at: Instant::now(),
-                },
+                req.from.clone(),
+                state.record.clone(),
             );
             self.records.remove(&state.target_key, &state.public_key);
         } else {
@@ -751,11 +874,7 @@ impl Persistent {
             Err(_) => return HandlerReply::Silent,
         };
 
-        let refresh_bytes: &[u8] = msg
-            .refresh
-            .as_ref()
-            .map(|r| r.as_slice())
-            .unwrap_or(&[]);
+        let refresh_bytes: &[u8] = msg.refresh.as_ref().map(|r| r.as_slice()).unwrap_or(&[]);
 
         let signable = ann_signable(
             &target,
@@ -938,6 +1057,7 @@ impl Persistent {
         self.mutables.destroy();
         self.immutables.destroy();
         self.router.clear();
+        self.router_order.clear();
     }
 }
 
@@ -991,6 +1111,19 @@ mod tests {
     }
 
     #[test]
+    fn record_cache_replacement_metadata_stays_bounded() {
+        let mut cache = RecordCache::new(100, Duration::from_secs(60), 20);
+        for i in 0..10_000u32 {
+            cache.add("topic1", [0xaau8; 32], i.to_le_bytes().to_vec());
+        }
+        assert_eq!(cache.record_count(), 1);
+        assert!(
+            cache.order.len() <= 1026,
+            "stale order metadata grew unbounded"
+        );
+    }
+
+    #[test]
     fn record_cache_remove() {
         let mut cache = RecordCache::new(100, Duration::from_secs(60), 20);
         cache.add("topic1", [0xaau8; 32], b"record1".to_vec());
@@ -1019,6 +1152,35 @@ mod tests {
         assert!(records.len() <= 3);
     }
 
+    #[test]
+    fn default_persistent_storage_does_not_cap_topic_at_lookup_limit() {
+        let mut p = make_persistent();
+        let key = "topic";
+        for i in 0u8..25 {
+            p.records.add(key, [i; 32], vec![i]);
+        }
+        assert_eq!(p.records.record_count(), 25);
+        assert_eq!(p.records.get(key, MAX_RECORDS_PER_LOOKUP).len(), 20);
+    }
+
+    #[test]
+    fn record_cache_lookup_samples_across_records() {
+        let mut cache = RecordCache::new(100, Duration::from_secs(60), usize::MAX);
+        for i in 0u8..25 {
+            cache.add("topic", [i; 32], vec![i]);
+        }
+
+        let mut seen = [false; 25];
+        for _ in 0..32 {
+            for record in cache.get("topic", 20) {
+                seen[record[0] as usize] = true;
+            }
+        }
+        assert!(
+            seen.iter().all(|seen| *seen),
+            "random lookup sampling must not pin one 20-peer subset"
+        );
+    }
 
     #[test]
     fn record_cache_zero_capacity_stores_nothing() {
@@ -1086,7 +1248,6 @@ mod tests {
         assert_eq!(cache.get("k1"), None);
     }
 
-
     #[test]
     fn lru_cache_zero_capacity_stores_nothing() {
         let mut cache = LruCache::new(0, Duration::from_secs(60));
@@ -1107,6 +1268,18 @@ mod tests {
         assert_eq!(cache.len(), 2);
     }
 
+    #[test]
+    fn lru_cache_replacement_metadata_stays_bounded() {
+        let mut cache = LruCache::new(2, Duration::from_secs(60));
+        for i in 0..10_000u32 {
+            cache.set("same", i.to_le_bytes().to_vec());
+        }
+        assert_eq!(cache.len(), 1);
+        assert!(
+            cache.order.len() <= 1026,
+            "stale order metadata grew unbounded"
+        );
+    }
 
     #[test]
     fn refresh_cache_zero_capacity_stores_nothing() {
@@ -1280,7 +1453,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn mutable_get_malformed_sequence_is_silent() {
         let p = make_persistent();
@@ -1390,7 +1562,10 @@ mod tests {
             }
         };
 
-        assert!(matches!(p.on_mutable_put(&make_req(b"v1")), HandlerReply::Value(None)));
+        assert!(matches!(
+            p.on_mutable_put(&make_req(b"v1")),
+            HandlerReply::Value(None)
+        ));
         assert!(matches!(
             p.on_mutable_put(&make_req(b"v2")),
             HandlerReply::Error(SEQ_REUSED)
@@ -1416,8 +1591,7 @@ mod tests {
             signature: Some([0xffu8; 64]),
             bump: 0,
         };
-        let ann_bytes =
-            crate::hyperdht_messages::encode_announce_to_bytes(&ann).unwrap();
+        let ann_bytes = crate::hyperdht_messages::encode_announce_to_bytes(&ann).unwrap();
 
         let req = IncomingHyperRequest {
             command: crate::hyperdht_messages::ANNOUNCE,
@@ -1454,7 +1628,6 @@ mod tests {
         assert_eq!(p.immutables.max_age, Duration::from_secs(3600));
     }
 
-
     #[test]
     fn explicit_value_age_overrides_lru_age() {
         let mut cfg = PersistentConfig::default();
@@ -1466,7 +1639,7 @@ mod tests {
         assert_eq!(p.router_max_age, Duration::from_secs(3600));
     }
 
-        fn signed_announce_request(
+    fn signed_announce_request(
         target: [u8; 32],
         token: [u8; 32],
         node_id: [u8; 32],
@@ -1535,17 +1708,12 @@ mod tests {
         let token = [0x44; 32];
 
         for bump in [1, 2, 1] {
-            let req = signed_announce_request(
-                target,
-                token,
-                node_id,
-                pk,
-                &sk,
-                None,
-                bump,
-                &NS_ANNOUNCE,
-            );
-            assert!(matches!(p.on_announce(&req, &node_id), HandlerReply::ValueNoToken(None)));
+            let req =
+                signed_announce_request(target, token, node_id, pk, &sk, None, bump, &NS_ANNOUNCE);
+            assert!(matches!(
+                p.on_announce(&req, &node_id),
+                HandlerReply::ValueNoToken(None)
+            ));
         }
         assert_eq!(lookup_bump(&mut p, target), Some(2));
 
@@ -1554,30 +1722,20 @@ mod tests {
             .unwrap()
             .as_millis() as u64;
         let future = now_ms + 24 * 60 * 60 * 1000;
-        let req = signed_announce_request(
-            target,
-            token,
-            node_id,
-            pk,
-            &sk,
-            None,
-            future,
-            &NS_ANNOUNCE,
-        );
-        assert!(matches!(p.on_announce(&req, &node_id), HandlerReply::ValueNoToken(None)));
+        let req =
+            signed_announce_request(target, token, node_id, pk, &sk, None, future, &NS_ANNOUNCE);
+        assert!(matches!(
+            p.on_announce(&req, &node_id),
+            HandlerReply::ValueNoToken(None)
+        ));
         assert_eq!(lookup_bump(&mut p, target), Some(2));
 
-        let req = signed_announce_request(
-            target,
-            token,
-            node_id,
-            pk,
-            &sk,
-            None,
-            now_ms,
-            &NS_ANNOUNCE,
-        );
-        assert!(matches!(p.on_announce(&req, &node_id), HandlerReply::ValueNoToken(None)));
+        let req =
+            signed_announce_request(target, token, node_id, pk, &sk, None, now_ms, &NS_ANNOUNCE);
+        assert!(matches!(
+            p.on_announce(&req, &node_id),
+            HandlerReply::ValueNoToken(None)
+        ));
         assert_eq!(lookup_bump(&mut p, target), Some(now_ms));
     }
 
@@ -1654,21 +1812,23 @@ mod tests {
         assert_eq!(p.records.get(&to_hex(target), 20).len(), 1);
     }
 
-
     #[test]
     fn expired_self_route_is_not_returned_or_counted() {
         let mut cfg = PersistentConfig::default();
         cfg.max_lru_age = Duration::from_millis(1);
         let mut p = Persistent::new(cfg);
         let target = [0x55u8; 32];
+        let key = to_hex(target);
+        let inserted_at = Instant::now() - Duration::from_secs(1);
         p.router.insert(
-            to_hex(target),
+            key.clone(),
             RouterEntry {
                 relay: dummy_peer(),
                 record: vec![1, 2, 3],
-                inserted_at: Instant::now() - Duration::from_secs(1),
+                inserted_at,
             },
         );
+        p.router_order.push(Reverse((inserted_at, key)));
 
         let req = IncomingHyperRequest {
             command: crate::hyperdht_messages::FIND_PEER,
@@ -1685,6 +1845,22 @@ mod tests {
     }
 
     #[test]
+    fn self_route_cache_respects_configured_max_size() {
+        let mut cfg = PersistentConfig::default();
+        cfg.max_lru_size = 2;
+        let mut p = Persistent::new(cfg);
+
+        p.set_router(to_hex([0x61; 32]), dummy_peer(), vec![1]);
+        p.set_router(to_hex([0x62; 32]), dummy_peer(), vec![2]);
+        p.set_router(to_hex([0x63; 32]), dummy_peer(), vec![3]);
+
+        assert_eq!(p.router.len(), 2);
+        assert!(!p.router.contains_key(&to_hex([0x61; 32])));
+        assert!(p.router.contains_key(&to_hex([0x62; 32])));
+        assert!(p.router.contains_key(&to_hex([0x63; 32])));
+    }
+
+    #[test]
     fn only_self_announces_create_router_entries() {
         let mut p = make_persistent();
         let (pk, sk) = make_keypair();
@@ -1693,30 +1869,20 @@ mod tests {
         let group_target = hash(b"group");
         let self_target = hash(&pk);
 
-        let group = signed_announce_request(
-            group_target,
-            token,
-            node_id,
-            pk,
-            &sk,
-            None,
-            0,
-            &NS_ANNOUNCE,
-        );
-        assert!(matches!(p.on_announce(&group, &node_id), HandlerReply::ValueNoToken(None)));
+        let group =
+            signed_announce_request(group_target, token, node_id, pk, &sk, None, 0, &NS_ANNOUNCE);
+        assert!(matches!(
+            p.on_announce(&group, &node_id),
+            HandlerReply::ValueNoToken(None)
+        ));
         assert!(!p.has_router_entry(&group_target));
 
-        let self_ann = signed_announce_request(
-            self_target,
-            token,
-            node_id,
-            pk,
-            &sk,
-            None,
-            0,
-            &NS_ANNOUNCE,
-        );
-        assert!(matches!(p.on_announce(&self_ann, &node_id), HandlerReply::ValueNoToken(None)));
+        let self_ann =
+            signed_announce_request(self_target, token, node_id, pk, &sk, None, 0, &NS_ANNOUNCE);
+        assert!(matches!(
+            p.on_announce(&self_ann, &node_id),
+            HandlerReply::ValueNoToken(None)
+        ));
         assert!(p.has_router_entry(&self_target));
     }
 
@@ -1846,4 +2012,3 @@ mod tests {
         assert_eq!(s.immutables, 1);
     }
 }
-

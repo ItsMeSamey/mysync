@@ -1,9 +1,13 @@
 pub(crate) mod bbr;
-pub(crate) mod rate;
 pub(crate) mod filter;
 pub(crate) mod pacing;
+pub(crate) mod rate;
 
 use std::time::{Duration, Instant};
+
+pub(super) fn duration_millis_u32(duration: Duration) -> u32 {
+    u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
+}
 
 /// BBR cycle length.
 pub(crate) const BBR_CYCLE_LEN: u32 = 8;
@@ -35,6 +39,11 @@ pub(crate) const BBR_EXTRA_ACKED_GAIN: f64 = 1.0;
 pub(crate) const BBR_EXTRA_ACKED_WIN_RTTS: u32 = 5;
 /// Maximum extra-acked sample age, in milliseconds.
 pub(crate) const BBR_EXTRA_ACKED_MAX_MS: u64 = 100;
+
+#[inline]
+fn seq_at_or_after(a: u32, b: u32) -> bool {
+    a == b || (a.wrapping_sub(b) as i32) > 0
+}
 
 /// BBR operating mode, mirroring the four phases of the BBR algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,10 +112,15 @@ impl CongestionController {
 
     /// Creates a congestion controller initialized with BBR state.
     pub(crate) fn new(mss: u32, _initial_rtt_ms: u32) -> Self {
+        let initial_pacing =
+            (Self::INITIAL_CWND as f64 * mss as f64 * BBR_HIGH_GAIN * BBR_PACING_MARGIN_PERCENT)
+                as u32;
+        let mut pacing = pacing::TokenBucket::new(mss);
+        pacing.set_rate(initial_pacing);
         Self {
             bbr: bbr::BbrState::new(0),
             rate: rate::RateState::new(),
-            pacing: pacing::TokenBucket::new(mss),
+            pacing,
             delivered: 0,
             lost: 0,
             app_limited: u32::MAX, // initially app-limited (matches C `~0`)
@@ -116,13 +130,18 @@ impl CongestionController {
             high_seq: 0,
             cwnd: Self::INITIAL_CWND,
             ssthresh: Self::INITIAL_SSTHRESH,
-            pacing_bytes_per_ms: 0,
+            pacing_bytes_per_ms: initial_pacing,
             mss,
         }
     }
 
     /// Records a packet send and returns the associated rate info.
-    pub(crate) fn on_packet_sent(&mut self, _seq: u32, inflight: u32, now: Instant) -> rate::PacketRateInfo {
+    pub(crate) fn on_packet_sent(
+        &mut self,
+        _seq: u32,
+        inflight: u32,
+        now: Instant,
+    ) -> rate::PacketRateInfo {
         if inflight == 0 || self.first_sent_ts.is_none() {
             self.first_sent_ts = Some(now);
             self.delivered_ts = Some(now);
@@ -138,22 +157,24 @@ impl CongestionController {
     /// Processes acknowledgements and updates BBR state.
     pub(crate) fn on_ack(
         &mut self,
-        acked_packets: &[(u32, rate::PacketRateInfo)],
+        acked_packets: &[(u32, rate::PacketRateInfo, Instant)],
         lost_count: u32,
         inflight: u32,
         now: Instant,
     ) {
         let acked_count = acked_packets.len() as u32;
-        self.delivered += acked_count;
+        self.delivered = self.delivered.wrapping_add(acked_count);
         self.delivered_ts = Some(now);
 
-        // Recovery/Loss exit: once the highest ACK'd seq reaches the recovery
-        // boundary, all packets from the loss epoch have been resolved.
-        if self.ca_state >= CaState::Recovery {
-            let max_acked = acked_packets.iter().map(|(seq, _)| *seq).max().unwrap_or(0);
-            if max_acked >= self.high_seq {
-                self.ca_state = CaState::Open;
-            }
+        // Recovery/Loss exit: once any ACK'd sequence reaches the recovery
+        // boundary in serial-number order, all packets from the loss epoch
+        // have been resolved. Plain numeric ordering is wrong across u32 wrap.
+        if self.ca_state >= CaState::Recovery
+            && acked_packets
+                .iter()
+                .any(|(seq, _, _)| seq_at_or_after(*seq, self.high_seq))
+        {
+            self.ca_state = CaState::Open;
         }
 
         // Clear app-limited once enough data has been delivered (C: udx__rate_gen)
@@ -162,12 +183,16 @@ impl CongestionController {
         }
 
         // Rate sampling — clamp sub-ms RTTs to 1ms so BBR can measure on localhost
-        for (_seq, info) in acked_packets {
+        for (_seq, info, time_sent) in acked_packets {
             let dur = now
-                .checked_duration_since(info.first_sent_ts)
+                .checked_duration_since(*time_sent)
                 .unwrap_or(Duration::ZERO);
-            let rtt_ms = if dur.is_zero() { 0 } else { (dur.as_millis() as u32).max(1) };
-            if let Some(new_first_sent) = self.rate.on_packet_delivered(info, info.first_sent_ts, rtt_ms) {
+            let rtt_ms = if dur.is_zero() {
+                0
+            } else {
+                duration_millis_u32(dur).max(1)
+            };
+            if let Some(new_first_sent) = self.rate.on_packet_delivered(info, *time_sent, rtt_ms) {
                 self.first_sent_ts = Some(new_first_sent);
             }
         }
@@ -200,12 +225,20 @@ impl CongestionController {
             self.ssthresh = ssth;
         }
         self.cwnd = new_cwnd;
-        self.pacing_bytes_per_ms = new_pacing;
-        self.pacing.set_rate(new_pacing);
+        // C BBR does not let an early weak sample collapse Startup pacing.
+        // Startup can raise the rate as bandwidth evidence improves, but it
+        // keeps the existing rate when a transient sample is lower.
+        let applied_pacing = if self.bbr.mode() == BbrMode::Startup {
+            self.pacing_bytes_per_ms.max(new_pacing)
+        } else {
+            new_pacing
+        };
+        self.pacing_bytes_per_ms = applied_pacing;
+        self.pacing.set_rate(applied_pacing);
 
         // Mark app-limited during ProbeRtt (C: bbr_main sets app_limited after ProbeRtt)
         if self.bbr.mode() == BbrMode::ProbeRtt {
-            self.app_limited = (self.delivered + inflight).max(1);
+            self.app_limited = self.delivered.wrapping_add(inflight).max(1);
         }
         tracing::debug!(
             mode = ?self.bbr.mode(),
@@ -219,7 +252,7 @@ impl CongestionController {
 
     /// Records a loss event and transitions CA state.
     pub(crate) fn on_packet_lost(&mut self, _seq: u32) {
-        self.lost += 1;
+        self.lost = self.lost.wrapping_add(1);
         if self.ca_state == CaState::Open {
             self.ca_state = CaState::Recovery;
             self.bbr.save_cwnd(self.cwnd);
@@ -235,7 +268,8 @@ impl CongestionController {
 
     /// Marks the start of a transmit opportunity.
     pub(crate) fn on_transmit_start(&mut self, now: Instant) {
-        self.bbr.on_transmit_start(self.app_limited > 0, self.mss, now);
+        self.bbr
+            .on_transmit_start(self.app_limited > 0, self.mss, now);
         self.pacing.reset(now);
     }
 
@@ -259,7 +293,7 @@ impl CongestionController {
         inflight: u32,
         retransmit_pending: bool,
     ) -> bool {
-        (queued_bytes as u32) < self.mss && inflight < self.cwnd && !retransmit_pending
+        queued_bytes < self.mss as usize && inflight < self.cwnd && !retransmit_pending
     }
 
     /// Scale congestion window after an MTU change (matches C libudx).
@@ -273,7 +307,7 @@ impl CongestionController {
     /// Update app-limited state before each packet send (C: `udx__rate_check_app_limited`).
     pub(crate) fn check_app_limited(&mut self, queued_bytes: usize, inflight: u32) {
         if self.is_app_limited(queued_bytes, inflight, false) {
-            self.app_limited = (self.delivered + inflight).max(1);
+            self.app_limited = self.delivered.wrapping_add(inflight).max(1);
         }
     }
 }
@@ -299,7 +333,10 @@ mod tests {
     #[test]
     fn test_pacing_delay_default_zero() {
         let mut controller = CongestionController::new(1200, 50);
-        assert_eq!(controller.pacing_delay(1200, Instant::now()), Duration::ZERO);
+        assert_eq!(
+            controller.pacing_delay(1200, Instant::now()),
+            Duration::ZERO
+        );
     }
 
     #[test]
@@ -308,9 +345,56 @@ mod tests {
         let now = Instant::now();
         let rate_info = c.on_packet_sent(1, 0, now);
         let later = now + std::time::Duration::from_millis(10);
-        c.on_ack(&[(1, rate_info)], 0, 0, later);
+        c.on_ack(&[(1, rate_info, now)], 0, 0, later);
         assert!(c.cwnd >= BBR_CWND_MIN_TARGET);
         assert!(c.can_send(0, 4_194_304));
         assert!(!c.can_send(c.cwnd, 4_194_304));
+    }
+
+    #[test]
+    fn recovery_exit_uses_wrapping_sequence_order() {
+        let mut c = CongestionController::new(1180, 100);
+        c.ca_state = CaState::Recovery;
+        c.high_seq = u32::MAX;
+
+        let now = Instant::now();
+        let rate_info = c.on_packet_sent(0, 0, now);
+        c.on_ack(&[(0, rate_info, now)], 0, 0, now + Duration::from_millis(1));
+
+        assert_eq!(c.ca_state, CaState::Open);
+    }
+
+    #[test]
+    fn long_running_counters_wrap_without_panicking() {
+        let mut c = CongestionController::new(1180, 100);
+        let now = Instant::now();
+
+        c.delivered = u32::MAX;
+        let info = c.on_packet_sent(0, 0, now);
+        c.on_ack(&[(0, info, now)], 0, 0, now + Duration::from_millis(1));
+        assert_eq!(c.delivered, 0);
+
+        c.lost = u32::MAX;
+        c.on_packet_lost(0);
+        assert_eq!(c.lost, 0);
+
+        c.delivered = u32::MAX;
+        c.check_app_limited(0, 2);
+        assert_eq!(c.app_limited, 1);
+    }
+
+    #[test]
+    fn app_limited_check_does_not_truncate_large_queue_lengths() {
+        let c = CongestionController::new(1180, 100);
+        assert!(!c.is_app_limited(u32::MAX as usize + 1, 0, false));
+    }
+
+    #[test]
+    fn duration_conversion_saturates_instead_of_wrapping() {
+        assert_eq!(duration_millis_u32(Duration::from_millis(17)), 17);
+        assert_eq!(
+            duration_millis_u32(Duration::from_millis(u64::from(u32::MAX) + 1)),
+            u32::MAX
+        );
     }
 }

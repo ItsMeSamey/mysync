@@ -1,10 +1,29 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::mpsc;
 
 use crate::error::{Result, UdxError};
+
+// The socket receive loop sits in front of the stream processor's reliability
+// and receive-window logic. Keep the reliable-stream ingress queue finite so a
+// UDP flood cannot allocate memory indefinitely before the processor gets a
+// chance to reject or reorder packets. Missing UDX packets are retransmitted.
+pub(crate) const MAX_STREAM_INGRESS_BACKLOG: usize = 4096;
+pub(crate) const MAX_FALLBACK_BACKLOG: usize = 1024;
+const MAX_UNRELIABLE_SEND_BACKLOG: usize = 4096;
+const MAX_STREAM_WATCH_BACKLOG: usize = 8;
+static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
+
+type StreamWatchers = Arc<Mutex<HashMap<u32, (u64, mpsc::Sender<Datagram>)>>>;
+
+struct OutboundDatagram {
+    data: Vec<u8>,
+    addr: SocketAddr,
+    ttl: Option<u32>,
+}
 
 /// An incoming unreliable datagram received on a [`UdxSocket`].
 #[derive(Debug, Clone)]
@@ -15,29 +34,84 @@ pub struct Datagram {
     pub addr: SocketAddr,
 }
 
+/// Temporary subscription for packets addressed to one local UDX stream ID.
+///
+/// A watch is useful during connection handshakes, before the remote stream ID
+/// is known and a full [`super::stream::UdxStream`] can be connected. Packets
+/// are consumed before the socket's generic datagram fallback and only their
+/// source address/raw bytes are exposed. Once the real stream registers the
+/// same ID, normal stream demultiplexing takes priority automatically.
+pub struct UdxStreamWatch {
+    local_id: u32,
+    token: u64,
+    watchers: StreamWatchers,
+    rx: mpsc::Receiver<Datagram>,
+}
+
+impl UdxStreamWatch {
+    /// Wait for the next UDX packet addressed to the watched stream ID.
+    pub async fn recv(&mut self) -> Option<Datagram> {
+        self.rx.recv().await
+    }
+
+    /// Try to receive a queued packet without waiting.
+    pub fn try_recv(&mut self) -> std::result::Result<Datagram, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+impl Drop for UdxStreamWatch {
+    fn drop(&mut self) {
+        let mut watchers = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+        if watchers
+            .get(&self.local_id)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            watchers.remove(&self.local_id);
+        }
+    }
+}
+
 struct UdxSocketInner {
-    udp: OnceLock<Arc<tokio::net::UdpSocket>>,
+    id: u64,
+    closed: AtomicBool,
+    udp: Mutex<Option<Arc<tokio::net::UdpSocket>>>,
+    send_lock: Arc<Mutex<()>>,
+    send_tx: OnceLock<mpsc::Sender<OutboundDatagram>>,
+    send_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     recv_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    streams: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<super::stream::IncomingPacket>>>>,
-    fallback_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Datagram>>>>,
+    streams: Arc<Mutex<HashMap<u32, mpsc::Sender<super::stream::IncomingPacket>>>>,
+    stream_watchers: StreamWatchers,
+    next_watch_token: AtomicU64,
+    fallback_txs: Arc<Mutex<Vec<mpsc::UnboundedSender<Datagram>>>>,
+    bounded_fallback_txs: Arc<Mutex<Vec<mpsc::Sender<Datagram>>>>,
 }
 
 impl UdxSocketInner {
     fn new() -> Self {
         Self {
-            udp: OnceLock::new(),
+            id: NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed),
+            closed: AtomicBool::new(false),
+            udp: Mutex::new(None),
+            send_lock: Arc::new(Mutex::new(())),
+            send_tx: OnceLock::new(),
+            send_task: Mutex::new(None),
             recv_task: Mutex::new(None),
             streams: Arc::new(Mutex::new(HashMap::new())),
-            fallback_tx: Arc::new(Mutex::new(None)),
+            stream_watchers: Arc::new(Mutex::new(HashMap::new())),
+            next_watch_token: AtomicU64::new(1),
+            fallback_txs: Arc::new(Mutex::new(Vec::new())),
+            bounded_fallback_txs: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     fn udp_arc(&self) -> Result<Arc<tokio::net::UdpSocket>> {
-        Ok(Arc::clone(
-            self.udp
-                .get()
-                .ok_or_else(|| UdxError::Io(std::io::Error::other("socket not bound")))?,
-        ))
+        self.udp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| UdxError::Io(std::io::Error::other("socket not bound")))
     }
 
     fn ensure_recv_loop(&self) -> Result<()> {
@@ -49,8 +123,11 @@ impl UdxSocketInner {
         }
 
         let udp = self.udp_arc()?;
+        let socket_id = self.id;
         let streams = Arc::clone(&self.streams);
-        let fallback_tx = Arc::clone(&self.fallback_tx);
+        let stream_watchers = Arc::clone(&self.stream_watchers);
+        let fallback_txs = Arc::clone(&self.fallback_txs);
+        let bounded_fallback_txs = Arc::clone(&self.bounded_fallback_txs);
 
         let handle = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
@@ -59,21 +136,68 @@ impl UdxSocketInner {
 
                 if len >= super::header::HEADER_SIZE {
                     if let Ok(hdr) = super::header::Header::decode(&packet) {
-                        let guard = streams.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(tx) = guard.get(&hdr.remote_id) {
-                            let _ = tx.send(super::stream::IncomingPacket {
+                        let stream_tx = streams
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&hdr.remote_id)
+                            .cloned();
+                        if let Some(tx) = stream_tx {
+                            // A full reliable ingress queue means the processor
+                            // is already behind. Drop this UDP packet rather
+                            // than allowing an unbounded allocation; UDX will
+                            // recover it through retransmission if needed.
+                            let _ = tx.try_send(super::stream::IncomingPacket {
                                 data: packet,
                                 addr,
+                                socket_id,
                             });
                             continue;
+                        }
+
+                        let watcher_tx = stream_watchers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&hdr.remote_id)
+                            .map(|(_, tx)| tx.clone());
+                        if let Some(tx) = watcher_tx {
+                            match tx.try_send(Datagram {
+                                data: packet.clone(),
+                                addr,
+                            }) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    stream_watchers
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&hdr.remote_id);
+                                }
+                            }
                         }
                     }
                 }
 
-                let guard = fallback_tx.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ref tx) = *guard {
-                    let _ = tx.send(Datagram { data: packet, addr });
-                }
+                let mut guard = fallback_txs.lock().unwrap_or_else(|e| e.into_inner());
+                guard.retain(|tx| {
+                    tx.send(Datagram {
+                        data: packet.clone(),
+                        addr,
+                    })
+                    .is_ok()
+                });
+                drop(guard);
+
+                let mut guard = bounded_fallback_txs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.retain(|tx| {
+                    match tx.try_send(Datagram {
+                        data: packet.clone(),
+                        addr,
+                    }) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
+                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                    }
+                });
             }
         });
 
@@ -81,10 +205,121 @@ impl UdxSocketInner {
         Ok(())
     }
 
+    fn ensure_send_loop(&self) -> Result<&mpsc::Sender<OutboundDatagram>> {
+        if let Some(tx) = self.send_tx.get() {
+            return Ok(tx);
+        }
+
+        let sender = SocketSender {
+            udp: self.udp_arc()?,
+            send_lock: Arc::clone(&self.send_lock),
+            socket_id: self.id,
+        };
+        let (tx, mut rx) = mpsc::channel::<OutboundDatagram>(MAX_UNRELIABLE_SEND_BACKLOG);
+        let handle = tokio::spawn(async move {
+            while let Some(datagram) = rx.recv().await {
+                let result = match datagram.ttl {
+                    Some(ttl) => {
+                        sender
+                            .send_to_with_ttl(&datagram.data, datagram.addr, ttl)
+                            .await
+                    }
+                    None => sender.send_to(&datagram.data, datagram.addr).await,
+                };
+                if let Err(err) = result {
+                    tracing::trace!(%err, addr = %datagram.addr, "unreliable UDP send failed");
+                }
+            }
+        });
+
+        if self.send_tx.set(tx).is_err() {
+            handle.abort();
+        } else {
+            *self.send_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
+
+        self.send_tx
+            .get()
+            .ok_or_else(|| UdxError::Io(std::io::Error::other("failed to initialize send worker")))
+    }
+
     fn close_impl(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.send_task.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
         if let Ok(mut guard) = self.recv_task.lock() {
             if let Some(handle) = guard.take() {
                 handle.abort();
+            }
+        }
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.stream_watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.fallback_txs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.bounded_fallback_txs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.udp.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SocketSender {
+    udp: Arc<tokio::net::UdpSocket>,
+    send_lock: Arc<Mutex<()>>,
+    pub(crate) socket_id: u64,
+}
+
+impl SocketSender {
+    pub(crate) fn try_send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.udp.try_send_to(data, addr)
+    }
+
+    pub(crate) async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        loop {
+            let result = {
+                let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.udp.try_send_to(data, addr)
+            };
+            match result {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.udp.writable().await?,
+                other => return other,
+            }
+        }
+    }
+
+    async fn send_to_with_ttl(
+        &self,
+        data: &[u8],
+        addr: SocketAddr,
+        ttl: u32,
+    ) -> std::io::Result<usize> {
+        loop {
+            let result = {
+                let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let previous_ttl = self.udp.ttl()?;
+                self.udp.set_ttl(ttl)?;
+                let send_result = self.udp.try_send_to(data, addr);
+                let restore_result = self.udp.set_ttl(previous_ttl);
+                restore_result?;
+                send_result
+            };
+            match result {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.udp.writable().await?,
+                other => return other,
             }
         }
     }
@@ -110,6 +345,15 @@ pub struct UdxSocket {
     inner: Arc<UdxSocketInner>,
 }
 
+impl std::fmt::Debug for UdxSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdxSocket")
+            .field("id", &self.inner.id)
+            .field("closed", &self.inner.closed.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
 impl UdxSocket {
     pub(crate) fn new() -> Self {
         Self {
@@ -127,21 +371,24 @@ impl UdxSocket {
 
     /// Bind the socket to a local address. Returns an error if already bound.
     pub async fn bind(&self, addr: SocketAddr) -> Result<()> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(UdxError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "socket closed",
+            )));
+        }
         let socket = tokio::net::UdpSocket::bind(addr).await?;
-        self.inner
-            .udp
-            .set(Arc::new(socket))
-            .map_err(|_| UdxError::Io(std::io::Error::other("socket already bound")))?;
+        let mut udp = self.inner.udp.lock().unwrap_or_else(|e| e.into_inner());
+        if udp.is_some() {
+            return Err(UdxError::Io(std::io::Error::other("socket already bound")));
+        }
+        *udp = Some(Arc::new(socket));
         Ok(())
     }
 
     /// Return the local address this socket is bound to.
     pub async fn local_addr(&self) -> Result<SocketAddr> {
-        let udp = self
-            .inner
-            .udp
-            .get()
-            .ok_or_else(|| UdxError::Io(std::io::Error::other("socket not bound")))?;
+        let udp = self.inner.udp_arc()?;
         Ok(udp.local_addr()?)
     }
 
@@ -154,25 +401,71 @@ impl UdxSocket {
     /// remote NAT), while the default TTL is used for regular traffic.
     pub fn set_ttl(&self, ttl: u32) -> Result<()> {
         let udp = self.inner.udp_arc()?;
+        let _guard = self
+            .inner
+            .send_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         Ok(udp.set_ttl(ttl)?)
     }
 
     /// Return the currently configured IP time-to-live for this socket.
     pub fn ttl(&self) -> Result<u32> {
         let udp = self.inner.udp_arc()?;
+        let _guard = self
+            .inner
+            .send_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         Ok(udp.ttl()?)
     }
 
-    /// Get a shared reference to the underlying UDP socket.
-    pub(crate) fn udp_arc(&self) -> Result<Arc<tokio::net::UdpSocket>> {
-        self.inner.udp_arc()
+    pub(crate) fn sender(&self) -> Result<SocketSender> {
+        Ok(SocketSender {
+            udp: self.inner.udp_arc()?,
+            send_lock: Arc::clone(&self.inner.send_lock),
+            socket_id: self.inner.id,
+        })
     }
 
     /// Register a stream to receive packets addressed to `local_id`.
     pub(crate) fn register_stream(
         &self,
         local_id: u32,
-        tx: mpsc::UnboundedSender<super::stream::IncomingPacket>,
+        tx: mpsc::Sender<super::stream::IncomingPacket>,
+    ) -> Result<()> {
+        {
+            let mut streams = self.inner.streams.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = streams.get(&local_id) {
+                if existing.same_channel(&tx) {
+                    drop(streams);
+                    self.inner.ensure_recv_loop()?;
+                    return Ok(());
+                }
+                if !existing.is_closed() {
+                    return Err(UdxError::Io(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!("UDX stream id {local_id} already registered on socket"),
+                    )));
+                }
+                streams.remove(&local_id);
+            }
+            streams.insert(local_id, tx);
+        }
+        self.inner.ensure_recv_loop()?;
+        Ok(())
+    }
+
+    /// Atomically replace the current demux owner for `local_id`.
+    ///
+    /// Used only by live route migration when a temporary firewall/listener
+    /// stream is handing the same direct socket over to an already-connected
+    /// stream. Normal stream creation must use `register_stream`, which keeps
+    /// collision detection enabled.
+    pub(crate) fn replace_stream(
+        &self,
+        local_id: u32,
+        tx: mpsc::Sender<super::stream::IncomingPacket>,
     ) -> Result<()> {
         self.inner
             .streams
@@ -183,45 +476,146 @@ impl UdxSocket {
         Ok(())
     }
 
+    pub(crate) fn replace_stream_if_same(
+        &self,
+        local_id: u32,
+        expected: &mpsc::Sender<super::stream::IncomingPacket>,
+        tx: mpsc::Sender<super::stream::IncomingPacket>,
+    ) -> Result<()> {
+        {
+            let mut streams = self.inner.streams.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(current) = streams.get(&local_id) else {
+                return Err(UdxError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("UDX stream id {local_id} handoff owner disappeared"),
+                )));
+            };
+            if !current.same_channel(expected) {
+                return Err(UdxError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("UDX stream id {local_id} handoff owner changed"),
+                )));
+            }
+            streams.insert(local_id, tx);
+        }
+        self.inner.ensure_recv_loop()?;
+        Ok(())
+    }
+
     pub(crate) fn streams_ref(
         &self,
-    ) -> Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<super::stream::IncomingPacket>>>> {
+    ) -> Arc<Mutex<HashMap<u32, mpsc::Sender<super::stream::IncomingPacket>>>> {
         Arc::clone(&self.inner.streams)
+    }
+
+    /// Watch a local stream ID before a full UDX stream is connected.
+    ///
+    /// This does not reserve the ID against a real stream. If a stream later
+    /// registers `local_id`, stream delivery takes precedence and the watch can
+    /// be dropped. Only one live watch may exist for a given ID on a socket.
+    pub fn watch_stream(&self, local_id: u32) -> Result<UdxStreamWatch> {
+        let (tx, rx) = mpsc::channel(MAX_STREAM_WATCH_BACKLOG);
+        let token = self.inner.next_watch_token.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut watchers = self
+                .inner
+                .stream_watchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if watchers
+                .get(&local_id)
+                .is_some_and(|(_, existing)| !existing.is_closed())
+            {
+                return Err(UdxError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!("UDX stream id {local_id} already watched on socket"),
+                )));
+            }
+            watchers.insert(local_id, (token, tx));
+        }
+        self.inner.ensure_recv_loop()?;
+        Ok(UdxStreamWatch {
+            local_id,
+            token,
+            watchers: Arc::clone(&self.inner.stream_watchers),
+            rx,
+        })
     }
 
     /// Send an unreliable datagram to `addr`. Fire-and-forget.
     pub fn send_to(&self, data: &[u8], addr: SocketAddr) -> Result<()> {
-        let udp = self.inner.udp_arc()?;
-        let data = data.to_vec();
-        tokio::spawn(async move {
-            let _ = udp.send_to(&data, addr).await;
-        });
-        Ok(())
+        self.enqueue_unreliable(data, addr, None)
+    }
+
+    /// Send an unreliable datagram with a TTL/hop-limit that applies only to
+    /// this datagram.
+    ///
+    /// All sends owned by this `UdxSocket` share a send lock. The TTL is
+    /// changed only for the nonblocking send syscall and restored before the
+    /// lock is released, so concurrent UDX traffic cannot inherit it.
+    pub fn send_to_with_ttl(&self, data: &[u8], addr: SocketAddr, ttl: u32) -> Result<()> {
+        self.enqueue_unreliable(data, addr, Some(ttl))
+    }
+
+    fn enqueue_unreliable(&self, data: &[u8], addr: SocketAddr, ttl: Option<u32>) -> Result<()> {
+        let tx = self.inner.ensure_send_loop()?;
+        tx.try_send(OutboundDatagram {
+            data: data.to_vec(),
+            addr,
+            ttl,
+        })
+        .map_err(|err| {
+            let kind = match err {
+                mpsc::error::TrySendError::Full(_) => std::io::ErrorKind::WouldBlock,
+                mpsc::error::TrySendError::Closed(_) => std::io::ErrorKind::BrokenPipe,
+            };
+            UdxError::Io(std::io::Error::new(
+                kind,
+                "unreliable UDP send queue unavailable",
+            ))
+        })
     }
 
     /// Begin receiving non-stream datagrams on this socket.
+    ///
+    /// This legacy receiver is unbounded and should not be used for
+    /// network-facing production traffic. Prefer [`Self::recv_start_bounded`].
+    #[deprecated(note = "unbounded network queue; use recv_start_bounded")]
     pub fn recv_start(&self) -> Result<mpsc::UnboundedReceiver<Datagram>> {
         let (tx, rx) = mpsc::unbounded_channel();
-        *self
-            .inner
-            .fallback_tx
+        self.inner
+            .fallback_txs
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tx);
+        self.inner.ensure_recv_loop()?;
+        Ok(rx)
+    }
+
+    /// Subscribe to non-UDX datagrams through a bounded lossy queue.
+    ///
+    /// This is the production path for internal DHT/holepunch consumers. UDP
+    /// fallback traffic is inherently lossy, so overload drops the newest
+    /// datagram instead of growing memory without bound.
+    pub fn recv_start_bounded(&self) -> Result<mpsc::Receiver<Datagram>> {
+        let (tx, rx) = mpsc::channel(MAX_FALLBACK_BACKLOG);
+        self.inner
+            .bounded_fallback_txs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tx);
         self.inner.ensure_recv_loop()?;
         Ok(rx)
     }
 
     /// Close the socket and stop the receive loop.
     ///
-    /// Consumes `self`. Because `UdxSocket` is a clone handle, the socket is
-    /// only actually closed when every clone has either been dropped or
-    /// `close`d and the internal `Arc` reaches zero.
+    /// Consumes this handle and closes the shared socket for all clones.
+    /// Existing clone handles become unbound and fail subsequent I/O.
     pub async fn close(self) -> Result<()> {
-        let inner = self.inner.clone();
+        let inner = Arc::clone(&self.inner);
         drop(self);
-        if Arc::strong_count(&inner) == 0 {
-            inner.close_impl();
-        }
+        inner.close_impl();
         Ok(())
     }
 }

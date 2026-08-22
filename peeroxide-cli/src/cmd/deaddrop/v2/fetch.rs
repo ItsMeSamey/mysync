@@ -18,14 +18,16 @@ use crate::cmd::deaddrop::progress::reporter::ProgressReporter;
 use crate::cmd::deaddrop::progress::state::ProgressState;
 
 use super::super::GetArgs;
+use super::PARALLEL_FETCH_CAP;
 use super::keys::{ack_topic, need_topic};
 use super::need::{coalesce_missing_ranges, encode_need_list};
+use super::publish::SOFT_DEPTH_CAP;
 use super::stream::StreamSink;
 use super::tree::{compute_layout, data_chunk_count};
+use super::wire::NEED_LIST_ENTRY_CAP;
 use super::wire::{
-    decode_data_chunk, decode_non_root_index, decode_root_index, NON_ROOT_INDEX_SLOT_CAP,
+    NON_ROOT_INDEX_SLOT_CAP, decode_data_chunk, decode_non_root_index, decode_root_index,
 };
-use super::PARALLEL_FETCH_CAP;
 
 /// Per-task fetch result variants.
 enum TaskOutcome {
@@ -39,6 +41,15 @@ enum TaskOutcome {
         position: u64,
         result: Result<Vec<u8>, String>,
     },
+}
+
+fn validate_receiver_layout(depth: u32) -> Result<(), String> {
+    if depth > SOFT_DEPTH_CAP {
+        return Err(format!(
+            "root requires tree depth {depth}, which exceeds the supported cap of {SOFT_DEPTH_CAP}"
+        ));
+    }
+    Ok(())
 }
 
 /// Per-data-position state. Drives need-list publishing: only `Failed`
@@ -102,7 +113,8 @@ impl OutputSink {
                     out.write_all(&bytes)
                         .map_err(|e| format!("stdout write failed: {e}"))?;
                 }
-                out.flush().map_err(|e| format!("stdout flush failed: {e}"))?;
+                out.flush()
+                    .map_err(|e| format!("stdout flush failed: {e}"))?;
                 Ok(())
             }
             OutputSink::EmptyFile { .. } | OutputSink::EmptyStdout => {
@@ -121,7 +133,8 @@ impl OutputSink {
                 temp_path,
                 final_path,
             } => {
-                mmap.flush().map_err(|e| format!("mmap flush failed: {e}"))?;
+                mmap.flush()
+                    .map_err(|e| format!("mmap flush failed: {e}"))?;
                 drop(mmap);
                 std::fs::rename(&temp_path, &final_path)
                     .map_err(|e| format!("rename to {final_path:?} failed: {e}"))?;
@@ -172,7 +185,10 @@ fn open_output_sink(args: &GetArgs, file_size: u64) -> Result<OutputSink, String
     use super::wire::DATA_PAYLOAD_MAX;
     if let Some(path) = args.output.as_ref() {
         let path = std::path::PathBuf::from(path);
-        let dir = path.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
+        let dir = path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
         let temp_name = format!(".peeroxide-pickup-{}", std::process::id());
         let temp_path = dir.join(temp_name);
 
@@ -199,9 +215,8 @@ fn open_output_sink(args: &GetArgs, file_size: u64) -> Result<OutputSink, String
             .map_err(|e| format!("failed to open temp file {temp_path:?}: {e}"))?;
         file.set_len(alloc_size)
             .map_err(|e| format!("failed to size temp file: {e}"))?;
-        let mmap = unsafe {
-            memmap2::MmapMut::map_mut(&file).map_err(|e| format!("mmap failed: {e}"))?
-        };
+        let mmap =
+            unsafe { memmap2::MmapMut::map_mut(&file).map_err(|e| format!("mmap failed: {e}"))? };
         drop(file); // mmap holds the underlying mapping
         Ok(OutputSink::File {
             mmap,
@@ -225,15 +240,24 @@ async fn fetch_mutable_with_retry(
     let mut backoff = Duration::from_millis(500);
     let max_backoff = Duration::from_secs(15);
     loop {
-        match handle.mutable_get(pk, 0).await {
-            Ok(Some(r)) => return Ok(r.value),
-            Ok(None) => {}
-            Err(e) => {
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("timeout".to_string());
+        }
+        match tokio::time::timeout(
+            deadline.saturating_duration_since(now),
+            handle.mutable_get(pk, 0),
+        )
+        .await
+        {
+            Ok(Ok(Some(r))) => return Ok(r.value),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => {
+                if tokio::time::Instant::now() >= deadline {
                     return Err(format!("mutable_get failed: {e}"));
                 }
             }
+            Err(_) => return Err("timeout".to_string()),
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -254,15 +278,24 @@ async fn fetch_immutable_with_retry(
     let mut backoff = Duration::from_millis(500);
     let max_backoff = Duration::from_secs(15);
     loop {
-        match handle.immutable_get(*address).await {
-            Ok(Some(bytes)) => return Ok(bytes),
-            Ok(None) => {}
-            Err(e) => {
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("timeout".to_string());
+        }
+        match tokio::time::timeout(
+            deadline.saturating_duration_since(now),
+            handle.immutable_get(*address),
+        )
+        .await
+        {
+            Ok(Ok(Some(bytes))) => return Ok(bytes),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => {
+                if tokio::time::Instant::now() >= deadline {
                     return Err(format!("immutable_get failed: {e}"));
                 }
             }
+            Err(_) => return Err("timeout".to_string()),
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -304,9 +337,7 @@ pub async fn get_from_root(
     root_data: Vec<u8>,
     root_pk: [u8; 32],
     handle: HyperDhtHandle,
-    task_handle: tokio::task::JoinHandle<
-        Result<(), peeroxide_dht::hyperdht::HyperDhtError>,
-    >,
+    task_handle: tokio::task::JoinHandle<Result<(), peeroxide_dht::hyperdht::HyperDhtError>>,
     args: &GetArgs,
     progress: Arc<ProgressState>,
     reporter: ProgressReporter,
@@ -327,6 +358,10 @@ pub async fn get_from_root(
     let layout = compute_layout(root.file_size);
     let n = layout.data_chunk_count;
     let tree_depth = layout.depth;
+    if let Err(e) = validate_receiver_layout(tree_depth) {
+        eprintln!("error: {e}");
+        return cleanup(handle, task_handle, reporter, None, 1).await;
+    }
 
     // Sanity: root.slots should match the canonical layer 0 (data direct) or
     // top-non-root layer (root's children) shape.
@@ -470,9 +505,7 @@ pub async fn get_from_root(
                                 .await;
                             }
                             Err(e) => {
-                                eprintln!(
-                                    "error: invalid non-root index at base={base}: {e}"
-                                );
+                                eprintln!("error: invalid non-root index at base={base}: {e}");
                                 had_error = true;
                                 break;
                             }
@@ -523,11 +556,8 @@ pub async fn get_from_root(
                         );
                         // Transition InFlight → Failed so the next need-list
                         // cycle advertises it and re-spawns a fetch.
-                        if let ChunkState::InFlight { address } =
-                            chunk_states[position as usize]
-                        {
-                            chunk_states[position as usize] =
-                                ChunkState::Failed { address };
+                        if let ChunkState::InFlight { address } = chunk_states[position as usize] {
+                            chunk_states[position as usize] = ChunkState::Failed { address };
                         }
                     }
                 },
@@ -551,11 +581,17 @@ pub async fn get_from_root(
                 })
                 .collect();
             if !missing.is_empty() {
-                let entries = coalesce_missing_ranges(&missing);
-                let encoded = encode_need_list(&entries);
+                let mut entries = coalesce_missing_ranges(&missing);
+                // A need-list is capped by the 1000-byte DHT record size.
+                // Advertise the first representable ranges now; once those
+                // recover they disappear from `missing` and later ranges are
+                // naturally picked up by the next cycle.
+                entries.truncate(NEED_LIST_ENTRY_CAP);
+                let encoded = encode_need_list(&entries)
+                    .expect("truncated need-list must fit the wire record");
                 let unchanged = last_published_encoded.as_deref() == Some(encoded.as_slice());
-                let needs_keepalive = last_actual_publish_at
-                    .is_none_or(|t| t.elapsed() >= need_keepalive_interval);
+                let needs_keepalive =
+                    last_actual_publish_at.is_none_or(|t| t.elapsed() >= need_keepalive_interval);
                 if !unchanged || needs_keepalive {
                     need_seq += 1;
                     let _ = handle.mutable_put(&need_kp, &encoded, need_seq).await;
@@ -572,11 +608,9 @@ pub async fn get_from_root(
                         let permit_sem = sem.clone();
                         tasks.spawn(async move {
                             let _permit = permit_sem.acquire_owned().await.unwrap();
-                            let task_deadline =
-                                tokio::time::Instant::now() + chunk_timeout;
+                            let task_deadline = tokio::time::Instant::now() + chunk_timeout;
                             let result =
-                                fetch_immutable_with_retry(&h, &address, task_deadline)
-                                    .await;
+                                fetch_immutable_with_retry(&h, &address, task_deadline).await;
                             TaskOutcome::Data {
                                 position: pos as u64,
                                 result,
@@ -617,10 +651,7 @@ pub async fn get_from_root(
         .filter(|s| matches!(s, ChunkState::Done))
         .count() as u64;
     if done_count != n {
-        eprintln!(
-            "error: only {} of {} data chunks received",
-            done_count, n
-        );
+        eprintln!("error: only {} of {} data chunks received", done_count, n);
         output.discard();
         return cleanup(handle, task_handle, reporter, Some(need_kp), 1).await;
     }
@@ -765,9 +796,7 @@ fn verify_crc(output: &OutputSink, file_size: u64, expected_crc: u32) -> Result<
 /// reporter, and returns the exit code.
 async fn cleanup(
     handle: HyperDhtHandle,
-    task_handle: tokio::task::JoinHandle<
-        Result<(), peeroxide_dht::hyperdht::HyperDhtError>,
-    >,
+    task_handle: tokio::task::JoinHandle<Result<(), peeroxide_dht::hyperdht::HyperDhtError>>,
     reporter: ProgressReporter,
     _need_kp: Option<KeyPair>,
     code: i32,
@@ -780,6 +809,14 @@ async fn cleanup(
 
 #[cfg(test)]
 mod tests {
-    // Most fetch.rs logic requires a running DHT; integration tests cover
-    // the end-to-end roundtrip in `peeroxide-cli/tests/local_commands.rs`.
+    use super::*;
+
+    #[test]
+    fn receiver_rejects_tree_deeper_than_supported_sender_cap() {
+        assert!(validate_receiver_layout(SOFT_DEPTH_CAP).is_ok());
+        assert!(validate_receiver_layout(SOFT_DEPTH_CAP + 1).is_err());
+    }
+
+    // Most remaining fetch.rs logic requires a running DHT; integration
+    // tests cover the end-to-end roundtrip in `peeroxide-cli/tests/local_commands.rs`.
 }

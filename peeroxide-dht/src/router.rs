@@ -1,6 +1,7 @@
 #![allow(missing_docs)]
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::hyperdht_messages::{
@@ -10,6 +11,7 @@ use crate::hyperdht_messages::{
 use crate::messages::Ipv4Peer;
 
 const DEFAULT_FORWARD_TTL: Duration = Duration::from_secs(20 * 60);
+const DEFAULT_FORWARD_MAX_SIZE: usize = 65_536;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -57,10 +59,22 @@ pub enum HandshakeAction {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum HolepunchAction {
-    Reply { value: Vec<u8>, to: Ipv4Peer },
-    Relay { value: Vec<u8>, to: Ipv4Peer },
-    ForwardRequest { value: Vec<u8>, to: Ipv4Peer },
-    ReplyTo { value: Vec<u8>, to: Ipv4Peer },
+    Reply {
+        value: Vec<u8>,
+        to: Ipv4Peer,
+    },
+    Relay {
+        value: Vec<u8>,
+        to: Ipv4Peer,
+    },
+    ForwardRequest {
+        value: Vec<u8>,
+        to: Ipv4Peer,
+    },
+    ReplyTo {
+        value: Vec<u8>,
+        to: Ipv4Peer,
+    },
     HandleLocally {
         msg: HolepunchMessage,
         peer_address: Ipv4Peer,
@@ -78,19 +92,62 @@ pub struct ForwardEntry {
 pub struct Router {
     forwards: HashMap<[u8; 32], ForwardEntry>,
     ttl: Duration,
+    max_size: usize,
+    forwarded_count: usize,
+    forward_order: BinaryHeap<Reverse<(Instant, [u8; 32])>>,
 }
 
 impl Router {
     pub fn new() -> Self {
+        Self::with_limits(DEFAULT_FORWARD_MAX_SIZE, DEFAULT_FORWARD_TTL)
+    }
+
+    pub fn with_limits(max_size: usize, ttl: Duration) -> Self {
         Self {
             forwards: HashMap::new(),
-            ttl: DEFAULT_FORWARD_TTL,
+            ttl,
+            max_size,
+            forwarded_count: 0,
+            forward_order: BinaryHeap::new(),
         }
     }
 
     pub fn set(&mut self, target: &[u8; 32], entry: ForwardEntry) {
         self.gc();
+
+        let was_forwarded = self
+            .forwards
+            .get(target)
+            .is_some_and(|current| !current.has_server);
+
+        if entry.has_server {
+            if was_forwarded {
+                self.forwarded_count = self.forwarded_count.saturating_sub(1);
+            }
+            self.forwards.insert(*target, entry);
+            return;
+        }
+
+        if self.max_size == 0 {
+            if was_forwarded {
+                self.forwarded_count = self.forwarded_count.saturating_sub(1);
+            }
+            self.forwards.remove(target);
+            return;
+        }
+
+        if !was_forwarded {
+            while self.forwarded_count >= self.max_size {
+                if !self.evict_oldest_forward() {
+                    break;
+                }
+            }
+            self.forwarded_count += 1;
+        }
+
+        let inserted = entry.inserted;
         self.forwards.insert(*target, entry);
+        self.forward_order.push(Reverse((inserted, *target)));
     }
 
     pub fn get(&self, target: &[u8; 32]) -> Option<&ForwardEntry> {
@@ -107,12 +164,45 @@ impl Router {
     }
 
     pub fn delete(&mut self, target: &[u8; 32]) {
-        self.forwards.remove(target);
+        if self
+            .forwards
+            .remove(target)
+            .is_some_and(|entry| !entry.has_server)
+        {
+            self.forwarded_count = self.forwarded_count.saturating_sub(1);
+        }
     }
 
     pub fn gc(&mut self) {
-        self.forwards
-            .retain(|_, entry| entry.has_server || entry.inserted.elapsed() <= self.ttl);
+        while let Some(Reverse((inserted, target))) = self.forward_order.peek().copied() {
+            if inserted.elapsed() <= self.ttl {
+                break;
+            }
+            self.forward_order.pop();
+            let should_remove = self
+                .forwards
+                .get(&target)
+                .is_some_and(|entry| !entry.has_server && entry.inserted == inserted);
+            if should_remove {
+                self.forwards.remove(&target);
+                self.forwarded_count = self.forwarded_count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn evict_oldest_forward(&mut self) -> bool {
+        while let Some(Reverse((inserted, target))) = self.forward_order.pop() {
+            let should_remove = self
+                .forwards
+                .get(&target)
+                .is_some_and(|entry| !entry.has_server && entry.inserted == inserted);
+            if should_remove {
+                self.forwards.remove(&target);
+                self.forwarded_count = self.forwarded_count.saturating_sub(1);
+                return true;
+            }
+        }
+        false
     }
 
     /// Validates a handshake reply using the historical three-argument API.
@@ -126,12 +216,7 @@ impl Router {
         expected_from: &Ipv4Peer,
         actual_from: &Ipv4Peer,
     ) -> Result<HandshakeResult> {
-        self.validate_handshake_reply_with_to(
-            reply_value,
-            expected_from,
-            actual_from,
-            actual_from,
-        )
+        self.validate_handshake_reply_with_to(reply_value, expected_from, actual_from, actual_from)
     }
 
     /// Validates a handshake reply while preserving the reflexive `to`
@@ -261,8 +346,7 @@ impl Router {
                                 peer_address: Some(from.clone()),
                                 relay_address: None,
                             };
-                            let encoded =
-                                hyperdht_messages::encode_handshake_to_bytes(&relayed)?;
+                            let encoded = hyperdht_messages::encode_handshake_to_bytes(&relayed)?;
                             Ok(HandshakeAction::ForwardRequest {
                                 value: encoded,
                                 to: target_addr,
@@ -342,10 +426,7 @@ impl Router {
                     peer_address: Some(from.clone()),
                 };
                 let encoded = hyperdht_messages::encode_holepunch_msg_to_bytes(&relayed)?;
-                Ok(HolepunchAction::ForwardRequest {
-                    value: encoded,
-                    to,
-                })
+                Ok(HolepunchAction::ForwardRequest { value: encoded, to })
             }
             MODE_FROM_RELAY => {
                 if !is_server {
@@ -552,17 +633,20 @@ mod tests {
 
         router.gc();
         assert!(router.get(&key1).is_some(), "fresh entry should survive gc");
-        assert_eq!(router.forwards.len(), 1, "expired entry should be removed by gc");
+        assert_eq!(
+            router.forwards.len(),
+            1,
+            "expired entry should be removed by gc"
+        );
     }
-
 
     #[test]
     fn set_prunes_expired_forward_entries() {
         let mut router = Router::new();
         let expired = [0x31u8; 32];
         let fresh = [0x32u8; 32];
-        router.forwards.insert(
-            expired,
+        router.set(
+            &expired,
             ForwardEntry {
                 relay: Some(peer("1.1.1.1", 1000)),
                 has_server: false,
@@ -585,6 +669,50 @@ mod tests {
     fn default_ttl_matches_nodejs_20_minutes() {
         let router = Router::new();
         assert_eq!(router.ttl, Duration::from_secs(20 * 60));
+        assert_eq!(router.max_size, 65_536);
+    }
+
+    #[test]
+    fn forwarded_routes_are_bounded_but_servers_are_retained() {
+        let mut router = Router::with_limits(2, Duration::from_secs(60));
+        let first = [0x41; 32];
+        let second = [0x42; 32];
+        let third = [0x43; 32];
+        let server = [0x44; 32];
+
+        for key in [first, second, third] {
+            router.set(
+                &key,
+                ForwardEntry {
+                    relay: Some(peer("1.1.1.1", 1000)),
+                    has_server: false,
+                    inserted: Instant::now(),
+                },
+            );
+        }
+
+        assert!(
+            router.get(&first).is_none(),
+            "oldest forwarding route must be evicted"
+        );
+        assert!(router.get(&second).is_some());
+        assert!(router.get(&third).is_some());
+        assert_eq!(router.forwarded_count, 2);
+
+        router.set(
+            &server,
+            ForwardEntry {
+                relay: None,
+                has_server: true,
+                inserted: Instant::now() - Duration::from_secs(3600),
+            },
+        );
+        router.gc();
+        assert!(
+            router.get(&server).is_some(),
+            "local server routes are retained"
+        );
+        assert_eq!(router.forwarded_count, 2);
     }
 
     #[test]
@@ -622,11 +750,7 @@ mod tests {
         );
 
         router.gc();
-        assert_eq!(
-            router.forwards.len(),
-            1,
-            "server entry must survive gc"
-        );
+        assert_eq!(router.forwards.len(), 1, "server entry must survive gc");
     }
 
     #[test]
@@ -735,9 +859,11 @@ mod tests {
         let from = peer("1.2.3.4", 1000);
 
         let router = Router::new();
-        assert!(router
-            .validate_handshake_reply(&encoded, &from, &from)
-            .is_err());
+        assert!(
+            router
+                .validate_handshake_reply(&encoded, &from, &from)
+                .is_err()
+        );
     }
 
     #[test]
@@ -751,13 +877,11 @@ mod tests {
         let encoded = hyperdht_messages::encode_handshake_to_bytes(&reply_msg).unwrap();
 
         let router = Router::new();
-        assert!(router
-            .validate_handshake_reply(
-                &encoded,
-                &peer("1.2.3.4", 1000),
-                &peer("5.6.7.8", 2000),
-            )
-            .is_err());
+        assert!(
+            router
+                .validate_handshake_reply(&encoded, &peer("1.2.3.4", 1000), &peer("5.6.7.8", 2000),)
+                .is_err()
+        );
     }
 
     #[test]
@@ -890,9 +1014,9 @@ mod tests {
                 assert_eq!(to.host, "10.0.0.5");
                 assert_eq!(to.port, 4000);
             }
-            other => panic!(
-                "Expected ForwardRequest to server via self-announce entry, got {other:?}"
-            ),
+            other => {
+                panic!("Expected ForwardRequest to server via self-announce entry, got {other:?}")
+            }
         }
     }
 
@@ -957,9 +1081,7 @@ mod tests {
         };
         let encoded = hyperdht_messages::encode_handshake_to_bytes(&server_hs).unwrap();
 
-        let action = router
-            .route_handshake(None, &from, &encoded)
-            .unwrap();
+        let action = router.route_handshake(None, &from, &encoded).unwrap();
         match action {
             HandshakeAction::ReplyTo { value, to } => {
                 assert_eq!(to.host, "2.3.4.5");
@@ -1055,8 +1177,7 @@ mod tests {
 
     #[test]
     fn encode_client_handshake_roundtrip() {
-        let encoded =
-            Router::encode_client_handshake(vec![1, 2, 3], None, None).unwrap();
+        let encoded = Router::encode_client_handshake(vec![1, 2, 3], None, None).unwrap();
         let decoded = hyperdht_messages::decode_handshake_from_bytes(&encoded).unwrap();
         assert_eq!(decoded.mode, MODE_FROM_CLIENT);
         assert_eq!(decoded.noise, vec![1, 2, 3]);
@@ -1065,8 +1186,7 @@ mod tests {
     #[test]
     fn encode_client_holepunch_roundtrip() {
         let encoded =
-            Router::encode_client_holepunch(42, vec![0xaa], Some(peer("1.2.3.4", 1000)))
-                .unwrap();
+            Router::encode_client_holepunch(42, vec![0xaa], Some(peer("1.2.3.4", 1000))).unwrap();
         let decoded = hyperdht_messages::decode_holepunch_msg_from_bytes(&encoded).unwrap();
         assert_eq!(decoded.mode, MODE_FROM_CLIENT);
         assert_eq!(decoded.id, 42);

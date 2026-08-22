@@ -136,10 +136,14 @@ fn encode_ipv4_array(state: &mut State, peers: &[Ipv4Peer]) -> Result<(), Encodi
 }
 
 fn decode_ipv4_array(state: &mut State) -> Result<Vec<Ipv4Peer>, EncodingError> {
-    let len = compact_encoding::decode_uint(state)? as usize;
-    if len > 1048576 {
-        return Err(EncodingError::ArrayTooLarge(len));
+    let raw_len = compact_encoding::decode_uint(state)?;
+    if raw_len > 1_048_576 {
+        return Err(EncodingError::ArrayTooLarge(
+            usize::try_from(raw_len).unwrap_or(usize::MAX),
+        ));
     }
+    let len = raw_len as usize;
+    state.check_remaining(len.saturating_mul(6))?;
     let mut peers = Vec::with_capacity(len);
     for _ in 0..len {
         peers.push(decode_ipv4_peer(state)?);
@@ -282,16 +286,12 @@ pub fn encode_response(state: &mut State, res: &Response) -> Result<(), Encoding
 /// Decodes a [`Message`] from the compact-encoding buffer.
 pub fn decode_message(buf: &[u8]) -> Result<Message, EncodingError> {
     if buf.is_empty() {
-        return Err(EncodingError::OutOfBounds {
-            need: 1,
-            have: 0,
-        });
+        return Err(EncodingError::OutOfBounds { need: 1, have: 0 });
     }
 
     let type_version = buf[0];
-    let version = type_version & 0x0F;
-    if version != VERSION {
-        return Err(EncodingError::InvalidIpFamily(type_version));
+    if type_version != REQUEST_ID && type_version != RESPONSE_ID {
+        return Err(EncodingError::InvalidMessageType(type_version));
     }
 
     let mut state = State::from_buffer(buf);
@@ -313,7 +313,7 @@ pub fn decode_message(buf: &[u8]) -> Result<Message, EncodingError> {
         None
     };
 
-    let is_response = type_version & 0xF0 != 0;
+    let is_response = type_version == RESPONSE_ID;
 
     if is_response {
         let closer_nodes = if flags & FLAG_INTERNAL_OR_CLOSER != 0 {
@@ -571,6 +571,16 @@ mod tests {
     #[test]
     fn decode_wrong_version_fails() {
         assert!(decode_message(&[0x01]).is_err());
+    }
+
+    #[test]
+    fn decode_rejects_unknown_type_with_valid_version_bits() {
+        for type_version in [0x23, 0x33, 0xf3] {
+            assert!(matches!(
+                decode_message(&[type_version, 0]),
+                Err(EncodingError::InvalidMessageType(v)) if v == type_version
+            ));
+        }
     }
 
     #[test]

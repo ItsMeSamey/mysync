@@ -273,6 +273,12 @@ mod tests {
         assert!(!info.should_gc());
     }
 
+    #[test]
+    fn should_gc_while_connecting_matches_hyperswarm_4_17() {
+        let mut info = PeerInfo::new([0u8; 32], vec![]);
+        info.connecting = true;
+        assert!(info.should_gc());
+    }
 
     #[test]
     fn client_connection_proves_peer() {
@@ -288,7 +294,6 @@ mod tests {
         info.disconnected();
         assert_eq!(info.attempts, 1);
     }
-
 
     #[test]
     fn long_lived_connection_fast_retries_from_one() {

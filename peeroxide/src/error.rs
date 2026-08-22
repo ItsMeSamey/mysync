@@ -24,6 +24,10 @@ pub enum SwarmError {
     #[error("cannot join with neither client nor server enabled")]
     InvalidJoinOptions,
 
+    /// The referenced discovery session has already been closed.
+    #[error("discovery session closed")]
+    DiscoverySessionClosed,
+
     /// An internal channel was closed unexpectedly.
     #[error("channel closed")]
     ChannelClosed,

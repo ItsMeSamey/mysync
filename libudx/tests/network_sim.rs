@@ -16,8 +16,7 @@ async fn proxy_passthrough_no_impairments() {
         let runtime = create_runtime();
         let config = ProxyConfig::default();
 
-        let (stream_a, mut stream_b, _sa, _sb, _proxy) =
-            create_lossy_pair(&runtime, config).await;
+        let (stream_a, mut stream_b, _sa, _sb, _proxy) = create_lossy_pair(&runtime, config).await;
 
         let total = 256 * 1024;
         let payload = random_payload(total);
@@ -63,8 +62,7 @@ async fn retransmission_under_loss() {
             b_to_a: DirectionConfig::default(),
         };
 
-        let (stream_a, mut stream_b, _sa, _sb, _proxy) =
-            create_lossy_pair(&runtime, config).await;
+        let (stream_a, mut stream_b, _sa, _sb, _proxy) = create_lossy_pair(&runtime, config).await;
 
         let total = 256 * 1024;
         let payload = random_payload(total);
@@ -106,11 +104,11 @@ async fn rtt_under_delay() {
             ..Default::default()
         });
 
-        let (stream_a, mut stream_b, _sa, _sb, _proxy) =
-            create_lossy_pair(&runtime, config).await;
+        let (stream_a, mut stream_b, _sa, _sb, _proxy) = create_lossy_pair(&runtime, config).await;
 
         let start = Instant::now();
         stream_a.write(b"ping").await.expect("write");
+        stream_a.flush().await.expect("flush");
         let elapsed = start.elapsed();
 
         let data = stream_b.read().await.expect("read").expect("EOF");
@@ -119,11 +117,11 @@ async fn rtt_under_delay() {
         // A→proxy(50ms)→B + B→proxy(50ms)→A ACK ≈ 100ms round-trip
         assert!(
             elapsed >= Duration::from_millis(80),
-            "write completed too fast ({elapsed:?}), expected ≥80ms with 50ms delay each direction"
+            "flush completed too fast ({elapsed:?}), expected ≥80ms with 50ms delay each direction"
         );
         assert!(
             elapsed < Duration::from_secs(5),
-            "write took too long ({elapsed:?}), expected <5s"
+            "flush took too long ({elapsed:?}), expected <5s"
         );
     })
     .await;
@@ -145,8 +143,7 @@ async fn receive_window_respected() {
             },
         };
 
-        let (stream_a, mut stream_b, _sa, _sb, _proxy) =
-            create_lossy_pair(&runtime, config).await;
+        let (stream_a, mut stream_b, _sa, _sb, _proxy) = create_lossy_pair(&runtime, config).await;
 
         let total = 512 * 1024;
         let payload = random_payload(total);
@@ -193,8 +190,7 @@ async fn congestion_recovery_after_burst_loss() {
             b_to_a: DirectionConfig::default(),
         };
 
-        let (stream_a, mut stream_b, _sa, _sb, _proxy) =
-            create_lossy_pair(&runtime, config).await;
+        let (stream_a, mut stream_b, _sa, _sb, _proxy) = create_lossy_pair(&runtime, config).await;
 
         let total = 256 * 1024;
         let payload = random_payload(total);
@@ -236,8 +232,7 @@ async fn reorder_handling() {
             ..Default::default()
         });
 
-        let (stream_a, mut stream_b, _sa, _sb, _proxy) =
-            create_lossy_pair(&runtime, config).await;
+        let (stream_a, mut stream_b, _sa, _sb, _proxy) = create_lossy_pair(&runtime, config).await;
 
         let total = 1024 * 1024;
         let payload = random_payload(total);
@@ -280,8 +275,7 @@ async fn mtu_probing_discovers_path_mtu() {
             ..Default::default()
         });
 
-        let (stream_a, mut stream_b, _sa, _sb, _proxy) =
-            create_lossy_pair(&runtime, config).await;
+        let (stream_a, mut stream_b, _sa, _sb, _proxy) = create_lossy_pair(&runtime, config).await;
 
         let total = 128 * 1024;
         let payload = random_payload(total);
@@ -331,8 +325,7 @@ async fn mtu_probing_stays_at_base_when_clamped() {
             ..Default::default()
         });
 
-        let (stream_a, mut stream_b, _sa, _sb, _proxy) =
-            create_lossy_pair(&runtime, config).await;
+        let (stream_a, mut stream_b, _sa, _sb, _proxy) = create_lossy_pair(&runtime, config).await;
 
         let total = 64 * 1024;
         let payload = random_payload(total);
@@ -382,28 +375,25 @@ async fn destroy_during_pending_write() {
             ..Default::default()
         });
 
-        let (stream_a, stream_b, _sa, _sb, _proxy) =
-            create_lossy_pair(&runtime, config).await;
+        let (stream_a, stream_b, _sa, _sb, _proxy) = create_lossy_pair(&runtime, config).await;
 
         let writer = tokio::spawn(async move {
-            stream_a.write(b"hello from a").await
+            stream_a.write(b"hello from a").await?;
+            stream_a.flush().await
         });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         stream_b.destroy().await.expect("destroy");
 
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            writer,
-        )
-        .await
-        .expect("writer timed out — pending write was not drained")
-        .expect("writer task panicked");
+        let result = tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("writer timed out — pending write was not drained")
+            .expect("writer task panicked");
 
         assert!(
             result.is_err(),
-            "write should fail when remote peer destroys during pending write"
+            "flush should fail when remote peer destroys pending reliable data"
         );
     })
     .await;

@@ -1,5 +1,5 @@
 //! blind-relay protocol messages and the shared pairing engine —
-//! wire-compatible with Node.js `blind-relay@1.4.0`.
+//! wire-compatible with Node.js `blind-relay@1.6.1`.
 //!
 //! The blind-relay protocol uses Protomux with protocol name `"blind-relay"`.
 //! A [`crate::blind_relay::BlindRelayServer`] owns the shared pairing tables
@@ -30,12 +30,12 @@
 
 use crate::compact_encoding::{self as c, State};
 use crate::protomux::{self, Channel, ChannelEvent, Mux};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, trace};
 
 /// Pair message — requests relay pairing with a 32-byte token.
@@ -244,10 +244,7 @@ impl BlindRelayClient {
                     if message_type == MSG_TYPE_PAIR {
                         let response = decode_pair_from_slice(&data)?;
                         if response.token == *token && response.is_initiator == is_initiator {
-                            debug!(
-                                remote_id = response.id,
-                                "pair response received"
-                            );
+                            debug!(remote_id = response.id, "pair response received");
                             return Ok(PairResponse {
                                 remote_id: response.id,
                             });
@@ -289,16 +286,14 @@ impl BlindRelayClient {
 //
 // Node has no equivalent of `max_sessions`/`max_pairings_per_session`/
 // `pairing_timeout`/`idle_session_timeout` — its `blind-relay` package is
-// effectively unbounded and timeout-free. Peeroxide adds these as hardening
-// measures with deliberately generous defaults, so normal deployments should
-// not hit them in practice; see the field docs below for the exact behavior.
+// effectively unbounded and timeout-free. Peeroxide exposes optional hardening
+// controls, while its defaults preserve the Node lifecycle semantics.
 
 /// Configuration limits for a [`BlindRelayServer`].
 ///
 /// Node's `blind-relay`/`blind-relay-service` has none of these — see the
-/// module-level notes above. Peeroxide's defaults are intentionally generous,
-/// but they are still real limits/timeouts rather than a literally unbounded
-/// replica of Node's behavior.
+/// module-level notes above. The defaults use effectively unbounded limits and
+/// disabled timeouts to match Node; deployments can opt into tighter bounds.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct BlindRelayServerConfig {
@@ -325,10 +320,10 @@ pub struct BlindRelayServerConfig {
 impl Default for BlindRelayServerConfig {
     fn default() -> Self {
         Self {
-            max_sessions: 10_000,
-            max_pairings_per_session: 256,
-            pairing_timeout: Duration::from_secs(300),
-            idle_session_timeout: Duration::from_secs(600),
+            max_sessions: usize::MAX,
+            max_pairings_per_session: usize::MAX,
+            pairing_timeout: Duration::MAX,
+            idle_session_timeout: Duration::MAX,
         }
     }
 }
@@ -439,6 +434,9 @@ pub struct MatchedPairing {
     pub first: MatchedSide,
     /// The side that registered second (completed the match).
     pub second: MatchedSide,
+    /// Cancellation signal for the short interval between matching the
+    /// control-plane token and wiring the raw relay streams.
+    pub(crate) cancel_rx: watch::Receiver<bool>,
 }
 
 /// Instructions from the server engine to a session's driver task.
@@ -508,7 +506,9 @@ struct PendingPairing {
 
 impl PendingPairing {
     fn empty() -> Self {
-        Self { links: [None, None] }
+        Self {
+            links: [None, None],
+        }
     }
 
     fn slot(&self, is_initiator: bool) -> &Option<PendingLink> {
@@ -522,13 +522,19 @@ impl PendingPairing {
 /// the streams down — mirrors Node's `session._streams` map.
 struct ActivePairing {
     session_ids: [u64; 2],
-    teardown_tx: mpsc::UnboundedSender<()>,
+    cancel_tx: watch::Sender<bool>,
+    teardown_tx: Option<mpsc::UnboundedSender<()>>,
 }
 
 struct ServerState {
     config: BlindRelayServerConfig,
     pairing: Mutex<HashMap<[u8; 32], PendingPairing>>,
     active_pairings: Mutex<HashMap<[u8; 32], ActivePairing>>,
+    /// Tokens currently owned by each session, across both pending and
+    /// active pairings. This is the authoritative source for the
+    /// peeroxide-only `max_pairings_per_session` limit.
+    session_pairings: Mutex<HashMap<u64, HashSet<[u8; 32]>>>,
+    active_sessions: Mutex<HashSet<u64>>,
     session_count: AtomicU64,
     next_session_id: AtomicU64,
     /// Last-activity timestamp per session, for [`BlindRelayServer::sweep_idle_sessions`].
@@ -558,6 +564,8 @@ impl BlindRelayServer {
                 config,
                 pairing: Mutex::new(HashMap::new()),
                 active_pairings: Mutex::new(HashMap::new()),
+                session_pairings: Mutex::new(HashMap::new()),
+                active_sessions: Mutex::new(HashSet::new()),
                 session_count: AtomicU64::new(0),
                 next_session_id: AtomicU64::new(1),
                 session_activity: Mutex::new(HashMap::new()),
@@ -588,17 +596,23 @@ impl BlindRelayServer {
             if self
                 .inner
                 .session_count
-                .compare_exchange(
-                    current,
-                    current + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 let id = self.inner.next_session_id.fetch_add(1, Ordering::Relaxed);
-                self.inner.stats.sessions_accepted.fetch_add(1, Ordering::Relaxed);
-                self.inner.stats.sessions_active.fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .active_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id);
+                self.inner
+                    .stats
+                    .sessions_accepted
+                    .fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .stats
+                    .sessions_active
+                    .fetch_add(1, Ordering::Relaxed);
                 return Some(id);
             }
         }
@@ -609,7 +623,11 @@ impl BlindRelayServer {
     /// doesn't immediately look infinitely idle to
     /// [`Self::sweep_idle_sessions`]. Call once, right after
     /// [`Self::try_accept_session`] succeeds.
-    pub fn register_session(&self, session_id: u64, outbound_tx: mpsc::UnboundedSender<SessionOutbound>) {
+    pub fn register_session(
+        &self,
+        session_id: u64,
+        outbound_tx: mpsc::UnboundedSender<SessionOutbound>,
+    ) {
         self.inner
             .session_outbound
             .lock()
@@ -628,14 +646,60 @@ impl BlindRelayServer {
             .insert(session_id, Instant::now());
     }
 
+    fn session_pairing_count(&self, session_id: u64) -> usize {
+        self.inner
+            .session_pairings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session_id)
+            .map_or(0, HashSet::len)
+    }
+
+    fn track_session_pairing(&self, session_id: u64, token: [u8; 32]) {
+        self.inner
+            .session_pairings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(session_id)
+            .or_default()
+            .insert(token);
+    }
+
+    fn untrack_session_pairing(&self, session_id: u64, token: [u8; 32]) {
+        let mut session_pairings = self
+            .inner
+            .session_pairings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let remove_session = session_pairings.get_mut(&session_id).is_some_and(|tokens| {
+            tokens.remove(&token);
+            tokens.is_empty()
+        });
+        if remove_session {
+            session_pairings.remove(&session_id);
+        }
+    }
+
     /// Release a session slot (call when a session's connection closes).
     /// Also cancels any pending pairings still held by that session, and
     /// tears down any *active* (already-matched) pairings it was part of
     /// (mirrors Node's `_onclose`, which destroys every stream in
     /// `this._streams` when a session's channel closes).
     pub fn release_session(&self, session_id: u64) {
+        let removed = self
+            .inner
+            .active_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id);
+        if !removed {
+            return;
+        }
         self.inner.session_count.fetch_sub(1, Ordering::AcqRel);
-        self.inner.stats.sessions_active.fetch_sub(1, Ordering::Relaxed);
+        self.inner
+            .stats
+            .sessions_active
+            .fetch_sub(1, Ordering::Relaxed);
         self.inner
             .session_activity
             .lock()
@@ -647,37 +711,77 @@ impl BlindRelayServer {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session_id);
 
+        let mut pending_tokens = Vec::new();
         let mut pairing = self.inner.pairing.lock().unwrap_or_else(|e| e.into_inner());
         pairing.retain(|_token, pair| {
             let mut touched = false;
             for slot in &mut pair.links {
                 if slot.as_ref().is_some_and(|l| l.session_id == session_id) {
+                    if let Some(link) = slot.as_ref() {
+                        pending_tokens.push((link.session_id, *_token));
+                    }
                     *slot = None;
                     touched = true;
                 }
             }
             if touched && pair.links.iter().all(Option::is_none) {
-                self.inner.stats.pairings_cancelled.fetch_add(1, Ordering::Relaxed);
-                self.inner.stats.pairings_pending.fetch_sub(1, Ordering::Relaxed);
+                self.inner
+                    .stats
+                    .pairings_cancelled
+                    .fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .stats
+                    .pairings_pending
+                    .fetch_sub(1, Ordering::Relaxed);
                 false // remove entry
             } else {
                 true
             }
         });
         drop(pairing);
+        for (owner, token) in pending_tokens {
+            self.untrack_session_pairing(owner, token);
+        }
 
         // Mirrors Node's `_onclose`: destroy every active stream this
         // session was part of.
-        let mut active = self.inner.active_pairings.lock().unwrap_or_else(|e| e.into_inner());
-        active.retain(|_token, pair| {
+        let mut active_tokens = Vec::new();
+        let mut active = self
+            .inner
+            .active_pairings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.retain(|token, pair| {
             if pair.session_ids.contains(&session_id) {
-                let _ = pair.teardown_tx.send(());
-                self.inner.stats.pairings_active.fetch_sub(1, Ordering::Relaxed);
+                let _ = pair.cancel_tx.send(true);
+                if let Some(tx) = &pair.teardown_tx {
+                    let _ = tx.send(());
+                }
+                active_tokens.push((*token, pair.session_ids));
+                self.inner
+                    .stats
+                    .pairings_active
+                    .fetch_sub(1, Ordering::Relaxed);
                 false // remove entry
             } else {
                 true
             }
         });
+        drop(active);
+        for (token, session_ids) in active_tokens {
+            for owner in session_ids {
+                self.untrack_session_pairing(owner, token);
+            }
+        }
+
+        // A released session must never retain quota even if it had no
+        // surviving pending/active table entry (for example after an
+        // interrupted bridge setup).
+        self.inner
+            .session_pairings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id);
     }
 
     /// Register a `pair` request from a session. See [`PairOutcome`].
@@ -693,11 +797,15 @@ impl BlindRelayServer {
     ) -> PairOutcome {
         self.touch_session(session_id);
 
-        if session_pairing_count >= self.inner.config.max_pairings_per_session {
+        let tracked_count = self.session_pairing_count(session_id);
+        if tracked_count.max(session_pairing_count) >= self.inner.config.max_pairings_per_session {
             return PairOutcome::LimitExceeded;
         }
 
-        self.inner.stats.pairings_requested.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .stats
+            .pairings_requested
+            .fetch_add(1, Ordering::Relaxed);
 
         let mut pairing = self.inner.pairing.lock().unwrap_or_else(|e| e.into_inner());
         let pair = pairing.entry(token).or_insert_with(PendingPairing::empty);
@@ -716,10 +824,14 @@ impl BlindRelayServer {
             created_at: Instant::now(),
         };
         pair.links[usize::from(is_initiator)] = Some(link);
+        self.track_session_pairing(session_id, token);
 
         let other = &pair.links[usize::from(!is_initiator)];
         let Some(other_link) = other else {
-            self.inner.stats.pairings_pending.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .stats
+                .pairings_pending
+                .fetch_add(1, Ordering::Relaxed);
             return PairOutcome::Pending;
         };
 
@@ -744,16 +856,44 @@ impl BlindRelayServer {
         pairing.remove(&token);
 
         // Only the first side ever incremented `pairings_pending`.
-        self.inner.stats.pairings_pending.fetch_sub(1, Ordering::Relaxed);
-        self.inner.stats.pairings_matched.fetch_add(1, Ordering::Relaxed);
-        self.inner.stats.pairings_active.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .stats
+            .pairings_pending
+            .fetch_sub(1, Ordering::Relaxed);
+        self.inner
+            .stats
+            .pairings_matched
+            .fetch_add(1, Ordering::Relaxed);
+        let session_ids = [first.session_id, second.session_id];
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.inner
+            .active_pairings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                token,
+                ActivePairing {
+                    session_ids,
+                    cancel_tx,
+                    teardown_tx: None,
+                },
+            );
+        self.inner
+            .stats
+            .pairings_active
+            .fetch_add(1, Ordering::Relaxed);
 
         debug!(
             token = %format_args!("{:02x?}", &token[..4]),
             "blind-relay pairing matched"
         );
 
-        PairOutcome::Matched(MatchedPairing { token, first, second })
+        PairOutcome::Matched(MatchedPairing {
+            token,
+            first,
+            second,
+            cancel_rx,
+        })
     }
 
     /// Register an already-matched pairing's data-plane as active, so a
@@ -768,17 +908,61 @@ impl BlindRelayServer {
         session_ids: [u64; 2],
         teardown_tx: mpsc::UnboundedSender<()>,
     ) {
-        self.inner
+        let _ = self.attach_active(token, session_ids, teardown_tx);
+    }
+
+    pub(crate) fn attach_active(
+        &self,
+        token: [u8; 32],
+        session_ids: [u64; 2],
+        teardown_tx: mpsc::UnboundedSender<()>,
+    ) -> bool {
+        let mut active = self
+            .inner
             .active_pairings
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                token,
-                ActivePairing {
-                    session_ids,
-                    teardown_tx,
-                },
-            );
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(pair) = active.get_mut(&token) else {
+            let _ = teardown_tx.send(());
+            return false;
+        };
+        if pair.session_ids != session_ids {
+            let _ = teardown_tx.send(());
+            return false;
+        }
+        if let Some(old) = pair.teardown_tx.replace(teardown_tx) {
+            let _ = old.send(());
+        }
+        true
+    }
+
+    pub(crate) fn abort_active(&self, token: [u8; 32], session_ids: [u64; 2]) {
+        let mut active = self
+            .inner
+            .active_pairings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !active
+            .get(&token)
+            .is_some_and(|pair| pair.session_ids == session_ids)
+        {
+            return;
+        }
+        let Some(pair) = active.remove(&token) else {
+            return;
+        };
+        let _ = pair.cancel_tx.send(true);
+        if let Some(tx) = pair.teardown_tx {
+            let _ = tx.send(());
+        }
+        self.inner
+            .stats
+            .pairings_active
+            .fetch_sub(1, Ordering::Relaxed);
+        drop(active);
+        for session_id in pair.session_ids {
+            self.untrack_session_pairing(session_id, token);
+        }
     }
 
     /// Cancel a pairing for `session_id`/`token`. See [`UnpairOutcome`].
@@ -813,8 +997,16 @@ impl BlindRelayServer {
             pairing.remove(&token);
         }
 
-        self.inner.stats.pairings_cancelled.fetch_add(1, Ordering::Relaxed);
-        self.inner.stats.pairings_pending.fetch_sub(1, Ordering::Relaxed);
+        self.inner
+            .stats
+            .pairings_cancelled
+            .fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .stats
+            .pairings_pending
+            .fetch_sub(1, Ordering::Relaxed);
+        drop(pairing);
+        self.untrack_session_pairing(session_id, token);
 
         UnpairOutcome::Cancelled
     }
@@ -823,12 +1015,26 @@ impl BlindRelayServer {
     /// its `teardown_tx` and remove the entry. Shared tail of
     /// [`Self::unpair`] for the "already matched" case.
     fn unpair_active(&self, token: [u8; 32]) -> UnpairOutcome {
-        let mut active = self.inner.active_pairings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .inner
+            .active_pairings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(pair) = active.remove(&token) else {
             return UnpairOutcome::NotFound;
         };
-        let _ = pair.teardown_tx.send(());
-        self.inner.stats.pairings_active.fetch_sub(1, Ordering::Relaxed);
+        let _ = pair.cancel_tx.send(true);
+        if let Some(tx) = pair.teardown_tx {
+            let _ = tx.send(());
+        }
+        self.inner
+            .stats
+            .pairings_active
+            .fetch_sub(1, Ordering::Relaxed);
+        drop(active);
+        for session_id in pair.session_ids {
+            self.untrack_session_pairing(session_id, token);
+        }
         UnpairOutcome::Destroyed
     }
 
@@ -840,7 +1046,11 @@ impl BlindRelayServer {
     /// [`Self::sweep_expired_pairings`].
     pub fn sweep_idle_sessions(&self) -> Vec<u64> {
         let timeout = self.inner.config.idle_session_timeout;
-        let activity = self.inner.session_activity.lock().unwrap_or_else(|e| e.into_inner());
+        let activity = self
+            .inner
+            .session_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let idle: Vec<u64> = activity
             .iter()
             .filter(|(_, last)| last.elapsed() > timeout)
@@ -852,7 +1062,11 @@ impl BlindRelayServer {
             return idle;
         }
 
-        let outbound = self.inner.session_outbound.lock().unwrap_or_else(|e| e.into_inner());
+        let outbound = self
+            .inner
+            .session_outbound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let closed: Vec<u64> = idle
             .into_iter()
             .filter(|id| {
@@ -877,15 +1091,26 @@ impl BlindRelayServer {
         let timeout = self.inner.config.pairing_timeout;
         let mut pairing = self.inner.pairing.lock().unwrap_or_else(|e| e.into_inner());
         let before = pairing.len();
-        pairing.retain(|_token, pair| {
+        let mut expired_links = Vec::new();
+        pairing.retain(|token, pair| {
             let oldest = pair
                 .links
                 .iter()
                 .filter_map(|l| l.as_ref().map(|l| l.created_at))
                 .min();
-            !matches!(oldest, Some(created_at) if created_at.elapsed() > timeout)
+            let expired = matches!(oldest, Some(created_at) if created_at.elapsed() > timeout);
+            if expired {
+                for link in pair.links.iter().flatten() {
+                    expired_links.push((link.session_id, *token));
+                }
+            }
+            !expired
         });
         let dropped = before - pairing.len();
+        drop(pairing);
+        for (session_id, token) in expired_links {
+            self.untrack_session_pairing(session_id, token);
+        }
         if dropped > 0 {
             self.inner
                 .stats
@@ -915,7 +1140,6 @@ pub struct BlindRelaySession {
     session_id: u64,
     server: BlindRelayServer,
     channel: Channel,
-    pairing_count: usize,
     outbound_rx: mpsc::UnboundedReceiver<SessionOutbound>,
     outbound_tx: mpsc::UnboundedSender<SessionOutbound>,
 }
@@ -932,7 +1156,6 @@ impl BlindRelaySession {
             session_id,
             server,
             channel,
-            pairing_count: 0,
             outbound_rx,
             outbound_tx,
         })
@@ -1009,13 +1232,17 @@ impl BlindRelaySession {
                     msg.is_initiator,
                     msg.token,
                     msg.id,
-                    self.pairing_count,
+                    self.server.session_pairing_count(self.session_id),
                     self.outbound_tx.clone(),
                 );
                 match outcome {
-                    PairOutcome::Pending => self.pairing_count += 1,
+                    PairOutcome::Pending => {}
                     PairOutcome::Matched(matched) => {
-                        let _ = matched_tx.send(matched);
+                        let token = matched.token;
+                        let session_ids = [matched.first.session_id, matched.second.session_id];
+                        if matched_tx.send(matched).is_err() {
+                            self.server.abort_active(token, session_ids);
+                        }
                     }
                     PairOutcome::AlreadyPairing | PairOutcome::LimitExceeded => {}
                 }
@@ -1025,20 +1252,24 @@ impl BlindRelaySession {
                     trace!("blind-relay: dropping malformed unpair message");
                     return;
                 };
-                if self.server.unpair(self.session_id, msg.token) == UnpairOutcome::Cancelled {
-                    self.pairing_count = self.pairing_count.saturating_sub(1);
-                }
+                let _ = self.server.unpair(self.session_id, msg.token);
             }
             _ => {}
         }
     }
 }
 
+impl Drop for BlindRelaySession {
+    fn drop(&mut self) {
+        self.server.release_session(self.session_id);
+    }
+}
+
 #[cfg(test)]
 mod golden_interop {
     use super::{
-        decode_pair_from_slice, decode_unpair_from_slice, encode_pair_to_vec, encode_unpair_to_vec,
-        PairMessage, UnpairMessage,
+        PairMessage, UnpairMessage, decode_pair_from_slice, decode_unpair_from_slice,
+        encode_pair_to_vec, encode_unpair_to_vec,
     };
     use serde::Deserialize;
 
@@ -1154,7 +1385,8 @@ mod golden_interop {
             };
 
             assert_eq!(
-                encoded, expected_bytes,
+                encoded,
+                expected_bytes,
                 "[{}] encode roundtrip mismatch\n  encoded: {}\n  expected: {}",
                 fix.label,
                 hex::encode(&encoded),
@@ -1224,9 +1456,7 @@ mod tests {
 
     #[test]
     fn unpair_roundtrip() {
-        let msg = UnpairMessage {
-            token: [0xcc; 32],
-        };
+        let msg = UnpairMessage { token: [0xcc; 32] };
         let encoded = encode_unpair_to_vec(&msg);
         let decoded = decode_unpair_from_slice(&encoded).unwrap();
         assert_eq!(decoded, msg);
@@ -1267,9 +1497,7 @@ mod tests {
 
     #[test]
     fn unpair_wire_format() {
-        let msg = UnpairMessage {
-            token: [0xff; 32],
-        };
+        let msg = UnpairMessage { token: [0xff; 32] };
         let encoded = encode_unpair_to_vec(&msg);
 
         assert_eq!(encoded[0], 0x00); // flags: all zero
@@ -1462,6 +1690,70 @@ mod tests {
     }
 
     #[test]
+    fn active_pairing_quota_is_symmetric_and_released_for_both_sessions() {
+        let config = BlindRelayServerConfig {
+            max_pairings_per_session: 1,
+            ..BlindRelayServerConfig::default()
+        };
+        let server = BlindRelayServer::new(config);
+        let token = [0x41; 32];
+
+        assert!(matches!(
+            server.try_pair(10, true, token, 1, 0, noop_outbound()),
+            PairOutcome::Pending
+        ));
+        assert!(matches!(
+            server.try_pair(20, false, token, 2, 0, noop_outbound()),
+            PairOutcome::Matched(_)
+        ));
+        assert_eq!(server.session_pairing_count(10), 1);
+        assert_eq!(server.session_pairing_count(20), 1);
+
+        // Both sides are at capacity while the matched pairing is active.
+        assert!(matches!(
+            server.try_pair(10, true, [0x42; 32], 3, 0, noop_outbound()),
+            PairOutcome::LimitExceeded
+        ));
+        assert!(matches!(
+            server.try_pair(20, true, [0x43; 32], 4, 0, noop_outbound()),
+            PairOutcome::LimitExceeded
+        ));
+
+        assert_eq!(server.unpair(10, token), UnpairOutcome::Destroyed);
+        assert_eq!(server.session_pairing_count(10), 0);
+        assert_eq!(server.session_pairing_count(20), 0);
+
+        // Teardown by either side releases quota for both peers.
+        assert!(matches!(
+            server.try_pair(20, true, [0x44; 32], 5, 0, noop_outbound()),
+            PairOutcome::Pending
+        ));
+    }
+
+    #[test]
+    fn expired_pending_pairing_releases_session_quota() {
+        let config = BlindRelayServerConfig {
+            max_pairings_per_session: 1,
+            pairing_timeout: Duration::ZERO,
+            ..BlindRelayServerConfig::default()
+        };
+        let server = BlindRelayServer::new(config);
+        let token = [0x45; 32];
+
+        assert!(matches!(
+            server.try_pair(30, true, token, 1, 0, noop_outbound()),
+            PairOutcome::Pending
+        ));
+        assert_eq!(server.session_pairing_count(30), 1);
+        assert_eq!(server.sweep_expired_pairings(), 1);
+        assert_eq!(server.session_pairing_count(30), 0);
+        assert!(matches!(
+            server.try_pair(30, true, [0x46; 32], 2, 0, noop_outbound()),
+            PairOutcome::Pending
+        ));
+    }
+
+    #[test]
     fn try_accept_session_respects_max_sessions() {
         let config = BlindRelayServerConfig {
             max_sessions: 1,
@@ -1474,6 +1766,22 @@ mod tests {
         assert!(server.try_accept_session().is_none());
 
         server.release_session(first.unwrap());
+        assert!(server.try_accept_session().is_some());
+    }
+
+    #[test]
+    fn release_session_is_idempotent() {
+        let config = BlindRelayServerConfig {
+            max_sessions: 1,
+            ..BlindRelayServerConfig::default()
+        };
+        let server = BlindRelayServer::new(config);
+        let id = server.try_accept_session().unwrap();
+
+        server.release_session(id);
+        server.release_session(id);
+
+        assert_eq!(server.stats().sessions_active, 0);
         assert!(server.try_accept_session().is_some());
     }
 
@@ -1671,6 +1979,28 @@ mod tests {
         assert!(server.try_accept_session().is_none());
     }
 
+    #[tokio::test]
+    async fn dropping_session_releases_capacity() {
+        let config = BlindRelayServerConfig {
+            max_sessions: 1,
+            ..BlindRelayServerConfig::default()
+        };
+        let server = BlindRelayServer::new(config);
+        let (_peer_stream, session_stream) = mem_pair();
+        let (mux, run) = Mux::new(session_stream);
+        tokio::spawn(run);
+
+        let channel = mux.create_channel(PROTOCOL_NAME, None, None).await.unwrap();
+        let session = BlindRelaySession::new(server.clone(), channel).unwrap();
+        assert_eq!(server.stats().sessions_active, 1);
+        assert!(server.try_accept_session().is_none());
+
+        drop(session);
+
+        assert_eq!(server.stats().sessions_active, 0);
+        assert!(server.try_accept_session().is_some());
+    }
+
     // ── Stream teardown on unpair-of-active / session-close ───────────────
     // (Node precedent: blind-relay's `_onunpair` destroys an already-
     // matched stream found in `this._streams`; `_onclose` destroys every
@@ -1702,6 +2032,25 @@ mod tests {
 
         // A second unpair against the same (now-removed) token finds nothing.
         assert_eq!(server.unpair(1, token), UnpairOutcome::NotFound);
+    }
+
+    #[test]
+    fn unpair_cancels_match_before_streams_are_attached() {
+        let server = BlindRelayServer::new(BlindRelayServerConfig::default());
+        let token = [0x89; 32];
+
+        server.try_pair(1, true, token, 1, 0, noop_outbound());
+        let PairOutcome::Matched(matched) = server.try_pair(2, false, token, 2, 0, noop_outbound())
+        else {
+            panic!("expected Matched");
+        };
+        assert!(!*matched.cancel_rx.borrow());
+        assert_eq!(server.stats().pairings_active, 1);
+
+        assert_eq!(server.unpair(1, token), UnpairOutcome::Destroyed);
+
+        assert!(*matched.cancel_rx.borrow());
+        assert_eq!(server.stats().pairings_active, 0);
     }
 
     #[test]
@@ -1773,10 +2122,7 @@ mod tests {
 
         let closed = server.sweep_idle_sessions();
         assert_eq!(closed, vec![session_id]);
-        assert!(matches!(
-            outbound_rx.try_recv(),
-            Ok(SessionOutbound::Close)
-        ));
+        assert!(matches!(outbound_rx.try_recv(), Ok(SessionOutbound::Close)));
     }
 
     #[test]

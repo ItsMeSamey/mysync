@@ -13,10 +13,10 @@
 #![allow(dead_code)]
 
 use super::build::{BuiltTree, IndexChunk};
-use super::tree::{compute_layout, TreeLayout};
+use super::tree::{TreeLayout, compute_layout};
 use super::wire::{
-    NEED_ENTRY_SIZE, NEED_LIST_ENTRY_CAP, NEED_LIST_HEADER_SIZE, NON_ROOT_INDEX_SLOT_CAP, VERSION,
-    WireError,
+    MAX_CHUNK_SIZE, NEED_ENTRY_SIZE, NEED_LIST_ENTRY_CAP, NEED_LIST_HEADER_SIZE,
+    NON_ROOT_INDEX_SLOT_CAP, VERSION, WireError,
 };
 
 /// A `[start, end)` range of data chunk indices in DFS file order.
@@ -37,22 +37,27 @@ impl NeedEntry {
 ///
 /// Returns the raw bytes to publish via `mutable_put` to the receiver's
 /// ephemeral need-keypair.
-pub fn encode_need_list(entries: &[NeedEntry]) -> Vec<u8> {
+pub fn encode_need_list(entries: &[NeedEntry]) -> Result<Vec<u8>, WireError> {
     let count = entries.len();
-    debug_assert!(
-        count <= NEED_LIST_ENTRY_CAP,
-        "need-list entry count {} exceeds cap {}",
-        count,
-        NEED_LIST_ENTRY_CAP
-    );
+    if count > NEED_LIST_ENTRY_CAP {
+        return Err(WireError::OversizedChunk(
+            NEED_LIST_HEADER_SIZE + count * NEED_ENTRY_SIZE,
+        ));
+    }
     let mut buf = Vec::with_capacity(NEED_LIST_HEADER_SIZE + count * NEED_ENTRY_SIZE);
     buf.push(VERSION);
     buf.extend_from_slice(&(count as u16).to_le_bytes());
     for entry in entries {
+        if entry.start >= entry.end {
+            return Err(WireError::InvalidEntry {
+                start: entry.start,
+                end: entry.end,
+            });
+        }
         buf.extend_from_slice(&entry.start.to_le_bytes());
         buf.extend_from_slice(&entry.end.to_le_bytes());
     }
-    buf
+    Ok(buf)
 }
 
 /// Decode a need-list record.
@@ -62,6 +67,9 @@ pub fn encode_need_list(entries: &[NeedEntry]) -> Vec<u8> {
 pub fn decode_need_list(bytes: &[u8]) -> Result<Vec<NeedEntry>, WireError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
+    }
+    if bytes.len() > MAX_CHUNK_SIZE {
+        return Err(WireError::OversizedChunk(bytes.len()));
     }
     if bytes[0] != VERSION {
         return Err(WireError::BadVersion(bytes[0]));
@@ -83,10 +91,7 @@ pub fn decode_need_list(bytes: &[u8]) -> Result<Vec<NeedEntry>, WireError> {
     }
     let computed = entry_bytes.len() / NEED_ENTRY_SIZE;
     if computed != declared as usize {
-        return Err(WireError::BadCount {
-            declared,
-            computed,
-        });
+        return Err(WireError::BadCount { declared, computed });
     }
 
     let mut entries = Vec::with_capacity(computed);
@@ -272,7 +277,7 @@ mod tests {
 
     #[test]
     fn need_list_roundtrip_empty() {
-        let encoded = encode_need_list(&[]);
+        let encoded = encode_need_list(&[]).unwrap();
         assert_eq!(encoded.len(), NEED_LIST_HEADER_SIZE);
         let decoded = decode_need_list(&encoded).unwrap();
         assert!(decoded.is_empty());
@@ -281,7 +286,7 @@ mod tests {
     #[test]
     fn need_list_roundtrip_single_entry() {
         let entries = vec![NeedEntry::new(10, 20)];
-        let encoded = encode_need_list(&entries);
+        let encoded = encode_need_list(&entries).unwrap();
         assert_eq!(encoded.len(), NEED_LIST_HEADER_SIZE + 8);
         let decoded = decode_need_list(&encoded).unwrap();
         assert_eq!(decoded, entries);
@@ -292,7 +297,7 @@ mod tests {
         let entries: Vec<NeedEntry> = (0..50)
             .map(|i| NeedEntry::new(i * 100, i * 100 + 50))
             .collect();
-        let encoded = encode_need_list(&entries);
+        let encoded = encode_need_list(&entries).unwrap();
         assert_eq!(encoded.len(), NEED_LIST_HEADER_SIZE + 50 * 8);
         assert_eq!(decode_need_list(&encoded).unwrap(), entries);
     }
@@ -302,9 +307,41 @@ mod tests {
         let entries: Vec<NeedEntry> = (0..NEED_LIST_ENTRY_CAP as u32)
             .map(|i| NeedEntry::new(i, i + 1))
             .collect();
-        let encoded = encode_need_list(&entries);
+        let encoded = encode_need_list(&entries).unwrap();
         assert!(encoded.len() <= 1000);
         assert_eq!(decode_need_list(&encoded).unwrap(), entries);
+    }
+
+    #[test]
+    fn need_list_rejects_more_than_wire_capacity() {
+        let entries: Vec<NeedEntry> = (0..=NEED_LIST_ENTRY_CAP as u32)
+            .map(|i| NeedEntry::new(i * 2, i * 2 + 1))
+            .collect();
+        assert!(matches!(
+            encode_need_list(&entries),
+            Err(WireError::OversizedChunk(_))
+        ));
+
+        let mut encoded =
+            Vec::with_capacity(NEED_LIST_HEADER_SIZE + entries.len() * NEED_ENTRY_SIZE);
+        encoded.push(VERSION);
+        encoded.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for entry in &entries {
+            encoded.extend_from_slice(&entry.start.to_le_bytes());
+            encoded.extend_from_slice(&entry.end.to_le_bytes());
+        }
+        assert!(matches!(
+            decode_need_list(&encoded),
+            Err(WireError::OversizedChunk(_))
+        ));
+    }
+
+    #[test]
+    fn need_list_encoder_rejects_invalid_ranges() {
+        assert_eq!(
+            encode_need_list(&[NeedEntry { start: 7, end: 7 }]),
+            Err(WireError::InvalidEntry { start: 7, end: 7 })
+        );
     }
 
     #[test]
@@ -325,7 +362,10 @@ mod tests {
         bytes.extend_from_slice(&[0u8; 8]); // but only 1
         assert!(matches!(
             decode_need_list(&bytes),
-            Err(WireError::BadCount { declared: 5, computed: 1 })
+            Err(WireError::BadCount {
+                declared: 5,
+                computed: 1
+            })
         ));
     }
 

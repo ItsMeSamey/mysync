@@ -8,9 +8,7 @@
 use std::net::SocketAddr;
 
 use libudx::UdxRuntime;
-use peeroxide_dht::hyperdht_messages::{
-    NoisePayload, SecretStreamInfo, UdxInfo, FIREWALL_UNKNOWN,
-};
+use peeroxide_dht::hyperdht_messages::{FIREWALL_UNKNOWN, NoisePayload, SecretStreamInfo, UdxInfo};
 use peeroxide_dht::noise;
 use peeroxide_dht::noise_wrap::NoiseWrap;
 use peeroxide_dht::secret_stream::SecretStream;
@@ -132,6 +130,8 @@ async fn run_encrypted_relay_test() -> Result<(), Box<dyn std::error::Error>> {
 
     let peer_a_async = peer_a_stream.into_async_stream();
     let peer_b_async = peer_b_stream.into_async_stream();
+    let control_a = peer_a_async.control();
+    let control_b = peer_b_async.control();
 
     let (ss_a_result, ss_b_result) = tokio::join!(
         SecretStream::from_session(
@@ -162,6 +162,22 @@ async fn run_encrypted_relay_test() -> Result<(), Box<dyn std::error::Error>> {
     ss_b.write(b"encrypted through relay B->A").await?;
     let msg = ss_a.read().await?.expect("should receive message");
     assert_eq!(msg, b"encrypted through relay B->A");
+
+    // Upgrade the *same* reliable/encrypted streams from the relay 4-tuples
+    // to the peers' direct UDP addresses, then prove the new route before
+    // releasing relay transport state.
+    control_a.change_remote(&peer_a_sock, 2, peer_b_addr)?;
+    control_b.change_remote(&peer_b_sock, 1, peer_a_addr)?;
+    let (confirm_a, confirm_b) =
+        tokio::join!(control_a.confirm_remote(), control_b.confirm_remote(),);
+    confirm_a?;
+    confirm_b?;
+
+    // The old relay streams may now close without affecting the migrated
+    // peers. Their DESTROY packets arrive from stale source addresses and are
+    // rejected by the direct-route source check.
+    relay_stream_1.destroy().await?;
+    relay_stream_2.destroy().await?;
 
     for i in 0..10 {
         let payload = format!("message {i} from A");

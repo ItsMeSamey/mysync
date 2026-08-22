@@ -43,7 +43,7 @@ Originally designed as peer-discovery primitives — store structured peer recor
 | Property | Detail |
 |----------|--------|
 | Data stored | `HyperPeer { public_key: [u8;32], relay_addresses: Vec<Ipv4Peer> }` |
-| Multi-writer | Yes — up to 20 announcers per topic per node |
+| Multi-writer | Yes — lookup replies sample up to 20 announcers per topic per node |
 | IP in stored record | No — the source IP is not stored in `HyperPeer`; only the pubkey + relay addresses |
 | Announce with no addresses | Allowed — `relay_addresses = []` is valid |
 | `MAX_RECORDS_PER_LOOKUP` | 20 per node (per-node cap; the total across all queried nodes can exceed 20) |
@@ -76,7 +76,7 @@ This sidesteps `mutable_put`'s one-record-per-pubkey limitation: a single topic 
 
 ### Increasing Footprint with Epochs and Buckets
 
-The per-node cap is **20 announcers per topic per node**. Two complementary techniques extend that footprint by embedding deterministic salt into the topic derivation:
+Each lookup reply includes **up to 20 announcers per topic per node**. A node may store more records (bounded by its global record cache), and samples the reply set. Two complementary techniques can still spread load by embedding deterministic salt into the topic derivation:
 
 - **Epochs** — incorporate a quantized timestamp (for example, `floor(unix_secs / 60)`). The topic rotates over time automatically; writer and reader both use the current epoch when deriving the topic, and readers typically scan a small backward window so announcers near a boundary aren't missed. Epoch rotation also bounds how long an observer can correlate a single topic.
 - **Buckets** — incorporate a small integer `0..N`. Writers hash to one of N possible topics (deterministically or at random); readers scan all N in parallel to find every announcer.

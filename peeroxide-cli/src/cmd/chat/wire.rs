@@ -32,8 +32,26 @@ const TAG_SIZE: usize = 16;
 
 #[derive(Debug)]
 pub enum WireError {
-    BufferTooShort { need: usize, got: usize },
-    RecordTooLarge { size: usize },
+    BufferTooShort {
+        need: usize,
+        got: usize,
+    },
+    RecordTooLarge {
+        size: usize,
+    },
+    FieldTooLong {
+        field: &'static str,
+        max: usize,
+        got: usize,
+    },
+    CountMismatch {
+        field: &'static str,
+        declared: usize,
+        actual: usize,
+    },
+    TrailingBytes {
+        extra: usize,
+    },
     InvalidContentType(u8),
     InvalidInviteType(u8),
     InvalidUtf8(String),
@@ -48,7 +66,29 @@ impl fmt::Display for WireError {
                 write!(f, "buffer too short: need {need} bytes, got {got}")
             }
             WireError::RecordTooLarge { size } => {
-                write!(f, "record too large: {size} bytes exceeds {MAX_RECORD_SIZE} byte limit")
+                write!(
+                    f,
+                    "record too large: {size} bytes exceeds {MAX_RECORD_SIZE} byte limit"
+                )
+            }
+            WireError::FieldTooLong { field, max, got } => {
+                write!(
+                    f,
+                    "{field} is too long: {got} bytes exceeds {max} byte limit"
+                )
+            }
+            WireError::CountMismatch {
+                field,
+                declared,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "{field} count mismatch: declared {declared}, actual {actual}"
+                )
+            }
+            WireError::TrailingBytes { extra } => {
+                write!(f, "record has {extra} trailing bytes")
             }
             WireError::InvalidContentType(b) => {
                 write!(f, "invalid content type: {b}")
@@ -100,9 +140,23 @@ pub struct MessageEnvelope {
 
 impl MessageEnvelope {
     /// Serialize to plaintext bytes per the §7.1 layout.
-    pub fn serialize(&self) -> Vec<u8> {
+    pub fn serialize(&self) -> Result<Vec<u8>, WireError> {
         let sn = self.screen_name.as_bytes();
         let ct = self.content.as_bytes();
+        if sn.len() > u8::MAX as usize {
+            return Err(WireError::FieldTooLong {
+                field: "screen_name",
+                max: u8::MAX as usize,
+                got: sn.len(),
+            });
+        }
+        if ct.len() > u16::MAX as usize {
+            return Err(WireError::FieldTooLong {
+                field: "content",
+                max: u16::MAX as usize,
+                got: ct.len(),
+            });
+        }
         let total = 32 + 32 + 8 + 1 + 1 + sn.len() + 2 + ct.len() + 64;
         let mut buf = Vec::with_capacity(total);
 
@@ -115,7 +169,7 @@ impl MessageEnvelope {
         buf.extend_from_slice(&(ct.len() as u16).to_le_bytes());
         buf.extend_from_slice(ct);
         buf.extend_from_slice(&self.signature);
-        buf
+        Ok(buf)
     }
 
     /// Deserialize from plaintext bytes.
@@ -123,7 +177,10 @@ impl MessageEnvelope {
         // Minimum: 32+32+8+1+1+2+64 = 140 bytes (zero-length screen_name + content)
         let min_len = 140;
         if data.len() < min_len {
-            return Err(WireError::BufferTooShort { need: min_len, got: data.len() });
+            return Err(WireError::BufferTooShort {
+                need: min_len,
+                got: data.len(),
+            });
         }
 
         let mut pos = 0usize;
@@ -175,6 +232,12 @@ impl MessageEnvelope {
 
         let mut signature = [0u8; 64];
         signature.copy_from_slice(&data[pos..pos + 64]);
+        pos += 64;
+        if pos != data.len() {
+            return Err(WireError::TrailingBytes {
+                extra: data.len() - pos,
+            });
+        }
 
         Ok(MessageEnvelope {
             id_pubkey,
@@ -221,8 +284,13 @@ impl MessageEnvelope {
     pub fn verify(&self) -> bool {
         let sn = self.screen_name.as_bytes();
         let ct = self.content.as_bytes();
-        let msg =
-            build_msg_signable(&self.prev_msg_hash, self.timestamp, self.content_type, sn, ct);
+        let msg = build_msg_signable(
+            &self.prev_msg_hash,
+            self.timestamp,
+            self.content_type,
+            sn,
+            ct,
+        );
         verify_detached(&self.signature, &msg, &self.id_pubkey)
     }
 }
@@ -236,9 +304,8 @@ fn build_msg_signable(
     content: &[u8],
 ) -> Vec<u8> {
     let prefix = b"peeroxide-chat:msg:v1:";
-    let mut msg = Vec::with_capacity(
-        prefix.len() + 32 + 8 + 1 + 1 + screen_name.len() + content.len(),
-    );
+    let mut msg =
+        Vec::with_capacity(prefix.len() + 32 + 8 + 1 + 1 + screen_name.len() + content.len());
     msg.extend_from_slice(prefix);
     msg.extend_from_slice(prev_msg_hash);
     msg.extend_from_slice(&timestamp.to_le_bytes());
@@ -275,6 +342,13 @@ pub struct FeedRecord {
 impl FeedRecord {
     /// Serialize to bytes, returning `Err` if the result would exceed 1000 bytes.
     pub fn serialize(&self) -> Result<Vec<u8>, WireError> {
+        if self.msg_count as usize != self.msg_hashes.len() {
+            return Err(WireError::CountMismatch {
+                field: "msg_count",
+                declared: self.msg_count as usize,
+                actual: self.msg_hashes.len(),
+            });
+        }
         let total = 32 + 64 + 32 + 32 + 1 + self.msg_hashes.len() * 32;
         if total > MAX_RECORD_SIZE {
             return Err(WireError::RecordTooLarge { size: total });
@@ -295,7 +369,10 @@ impl FeedRecord {
     pub fn deserialize(data: &[u8]) -> Result<Self, WireError> {
         let min_len = 32 + 64 + 32 + 32 + 1; // 161
         if data.len() < min_len {
-            return Err(WireError::BufferTooShort { need: min_len, got: data.len() });
+            return Err(WireError::BufferTooShort {
+                need: min_len,
+                got: data.len(),
+            });
         }
 
         let mut pos = 0usize;
@@ -332,6 +409,11 @@ impl FeedRecord {
             h.copy_from_slice(&data[pos..pos + 32]);
             msg_hashes.push(h);
             pos += 32;
+        }
+        if pos != data.len() {
+            return Err(WireError::TrailingBytes {
+                extra: data.len() - pos,
+            });
         }
 
         Ok(FeedRecord {
@@ -372,6 +454,13 @@ pub struct SummaryBlock {
 impl SummaryBlock {
     /// Serialize to bytes, returning `Err` if the result would exceed 1000 bytes.
     pub fn serialize(&self) -> Result<Vec<u8>, WireError> {
+        if self.msg_count as usize != self.msg_hashes.len() {
+            return Err(WireError::CountMismatch {
+                field: "msg_count",
+                declared: self.msg_count as usize,
+                actual: self.msg_hashes.len(),
+            });
+        }
         let total = 32 + 32 + 1 + self.msg_hashes.len() * 32 + 64;
         if total > MAX_RECORD_SIZE {
             return Err(WireError::RecordTooLarge { size: total });
@@ -391,7 +480,10 @@ impl SummaryBlock {
     pub fn deserialize(data: &[u8]) -> Result<Self, WireError> {
         let min_len = 32 + 32 + 1 + 64; // 129 (zero hashes)
         if data.len() < min_len {
-            return Err(WireError::BufferTooShort { need: min_len, got: data.len() });
+            return Err(WireError::BufferTooShort {
+                need: min_len,
+                got: data.len(),
+            });
         }
 
         let mut pos = 0usize;
@@ -424,6 +516,12 @@ impl SummaryBlock {
 
         let mut signature = [0u8; 64];
         signature.copy_from_slice(&data[pos..pos + 64]);
+        pos += 64;
+        if pos != data.len() {
+            return Err(WireError::TrailingBytes {
+                extra: data.len() - pos,
+            });
+        }
 
         Ok(SummaryBlock {
             id_pubkey,
@@ -455,6 +553,9 @@ impl SummaryBlock {
 
     /// Verify the signature against the contained `id_pubkey`.
     pub fn verify(&self) -> bool {
+        if self.msg_count as usize != self.msg_hashes.len() {
+            return false;
+        }
         let msg = build_summary_signable(&self.prev_summary_hash, &self.msg_hashes);
         verify_detached(&self.signature, &msg, &self.id_pubkey)
     }
@@ -494,6 +595,13 @@ impl NexusRecord {
     pub fn serialize(&self) -> Result<Vec<u8>, WireError> {
         let name_bytes = self.name.as_bytes();
         let bio_bytes = self.bio.as_bytes();
+        if name_bytes.len() > u8::MAX as usize {
+            return Err(WireError::FieldTooLong {
+                field: "name",
+                max: u8::MAX as usize,
+                got: name_bytes.len(),
+            });
+        }
         let total = 1 + name_bytes.len() + 2 + bio_bytes.len();
         if total > MAX_RECORD_SIZE {
             return Err(WireError::RecordTooLarge { size: total });
@@ -539,6 +647,12 @@ impl NexusRecord {
         let bio = std::str::from_utf8(&data[pos..pos + bio_len])
             .map_err(|_| WireError::InvalidUtf8("bio".into()))?
             .to_owned();
+        pos += bio_len;
+        if pos != data.len() {
+            return Err(WireError::TrailingBytes {
+                extra: data.len() - pos,
+            });
+        }
 
         Ok(NexusRecord { name, bio })
     }
@@ -587,7 +701,10 @@ impl InviteRecord {
     pub fn deserialize(data: &[u8]) -> Result<Self, WireError> {
         let min_len = 32 + 64 + 32 + 1 + 2; // 131
         if data.len() < min_len {
-            return Err(WireError::BufferTooShort { need: min_len, got: data.len() });
+            return Err(WireError::BufferTooShort {
+                need: min_len,
+                got: data.len(),
+            });
         }
 
         let mut pos = 0usize;
@@ -620,6 +737,12 @@ impl InviteRecord {
             });
         }
         let payload = data[pos..pos + payload_len].to_vec();
+        pos += payload_len;
+        if pos != data.len() {
+            return Err(WireError::TrailingBytes {
+                extra: data.len() - pos,
+            });
+        }
 
         Ok(InviteRecord {
             id_pubkey,
@@ -736,8 +859,16 @@ mod tests {
         let ts = 1_700_000_000u64;
         let (secret, pubkey) = make_keypair();
 
-        let env = MessageEnvelope::sign(&secret, pubkey, prev, ts, CONTENT_TYPE_TEXT, "alice", "hello");
-        let bytes = env.serialize();
+        let env = MessageEnvelope::sign(
+            &secret,
+            pubkey,
+            prev,
+            ts,
+            CONTENT_TYPE_TEXT,
+            "alice",
+            "hello",
+        );
+        let bytes = env.serialize().expect("serialize");
         let env2 = MessageEnvelope::deserialize(&bytes).expect("deserialize");
         assert_eq!(env, env2);
     }
@@ -746,7 +877,8 @@ mod tests {
     fn message_envelope_sign_verify() {
         let prev = random_bytes::<32>();
         let (secret, pubkey) = make_keypair();
-        let env = MessageEnvelope::sign(&secret, pubkey, prev, 42, CONTENT_TYPE_TEXT, "bob", "world");
+        let env =
+            MessageEnvelope::sign(&secret, pubkey, prev, 42, CONTENT_TYPE_TEXT, "bob", "world");
         assert!(env.verify(), "signature must be valid");
     }
 
@@ -754,8 +886,15 @@ mod tests {
     fn message_envelope_verify_rejects_tampered() {
         let prev = random_bytes::<32>();
         let (secret, pubkey) = make_keypair();
-        let mut env =
-            MessageEnvelope::sign(&secret, pubkey, prev, 42, CONTENT_TYPE_TEXT, "carol", "secret");
+        let mut env = MessageEnvelope::sign(
+            &secret,
+            pubkey,
+            prev,
+            42,
+            CONTENT_TYPE_TEXT,
+            "carol",
+            "secret",
+        );
         env.content = "tampered".to_owned();
         assert!(!env.verify(), "tampered content must fail verification");
     }
@@ -765,9 +904,8 @@ mod tests {
         let prev = random_bytes::<32>();
         let (secret, pubkey) = make_keypair();
         let content = "x".repeat(819);
-        let env =
-            MessageEnvelope::sign(&secret, pubkey, prev, 0, CONTENT_TYPE_TEXT, "a", &content);
-        let bytes = env.serialize();
+        let env = MessageEnvelope::sign(&secret, pubkey, prev, 0, CONTENT_TYPE_TEXT, "a", &content);
+        let bytes = env.serialize().expect("serialize");
         assert!(bytes.len() <= MAX_RECORD_SIZE - 40, "plaintext must fit");
     }
 
@@ -777,7 +915,7 @@ mod tests {
         let (secret, pubkey) = make_keypair();
         let mut env = MessageEnvelope::sign(&secret, pubkey, prev, 0, CONTENT_TYPE_TEXT, "a", "b");
         env.content_type = 0xFF;
-        let bytes = env.serialize();
+        let bytes = env.serialize().expect("serialize");
         let result = MessageEnvelope::deserialize(&bytes);
         assert!(matches!(result, Err(WireError::InvalidContentType(0xFF))));
     }
@@ -786,6 +924,28 @@ mod tests {
     fn message_envelope_buffer_too_short() {
         let result = MessageEnvelope::deserialize(&[0u8; 10]);
         assert!(matches!(result, Err(WireError::BufferTooShort { .. })));
+    }
+
+    #[test]
+    fn message_envelope_rejects_screen_name_that_does_not_fit_wire_length() {
+        let prev = random_bytes::<32>();
+        let (secret, pubkey) = make_keypair();
+        let env = MessageEnvelope::sign(
+            &secret,
+            pubkey,
+            prev,
+            0,
+            CONTENT_TYPE_TEXT,
+            &"a".repeat(256),
+            "hello",
+        );
+        assert!(matches!(
+            env.serialize(),
+            Err(WireError::FieldTooLong {
+                field: "screen_name",
+                ..
+            })
+        ));
     }
 
     // --- FeedRecord ---
@@ -798,7 +958,11 @@ mod tests {
             next_feed_pubkey: [0u8; 32],
             summary_hash: [0u8; 32],
             msg_count: 3,
-            msg_hashes: vec![random_bytes::<32>(), random_bytes::<32>(), random_bytes::<32>()],
+            msg_hashes: vec![
+                random_bytes::<32>(),
+                random_bytes::<32>(),
+                random_bytes::<32>(),
+            ],
         };
         let bytes = rec.serialize().expect("serialize");
         let rec2 = FeedRecord::deserialize(&bytes).expect("deserialize");
@@ -831,13 +995,36 @@ mod tests {
             msg_count: 27,
             msg_hashes: vec![[0u8; 32]; 27],
         };
-        assert!(matches!(rec.serialize(), Err(WireError::RecordTooLarge { .. })));
+        assert!(matches!(
+            rec.serialize(),
+            Err(WireError::RecordTooLarge { .. })
+        ));
     }
 
     #[test]
     fn feed_record_buffer_too_short() {
         let result = FeedRecord::deserialize(&[0u8; 10]);
         assert!(matches!(result, Err(WireError::BufferTooShort { .. })));
+    }
+
+    #[test]
+    fn feed_record_rejects_declared_count_mismatch() {
+        let rec = FeedRecord {
+            id_pubkey: [0u8; 32],
+            ownership_proof: [0u8; 64],
+            next_feed_pubkey: [0u8; 32],
+            summary_hash: [0u8; 32],
+            msg_count: 2,
+            msg_hashes: vec![[0u8; 32]],
+        };
+        assert!(matches!(
+            rec.serialize(),
+            Err(WireError::CountMismatch {
+                field: "msg_count",
+                declared: 2,
+                actual: 1
+            })
+        ));
     }
 
     // --- SummaryBlock ---
@@ -880,6 +1067,26 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn summary_block_rejects_declared_count_mismatch() {
+        let blk = SummaryBlock {
+            id_pubkey: [0u8; 32],
+            prev_summary_hash: [0u8; 32],
+            msg_count: 2,
+            msg_hashes: vec![[0u8; 32]],
+            signature: [0u8; 64],
+        };
+        assert!(matches!(
+            blk.serialize(),
+            Err(WireError::CountMismatch {
+                field: "msg_count",
+                declared: 2,
+                actual: 1
+            })
+        ));
+        assert!(!blk.verify());
+    }
+
     // --- NexusRecord ---
 
     #[test]
@@ -895,7 +1102,10 @@ mod tests {
 
     #[test]
     fn nexus_record_empty_fields() {
-        let rec = NexusRecord { name: "".to_owned(), bio: "".to_owned() };
+        let rec = NexusRecord {
+            name: "".to_owned(),
+            bio: "".to_owned(),
+        };
         let bytes = rec.serialize().expect("serialize");
         let rec2 = NexusRecord::deserialize(&bytes).expect("deserialize");
         assert_eq!(rec, rec2);
@@ -907,7 +1117,22 @@ mod tests {
             name: "a".repeat(255),
             bio: "b".repeat(750),
         };
-        assert!(matches!(rec.serialize(), Err(WireError::RecordTooLarge { .. })));
+        assert!(matches!(
+            rec.serialize(),
+            Err(WireError::RecordTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn nexus_record_rejects_name_that_does_not_fit_wire_length() {
+        let rec = NexusRecord {
+            name: "a".repeat(256),
+            bio: String::new(),
+        };
+        assert!(matches!(
+            rec.serialize(),
+            Err(WireError::FieldTooLong { field: "name", .. })
+        ));
     }
 
     #[test]
@@ -946,6 +1171,75 @@ mod tests {
         let bytes = rec.serialize().expect("serialize");
         let rec2 = InviteRecord::deserialize(&bytes).expect("deserialize");
         assert_eq!(rec, rec2);
+    }
+
+    #[test]
+    fn canonical_records_reject_trailing_bytes() {
+        let prev = random_bytes::<32>();
+        let (secret, pubkey) = make_keypair();
+        let env = MessageEnvelope::sign(
+            &secret,
+            pubkey,
+            prev,
+            1,
+            CONTENT_TYPE_TEXT,
+            "alice",
+            "hello",
+        );
+        let mut bytes = env.serialize().expect("serialize envelope");
+        bytes.push(0);
+        assert!(matches!(
+            MessageEnvelope::deserialize(&bytes),
+            Err(WireError::TrailingBytes { extra: 1 })
+        ));
+
+        let feed = FeedRecord {
+            id_pubkey: [1u8; 32],
+            ownership_proof: [2u8; 64],
+            next_feed_pubkey: [3u8; 32],
+            summary_hash: [4u8; 32],
+            msg_count: 1,
+            msg_hashes: vec![[5u8; 32]],
+        };
+        let mut bytes = feed.serialize().expect("serialize feed");
+        bytes.push(0);
+        assert!(matches!(
+            FeedRecord::deserialize(&bytes),
+            Err(WireError::TrailingBytes { extra: 1 })
+        ));
+
+        let summary = SummaryBlock::sign(&secret, pubkey, [6u8; 32], vec![[7u8; 32]]);
+        let mut bytes = summary.serialize().expect("serialize summary");
+        bytes.push(0);
+        assert!(matches!(
+            SummaryBlock::deserialize(&bytes),
+            Err(WireError::TrailingBytes { extra: 1 })
+        ));
+
+        let nexus = NexusRecord {
+            name: "alice".into(),
+            bio: "bio".into(),
+        };
+        let mut bytes = nexus.serialize().expect("serialize nexus");
+        bytes.push(0);
+        assert!(matches!(
+            NexusRecord::deserialize(&bytes),
+            Err(WireError::TrailingBytes { extra: 1 })
+        ));
+
+        let invite = InviteRecord {
+            id_pubkey: [8u8; 32],
+            ownership_proof: [9u8; 64],
+            next_feed_pubkey: [10u8; 32],
+            invite_type: INVITE_TYPE_DM,
+            payload: vec![1, 2, 3],
+        };
+        let mut bytes = invite.serialize().expect("serialize invite");
+        bytes.push(0);
+        assert!(matches!(
+            InviteRecord::deserialize(&bytes),
+            Err(WireError::TrailingBytes { extra: 1 })
+        ));
     }
 
     #[test]

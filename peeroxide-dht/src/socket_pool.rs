@@ -12,7 +12,7 @@
 
 #![allow(missing_docs)]
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use libudx::{Datagram, UdxRuntime, UdxSocket};
 use tokio::sync::mpsc;
@@ -20,6 +20,8 @@ use tokio::sync::mpsc;
 const HOLEPUNCH_MSG: &[u8] = &[0];
 const HOLEPUNCH_TTL: u32 = 5;
 const DEFAULT_TTL: u32 = 64;
+const INTERNAL_HOLEPUNCH_BACKLOG: usize = 256;
+const INTERNAL_DHT_REPLY_BACKLOG: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -32,6 +34,10 @@ pub enum SocketPoolError {
 
 pub type Result<T> = std::result::Result<T, SocketPoolError>;
 
+fn socket_addr(host: &str, port: u16) -> Result<SocketAddr> {
+    Ok(SocketAddr::new(host.parse::<IpAddr>()?, port))
+}
+
 pub struct SocketPool {
     host: String,
 }
@@ -42,27 +48,71 @@ impl SocketPool {
     }
 
     pub async fn acquire(&self, runtime: &UdxRuntime) -> Result<SocketRef> {
+        self.acquire_impl(runtime, false).await
+    }
+
+    pub(crate) async fn acquire_internal(&self, runtime: &UdxRuntime) -> Result<SocketRef> {
+        self.acquire_impl(runtime, true).await
+    }
+
+    async fn acquire_impl(
+        &self,
+        runtime: &UdxRuntime,
+        bounded_internal: bool,
+    ) -> Result<SocketRef> {
         let socket = runtime.create_socket().await?;
-        let addr: SocketAddr = format!("{}:0", self.host).parse()?;
+        let addr = socket_addr(&self.host, 0)?;
         socket.bind(addr).await?;
 
-        let (hp_tx, hp_rx) = mpsc::unbounded_channel();
-        let (dht_tx, dht_rx) = mpsc::unbounded_channel();
-        let recv_rx = socket.recv_start()?;
+        let recv_rx = socket.recv_start_bounded()?;
+        if bounded_internal {
+            let (hp_tx, hp_rx) = mpsc::channel(INTERNAL_HOLEPUNCH_BACKLOG);
+            let (dht_tx, dht_rx) = mpsc::channel(INTERNAL_DHT_REPLY_BACKLOG);
+            let recv_task = tokio::spawn(route_messages_bounded(recv_rx, hp_tx, dht_tx));
+            Ok(SocketRef {
+                socket,
+                holepunch_rx: None,
+                dht_reply_rx: None,
+                bounded_holepunch_rx: Some(hp_rx),
+                bounded_dht_reply_rx: Some(dht_rx),
+                _recv_task: Some(recv_task),
+            })
+        } else {
+            let (hp_tx, hp_rx) = mpsc::unbounded_channel();
+            let (dht_tx, dht_rx) = mpsc::unbounded_channel();
+            let recv_task = tokio::spawn(route_messages(recv_rx, hp_tx, dht_tx));
+            Ok(SocketRef {
+                socket,
+                holepunch_rx: Some(hp_rx),
+                dht_reply_rx: Some(dht_rx),
+                bounded_holepunch_rx: None,
+                bounded_dht_reply_rx: None,
+                _recv_task: Some(recv_task),
+            })
+        }
+    }
+}
 
-        let recv_task = tokio::spawn(route_messages(recv_rx, hp_tx, dht_tx));
-
-        Ok(SocketRef {
-            socket,
-            holepunch_rx: Some(hp_rx),
-            dht_reply_rx: Some(dht_rx),
-            _recv_task: Some(recv_task),
-        })
+async fn route_messages_bounded(
+    mut recv_rx: mpsc::Receiver<Datagram>,
+    hp_tx: mpsc::Sender<HolepunchEvent>,
+    dht_tx: mpsc::Sender<Datagram>,
+) {
+    while let Some(dgram) = recv_rx.recv().await {
+        match classify_inbound(&dgram.data) {
+            InboundClass::Holepunch => {
+                let _ = hp_tx.try_send(HolepunchEvent { addr: dgram.addr });
+            }
+            InboundClass::DhtResponse => {
+                let _ = dht_tx.try_send(dgram);
+            }
+            InboundClass::UdxFrame | InboundClass::Drop => {}
+        }
     }
 }
 
 async fn route_messages(
-    mut recv_rx: mpsc::UnboundedReceiver<Datagram>,
+    mut recv_rx: mpsc::Receiver<Datagram>,
     hp_tx: mpsc::UnboundedSender<HolepunchEvent>,
     dht_tx: mpsc::UnboundedSender<Datagram>,
 ) {
@@ -95,16 +145,24 @@ pub struct SocketRef {
     pub socket: UdxSocket,
     pub holepunch_rx: Option<mpsc::UnboundedReceiver<HolepunchEvent>>,
     pub dht_reply_rx: Option<mpsc::UnboundedReceiver<Datagram>>,
+    bounded_holepunch_rx: Option<mpsc::Receiver<HolepunchEvent>>,
+    bounded_dht_reply_rx: Option<mpsc::Receiver<Datagram>>,
     _recv_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for SocketRef {
+    fn drop(&mut self) {
+        if let Some(task) = self._recv_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl SocketRef {
     /// The holepunch receiver is `Some(...)` immediately after `SocketPool::acquire()`.
     /// The Holepuncher recv-adapter takes ownership through this accessor exactly once;
     /// subsequent calls return `None`.
-    pub fn take_holepunch_rx(
-        &mut self,
-    ) -> Option<mpsc::UnboundedReceiver<HolepunchEvent>> {
+    pub fn take_holepunch_rx(&mut self) -> Option<mpsc::UnboundedReceiver<HolepunchEvent>> {
         self.holepunch_rx.take()
     }
 
@@ -116,15 +174,22 @@ impl SocketRef {
         self.dht_reply_rx.take()
     }
 
+    pub(crate) fn take_holepunch_rx_bounded(&mut self) -> Option<mpsc::Receiver<HolepunchEvent>> {
+        self.bounded_holepunch_rx.take()
+    }
+
+    pub(crate) fn take_dht_reply_rx_bounded(&mut self) -> Option<mpsc::Receiver<Datagram>> {
+        self.bounded_dht_reply_rx.take()
+    }
+
     pub fn send_holepunch(&self, addr: SocketAddr, low_ttl: bool) -> Result<()> {
         let ttl = if low_ttl { HOLEPUNCH_TTL } else { DEFAULT_TTL };
-        self.socket.set_ttl(ttl)?;
-        self.socket.send_to(HOLEPUNCH_MSG, addr)?;
+        self.socket.send_to_with_ttl(HOLEPUNCH_MSG, addr, ttl)?;
         Ok(())
     }
 
     pub fn send_holepunch_to(&self, host: &str, port: u16, low_ttl: bool) -> Result<()> {
-        let addr: SocketAddr = format!("{host}:{port}").parse()?;
+        let addr = socket_addr(host, port)?;
         self.send_holepunch(addr, low_ttl)
     }
 }
@@ -188,6 +253,19 @@ mod tests {
             let p = random_port();
             assert!(p >= 1000);
         }
+    }
+
+    #[test]
+    fn socket_addr_supports_ipv4_and_ipv6_literals() {
+        assert_eq!(
+            socket_addr("127.0.0.1", 1234).unwrap(),
+            "127.0.0.1:1234".parse().unwrap()
+        );
+        assert_eq!(
+            socket_addr("::1", 1234).unwrap(),
+            "[::1]:1234".parse().unwrap()
+        );
+        assert_eq!(socket_addr("::", 0).unwrap(), "[::]:0".parse().unwrap());
     }
 
     #[test]

@@ -42,6 +42,14 @@ async function main () {
       }) + '\n')
     })
 
+    socket.on('message', (data) => {
+      process.stdout.write(JSON.stringify({
+        event: 'message',
+        from: remotePk,
+        payload: b4a.toString(data, 'hex')
+      }) + '\n')
+    })
+
     socket.on('error', (err) => {
       process.stderr.write('conn error: ' + err.message + '\n')
     })
@@ -137,6 +145,18 @@ async function main () {
 
       } else if (cmd === 'close_connections') {
         for (const socket of sockets) socket.destroy()
+        process.stdout.write(JSON.stringify({ id, ok: true }) + '\n')
+
+      } else if (cmd === 'send_unordered') {
+        const socket = sockets.values().next().value
+        if (!socket) throw new Error('no active connection')
+        await socket.send(b4a.from(req.payload, 'hex'))
+        process.stdout.write(JSON.stringify({ id, ok: true }) + '\n')
+
+      } else if (cmd === 'try_send_unordered') {
+        const socket = sockets.values().next().value
+        if (!socket) throw new Error('no active connection')
+        socket.trySend(b4a.from(req.payload, 'hex'))
         process.stdout.write(JSON.stringify({ id, ok: true }) + '\n')
 
       } else if (cmd === 'wait_connection') {

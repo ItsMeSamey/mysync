@@ -1,6 +1,6 @@
 {
   "generated_by": "compact-encoding npm package",
-  "version": "2.19.2",
+  "version": "3.3.2",
   "fixtures": [
     {
       "type": "uint8",

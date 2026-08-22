@@ -134,10 +134,12 @@ add('bool', 'bool true',   true,   c.encode(c.bool, true));
 add('bool', 'bool false',  false,  c.encode(c.bool, false));
 
 // ── buffer ────────────────────────────────────────────────────────────────────
-add('buffer', 'buffer null',              null,                        c.encode(c.buffer, null));
-add('buffer', 'buffer empty',             Buffer.alloc(0),             c.encode(c.buffer, Buffer.alloc(0)));
-add('buffer', 'buffer hello world',       Buffer.from('hello world'),  c.encode(c.buffer, Buffer.from('hello world')));
-add('buffer', 'buffer binary 0xff00ff',   Buffer.from([0xff, 0x00, 0xff]), c.encode(c.buffer, Buffer.from([0xff, 0x00, 0xff])));
+// compact-encoding v3 made `buffer` non-nullable. Peeroxide's historical
+// Option<Vec<u8>> codec corresponds to the explicit v3 `optionalBuffer` codec.
+add('buffer', 'buffer null',              null,                        c.encode(c.optionalBuffer, null));
+add('buffer', 'buffer empty',             Buffer.alloc(0),             c.encode(c.optionalBuffer, Buffer.alloc(0)));
+add('buffer', 'buffer hello world',       Buffer.from('hello world'),  c.encode(c.optionalBuffer, Buffer.from('hello world')));
+add('buffer', 'buffer binary 0xff00ff',   Buffer.from([0xff, 0x00, 0xff]), c.encode(c.optionalBuffer, Buffer.from([0xff, 0x00, 0xff])));
 
 // ── string ────────────────────────────────────────────────────────────────────
 add('string', 'string empty',       '',                      c.encode(c.string, ''));

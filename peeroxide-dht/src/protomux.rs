@@ -1,6 +1,6 @@
 //! Protomux — Protocol multiplexer over a framed stream.
 //!
-//! Wire-compatible with Node.js `protomux@3.10.1` (holepunchto/protomux).
+//! Wire-compatible with Node.js `protomux@3.11.0` (holepunchto/protomux).
 //!
 //! Multiplexes multiple named protocol channels over a single stream. Each
 //! channel supports multiple message types.
@@ -47,10 +47,12 @@
 //! Inside each batch buffer: `[uint:messageType][payload]`.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, trace, warn};
+use tracing::{debug, warn};
 
 use crate::compact_encoding::{self as c, State};
 
@@ -64,6 +66,44 @@ const CTRL_CLOSE: u64 = 3;
 /// Maximum size of a single batch frame (8 MiB, matching Node.js).
 #[allow(dead_code)]
 const MAX_BATCH: usize = 8 * 1024 * 1024;
+/// Maximum payload bytes buffered for remote channels that have opened but do
+/// not yet have a matching local channel. Matches Node Protomux.
+const MAX_BUFFERED: usize = 32 * 1024;
+/// Maximum application payload bytes waiting in the local command queue.
+/// A corked batch may retain this budget until it is uncorked, preventing a
+/// producer from turning Protomux's fire-and-forget `send` API into an
+/// unbounded allocator.
+const MAX_OUTBOUND_BUFFERED: usize = MAX_BATCH;
+/// Maximum locally queued Protomux control operations. Message payload bytes
+/// have their own budget; this additionally bounds floods of zero-byte sends,
+/// channel opens, corks, and closes before the actor can process them.
+const MAX_CONTROL_QUEUE: usize = 4096;
+/// Hardening cap for simultaneously allocated local or remote channel slots.
+/// Node Protomux is intentionally permissive here, but hostile peers should
+/// not be able to grow the channel tables without bound.
+const MAX_CHANNELS: usize = 1024;
+
+fn reserve_bytes(counter: &AtomicUsize, bytes: usize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        let Some(next) = current.checked_add(bytes) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn release_bytes(counter: &AtomicUsize, bytes: usize) {
+    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        Some(current.saturating_sub(bytes))
+    });
+}
 
 // ── Errors ───────────────────────────────────────────────────────────────────
 
@@ -87,6 +127,10 @@ pub enum ProtomuxError {
     #[error("channel closed")]
     ChannelClosed,
 
+    /// The local producer exceeded Protomux's bounded outbound backlog.
+    #[error("protomux outbound buffer is full")]
+    Backpressure,
+
     /// No local channel exists for the requested ID.
     #[error("channel not found: local_id={0}")]
     ChannelNotFound(u64),
@@ -104,7 +148,12 @@ pub type Result<T> = std::result::Result<T, ProtomuxError>;
 /// Encode a channel Open control frame.
 ///
 /// Wire: `[uint:0][uint:1][uint:localId][string:protocol][buffer:id][handshake?]`
-pub fn encode_open(local_id: u64, protocol: &str, id: Option<&[u8]>, handshake: Option<&[u8]>) -> Vec<u8> {
+pub fn encode_open(
+    local_id: u64,
+    protocol: &str,
+    id: Option<&[u8]>,
+    handshake: Option<&[u8]>,
+) -> Vec<u8> {
     let mut state = State::new();
     // Preencode
     state.end = 2; // header: [0, 1]
@@ -321,19 +370,23 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedFrame> {
                 let end = state.end;
 
                 while state.start < end {
-                    let len = c::decode_uint(&mut state)? as usize;
+                    let len = usize::try_from(c::decode_uint(&mut state)?)
+                        .map_err(|_| ProtomuxError::InvalidFrame("batch item too large".into()))?;
                     if len == 0 {
                         // Channel switch
                         current_channel = c::decode_uint(&mut state)?;
                         continue;
                     }
-                    if state.start + len > end {
+                    let item_end = state.start.checked_add(len).ok_or_else(|| {
+                        ProtomuxError::InvalidFrame("batch item overflows frame".into())
+                    })?;
+                    if item_end > end {
                         return Err(ProtomuxError::InvalidFrame(
                             "batch item overflows frame".into(),
                         ));
                     }
-                    let data = state.buffer[state.start..state.start + len].to_vec();
-                    state.start += len;
+                    let data = state.buffer[state.start..item_end].to_vec();
+                    state.start = item_end;
                     items.push(BatchItem {
                         channel_id: current_channel,
                         data,
@@ -412,11 +465,19 @@ enum MuxCommand {
     },
     SendMessage {
         local_id: u32,
+        token: u64,
         message_type: u32,
         data: Vec<u8>,
+        budget_bytes: usize,
+    },
+    Consumed {
+        local_id: u32,
+        token: u64,
+        bytes: usize,
     },
     CloseChannel {
         local_id: u32,
+        token: u64,
     },
     Cork,
     Uncork,
@@ -425,7 +486,15 @@ enum MuxCommand {
 /// Raw channel handle returned from create — internal.
 struct ChannelHandle {
     local_id: u32,
+    token: u64,
+    status: Arc<ChannelStatus>,
     event_rx: mpsc::UnboundedReceiver<ChannelEvent>,
+}
+
+#[derive(Default)]
+struct ChannelStatus {
+    opened: AtomicBool,
+    closed: AtomicBool,
 }
 
 // ── Channel ──────────────────────────────────────────────────────────────────
@@ -437,10 +506,14 @@ struct ChannelHandle {
 #[non_exhaustive]
 pub struct Channel {
     local_id: u32,
+    token: u64,
+    status: Arc<ChannelStatus>,
     protocol: String,
     id: Option<Vec<u8>>,
-    cmd_tx: mpsc::UnboundedSender<MuxCommand>,
+    cmd_tx: mpsc::Sender<MuxCommand>,
+    outbound_buffered: Arc<AtomicUsize>,
     event_rx: mpsc::UnboundedReceiver<ChannelEvent>,
+    pending_events: VecDeque<ChannelEvent>,
     opened: bool,
     closed: bool,
 }
@@ -463,7 +536,7 @@ impl Channel {
 
     /// Whether the channel has been fully opened (both sides exchanged Open).
     pub fn is_opened(&self) -> bool {
-        self.opened
+        self.status.opened.load(Ordering::Acquire)
     }
 
     /// Send a typed message on this channel.
@@ -471,23 +544,66 @@ impl Channel {
     /// `message_type` is the 0-based index into the channel's message list.
     /// `data` is the already-encoded message payload.
     pub fn send(&self, message_type: u32, data: &[u8]) -> Result<()> {
-        if self.closed {
+        if self.status.closed.load(Ordering::Acquire) {
             return Err(ProtomuxError::ChannelClosed);
         }
+        if !reserve_bytes(&self.outbound_buffered, data.len(), MAX_OUTBOUND_BUFFERED) {
+            return Err(ProtomuxError::Backpressure);
+        }
         self.cmd_tx
-            .send(MuxCommand::SendMessage {
+            .try_send(MuxCommand::SendMessage {
                 local_id: self.local_id,
+                token: self.token,
                 message_type,
                 data: data.to_vec(),
+                budget_bytes: data.len(),
             })
-            .map_err(|_| ProtomuxError::StreamClosed)
+            .map_err(|err| {
+                release_bytes(&self.outbound_buffered, data.len());
+                match err {
+                    mpsc::error::TrySendError::Full(_) => ProtomuxError::Backpressure,
+                    mpsc::error::TrySendError::Closed(_) => ProtomuxError::StreamClosed,
+                }
+            })
     }
 
     /// Receive the next event on this channel.
     ///
     /// Returns `None` when the channel or stream has been closed.
     pub async fn recv(&mut self) -> Option<ChannelEvent> {
-        self.event_rx.recv().await
+        let event = match self.pending_events.pop_front() {
+            Some(event) => event,
+            None => self.event_rx.recv().await?,
+        };
+        match &event {
+            ChannelEvent::Opened { .. } => {
+                self.opened = true;
+                self.status.opened.store(true, Ordering::Release);
+            }
+            ChannelEvent::Closed { .. } => {
+                self.closed = true;
+                self.status.closed.store(true, Ordering::Release);
+            }
+            ChannelEvent::Message { data, .. } => {
+                // Consuming a message must eventually release the mux byte
+                // budget, so await bounded control capacity instead of
+                // silently dropping this accounting operation.
+                if self
+                    .cmd_tx
+                    .send(MuxCommand::Consumed {
+                        local_id: self.local_id,
+                        token: self.token,
+                        bytes: data.len(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    self.closed = true;
+                    self.status.closed.store(true, Ordering::Release);
+                }
+            }
+        }
+        Some(event)
     }
 
     /// Wait until the channel is fully opened (both sides exchanged Open).
@@ -501,16 +617,18 @@ impl Channel {
             match self.event_rx.recv().await {
                 Some(ChannelEvent::Opened { handshake }) => {
                     self.opened = true;
+                    self.status.opened.store(true, Ordering::Release);
                     return Ok(handshake);
                 }
                 Some(ChannelEvent::Closed { .. }) => {
                     self.closed = true;
+                    self.status.closed.store(true, Ordering::Release);
                     return Err(ProtomuxError::ChannelClosed);
                 }
-                Some(ChannelEvent::Message { .. }) => {
-                    // Messages arriving before fully opened — skip for now.
-                    // Node.js buffers these; we can add buffering later.
-                    trace!("message received before channel fully opened, dropping");
+                Some(event @ ChannelEvent::Message { .. }) => {
+                    // Node buffers pre-open messages and delivers them once the
+                    // channel has finished opening. Keep the same ordering here.
+                    self.pending_events.push_back(event);
                 }
                 None => return Err(ProtomuxError::StreamClosed),
             }
@@ -519,12 +637,14 @@ impl Channel {
 
     /// Close this channel.
     pub fn close(&mut self) {
-        if self.closed {
+        if self.status.closed.swap(true, Ordering::AcqRel) {
+            self.closed = true;
             return;
         }
         self.closed = true;
-        let _ = self.cmd_tx.send(MuxCommand::CloseChannel {
+        let _ = self.cmd_tx.try_send(MuxCommand::CloseChannel {
             local_id: self.local_id,
+            token: self.token,
         });
     }
 }
@@ -536,7 +656,8 @@ impl Channel {
 /// Create with [`Mux::new`], which returns this handle and a future to spawn.
 #[non_exhaustive]
 pub struct Mux {
-    cmd_tx: mpsc::UnboundedSender<MuxCommand>,
+    cmd_tx: mpsc::Sender<MuxCommand>,
+    outbound_buffered: Arc<AtomicUsize>,
 }
 
 impl Mux {
@@ -551,9 +672,16 @@ impl Mux {
     /// let channel = mux.create_channel("my-protocol", None, None).await?;
     /// ```
     pub fn new<S: FramedStream>(stream: S) -> (Self, impl std::future::Future<Output = ()> + Send) {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let task = run_mux(stream, cmd_rx);
-        (Self { cmd_tx }, task)
+        let (cmd_tx, cmd_rx) = mpsc::channel(MAX_CONTROL_QUEUE);
+        let outbound_buffered = Arc::new(AtomicUsize::new(0));
+        let task = run_mux(stream, cmd_rx, Arc::clone(&outbound_buffered));
+        (
+            Self {
+                cmd_tx,
+                outbound_buffered,
+            },
+            task,
+        )
     }
 
     /// Create a new channel on this mux.
@@ -574,18 +702,21 @@ impl Mux {
                 handshake,
                 response: resp_tx,
             })
+            .await
             .map_err(|_| ProtomuxError::StreamClosed)?;
 
-        let handle = resp_rx
-            .await
-            .map_err(|_| ProtomuxError::StreamClosed)??;
+        let handle = resp_rx.await.map_err(|_| ProtomuxError::StreamClosed)??;
 
         Ok(Channel {
             local_id: handle.local_id,
+            token: handle.token,
+            status: handle.status,
             protocol: protocol.to_string(),
             id,
             cmd_tx: self.cmd_tx.clone(),
+            outbound_buffered: Arc::clone(&self.outbound_buffered),
             event_rx: handle.event_rx,
+            pending_events: VecDeque::new(),
             opened: false,
             closed: false,
         })
@@ -593,12 +724,12 @@ impl Mux {
 
     /// Start batching writes.
     pub fn cork(&self) {
-        let _ = self.cmd_tx.send(MuxCommand::Cork);
+        let _ = self.cmd_tx.try_send(MuxCommand::Cork);
     }
 
     /// Flush batched writes.
     pub fn uncork(&self) {
-        let _ = self.cmd_tx.send(MuxCommand::Uncork);
+        let _ = self.cmd_tx.try_send(MuxCommand::Uncork);
     }
 }
 
@@ -606,6 +737,7 @@ impl Clone for Mux {
     fn clone(&self) -> Self {
         Self {
             cmd_tx: self.cmd_tx.clone(),
+            outbound_buffered: Arc::clone(&self.outbound_buffered),
         }
     }
 }
@@ -614,10 +746,17 @@ impl Clone for Mux {
 
 #[allow(dead_code)] // Fields used for channel matching in M7.3+
 struct LocalChannel {
+    token: u64,
+    status: Arc<ChannelStatus>,
     protocol: String,
     id: Option<Vec<u8>>,
     remote_id: Option<u32>,
     event_tx: mpsc::UnboundedSender<ChannelEvent>,
+    /// Bytes already dispatched to this channel but not yet returned by
+    /// `Channel::recv`. Included in `MuxState::buffered` so a slow consumer
+    /// pauses the underlying framed stream instead of growing an unbounded
+    /// Tokio queue.
+    buffered_bytes: usize,
     opened: bool,
     closed: bool,
 }
@@ -638,19 +777,40 @@ struct ChannelInfo {
     incoming: Vec<u32>,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ChannelKey {
+    protocol: Box<str>,
+    id: Option<Box<[u8]>>,
+}
+
 struct MuxState {
     local: Vec<Option<LocalChannel>>,
     free_ids: Vec<u32>,
     remote: Vec<Option<RemoteChannel>>,
-    infos: HashMap<String, ChannelInfo>,
+    infos: HashMap<ChannelKey, ChannelInfo>,
     /// Cork state: when >0, writes are batched.
     cork_depth: u32,
     /// Batched entries: (local_channel_id, inner_data).
     batch: Vec<(u64, Vec<u8>)>,
+    /// Encoded byte size of the current batch frame.
+    batch_size: usize,
+    /// Outbound payload budget retained by messages in `batch` while corked.
+    batch_budget: usize,
+    outbound_buffered: Arc<AtomicUsize>,
+    /// Bytes held in `RemoteChannel::pending` while waiting for local pairing.
+    /// Once this exceeds `MAX_BUFFERED`, the actor stops polling the framed
+    /// stream until a local create command drains a pending remote channel.
+    buffered: usize,
+    next_channel_token: u64,
 }
 
 impl MuxState {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_outbound_buffered(Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn with_outbound_buffered(outbound_buffered: Arc<AtomicUsize>) -> Self {
         Self {
             local: Vec::new(),
             free_ids: Vec::new(),
@@ -658,6 +818,11 @@ impl MuxState {
             infos: HashMap::new(),
             cork_depth: 0,
             batch: Vec::new(),
+            batch_size: 0,
+            batch_budget: 0,
+            outbound_buffered,
+            buffered: 0,
+            next_channel_token: 1,
         }
     }
 
@@ -673,10 +838,10 @@ impl MuxState {
     }
 
     /// Get the channel key for info lookup.
-    fn channel_key(protocol: &str, id: Option<&[u8]>) -> String {
-        match id {
-            Some(id) => format!("{protocol}##{}", hex::encode(id)),
-            None => format!("{protocol}##"),
+    fn channel_key(protocol: &str, id: Option<&[u8]>) -> ChannelKey {
+        ChannelKey {
+            protocol: protocol.into(),
+            id: id.map(Into::into),
         }
     }
 }
@@ -684,8 +849,12 @@ impl MuxState {
 // ── Mux actor run loop ───────────────────────────────────────────────────────
 
 /// Drive the Protomux. This future must be spawned.
-async fn run_mux<S: FramedStream>(mut stream: S, mut cmd_rx: mpsc::UnboundedReceiver<MuxCommand>) {
-    let mut state = MuxState::new();
+async fn run_mux<S: FramedStream>(
+    mut stream: S,
+    mut cmd_rx: mpsc::Receiver<MuxCommand>,
+    outbound_buffered: Arc<AtomicUsize>,
+) {
+    let mut state = MuxState::with_outbound_buffered(outbound_buffered);
     let mut write_queue: VecDeque<Vec<u8>> = VecDeque::new();
 
     loop {
@@ -699,7 +868,7 @@ async fn run_mux<S: FramedStream>(mut stream: S, mut cmd_rx: mpsc::UnboundedRece
         }
 
         tokio::select! {
-            result = stream.read_frame() => {
+            result = stream.read_frame(), if state.buffered <= MAX_BUFFERED => {
                 match result {
                     Ok(Some(data)) => {
                         if data.is_empty() {
@@ -744,9 +913,14 @@ async fn run_mux<S: FramedStream>(mut stream: S, mut cmd_rx: mpsc::UnboundedRece
 }
 
 fn shutdown_all(state: &mut MuxState) {
+    if state.batch_budget != 0 {
+        release_bytes(&state.outbound_buffered, state.batch_budget);
+        state.batch_budget = 0;
+    }
     for ch in state.local.iter_mut().flatten() {
         if !ch.closed {
             ch.closed = true;
+            ch.status.closed.store(true, Ordering::Release);
             let _ = ch.event_tx.send(ChannelEvent::Closed { is_remote: true });
         }
     }
@@ -765,13 +939,41 @@ fn handle_command(cmd: MuxCommand, state: &mut MuxState, write_queue: &mut VecDe
         }
         MuxCommand::SendMessage {
             local_id,
+            token,
             message_type,
             data,
+            budget_bytes,
         } => {
-            send_message_internal(state, write_queue, local_id, message_type, &data);
+            send_message_internal(
+                state,
+                write_queue,
+                local_id,
+                token,
+                message_type,
+                &data,
+                budget_bytes,
+            );
         }
-        MuxCommand::CloseChannel { local_id } => {
-            close_channel_internal(state, write_queue, local_id);
+        MuxCommand::Consumed {
+            local_id,
+            token,
+            bytes,
+        } => {
+            let internal_id = local_id.saturating_sub(1) as usize;
+            if let Some(ch) = state
+                .local
+                .get_mut(internal_id)
+                .and_then(|slot| slot.as_mut())
+            {
+                if ch.token == token {
+                    let consumed = bytes.min(ch.buffered_bytes);
+                    ch.buffered_bytes -= consumed;
+                    state.buffered = state.buffered.saturating_sub(consumed);
+                }
+            }
+        }
+        MuxCommand::CloseChannel { local_id, token } => {
+            close_channel_internal(state, write_queue, local_id, token);
         }
         MuxCommand::Cork => {
             state.cork_depth += 1;
@@ -781,10 +983,13 @@ fn handle_command(cmd: MuxCommand, state: &mut MuxState, write_queue: &mut VecDe
                 state.cork_depth -= 1;
                 if state.cork_depth == 0 && !state.batch.is_empty() {
                     let entries: Vec<(u64, Vec<u8>)> = state.batch.drain(..).collect();
+                    state.batch_size = 0;
                     let frame = encode_batch(&entries);
                     if !frame.is_empty() {
                         write_queue.push_back(frame);
                     }
+                    release_bytes(&state.outbound_buffered, state.batch_budget);
+                    state.batch_budget = 0;
                 }
             }
         }
@@ -798,18 +1003,27 @@ fn create_channel_internal(
     id: Option<Vec<u8>>,
     handshake: Option<Vec<u8>>,
 ) -> Result<ChannelHandle> {
+    if state.free_ids.is_empty() && state.local.len() >= MAX_CHANNELS {
+        return Err(ProtomuxError::Backpressure);
+    }
     let internal_id = state.alloc_local_id();
     let local_id_wire = internal_id + 1; // 1-indexed on wire
+    let token = state.next_channel_token;
+    state.next_channel_token = state.next_channel_token.wrapping_add(1).max(1);
+    let status = Arc::new(ChannelStatus::default());
 
     let (event_tx, event_rx) = mpsc::unbounded_channel();
 
     let key = MuxState::channel_key(protocol, id.as_deref());
 
     let ch = LocalChannel {
+        token,
+        status: Arc::clone(&status),
         protocol: protocol.to_string(),
         id: id.clone(),
         remote_id: None,
         event_tx: event_tx.clone(),
+        buffered_bytes: 0,
         opened: false,
         closed: false,
     };
@@ -856,17 +1070,32 @@ fn create_channel_internal(
         });
         if let Some(ch) = &mut state.local[internal_id as usize] {
             ch.opened = true;
+            ch.status.opened.store(true, Ordering::Release);
         }
 
         // Drain any buffered messages
         if let Some(Some(rc)) = state.remote.get_mut(remote_id as usize - 1) {
             let pending: Vec<_> = rc.pending.drain(..).collect();
+            let mut delivered = 0usize;
+            let mut dropped = 0usize;
             for (msg_type, data) in pending {
-                let _ = event_tx.send(ChannelEvent::Message {
-                    message_type: msg_type as u32,
-                    data,
-                });
+                let len = data.len();
+                if event_tx
+                    .send(ChannelEvent::Message {
+                        message_type: msg_type as u32,
+                        data,
+                    })
+                    .is_ok()
+                {
+                    delivered = delivered.saturating_add(len);
+                } else {
+                    dropped = dropped.saturating_add(len);
+                }
             }
+            if let Some(ch) = &mut state.local[internal_id as usize] {
+                ch.buffered_bytes = ch.buffered_bytes.saturating_add(delivered);
+            }
+            state.buffered = state.buffered.saturating_sub(dropped);
         }
     } else {
         // No pending remote — register as outgoing and send Open
@@ -883,6 +1112,8 @@ fn create_channel_internal(
 
     Ok(ChannelHandle {
         local_id: local_id_wire,
+        token,
+        status,
         event_rx,
     })
 }
@@ -891,16 +1122,24 @@ fn send_message_internal(
     state: &mut MuxState,
     write_queue: &mut VecDeque<Vec<u8>>,
     local_id: u32,
+    token: u64,
     message_type: u32,
     data: &[u8],
+    budget_bytes: usize,
 ) {
     let internal_id = (local_id - 1) as usize;
     if internal_id >= state.local.len() {
+        release_bytes(&state.outbound_buffered, budget_bytes);
         return;
     }
-    let Some(Some(_ch)) = state.local.get(internal_id) else {
+    let Some(Some(ch)) = state.local.get(internal_id) else {
+        release_bytes(&state.outbound_buffered, budget_bytes);
         return;
     };
+    if ch.token != token {
+        release_bytes(&state.outbound_buffered, budget_bytes);
+        return;
+    }
 
     if state.cork_depth > 0 {
         // Batch mode: encode inner message (type + payload)
@@ -909,12 +1148,73 @@ fn send_message_internal(
         inner_state.end += data.len();
         inner_state.alloc();
         c::encode_uint(&mut inner_state, message_type as u64);
-        inner_state.buffer[inner_state.start..inner_state.start + data.len()]
-            .copy_from_slice(data);
-        state.batch.push((local_id as u64, inner_state.buffer));
+        inner_state.buffer[inner_state.start..inner_state.start + data.len()].copy_from_slice(data);
+        append_batch_entry(
+            state,
+            write_queue,
+            local_id as u64,
+            inner_state.buffer,
+            budget_bytes,
+        );
     } else {
         let frame = encode_message(local_id as u64, message_type as u64, data);
         write_queue.push_back(frame);
+        release_bytes(&state.outbound_buffered, budget_bytes);
+    }
+}
+
+fn append_batch_entry(
+    state: &mut MuxState,
+    write_queue: &mut VecDeque<Vec<u8>>,
+    channel_id: u64,
+    inner: Vec<u8>,
+    budget_bytes: usize,
+) {
+    // Protomux checks the size of the existing batch before appending the
+    // next item. A large item may take a batch over MAX_BATCH; the following
+    // item then triggers the flush.
+    if state.batch_size >= MAX_BATCH && !state.batch.is_empty() {
+        let entries: Vec<(u64, Vec<u8>)> = state.batch.drain(..).collect();
+        state.batch_size = 0;
+        let frame = encode_batch(&entries);
+        if !frame.is_empty() {
+            write_queue.push_back(frame);
+        }
+        release_bytes(&state.outbound_buffered, state.batch_budget);
+        state.batch_budget = 0;
+    }
+
+    let extra = batch_append_size(&state.batch, channel_id, inner.len());
+    state.batch_size = state.batch_size.saturating_add(extra);
+    state.batch_budget = state.batch_budget.saturating_add(budget_bytes);
+    state.batch.push((channel_id, inner));
+}
+
+fn compact_uint_size(n: u64) -> usize {
+    if n <= 0xfc {
+        1
+    } else if n <= 0xffff {
+        3
+    } else if n <= 0xffff_ffff {
+        5
+    } else {
+        9
+    }
+}
+
+fn batch_append_size(batch: &[(u64, Vec<u8>)], channel_id: u64, inner_len: usize) -> usize {
+    let buffer_len = compact_uint_size(inner_len as u64).saturating_add(inner_len);
+    if let Some((previous, _)) = batch.last() {
+        let switch_len = if *previous == channel_id {
+            0
+        } else {
+            1 + compact_uint_size(channel_id)
+        };
+        switch_len.saturating_add(buffer_len)
+    } else {
+        2usize
+            .saturating_add(compact_uint_size(channel_id))
+            .saturating_add(buffer_len)
     }
 }
 
@@ -922,17 +1222,30 @@ fn close_channel_internal(
     state: &mut MuxState,
     write_queue: &mut VecDeque<Vec<u8>>,
     local_id: u32,
+    token: u64,
 ) {
     let internal_id = (local_id - 1) as usize;
     if internal_id >= state.local.len() {
         return;
     }
 
+    if state.local[internal_id]
+        .as_ref()
+        .is_none_or(|ch| ch.token != token)
+    {
+        return;
+    }
+
+    let mut remote_id = None;
     if let Some(ch) = &mut state.local[internal_id] {
         if ch.closed {
             return;
         }
         ch.closed = true;
+        ch.status.closed.store(true, Ordering::Release);
+        remote_id = ch.remote_id;
+        state.buffered = state.buffered.saturating_sub(ch.buffered_bytes);
+        ch.buffered_bytes = 0;
         let _ = ch.event_tx.send(ChannelEvent::Closed { is_remote: false });
     }
 
@@ -940,17 +1253,27 @@ fn close_channel_internal(
     let frame = encode_close(local_id as u64);
     enqueue_write(state, write_queue, frame);
 
-    // Free the local ID
+    // Reuse only fully paired local IDs immediately. If the remote has not
+    // acknowledged this OPEN yet, keep the ID reserved until its delayed
+    // OPEN/REJECT arrives, exactly like Node Protomux.
+    if let Some(remote_id) = remote_id {
+        let rid = (remote_id - 1) as usize;
+        if rid < state.remote.len() {
+            state.remote[rid] = None;
+        }
+        state.free_ids.push(internal_id as u32);
+    }
+
     state.local[internal_id] = None;
-    state.free_ids.push(internal_id as u32);
 }
 
-fn enqueue_write(state: &MuxState, write_queue: &mut VecDeque<Vec<u8>>, frame: Vec<u8>) {
+fn enqueue_write(state: &mut MuxState, write_queue: &mut VecDeque<Vec<u8>>, frame: Vec<u8>) {
     if state.cork_depth > 0 {
-        // When corked, control frames still go directly
-        // (Node.js `_write0` sends through batch for control messages, but
-        //  we simplify: control frames always go directly.)
-        write_queue.push_back(frame);
+        // Node's `_write0` batches control frames on channel 0 and strips the
+        // already-encoded leading channel-zero byte from the inner payload.
+        if frame.first() == Some(&0) {
+            append_batch_entry(state, write_queue, 0, frame[1..].to_vec(), 0);
+        }
     } else {
         write_queue.push_back(frame);
     }
@@ -971,12 +1294,12 @@ fn handle_incoming_frame(
             message_type,
             payload,
         } => {
-            dispatch_message(state, channel_id as u32, message_type, &payload);
+            dispatch_message(state, channel_id, message_type, &payload);
             Ok(())
         }
         DecodedFrame::Batch(items) => {
             for item in items {
-                dispatch_batch_item(state, item)?;
+                dispatch_batch_item(state, write_queue, item)?;
             }
             Ok(())
         }
@@ -994,17 +1317,21 @@ fn handle_control(
             protocol,
             id,
             handshake_state,
+        } => handle_remote_open(
+            state,
+            write_queue,
+            remote_local_id,
+            &protocol,
+            id,
+            handshake_state,
+        ),
+        ControlFrame::Close {
+            local_id: remote_local_id,
         } => {
-            handle_remote_open(state, write_queue, remote_local_id, &protocol, id, handshake_state)
-        }
-        ControlFrame::Close { local_id: remote_local_id } => {
             handle_remote_close(state, remote_local_id);
             Ok(())
         }
-        ControlFrame::Reject { remote_id } => {
-            handle_remote_reject(state, remote_id);
-            Ok(())
-        }
+        ControlFrame::Reject { remote_id } => handle_remote_reject(state, remote_id),
     }
 }
 
@@ -1016,23 +1343,37 @@ fn handle_remote_open(
     id: Option<Vec<u8>>,
     handshake_state: Option<Vec<u8>>,
 ) -> Result<()> {
-    let remote_id = remote_local_id as u32; // Remote's local_id is our remote_id
-
     // Reject remote_id == 0 (control session)
-    if remote_id == 0 {
+    if remote_local_id == 0 {
         let frame = encode_reject(0);
-        write_queue.push_back(frame);
+        enqueue_write(state, write_queue, frame);
         return Ok(());
     }
 
-    // Grow remote channel list if needed
+    let remote_id = u32::try_from(remote_local_id)
+        .map_err(|_| ProtomuxError::InvalidFrame("remote channel ID exceeds u32".into()))?;
     let rid = (remote_id - 1) as usize;
-    while state.remote.len() <= rid {
+
+    // Node Protomux only permits the remote side to grow its channel table by
+    // one slot at a time. Accepting arbitrary gaps lets a tiny OPEN frame force
+    // an attacker-selected allocation.
+    if rid >= MAX_CHANNELS {
+        let frame = encode_reject(remote_id as u64);
+        enqueue_write(state, write_queue, frame);
+        return Ok(());
+    }
+    if rid == state.remote.len() {
         state.remote.push(None);
+    } else if rid > state.remote.len() {
+        return Err(ProtomuxError::InvalidFrame(
+            "invalid open channel ID".into(),
+        ));
     }
 
     if state.remote[rid].is_some() {
-        return Err(ProtomuxError::InvalidFrame("duplicate remote channel ID".into()));
+        return Err(ProtomuxError::InvalidFrame(
+            "duplicate remote channel ID".into(),
+        ));
     }
 
     let key = MuxState::channel_key(protocol, id.as_deref());
@@ -1041,10 +1382,22 @@ fn handle_remote_open(
         incoming: Vec::new(),
     });
 
-    // Check if we have an outgoing channel waiting for this protocol+id
+    // Check if we have an outgoing channel waiting for this protocol+id.
+    // A locally closed, still-unacknowledged channel deliberately remains in
+    // this list until the delayed remote OPEN/REJECT arrives, matching Node.
     if let Some(pos) = info.outgoing.first().copied() {
         info.outgoing.remove(0);
         let internal_id = (pos - 1) as usize;
+
+        if state
+            .local
+            .get(internal_id)
+            .and_then(|slot| slot.as_ref())
+            .is_none()
+        {
+            state.free_ids.push(internal_id as u32);
+            return Ok(());
+        }
 
         state.remote[rid] = Some(RemoteChannel {
             handshake_state: handshake_state.clone(),
@@ -1052,13 +1405,13 @@ fn handle_remote_open(
             pending: Vec::new(),
         });
 
-        if let Some(ch) = &mut state.local[internal_id] {
-            ch.remote_id = Some(remote_id);
-            ch.opened = true;
-            let _ = ch.event_tx.send(ChannelEvent::Opened {
-                handshake: handshake_state,
-            });
-        }
+        let ch = state.local[internal_id].as_mut().expect("checked above");
+        ch.remote_id = Some(remote_id);
+        ch.opened = true;
+        ch.status.opened.store(true, Ordering::Release);
+        let _ = ch.event_tx.send(ChannelEvent::Opened {
+            handshake: handshake_state,
+        });
 
         debug!(
             protocol,
@@ -1076,8 +1429,7 @@ fn handle_remote_open(
         info.incoming.push(remote_id);
         debug!(
             protocol,
-            remote_id,
-            "protomux remote channel queued (awaiting local create)"
+            remote_id, "protomux remote channel queued (awaiting local create)"
         );
     }
 
@@ -1085,50 +1437,94 @@ fn handle_remote_open(
 }
 
 fn handle_remote_close(state: &mut MuxState, remote_local_id: u64) {
-    let remote_id = remote_local_id as u32;
-    if remote_id == 0 {
+    if remote_local_id == 0 {
         return;
     }
-    let rid = (remote_id - 1) as usize;
+    let Ok(rid) = usize::try_from(remote_local_id - 1) else {
+        return;
+    };
 
-    if let Some(Some(rc)) = state.remote.get(rid) {
-        if let Some(local_id) = rc.local_id {
-            let internal_id = local_id as usize;
-            if let Some(ch) = state.local.get_mut(internal_id).and_then(|c| c.as_mut()) {
-                if !ch.closed {
-                    ch.closed = true;
-                    let _ = ch.event_tx.send(ChannelEvent::Closed { is_remote: true });
-                }
-            }
+    let Some(Some(rc)) = state.remote.get(rid) else {
+        return;
+    };
+    let Some(local_id) = rc.local_id else {
+        // Node ignores CLOSE for an incoming OPEN that has not paired yet.
+        return;
+    };
+
+    let internal_id = local_id as usize;
+    if let Some(ch) = state.local.get_mut(internal_id).and_then(|c| c.as_mut()) {
+        state.buffered = state.buffered.saturating_sub(ch.buffered_bytes);
+        ch.buffered_bytes = 0;
+        if !ch.closed {
+            ch.closed = true;
+            ch.status.closed.store(true, Ordering::Release);
+            let _ = ch.event_tx.send(ChannelEvent::Closed { is_remote: true });
         }
     }
-
-    if rid < state.remote.len() {
-        state.remote[rid] = None;
+    state.remote[rid] = None;
+    if internal_id < state.local.len() {
+        state.local[internal_id] = None;
+        state.free_ids.push(internal_id as u32);
     }
 }
 
-fn handle_remote_reject(state: &mut MuxState, remote_id: u64) {
-    // Remote rejected one of our channels
-    let local_id_wire = remote_id as u32;
+fn handle_remote_reject(state: &mut MuxState, remote_id: u64) -> Result<()> {
+    let local_id_wire = u32::try_from(remote_id)
+        .map_err(|_| ProtomuxError::InvalidFrame("invalid reject channel ID".into()))?;
+    if local_id_wire == 0 {
+        return Err(ProtomuxError::InvalidFrame(
+            "invalid reject channel ID".into(),
+        ));
+    }
+
+    // A reject is only valid for a locally opened channel that is still
+    // waiting to be paired. This mirrors Protomux's outgoing-list lookup and
+    // prevents arbitrary IDs from indexing the local channel table.
+    let mut found = false;
+    for info in state.infos.values_mut() {
+        if let Some(pos) = info.outgoing.iter().position(|&id| id == local_id_wire) {
+            info.outgoing.remove(pos);
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Err(ProtomuxError::InvalidFrame("invalid reject message".into()));
+    }
+
     let internal_id = (local_id_wire - 1) as usize;
 
     if let Some(ch) = state.local.get_mut(internal_id).and_then(|c| c.as_mut()) {
+        state.buffered = state.buffered.saturating_sub(ch.buffered_bytes);
+        ch.buffered_bytes = 0;
         if !ch.closed {
             ch.closed = true;
+            ch.status.closed.store(true, Ordering::Release);
             let _ = ch.event_tx.send(ChannelEvent::Closed { is_remote: true });
         }
     }
 
-    state.local[internal_id] = None;
+    let Some(slot) = state.local.get_mut(internal_id) else {
+        return Err(ProtomuxError::InvalidFrame(
+            "invalid reject channel ID".into(),
+        ));
+    };
+    *slot = None;
     state.free_ids.push(internal_id as u32);
+    Ok(())
 }
 
-fn dispatch_message(state: &mut MuxState, remote_id: u32, message_type: u64, payload: &[u8]) {
+fn dispatch_message(state: &mut MuxState, remote_id: u64, message_type: u64, payload: &[u8]) {
     if remote_id == 0 {
         return;
     }
-    let rid = (remote_id - 1) as usize;
+    let Ok(rid) = usize::try_from(remote_id - 1) else {
+        return;
+    };
+    let Ok(message_type) = u32::try_from(message_type) else {
+        return;
+    };
 
     let Some(Some(rc)) = state.remote.get_mut(rid) else {
         return;
@@ -1136,36 +1532,58 @@ fn dispatch_message(state: &mut MuxState, remote_id: u32, message_type: u64, pay
 
     if let Some(local_id) = rc.local_id {
         let internal_id = local_id as usize;
-        if let Some(ch) = state.local.get(internal_id).and_then(|c| c.as_ref()) {
+        if let Some(ch) = state.local.get_mut(internal_id).and_then(|c| c.as_mut()) {
             if ch.opened {
-                let _ = ch.event_tx.send(ChannelEvent::Message {
-                    message_type: message_type as u32,
-                    data: payload.to_vec(),
-                });
+                let len = payload.len();
+                if ch
+                    .event_tx
+                    .send(ChannelEvent::Message {
+                        message_type,
+                        data: payload.to_vec(),
+                    })
+                    .is_ok()
+                {
+                    ch.buffered_bytes = ch.buffered_bytes.saturating_add(len);
+                    state.buffered = state.buffered.saturating_add(len);
+                }
                 return;
             }
         }
     }
 
     // Buffer the message (channel not yet fully opened)
-    rc.pending.push((message_type, payload.to_vec()));
+    rc.pending.push((message_type as u64, payload.to_vec()));
+    state.buffered = state.buffered.saturating_add(payload.len());
 }
 
-fn dispatch_batch_item(state: &mut MuxState, item: BatchItem) -> Result<()> {
-    // Each batch item's data is: [uint:messageType][payload]
+fn dispatch_batch_item(
+    state: &mut MuxState,
+    write_queue: &mut VecDeque<Vec<u8>>,
+    item: BatchItem,
+) -> Result<()> {
+    if item.channel_id == 0 {
+        // Control entries are stored as `frame[1..]` in a Node batch. Restore
+        // the control-channel prefix and use the normal control parser.
+        let mut frame = Vec::with_capacity(item.data.len().saturating_add(1));
+        frame.push(0);
+        frame.extend_from_slice(&item.data);
+        return match decode_frame(&frame)? {
+            DecodedFrame::Control(ctrl) => handle_control(ctrl, state, write_queue),
+            DecodedFrame::Batch(_) => Err(ProtomuxError::InvalidFrame(
+                "nested batch control frame".into(),
+            )),
+            DecodedFrame::Message { .. } => Err(ProtomuxError::InvalidFrame(
+                "invalid batched control frame".into(),
+            )),
+        };
+    }
+
+    // Data entries are [uint:messageType][payload].
     let mut s = State::from_buffer(&item.data);
     let message_type = c::decode_uint(&mut s)?;
     let payload = s.buffer[s.start..s.end].to_vec();
-    dispatch_message(state, item.channel_id as u32, message_type, &payload);
+    dispatch_message(state, item.channel_id, message_type, &payload);
     Ok(())
-}
-
-// ── hex helper (minimal, no external dep) ────────────────────────────────────
-
-mod hex {
-    pub fn encode(data: &[u8]) -> String {
-        data.iter().map(|b| format!("{b:02x}")).collect()
-    }
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -1272,6 +1690,50 @@ mod tests {
         assert!(frame.is_empty());
     }
 
+    #[tokio::test]
+    async fn wait_opened_preserves_early_messages() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(MAX_CONTROL_QUEUE);
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let status = Arc::new(ChannelStatus::default());
+        let mut channel = Channel {
+            local_id: 1,
+            token: 1,
+            status,
+            protocol: "test".to_string(),
+            id: None,
+            cmd_tx,
+            outbound_buffered: Arc::new(AtomicUsize::new(0)),
+            event_rx,
+            pending_events: VecDeque::new(),
+            opened: false,
+            closed: false,
+        };
+
+        event_tx
+            .send(ChannelEvent::Message {
+                message_type: 2,
+                data: b"early".to_vec(),
+            })
+            .unwrap();
+        event_tx
+            .send(ChannelEvent::Opened {
+                handshake: Some(b"hello".to_vec()),
+            })
+            .unwrap();
+
+        assert_eq!(
+            channel.wait_opened().await.unwrap(),
+            Some(b"hello".to_vec())
+        );
+        match channel.recv().await {
+            Some(ChannelEvent::Message { message_type, data }) => {
+                assert_eq!(message_type, 2);
+                assert_eq!(data, b"early");
+            }
+            other => panic!("expected buffered message, got {other:?}"),
+        }
+    }
+
     // ── Async integration tests ──
 
     /// In-memory framed stream for testing.
@@ -1341,14 +1803,8 @@ mod tests {
         tokio::spawn(run_a);
         tokio::spawn(run_b);
 
-        let mut ch_a = mux_a
-            .create_channel("echo", None, None)
-            .await
-            .unwrap();
-        let mut ch_b = mux_b
-            .create_channel("echo", None, None)
-            .await
-            .unwrap();
+        let mut ch_a = mux_a.create_channel("echo", None, None).await.unwrap();
+        let mut ch_b = mux_b.create_channel("echo", None, None).await.unwrap();
 
         ch_a.wait_opened().await.unwrap();
         ch_b.wait_opened().await.unwrap();
@@ -1420,22 +1876,10 @@ mod tests {
         tokio::spawn(run_b);
 
         // Open two different channels
-        let mut ch_a1 = mux_a
-            .create_channel("proto-1", None, None)
-            .await
-            .unwrap();
-        let mut ch_a2 = mux_a
-            .create_channel("proto-2", None, None)
-            .await
-            .unwrap();
-        let mut ch_b1 = mux_b
-            .create_channel("proto-1", None, None)
-            .await
-            .unwrap();
-        let mut ch_b2 = mux_b
-            .create_channel("proto-2", None, None)
-            .await
-            .unwrap();
+        let mut ch_a1 = mux_a.create_channel("proto-1", None, None).await.unwrap();
+        let mut ch_a2 = mux_a.create_channel("proto-2", None, None).await.unwrap();
+        let mut ch_b1 = mux_b.create_channel("proto-1", None, None).await.unwrap();
+        let mut ch_b2 = mux_b.create_channel("proto-2", None, None).await.unwrap();
 
         ch_a1.wait_opened().await.unwrap();
         ch_a2.wait_opened().await.unwrap();
@@ -1484,5 +1928,323 @@ mod tests {
         // Each side receives the other's handshake
         assert_eq!(hs_a, Some(vec![4, 5, 6]));
         assert_eq!(hs_b, Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn remote_open_cannot_skip_channel_ids() {
+        let mut state = MuxState::new();
+        let mut writes = VecDeque::new();
+
+        let err = handle_remote_open(&mut state, &mut writes, 2, "test", None, None).unwrap_err();
+
+        assert!(matches!(err, ProtomuxError::InvalidFrame(_)));
+        assert!(state.remote.is_empty());
+    }
+
+    #[test]
+    fn invalid_remote_reject_does_not_index_local_table() {
+        let mut state = MuxState::new();
+        assert!(matches!(
+            handle_remote_reject(&mut state, 0),
+            Err(ProtomuxError::InvalidFrame(_))
+        ));
+        assert!(matches!(
+            handle_remote_reject(&mut state, u64::MAX),
+            Err(ProtomuxError::InvalidFrame(_))
+        ));
+    }
+
+    #[test]
+    fn closing_pending_channel_defers_id_reuse_until_remote_ack() {
+        let mut state = MuxState::new();
+        let mut writes = VecDeque::new();
+        let handle =
+            create_channel_internal(&mut state, &mut writes, "pending", None, None).unwrap();
+
+        let key = MuxState::channel_key("pending", None);
+        assert_eq!(state.infos[&key].outgoing, vec![handle.local_id]);
+
+        close_channel_internal(&mut state, &mut writes, handle.local_id, handle.token);
+        assert_eq!(state.infos[&key].outgoing, vec![handle.local_id]);
+        assert!(state.free_ids.is_empty());
+
+        handle_remote_open(&mut state, &mut writes, 1, "pending", None, None).unwrap();
+        assert!(state.infos[&key].outgoing.is_empty());
+        assert_eq!(state.free_ids, vec![0]);
+        assert_eq!(state.remote.len(), 1);
+        assert!(state.remote[0].is_none());
+    }
+
+    #[test]
+    fn close_before_local_pairing_preserves_pending_remote_open() {
+        let mut state = MuxState::new();
+        let mut writes = VecDeque::new();
+        handle_remote_open(&mut state, &mut writes, 1, "pending", None, None).unwrap();
+
+        handle_remote_close(&mut state, 1);
+
+        assert!(state.remote[0].is_some());
+        let key = MuxState::channel_key("pending", None);
+        assert_eq!(state.infos[&key].incoming, vec![1]);
+    }
+
+    #[test]
+    fn preopen_message_buffer_is_accounted_and_drained() {
+        let mut state = MuxState::new();
+        let mut writes = VecDeque::new();
+        handle_remote_open(&mut state, &mut writes, 1, "pending", None, None).unwrap();
+
+        let payload = vec![7u8; MAX_BUFFERED + 1];
+        dispatch_message(&mut state, 1, 0, &payload);
+        assert_eq!(state.buffered, payload.len());
+        assert!(state.buffered > MAX_BUFFERED);
+
+        let mut handle =
+            create_channel_internal(&mut state, &mut writes, "pending", None, None).unwrap();
+
+        // Pairing transfers the payload from the pre-open remote buffer into
+        // the opened channel's application queue. It must remain charged to
+        // the mux byte budget until the application actually consumes it.
+        assert_eq!(state.buffered, payload.len());
+        let local = state.local[handle.local_id as usize - 1]
+            .as_ref()
+            .expect("paired local channel");
+        assert_eq!(local.buffered_bytes, payload.len());
+        assert!(matches!(
+            handle.event_rx.try_recv(),
+            Ok(ChannelEvent::Opened { .. })
+        ));
+        assert!(matches!(
+            handle.event_rx.try_recv(),
+            Ok(ChannelEvent::Message { data, .. }) if data == payload
+        ));
+
+        handle_command(
+            MuxCommand::Consumed {
+                local_id: handle.local_id,
+                token: handle.token,
+                bytes: payload.len(),
+            },
+            &mut state,
+            &mut writes,
+        );
+        assert_eq!(state.buffered, 0);
+        assert_eq!(
+            state.local[handle.local_id as usize - 1]
+                .as_ref()
+                .expect("paired local channel")
+                .buffered_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn outbound_application_payload_is_admission_controlled() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(MAX_CONTROL_QUEUE);
+        let (_event_tx, event_rx) = mpsc::unbounded_channel();
+        let buffered = Arc::new(AtomicUsize::new(MAX_OUTBOUND_BUFFERED));
+        let channel = Channel {
+            local_id: 1,
+            token: 1,
+            status: Arc::new(ChannelStatus::default()),
+            protocol: "test".into(),
+            id: None,
+            cmd_tx,
+            outbound_buffered: Arc::clone(&buffered),
+            event_rx,
+            pending_events: VecDeque::new(),
+            opened: true,
+            closed: false,
+        };
+
+        assert!(matches!(
+            channel.send(0, b"x"),
+            Err(ProtomuxError::Backpressure)
+        ));
+        assert_eq!(buffered.load(Ordering::Acquire), MAX_OUTBOUND_BUFFERED);
+    }
+
+    #[test]
+    fn remote_close_recycles_fully_paired_local_id() {
+        let mut state = MuxState::new();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        state.local.push(Some(LocalChannel {
+            token: 1,
+            status: Arc::new(ChannelStatus::default()),
+            protocol: "paired".into(),
+            id: None,
+            remote_id: Some(1),
+            event_tx,
+            buffered_bytes: 0,
+            opened: true,
+            closed: false,
+        }));
+        state.remote.push(Some(RemoteChannel {
+            handshake_state: None,
+            local_id: Some(0),
+            pending: Vec::new(),
+        }));
+
+        handle_remote_close(&mut state, 1);
+
+        assert!(state.local[0].is_none());
+        assert!(state.remote[0].is_none());
+        assert_eq!(state.free_ids, vec![0]);
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(ChannelEvent::Closed { is_remote: true })
+        ));
+    }
+
+    #[test]
+    fn oversized_wire_ids_do_not_alias_existing_channel() {
+        let mut state = MuxState::new();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        state.local.push(Some(LocalChannel {
+            token: 1,
+            status: Arc::new(ChannelStatus::default()),
+            protocol: "test".into(),
+            id: None,
+            remote_id: Some(1),
+            event_tx,
+            buffered_bytes: 0,
+            opened: true,
+            closed: false,
+        }));
+        state.remote.push(Some(RemoteChannel {
+            handshake_state: None,
+            local_id: Some(0),
+            pending: Vec::new(),
+        }));
+
+        dispatch_message(&mut state, u32::MAX as u64 + 2, 0, b"bad channel");
+        dispatch_message(&mut state, 1, u32::MAX as u64 + 1, b"bad type");
+
+        assert!(event_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn batch_size_accounting_matches_encoder() {
+        let entries = vec![(1, vec![0, 1, 2]), (1, vec![3; 300]), (300, vec![4, 5])];
+        let mut size = 0;
+        let mut accumulated = Vec::new();
+        for (channel_id, inner) in &entries {
+            size += batch_append_size(&accumulated, *channel_id, inner.len());
+            accumulated.push((*channel_id, inner.clone()));
+        }
+        assert_eq!(size, encode_batch(&entries).len());
+    }
+
+    #[test]
+    fn corked_batch_flushes_at_node_threshold_before_next_message() {
+        let mut state = MuxState::new();
+        let mut writes = VecDeque::new();
+        let handle = create_channel_internal(&mut state, &mut writes, "batch", None, None).unwrap();
+        writes.clear();
+        state.cork_depth = 1;
+        state.batch.push((handle.local_id as u64, vec![0]));
+        state.batch_size = MAX_BATCH;
+
+        send_message_internal(
+            &mut state,
+            &mut writes,
+            handle.local_id,
+            handle.token,
+            0,
+            b"next",
+            0,
+        );
+
+        assert_eq!(writes.len(), 1);
+        assert_eq!(state.batch.len(), 1);
+        assert!(state.batch_size < MAX_BATCH);
+    }
+
+    #[test]
+    fn corked_control_frame_uses_batch_channel_zero() {
+        let mut state = MuxState::new();
+        let mut writes = VecDeque::new();
+        let handle =
+            create_channel_internal(&mut state, &mut writes, "control", None, None).unwrap();
+        writes.clear();
+        state.cork_depth = 1;
+
+        close_channel_internal(&mut state, &mut writes, handle.local_id, handle.token);
+
+        assert!(writes.is_empty());
+        assert_eq!(state.batch.len(), 1);
+        assert_eq!(state.batch[0].0, 0);
+        assert_eq!(state.batch[0].1, encode_close(handle.local_id as u64)[1..]);
+    }
+
+    #[test]
+    fn batched_control_open_uses_normal_control_handler() {
+        let mut state = MuxState::new();
+        let mut writes = VecDeque::new();
+        let open = encode_open(1, "batched-open", None, None);
+        let frame = encode_batch(&[(0, open[1..].to_vec())]);
+
+        handle_incoming_frame(&frame, &mut state, &mut writes).unwrap();
+
+        assert_eq!(state.remote.len(), 1);
+        assert!(state.remote[0].is_some());
+        let key = MuxState::channel_key("batched-open", None);
+        assert_eq!(state.infos[&key].incoming, vec![1]);
+    }
+
+    #[test]
+    fn stale_handle_token_cannot_act_on_reused_local_id() {
+        let mut state = MuxState::new();
+        let mut writes = VecDeque::new();
+        let old = create_channel_internal(&mut state, &mut writes, "old", None, None).unwrap();
+        handle_remote_open(&mut state, &mut writes, 1, "old", None, None).unwrap();
+        handle_remote_close(&mut state, 1);
+
+        let new = create_channel_internal(&mut state, &mut writes, "new", None, None).unwrap();
+        assert_eq!(old.local_id, new.local_id);
+        assert_ne!(old.token, new.token);
+        writes.clear();
+
+        send_message_internal(
+            &mut state,
+            &mut writes,
+            old.local_id,
+            old.token,
+            0,
+            b"stale",
+            0,
+        );
+        close_channel_internal(&mut state, &mut writes, old.local_id, old.token);
+
+        assert!(writes.is_empty());
+        assert!(state.local[0].is_some());
+
+        send_message_internal(
+            &mut state,
+            &mut writes,
+            new.local_id,
+            new.token,
+            0,
+            b"current",
+            0,
+        );
+        assert_eq!(writes.len(), 1);
+    }
+
+    #[test]
+    fn actor_updates_channel_status_before_events_are_consumed() {
+        let mut state = MuxState::new();
+        let mut writes = VecDeque::new();
+        let handle =
+            create_channel_internal(&mut state, &mut writes, "status", None, None).unwrap();
+
+        assert!(!handle.status.opened.load(Ordering::Acquire));
+        assert!(!handle.status.closed.load(Ordering::Acquire));
+
+        handle_remote_open(&mut state, &mut writes, 1, "status", None, None).unwrap();
+        assert!(handle.status.opened.load(Ordering::Acquire));
+
+        handle_remote_close(&mut state, 1);
+        assert!(handle.status.closed.load(Ordering::Acquire));
     }
 }

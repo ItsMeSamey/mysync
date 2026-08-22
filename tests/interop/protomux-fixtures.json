@@ -1,7 +1,7 @@
 {
   "generated_by": "protomux golden fixture generator",
-  "protomux_version": "3.10.1",
-  "compact_encoding_version": "2.19.2",
+  "protomux_version": "3.11.0",
+  "compact_encoding_version": "3.3.2",
   "fixtures": {
     "frames": [
       {

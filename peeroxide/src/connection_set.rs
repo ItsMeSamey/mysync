@@ -39,29 +39,16 @@ impl ConnectionSet {
     }
 
     pub fn remove_if_id(&mut self, public_key: &[u8; 32], id: u64) -> bool {
-        if self.by_public_key.get(public_key).is_some_and(|info| info.id == id) {
+        if self
+            .by_public_key
+            .get(public_key)
+            .is_some_and(|info| info.id == id)
+        {
             self.by_public_key.remove(public_key);
             true
         } else {
             false
         }
-    }
-
-    pub fn mark_opened(
-        &mut self,
-        public_key: &[u8; 32],
-        id: u64,
-        control: UdxStreamControl,
-    ) -> bool {
-        let Some(info) = self.by_public_key.get_mut(public_key) else {
-            return false;
-        };
-        if info.id != id || info.opened {
-            return false;
-        }
-        info.opened = true;
-        info.control = Some(control);
-        true
     }
 
     pub fn len(&self) -> usize {
@@ -160,5 +147,4 @@ mod tests {
         assert!(set.has(&pk));
         assert_eq!(set.get(&pk).map(|info| info.id), Some(11));
     }
-
 }

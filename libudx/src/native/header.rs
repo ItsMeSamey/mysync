@@ -17,10 +17,9 @@ pub const FLAG_DATA: u8 = 0x01;
 /// stream end marker travel in one frame.
 pub const FLAG_END: u8 = 0x02;
 /// Packet includes selective-acknowledgement range data immediately after the
-/// fixed 20-byte header.
-///
-/// When this bit is set, [`Header::data_offset`] is the number of SACK bytes to
-/// skip before the payload begins.
+/// fixed 20-byte header. ACK-only packets emitted by current libudx keep
+/// [`Header::data_offset`] at zero and treat the rest of the datagram as SACK
+/// blocks; combined DATA+SACK packets use the offset to locate DATA.
 pub const FLAG_SACK: u8 = 0x04;
 /// Packet is an unreliable message/datagram frame rather than reliable stream
 /// data.
@@ -354,7 +353,10 @@ mod tests {
 
     #[test]
     fn sack_known_bytes() {
-        let ranges = vec![SackRange { start: 100, end: 200 }];
+        let ranges = vec![SackRange {
+            start: 100,
+            end: 200,
+        }];
         let mut buf = [0u8; 8];
         encode_sack(&ranges, &mut buf);
         assert_eq!(&buf[0..4], &100u32.to_le_bytes());

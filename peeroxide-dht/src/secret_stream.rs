@@ -17,14 +17,18 @@
 //!   [3B len=L+17][1B enc_tag][LB ciphertext][16B MAC]
 //! ```
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
-use blake2::digest::{KeyInit, Mac};
 use blake2::Blake2bMac;
 use blake2::digest::consts::U32;
+use blake2::digest::{KeyInit, Mac};
+use rand::RngCore;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tracing::debug;
+use xsalsa20poly1305::aead::AeadInPlace;
+use xsalsa20poly1305::{Nonce, Tag, XSalsa20Poly1305};
 
 use crate::crypto;
 use crate::noise::{self, Keypair, NoiseError};
@@ -52,6 +56,101 @@ fn ns_initiator() -> &'static [u8; 32] {
 }
 fn ns_responder() -> &'static [u8; 32] {
     &NS_SECRET_STREAM[1]
+}
+fn ns_send() -> &'static [u8; 32] {
+    &NS_SECRET_STREAM[2]
+}
+
+struct UnorderedState {
+    encrypt: [u8; 32],
+    decrypt: [u8; 32],
+    counter: [u8; 8],
+    initial: [u8; 8],
+}
+
+impl UnorderedState {
+    fn new(handshake_hash: &[u8; 64], is_initiator: bool) -> Self {
+        let local = if is_initiator {
+            ns_initiator()
+        } else {
+            ns_responder()
+        };
+        let remote = if is_initiator {
+            ns_responder()
+        } else {
+            ns_initiator()
+        };
+        let encrypt = unordered_secret(handshake_hash, local);
+        let decrypt = unordered_secret(handshake_hash, remote);
+        let mut initial = [0u8; 8];
+        rand::rng().fill_bytes(&mut initial);
+        Self {
+            encrypt,
+            decrypt,
+            counter: initial,
+            initial,
+        }
+    }
+
+    fn box_message(&mut self, data: &[u8]) -> Result<Vec<u8>, SecretStreamError> {
+        increment_le(&mut self.counter);
+        if self.counter == self.initial {
+            return Err(SecretStreamError::MessageNonceExhausted);
+        }
+        let mut nonce_bytes = [0u8; 24];
+        nonce_bytes[..8].copy_from_slice(&self.counter);
+        let nonce = Nonce::from(nonce_bytes);
+        let cipher = XSalsa20Poly1305::new(&self.encrypt.into());
+        let mut ciphertext = data.to_vec();
+        let tag = cipher
+            .encrypt_in_place_detached(&nonce, b"", &mut ciphertext)
+            .map_err(|_| SecretStreamError::MessageEncryptFailed)?;
+        let mut envelope = Vec::with_capacity(8 + 16 + ciphertext.len());
+        envelope.extend_from_slice(&self.counter);
+        envelope.extend_from_slice(tag.as_slice());
+        envelope.extend_from_slice(&ciphertext);
+        Ok(envelope)
+    }
+
+    fn open_message(&self, envelope: &[u8]) -> Result<Option<Vec<u8>>, SecretStreamError> {
+        if envelope.len() < 24 {
+            return Ok(None);
+        }
+        let mut nonce_bytes = [0u8; 24];
+        nonce_bytes[..8].copy_from_slice(&envelope[..8]);
+        let nonce = Nonce::from(nonce_bytes);
+        let tag = Tag::from_slice(&envelope[8..24]);
+        let mut plaintext = envelope[24..].to_vec();
+        let cipher = XSalsa20Poly1305::new(&self.decrypt.into());
+        if cipher
+            .decrypt_in_place_detached(&nonce, b"", &mut plaintext, tag)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(plaintext))
+    }
+}
+
+fn unordered_secret(handshake_hash: &[u8; 64], role: &[u8; 32]) -> [u8; 32] {
+    let mut mac: Blake2bMac256 =
+        KeyInit::new_from_slice(handshake_hash).expect("64-byte key is valid for BLAKE2b");
+    mac.update(role);
+    mac.update(ns_send());
+    let output = mac.finalize().into_bytes();
+    let mut result = [0u8; 32];
+    result.copy_from_slice(&output);
+    result
+}
+
+fn increment_le(counter: &mut [u8; 8]) {
+    for byte in counter.iter_mut() {
+        let (next, carry) = byte.overflowing_add(1);
+        *byte = next;
+        if !carry {
+            break;
+        }
+    }
 }
 
 // ── Errors ───────────────────────────────────────────────────────────────────
@@ -99,6 +198,18 @@ pub enum SecretStreamError {
         /// The length of the oversized message in bytes.
         len: usize,
     },
+
+    /// The unordered-message nonce wrapped back to its random initial value.
+    #[error("unordered message nonce exhausted")]
+    MessageNonceExhausted,
+
+    /// Unordered-message secretbox encryption failed.
+    #[error("unordered message encryption failed")]
+    MessageEncryptFailed,
+
+    /// The underlying UDX MESSAGE lane failed.
+    #[error("UDX message transport failed: {0}")]
+    Udx(#[from] libudx::UdxError),
 }
 
 // ── SecretStream ─────────────────────────────────────────────────────────────
@@ -109,11 +220,68 @@ pub enum SecretStreamError {
 /// followed by libsodium-compatible secretstream encryption.
 pub struct SecretStream<T> {
     raw: T,
-    encrypt: secretstream::Push,
+    encrypt: Arc<Mutex<secretstream::Push>>,
     decrypt: secretstream::Pull,
     remote_public_key: [u8; 32],
     handshake_hash: [u8; 64],
     is_initiator: bool,
+    keep_alive: Option<Duration>,
+    last_write: Arc<Mutex<tokio::time::Instant>>,
+    udx_writer: Option<UdxOrderedWriter>,
+    keep_alive_task: Option<KeepAliveTask>,
+    unordered: UnorderedState,
+}
+
+#[derive(Clone)]
+struct UdxOrderedWriter {
+    control: libudx::UdxStreamControl,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl UdxOrderedWriter {
+    async fn write_plaintext(
+        &self,
+        encrypt: &Arc<Mutex<secretstream::Push>>,
+        last_write: &Arc<Mutex<tokio::time::Instant>>,
+        data: &[u8],
+    ) -> Result<(), SecretStreamError> {
+        let _gate = self.gate.lock().await;
+        let encrypted = encrypt.lock().unwrap_or_else(|e| e.into_inner()).next(data);
+        let frame = encode_frame(&encrypted)?;
+        self.control.write_ordered(&frame).await?;
+        *last_write.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+        Ok(())
+    }
+
+    async fn keep_alive_if_due(
+        &self,
+        encrypt: &Arc<Mutex<secretstream::Push>>,
+        last_write: &Arc<Mutex<tokio::time::Instant>>,
+        interval: Duration,
+    ) -> Result<(), SecretStreamError> {
+        let _gate = self.gate.lock().await;
+        let now = tokio::time::Instant::now();
+        let due = {
+            let last = *last_write.lock().unwrap_or_else(|e| e.into_inner());
+            now.saturating_duration_since(last) >= interval
+        };
+        if !due {
+            return Ok(());
+        }
+        let encrypted = encrypt.lock().unwrap_or_else(|e| e.into_inner()).next(&[]);
+        let frame = encode_frame(&encrypted)?;
+        self.control.write_ordered(&frame).await?;
+        *last_write.lock().unwrap_or_else(|e| e.into_inner()) = now;
+        Ok(())
+    }
+}
+
+struct KeepAliveTask(tokio::task::JoinHandle<()>);
+
+impl Drop for KeepAliveTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
@@ -168,10 +336,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             .ok_or(SecretStreamError::HandshakeIncomplete)?
             .clone();
 
-        debug!(
-            is_initiator,
-            "noise handshake complete"
-        );
+        debug!(is_initiator, "noise handshake complete");
 
         // ── Phase 2: ID header exchange ──────────────────────────────────
         // Create encryptor → produces the 24-byte secretstream header.
@@ -215,11 +380,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
 
         Ok(Self {
             raw,
-            encrypt,
+            encrypt: Arc::new(Mutex::new(encrypt)),
             decrypt,
             remote_public_key: hr.remote_public_key,
             handshake_hash: hr.handshake_hash,
             is_initiator,
+            keep_alive: None,
+            last_write: Arc::new(Mutex::new(tokio::time::Instant::now())),
+            udx_writer: None,
+            keep_alive_task: None,
+            unordered: UnorderedState::new(&hr.handshake_hash, is_initiator),
         })
     }
 
@@ -270,25 +440,59 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
 
         Ok(Self {
             raw,
-            encrypt,
+            encrypt: Arc::new(Mutex::new(encrypt)),
             decrypt,
             remote_public_key,
             handshake_hash,
             is_initiator,
+            keep_alive: None,
+            last_write: Arc::new(Mutex::new(tokio::time::Instant::now())),
+            udx_writer: None,
+            keep_alive_task: None,
+            unordered: UnorderedState::new(&handshake_hash, is_initiator),
         })
+    }
+
+    /// Configure encrypted keepalive frames for idle reads.
+    ///
+    /// When enabled, a pending [`read`](Self::read) emits an encrypted empty
+    /// message after `interval` without an outbound frame. Empty plaintexts
+    /// are already ignored by the receiving side, matching HyperDHT's
+    /// SecretStream keepalive semantics. `None` disables the timer.
+    pub fn set_keep_alive(&mut self, interval: Option<Duration>) {
+        self.keep_alive_task.take();
+        self.keep_alive = interval.filter(|interval| !interval.is_zero());
+        *self.last_write.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+    }
+
+    /// Return the configured encrypted keepalive interval.
+    pub fn keep_alive(&self) -> Option<Duration> {
+        self.keep_alive
     }
 
     /// Encrypt and send `data` as a single framed message.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), SecretStreamError> {
-        let encrypted = self.encrypt.next(data);
+        if let Some(writer) = &self.udx_writer {
+            return writer
+                .write_plaintext(&self.encrypt, &self.last_write, data)
+                .await;
+        }
+        let encrypted = self
+            .encrypt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next(data);
         // encrypted = [enc_tag(1)][ciphertext][mac(16)] = data.len() + ABYTES bytes
         debug_assert_eq!(encrypted.len(), data.len() + ABYTES);
-        write_frame(&mut self.raw, &encrypted).await
+        write_frame(&mut self.raw, &encrypted).await?;
+        *self.last_write.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+        Ok(())
     }
 
     /// Gracefully close the write half, sending a FIN to the remote peer.
     pub async fn shutdown(&mut self) -> Result<(), SecretStreamError> {
         use tokio::io::AsyncWriteExt;
+        self.keep_alive_task.take();
         self.raw.shutdown().await.map_err(SecretStreamError::Io)
     }
 
@@ -299,7 +503,42 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
     /// is read.
     pub async fn read(&mut self) -> Result<Option<Vec<u8>>, SecretStreamError> {
         loop {
-            let msg = match read_frame(&mut self.raw).await? {
+            let read_driven_keep_alive = if self.udx_writer.is_none() {
+                self.keep_alive
+            } else {
+                None
+            };
+            let frame = if let Some(interval) = read_driven_keep_alive {
+                let last_write = *self.last_write.lock().unwrap_or_else(|e| e.into_inner());
+                let deadline = last_write + interval;
+                let outcome = {
+                    let read = read_frame(&mut self.raw);
+                    tokio::pin!(read);
+                    tokio::select! {
+                        result = &mut read => Some(result),
+                        _ = tokio::time::sleep_until(deadline) => None,
+                    }
+                };
+
+                match outcome {
+                    Some(result) => result?,
+                    None => {
+                        let encrypted = self
+                            .encrypt
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .next(&[]);
+                        write_frame(&mut self.raw, &encrypted).await?;
+                        *self.last_write.lock().unwrap_or_else(|e| e.into_inner()) =
+                            tokio::time::Instant::now();
+                        continue;
+                    }
+                }
+            } else {
+                read_frame(&mut self.raw).await?
+            };
+
+            let msg = match frame {
                 Some(m) => m,
                 None => return Ok(None),
             };
@@ -365,8 +604,81 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             SecretStreamWriteHalf {
                 raw: write_raw,
                 encrypt: self.encrypt,
+                last_write: self.last_write,
+                udx_writer: self.udx_writer,
+                keep_alive_task: self.keep_alive_task,
             },
         )
+    }
+}
+
+impl SecretStream<libudx::UdxAsyncStream> {
+    /// Configure an independent encrypted keepalive writer for UDX-backed
+    /// SecretStreams. Unlike [`Self::set_keep_alive`], this timer does not
+    /// depend on a read future being polled and survives [`Self::into_split`].
+    pub fn set_background_keep_alive(&mut self, interval: Option<Duration>) {
+        self.keep_alive_task.take();
+        self.keep_alive = interval.filter(|interval| !interval.is_zero());
+        *self.last_write.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+
+        let writer = self.udx_writer.get_or_insert_with(|| UdxOrderedWriter {
+            control: self.raw.control(),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+        });
+        let Some(interval) = self.keep_alive else {
+            return;
+        };
+
+        let writer = writer.clone();
+        let encrypt = Arc::clone(&self.encrypt);
+        let last_write = Arc::clone(&self.last_write);
+        let task = tokio::spawn(async move {
+            loop {
+                let deadline = {
+                    let last = *last_write.lock().unwrap_or_else(|e| e.into_inner());
+                    last + interval
+                };
+                tokio::time::sleep_until(deadline).await;
+                if writer
+                    .keep_alive_if_due(&encrypt, &last_write, interval)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.keep_alive_task = Some(KeepAliveTask(task));
+    }
+
+    /// Encrypt and send one unordered message over UDX's unreliable MESSAGE lane.
+    pub async fn send(&mut self, data: &[u8]) -> Result<(), SecretStreamError> {
+        let envelope = self.unordered.box_message(data)?;
+        self.raw.control().send_message(&envelope).await?;
+        Ok(())
+    }
+
+    /// Encrypt and try to send one unordered message without waiting for UDP
+    /// socket writability.
+    pub fn try_send(&mut self, data: &[u8]) -> Result<(), SecretStreamError> {
+        let envelope = self.unordered.box_message(data)?;
+        self.raw.control().try_send_message(&envelope)?;
+        Ok(())
+    }
+
+    /// Receive and authenticate the next unordered UDX message.
+    ///
+    /// Invalid or unauthenticated datagrams are dropped, matching Node's
+    /// `message` handling semantics.
+    pub async fn recv_message(&mut self) -> Result<Option<Vec<u8>>, SecretStreamError> {
+        loop {
+            let Some(envelope) = self.raw.recv_message().await? else {
+                return Ok(None);
+            };
+            if let Some(plaintext) = self.unordered.open_message(&envelope)? {
+                return Ok(Some(plaintext));
+            }
+        }
     }
 }
 
@@ -432,7 +744,10 @@ impl<R: AsyncRead + Unpin + Send> SecretStreamReadHalf<R> {
 /// exactly.
 pub struct SecretStreamWriteHalf<W> {
     raw: W,
-    encrypt: secretstream::Push,
+    encrypt: Arc<Mutex<secretstream::Push>>,
+    last_write: Arc<Mutex<tokio::time::Instant>>,
+    udx_writer: Option<UdxOrderedWriter>,
+    keep_alive_task: Option<KeepAliveTask>,
 }
 
 impl<W: AsyncWrite + Unpin + Send> SecretStreamWriteHalf<W> {
@@ -440,16 +755,28 @@ impl<W: AsyncWrite + Unpin + Send> SecretStreamWriteHalf<W> {
     ///
     /// Identical framing/cipher semantics to [`SecretStream::write`].
     pub async fn write(&mut self, data: &[u8]) -> Result<(), SecretStreamError> {
-        let encrypted = self.encrypt.next(data);
+        if let Some(writer) = &self.udx_writer {
+            return writer
+                .write_plaintext(&self.encrypt, &self.last_write, data)
+                .await;
+        }
+        let encrypted = self
+            .encrypt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next(data);
         // encrypted = [enc_tag(1)][ciphertext][mac(16)] = data.len() + ABYTES bytes
         debug_assert_eq!(encrypted.len(), data.len() + ABYTES);
-        write_frame(&mut self.raw, &encrypted).await
+        write_frame(&mut self.raw, &encrypted).await?;
+        *self.last_write.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+        Ok(())
     }
 
     /// Gracefully close the write half, sending a FIN to the remote peer.
     ///
     /// Identical to [`SecretStream::shutdown`].
     pub async fn shutdown(&mut self) -> Result<(), SecretStreamError> {
+        self.keep_alive_task.take();
         self.raw.shutdown().await.map_err(SecretStreamError::Io)
     }
 }
@@ -488,29 +815,45 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     let header = [len as u8, (len >> 8) as u8, (len >> 16) as u8];
     w.write_all(&header).await?;
     w.write_all(data).await?;
-    w.flush().await?;
     Ok(())
+}
+
+fn encode_frame(data: &[u8]) -> Result<Vec<u8>, SecretStreamError> {
+    let len = data.len();
+    if len > MAX_MESSAGE_LEN {
+        return Err(SecretStreamError::MessageTooLarge { len });
+    }
+    let mut frame = Vec::with_capacity(3 + len);
+    frame.extend_from_slice(&[len as u8, (len >> 8) as u8, (len >> 16) as u8]);
+    frame.extend_from_slice(data);
+    Ok(frame)
 }
 
 /// Read a length-prefixed frame.
 ///
 /// Returns `Ok(None)` on clean EOF (zero bytes read for the length header).
 /// Returns `Err(UnexpectedEof)` if EOF occurs mid-message.
-async fn read_frame<R: AsyncRead + Unpin>(
-    r: &mut R,
-) -> Result<Option<Vec<u8>>, SecretStreamError> {
+async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Vec<u8>>, SecretStreamError> {
     let mut header = [0u8; 3];
-    match r.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(SecretStreamError::Io(e)),
+    let mut header_read = 0;
+    while header_read < header.len() {
+        match r.read(&mut header[header_read..]).await {
+            Ok(0) if header_read == 0 => return Ok(None),
+            Ok(0) => return Err(SecretStreamError::UnexpectedEof),
+            Ok(n) => header_read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(SecretStreamError::Io(e)),
+        }
     }
 
     let len = header[0] as usize | (header[1] as usize) << 8 | (header[2] as usize) << 16;
     let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)
-        .await
-        .map_err(|_| SecretStreamError::UnexpectedEof)?;
+    if let Err(e) = r.read_exact(&mut buf).await {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Err(SecretStreamError::UnexpectedEof);
+        }
+        return Err(SecretStreamError::Io(e));
+    }
 
     Ok(Some(buf))
 }
@@ -562,6 +905,16 @@ mod tests {
     }
 
     #[test]
+    fn unordered_secretbox_roundtrips_between_roles() {
+        let hash = [0x5au8; 64];
+        let mut initiator = UnorderedState::new(&hash, true);
+        let responder = UnorderedState::new(&hash, false);
+        let envelope = initiator.box_message(b"hello unordered").unwrap();
+        let plaintext = responder.open_message(&envelope).unwrap().unwrap();
+        assert_eq!(plaintext, b"hello unordered");
+    }
+
+    #[test]
     fn frame_roundtrip() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let data = b"hello framing";
@@ -585,6 +938,30 @@ mod tests {
             let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
             let result = read_frame(&mut cursor).await.unwrap();
             assert!(result.is_none());
+        });
+    }
+
+    #[test]
+    fn frame_partial_header_is_unexpected_eof() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for bytes in [vec![1], vec![1, 0]] {
+                let mut cursor = std::io::Cursor::new(bytes);
+                assert!(matches!(
+                    read_frame(&mut cursor).await,
+                    Err(SecretStreamError::UnexpectedEof)
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn frame_partial_body_is_unexpected_eof() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut cursor = std::io::Cursor::new(vec![4, 0, 0, 1, 2]);
+            assert!(matches!(
+                read_frame(&mut cursor).await,
+                Err(SecretStreamError::UnexpectedEof)
+            ));
         });
     }
 
@@ -639,6 +1016,101 @@ mod tests {
         client.write(b"after empty").await.unwrap();
         let msg = server.read().await.unwrap().expect("expected message");
         assert_eq!(msg, b"after empty");
+    }
+
+    #[tokio::test]
+    async fn keep_alive_emits_encrypted_empty_frame_while_reading() {
+        let (client_stream, server_stream) = tokio::io::duplex(8192);
+
+        let (mut client, server) = tokio::try_join!(
+            SecretStream::new(true, client_stream, noise::generate_keypair()),
+            SecretStream::new(false, server_stream, noise::generate_keypair()),
+        )
+        .unwrap();
+
+        client.set_keep_alive(Some(Duration::from_millis(10)));
+        let read_task = tokio::spawn(async move { client.read().await });
+
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        read_task.abort();
+        let _ = read_task.await;
+
+        // The server has not polled SecretStream::read(), so the first bytes
+        // still waiting in its raw transport must be the encrypted keepalive
+        // frame emitted by the client's pending read.
+        let mut raw = server.into_inner();
+        let mut header = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(1), raw.read_exact(&mut header))
+            .await
+            .expect("keepalive frame timeout")
+            .expect("keepalive frame header");
+        let len = header[0] as usize | (header[1] as usize) << 8 | (header[2] as usize) << 16;
+        assert_eq!(
+            len, ABYTES,
+            "empty plaintext encrypts to one secretstream tag"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_keep_alive_survives_split_without_pending_read() {
+        let runtime = libudx::UdxRuntime::new().expect("create UDX runtime");
+        let socket_a = runtime.create_socket().await.expect("create socket A");
+        let socket_b = runtime.create_socket().await.expect("create socket B");
+        socket_a
+            .bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind socket A");
+        socket_b
+            .bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind socket B");
+        let addr_a = socket_a.local_addr().await.expect("address A");
+        let addr_b = socket_b.local_addr().await.expect("address B");
+
+        let stream_a = runtime.create_stream(1).await.expect("stream A");
+        let stream_b = runtime.create_stream(2).await.expect("stream B");
+        stream_a
+            .connect(&socket_a, 2, addr_b)
+            .await
+            .expect("connect A");
+        stream_b
+            .connect(&socket_b, 1, addr_a)
+            .await
+            .expect("connect B");
+
+        let (client, mut server) = tokio::try_join!(
+            SecretStream::new(
+                true,
+                stream_a.into_async_stream(),
+                noise::generate_keypair(),
+            ),
+            SecretStream::new(
+                false,
+                stream_b.into_async_stream(),
+                noise::generate_keypair(),
+            ),
+        )
+        .expect("secretstream handshake");
+
+        let before = server.transport_control().raw_bytes_read();
+        let mut client = client;
+        client.set_background_keep_alive(Some(Duration::from_millis(10)));
+        let (_client_read, mut client_write) = client.into_split();
+
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let after = server.transport_control().raw_bytes_read();
+        assert!(
+            after > before,
+            "background keepalive must produce UDX traffic without a pending read"
+        );
+
+        client_write.write(b"after keepalive").await.unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(1), server.read())
+            .await
+            .expect("server read timeout")
+            .expect("server read")
+            .expect("expected application message");
+        assert_eq!(message, b"after keepalive");
     }
 
     #[tokio::test]

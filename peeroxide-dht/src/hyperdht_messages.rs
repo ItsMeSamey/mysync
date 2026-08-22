@@ -1,6 +1,6 @@
 use crate::compact_encoding::{
-    self, decode_fixed32, decode_fixed64, decode_uint, encode_fixed32, encode_fixed64, encode_uint,
-    preencode_uint, EncodingError, State,
+    self, EncodingError, State, decode_fixed32, decode_fixed64, decode_uint, encode_fixed32,
+    encode_fixed64, encode_uint, preencode_uint,
 };
 use crate::messages::Ipv4Peer;
 
@@ -160,7 +160,11 @@ pub fn preencode_announce(state: &mut State, m: &AnnounceMessage) {
 pub fn encode_announce(state: &mut State, m: &AnnounceMessage) -> Result<()> {
     let flags = (if m.peer.is_some() { FLAG_PEER } else { 0 })
         | (if m.refresh.is_some() { FLAG_REFRESH } else { 0 })
-        | (if m.signature.is_some() { FLAG_SIGNATURE } else { 0 })
+        | (if m.signature.is_some() {
+            FLAG_SIGNATURE
+        } else {
+            0
+        })
         | (if m.bump != 0 { FLAG_BUMP } else { 0 });
     encode_uint(state, flags);
     if let Some(peer) = &m.peer {
@@ -256,7 +260,15 @@ pub fn encode_lookup_raw_reply(state: &mut State, m: &LookupRawReply) -> Result<
 
 /// Decodes a [`LookupRawReply`] from the compact-encoding buffer.
 pub fn decode_lookup_raw_reply(state: &mut State) -> Result<LookupRawReply> {
-    let count = decode_uint(state)? as usize;
+    let raw_count = decode_uint(state)?;
+    if raw_count > 1_048_576 {
+        return Err(EncodingError::ArrayTooLarge(
+            usize::try_from(raw_count).unwrap_or(usize::MAX),
+        ));
+    }
+    let count = raw_count as usize;
+    // HyperPeer has a 32-byte key plus at least a one-byte relay-array count.
+    state.check_remaining(count.saturating_mul(33))?;
     let mut peers = Vec::with_capacity(count);
     for _ in 0..count {
         peers.push(decode_hyper_peer(state)?);
@@ -320,7 +332,8 @@ pub fn encode_mutable_put_request(state: &mut State, m: &MutablePutRequest) -> R
 pub fn decode_mutable_put_request(state: &mut State) -> Result<MutablePutRequest> {
     let public_key = decode_fixed32(state)?;
     let seq = decode_uint(state)?;
-    let value = compact_encoding::decode_buffer(state)?.unwrap_or_default();
+    let value = compact_encoding::decode_buffer(state)?
+        .ok_or(EncodingError::MissingRequiredBuffer("mutable put value"))?;
     let signature = decode_fixed64(state)?;
     Ok(MutablePutRequest {
         public_key,
@@ -376,7 +389,8 @@ pub fn encode_mutable_get_response(state: &mut State, m: &MutableGetResponse) ->
 /// Decodes a [`MutableGetResponse`] from the compact-encoding buffer.
 pub fn decode_mutable_get_response(state: &mut State) -> Result<MutableGetResponse> {
     let seq = decode_uint(state)?;
-    let value = compact_encoding::decode_buffer(state)?.unwrap_or_default();
+    let value = compact_encoding::decode_buffer(state)?
+        .ok_or(EncodingError::MissingRequiredBuffer("mutable get value"))?;
     let signature = decode_fixed64(state)?;
     Ok(MutableGetResponse {
         seq,
@@ -534,10 +548,14 @@ fn encode_ipv4_peer_array(state: &mut State, peers: &[Ipv4Peer]) -> Result<()> {
 }
 
 fn decode_ipv4_peer_array(state: &mut State) -> Result<Vec<Ipv4Peer>> {
-    let len = decode_uint(state)? as usize;
-    if len > 1_048_576 {
-        return Err(EncodingError::ArrayTooLarge(len));
+    let raw_len = decode_uint(state)?;
+    if raw_len > 1_048_576 {
+        return Err(EncodingError::ArrayTooLarge(
+            usize::try_from(raw_len).unwrap_or(usize::MAX),
+        ));
     }
+    let len = raw_len as usize;
+    state.check_remaining(len.saturating_mul(6))?;
     let mut peers = Vec::with_capacity(len);
     for _ in 0..len {
         let (host, port) = compact_encoding::decode_ipv4_address(state)?;
@@ -560,10 +578,14 @@ fn encode_ipv6_peer_array(state: &mut State, peers: &[Ipv4Peer]) -> Result<()> {
 }
 
 fn decode_ipv6_peer_array(state: &mut State) -> Result<Vec<Ipv4Peer>> {
-    let len = decode_uint(state)? as usize;
-    if len > 1_048_576 {
-        return Err(EncodingError::ArrayTooLarge(len));
+    let raw_len = decode_uint(state)?;
+    if raw_len > 1_048_576 {
+        return Err(EncodingError::ArrayTooLarge(
+            usize::try_from(raw_len).unwrap_or(usize::MAX),
+        ));
     }
+    let len = raw_len as usize;
+    state.check_remaining(len.saturating_mul(18))?;
     let mut peers = Vec::with_capacity(len);
     for _ in 0..len {
         let (host, port) = compact_encoding::decode_ipv6_address(state)?;
@@ -620,7 +642,8 @@ pub fn encode_handshake(state: &mut State, m: &HandshakeMessage) -> Result<()> {
 pub fn decode_handshake(state: &mut State) -> Result<HandshakeMessage> {
     let flags = decode_uint(state)?;
     let mode = decode_uint(state)?;
-    let noise = compact_encoding::decode_buffer(state)?.unwrap_or_default();
+    let noise = compact_encoding::decode_buffer(state)?
+        .ok_or(EncodingError::MissingRequiredBuffer("handshake noise"))?;
     let peer_address = if flags & 1 != 0 {
         let (host, port) = compact_encoding::decode_ipv4_address(state)?;
         Some(Ipv4Peer { host, port })
@@ -700,6 +723,11 @@ pub fn decode_holepunch_msg(state: &mut State) -> Result<HolepunchMessage> {
     let flags = decode_uint(state)?;
     let mode = decode_uint(state)?;
     let id = decode_uint(state)?;
+    // compact-encoding's `buffer` type intentionally uses the same wire
+    // representation for `null` and an empty Buffer. HyperDHT accepts that
+    // encoding for holepunch messages, so our non-optional Vec representation
+    // must map it back to an empty payload rather than rejecting a valid JS
+    // frame.
     let payload = compact_encoding::decode_buffer(state)?.unwrap_or_default();
     let peer_address = if flags & 1 != 0 {
         let (host, port) = compact_encoding::decode_ipv4_address(state)?;
@@ -782,10 +810,14 @@ fn encode_relay_info_array(state: &mut State, arr: &[RelayInfo]) -> Result<()> {
 }
 
 fn decode_relay_info_array(state: &mut State) -> Result<Vec<RelayInfo>> {
-    let len = decode_uint(state)? as usize;
-    if len > 1_048_576 {
-        return Err(EncodingError::ArrayTooLarge(len));
+    let raw_len = decode_uint(state)?;
+    if raw_len > 1_048_576 {
+        return Err(EncodingError::ArrayTooLarge(
+            usize::try_from(raw_len).unwrap_or(usize::MAX),
+        ));
     }
+    let len = raw_len as usize;
+    state.check_remaining(len.saturating_mul(12))?;
     let mut arr = Vec::with_capacity(len);
     for _ in 0..len {
         arr.push(decode_relay_info(state)?);
@@ -1412,6 +1444,17 @@ mod tests {
     }
 
     #[test]
+    fn lookup_raw_reply_rejects_oversized_peer_count_before_allocating() {
+        let mut state = State::new();
+        preencode_uint(&mut state, 1_048_577);
+        state.alloc();
+        encode_uint(&mut state, 1_048_577);
+
+        let err = decode_lookup_raw_reply_from_bytes(&state.buffer).unwrap_err();
+        assert!(matches!(err, EncodingError::ArrayTooLarge(1_048_577)));
+    }
+
+    #[test]
     fn mutable_put_request_roundtrip() {
         let m = MutablePutRequest {
             public_key: [0x11; 32],
@@ -1434,6 +1477,32 @@ mod tests {
         let bytes = encode_mutable_get_response_to_bytes(&m).unwrap();
         let decoded = decode_mutable_get_response_from_bytes(&bytes).unwrap();
         assert_eq!(decoded, m);
+    }
+
+    #[test]
+    fn mutable_records_reject_null_value_buffers() {
+        let put = MutablePutRequest {
+            public_key: [0x11; 32],
+            seq: 3,
+            value: Vec::new(),
+            signature: [0x22; 64],
+        };
+        let bytes = encode_mutable_put_request_to_bytes(&put).unwrap();
+        assert!(matches!(
+            decode_mutable_put_request_from_bytes(&bytes),
+            Err(EncodingError::MissingRequiredBuffer("mutable put value"))
+        ));
+
+        let response = MutableGetResponse {
+            seq: 5,
+            value: Vec::new(),
+            signature: [0x33; 64],
+        };
+        let bytes = encode_mutable_get_response_to_bytes(&response).unwrap();
+        assert!(matches!(
+            decode_mutable_get_response_from_bytes(&bytes),
+            Err(EncodingError::MissingRequiredBuffer("mutable get value"))
+        ));
     }
 
     #[test]
@@ -1523,7 +1592,7 @@ mod tests {
     }
 
     #[test]
-    fn handshake_empty_noise() {
+    fn handshake_rejects_null_noise() {
         let m = HandshakeMessage {
             mode: MODE_FROM_SECOND_RELAY,
             noise: vec![],
@@ -1531,8 +1600,10 @@ mod tests {
             relay_address: None,
         };
         let bytes = encode_handshake_to_bytes(&m).unwrap();
-        let decoded = decode_handshake_from_bytes(&bytes).unwrap();
-        assert_eq!(decoded, m);
+        assert!(matches!(
+            decode_handshake_from_bytes(&bytes),
+            Err(EncodingError::MissingRequiredBuffer("handshake noise"))
+        ));
     }
 
     // ── HolepunchMessage tests ──────────────────────────────────────────────
@@ -1564,7 +1635,7 @@ mod tests {
     }
 
     #[test]
-    fn holepunch_msg_empty_payload() {
+    fn holepunch_msg_maps_null_payload_to_empty_buffer() {
         let m = HolepunchMessage {
             mode: MODE_REPLY,
             id: 0,
@@ -1573,7 +1644,7 @@ mod tests {
         };
         let bytes = encode_holepunch_msg_to_bytes(&m).unwrap();
         let decoded = decode_holepunch_msg_from_bytes(&bytes).unwrap();
-        assert_eq!(decoded, m);
+        assert_eq!(decoded.payload, Vec::<u8>::new());
     }
 
     // ── NoisePayload tests ──────────────────────────────────────────────────
@@ -1782,10 +1853,7 @@ mod tests {
             round: 1,
             connected: false,
             punching: true,
-            addresses: Some(vec![
-                make_addr("1.2.3.4", 1000),
-                make_addr("5.6.7.8", 2000),
-            ]),
+            addresses: Some(vec![make_addr("1.2.3.4", 1000), make_addr("5.6.7.8", 2000)]),
             remote_address: Some(make_addr("10.0.0.1", 8080)),
             token: None,
             remote_token: None,

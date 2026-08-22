@@ -2,6 +2,8 @@
 
 use std::time::{Duration, Instant};
 
+const INITIAL_PACING_CREDIT: u32 = 25_000;
+
 /// Token bucket pacing for BBR congestion control.
 /// Matches C libudx's `tb_available` / `tb_last_refill_ms` fields.
 /// Pure computation — no tokio timers.
@@ -18,13 +20,13 @@ pub(crate) struct TokenBucket {
 }
 
 impl TokenBucket {
-    /// Create a new token bucket with initial burst of 2 * MSS.
-    pub(crate) fn new(mss: u32) -> Self {
+    /// Create a new token bucket with libudx-like initial pacing credit.
+    pub(crate) fn new(_mss: u32) -> Self {
         Self {
-            available: 2 * mss,
+            available: INITIAL_PACING_CREDIT,
             last_refill: None,
             rate_bytes_per_ms: 0,
-            max_burst: 2 * mss,
+            max_burst: INITIAL_PACING_CREDIT,
         }
     }
 
@@ -37,7 +39,7 @@ impl TokenBucket {
     pub(crate) fn refill(&mut self, now: Instant) {
         if let Some(last) = self.last_refill {
             if self.rate_bytes_per_ms > 0 {
-                let elapsed_ms = now.duration_since(last).as_millis() as u32;
+                let elapsed_ms = super::duration_millis_u32(now.duration_since(last));
                 let tokens = elapsed_ms.saturating_mul(self.rate_bytes_per_ms);
                 self.available = self.available.saturating_add(tokens).min(self.max_burst);
             }
@@ -67,7 +69,7 @@ impl TokenBucket {
         let deficit = bytes - self.available;
         // Account for tokens that will be refilled by now
         let effective_deficit = if let Some(last) = self.last_refill {
-            let elapsed_ms = now.duration_since(last).as_millis() as u32;
+            let elapsed_ms = super::duration_millis_u32(now.duration_since(last));
             let pending_tokens = elapsed_ms.saturating_mul(self.rate_bytes_per_ms);
             deficit.saturating_sub(pending_tokens)
         } else {
@@ -97,7 +99,7 @@ mod tests {
     #[test]
     fn test_new_has_initial_burst() {
         let tb = TokenBucket::new(1180);
-        assert_eq!(tb.available, 2360);
+        assert_eq!(tb.available, INITIAL_PACING_CREDIT);
     }
 
     #[test]
@@ -105,7 +107,7 @@ mod tests {
         let mut tb = TokenBucket::new(1180);
         let now = Instant::now();
 
-        assert!(tb.try_consume(2360, now));
+        assert!(tb.try_consume(INITIAL_PACING_CREDIT, now));
         assert_eq!(tb.available, 0);
     }
 
@@ -114,8 +116,8 @@ mod tests {
         let mut tb = TokenBucket::new(1180);
         let now = Instant::now();
 
-        assert!(!tb.try_consume(2361, now));
-        assert_eq!(tb.available, 2360);
+        assert!(!tb.try_consume(INITIAL_PACING_CREDIT + 1, now));
+        assert_eq!(tb.available, INITIAL_PACING_CREDIT);
     }
 
     #[test]
@@ -128,14 +130,14 @@ mod tests {
         let later = now + Duration::from_millis(10);
         tb.refill(later);
 
-        assert_eq!(tb.available, 2360);
+        assert_eq!(tb.available, INITIAL_PACING_CREDIT);
     }
 
     #[test]
     fn test_delay_when_exhausted() {
         let mut tb = TokenBucket::new(1180);
         let now = Instant::now();
-        assert!(tb.try_consume(2360, now));
+        assert!(tb.try_consume(INITIAL_PACING_CREDIT, now));
 
         tb.set_rate(100);
         let delay = tb.delay_for(1180, now);
@@ -168,7 +170,7 @@ mod tests {
 
         tb.reset(now + Duration::from_millis(1));
 
-        assert_eq!(tb.available, 2360);
+        assert_eq!(tb.available, INITIAL_PACING_CREDIT);
         assert!(tb.last_refill.is_some());
     }
 }

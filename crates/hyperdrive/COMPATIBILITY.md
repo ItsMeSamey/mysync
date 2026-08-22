@@ -1,0 +1,94 @@
+# Hyperdrive 13.3.3 compatibility
+
+Reference implementation: `holepunchto/hyperdrive` 13.3.3, with Hypercore
+11.35.x, Hyperbee 2.x, Hyperblobs 2.x, and Corestore 7.
+
+## Interoperability status
+
+The authenticated data model and transport stack now use the current sibling
+Rust implementations:
+
+- `../hypercore`: Hypercore 11 manifests, manifest-keyed identities,
+  signatures, proofs, Protomux replication, and the Corestore 7 /
+  hypercore-storage 3 RocksDB schema;
+- `../hyperbee`: byte-compatible Hyperbee blocks and tree operations;
+- `../peeroxide`: Hyperswarm-compatible discovery and encrypted transport.
+
+Hyperdrive creates a non-compat metadata core by default. Its content core is
+derived exactly like JavaScript `generateContentManifest`:
+
+1. retain manifest version, `allowPatch`, quorum, signer public keys, and
+   signer order;
+2. derive each signer namespace as
+   `hash(BLOBS_NAMESPACE || metadataKey || signerNamespace)`;
+3. clear prologue, linked cores, and manifest user data;
+4. hash the resulting manifest for the content key;
+5. reuse the metadata keypair for content writes;
+6. omit the legacy Hyperbee `metadata.contentFeed` field.
+
+The `BLOBS_NAMESPACE` vector and resulting content manifest/key are checked
+against JavaScript 13.3.3. This test caught the important detail that
+`crypto.namespace('hyperdrive', 1)` requests one namespace whose id is zero.
+
+`Hyperdrive::open_corestore` opens JavaScript-created drives directly by
+metadata key. The feature-gated integration test performs a bidirectional
+same-directory sequence:
+
+1. JavaScript creates a Corestore drive and writes a file and symlink;
+2. Rust opens it, verifies the content key/data/metadata, and writes a file;
+3. JavaScript reopens it and verifies the Rust data, metadata, and content key.
+
+Both metadata and content `SharedCore`s are exposed and
+`Hyperdrive::replicate` multiplexes them over one Peeroxide connection.
+
+The live-wire suite also connects Rust directly to the JavaScript reference
+over TCP, Noise SecretStream, and Protomux. It exercises upload and download in
+both directions, including key-only remote bootstrap: Rust first downloads the
+metadata manifest and Hyperbee, derives the JavaScript blobs manifest and key,
+then opens the second Hypercore channel. The fixture covers empty and
+multi-block files, 13 boundary payload sizes, executable bits, nested/spaced
+and Unicode paths, JSON metadata, overwrites, tombstones, and absolute and
+relative symlinks.
+
+## Filesystem encoding covered
+
+- `files\0` SubEncoder key prefix and UTF-8 paths;
+- JSON property names and order for entries and Hyperblobs IDs;
+- 65,536-byte Hyperblobs blocks, offsets, empty files, and block-map v0 reads
+  and clears;
+- `unix-path-resolve` normalization, symlink resolution, and the 16-hop limit;
+- recursive and JavaScript's unusual shallow list/readdir cursor behavior;
+- put/delete/exists/clear, inclusive ranged reads, and blob-length scanning;
+- discovery-key derivation.
+
+## API surface
+
+Wire/storage compatibility does not imply that every JavaScript convenience
+method has a Rust-shaped equivalent. The current crate does not yet wrap all of
+Hyperdrive's checkout/batch/watch/diff/download/monitor/mirror and stream
+interfaces. Callers can use the exposed `SharedCore`s and the sibling Hyperbee
+APIs for lower-level operations. These are Rust API surface gaps, not alternate
+wire encodings.
+
+## Tests
+
+Run the normal suite:
+
+```bash
+cargo test
+```
+
+Run the JavaScript Corestore interoperability test against an installed
+Hyperdrive 13.3.3 checkout:
+
+```bash
+HYPERDRIVE_JS_DIR=/path/to/hyperdrive-13.3.3 \
+  cargo test --features js_interop_tests --test js_interop
+```
+
+Run the real encrypted live-wire suite:
+
+```bash
+HYPERDRIVE_JS_DIR=/path/to/hyperdrive-13.3.3 \
+  cargo test --features js_interop_tests --test wire_interop
+```

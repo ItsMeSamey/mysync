@@ -36,7 +36,7 @@ impl CoreLog {
     }
 
     pub fn key(&self) -> [u8; 32] {
-        self.core.key_pair().public.to_bytes()
+        *self.core.key()
     }
 
     pub fn discovery_key(&self) -> [u8; 32] {

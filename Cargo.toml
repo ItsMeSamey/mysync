@@ -14,17 +14,43 @@ path = "src/main.rs"
 required-features = ["desktop"]
 
 [workspace]
-members = [".", "crates/centeral-android-bridge", "crates/centeral-core", "crates/centeral-sdk"]
+members = [
+    ".",
+    "crates/centeral-android-bridge",
+    "crates/centeral-core",
+    "crates/centeral-sdk",
+    "crates/hypercore",
+    "crates/hyperbee",
+    "crates/hyperdrive",
+]
+exclude = ["crates/peeroxide"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+repository = "https://github.com/SmallThingz/centeral"
+
+# Shared by the imported peeroxide crates when they are resolved as local
+# path dependencies from this workspace.
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
 
 [dependencies]
 centeral-core = { path = "crates/centeral-core" }
 centeral-sdk = { path = "crates/centeral-sdk" }
-hyperdrive-rs = { git = "https://github.com/SmallThingz/hyperdrive", rev = "e812e2f028110a52a2a2dd5322faba08152b59f9" }
+hyperdrive-rs = { path = "crates/hyperdrive" }
 iced = { version = "0.14", features = ["tokio", "image", "svg"], optional = true }
-peeroxide = "1.7"
-hypercore = { version = "0.16", features = ["tokio"] }
+peeroxide = { path = "crates/peeroxide/peeroxide" }
+hypercore = { path = "crates/hypercore", features = ["tokio"] }
 hypercore-protocol = "0.7"
-peeroxide-dht = "1.7"
+peeroxide-dht = { path = "crates/peeroxide/peeroxide-dht" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

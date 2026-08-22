@@ -1,0 +1,4083 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use rand::Rng;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use std::sync::Arc;
+
+use libudx::{RuntimeHandle, UdxRuntime, UdxSocket};
+use peeroxide_dht::crypto::hash;
+use peeroxide_dht::hyperdht::{
+    self, HyperDhtConfig, HyperDhtHandle, HyperDhtServerEngine, KeyPair, PeerConnection,
+    ServerEvent, ServerRouteEvent,
+};
+use peeroxide_dht::hyperdht_messages::{
+    ERROR_NONE, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN, HandshakeMessage, HolepunchInfo,
+    HolepunchMessage, NoisePayload, RelayThroughInfo, SecretStreamInfo, UdxInfo,
+};
+use peeroxide_dht::messages::Ipv4Peer;
+
+use crate::connection_set::{ConnectionInfo, ConnectionSet};
+use crate::error::SwarmError;
+use crate::peer_discovery::{DiscoveryEvent, PeerDiscoveryConfig, run_discovery};
+use crate::peer_info::{PeerInfo, Priority};
+
+const DEFAULT_MAX_PEERS: usize = 64;
+const DEFAULT_MAX_PARALLEL: usize = 3;
+const DEFAULT_MAX_CLIENT_CONNECTIONS: usize = usize::MAX;
+const DEFAULT_MAX_SERVER_CONNECTIONS: usize = usize::MAX;
+
+/// Per-peer firewall callback, matching Hyperswarm's `firewall` option.
+///
+/// Return `true` to reject the peer. Outgoing checks receive `None` for the
+/// handshake payload; incoming checks receive the decoded remote Noise payload.
+pub type PeerFirewall =
+    Arc<dyn Fn(&[u8; 32], Option<&NoisePayload>) -> bool + Send + Sync + 'static>;
+
+/// Dynamic blind-relay selector matching Hyperswarm's function-valued
+/// `relayThrough(force, swarm)` option. The DHT handle exposes the network
+/// state relevant to relay policy without requiring a self-referential swarm
+/// handle inside the actor.
+pub type RelayThroughPolicy =
+    Arc<dyn Fn(bool, &HyperDhtHandle) -> Option<[u8; 32]> + Send + Sync + 'static>;
+
+// ── Retry backoff tiers (matching Node.js lib/retry-timer.js) ────────────────
+const DEFAULT_RETRY_BASE_MS: [u64; 4] = [1_000, 5_000, 15_000, 600_000];
+const DEFAULT_RETRY_INITIAL_JITTER_MS: [u64; 4] = [500, 1_000, 2_000, 120_000];
+const DEFAULT_RETRY_JITTER_MS: u64 = 500;
+
+fn build_retry_delays(backoffs: Option<[Duration; 4]>, jitter: Duration) -> [Duration; 4] {
+    let mut rng = rand::rng();
+    let jitter_ms = u64::try_from(jitter.as_millis()).unwrap_or(u64::MAX);
+    std::array::from_fn(|i| {
+        let base_ms = backoffs
+            .as_ref()
+            .map_or(DEFAULT_RETRY_BASE_MS[i], |values| {
+                u64::try_from(values[i].as_millis()).unwrap_or(u64::MAX)
+            });
+        let initial_jitter = if backoffs.is_some() {
+            0
+        } else {
+            rng.random_range(0..=DEFAULT_RETRY_INITIAL_JITTER_MS[i])
+        };
+        let timer_jitter = if jitter_ms == 0 {
+            0
+        } else {
+            rng.random_range(0..=jitter_ms)
+        };
+        Duration::from_millis(
+            base_ms
+                .saturating_add(initial_jitter)
+                .saturating_add(timer_jitter),
+        )
+    })
+}
+
+fn retry_delay(info: &PeerInfo, delays: &[Duration; 4]) -> Option<Duration> {
+    if info.banned || !info.reconnecting {
+        return None;
+    }
+    let index = match (info.proven, info.attempts) {
+        (_, 0) => 0,
+        (true, 1) => 0,
+        (true, 2) => 1,
+        (true, 3) => 2,
+        (false, 1) => 1,
+        (false, 2 | 3) => 2,
+        (_, n) if n > 3 && info.explicit => 3,
+        _ => return None,
+    };
+    Some(delays[index])
+}
+
+fn announcer_needs_refresh(active: usize, total: usize) -> bool {
+    active < total.min(3)
+}
+
+async fn count_live_relays(dht: &HyperDhtHandle) -> usize {
+    let mut tasks = tokio::task::JoinSet::new();
+    for relay in dht.current_relays() {
+        let dht = dht.clone();
+        tasks.spawn(async move { dht.ping_relay(&relay).await });
+    }
+
+    let mut active = 0;
+    while let Some(result) = tasks.join_next().await {
+        if matches!(result, Ok(Ok(()))) {
+            active += 1;
+        }
+    }
+    active
+}
+
+fn should_use_configured_relay(force: bool, firewall: u64) -> bool {
+    force || firewall == FIREWALL_RANDOM
+}
+
+fn has_relay_config(config: &ActorConfig) -> bool {
+    config.relay_through.is_some()
+        || !config.relay_through_candidates.is_empty()
+        || config.relay_through_policy.is_some()
+}
+
+fn select_configured_relay(
+    config: &ActorConfig,
+    force: bool,
+    firewall: u64,
+    dht: &HyperDhtHandle,
+) -> Option<[u8; 32]> {
+    select_relay_from_parts(
+        config.relay_through,
+        &config.relay_through_candidates,
+        config.relay_through_policy.as_ref(),
+        force,
+        firewall,
+        dht,
+    )
+}
+
+fn select_relay_from_parts(
+    relay_through: Option<[u8; 32]>,
+    relay_through_candidates: &[[u8; 32]],
+    relay_through_policy: Option<&RelayThroughPolicy>,
+    force: bool,
+    firewall: u64,
+    dht: &HyperDhtHandle,
+) -> Option<[u8; 32]> {
+    if let Some(policy) = relay_through_policy {
+        return policy(force, dht);
+    }
+    if !should_use_configured_relay(force, firewall) {
+        return None;
+    }
+    if !relay_through_candidates.is_empty() {
+        let mut rng = rand::rng();
+        let index = rng.random_range(0..relay_through_candidates.len());
+        return Some(relay_through_candidates[index]);
+    }
+    relay_through
+}
+
+/// Mirror Hyperswarm's `_flushAllMaybe()` followed by its pending queue check.
+/// `active_connects` is the Rust equivalent of Node's pending `_allConnections`
+/// entries and must be zero before the queue can be considered flushed.
+fn hyperswarm_flush_ready(
+    all_topics_refreshed: bool,
+    active_connects: usize,
+    within_max_peers: bool,
+    client_connections: usize,
+    max_client_connections: usize,
+    queue_empty: bool,
+) -> bool {
+    if !all_topics_refreshed || active_connects > 0 {
+        return false;
+    }
+
+    // Hyperswarm's `_flushAllMaybe()` resolves all pending flushes once
+    // normal connection limits prevent further progress, even if explicit
+    // peers remain queued. Preserve that reference behavior exactly.
+    if !within_max_peers || client_connections >= max_client_connections {
+        return true;
+    }
+
+    queue_empty
+}
+
+fn should_replace_duplicate(
+    local_public_key: &[u8; 32],
+    remote_public_key: &[u8; 32],
+    existing_is_initiator: bool,
+    existing_is_outdated: bool,
+    new_is_initiator: bool,
+) -> bool {
+    if existing_is_outdated {
+        return true;
+    }
+    let expected_initiator = local_public_key > remote_public_key;
+    // If the existing connection already has the expected role, keep it.
+    // Otherwise the new candidate wins exactly when it has that role.
+    existing_is_initiator != expected_initiator && new_is_initiator == expected_initiator
+}
+
+fn should_force_relaying(err: &SwarmError) -> bool {
+    matches!(
+        err,
+        SwarmError::Dht(
+            peeroxide_dht::hyperdht::HyperDhtError::HolepunchFailed
+                | peeroxide_dht::hyperdht::HyperDhtError::HolepunchAborted
+                | peeroxide_dht::hyperdht::HyperDhtError::HolepunchProbeTimeout
+                | peeroxide_dht::hyperdht::HyperDhtError::HolepunchDoubleRandomizedNats
+                | peeroxide_dht::hyperdht::HyperDhtError::CannotHolepunch
+                | peeroxide_dht::hyperdht::HyperDhtError::RemoteNotHolepunching
+                | peeroxide_dht::hyperdht::HyperDhtError::RemoteNotHolepunchable
+        )
+    )
+}
+
+fn short_hex(bytes: &[u8]) -> String {
+    bytes.iter().take(4).fold(String::new(), |mut s, b| {
+        use fmt::Write;
+        write!(s, "{b:02x}").ok();
+        s
+    })
+}
+
+fn select_key_pair(key_pair: Option<KeyPair>, seed: Option<[u8; 32]>) -> KeyPair {
+    key_pair
+        .or_else(|| seed.map(KeyPair::from_seed))
+        .unwrap_or_else(KeyPair::generate)
+}
+
+#[derive(Debug, Clone)]
+struct ServerRelayRequest {
+    public_key: [u8; 32],
+    token: [u8; 32],
+    is_initiator: bool,
+    direct_address: Option<SocketAddr>,
+    address_hints: Vec<Ipv4Peer>,
+}
+
+fn select_server_relay_request(
+    local_public_key: Option<[u8; 32]>,
+    local_token: Option<[u8; 32]>,
+    local_address: Option<SocketAddr>,
+    remote: Option<&RelayThroughInfo>,
+    remote_addresses: Option<&[Ipv4Peer]>,
+) -> Option<ServerRelayRequest> {
+    if let (Some(public_key), Some(token)) = (local_public_key, local_token) {
+        return Some(ServerRelayRequest {
+            public_key,
+            token,
+            is_initiator: true,
+            direct_address: local_address,
+            address_hints: Vec::new(),
+        });
+    }
+
+    remote.map(|relay| ServerRelayRequest {
+        public_key: relay.public_key,
+        token: relay.token,
+        is_initiator: false,
+        direct_address: None,
+        address_hints: remote_addresses.unwrap_or_default().to_vec(),
+    })
+}
+
+fn should_attempt_passive_holepunch(
+    advertised_firewall: u64,
+    _local_relay: bool,
+    _remote_relay: bool,
+) -> bool {
+    advertised_firewall != FIREWALL_OPEN
+}
+
+fn server_advertised_firewall(legacy_firewall: u64, has_remote_address: bool) -> u64 {
+    if legacy_firewall != FIREWALL_UNKNOWN {
+        legacy_firewall
+    } else if has_remote_address {
+        FIREWALL_OPEN
+    } else {
+        FIREWALL_UNKNOWN
+    }
+}
+
+fn apply_discovery_peer_update(
+    info: &mut PeerInfo,
+    relay_addresses: Vec<Ipv4Peer>,
+    topic: [u8; 32],
+) {
+    // Hyperswarm's _upsertPeer treats the newest discovery record as
+    // authoritative, including an empty relay-address list.
+    info.relay_addresses = relay_addresses;
+    if !info.topics.contains(&topic) {
+        info.topics.push(topic);
+    }
+}
+
+fn discovery_limit_remaining(
+    limit: Option<usize>,
+    connected_from_previous_refresh: usize,
+) -> Option<usize> {
+    limit.map(|limit| limit.saturating_sub(connected_from_previous_refresh))
+}
+
+fn consume_discovery_limit(remaining: &mut Option<usize>, already_connected: bool) -> bool {
+    if *remaining == Some(0) {
+        return false;
+    }
+    if !already_connected {
+        if let Some(remaining) = remaining.as_mut() {
+            *remaining = remaining.saturating_sub(1);
+        }
+    }
+    true
+}
+
+// ── Public types ─────────────────────────────────────────────────────────────
+
+/// Configuration for a [`Hyperswarm`](SwarmHandle) instance.
+#[non_exhaustive]
+pub struct SwarmConfig {
+    /// Optional deterministic 32-byte seed, matching Hyperswarm's `seed` option.
+    /// Ignored when [`SwarmConfig::key_pair`] is explicitly set.
+    pub seed: Option<[u8; 32]>,
+    /// Ed25519 key pair. Auto-generated from `seed` or randomly when `None`.
+    pub key_pair: Option<KeyPair>,
+    /// Underlying HyperDHT configuration.
+    pub dht: HyperDhtConfig,
+    /// Maximum total peer connections (default 64).
+    pub max_peers: usize,
+    /// Maximum concurrent outgoing connection attempts (default 3).
+    pub max_parallel: usize,
+    /// Maximum outgoing client connections (default unlimited).
+    pub max_client_connections: usize,
+    /// Maximum incoming server connections (default unlimited).
+    ///
+    /// Hyperswarm 4.17 stores this option but does not currently enforce it.
+    /// Peeroxide preserves that observable behavior for compatibility.
+    pub max_server_connections: usize,
+    /// Optional retry backoff tiers `[short, medium, long, extra-long]`.
+    /// `None` uses Hyperswarm 4.17's defaults.
+    pub backoffs: Option<[Duration; 4]>,
+    /// Retry-timer jitter added to each tier (default 500 ms).
+    pub jitter: Duration,
+    /// Legacy numeric firewall override. `0` (the default / UNKNOWN) uses the
+    /// DHT's live NAT classification like Hyperswarm; nonzero values retain
+    /// the historical Peeroxide forced-advertisement behavior.
+    pub firewall: u64,
+    /// Optional per-peer firewall callback. `None` means allow all peers.
+    pub peer_firewall: Option<PeerFirewall>,
+    /// Public key of a blind-relay node, matching Hyperswarm's static
+    /// `relayThrough` option. The relay is selected for randomized NATs and
+    /// for outgoing peers whose holepunch path has entered forced-relay retry.
+    pub relay_through: Option<[u8; 32]>,
+    /// Candidate blind-relay public keys. For a static relay policy,
+    /// Hyperswarm chooses one candidate per connection attempt when relaying
+    /// is forced or the local NAT is randomized.
+    pub relay_through_candidates: Vec<[u8; 32]>,
+    /// Dynamic relay selector. Unlike the static form this callback is invoked
+    /// for every decision, matching Hyperswarm's function-valued
+    /// `relayThrough` option.
+    pub relay_through_policy: Option<RelayThroughPolicy>,
+    /// Socket address of the relay node. When provided alongside `relay_through`,
+    /// the server connects to the relay directly instead of discovering it via DHT.
+    pub relay_address: Option<std::net::SocketAddr>,
+    /// Enable the same-NAT LAN-shortcut (default `true`). When `false`,
+    /// receivers ignore the loopback/private addresses advertised in the
+    /// server's `addresses4` and always dial the public IP (= FE-holder's
+    /// peer_address tag). Mirrors Node hyperdht `opts.localConnection`.
+    ///
+    /// Tests that want to exercise the real network path (without leaning
+    /// on same-host loopback) should set this to `false`.
+    pub local_connection: bool,
+    /// Reuse a proven UDX socket/route on reconnect when the remote peer also
+    /// advertises support. Disabled by default, matching HyperDHT.
+    pub reusable_socket: bool,
+    /// How long the HyperDHT server keeps an unfinished authenticated
+    /// handshake eligible for continuation. Defaults to 10 seconds, matching
+    /// Hyperswarm's `handshakeClearWait` option.
+    pub handshake_clear_wait: Duration,
+}
+
+impl Default for SwarmConfig {
+    fn default() -> Self {
+        Self {
+            seed: None,
+            key_pair: None,
+            dht: HyperDhtConfig::default(),
+            max_peers: DEFAULT_MAX_PEERS,
+            max_parallel: DEFAULT_MAX_PARALLEL,
+            max_client_connections: DEFAULT_MAX_CLIENT_CONNECTIONS,
+            max_server_connections: DEFAULT_MAX_SERVER_CONNECTIONS,
+            backoffs: None,
+            jitter: Duration::from_millis(DEFAULT_RETRY_JITTER_MS),
+            firewall: 0,
+            peer_firewall: None,
+            relay_through: None,
+            relay_through_candidates: Vec::new(),
+            relay_through_policy: None,
+            relay_address: None,
+            local_connection: true,
+            reusable_socket: false,
+            handshake_clear_wait: Duration::from_secs(10),
+        }
+    }
+}
+
+impl SwarmConfig {
+    /// Create a config pre-populated with the public HyperDHT bootstrap nodes.
+    pub fn with_public_bootstrap() -> Self {
+        Self {
+            dht: HyperDhtConfig::with_public_bootstrap(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Options for joining a topic.
+#[non_exhaustive]
+pub struct JoinOpts {
+    /// Announce on this topic (server mode).
+    pub server: bool,
+    /// Look up peers on this topic (client mode).
+    pub client: bool,
+    /// Maximum number of peers emitted per discovery refresh. `None` is unlimited.
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct JoinSpec {
+    server: bool,
+    client: bool,
+    limit: Option<usize>,
+}
+
+impl JoinSpec {
+    fn merge(self, other: Self) -> Self {
+        Self {
+            server: self.server || other.server,
+            client: self.client || other.client,
+            // The caller overwrites this with the topic-global current limit
+            // after role aggregation. Keep the accumulator value here rather
+            // than merging per-session limits.
+            limit: self.limit,
+        }
+    }
+}
+
+impl Default for JoinOpts {
+    fn default() -> Self {
+        Self {
+            server: true,
+            client: true,
+            limit: None,
+        }
+    }
+}
+
+/// Client-side connection counters, matching `swarm.stats.connects.client`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClientConnectionStats {
+    /// Successfully opened outgoing connections.
+    pub opened: u64,
+    /// Closed outgoing transports, including attempts that failed before opening.
+    pub closed: u64,
+    /// Outgoing connection attempts started.
+    pub attempted: u64,
+}
+
+/// Server-side connection counters, matching `swarm.stats.connects.server`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServerConnectionStats {
+    /// Successfully opened incoming connections.
+    pub opened: u64,
+    /// Closed incoming connections.
+    pub closed: u64,
+}
+
+/// Grouped connection counters, matching `swarm.stats.connects`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SwarmConnectionStats {
+    /// Outgoing/client counters.
+    pub client: ClientConnectionStats,
+    /// Incoming/server counters.
+    pub server: ServerConnectionStats,
+}
+
+/// Snapshot of Hyperswarm-compatible swarm statistics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SwarmStats {
+    /// Number of observable swarm-state updates recorded by the actor.
+    pub updates: u64,
+    /// Connection counters split by client/server role.
+    pub connects: SwarmConnectionStats,
+    /// Number of peers banned by the configured peer firewall.
+    pub banned_peers: u64,
+}
+
+/// Snapshot of a topic-discovery session, analogous to Hyperswarm `status()`/`topics()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TopicStatus {
+    /// Topic key.
+    pub topic: [u8; 32],
+    /// Whether the swarm is announcing on this topic.
+    pub server: bool,
+    /// Whether the swarm is looking up peers on this topic.
+    pub client: bool,
+    /// Per-refresh peer discovery limit; `None` is unlimited.
+    pub limit: Option<usize>,
+    /// Whether the current discovery generation completed at least one refresh.
+    pub refreshed: bool,
+}
+
+/// An established swarm connection.
+#[non_exhaustive]
+pub struct SwarmConnection {
+    /// The underlying encrypted peer connection.
+    pub peer: PeerConnection,
+    /// `true` if we initiated this connection.
+    pub is_initiator: bool,
+    /// Topic(s) associated with this connection.
+    pub topics: Vec<[u8; 32]>,
+    _runtime: UdxRuntime,
+}
+
+impl SwarmConnection {
+    /// Returns the remote peer's static public key.
+    pub fn remote_public_key(&self) -> &[u8; 32] {
+        &self.peer.remote_public_key
+    }
+}
+
+impl fmt::Debug for SwarmConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SwarmConnection")
+            .field(
+                "remote_public_key",
+                &short_hex(&self.peer.remote_public_key),
+            )
+            .field("is_initiator", &self.is_initiator)
+            .field("topics", &self.topics.len())
+            .finish()
+    }
+}
+
+/// Clone-able handle for controlling a running Hyperswarm.
+#[derive(Clone)]
+pub struct SwarmHandle {
+    cmd_tx: mpsc::Sender<SwarmCommand>,
+    dht: HyperDhtHandle,
+    key_pair: KeyPair,
+}
+
+/// Independently owned topic-discovery session.
+///
+/// Multiple sessions may join the same topic with different client/server
+/// roles. Closing or dropping one session removes only that session's role;
+/// the topic remains active while another session or legacy `join()` remains.
+pub struct DiscoverySession {
+    cmd_tx: mpsc::Sender<SwarmCommand>,
+    topic: [u8; 32],
+    id: u64,
+    closed: bool,
+}
+
+impl DiscoverySession {
+    /// Update this session's discovery roles/limit and force a fresh discovery
+    /// cycle for the shared topic.
+    pub async fn refresh(&self, opts: JoinOpts) -> Result<(), SwarmError> {
+        if self.closed {
+            return Err(SwarmError::DiscoverySessionClosed);
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::RefreshSession {
+                topic: self.topic,
+                id: self.id,
+                server: opts.server,
+                client: opts.client,
+                limit: opts.limit,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Wait until the current discovery refresh for this session's topic has
+    /// completed.
+    pub async fn flushed(&self) -> Result<(), SwarmError> {
+        if self.closed {
+            return Err(SwarmError::DiscoverySessionClosed);
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::FlushSession {
+                topic: self.topic,
+                id: self.id,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Close only this discovery session.
+    pub async fn close(mut self) -> Result<(), SwarmError> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::CloseSession {
+                topic: self.topic,
+                id: self.id,
+                reply_tx: Some(reply_tx),
+            })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+}
+
+impl Drop for DiscoverySession {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let cmd = SwarmCommand::CloseSession {
+            topic: self.topic,
+            id: self.id,
+            reply_tx: None,
+        };
+        match self.cmd_tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(cmd)) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let tx = self.cmd_tx.clone();
+                    handle.spawn(async move {
+                        let _ = tx.send(cmd).await;
+                    });
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+}
+
+impl SwarmHandle {
+    /// Access the underlying [`HyperDhtHandle`] for low-level DHT operations.
+    ///
+    /// This exposes mutable/immutable storage, manual peer lookup, and other
+    /// DHT primitives not covered by the high-level swarm API.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # use peeroxide::{spawn, discovery_key, JoinOpts, SwarmConfig, KeyPair};
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let config = SwarmConfig::with_public_bootstrap();
+    /// let (_task, handle, _conn_rx) = spawn(config).await?;
+    ///
+    /// // Publish a mutable record under the swarm's own keypair
+    /// let kp = handle.key_pair();
+    /// handle.dht().mutable_put(kp, b"hello", 0).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Caveats
+    ///
+    /// - **Do not call `destroy()`** on the returned handle. The swarm owns
+    ///   the DHT lifecycle; destroying it here will break discovery and
+    ///   connection establishment.
+    /// - **`connect` methods require a `UdxRuntime`** that is not accessible
+    ///   from the public API. Use swarm-level topic joins for connection
+    ///   establishment instead.
+    pub fn dht(&self) -> &HyperDhtHandle {
+        &self.dht
+    }
+
+    /// The Ed25519 key pair identifying this swarm node.
+    ///
+    /// This is the same key pair used for topic announcements and Noise
+    /// handshakes. It can also be used with [`HyperDhtHandle::mutable_put`]
+    /// to publish data that other peers can discover and verify.
+    pub fn key_pair(&self) -> &KeyPair {
+        &self.key_pair
+    }
+
+    /// Join a topic for peer discovery.
+    ///
+    /// When `opts.server` is true, the swarm announces so other peers can
+    /// connect to us. When `opts.client` is true, the swarm looks up peers
+    /// and initiates connections.
+    pub async fn join(&self, topic: [u8; 32], opts: JoinOpts) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::Join {
+                topic,
+                server: opts.server,
+                client: opts.client,
+                limit: opts.limit,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Join a topic with an independently closeable discovery lifetime.
+    ///
+    /// Unlike legacy [`Self::join`], each returned session owns only its own
+    /// client/server contribution. Dropping the session asynchronously removes
+    /// that contribution without disturbing other sessions on the topic.
+    pub async fn join_session(
+        &self,
+        topic: [u8; 32],
+        opts: JoinOpts,
+    ) -> Result<DiscoverySession, SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::JoinSession {
+                topic,
+                server: opts.server,
+                client: opts.client,
+                limit: opts.limit,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        let id = reply_rx.await.map_err(|_| SwarmError::ChannelClosed)??;
+        Ok(DiscoverySession {
+            cmd_tx: self.cmd_tx.clone(),
+            topic,
+            id,
+            closed: false,
+        })
+    }
+
+    /// Leave a topic, stopping discovery and unannouncing.
+    pub async fn leave(&self, topic: [u8; 32]) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::Leave { topic, reply_tx })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Suspend network activity while preserving desired topics and explicit peers.
+    ///
+    /// Active transports, punch state, discovery workers, and cached NAT routes
+    /// are discarded so a later [`Self::resume`] starts from current network state.
+    pub async fn suspend(&self) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::Suspend { reply_tx })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Resume a suspended swarm and restart its desired discovery/listen state.
+    pub async fn resume(&self) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::Resume { reply_tx })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Rebuild network-dependent state after an interface/address change.
+    ///
+    /// Desired topics and explicit peers are preserved, while stale transports,
+    /// NAT routes, discovery generations, and in-flight dials are invalidated.
+    pub async fn network_changed(&self) -> Result<(), SwarmError> {
+        let generation = self.dht.network_changed().await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::NetworkChanged {
+                generation,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Return the current discovery state for `topic`, if joined.
+    pub async fn status(&self, topic: [u8; 32]) -> Result<Option<TopicStatus>, SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::Status { topic, reply_tx })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)
+    }
+
+    /// Return snapshots for all currently joined topics.
+    pub async fn topics(&self) -> Result<Vec<TopicStatus>, SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::Topics { reply_tx })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)
+    }
+
+    /// Return a snapshot of Hyperswarm-compatible connection/firewall statistics.
+    pub async fn stats(&self) -> Result<SwarmStats, SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::Stats { reply_tx })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)
+    }
+
+    /// Start listening under this swarm's public key for explicit `join_peer` connections.
+    pub async fn listen(&self) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::Listen { reply_tx })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Explicitly connect to a peer by public key, matching `Hyperswarm.joinPeer`.
+    pub async fn join_peer(&self, public_key: [u8; 32]) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::JoinPeer {
+                public_key,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Stop reconnecting to a peer previously added with [`SwarmHandle::join_peer`].
+    pub async fn leave_peer(&self, public_key: [u8; 32]) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::LeavePeer {
+                public_key,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Leave all topic-discovery sessions while keeping the swarm itself alive.
+    pub async fn clear(&self) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::Clear { reply_tx })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Wait until all joined topics have completed their initial discovery.
+    pub async fn flush(&self) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::Flush { reply_tx })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
+    /// Destroy the swarm, cancelling discovery, unannouncing, and shutting down the DHT.
+    pub async fn destroy(&self) -> Result<(), SwarmError> {
+        self.destroy_force(false).await
+    }
+
+    /// Destroy the swarm with Hyperswarm-compatible force semantics.
+    ///
+    /// Forced destruction skips topic unannounces but still tears down the
+    /// listening server and passes the force flag through to HyperDHT.
+    pub async fn destroy_force(&self, force: bool) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SwarmCommand::Destroy { force, reply_tx })
+            .await
+            .is_err()
+        {
+            // Hyperswarm destroy() is idempotent. Once the actor is gone,
+            // there is nothing left for another destroy call to do.
+            return Ok(());
+        }
+        let result = reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?;
+        // The actor replies immediately before returning from its command
+        // loop. Wait until the receiver is actually dropped so a second
+        // destroy cannot race into a now-unconsumed channel and wait forever.
+        self.cmd_tx.closed().await;
+        result
+    }
+}
+
+// ── Internal types ───────────────────────────────────────────────────────────
+
+enum SwarmCommand {
+    Join {
+        topic: [u8; 32],
+        server: bool,
+        client: bool,
+        limit: Option<usize>,
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    JoinSession {
+        topic: [u8; 32],
+        server: bool,
+        client: bool,
+        limit: Option<usize>,
+        reply_tx: oneshot::Sender<Result<u64, SwarmError>>,
+    },
+    CloseSession {
+        topic: [u8; 32],
+        id: u64,
+        reply_tx: Option<oneshot::Sender<Result<(), SwarmError>>>,
+    },
+    RefreshSession {
+        topic: [u8; 32],
+        id: u64,
+        server: bool,
+        client: bool,
+        limit: Option<usize>,
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    FlushSession {
+        topic: [u8; 32],
+        id: u64,
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    Leave {
+        topic: [u8; 32],
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    Status {
+        topic: [u8; 32],
+        reply_tx: oneshot::Sender<Option<TopicStatus>>,
+    },
+    Topics {
+        reply_tx: oneshot::Sender<Vec<TopicStatus>>,
+    },
+    Stats {
+        reply_tx: oneshot::Sender<SwarmStats>,
+    },
+    Suspend {
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    Resume {
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    NetworkChanged {
+        generation: u64,
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    Listen {
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    JoinPeer {
+        public_key: [u8; 32],
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    LeavePeer {
+        public_key: [u8; 32],
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    Clear {
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    Flush {
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    Destroy {
+        force: bool,
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+}
+
+#[allow(dead_code)] // Fields read during leave/unannounce (future)
+struct TopicState {
+    is_server: bool,
+    is_client: bool,
+    limit: Option<usize>,
+    generation: u64,
+    first_announce_done: bool,
+    cancel_tx: Option<oneshot::Sender<bool>>,
+    task: JoinHandle<()>,
+    refreshed: bool,
+    discovered: HashSet<[u8; 32]>,
+    remaining: Option<usize>,
+}
+
+struct ActorConfig {
+    max_peers: usize,
+    max_parallel: usize,
+    max_client_connections: usize,
+    retry_delays: [Duration; 4],
+    peer_firewall: Option<PeerFirewall>,
+    legacy_firewall: u64,
+    relay_through: Option<[u8; 32]>,
+    relay_through_candidates: Vec<[u8; 32]>,
+    relay_through_policy: Option<RelayThroughPolicy>,
+    relay_address: Option<std::net::SocketAddr>,
+    local_connection: bool,
+    reusable_socket: bool,
+}
+
+struct SwarmActor {
+    key_pair: KeyPair,
+    dht: HyperDhtHandle,
+    config: ActorConfig,
+    runtime_handle: Arc<RuntimeHandle>,
+    local_port: u16,
+
+    topics: HashMap<[u8; 32], TopicState>,
+    legacy_topics: HashMap<[u8; 32], JoinSpec>,
+    topic_sessions: HashMap<[u8; 32], HashMap<u64, JoinSpec>>,
+    topic_limits: HashMap<[u8; 32], Option<usize>>,
+    discovery_event_tx: mpsc::UnboundedSender<DiscoveryEvent>,
+
+    peers: HashMap<[u8; 32], PeerInfo>,
+    connections: ConnectionSet,
+    queue: Vec<[u8; 32]>,
+
+    conn_tx: mpsc::Sender<SwarmConnection>,
+
+    server_registered: bool,
+    listen_requested: bool,
+    listener_cancel_tx: Option<oneshot::Sender<()>>,
+    listener_task: Option<JoinHandle<()>>,
+
+    active_connects: usize,
+    client_connections: usize,
+    server_connections: usize,
+    stats: SwarmStats,
+    dht_destroyed: bool,
+    suspended: bool,
+    network_generation: u64,
+    next_topic_generation: u64,
+    next_discovery_session_id: u64,
+    next_connection_id: u64,
+    flush_waiters: Vec<oneshot::Sender<Result<(), SwarmError>>>,
+    session_flush_waiters: HashMap<[u8; 32], Vec<(u64, oneshot::Sender<Result<(), SwarmError>>)>>,
+    connection_event_tx: mpsc::UnboundedSender<ConnectionEvent>,
+    server_engine: HyperDhtServerEngine,
+
+    // Route protocol state lives in server_engine. The actor only consumes
+    // materialization/arbitration events and applies swarm admission policy.
+    passive_hp_event_tx: mpsc::UnboundedSender<ServerRouteEvent>,
+}
+
+struct ConnectAttemptResult {
+    public_key: [u8; 32],
+    network_generation: u64,
+    result: Result<(PeerConnection, UdxRuntime), SwarmError>,
+}
+
+enum ConnectionEvent {
+    ServerOpened {
+        public_key: [u8; 32],
+        control: libudx::UdxStreamControl,
+        accepted_tx: oneshot::Sender<Option<(u64, Vec<[u8; 32]>)>>,
+    },
+    Closed {
+        public_key: [u8; 32],
+        connection_id: u64,
+        is_initiator: bool,
+    },
+}
+
+// ── Spawn ────────────────────────────────────────────────────────────────────
+
+/// Create and start a Hyperswarm instance.
+///
+/// The spawned swarm discovers peers by topic and establishes encrypted
+/// UDX connections for each [`SwarmConnection`]. By default, server-side
+/// handshakes advertise the direct or hole-punched path selected by the
+/// DHT/NAT logic. If [`SwarmConfig::relay_through`] is set, the server side
+/// can pair through that blind-relay node, while outgoing connections use the
+/// same relay on randomized NATs or after holepunch-class failures. A known
+/// [`SwarmConfig::relay_address`] is used as a direct hint for the server-side
+/// relay control connection; otherwise the relay is discovered through DHT.
+///
+/// Returns a background task handle, a control handle, and a receiver
+/// that yields each new [`SwarmConnection`].
+pub async fn spawn(
+    config: SwarmConfig,
+) -> Result<(JoinHandle<()>, SwarmHandle, mpsc::Receiver<SwarmConnection>), SwarmError> {
+    let key_pair = select_key_pair(config.key_pair, config.seed);
+    let runtime = UdxRuntime::new()?;
+
+    let (dht_join, dht, server_rx) = hyperdht::spawn(&runtime, config.dht).await?;
+    dht.bootstrapped().await?;
+    let network_change_rx = dht.subscribe_network_changes();
+    let server_engine = HyperDhtServerEngine::new_with_handshake_clear_wait(
+        key_pair.clone(),
+        &dht,
+        &runtime,
+        config.handshake_clear_wait,
+    );
+
+    let local_port = dht.dht().local_port().await?;
+    tracing::info!(
+        target: "peeroxide::_events::swarm::started",
+        port = local_port,
+        "swarm started"
+    );
+
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+    // At most one delivery is needed per live peer. Keep the delivery queue
+    // bounded by the swarm's own peer budget instead of inserting an
+    // unbounded historical FIFO between the actor and the application.
+    let (conn_tx, conn_rx) = mpsc::channel(config.max_peers.max(1));
+    let (discovery_event_tx, discovery_event_rx) = mpsc::unbounded_channel();
+    let (connection_event_tx, connection_event_rx) = mpsc::unbounded_channel();
+    let (passive_hp_event_tx, passive_hp_event_rx) = mpsc::unbounded_channel();
+
+    let handle_dht = dht.clone();
+    let handle_key_pair = key_pair.clone();
+
+    let retry_delays = build_retry_delays(config.backoffs, config.jitter);
+
+    let actor = SwarmActor {
+        key_pair,
+        dht,
+        config: ActorConfig {
+            max_peers: config.max_peers,
+            max_parallel: config.max_parallel,
+            max_client_connections: config.max_client_connections,
+            retry_delays,
+            peer_firewall: config.peer_firewall.clone(),
+            legacy_firewall: config.firewall,
+            relay_through: config.relay_through,
+            relay_through_candidates: config.relay_through_candidates,
+            relay_through_policy: config.relay_through_policy,
+            relay_address: config.relay_address,
+            local_connection: config.local_connection,
+            reusable_socket: config.reusable_socket,
+        },
+        runtime_handle: runtime.handle(),
+        // HyperDHT advertises LAN addresses on dht.io.serverSocket, whose
+        // port is the DHT listen port even while outgoing traffic uses the
+        // separate firewalled client socket.
+        local_port,
+        topics: HashMap::new(),
+        legacy_topics: HashMap::new(),
+        topic_sessions: HashMap::new(),
+        topic_limits: HashMap::new(),
+        discovery_event_tx,
+        peers: HashMap::new(),
+        connections: ConnectionSet::new(),
+        queue: Vec::new(),
+        conn_tx,
+        server_registered: false,
+        listen_requested: false,
+        listener_cancel_tx: None,
+        listener_task: None,
+        active_connects: 0,
+        client_connections: 0,
+        server_connections: 0,
+        stats: SwarmStats::default(),
+        dht_destroyed: false,
+        suspended: false,
+        network_generation: 1,
+        next_topic_generation: 1,
+        next_discovery_session_id: 1,
+        next_connection_id: 1,
+        flush_waiters: Vec::new(),
+        session_flush_waiters: HashMap::new(),
+        connection_event_tx,
+        server_engine,
+        passive_hp_event_tx,
+    };
+
+    // Keep the DHT runtime alive for the swarm's lifetime.
+    // We must await dht_join AFTER actor.run() (which calls dht.destroy()),
+    // so the DhtNode finishes closing its IO sockets before we drop the runtime.
+    let join = tokio::spawn(async move {
+        actor
+            .run(
+                cmd_rx,
+                discovery_event_rx,
+                server_rx,
+                connection_event_rx,
+                passive_hp_event_rx,
+                network_change_rx,
+            )
+            .await;
+        let _ = dht_join.await;
+        drop(runtime);
+    });
+
+    let handle = SwarmHandle {
+        cmd_tx,
+        dht: handle_dht,
+        key_pair: handle_key_pair,
+    };
+    Ok((join, handle, conn_rx))
+}
+
+// ── Actor ────────────────────────────────────────────────────────────────────
+
+impl SwarmActor {
+    async fn run(
+        mut self,
+        mut cmd_rx: mpsc::Receiver<SwarmCommand>,
+        mut discovery_rx: mpsc::UnboundedReceiver<DiscoveryEvent>,
+        mut server_rx: mpsc::UnboundedReceiver<ServerEvent>,
+        mut connection_event_rx: mpsc::UnboundedReceiver<ConnectionEvent>,
+        mut passive_hp_event_rx: mpsc::UnboundedReceiver<ServerRouteEvent>,
+        mut network_change_rx: tokio::sync::broadcast::Receiver<u64>,
+    ) {
+        let (connect_result_tx, mut connect_result_rx) =
+            mpsc::unbounded_channel::<ConnectAttemptResult>();
+        loop {
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    let Some(cmd) = cmd else { break };
+                    if self.handle_command(cmd, &connect_result_tx).await {
+                        break;
+                    }
+                }
+                event = discovery_rx.recv() => {
+                    if let Some(event) = event {
+                        self.handle_discovery_event(event, &connect_result_tx);
+                    }
+                }
+                event = server_rx.recv() => {
+                    if let Some(event) = event {
+                        self.handle_server_event(event).await;
+                    }
+                }
+                result = connect_result_rx.recv() => {
+                    if let Some(result) = result {
+                        self.handle_connect_result(result, &connect_result_tx);
+                    }
+                }
+                event = connection_event_rx.recv() => {
+                    if let Some(event) = event {
+                        self.handle_connection_event(event, &connect_result_tx);
+                    }
+                }
+                event = passive_hp_event_rx.recv() => {
+                    if let Some(event) = event {
+                        self.handle_passive_holepunch_event(event).await;
+                    }
+                }
+                event = network_change_rx.recv() => {
+                    if let Ok(generation) = event {
+                        let _ = self.do_network_changed(generation, &connect_result_tx).await;
+                    }
+                }
+            }
+        }
+
+        // Implicit shutdown (all handles dropped) follows the same cleanup
+        // path as `destroy()`: wait for discovery workers to unannounce, then
+        // stop the persistent public-key listener before destroying the DHT.
+        let _ = self.clear_topics().await;
+        self.stop_listening().await;
+        self.destroy_connections();
+        if !self.dht_destroyed {
+            let _ = self.dht.destroy().await;
+            self.dht_destroyed = true;
+        }
+    }
+
+    /// Returns `true` when the actor should shut down.
+    async fn handle_command(
+        &mut self,
+        cmd: SwarmCommand,
+        connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
+    ) -> bool {
+        match cmd {
+            SwarmCommand::Join {
+                topic,
+                server,
+                client,
+                limit,
+                reply_tx,
+            } => {
+                let result = self.do_join(topic, server, client, limit).await;
+                let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::JoinSession {
+                topic,
+                server,
+                client,
+                limit,
+                reply_tx,
+            } => {
+                let result = self.do_join_session(topic, server, client, limit).await;
+                let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::CloseSession {
+                topic,
+                id,
+                reply_tx,
+            } => {
+                let result = self.do_close_session(topic, id).await;
+                if let Some(reply_tx) = reply_tx {
+                    let _ = reply_tx.send(result);
+                }
+                false
+            }
+            SwarmCommand::RefreshSession {
+                topic,
+                id,
+                server,
+                client,
+                limit,
+                reply_tx,
+            } => {
+                let result = self
+                    .do_refresh_session(topic, id, server, client, limit)
+                    .await;
+                let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::FlushSession {
+                topic,
+                id,
+                reply_tx,
+            } => {
+                if !self
+                    .topic_sessions
+                    .get(&topic)
+                    .is_some_and(|sessions| sessions.contains_key(&id))
+                {
+                    let _ = reply_tx.send(Err(SwarmError::DiscoverySessionClosed));
+                } else if self.topics.get(&topic).is_some_and(|state| state.refreshed) {
+                    let _ = reply_tx.send(Ok(()));
+                } else {
+                    self.session_flush_waiters
+                        .entry(topic)
+                        .or_default()
+                        .push((id, reply_tx));
+                }
+                false
+            }
+            SwarmCommand::Leave { topic, reply_tx } => {
+                let result = self.do_leave(topic).await;
+                let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::Status { topic, reply_tx } => {
+                let _ = reply_tx.send(self.topic_status(topic));
+                false
+            }
+            SwarmCommand::Topics { reply_tx } => {
+                let mut keys: HashSet<[u8; 32]> = self.topics.keys().copied().collect();
+                keys.extend(self.legacy_topics.keys().copied());
+                keys.extend(self.topic_sessions.keys().copied());
+                let mut topics: Vec<_> = keys
+                    .into_iter()
+                    .filter_map(|topic| self.topic_status(topic))
+                    .collect();
+                topics.sort_by_key(|status| status.topic);
+                let _ = reply_tx.send(topics);
+                false
+            }
+            SwarmCommand::Stats { reply_tx } => {
+                let _ = reply_tx.send(self.stats);
+                false
+            }
+            SwarmCommand::Suspend { reply_tx } => {
+                let result = self.do_suspend().await;
+                let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::Resume { reply_tx } => {
+                let result = self.do_resume(connect_result_tx).await;
+                let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::NetworkChanged {
+                generation,
+                reply_tx,
+            } => {
+                let result = self.do_network_changed(generation, connect_result_tx).await;
+                let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::Listen { reply_tx } => {
+                self.listen_requested = true;
+                let result = if self.suspended {
+                    Ok(())
+                } else {
+                    self.ensure_listening().await
+                };
+                let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::JoinPeer {
+                public_key,
+                reply_tx,
+            } => {
+                let result = self.do_join_peer(public_key, connect_result_tx);
+                let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::LeavePeer {
+                public_key,
+                reply_tx,
+            } => {
+                self.do_leave_peer(public_key);
+                let _ = reply_tx.send(Ok(()));
+                false
+            }
+            SwarmCommand::Clear { reply_tx } => {
+                let result = self.clear_topics().await;
+                let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::Flush { reply_tx } => {
+                if self.is_flushed() {
+                    let _ = reply_tx.send(Ok(()));
+                } else {
+                    self.flush_waiters.push(reply_tx);
+                }
+                false
+            }
+            SwarmCommand::Destroy { force, reply_tx } => {
+                // A pending flush belongs to this actor just like every other
+                // command reply.  Do not make callers infer destruction from
+                // the oneshot sender disappearing after the actor exits.
+                for waiter in self.flush_waiters.drain(..) {
+                    let _ = waiter.send(Err(SwarmError::Destroyed));
+                }
+                let cleanup = self.clear_topics_for_destroy(!force).await;
+                self.stop_listening().await;
+                self.destroy_inflight_holepunches();
+                self.destroy_connections();
+                let destroy = self
+                    .dht
+                    .destroy_force(force)
+                    .await
+                    .map_err(SwarmError::from);
+                self.dht_destroyed = true;
+                let result = cleanup.and(destroy);
+                let _ = reply_tx.send(result);
+                true
+            }
+        }
+    }
+
+    fn topic_status(&self, topic: [u8; 32]) -> Option<TopicStatus> {
+        if let Some(state) = self.topics.get(&topic) {
+            return Some(TopicStatus {
+                topic,
+                server: state.is_server,
+                client: state.is_client,
+                limit: state.limit,
+                refreshed: state.refreshed,
+            });
+        }
+        self.aggregate_topic_sources(&topic)
+            .map(|spec| TopicStatus {
+                topic,
+                server: spec.server,
+                client: spec.client,
+                limit: spec.limit,
+                refreshed: false,
+            })
+    }
+
+    async fn ensure_listening(&mut self) -> Result<(), SwarmError> {
+        if self.suspended {
+            return Ok(());
+        }
+        if self.listener_task.is_some() {
+            return Ok(());
+        }
+
+        // `listen()` should not return before the initial public-key route can
+        // actually be committed. An empty pre-bootstrap query would otherwise
+        // make an immediate JavaScript `joinPeer(publicKey)` miss this server.
+        self.dht.bootstrapped().await?;
+
+        let target = hash(&self.key_pair.public_key);
+        if !self.server_registered {
+            self.dht.try_register_server(&target)?;
+            self.server_registered = true;
+        }
+
+        if let Err(err) = self.dht.announce_self(&self.key_pair).await {
+            self.dht.unregister_server(&target);
+            self.server_registered = false;
+            return Err(err.into());
+        }
+
+        let dht = self.dht.clone();
+        let key_pair = self.key_pair.clone();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        self.listener_cancel_tx = Some(cancel_tx);
+        self.listener_task = Some(tokio::spawn(async move {
+            let mut healthy_rounds = 0usize;
+            loop {
+                let relays = dht.current_relays();
+                let live_check = count_live_relays(&dht);
+                tokio::pin!(live_check);
+                let active = tokio::select! {
+                    _ = &mut cancel_rx => break,
+                    active = &mut live_check => active,
+                };
+
+                // Node HyperDHT pings every active forwarding relay every
+                // three seconds, refreshing immediately if any of the first
+                // three expected relays disappears. Even a healthy set gets a
+                // full refresh after 100 rounds (~5 minutes).
+                healthy_rounds = healthy_rounds.saturating_add(1);
+                let refresh =
+                    announcer_needs_refresh(active, relays.len()) || healthy_rounds >= 100;
+                if refresh {
+                    let announce = dht.announce_self(&key_pair);
+                    tokio::pin!(announce);
+                    tokio::select! {
+                        _ = &mut cancel_rx => break,
+                        _ = &mut announce => {}
+                    }
+                    healthy_rounds = 0;
+                    continue;
+                }
+
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    _ = &mut cancel_rx => break,
+                }
+            }
+            let _ = dht.unannounce(target, &key_pair).await;
+        }));
+        Ok(())
+    }
+
+    async fn stop_listening(&mut self) {
+        if let Some(cancel) = self.listener_cancel_tx.take() {
+            let _ = cancel.send(());
+        }
+        if let Some(task) = self.listener_task.take() {
+            let _ = task.await;
+        }
+        if self.server_registered {
+            let target = hash(&self.key_pair.public_key);
+            self.dht.unregister_server(&target);
+            self.server_registered = false;
+        }
+    }
+
+    async fn do_suspend(&mut self) -> Result<(), SwarmError> {
+        if self.suspended {
+            self.dht.clear_reusable_routes();
+            return Ok(());
+        }
+        self.suspended = true;
+        self.network_generation = self.network_generation.wrapping_add(1).max(1);
+
+        let topics: Vec<_> = self.topics.keys().copied().collect();
+        for topic in topics {
+            self.stop_topic(topic, true).await?;
+        }
+        self.stop_listening().await;
+        self.destroy_inflight_holepunches();
+        self.dht.clear_reusable_routes();
+
+        let old_client_connections = self.client_connections;
+        let old_server_connections = self.server_connections;
+        self.destroy_connections();
+        self.connections = ConnectionSet::new();
+        self.client_connections = 0;
+        self.server_connections = 0;
+        self.active_connects = 0;
+        self.stats.connects.client.closed = self
+            .stats
+            .connects
+            .client
+            .closed
+            .saturating_add(old_client_connections as u64);
+        self.stats.connects.server.closed = self
+            .stats
+            .connects
+            .server
+            .closed
+            .saturating_add(old_server_connections as u64);
+
+        self.queue.clear();
+        for info in self.peers.values_mut() {
+            info.connecting = false;
+            info.queued = false;
+            info.set_waiting(false);
+        }
+        self.dht.suspend().await?;
+        self.check_flush_waiters();
+        Ok(())
+    }
+
+    async fn do_resume(
+        &mut self,
+        connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
+    ) -> Result<(), SwarmError> {
+        if !self.suspended {
+            return Ok(());
+        }
+        self.dht.resume().await?;
+        self.suspended = false;
+
+        if self.listen_requested {
+            self.ensure_listening().await?;
+        }
+        let mut topic_keys: HashSet<[u8; 32]> = self.legacy_topics.keys().copied().collect();
+        topic_keys.extend(self.topic_sessions.keys().copied());
+        for topic in topic_keys {
+            self.apply_topic_sources(topic).await?;
+        }
+
+        for (pk, info) in self.peers.iter_mut() {
+            let wanted = info.explicit
+                || info
+                    .topics
+                    .iter()
+                    .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
+            if wanted && !info.banned && info.update_priority() {
+                info.queued = true;
+                if !self.queue.contains(pk) {
+                    self.queue.push(*pk);
+                }
+            }
+        }
+        self.attempt_connections(connect_result_tx);
+        Ok(())
+    }
+
+    async fn do_network_changed(
+        &mut self,
+        generation: u64,
+        connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
+    ) -> Result<(), SwarmError> {
+        if self.suspended {
+            self.network_generation = self.network_generation.max(generation);
+            return Ok(());
+        }
+        if generation <= self.network_generation {
+            return Ok(());
+        }
+
+        // A network-change notification is a refresh, not a full suspend.
+        // Existing encrypted connections remain alive while network-dependent
+        // dial/cache state is invalidated and discovery gets a fresh pass.
+        self.network_generation = generation;
+        self.dht.clear_reusable_routes();
+        self.destroy_inflight_holepunches();
+
+        let topics: Vec<[u8; 32]> = self.topics.keys().copied().collect();
+        for topic in topics {
+            self.stop_topic(topic, false).await?;
+            self.apply_topic_sources(topic).await?;
+        }
+
+        for (pk, info) in self.peers.iter_mut() {
+            if self.connections.has(pk) || info.connecting || info.banned {
+                continue;
+            }
+            let wanted = info.explicit
+                || info
+                    .topics
+                    .iter()
+                    .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
+            if wanted && info.update_priority() {
+                info.queued = true;
+                if !self.queue.contains(pk) {
+                    self.queue.push(*pk);
+                }
+            }
+        }
+        self.attempt_connections(connect_result_tx);
+        Ok(())
+    }
+
+    async fn do_join(
+        &mut self,
+        topic: [u8; 32],
+        server: bool,
+        client: bool,
+        limit: Option<usize>,
+    ) -> Result<(), SwarmError> {
+        if !server && !client {
+            return Err(SwarmError::InvalidJoinOptions);
+        }
+        let incoming = JoinSpec {
+            server,
+            client,
+            limit,
+        };
+        self.legacy_topics
+            .entry(topic)
+            .and_modify(|current| {
+                current.server |= incoming.server;
+                current.client |= incoming.client;
+                current.limit = incoming.limit;
+            })
+            .or_insert(incoming);
+        self.topic_limits.insert(topic, limit);
+        self.apply_topic_sources(topic).await
+    }
+
+    async fn do_join_session(
+        &mut self,
+        topic: [u8; 32],
+        server: bool,
+        client: bool,
+        limit: Option<usize>,
+    ) -> Result<u64, SwarmError> {
+        if !server && !client {
+            return Err(SwarmError::InvalidJoinOptions);
+        }
+        let id = self.next_discovery_session_id;
+        self.next_discovery_session_id = self.next_discovery_session_id.wrapping_add(1).max(1);
+        self.topic_sessions.entry(topic).or_default().insert(
+            id,
+            JoinSpec {
+                server,
+                client,
+                limit,
+            },
+        );
+        self.topic_limits.insert(topic, limit);
+        if let Err(err) = self.apply_topic_sources(topic).await {
+            if let Some(sessions) = self.topic_sessions.get_mut(&topic) {
+                sessions.remove(&id);
+                if sessions.is_empty() {
+                    self.topic_sessions.remove(&topic);
+                }
+            }
+            if !self.legacy_topics.contains_key(&topic) && !self.topic_sessions.contains_key(&topic)
+            {
+                self.topic_limits.remove(&topic);
+            }
+            return Err(err);
+        }
+        Ok(id)
+    }
+
+    async fn do_close_session(&mut self, topic: [u8; 32], id: u64) -> Result<(), SwarmError> {
+        if let Some(sessions) = self.topic_sessions.get_mut(&topic) {
+            sessions.remove(&id);
+            if sessions.is_empty() {
+                self.topic_sessions.remove(&topic);
+            }
+        }
+        if let Some(waiters) = self.session_flush_waiters.get_mut(&topic) {
+            let mut index = 0;
+            while index < waiters.len() {
+                if waiters[index].0 == id {
+                    let (_, waiter) = waiters.swap_remove(index);
+                    let _ = waiter.send(Err(SwarmError::DiscoverySessionClosed));
+                } else {
+                    index += 1;
+                }
+            }
+            if waiters.is_empty() {
+                self.session_flush_waiters.remove(&topic);
+            }
+        }
+        let result = self.apply_topic_sources(topic).await;
+        if !self.legacy_topics.contains_key(&topic) && !self.topic_sessions.contains_key(&topic) {
+            self.topic_limits.remove(&topic);
+        }
+        result
+    }
+
+    async fn do_refresh_session(
+        &mut self,
+        topic: [u8; 32],
+        id: u64,
+        server: bool,
+        client: bool,
+        limit: Option<usize>,
+    ) -> Result<(), SwarmError> {
+        if !server && !client {
+            return Err(SwarmError::InvalidJoinOptions);
+        }
+        let Some(session) = self
+            .topic_sessions
+            .get_mut(&topic)
+            .and_then(|sessions| sessions.get_mut(&id))
+        else {
+            return Err(SwarmError::DiscoverySessionClosed);
+        };
+        *session = JoinSpec {
+            server,
+            client,
+            limit,
+        };
+        self.topic_limits.insert(topic, limit);
+        self.restart_topic(topic).await
+    }
+
+    fn aggregate_topic_sources(&self, topic: &[u8; 32]) -> Option<JoinSpec> {
+        let legacy = self.legacy_topics.get(topic).copied();
+        let mut aggregate = self
+            .topic_sessions
+            .get(topic)
+            .into_iter()
+            .flat_map(|sessions| sessions.values().copied())
+            .fold(legacy, |aggregate, session| {
+                Some(match aggregate {
+                    Some(current) => current.merge(session),
+                    None => session,
+                })
+            });
+        if let (Some(spec), Some(limit)) = (aggregate.as_mut(), self.topic_limits.get(topic)) {
+            spec.limit = *limit;
+        }
+        aggregate
+    }
+
+    async fn apply_topic_sources(&mut self, topic: [u8; 32]) -> Result<(), SwarmError> {
+        let Some(desired) = self.aggregate_topic_sources(&topic) else {
+            return self.stop_topic(topic, true).await;
+        };
+        if self.suspended {
+            return Ok(());
+        }
+        if desired.server {
+            self.ensure_listening().await?;
+        }
+
+        let mut first_announce_done = false;
+        if let Some(existing) = self.topics.get(&topic) {
+            first_announce_done = existing.first_announce_done || existing.is_server;
+            if desired.server == existing.is_server
+                && desired.client == existing.is_client
+                && desired.limit == existing.limit
+            {
+                return Ok(());
+            }
+        }
+
+        if let Some(mut old) = self.topics.remove(&topic) {
+            let unannounce = old.is_server && !desired.server;
+            if let Some(cancel) = old.cancel_tx.take() {
+                let _ = cancel.send(unannounce);
+            }
+            let _ = old.task.await;
+        }
+
+        let generation = self.next_topic_generation;
+        self.next_topic_generation = self.next_topic_generation.wrapping_add(1).max(1);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let task = tokio::spawn(run_discovery(
+            PeerDiscoveryConfig {
+                topic,
+                generation,
+                is_server: desired.server,
+                is_client: desired.client,
+                first_announce: desired.server && !first_announce_done,
+            },
+            self.dht.clone(),
+            self.key_pair.clone(),
+            self.discovery_event_tx.clone(),
+            cancel_rx,
+        ));
+
+        self.topics.insert(
+            topic,
+            TopicState {
+                is_server: desired.server,
+                is_client: desired.client,
+                limit: desired.limit,
+                generation,
+                first_announce_done: first_announce_done || desired.server,
+                cancel_tx: Some(cancel_tx),
+                task,
+                refreshed: false,
+                discovered: HashSet::new(),
+                remaining: desired.limit,
+            },
+        );
+        Ok(())
+    }
+
+    async fn restart_topic(&mut self, topic: [u8; 32]) -> Result<(), SwarmError> {
+        let Some(desired) = self.aggregate_topic_sources(&topic) else {
+            return self.stop_topic(topic, true).await;
+        };
+        if self.suspended {
+            return Ok(());
+        }
+        if desired.server {
+            self.ensure_listening().await?;
+        }
+
+        let first_announce_done = self
+            .topics
+            .get(&topic)
+            .is_some_and(|existing| existing.first_announce_done || existing.is_server);
+        if let Some(mut old) = self.topics.remove(&topic) {
+            let unannounce = old.is_server && !desired.server;
+            if let Some(cancel) = old.cancel_tx.take() {
+                let _ = cancel.send(unannounce);
+            }
+            let _ = old.task.await;
+        }
+
+        let generation = self.next_topic_generation;
+        self.next_topic_generation = self.next_topic_generation.wrapping_add(1).max(1);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let task = tokio::spawn(run_discovery(
+            PeerDiscoveryConfig {
+                topic,
+                generation,
+                is_server: desired.server,
+                is_client: desired.client,
+                first_announce: desired.server && !first_announce_done,
+            },
+            self.dht.clone(),
+            self.key_pair.clone(),
+            self.discovery_event_tx.clone(),
+            cancel_rx,
+        ));
+        self.topics.insert(
+            topic,
+            TopicState {
+                is_server: desired.server,
+                is_client: desired.client,
+                limit: desired.limit,
+                generation,
+                first_announce_done: first_announce_done || desired.server,
+                cancel_tx: Some(cancel_tx),
+                task,
+                refreshed: false,
+                discovered: HashSet::new(),
+                remaining: desired.limit,
+            },
+        );
+        Ok(())
+    }
+
+    async fn do_leave(&mut self, topic: [u8; 32]) -> Result<(), SwarmError> {
+        self.legacy_topics.remove(&topic);
+        self.topic_sessions.remove(&topic);
+        self.topic_limits.remove(&topic);
+        self.stop_topic(topic, true).await
+    }
+
+    async fn stop_topic(&mut self, topic: [u8; 32], unannounce: bool) -> Result<(), SwarmError> {
+        if let Some(mut state) = self.topics.remove(&topic) {
+            if let Some(cancel) = state.cancel_tx.take() {
+                let _ = cancel.send(unannounce);
+            }
+            let _ = state.task.await;
+            // Hyperswarm keeps PeerInfo.topics as historical metadata. A
+            // left topic remains in that list, while retry/queue decisions
+            // consult the currently active discovery map.
+            let topics = &self.topics;
+            let peers = &self.peers;
+            self.queue.retain(|pk| {
+                peers.get(pk).is_some_and(|info| {
+                    info.explicit
+                        || info
+                            .topics
+                            .iter()
+                            .any(|t| topics.get(t).is_some_and(|state| state.is_client))
+                })
+            });
+            for info in self.peers.values_mut() {
+                if !self.queue.contains(&info.public_key) {
+                    info.queued = false;
+                }
+            }
+        }
+        self.gc_peers();
+        Ok(())
+    }
+
+    async fn clear_topics(&mut self) -> Result<(), SwarmError> {
+        self.clear_topics_for_destroy(true).await
+    }
+
+    async fn clear_topics_for_destroy(&mut self, unannounce: bool) -> Result<(), SwarmError> {
+        let topics: Vec<_> = self.topics.keys().copied().collect();
+        for topic in topics {
+            self.legacy_topics.remove(&topic);
+            self.topic_sessions.remove(&topic);
+            self.topic_limits.remove(&topic);
+            self.stop_topic(topic, unannounce).await?;
+        }
+        Ok(())
+    }
+
+    fn do_join_peer(
+        &mut self,
+        public_key: [u8; 32],
+        connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
+    ) -> Result<(), SwarmError> {
+        if public_key == self.key_pair.public_key {
+            return Ok(());
+        }
+        let info = self
+            .peers
+            .entry(public_key)
+            .or_insert_with(|| PeerInfo::new(public_key, Vec::new()));
+        info.explicit = true;
+        info.reconnecting = true;
+        if !self.connections.has(&public_key) && !info.connecting && !info.is_waiting() {
+            if info.update_priority() {
+                info.queued = true;
+                if !self.queue.contains(&public_key) {
+                    self.queue.push(public_key);
+                }
+            }
+        }
+        self.attempt_connections(connect_result_tx);
+        Ok(())
+    }
+
+    fn do_leave_peer(&mut self, public_key: [u8; 32]) {
+        if let Some(info) = self.peers.get_mut(&public_key) {
+            info.explicit = false;
+            let has_active_client_topic = info
+                .topics
+                .iter()
+                .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
+            if !has_active_client_topic && info.queued {
+                self.queue.retain(|pk| *pk != public_key);
+                info.queued = false;
+            }
+        }
+        self.gc_peers();
+    }
+
+    fn handle_discovery_event(
+        &mut self,
+        event: DiscoveryEvent,
+        connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
+    ) {
+        match event {
+            DiscoveryEvent::RefreshStarted { topic, generation } => {
+                let Some(state) = self.topics.get_mut(&topic) else {
+                    return;
+                };
+                if state.generation != generation || !state.is_client {
+                    return;
+                }
+
+                if let Some(limit) = state.limit {
+                    let connected = state
+                        .discovered
+                        .iter()
+                        .filter(|pk| self.connections.has(pk))
+                        .count();
+                    state.remaining = discovery_limit_remaining(Some(limit), connected);
+                } else {
+                    state.remaining = discovery_limit_remaining(None, 0);
+                }
+                state.discovered.clear();
+            }
+            DiscoveryEvent::PeerFound {
+                public_key,
+                relay_addresses,
+                topic,
+                generation,
+            } => {
+                let Some(topic_state) = self.topics.get_mut(&topic) else {
+                    return;
+                };
+                if topic_state.generation != generation || !topic_state.is_client {
+                    return;
+                }
+                if public_key == self.key_pair.public_key {
+                    return;
+                }
+
+                // PeerDiscovery's finite limit counts only newly discovered
+                // peers, while connections rediscovered from the previous
+                // refresh consume the budget up front. Keep the same small
+                // discovery cache as Hyperswarm so a finite limit does not get
+                // spent on peers that are already connected.
+                if topic_state.discovered.len() < 64 {
+                    topic_state.discovered.insert(public_key);
+                }
+                let already_connected = self.connections.has(&public_key);
+                if !consume_discovery_limit(&mut topic_state.remaining, already_connected) {
+                    return;
+                }
+
+                let info = self
+                    .peers
+                    .entry(public_key)
+                    .or_insert_with(|| PeerInfo::new(public_key, relay_addresses.clone()));
+
+                apply_discovery_peer_update(info, relay_addresses, topic);
+
+                // Hyperswarm records topic membership even for an already-open
+                // connection, but does not enqueue a duplicate connection.
+                if already_connected {
+                    return;
+                }
+
+                if info.priority < Priority::Normal || !info.client {
+                    info.reset();
+                }
+                if !info.connecting && !info.is_waiting() && info.update_priority() {
+                    info.queued = true;
+                    if !self.queue.contains(&public_key) {
+                        self.queue.push(public_key);
+                    }
+                }
+            }
+            DiscoveryEvent::RefreshComplete { topic, generation } => {
+                if let Some(state) = self.topics.get_mut(&topic) {
+                    if state.generation != generation {
+                        return;
+                    }
+                    state.refreshed = true;
+                } else {
+                    return;
+                }
+                if let Some(waiters) = self.session_flush_waiters.remove(&topic) {
+                    for (id, waiter) in waiters {
+                        let still_open = self
+                            .topic_sessions
+                            .get(&topic)
+                            .is_some_and(|sessions| sessions.contains_key(&id));
+                        let _ = waiter.send(if still_open {
+                            Ok(())
+                        } else {
+                            Err(SwarmError::DiscoverySessionClosed)
+                        });
+                    }
+                }
+                self.attempt_connections(connect_result_tx);
+                self.check_flush_waiters();
+            }
+            DiscoveryEvent::RetryReady { public_key } => {
+                let Some(info) = self.peers.get_mut(&public_key) else {
+                    return;
+                };
+                info.set_waiting(false);
+                if self.connections.has(&public_key) || info.connecting {
+                    return;
+                }
+                let wanted = info.explicit
+                    || info
+                        .topics
+                        .iter()
+                        .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
+                if !wanted {
+                    self.gc_peers();
+                    return;
+                }
+                if info.update_priority() {
+                    info.queued = true;
+                    if !self.queue.contains(&public_key) {
+                        self.queue.push(public_key);
+                    }
+                }
+                self.attempt_connections(connect_result_tx);
+                self.check_flush_waiters();
+            }
+        }
+    }
+
+    fn destroy_inflight_holepunches(&mut self) {
+        self.server_engine.clear_passive_holepunches();
+    }
+
+    fn destroy_connections(&mut self) {
+        for control in self.connections.controls() {
+            control.destroy();
+        }
+    }
+
+    fn gc_peers(&mut self) {
+        let connections = &self.connections;
+        self.peers
+            .retain(|pk, info| connections.has(pk) || !info.should_gc());
+    }
+
+    fn reserve_connection_slot(
+        &mut self,
+        public_key: [u8; 32],
+        is_initiator: bool,
+        opened: bool,
+        control: Option<libudx::UdxStreamControl>,
+    ) -> Option<u64> {
+        let mut replaced_open_client = false;
+        if let Some((existing_is_initiator, existing_opened, existing_control)) =
+            self.connections.get(&public_key).map(|existing| {
+                (
+                    existing.is_initiator,
+                    existing.opened,
+                    existing.control.clone(),
+                )
+            })
+        {
+            let existing_is_outdated = existing_control.as_ref().is_some_and(|control| {
+                control.raw_bytes_read() > 0 && control.raw_bytes_written() > 0
+            });
+            if !should_replace_duplicate(
+                &self.key_pair.public_key,
+                &public_key,
+                existing_is_initiator,
+                existing_is_outdated,
+                is_initiator,
+            ) {
+                return None;
+            }
+
+            if existing_opened {
+                if existing_is_initiator {
+                    self.client_connections = self.client_connections.saturating_sub(1);
+                    self.stats.connects.client.closed =
+                        self.stats.connects.client.closed.saturating_add(1);
+                    if let Some(info) = self.peers.get_mut(&public_key) {
+                        info.disconnected();
+                        replaced_open_client = true;
+                    }
+                } else {
+                    self.server_connections = self.server_connections.saturating_sub(1);
+                    self.stats.connects.server.closed =
+                        self.stats.connects.server.closed.saturating_add(1);
+                }
+                // Replacing an open duplicate is a logical close. The old
+                // transport's later close event is identity-stale and will be
+                // ignored, so account for the close here exactly once.
+                self.stats.updates = self.stats.updates.saturating_add(1);
+            }
+            if let Some(control) = existing_control {
+                control.destroy();
+            }
+            self.connections.remove(&public_key);
+        }
+
+        // In Hyperswarm, replacing an opened outgoing stream runs that
+        // stream's ordinary close handler. Preserve its retry bookkeeping so
+        // a short-lived incoming winner cannot strand the peer until the next
+        // discovery refresh.
+        if replaced_open_client {
+            self.schedule_retry(public_key);
+        }
+
+        let connection_id = self.next_connection_id;
+        self.next_connection_id = self.next_connection_id.wrapping_add(1).max(1);
+        self.connections.add(
+            public_key,
+            ConnectionInfo {
+                is_initiator,
+                id: connection_id,
+                opened,
+                control,
+            },
+        );
+        Some(connection_id)
+    }
+
+    fn can_accept_server_connection(&self, _public_key: &[u8; 32]) -> bool {
+        // Hyperswarm exposes maxServerConnections but does not consult it.
+        true
+    }
+
+    fn explicit_peer_count(&self) -> usize {
+        self.peers.values().filter(|info| info.explicit).count()
+    }
+
+    fn within_max_peers(&self) -> bool {
+        let explicit = self.explicit_peer_count();
+        let factor: usize = match explicit {
+            0 => 1,
+            1 => 2,
+            2..=3 => 3,
+            _ => 4,
+        };
+        // Hyperswarm's `_allConnections` contains pending dials as soon as
+        // `_connect()` creates them, so pending client attempts consume the
+        // maxPeers budget too.
+        factor.saturating_mul(self.connections.len() + self.active_connects) < self.config.max_peers
+    }
+
+    fn can_start_normal_connect(&self) -> bool {
+        self.active_connects < self.config.max_parallel
+            && self.within_max_peers()
+            // Node increments `_clientConnections` when a dial starts, before
+            // its `open` event, so active dials count against this cap.
+            && self.client_connections + self.active_connects < self.config.max_client_connections
+    }
+
+    fn attempt_connections(
+        &mut self,
+        connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
+    ) {
+        if self.suspended {
+            return;
+        }
+        loop {
+            if self.active_connects >= self.config.max_parallel || self.queue.is_empty() {
+                break;
+            }
+
+            self.queue.sort_by(|a, b| {
+                let ia = self.peers.get(a);
+                let ib = self.peers.get(b);
+                let explicit_cmp = ib
+                    .map_or(false, |i| i.explicit)
+                    .cmp(&ia.map_or(false, |i| i.explicit));
+                if explicit_cmp != std::cmp::Ordering::Equal {
+                    return explicit_cmp;
+                }
+                let pa = ia.map_or(Priority::VeryLow, |i| i.priority);
+                let pb = ib.map_or(Priority::VeryLow, |i| i.priority);
+                pb.cmp(&pa)
+            });
+
+            let candidate = self.queue.iter().position(|pk| {
+                self.peers.get(pk).is_some_and(|info| {
+                    if info.explicit {
+                        true
+                    } else {
+                        self.can_start_normal_connect()
+                    }
+                })
+            });
+            let Some(index) = candidate else { break };
+            let pk = self.queue.remove(index);
+
+            if self.connections.has(&pk) {
+                if let Some(info) = self.peers.get_mut(&pk) {
+                    info.queued = false;
+                }
+                continue;
+            }
+
+            if let Some(firewall) = &self.config.peer_firewall {
+                if firewall(&pk, None) {
+                    if let Some(info) = self.peers.get_mut(&pk) {
+                        info.queued = false;
+                        if !info.banned {
+                            info.banned = true;
+                            self.stats.banned_peers = self.stats.banned_peers.saturating_add(1);
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            let (relay_addrs, force_relaying) = if let Some(info) = self.peers.get_mut(&pk) {
+                info.queued = false;
+                info.connecting = true;
+                (info.relay_addresses.clone(), info.force_relaying)
+            } else {
+                continue;
+            };
+
+            self.active_connects += 1;
+            self.stats.connects.client.attempted =
+                self.stats.connects.client.attempted.saturating_add(1);
+            self.stats.updates = self.stats.updates.saturating_add(1);
+            let dht = self.dht.clone();
+            let key_pair = self.key_pair.clone();
+            let result_tx = connect_result_tx.clone();
+            let rh = self.runtime_handle.clone();
+            let mut connect_opts = peeroxide_dht::hyperdht::ConnectOpts::default();
+            connect_opts.local_connection = self.config.local_connection;
+            connect_opts.reusable_socket = self.config.reusable_socket;
+            let configured_relay = self.config.relay_through;
+            let configured_relay_candidates = self.config.relay_through_candidates.clone();
+            let configured_relay_policy = self.config.relay_through_policy.clone();
+            let network_generation = self.network_generation;
+
+            tokio::spawn(async move {
+                let conn_runtime = UdxRuntime::shared(rh);
+                let firewall = dht.firewalled().await.unwrap_or(FIREWALL_UNKNOWN);
+                connect_opts.relay_through = select_relay_from_parts(
+                    configured_relay,
+                    &configured_relay_candidates,
+                    configured_relay_policy.as_ref(),
+                    force_relaying,
+                    firewall,
+                    &dht,
+                );
+                tracing::debug!(pk = %short_hex(&pk), "connecting to peer");
+                match dht
+                    .connect_with_options(&key_pair, pk, &relay_addrs, &conn_runtime, connect_opts)
+                    .await
+                {
+                    Ok(conn) => {
+                        let _ = result_tx.send(ConnectAttemptResult {
+                            public_key: pk,
+                            network_generation,
+                            result: Ok((conn, conn_runtime)),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = result_tx.send(ConnectAttemptResult {
+                            public_key: pk,
+                            network_generation,
+                            result: Err(SwarmError::Dht(e)),
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn handle_connect_result(
+        &mut self,
+        result: ConnectAttemptResult,
+        connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
+    ) {
+        if result.network_generation != self.network_generation || self.suspended {
+            if let Ok((conn, _runtime)) = result.result {
+                conn.transport_control().destroy();
+            }
+            return;
+        }
+        self.active_connects = self.active_connects.saturating_sub(1);
+
+        if let Some(info) = self.peers.get_mut(&result.public_key) {
+            info.connecting = false;
+        }
+
+        match result.result {
+            Ok((mut conn, runtime)) => {
+                let pk = result.public_key;
+
+                // Hyperswarm's deterministic tie-break prefers the connection
+                // whose initiator is the lexicographically larger public key.
+                let control = conn.transport_control();
+                let Some(connection_id) =
+                    self.reserve_connection_slot(pk, true, true, Some(control))
+                else {
+                    tracing::debug!(pk = %short_hex(&pk), "dedup: keeping existing");
+                    conn.transport_control().destroy();
+                    self.attempt_connections(connect_result_tx);
+                    self.check_flush_waiters();
+                    return;
+                };
+                self.client_connections += 1;
+                self.stats.connects.client.opened =
+                    self.stats.connects.client.opened.saturating_add(1);
+                self.stats.updates = self.stats.updates.saturating_add(1);
+
+                let topics = if let Some(info) = self.peers.get_mut(&pk) {
+                    info.client = true;
+                    info.connected();
+                    info.topics.clone()
+                } else {
+                    vec![]
+                };
+
+                self.watch_connection_close(&mut conn, pk, connection_id, true);
+                let delivery_control = conn.transport_control();
+                let swarm_conn = SwarmConnection {
+                    peer: conn,
+                    is_initiator: true,
+                    topics,
+                    _runtime: runtime,
+                };
+                if self.conn_tx.try_send(swarm_conn).is_err() {
+                    delivery_control.destroy();
+                    tracing::warn!("connection channel unavailable; dropping connection");
+                }
+            }
+            Err(e) => {
+                self.stats.connects.client.closed =
+                    self.stats.connects.client.closed.saturating_add(1);
+                self.stats.updates = self.stats.updates.saturating_add(1);
+                tracing::debug!(pk = %short_hex(&result.public_key), err = %e, "connect failed");
+                let force_relaying = has_relay_config(&self.config) && should_force_relaying(&e);
+                if let Some(info) = self.peers.get_mut(&result.public_key) {
+                    if force_relaying {
+                        info.force_relaying = true;
+                        // Hyperswarm resets attempts before the close path so
+                        // the forced-relay retry starts from the fast tiers.
+                        info.attempts = 0;
+                    }
+                    info.disconnected();
+                }
+                self.schedule_retry(result.public_key);
+            }
+        }
+
+        self.attempt_connections(connect_result_tx);
+        self.check_flush_waiters();
+    }
+
+    fn watch_connection_close(
+        &self,
+        conn: &mut PeerConnection,
+        public_key: [u8; 32],
+        connection_id: u64,
+        is_initiator: bool,
+    ) {
+        let Some(close_rx) = conn.take_close_signal() else {
+            return;
+        };
+        let event_tx = self.connection_event_tx.clone();
+        tokio::spawn(async move {
+            let _ = close_rx.await;
+            let _ = event_tx.send(ConnectionEvent::Closed {
+                public_key,
+                connection_id,
+                is_initiator,
+            });
+        });
+    }
+
+    fn handle_connection_event(
+        &mut self,
+        event: ConnectionEvent,
+        connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
+    ) {
+        match event {
+            ConnectionEvent::ServerOpened {
+                public_key,
+                control,
+                accepted_tx,
+            } => {
+                if !self.can_accept_server_connection(&public_key) {
+                    control.destroy();
+                    let _ = accepted_tx.send(None);
+                    return;
+                }
+                // The candidate transport is fully materialized at this point.
+                // Only now arbitrate duplicates and, if it wins, replace the
+                // active connection. This avoids destroying a healthy stream
+                // because a preferred candidate later fails during UDX,
+                // relay, or SecretStream establishment.
+                let cleanup_control = control.clone();
+                let Some(connection_id) =
+                    self.reserve_connection_slot(public_key, false, true, Some(control))
+                else {
+                    cleanup_control.destroy();
+                    let _ = accepted_tx.send(None);
+                    return;
+                };
+                let topics = if let Some(info) = self.peers.get_mut(&public_key) {
+                    // Hyperswarm only marks client-opened connections as
+                    // `proven`. A server-side accept merely changes the role
+                    // and clears stale relay hints; rediscovery can populate
+                    // fresh hints later.
+                    info.client = false;
+                    info.relay_addresses.clear();
+                    info.topics.clone()
+                } else {
+                    let mut info = PeerInfo::new(public_key, Vec::new());
+                    info.client = false;
+                    self.peers.insert(public_key, info);
+                    Vec::new()
+                };
+                if accepted_tx.send(Some((connection_id, topics))).is_err() {
+                    self.connections.remove_if_id(&public_key, connection_id);
+                    cleanup_control.destroy();
+                    self.gc_peers();
+                    return;
+                }
+                self.server_connections += 1;
+                self.stats.connects.server.opened =
+                    self.stats.connects.server.opened.saturating_add(1);
+                self.stats.updates = self.stats.updates.saturating_add(1);
+            }
+            ConnectionEvent::Closed {
+                public_key,
+                connection_id,
+                is_initiator,
+            } => {
+                if !self.connections.remove_if_id(&public_key, connection_id) {
+                    return;
+                }
+                if is_initiator {
+                    self.client_connections = self.client_connections.saturating_sub(1);
+                    self.stats.connects.client.closed =
+                        self.stats.connects.client.closed.saturating_add(1);
+                    self.stats.updates = self.stats.updates.saturating_add(1);
+                    if let Some(info) = self.peers.get_mut(&public_key) {
+                        info.disconnected();
+                    }
+                    self.schedule_retry(public_key);
+                } else {
+                    self.server_connections = self.server_connections.saturating_sub(1);
+                    self.stats.connects.server.closed =
+                        self.stats.connects.server.closed.saturating_add(1);
+                    self.stats.updates = self.stats.updates.saturating_add(1);
+                }
+                self.gc_peers();
+                self.attempt_connections(connect_result_tx);
+                self.check_flush_waiters();
+            }
+        }
+    }
+
+    fn schedule_retry(&mut self, pk: [u8; 32]) {
+        let Some(info) = self.peers.get_mut(&pk) else {
+            return;
+        };
+        let wanted = info.explicit
+            || info
+                .topics
+                .iter()
+                .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
+        if !wanted {
+            info.set_waiting(false);
+            return;
+        }
+
+        let Some(delay) = retry_delay(info, &self.config.retry_delays) else {
+            info.set_waiting(false);
+            return;
+        };
+        info.set_waiting(true);
+        let event_tx = self.discovery_event_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = event_tx.send(DiscoveryEvent::RetryReady { public_key: pk });
+        });
+    }
+
+    async fn nat_firewall(&self) -> u64 {
+        if self.config.legacy_firewall != FIREWALL_UNKNOWN {
+            self.config.legacy_firewall
+        } else {
+            self.dht.firewalled().await.unwrap_or(FIREWALL_UNKNOWN)
+        }
+    }
+
+    async fn handshake_firewall(&self) -> u64 {
+        let has_remote_address = self.dht.remote_address().await.ok().flatten().is_some();
+        server_advertised_firewall(self.config.legacy_firewall, has_remote_address)
+    }
+
+    async fn handle_server_event(&mut self, event: ServerEvent) {
+        match event {
+            ServerEvent::PeerHandshake {
+                msg,
+                from,
+                peer_address,
+                target: _,
+                reply_tx,
+            } => {
+                self.handle_server_handshake(msg, from, peer_address, None, reply_tx)
+                    .await;
+            }
+            ServerEvent::PeerHandshakeOnSocket {
+                msg,
+                from,
+                peer_address,
+                target: _,
+                socket,
+                reply_tx,
+            } => {
+                self.handle_server_handshake(msg, from, peer_address, Some(socket), reply_tx)
+                    .await;
+            }
+            ServerEvent::PeerHolepunch {
+                msg,
+                from,
+                peer_address,
+                target: _,
+                reply_tx,
+            } => {
+                let is_server_relay = self
+                    .dht
+                    .current_relays()
+                    .iter()
+                    .any(|relay| relay.relay_address == from);
+                self.handle_peer_holepunch(msg, peer_address, is_server_relay, reply_tx)
+                    .await;
+            }
+            ServerEvent::PeerHolepunchOnSocket {
+                msg,
+                from,
+                peer_address,
+                target: _,
+                socket: _,
+                reply_tx,
+            } => {
+                let is_server_relay = self
+                    .dht
+                    .current_relays()
+                    .iter()
+                    .any(|relay| relay.relay_address == from);
+                self.handle_peer_holepunch(msg, peer_address, is_server_relay, reply_tx)
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_server_handshake(
+        &mut self,
+        msg: HandshakeMessage,
+        from: Ipv4Peer,
+        peer_address: Option<Ipv4Peer>,
+        request_socket: Option<UdxSocket>,
+        reply_tx: oneshot::Sender<Option<Vec<u8>>>,
+    ) {
+        let is_forwarded = peer_address.is_some();
+
+        let handshake = match self
+            .server_engine
+            .begin_handshake(&msg, &from, peer_address.as_ref())
+        {
+            Ok(handshake) => handshake,
+            Err(e) => {
+                tracing::debug!(err = %e, "server handshake: noise recv failed");
+                let _ = reply_tx.send(None);
+                return;
+            }
+        };
+        let initial_client_address = handshake.client_address().clone();
+        let remote_payload = handshake.remote_payload().clone();
+        let remote_noise_pk = handshake.remote_public_key();
+        let reply_error = handshake.protocol_error();
+        let local_stream_id = handshake.local_stream_id();
+
+        if is_forwarded {
+            tracing::debug!(
+                relay = %format!("{}:{}", from.host, from.port),
+                peer = %format!("{}:{}", initial_client_address.host, initial_client_address.port),
+                "server handshake: forwarded — dialing peer_address"
+            );
+        }
+
+        let remote_pk = remote_noise_pk;
+        let already_banned = self.peers.get(&remote_pk).is_some_and(|info| info.banned);
+        let firewalled = remote_pk == self.key_pair.public_key
+            || already_banned
+            || self
+                .config
+                .peer_firewall
+                .as_ref()
+                .is_some_and(|firewall| firewall(&remote_pk, Some(&remote_payload)));
+        if firewalled {
+            if remote_pk != self.key_pair.public_key && !already_banned {
+                if let Some(info) = self.peers.get_mut(&remote_pk) {
+                    info.banned = true;
+                } else {
+                    let mut info = PeerInfo::new(remote_pk, Vec::new());
+                    info.banned = true;
+                    self.peers.insert(remote_pk, info);
+                }
+                self.stats.banned_peers = self.stats.banned_peers.saturating_add(1);
+            }
+            let _ = reply_tx.send(None);
+            return;
+        }
+
+        let client_address = initial_client_address;
+        let nat_firewall = self.nat_firewall().await;
+        let reply_firewall = self.handshake_firewall().await;
+
+        // Hyperswarm's static `relayThrough` selector returns the configured
+        // relay on the server side only when the DHT is randomized. A remote
+        // peer's explicit relayThrough request is handled separately below.
+        let selected_local_relay =
+            select_configured_relay(&self.config, false, nat_firewall, &self.dht);
+        let (relay_token, relay_through_info) = if let Some(relay_pk) = selected_local_relay {
+            let token: [u8; 32] = rand::random();
+            let info = RelayThroughInfo {
+                version: 1,
+                public_key: relay_pk,
+                token,
+            };
+            (Some(token), Some(info))
+        } else {
+            (None, None)
+        };
+
+        // HyperDHT stages a punch-capable raw stream whenever the server
+        // lacks a public remote address, even while NAT analysis is still
+        // UNKNOWN. Relay-through remains concurrent with this listener so a
+        // live relayed connection can migrate onto the direct punched route.
+        let attempt_holepunch = reply_error == ERROR_NONE
+            && is_forwarded
+            && should_attempt_passive_holepunch(
+                reply_firewall,
+                relay_through_info.is_some(),
+                remote_payload.relay_through.is_some(),
+            );
+
+        // Try to stage the passive Holepuncher up front so the reply we
+        // send in this handshake can advertise the puncher's bound port
+        // and the holepunch session id. If staging fails, fall back to a
+        // reply with `holepunch: None` (the existing direct path); a
+        // genuinely firewalled receiver will then time out and retry via
+        // discovery rather than getting stuck on a broken half-state.
+        let holepunch_setup = if attempt_holepunch {
+            match self
+                .server_engine
+                .stage_passive_holepunch_with_relay_fallback(
+                    remote_pk,
+                    remote_payload.firewall,
+                    local_stream_id,
+                    remote_payload
+                        .udx
+                        .as_ref()
+                        .expect("reply_error validated UDX"),
+                    relay_through_info.is_some() || remote_payload.relay_through.is_some(),
+                    self.passive_hp_event_tx.clone(),
+                )
+                .await
+            {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    tracing::debug!(err = %e, "passive holepunch setup failed; sending direct-path reply");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // `addresses4` is the LAN shortcut advertised by HyperDHT's server,
+        // not the holepunch socket. Node derives these addresses from
+        // `dht.io.serverSocket`, and the client probes them with a DHT ping.
+        // Advertising the puncher's port makes that ping target a socket
+        // that does not speak DHT and breaks same-LAN connection upgrades.
+        let addresses4 = self
+            .server_engine
+            .server_noise_addresses4(self.local_port, true)
+            .await;
+
+        let holepunch_info = holepunch_setup.map(|id| {
+            let relays = self.dht.current_relays();
+            HolepunchInfo { id, relays }
+        });
+
+        let server_relay_addresses = self.dht.current_relay_addresses();
+
+        let reply_payload = NoisePayload {
+            version: 1,
+            error: reply_error,
+            firewall: reply_firewall,
+            holepunch: holepunch_info,
+            addresses4,
+            addresses6: vec![],
+            udx: Some(UdxInfo {
+                version: 1,
+                reusable_socket: self.config.reusable_socket,
+                id: if reply_error == ERROR_NONE {
+                    u64::from(local_stream_id)
+                } else {
+                    0
+                },
+                seq: 0,
+            }),
+            secret_stream: Some(SecretStreamInfo { version: 1 }),
+            relay_through: relay_through_info,
+            relay_addresses: (!server_relay_addresses.is_empty()).then_some(server_relay_addresses),
+        };
+
+        let (reply_bytes, nw_result) = match handshake.finish(&reply_payload) {
+            Ok(result) => result,
+            Err(e) => {
+                tracing::debug!(err = %e, "server handshake: noise reply failed");
+                if let Some(id) = holepunch_setup {
+                    self.server_engine.remove_passive_holepunch(id);
+                }
+                let _ = reply_tx.send(None);
+                return;
+            }
+        };
+
+        if let Some(id) = holepunch_setup {
+            // HyperDHT's server sets `replyFromPuncher` when the reply
+            // stages a passive puncher. For routed handshakes this makes
+            // the FROM_SERVER leg originate from the punch socket, so the
+            // FE-holder reports the server's actual punch address back to
+            // the client. Direct replies use the same socket override.
+            self.server_engine
+                .set_passive_handshake_reply_socket(id, &reply_bytes);
+        }
+        if let Err(unsent) = reply_tx.send(Some(reply_bytes)) {
+            if let Some(reply_value) = unsent.as_ref() {
+                self.server_engine.clear_reply_socket(reply_value);
+            }
+        }
+
+        if reply_error != ERROR_NONE {
+            return;
+        }
+
+        let relay_request = select_server_relay_request(
+            self.config.relay_through,
+            relay_token,
+            self.config.relay_address,
+            remote_payload.relay_through.as_ref(),
+            remote_payload.relay_addresses.as_deref(),
+        );
+
+        // A firewalled server keeps the punch listener alive even when a relay
+        // was selected. If the relay wins first, RelayReady delivers that
+        // connection while the listener continues waiting for a direct route.
+        // If the direct punch wins first, the later relay candidate is simply
+        // discarded. Both paths use the stream ID advertised above.
+        if let Some(holepunch_id) = holepunch_setup {
+            let relay_stream_id = local_stream_id;
+            let relay_noise = nw_result.clone();
+            if let Err(err) = self
+                .server_engine
+                .commit_passive_holepunch(holepunch_id, &nw_result)
+            {
+                tracing::debug!(%err, id = holepunch_id, "passive holepunch commit failed");
+                self.server_engine.remove_passive_holepunch(holepunch_id);
+                return;
+            }
+
+            if let Some(relay_request) = relay_request.clone() {
+                let relay_fut = self.server_engine.establish_relay_connection(
+                    relay_request.public_key,
+                    relay_request.direct_address,
+                    relay_request.address_hints,
+                    relay_request.token,
+                    relay_request.is_initiator,
+                    relay_noise,
+                    relay_stream_id,
+                );
+                let event_tx = self.passive_hp_event_tx.clone();
+                tokio::spawn(async move {
+                    match relay_fut.await {
+                        Ok((conn, runtime)) => {
+                            if let Err(err) = event_tx.send(ServerRouteEvent::RelayReady {
+                                id: holepunch_id,
+                                conn,
+                                runtime,
+                            }) {
+                                if let ServerRouteEvent::RelayReady { conn, .. } = err.0 {
+                                    conn.transport_control().destroy();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(%err, id = holepunch_id, "server relay candidate failed; direct punch remains active");
+                        }
+                    }
+                });
+            }
+            return;
+        }
+
+        let remote_udx = match remote_payload.udx {
+            Some(u) => u,
+            None => {
+                tracing::debug!("server: no UDX info in handshake");
+                return;
+            }
+        };
+
+        // Do not reserve/replace the active slot yet. The server candidate
+        // must first finish transport and SecretStream establishment. The
+        // actor arbitrates it in `ConnectionEvent::ServerOpened` once the
+        // candidate is actually usable.
+        let conn_tx = self.conn_tx.clone();
+        let connection_event_tx = self.connection_event_tx.clone();
+
+        if let Some(relay_request) = relay_request {
+            let relay_fut = self.server_engine.establish_relay_connection(
+                relay_request.public_key,
+                relay_request.direct_address,
+                relay_request.address_hints,
+                relay_request.token,
+                relay_request.is_initiator,
+                nw_result,
+                local_stream_id,
+            );
+            tokio::spawn(async move {
+                match relay_fut.await {
+                    Ok((mut conn, runtime)) => {
+                        let (accepted_tx, accepted_rx) = oneshot::channel();
+                        if connection_event_tx
+                            .send(ConnectionEvent::ServerOpened {
+                                public_key: remote_pk,
+                                control: conn.transport_control(),
+                                accepted_tx,
+                            })
+                            .is_err()
+                        {
+                            conn.transport_control().destroy();
+                            return;
+                        }
+                        let (connection_id, topics) = match accepted_rx.await {
+                            Ok(Some(accepted)) => accepted,
+                            _ => {
+                                conn.transport_control().destroy();
+                                return;
+                            }
+                        };
+                        if let Some(close_rx) = conn.take_close_signal() {
+                            let event_tx = connection_event_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = close_rx.await;
+                                let _ = event_tx.send(ConnectionEvent::Closed {
+                                    public_key: remote_pk,
+                                    connection_id,
+                                    is_initiator: false,
+                                });
+                            });
+                        }
+                        let delivery_control = conn.transport_control();
+                        let swarm_conn = SwarmConnection {
+                            peer: conn,
+                            is_initiator: false,
+                            topics,
+                            _runtime: runtime,
+                        };
+                        if conn_tx.try_send(swarm_conn).is_err() {
+                            delivery_control.destroy();
+                            tracing::warn!("connection channel unavailable; dropping connection");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(err = %e, "server: relay connection failed");
+                    }
+                }
+            });
+        } else {
+            let connection_event_tx = self.connection_event_tx.clone();
+            let reusable_socket = self.config.reusable_socket && remote_udx.reusable_socket;
+            let direct_fut: std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                (peeroxide_dht::hyperdht::PeerConnection, UdxRuntime),
+                                peeroxide_dht::hyperdht::HyperDhtError,
+                            >,
+                        > + Send,
+                >,
+            > = match request_socket {
+                Some(socket) => Box::pin(self.server_engine.establish_direct_connection_on_socket(
+                    socket,
+                    local_stream_id,
+                    remote_udx,
+                    client_address,
+                    nw_result,
+                    reusable_socket,
+                )),
+                None => Box::pin(self.server_engine.establish_direct_connection(
+                    local_stream_id,
+                    remote_udx,
+                    client_address,
+                    nw_result,
+                    reusable_socket,
+                )),
+            };
+            tokio::spawn(async move {
+                match direct_fut.await {
+                    Ok((mut conn, runtime)) => {
+                        let (accepted_tx, accepted_rx) = oneshot::channel();
+                        if connection_event_tx
+                            .send(ConnectionEvent::ServerOpened {
+                                public_key: remote_pk,
+                                control: conn.transport_control(),
+                                accepted_tx,
+                            })
+                            .is_err()
+                        {
+                            conn.transport_control().destroy();
+                            return;
+                        }
+                        let (connection_id, topics) = match accepted_rx.await {
+                            Ok(Some(accepted)) => accepted,
+                            _ => {
+                                conn.transport_control().destroy();
+                                return;
+                            }
+                        };
+                        if let Some(close_rx) = conn.take_close_signal() {
+                            let event_tx = connection_event_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = close_rx.await;
+                                let _ = event_tx.send(ConnectionEvent::Closed {
+                                    public_key: remote_pk,
+                                    connection_id,
+                                    is_initiator: false,
+                                });
+                            });
+                        }
+                        let delivery_control = conn.transport_control();
+                        let swarm_conn = SwarmConnection {
+                            peer: conn,
+                            is_initiator: false,
+                            topics,
+                            _runtime: runtime,
+                        };
+                        if conn_tx.try_send(swarm_conn).is_err() {
+                            delivery_control.destroy();
+                            tracing::warn!("connection channel unavailable; dropping connection");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(err = %e, "server: stream establishment failed");
+                    }
+                }
+            });
+        }
+    }
+
+    fn all_topics_refreshed(&self) -> bool {
+        self.topics.values().all(|t| t.refreshed)
+    }
+
+    fn is_flushed(&self) -> bool {
+        hyperswarm_flush_ready(
+            self.all_topics_refreshed(),
+            self.active_connects,
+            self.within_max_peers(),
+            self.client_connections,
+            self.config.max_client_connections,
+            self.queue.is_empty(),
+        )
+    }
+
+    fn check_flush_waiters(&mut self) {
+        if self.is_flushed() {
+            for waiter in self.flush_waiters.drain(..) {
+                let _ = waiter.send(Ok(()));
+            }
+        }
+    }
+
+    async fn handle_peer_holepunch(
+        &mut self,
+        msg: HolepunchMessage,
+        peer_address: Ipv4Peer,
+        is_server_relay: bool,
+        reply_tx: oneshot::Sender<Option<Vec<u8>>>,
+    ) {
+        let reply = match self
+            .server_engine
+            .handle_passive_holepunch(
+                &msg,
+                &peer_address,
+                is_server_relay,
+                self.passive_hp_event_tx.clone(),
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(err) => {
+                tracing::debug!(id = msg.id, %err, "peer holepunch handling failed");
+                None
+            }
+        };
+
+        if let Err(unsent) = reply_tx.send(reply) {
+            if let Some(reply_value) = unsent.as_ref() {
+                self.server_engine.clear_reply_socket(reply_value);
+            }
+        }
+    }
+
+    fn prepare_server_connection(
+        &mut self,
+        remote_pk: [u8; 32],
+        control: libudx::UdxStreamControl,
+    ) -> Option<(u64, Vec<[u8; 32]>)> {
+        if !self.can_accept_server_connection(&remote_pk) {
+            control.destroy();
+            return None;
+        }
+
+        let cleanup_control = control.clone();
+        let Some(connection_id) =
+            self.reserve_connection_slot(remote_pk, false, true, Some(control))
+        else {
+            cleanup_control.destroy();
+            return None;
+        };
+
+        let topics = if let Some(info) = self.peers.get_mut(&remote_pk) {
+            info.client = false;
+            info.relay_addresses.clear();
+            info.topics.clone()
+        } else {
+            let mut info = PeerInfo::new(remote_pk, Vec::new());
+            info.client = false;
+            self.peers.insert(remote_pk, info);
+            Vec::new()
+        };
+
+        self.server_connections += 1;
+        self.stats.connects.server.opened = self.stats.connects.server.opened.saturating_add(1);
+        self.stats.updates = self.stats.updates.saturating_add(1);
+        Some((connection_id, topics))
+    }
+
+    async fn handle_passive_holepunch_event(&mut self, event: ServerRouteEvent) {
+        match event {
+            ServerRouteEvent::RelayReady {
+                id,
+                mut conn,
+                runtime,
+            } => {
+                let Some(remote_pk) = self.server_engine.passive_holepunch_peer(id) else {
+                    conn.transport_control().destroy();
+                    return;
+                };
+                if conn.relay_handle().is_none() {
+                    conn.transport_control().destroy();
+                    self.server_engine.remove_passive_holepunch(id);
+                    return;
+                }
+
+                let control = conn.transport_control();
+                let Some((connection_id, topics)) =
+                    self.prepare_server_connection(remote_pk, control.clone())
+                else {
+                    self.server_engine.remove_passive_holepunch(id);
+                    return;
+                };
+
+                let accepted = self.server_engine.accept_relay_candidate(
+                    id,
+                    &conn,
+                    self.passive_hp_event_tx.clone(),
+                );
+                if !matches!(accepted, Ok(true)) {
+                    if let Err(err) = accepted {
+                        tracing::debug!(id, %err, "failed to install relay candidate");
+                    }
+                    self.connections.remove_if_id(&remote_pk, connection_id);
+                    self.server_connections = self.server_connections.saturating_sub(1);
+                    self.stats.connects.server.opened =
+                        self.stats.connects.server.opened.saturating_sub(1);
+                    self.stats.updates = self.stats.updates.saturating_add(1);
+                    control.destroy();
+                    self.server_engine.remove_passive_holepunch(id);
+                    self.gc_peers();
+                    return;
+                }
+
+                self.watch_connection_close(&mut conn, remote_pk, connection_id, false);
+                let delivery_control = conn.transport_control();
+                let swarm_conn = SwarmConnection {
+                    peer: conn,
+                    is_initiator: false,
+                    topics,
+                    _runtime: runtime,
+                };
+                if self.conn_tx.try_send(swarm_conn).is_err() {
+                    delivery_control.destroy();
+                    self.server_engine.remove_passive_holepunch(id);
+                    tracing::warn!("connection channel unavailable; dropping connection");
+                }
+            }
+            ServerRouteEvent::Upgraded { id } => {
+                if let Some(remote_pk) = self.server_engine.remove_passive_holepunch(id) {
+                    tracing::debug!(
+                        id,
+                        pk = %short_hex(&remote_pk),
+                        "server relay connection upgraded to direct UDX"
+                    );
+                }
+            }
+            ServerRouteEvent::DirectReady { id, addr, path } => {
+                let resolved = self
+                    .server_engine
+                    .resolve_direct_candidate(
+                        id,
+                        addr,
+                        path,
+                        self.config.reusable_socket,
+                        self.passive_hp_event_tx.clone(),
+                    )
+                    .await;
+                let Some((remote_pk, mut conn, runtime)) = (match resolved {
+                    Ok(result) => result,
+                    Err(err) => {
+                        tracing::debug!(id, ?path, %err, "passive direct route failed");
+                        self.server_engine.remove_passive_holepunch(id);
+                        return;
+                    }
+                }) else {
+                    return;
+                };
+
+                tracing::debug!(
+                    id,
+                    pk = %short_hex(&remote_pk),
+                    ?addr,
+                    ?path,
+                    "passive direct route landed"
+                );
+                let control = conn.transport_control();
+                let Some((connection_id, topics)) =
+                    self.prepare_server_connection(remote_pk, control)
+                else {
+                    return;
+                };
+
+                self.watch_connection_close(&mut conn, remote_pk, connection_id, false);
+                let delivery_control = conn.transport_control();
+                let swarm_conn = SwarmConnection {
+                    peer: conn,
+                    is_initiator: false,
+                    topics,
+                    _runtime: runtime,
+                };
+                if self.conn_tx.try_send(swarm_conn).is_err() {
+                    delivery_control.destroy();
+                    tracing::warn!("connection channel unavailable; dropping connection");
+                }
+            }
+            ServerRouteEvent::Abort { id } => {
+                if let Some(remote_pk) = self.server_engine.remove_passive_holepunch(id) {
+                    tracing::warn!(
+                        id,
+                        pk = %short_hex(&remote_pk),
+                        "passive holepunch stopped"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peeroxide_dht::hyperdht_messages::FIREWALL_CONSISTENT;
+    use peeroxide_dht::rpc::DhtConfig;
+
+    fn offline_swarm_config() -> SwarmConfig {
+        let mut config = SwarmConfig::default();
+        config.dht.dht = DhtConfig::default();
+        config.dht.network_watch_interval = None;
+        config
+    }
+
+    #[test]
+    fn announcer_refreshes_when_any_expected_relay_is_lost() {
+        assert!(!announcer_needs_refresh(0, 0));
+        assert!(!announcer_needs_refresh(1, 1));
+        assert!(announcer_needs_refresh(0, 1));
+        assert!(!announcer_needs_refresh(3, 3));
+        assert!(announcer_needs_refresh(2, 3));
+        // HyperDHT only requires the first three active forwarding relays.
+        assert!(!announcer_needs_refresh(3, 5));
+        assert!(announcer_needs_refresh(2, 5));
+    }
+
+    #[test]
+    fn retry_delay_first_attempt_unproven() {
+        let mut info = PeerInfo::new([0u8; 32], vec![]);
+        info.attempts = 0;
+        let delays = [
+            Duration::from_millis(1_000),
+            Duration::from_millis(5_000),
+            Duration::from_millis(15_000),
+            Duration::from_millis(600_000),
+        ];
+        let d = retry_delay(&info, &delays).expect("initial retry should be scheduled");
+        // Hyperswarm schedules attempt 0 on the short tier.
+        assert!(d.as_millis() >= 1000);
+        assert!(d.as_millis() < 1500);
+    }
+
+    #[test]
+    fn retry_delay_first_attempt_proven() {
+        let mut info = PeerInfo::new([0u8; 32], vec![]);
+        info.attempts = 0;
+        info.proven = true;
+        let delays = [
+            Duration::from_millis(1_000),
+            Duration::from_millis(5_000),
+            Duration::from_millis(15_000),
+            Duration::from_millis(600_000),
+        ];
+        let d = retry_delay(&info, &delays).expect("initial retry should be scheduled");
+        assert!(d.as_millis() >= 1000);
+        assert!(d.as_millis() < 1500);
+    }
+
+    #[test]
+    fn retry_delay_many_attempts() {
+        let mut info = PeerInfo::new([0u8; 32], vec![]);
+        info.attempts = 10;
+        info.explicit = true;
+        let delays = [
+            Duration::from_millis(1_000),
+            Duration::from_millis(5_000),
+            Duration::from_millis(15_000),
+            Duration::from_millis(600_000),
+        ];
+        let d = retry_delay(&info, &delays).expect("explicit peers keep retrying");
+        assert!(d.as_millis() >= 600_000);
+        assert!(d.as_millis() < 710_000);
+    }
+
+    #[test]
+    fn retry_delay_unproven_uses_medium_then_long() {
+        let mut info = PeerInfo::new([0u8; 32], vec![]);
+        let delays = [
+            Duration::from_millis(1_000),
+            Duration::from_millis(5_000),
+            Duration::from_millis(15_000),
+            Duration::from_millis(600_000),
+        ];
+
+        info.attempts = 1;
+        assert_eq!(retry_delay(&info, &delays), Some(delays[1]));
+        info.attempts = 2;
+        assert_eq!(retry_delay(&info, &delays), Some(delays[2]));
+        info.attempts = 3;
+        assert_eq!(retry_delay(&info, &delays), Some(delays[2]));
+        info.attempts = 4;
+        assert_eq!(retry_delay(&info, &delays), None);
+    }
+
+    #[test]
+    fn retry_delay_respects_ban_and_reconnect_flags() {
+        let delays = [Duration::from_secs(1); 4];
+        let mut info = PeerInfo::new([0u8; 32], vec![]);
+        info.banned = true;
+        assert_eq!(retry_delay(&info, &delays), None);
+        info.banned = false;
+        info.reconnecting = false;
+        assert_eq!(retry_delay(&info, &delays), None);
+    }
+
+    #[test]
+    fn holepunch_failures_force_configured_relay_on_retry() {
+        assert!(should_force_relaying(&SwarmError::Dht(
+            peeroxide_dht::hyperdht::HyperDhtError::HolepunchFailed
+        )));
+        assert!(should_force_relaying(&SwarmError::Dht(
+            peeroxide_dht::hyperdht::HyperDhtError::HolepunchAborted
+        )));
+        assert!(!should_force_relaying(&SwarmError::Dht(
+            peeroxide_dht::hyperdht::HyperDhtError::PeerNotFound
+        )));
+    }
+
+    #[test]
+    fn static_relay_through_matches_hyperswarm_selection_policy() {
+        assert!(!should_use_configured_relay(false, FIREWALL_UNKNOWN));
+        assert!(!should_use_configured_relay(false, FIREWALL_OPEN));
+        assert!(!should_use_configured_relay(false, FIREWALL_CONSISTENT));
+        assert!(should_use_configured_relay(false, FIREWALL_RANDOM));
+        assert!(should_use_configured_relay(true, FIREWALL_OPEN));
+    }
+
+    #[test]
+    fn flush_waits_for_queued_peer_when_normal_limits_allow_progress() {
+        assert!(!hyperswarm_flush_ready(true, 0, true, 0, usize::MAX, false));
+    }
+
+    #[test]
+    fn flush_with_zero_parallelism_matches_hyperswarm_queue_semantics() {
+        // maxParallel is intentionally absent from `_flushAllMaybe()` in the
+        // JS reference. A queued peer therefore keeps flush pending even when
+        // maxParallel=0 prevents any attempt from starting.
+        assert!(!hyperswarm_flush_ready(true, 0, true, 0, usize::MAX, false));
+    }
+
+    #[test]
+    fn flush_resolves_when_normal_peer_limit_is_saturated() {
+        assert!(hyperswarm_flush_ready(true, 0, false, 0, usize::MAX, false));
+        assert!(hyperswarm_flush_ready(true, 0, true, 4, 4, false));
+    }
+
+    #[test]
+    fn newest_discovery_record_clears_stale_relay_hints() {
+        let topic = [7u8; 32];
+        let mut info = PeerInfo::new(
+            [9u8; 32],
+            vec![Ipv4Peer {
+                host: "127.0.0.1".into(),
+                port: 1234,
+            }],
+        );
+
+        apply_discovery_peer_update(&mut info, Vec::new(), topic);
+
+        assert!(info.relay_addresses.is_empty());
+        assert_eq!(info.topics, vec![topic]);
+    }
+
+    #[test]
+    fn finite_discovery_limit_does_not_charge_already_connected_peer_twice() {
+        let mut remaining = discovery_limit_remaining(Some(2), 1);
+        assert_eq!(remaining, Some(1));
+
+        assert!(consume_discovery_limit(&mut remaining, true));
+        assert_eq!(remaining, Some(1));
+
+        assert!(consume_discovery_limit(&mut remaining, false));
+        assert_eq!(remaining, Some(0));
+        assert!(!consume_discovery_limit(&mut remaining, false));
+    }
+
+    #[test]
+    fn zero_discovery_limit_emits_no_peers() {
+        let mut remaining = discovery_limit_remaining(Some(0), 0);
+        assert!(!consume_discovery_limit(&mut remaining, true));
+        assert!(!consume_discovery_limit(&mut remaining, false));
+    }
+
+    #[test]
+    fn server_handshake_firewall_matches_hyperdht() {
+        assert_eq!(
+            server_advertised_firewall(FIREWALL_UNKNOWN, true),
+            FIREWALL_OPEN
+        );
+        assert_eq!(
+            server_advertised_firewall(FIREWALL_UNKNOWN, false),
+            FIREWALL_UNKNOWN
+        );
+        // Preserve Peeroxide's pre-existing explicit numeric override.
+        assert_eq!(
+            server_advertised_firewall(FIREWALL_CONSISTENT, true),
+            FIREWALL_CONSISTENT
+        );
+    }
+
+    #[test]
+    fn custom_retry_backoffs_with_zero_jitter_are_exact() {
+        let backoffs = [
+            Duration::from_millis(11),
+            Duration::from_millis(22),
+            Duration::from_millis(33),
+            Duration::from_millis(44),
+        ];
+        assert_eq!(build_retry_delays(Some(backoffs), Duration::ZERO), backoffs);
+    }
+
+    #[test]
+    fn duplicate_tiebreak_matches_hyperswarm() {
+        let low = [1u8; 32];
+        let high = [2u8; 32];
+
+        // High local key is the expected initiator. Keep an existing client.
+        assert!(!should_replace_duplicate(&high, &low, true, false, false));
+        // Replace a server-role existing connection with the expected client.
+        assert!(should_replace_duplicate(&high, &low, false, false, true));
+        // Once the existing stream exchanged bytes both ways, the new server
+        // candidate wins even if the old role was the deterministic winner.
+        assert!(should_replace_duplicate(&high, &low, true, true, false));
+
+        // Low local key expects the remote to initiate (server role locally).
+        assert!(!should_replace_duplicate(&low, &high, false, false, true));
+        assert!(should_replace_duplicate(&low, &high, true, false, false));
+    }
+
+    #[test]
+    fn remote_relay_through_is_honored_as_responder() {
+        let remote = RelayThroughInfo {
+            version: 1,
+            public_key: [3u8; 32],
+            token: [4u8; 32],
+        };
+        let hints = vec![Ipv4Peer {
+            host: "127.0.0.1".into(),
+            port: 49737,
+        }];
+        let selected = select_server_relay_request(None, None, None, Some(&remote), Some(&hints))
+            .expect("remote relayThrough must be honored");
+        assert_eq!(selected.public_key, remote.public_key);
+        assert_eq!(selected.token, remote.token);
+        assert!(!selected.is_initiator);
+        assert_eq!(selected.address_hints.len(), 1);
+        assert!(should_attempt_passive_holepunch(
+            FIREWALL_UNKNOWN,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn local_relay_through_takes_precedence_like_hyperdht_server() {
+        let remote = RelayThroughInfo {
+            version: 1,
+            public_key: [3u8; 32],
+            token: [4u8; 32],
+        };
+        let selected = select_server_relay_request(
+            Some([1u8; 32]),
+            Some([2u8; 32]),
+            None,
+            Some(&remote),
+            None,
+        )
+        .expect("local relayThrough must win");
+        assert_eq!(selected.public_key, [1u8; 32]);
+        assert_eq!(selected.token, [2u8; 32]);
+        assert!(selected.is_initiator);
+        assert!(should_attempt_passive_holepunch(
+            FIREWALL_UNKNOWN,
+            true,
+            true
+        ));
+        assert!(should_attempt_passive_holepunch(
+            FIREWALL_UNKNOWN,
+            false,
+            false
+        ));
+        assert!(!should_attempt_passive_holepunch(
+            FIREWALL_OPEN,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn short_hex_format() {
+        let bytes = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33];
+        assert_eq!(short_hex(&bytes), "deadbeef");
+    }
+
+    #[test]
+    fn default_config() {
+        let c = SwarmConfig::default();
+        assert!(c.seed.is_none());
+        assert!(c.key_pair.is_none());
+        assert_eq!(c.max_peers, 64);
+        assert_eq!(c.max_parallel, 3);
+        assert_eq!(c.max_client_connections, usize::MAX);
+        assert_eq!(c.max_server_connections, usize::MAX);
+        assert!(c.backoffs.is_none());
+        assert_eq!(c.jitter, Duration::from_millis(500));
+        assert_eq!(c.firewall, 0);
+        assert!(c.peer_firewall.is_none());
+        assert!(c.relay_through.is_none());
+        assert_eq!(c.handshake_clear_wait, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn default_join_opts() {
+        let j = JoinOpts::default();
+        assert!(j.server);
+        assert!(j.client);
+    }
+
+    #[test]
+    fn seeded_identity_matches_hyperswarm_constructor_precedence() {
+        let seed = [7u8; 32];
+        let from_seed = KeyPair::from_seed(seed);
+        let explicit = KeyPair::from_seed([8u8; 32]);
+
+        let selected = select_key_pair(Some(explicit.clone()), Some(seed));
+        assert_eq!(selected.public_key, explicit.public_key);
+        assert_ne!(selected.public_key, from_seed.public_key);
+    }
+
+    #[tokio::test]
+    async fn listener_persists_after_leaving_last_server_topic() {
+        let config = offline_swarm_config();
+
+        let (_task, handle, _conn_rx) = crate::spawn(config).await.unwrap();
+        let target = hash(&handle.key_pair().public_key);
+        let topic = [0xAA; 32];
+
+        handle
+            .join(
+                topic,
+                JoinOpts {
+                    server: true,
+                    client: false,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        {
+            let router = handle.dht().router().lock().unwrap();
+            assert!(
+                router.get(&target).is_some(),
+                "server must be registered after join"
+            );
+        }
+
+        handle.leave(topic).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        {
+            let router = handle.dht().router().lock().unwrap();
+            assert!(
+                router.get(&target).is_some(),
+                "Hyperswarm listen() is independent of topic membership"
+            );
+        }
+
+        handle.destroy().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_only_first_refresh_waits_for_bootstrap() {
+        let bootstrap_runtime = UdxRuntime::new().unwrap();
+        let mut bootstrap_dht = DhtConfig::default();
+        bootstrap_dht.host = "127.0.0.1".to_string();
+        bootstrap_dht.firewalled = false;
+        // dht-rpc defaults to adaptive ephemeral mode. This fixture is the
+        // routing bootstrap itself, so make it an explicit persistent node.
+        bootstrap_dht.ephemeral = Some(false);
+        let mut bootstrap_config = HyperDhtConfig::default();
+        bootstrap_config.dht = bootstrap_dht;
+        let (_bootstrap_task, bootstrap, _bootstrap_rx) =
+            hyperdht::spawn(&bootstrap_runtime, bootstrap_config)
+                .await
+                .unwrap();
+        let bootstrap_port = bootstrap.local_port().await.unwrap();
+        let bootstrap_addr = format!("127.0.0.1:{bootstrap_port}");
+
+        let topic = [0xAB; 32];
+        let mut server_dht = DhtConfig::default();
+        server_dht.bootstrap = vec![bootstrap_addr.clone()];
+        let mut server_config = SwarmConfig::default();
+        server_config.dht.dht = server_dht;
+        let (_server_task, server, _server_rx) = crate::spawn(server_config).await.unwrap();
+        let mut server_opts = JoinOpts::default();
+        server_opts.client = false;
+        server.join(topic, server_opts).await.unwrap();
+        server.flush().await.unwrap();
+
+        let mut client_dht = DhtConfig::default();
+        client_dht.bootstrap = vec![bootstrap_addr];
+        let mut client_config = SwarmConfig::default();
+        client_config.dht.dht = client_dht;
+        let (_client_task, client, mut client_rx) = crate::spawn(client_config).await.unwrap();
+        let mut client_opts = JoinOpts::default();
+        client_opts.server = false;
+        client.join(topic, client_opts).await.unwrap();
+
+        let connection = tokio::time::timeout(Duration::from_secs(5), client_rx.recv())
+            .await
+            .expect("client-only first refresh should find the announced peer")
+            .expect("connection channel closed");
+        assert_eq!(
+            connection.remote_public_key(),
+            &server.key_pair().public_key
+        );
+
+        client.destroy().await.unwrap();
+        server.destroy().await.unwrap();
+        bootstrap.destroy().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_sessions_close_independently() {
+        let (_task, handle, _conn_rx) = crate::spawn(offline_swarm_config()).await.unwrap();
+        let topic = [0xAD; 32];
+
+        let server = handle
+            .join_session(
+                topic,
+                JoinOpts {
+                    server: true,
+                    client: false,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        let client = handle
+            .join_session(
+                topic,
+                JoinOpts {
+                    server: false,
+                    client: true,
+                    limit: Some(2),
+                },
+            )
+            .await
+            .unwrap();
+
+        let status = handle.status(topic).await.unwrap().unwrap();
+        assert!(status.server);
+        assert!(status.client);
+        assert_eq!(status.limit, Some(2));
+
+        client.close().await.unwrap();
+        let status = handle.status(topic).await.unwrap().unwrap();
+        assert!(status.server);
+        assert!(!status.client);
+
+        server.close().await.unwrap();
+        assert!(handle.status(topic).await.unwrap().is_none());
+        handle.destroy().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_limit_follows_most_recent_session_refresh() {
+        let (_task, handle, _conn_rx) = crate::spawn(offline_swarm_config()).await.unwrap();
+        let topic = [0xAC; 32];
+
+        let server = handle
+            .join_session(
+                topic,
+                JoinOpts {
+                    server: true,
+                    client: false,
+                    limit: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        let client = handle
+            .join_session(
+                topic,
+                JoinOpts {
+                    server: false,
+                    client: true,
+                    limit: Some(2),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(handle.status(topic).await.unwrap().unwrap().limit, Some(2));
+
+        server
+            .refresh(JoinOpts {
+                server: true,
+                client: false,
+                limit: Some(3),
+            })
+            .await
+            .unwrap();
+        assert_eq!(handle.status(topic).await.unwrap().unwrap().limit, Some(3));
+
+        server.close().await.unwrap();
+        let status = handle.status(topic).await.unwrap().unwrap();
+        assert!(!status.server);
+        assert!(status.client);
+        assert_eq!(status.limit, Some(3));
+
+        client.close().await.unwrap();
+        handle.destroy().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_last_server_session_unannounces_while_client_session_remains() {
+        let bootstrap_runtime = UdxRuntime::new().unwrap();
+        let mut bootstrap_dht = DhtConfig::default();
+        bootstrap_dht.host = "127.0.0.1".to_string();
+        bootstrap_dht.firewalled = false;
+        bootstrap_dht.ephemeral = Some(false);
+        let mut bootstrap_config = HyperDhtConfig::default();
+        bootstrap_config.dht = bootstrap_dht;
+        bootstrap_config.network_watch_interval = None;
+        let (_bootstrap_task, bootstrap, _bootstrap_rx) =
+            hyperdht::spawn(&bootstrap_runtime, bootstrap_config)
+                .await
+                .unwrap();
+        let bootstrap_port = bootstrap.local_port().await.unwrap();
+        let bootstrap_addr = format!("127.0.0.1:{bootstrap_port}");
+
+        let topic = [0xB0; 32];
+        let mut swarm_config = SwarmConfig::default();
+        swarm_config.dht.dht.bootstrap = vec![bootstrap_addr.clone()];
+        swarm_config.dht.dht.port = 0;
+        swarm_config.dht.dht.ephemeral = Some(true);
+        swarm_config.dht.network_watch_interval = None;
+        let (_swarm_task, swarm, _swarm_rx) = crate::spawn(swarm_config).await.unwrap();
+        let server = swarm
+            .join_session(
+                topic,
+                JoinOpts {
+                    server: true,
+                    client: false,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        let client = swarm
+            .join_session(
+                topic,
+                JoinOpts {
+                    server: false,
+                    client: true,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        swarm.flush().await.unwrap();
+
+        let observer_runtime = UdxRuntime::new().unwrap();
+        let mut observer_config = HyperDhtConfig::default();
+        observer_config.dht.bootstrap = vec![bootstrap_addr];
+        observer_config.dht.port = 0;
+        observer_config.dht.ephemeral = Some(true);
+        observer_config.network_watch_interval = None;
+        let (_observer_task, observer, _observer_rx) =
+            hyperdht::spawn(&observer_runtime, observer_config)
+                .await
+                .unwrap();
+        observer.bootstrapped().await.unwrap();
+
+        let before = observer.lookup(topic).await.unwrap();
+        assert!(
+            before
+                .iter()
+                .flat_map(|record| record.peers.iter())
+                .any(|peer| peer.public_key == swarm.key_pair().public_key),
+            "server session must be discoverable before it is closed"
+        );
+
+        server.close().await.unwrap();
+        client.flushed().await.unwrap();
+
+        let after = observer.lookup(topic).await.unwrap();
+        assert!(
+            after
+                .iter()
+                .flat_map(|record| record.peers.iter())
+                .all(|peer| peer.public_key != swarm.key_pair().public_key),
+            "closing the final server role must remove its announcement"
+        );
+
+        client.close().await.unwrap();
+        observer.destroy().await.unwrap();
+        swarm.destroy().await.unwrap();
+        bootstrap.destroy().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn suspend_resume_preserves_topic_intent_and_rebuilds_listener() {
+        let (_task, handle, _conn_rx) = crate::spawn(offline_swarm_config()).await.unwrap();
+        let target = hash(&handle.key_pair().public_key);
+        let topic = [0xAE; 32];
+
+        handle
+            .join(
+                topic,
+                JoinOpts {
+                    server: true,
+                    client: false,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(handle.dht().router().lock().unwrap().get(&target).is_some());
+
+        handle.suspend().await.unwrap();
+        let status = handle.status(topic).await.unwrap().unwrap();
+        assert!(status.server);
+        assert!(!status.client);
+        assert!(handle.dht().router().lock().unwrap().get(&target).is_none());
+
+        handle.resume().await.unwrap();
+        let status = handle.status(topic).await.unwrap().unwrap();
+        assert!(status.server);
+        assert!(handle.dht().router().lock().unwrap().get(&target).is_some());
+
+        handle.network_changed().await.unwrap();
+        assert!(handle.status(topic).await.unwrap().is_some());
+        assert!(handle.dht().router().lock().unwrap().get(&target).is_some());
+        handle.destroy().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_unregistered_on_destroy() {
+        let config = offline_swarm_config();
+
+        let (_task, handle, _conn_rx) = crate::spawn(config).await.unwrap();
+        let target = hash(&handle.key_pair().public_key);
+        let topic = [0xBB; 32];
+
+        handle
+            .join(
+                topic,
+                JoinOpts {
+                    server: true,
+                    client: false,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        {
+            let router = handle.dht().router().lock().unwrap();
+            assert!(
+                router.get(&target).is_some(),
+                "server must be registered after join"
+            );
+        }
+
+        handle.destroy().await.unwrap();
+        // Hyperswarm destroy() is idempotent.
+        handle.destroy().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        {
+            let router = handle.dht().router().lock().unwrap();
+            assert!(
+                router.get(&target).is_none(),
+                "server must be unregistered after destroy"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn force_destroy_is_idempotent_and_skips_graceful_topic_waits() {
+        let (_task, handle, _conn_rx) = crate::spawn(offline_swarm_config()).await.unwrap();
+        handle
+            .join(
+                [0xbd; 32],
+                JoinOpts {
+                    server: true,
+                    client: false,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), handle.destroy_force(true))
+            .await
+            .expect("forced swarm destroy must complete")
+            .unwrap();
+        handle.destroy_force(true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_unregistered_on_handle_drop() {
+        let config = offline_swarm_config();
+
+        let (task, handle, _conn_rx) = crate::spawn(config).await.unwrap();
+        let dht_handle = handle.dht().clone();
+        let target = hash(&handle.key_pair().public_key);
+        let topic = [0xCC; 32];
+
+        handle
+            .join(
+                topic,
+                JoinOpts {
+                    server: true,
+                    client: false,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        {
+            let router = dht_handle.router().lock().unwrap();
+            assert!(
+                router.get(&target).is_some(),
+                "server must be registered after join"
+            );
+        }
+
+        drop(handle);
+        drop(_conn_rx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+
+        {
+            let router = dht_handle.router().lock().unwrap();
+            assert!(
+                router.get(&target).is_none(),
+                "server must be unregistered after implicit shutdown (handle drop)"
+            );
+        }
+    }
+}

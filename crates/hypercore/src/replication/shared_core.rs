@@ -1,0 +1,7490 @@
+//! Shared Hypercore sessions with Hypercore 11-style branch, snapshot, and commit semantics.
+
+use crate::messages::{Proof, RequestBlock, RequestSeek, RequestUpgrade, WireHandshake};
+use crate::{
+    AppendOptions, AppendOutcome, Hypercore, HypercoreError, Info, PartialKeypair, TruncateOptions,
+};
+use async_broadcast::{InactiveReceiver, Receiver, Sender, broadcast};
+use async_lock::Mutex;
+use async_trait::async_trait;
+use compact_encoding::CompactEncoding;
+use futures::{
+    FutureExt,
+    future::{Either, select},
+};
+use futures_timer::Delay;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{
+    Arc, Mutex as StdMutex, Weak,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant};
+
+use super::replicator::{RangeRef, RequestCancel, RequestRef};
+use super::{
+    CoreInfo, CoreMethods, CoreMethodsError, Event, PeerId, ReplicationMethods,
+    ReplicationMethodsError, Replicator, ReplicatorStats,
+};
+use super::{peer::PeerEvent, protomux::Frame, wire::WireMessage};
+
+#[cfg(all(test, feature = "corestore", not(target_arch = "wasm32")))]
+static CORESTORE_ATOM_TEST_PAUSE: AtomicBool = AtomicBool::new(false);
+#[cfg(all(test, feature = "corestore", not(target_arch = "wasm32")))]
+static CORESTORE_ATOM_TEST_STAGED: AtomicBool = AtomicBool::new(false);
+
+/// Options used to create a Hypercore session.
+#[derive(Debug, Clone, Default)]
+pub struct SessionOptions {
+    /// Session-local signing key pair. It does not mutate the underlying core key pair.
+    pub key_pair: Option<PartialKeypair>,
+    /// Explicit writable policy. `None` inherits the parent session policy.
+    pub writable: Option<bool>,
+    /// Missing-data wait policy. `None` inherits the parent session policy.
+    pub wait: Option<bool>,
+    /// Missing-data timeout in milliseconds. `None` inherits the parent session timeout.
+    pub timeout_ms: Option<u64>,
+    /// Weak sessions do not keep the shared core alive.
+    pub weak: Option<bool>,
+    /// Replication activity state. By default strong sessions are active and
+    /// weak sessions are inactive, matching Hypercore JS session creation.
+    pub active: Option<bool>,
+    /// Put the shared replicator into push-only mode. Like Hypercore JS, this
+    /// is a core-wide one-way session side effect: one session that opts in
+    /// suppresses normal outbound request selection for every session.
+    pub push_only: bool,
+    /// Freeze this handle's public snapshot head. Without `name`/`atom` this
+    /// selects an isolated storage snapshot; named/atomic snapshots keep their
+    /// underlying SessionState live like Hypercore JS.
+    pub snapshot: bool,
+    /// Create or reopen a persistent named branch.
+    pub name: Option<String>,
+    /// Replace an existing named branch with a fresh copy of the parent state.
+    pub overwrite: bool,
+    /// Create an isolated atomic branch. Kept for backwards compatibility;
+    /// use [`SessionOptions::atom`] when the branch should participate in a reusable transaction.
+    pub atomic: bool,
+    /// Shared transaction whose writes become visible when [`SharedAtom::flush`] is called.
+    pub atom: Option<SharedAtom>,
+    /// Checkout length for a named or atomic branch.
+    pub checkout: Option<u64>,
+    /// Callback invoked once when a block read starts, before storage lookup.
+    pub onseq: Option<SessionHook>,
+    /// Callback invoked immediately before a missing block is attached to the
+    /// Replicator scheduler.
+    pub onwait: Option<SessionHook>,
+    /// Session-local value codec. This is the Rust byte-oriented equivalent of
+    /// Hypercore JS's `valueEncoding`: appends encode before encryption/hash,
+    /// reads decode after authentication/decryption/padding removal.
+    pub value_encoding: Option<Arc<dyn ValueEncoding>>,
+    /// Optional whole-batch encoder. When present this takes precedence over
+    /// `value_encoding` for append batches, matching JS `encodeBatch`.
+    pub encode_batch: Option<Arc<dyn BatchEncoding>>,
+}
+
+/// Group of active remote request leases owned by one caller/session operation.
+#[derive(Debug, Clone, Default)]
+pub struct RequestContext {
+    requests: Arc<StdMutex<Vec<RequestCancel>>>,
+    destroyed: Arc<AtomicBool>,
+}
+
+impl RequestContext {
+    /// Create an empty request context.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn track(&self, request: &RequestRef) -> Result<(), HypercoreError> {
+        self.track_cancel(request.canceller())
+    }
+
+    fn track_range(&self, range: &RangeRef) -> Result<(), HypercoreError> {
+        self.track_cancel(range.canceller())
+    }
+
+    fn track_cancel(&self, request: RequestCancel) -> Result<(), HypercoreError> {
+        if self.destroyed.load(Ordering::Acquire) {
+            request.cancel();
+            return Err(HypercoreError::RequestCancelled);
+        }
+        let mut requests = self.requests.lock().expect("request context poisoned");
+        requests.retain(RequestCancel::active);
+        requests.push(request);
+        Ok(())
+    }
+
+    /// Detach every active waiter created with this context.
+    pub fn clear(&self) {
+        let mut requests = self.requests.lock().expect("request context poisoned");
+        for request in requests.iter() {
+            request.cancel();
+        }
+        requests.clear();
+    }
+
+    /// Permanently cancel this request context. Hypercore JS represents a
+    /// destroyed active-request array with a sentinel and rejects later use.
+    pub fn destroy(&self) {
+        self.destroyed.store(true, Ordering::Release);
+        self.clear();
+    }
+
+    /// Whether this context was permanently destroyed.
+    pub fn destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::Acquire)
+    }
+
+    /// Whether no live waiter remains in this context.
+    pub fn is_empty(&self) -> bool {
+        let mut requests = self.requests.lock().expect("request context poisoned");
+        requests.retain(RequestCancel::active);
+        requests.is_empty()
+    }
+}
+
+/// Per-read wait and timeout overrides.
+#[derive(Debug, Clone, Default)]
+pub struct ReadOptions {
+    /// Override the session's missing-data wait policy.
+    pub wait: Option<bool>,
+    /// Override the session timeout in milliseconds. Zero disables the timeout.
+    pub timeout_ms: Option<u64>,
+    /// Return the exact authenticated stored block, including encryption padding.
+    pub raw: bool,
+    /// Override decryption. `Some(false)` returns the encoded payload after removing
+    /// encryption padding, matching Hypercore JS `{ decrypt: false, raw: false }`.
+    pub decrypt: Option<bool>,
+    /// Request missing data even when the Replicator is configured push-only.
+    pub force: bool,
+    /// Optional active-request context for this read/seek.
+    pub context: Option<RequestContext>,
+    /// Per-read wait callback. Hypercore JS invokes this before the inherited
+    /// session wait hook.
+    pub onwait: Option<SessionHook>,
+    /// Per-read value decoder override. `None` uses the session codec.
+    pub value_encoding: Option<Arc<dyn ValueEncoding>>,
+}
+
+/// Session-local value codec.
+///
+/// Hypercore JS accepts any compact-encoding-compatible value. Rust's public
+/// core API is byte-oriented, so the dynamic compatibility boundary is a byte
+/// transform: callers can layer typed codecs on top without changing storage
+/// or request semantics.
+pub trait ValueEncoding: std::fmt::Debug + Send + Sync + 'static {
+    /// Encode one application value before encryption and Merkle hashing.
+    fn encode(&self, value: &[u8]) -> Result<Vec<u8>, HypercoreError>;
+    /// Decode one authenticated/decrypted application value.
+    fn decode(&self, value: &[u8]) -> Result<Vec<u8>, HypercoreError>;
+}
+
+/// Whole-batch encoder equivalent to Hypercore JS's `encodeBatch` hook.
+pub trait BatchEncoding: std::fmt::Debug + Send + Sync + 'static {
+    /// Encode the complete append input in one call.
+    fn encode_batch(&self, values: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, HypercoreError>;
+}
+
+/// Session read/wait callback.
+#[derive(Clone)]
+pub struct SessionHook(Arc<dyn Fn(u64) + Send + Sync + 'static>);
+
+impl std::fmt::Debug for SessionHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionHook").finish_non_exhaustive()
+    }
+}
+
+impl SessionHook {
+    /// Wrap a synchronous session callback.
+    pub fn new(callback: impl Fn(u64) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(callback))
+    }
+
+    fn call(&self, index: u64) {
+        (self.0)(index);
+    }
+}
+
+/// Stable metadata exposed to a session-local encryption provider.
+#[derive(Debug, Clone, Copy)]
+pub struct EncryptionContext {
+    /// Hypercore public key.
+    pub key: [u8; 32],
+    /// Whether the core uses compat signer-key identity.
+    pub compat: bool,
+}
+
+/// Rust equivalent of Hypercore's session-local encryption provider contract.
+/// Padding is synchronous; encryption/decryption may perform asynchronous work.
+#[async_trait]
+pub trait EncryptionProvider: std::fmt::Debug + Send + Sync + 'static {
+    /// Number of stored prefix bytes reserved for this block.
+    fn padding(&self, context: EncryptionContext, index: u64) -> usize;
+    /// Encrypt an already padded application block in place before Merkle hashing.
+    async fn encrypt(
+        &self,
+        index: u64,
+        block: &mut [u8],
+        fork: u64,
+        context: EncryptionContext,
+    ) -> Result<(), HypercoreError>;
+    /// Decrypt an authenticated stored block in place.
+    async fn decrypt(
+        &self,
+        index: u64,
+        block: &mut [u8],
+        context: EncryptionContext,
+    ) -> Result<(), HypercoreError>;
+}
+
+#[derive(Clone)]
+enum SessionEncryption {
+    Inherit,
+    Disabled,
+    Custom(Arc<dyn EncryptionProvider>),
+}
+
+impl std::fmt::Debug for SessionEncryption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inherit => f.write_str("SessionEncryption::Inherit"),
+            Self::Disabled => f.write_str("SessionEncryption::Disabled"),
+            Self::Custom(_) => f.write_str("SessionEncryption::Custom(..)"),
+        }
+    }
+}
+
+/// Options for [`SharedCore::update`].
+#[derive(Debug, Clone, Default)]
+pub struct UpdateOptions {
+    /// Allow a writable session to request a remote head update.
+    pub force: bool,
+    /// Override whether to wait for peers. By default this follows active `finding_peers` guards.
+    pub wait: Option<bool>,
+    /// Override the session timeout in milliseconds. Zero disables the timeout.
+    pub timeout_ms: Option<u64>,
+    /// Optional active-request context for the upgrade request.
+    pub context: Option<RequestContext>,
+}
+
+/// Options for committing a named/atomic session into its default parent.
+#[derive(Debug, Clone, Default)]
+pub struct CommitOptions {
+    /// Encoded Hypercore signature over the committed tree.
+    pub signature: Option<Vec<u8>>,
+    /// Signing key override used when `signature` is not supplied.
+    pub key_pair: Option<PartialKeypair>,
+    /// Commit only this logical prefix. Defaults to the source length.
+    pub length: Option<u64>,
+    /// First private tree/block index copied from the source. Defaults to the
+    /// named dependency boundary, matching SessionState.flushedLength().
+    pub tree_length: Option<u64>,
+}
+
+/// Options for mark-and-sweep GC.
+#[derive(Debug, Clone, Copy)]
+pub struct SweepOptions {
+    /// Maximum clear ranges grouped by the JS facade before awaiting them.
+    /// The storage engine serializes mutations, but retaining this value keeps
+    /// the public option and validation surface compatible.
+    pub batch_size: usize,
+}
+
+impl Default for SweepOptions {
+    fn default() -> Self {
+        Self { batch_size: 1000 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionKind {
+    Default,
+    Named,
+    Atomic,
+    Snapshot,
+}
+
+#[derive(Debug)]
+struct BranchState {
+    core: Arc<Mutex<Hypercore>>,
+    /// True when the branch is represented by a real HypercoreStorage data
+    /// pointer in the shared Corestore database rather than a seven-file copy.
+    native_corestore: bool,
+    /// Number of live named-session handles sharing this SessionState. Atomic
+    /// branches are owned by their atom/session and leave this at zero.
+    open_handles: AtomicUsize,
+    base_length: AtomicU64,
+    base_fork: AtomicU64,
+    parent_generation: AtomicU64,
+    dependency_parent: Option<Weak<Mutex<Hypercore>>>,
+    pending_user_data: StdMutex<HashMap<String, Option<Vec<u8>>>>,
+    cleared_ranges: StdMutex<Vec<(u64, u64)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    metadata_path: Option<std::path::PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    fork_metadata_path: Option<std::path::PathBuf>,
+}
+
+impl BranchState {
+    fn base_length(&self) -> u64 {
+        self.base_length.load(Ordering::Acquire)
+    }
+
+    fn base_fork(&self) -> u64 {
+        self.base_fork.load(Ordering::Acquire)
+    }
+
+    fn set_base_length(&self, length: u64) -> Result<(), HypercoreError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = self.metadata_path.as_ref() {
+            std::fs::write(path, length.to_le_bytes())?;
+        }
+        self.base_length.store(length, Ordering::Release);
+        Ok(())
+    }
+
+    fn set_base_fork(&self, fork: u64) -> Result<(), HypercoreError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = self.fork_metadata_path.as_ref() {
+            std::fs::write(path, fork.to_le_bytes())?;
+        }
+        self.base_fork.store(fork, Ordering::Release);
+        Ok(())
+    }
+
+    /// Record a dependency boundary after the destination has already committed.
+    ///
+    /// At this point returning an I/O error would falsely report that the commit failed
+    /// even though the parent state has changed. Keep the live branch coherent and treat
+    /// a failed sidecar write as a conservative persistence miss: reopening with the older
+    /// boundary merely performs more authenticated overlap checks before the next commit.
+    fn record_committed_base(&self, length: u64) {
+        self.base_length.store(length, Ordering::Release);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = self.metadata_path.as_ref()
+            && let Err(error) = std::fs::write(path, length.to_le_bytes())
+        {
+            tracing::warn!(
+                ?error,
+                ?path,
+                length,
+                "Could not persist committed named-session dependency"
+            );
+        }
+    }
+
+    fn record_committed_head(&self, length: u64, fork: u64) {
+        self.record_committed_base(length);
+        self.base_fork.store(fork, Ordering::Release);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = self.fork_metadata_path.as_ref()
+            && let Err(error) = std::fs::write(path, fork.to_le_bytes())
+        {
+            tracing::warn!(
+                ?error,
+                ?path,
+                fork,
+                "Could not persist committed named-session dependency fork"
+            );
+        }
+    }
+
+    fn is_cleared(&self, index: u64) -> bool {
+        let ranges = self
+            .cleared_ranges
+            .lock()
+            .expect("branch clear journal poisoned");
+        let pos = ranges.partition_point(|&(start, _)| start <= index);
+        pos != 0 && index < ranges[pos - 1].1
+    }
+
+    fn overlaps_clear(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        let ranges = self
+            .cleared_ranges
+            .lock()
+            .expect("branch clear journal poisoned");
+        let pos = ranges.partition_point(|&(_, range_end)| range_end <= start);
+        pos < ranges.len() && ranges[pos].0 < end
+    }
+
+    fn record_clear(&self, start: u64, end: u64) -> Result<(), HypercoreError> {
+        if start >= end {
+            return Ok(());
+        }
+        let mut ranges = self
+            .cleared_ranges
+            .lock()
+            .expect("branch clear journal poisoned");
+        let mut insert = ranges.partition_point(|&(range_start, _)| range_start < start);
+        let mut merged_start = start;
+        let mut merged_end = end;
+        if insert != 0 && ranges[insert - 1].1 >= start {
+            insert -= 1;
+            merged_start = merged_start.min(ranges[insert].0);
+            merged_end = merged_end.max(ranges[insert].1);
+        }
+        let mut remove_end = insert;
+        while remove_end < ranges.len() && ranges[remove_end].0 <= merged_end {
+            merged_start = merged_start.min(ranges[remove_end].0);
+            merged_end = merged_end.max(ranges[remove_end].1);
+            remove_end += 1;
+        }
+        ranges.splice(insert..remove_end, [(merged_start, merged_end)]);
+        Ok(())
+    }
+
+    fn record_available(&self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let mut ranges = self
+            .cleared_ranges
+            .lock()
+            .expect("branch clear journal poisoned");
+        let first = ranges.partition_point(|&(_, range_end)| range_end <= start);
+        let mut last = first;
+        let mut replacement = Vec::with_capacity(2);
+        while last < ranges.len() && ranges[last].0 < end {
+            let (range_start, range_end) = ranges[last];
+            if range_start < start {
+                replacement.push((range_start, start));
+            }
+            if range_end > end {
+                replacement.push((end, range_end));
+            }
+            last += 1;
+        }
+        if first != last {
+            ranges.splice(first..last, replacement);
+        }
+    }
+
+    fn cleared_ranges_snapshot(&self) -> Vec<(u64, u64)> {
+        self.cleared_ranges
+            .lock()
+            .expect("branch clear journal poisoned")
+            .clone()
+    }
+
+    async fn finish_atomic_epoch(&self, length: u64, fork: u64, parent_generation: u64) {
+        self.record_committed_head(length, fork);
+        self.parent_generation
+            .store(parent_generation, Ordering::Release);
+        self.pending_user_data
+            .lock()
+            .expect("atomic user-data journal poisoned")
+            .clear();
+        self.cleared_ranges
+            .lock()
+            .expect("branch clear journal poisoned")
+            .clear();
+        self.core.lock().await.storage.replace_journal(Vec::new());
+    }
+
+    fn finish_named_commit(&self, length: u64, parent_generation: u64) {
+        let mut clears = self
+            .cleared_ranges
+            .lock()
+            .expect("branch clear journal poisoned");
+        for range in clears.iter_mut() {
+            range.0 = range.0.max(length);
+        }
+        clears.retain(|(start, end)| start < end);
+        drop(clears);
+
+        self.record_committed_base(length);
+        self.parent_generation
+            .store(parent_generation, Ordering::Release);
+    }
+}
+
+async fn materialize_dependency_view(
+    mut rebased: Hypercore,
+    branch: &Arc<BranchState>,
+    journal: bool,
+) -> Result<Hypercore, HypercoreError> {
+    let base_length = branch.base_length();
+    let base_fork = branch.base_fork();
+    if journal {
+        rebased.storage.start_journal();
+    }
+
+    let mut source = branch.core.lock().await;
+    if rebased.length() > base_length
+        || (rebased.length() == base_length && rebased.fork() != base_fork)
+    {
+        rebased
+            .stage_dependency_checkout(base_length, base_fork)
+            .await?;
+    } else if rebased.length() < base_length {
+        rebased
+            .stage_sparse_dependency_from(&mut source, base_length, base_fork)
+            .await?;
+    }
+    if source.length() > base_length {
+        rebased
+            .stage_sparse_suffix_from(&mut source, base_length)
+            .await?;
+    }
+    drop(source);
+    Ok(rebased)
+}
+
+async fn materialize_atomic_view(
+    rebased: Hypercore,
+    branch: &Arc<BranchState>,
+    journal: bool,
+) -> Result<Hypercore, HypercoreError> {
+    let mut rebased = materialize_dependency_view(rebased, branch, journal).await?;
+
+    // Branch-owned clears shadow the private suffix. Dependency clears are
+    // applied against the live parent during publication where packed Data
+    // offsets are authoritative.
+    let boundary = branch.base_length();
+    let mut cleared_suffix = false;
+    for (start, end) in branch.cleared_ranges_snapshot() {
+        let start = start.max(boundary);
+        if start < end {
+            rebased.clear(start, end).await?;
+            cleared_suffix = true;
+        }
+    }
+    if cleared_suffix {
+        rebased.flush().await?;
+    }
+    Ok(rebased)
+}
+
+async fn materialize_named_view(
+    rebased: Hypercore,
+    branch: &Arc<BranchState>,
+    journal: bool,
+) -> Result<Hypercore, HypercoreError> {
+    let mut rebased = materialize_dependency_view(rebased, branch, journal).await?;
+    // Named SessionState heads are local/unsigned. Persist the combined
+    // parent-prefix + private suffix authentication state without a key.
+    rebased.persist_staged_head(None).await?;
+    Ok(rebased)
+}
+
+async fn rebase_atomic_branch(
+    target: &Arc<Mutex<Hypercore>>,
+    branch: &Arc<BranchState>,
+    key_pair: Option<&PartialKeypair>,
+) -> Result<(), HypercoreError> {
+    let mut parent = target.lock().await;
+    if parent.storage.generation() == branch.parent_generation.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    rebase_atomic_branch_locked(&mut parent, branch, key_pair).await
+}
+
+async fn rebase_atomic_branch_locked(
+    parent: &mut Hypercore,
+    branch: &Arc<BranchState>,
+    key_pair: Option<&PartialKeypair>,
+) -> Result<(), HypercoreError> {
+    let parent_generation = parent.storage.generation();
+    // Publication must materialize the atom over the parent's current complete
+    // availability page even when the parent generation is unchanged. The
+    // live atom view deliberately keeps dependency bits sparse; writing that
+    // sparse page directly would clear untouched parent blocks.
+    let rebased = parent.branch_copy(None).await?;
+    let mut rebased = materialize_atomic_view(rebased, branch, true).await?;
+    // The private sparse suffix is the atom's final authenticated state. Once
+    // its dependency prefix is grafted from the current parent, persist that
+    // one final head rather than replaying every historical append/truncate.
+    rebased.persist_staged_head(key_pair).await?;
+    rebased.flush().await?;
+    let delta = rebased.storage.journal_snapshot();
+    rebased.storage.replace_journal(delta);
+    *branch.core.lock().await = rebased;
+    branch
+        .parent_generation
+        .store(parent_generation, Ordering::Release);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct SessionLocal {
+    key_pair: StdMutex<Option<PartialKeypair>>,
+    writable: AtomicBool,
+    active: AtomicBool,
+    finding_peers: AtomicUsize,
+    marking: AtomicBool,
+    closed: AtomicBool,
+    active_requests: RequestContext,
+    close_signal: Sender<()>,
+    _close_guard: InactiveReceiver<()>,
+    atom_registry: StdMutex<Option<Weak<StdMutex<Vec<AtomEntry>>>>>,
+    onseq: Option<SessionHook>,
+    onwait: Option<SessionHook>,
+    value_encoding: StdMutex<Option<Arc<dyn ValueEncoding>>>,
+    encode_batch: StdMutex<Option<Arc<dyn BatchEncoding>>>,
+    encryption: StdMutex<SessionEncryption>,
+    extensions: StdMutex<HashMap<String, SessionExtensionState>>,
+    next_extension_id: AtomicU64,
+}
+
+/// Raw Hypercore extension message callback.
+#[derive(Clone)]
+pub struct ExtensionHandler(Arc<dyn Fn(Vec<u8>, PeerId) + Send + Sync + 'static>);
+
+impl std::fmt::Debug for ExtensionHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtensionHandler").finish_non_exhaustive()
+    }
+}
+
+impl ExtensionHandler {
+    /// Wrap a raw extension callback.
+    pub fn new(callback: impl Fn(Vec<u8>, PeerId) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(callback))
+    }
+
+    fn call(&self, message: Vec<u8>, peer: PeerId) {
+        (self.0)(message, peer);
+    }
+}
+
+#[derive(Clone)]
+struct SessionExtensionState {
+    id: u64,
+    on_message: Option<ExtensionHandler>,
+}
+
+impl std::fmt::Debug for SessionExtensionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionExtensionState")
+            .field("id", &self.id)
+            .field("on_message", &self.on_message.as_ref().map(|_| "callback"))
+            .finish()
+    }
+}
+
+/// Session-owned Hypercore extension registration.
+#[derive(Debug, Clone)]
+pub struct Extension {
+    family: Weak<SessionFamily>,
+    local: Weak<SessionLocal>,
+    name: String,
+    id: u64,
+}
+
+impl Extension {
+    fn live(&self) -> Result<(Arc<SessionFamily>, Arc<SessionLocal>), HypercoreError> {
+        let family = self
+            .family
+            .upgrade()
+            .ok_or_else(|| HypercoreError::SessionClosed {
+                context: "Hypercore extension session is closed".into(),
+            })?;
+        let local = self
+            .local
+            .upgrade()
+            .ok_or_else(|| HypercoreError::SessionClosed {
+                context: "Hypercore extension session is closed".into(),
+            })?;
+        if local.closed.load(Ordering::Acquire) {
+            return Err(HypercoreError::SessionClosed {
+                context: "Hypercore extension session is closed".into(),
+            });
+        }
+        let current = local
+            .extensions
+            .lock()
+            .expect("session extension registry poisoned")
+            .get(&self.name)
+            .cloned();
+        if current.as_ref().is_none_or(|state| state.id != self.id) {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!("Extension '{}' was destroyed", self.name),
+            });
+        }
+        Ok((family, local))
+    }
+
+    /// Send one raw extension payload to an attached peer.
+    pub async fn send(&self, message: Vec<u8>, peer: PeerId) -> Result<(), HypercoreError> {
+        let (family, _local) = self.live()?;
+        let wire = family
+            .replicator
+            .lock()
+            .await
+            .extension(peer, &self.name, message)?;
+        family
+            .replication_outgoing
+            .lock()
+            .expect("replication output queue poisoned")
+            .push_back((peer, wire));
+        Ok(())
+    }
+
+    /// Broadcast one raw extension payload to every attached peer.
+    pub async fn broadcast(&self, message: Vec<u8>) -> Result<(), HypercoreError> {
+        let (family, _local) = self.live()?;
+        let mut replicator = family.replicator.lock().await;
+        let peers = replicator.peer_ids();
+        let mut outgoing = Vec::with_capacity(peers.len());
+        for peer in peers {
+            outgoing.push((
+                peer,
+                replicator.extension(peer, &self.name, message.clone())?,
+            ));
+        }
+        drop(replicator);
+        family
+            .replication_outgoing
+            .lock()
+            .expect("replication output queue poisoned")
+            .extend(outgoing);
+        Ok(())
+    }
+
+    /// Remove this registration. A newer registration with the same name is
+    /// left intact.
+    pub fn destroy(&self) {
+        let Some(local) = self.local.upgrade() else {
+            return;
+        };
+        let mut extensions = local
+            .extensions
+            .lock()
+            .expect("session extension registry poisoned");
+        if extensions
+            .get(&self.name)
+            .is_some_and(|state| state.id == self.id)
+        {
+            extensions.remove(&self.name);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SnapshotRegistration {
+    source: Weak<Mutex<Hypercore>>,
+    compat_length: Weak<AtomicU64>,
+}
+
+#[derive(Debug)]
+struct SessionFamily {
+    root: Arc<Mutex<Hypercore>>,
+    replicator: Mutex<Replicator>,
+    replication_outgoing: StdMutex<VecDeque<(PeerId, WireMessage)>>,
+    discovery_id: String,
+    lifecycle: StdMutex<()>,
+    closing: AtomicBool,
+    named_creation: [Mutex<()>; 16],
+    named: StdMutex<HashMap<String, Weak<BranchState>>>,
+    branches: StdMutex<Vec<Weak<BranchState>>>,
+    snapshots: StdMutex<Vec<SnapshotRegistration>>,
+    handles: StdMutex<Vec<Weak<SessionLocal>>>,
+    shutdown: Sender<()>,
+    _shutdown_guard: InactiveReceiver<()>,
+    strong_sessions: AtomicUsize,
+    active_sessions: AtomicUsize,
+    finding_peers: AtomicUsize,
+}
+
+fn register_branch(family: &SessionFamily, branch: &Arc<BranchState>) {
+    let mut registry = family.branches.lock().expect("branch registry poisoned");
+    let mut present = false;
+    registry.retain(|weak| {
+        let Some(existing) = weak.upgrade() else {
+            return false;
+        };
+        if Arc::ptr_eq(&existing, branch) {
+            present = true;
+        }
+        true
+    });
+    if !present {
+        registry.push(Arc::downgrade(branch));
+    }
+}
+
+fn named_creation_shard(name: &str) -> usize {
+    // Small deterministic FNV-1a shard selector. Session creation only needs
+    // to serialize the same/nearby names, not every unrelated named session.
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash as usize) & 15
+}
+
+fn decrement_nonzero(counter: &AtomicUsize) -> Option<usize> {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            current.checked_sub(1)
+        })
+        .ok()
+        .map(|previous| previous - 1)
+}
+
+fn subtract_saturating(counter: &AtomicUsize, amount: usize) {
+    if amount == 0 {
+        return;
+    }
+    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        Some(current.saturating_sub(amount))
+    });
+}
+
+/// RAII guard returned by [`SharedCore::finding_peers`].
+#[derive(Debug)]
+pub struct FindingPeers {
+    family: Weak<SessionFamily>,
+    local: Weak<SessionLocal>,
+    active: bool,
+}
+
+impl FindingPeers {
+    /// End this peer-discovery interval early. Calling this more than once is harmless.
+    pub fn done(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let (Some(family), Some(local)) = (self.family.upgrade(), self.local.upgrade()) else {
+            return;
+        };
+        let _lifecycle = family.lifecycle.lock().expect("session lifecycle poisoned");
+        if local.closed.load(Ordering::Acquire) || family.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = decrement_nonzero(&local.finding_peers);
+        let _ = decrement_nonzero(&family.finding_peers);
+    }
+}
+
+impl Drop for FindingPeers {
+    fn drop(&mut self) {
+        self.done();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AtomEntry {
+    target: Arc<Mutex<Hypercore>>,
+    branch: Arc<BranchState>,
+    local: Weak<SessionLocal>,
+}
+
+/// A reusable Hypercore-style storage atom.
+///
+/// Sessions created with the same atom remain isolated from their parent cores until
+/// [`SharedAtom::flush`] publishes every registered branch. The atom can be flushed
+/// repeatedly; each successful flush starts a new dependency epoch for later edits.
+#[derive(Debug, Clone)]
+pub struct SharedAtom {
+    entries: Arc<StdMutex<Vec<AtomEntry>>>,
+    flush_lock: Arc<Mutex<()>>,
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    corestore_atoms: Arc<StdMutex<HashMap<usize, crate::storage::CorestoreAtom>>>,
+}
+
+impl Default for SharedAtom {
+    fn default() -> Self {
+        Self {
+            entries: Arc::new(StdMutex::new(Vec::new())),
+            flush_lock: Arc::new(Mutex::new(())),
+            #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+            corestore_atoms: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl SharedAtom {
+    /// Create an empty transaction.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn register(&self, entry: AtomEntry) {
+        let mut entries = self.entries.lock().expect("atom registry poisoned");
+        if entries
+            .iter()
+            .any(|existing| Arc::ptr_eq(&existing.branch, &entry.branch))
+        {
+            return;
+        }
+        entries.push(entry);
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    fn corestore_atom_for(
+        &self,
+        storage: &crate::Storage,
+    ) -> Result<crate::storage::CorestoreAtom, HypercoreError> {
+        let identity =
+            storage
+                .corestore_db_identity()
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "Corestore atom requested for non-Corestore storage".into(),
+                })?;
+        let mut atoms = self
+            .corestore_atoms
+            .lock()
+            .expect("Corestore atom registry poisoned");
+        if let Some(atom) = atoms.get(&identity) {
+            return Ok(atom.clone());
+        }
+        let atom = storage.create_corestore_atom()?;
+        atoms.insert(identity, atom.clone());
+        Ok(atom)
+    }
+
+    /// Publish every atomic session registered with this transaction.
+    pub async fn flush(&self) -> Result<(), HypercoreError> {
+        // Keep the public future small. The publication state machine holds
+        // several transaction/undo variants and otherwise exceeds Rust's
+        // standard 2 MiB test-thread stack before it is first polled.
+        Box::pin(self.flush_inner()).await
+    }
+
+    async fn flush_inner(&self) -> Result<(), HypercoreError> {
+        let _flush = self.flush_lock.lock().await;
+        let entries = self.entries.lock().expect("atom registry poisoned").clone();
+        let mut live = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Some(local) = entry.local.upgrade() else {
+                continue;
+            };
+            if local.closed.load(Ordering::Acquire) {
+                return Err(HypercoreError::SessionClosed {
+                    context: "Cannot flush a closed atomized session".into(),
+                });
+            }
+            let key_pair = local
+                .key_pair
+                .lock()
+                .expect("session key pair poisoned")
+                .clone();
+            live.push((entry, key_pair));
+        }
+
+        // A legacy RandomAccess core and a Corestore core cannot share one
+        // crash-atomic storage transaction. Likewise, two separate Corestore
+        // databases need two RocksDB writes. Reject those shapes before any
+        // parent state is touched instead of silently weakening SharedAtom's
+        // all-or-nothing contract.
+        let mut corestore_db = None;
+        let mut saw_legacy = false;
+        for (entry, _) in &live {
+            let target = entry.target.lock().await;
+            if let Some(identity) = target.storage.corestore_db_identity() {
+                if let Some(existing) = corestore_db
+                    && existing != identity
+                {
+                    return Err(HypercoreError::InvalidOperation {
+                        context: "A SharedAtom cannot span multiple Corestore databases".into(),
+                    });
+                }
+                corestore_db = Some(identity);
+            } else {
+                saw_legacy = true;
+            }
+        }
+        if corestore_db.is_some() && saw_legacy {
+            return Err(HypercoreError::InvalidOperation {
+                context: "A SharedAtom cannot mix Corestore and legacy RandomAccess storage".into(),
+            });
+        }
+
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if corestore_db.is_some() {
+            if live.iter().any(|(entry, _)| !entry.branch.native_corestore) {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Corestore SharedAtom contains a non-native atomic branch".into(),
+                });
+            }
+
+            // Lock each distinct root once. Participant publication order below
+            // remains registration/staging order, matching HypercoreStorage View.
+            // This is the same order used by the single-session publication
+            // path and prevents an ordinary root mutation from racing the one
+            // RocksDB publication boundary.
+            let mut root_targets = Vec::<Arc<Mutex<Hypercore>>>::new();
+            for (entry, _) in &live {
+                if !root_targets
+                    .iter()
+                    .any(|target| Arc::ptr_eq(target, &entry.target))
+                {
+                    root_targets.push(entry.target.clone());
+                }
+            }
+            root_targets.sort_by_key(|target| Arc::as_ptr(target) as usize);
+            let mut roots = Vec::with_capacity(root_targets.len());
+            for target in &root_targets {
+                roots.push(target.clone().lock_arc().await);
+            }
+
+            // The atomized Corestore Storage already has a transaction open.
+            // Flushing it only seals native logical record operations into the
+            // shared atom overlay. It does not write RocksDB yet.
+            let mut branches = Vec::with_capacity(live.len());
+            for (entry, _) in &live {
+                let mut core = entry.branch.core.clone().lock_arc().await;
+                core.flush().await?;
+                let published_length = core.length();
+                let published_fork = core.fork();
+                branches.push((
+                    core,
+                    entry.branch.clone(),
+                    entry.target.clone(),
+                    published_length,
+                    published_fork,
+                ));
+            }
+
+            #[cfg(all(test, feature = "corestore", not(target_arch = "wasm32")))]
+            {
+                CORESTORE_ATOM_TEST_STAGED.store(true, Ordering::Release);
+                while CORESTORE_ATOM_TEST_PAUSE.load(Ordering::Acquire) {
+                    async_std::task::yield_now().await;
+                }
+            }
+
+            let mut prepared = Vec::with_capacity(branches.len());
+            for (core, _, _, _, _) in &branches {
+                let transaction =
+                    core.storage
+                        .prepared_corestore_transaction()
+                        .ok_or_else(|| HypercoreError::InvalidOperation {
+                            context: "Corestore atom participant has no staged transaction".into(),
+                        })?;
+                prepared.push(transaction);
+            }
+            if let Err(error) = crate::storage::commit_prepared_corestore(&prepared) {
+                for (core, _, _, _, _) in &mut branches {
+                    if core.storage.transaction_active() {
+                        let _ = core.storage.rollback_transaction().await;
+                        let _ = core.storage.begin_transaction();
+                    }
+                }
+                return Err(error);
+            }
+
+            // The RocksDB batch is durable now. Promote each branch's staged
+            // state and immediately open a fresh private transaction so the
+            // same atomized session can continue to accumulate another epoch.
+            let mut published = Vec::with_capacity(branches.len());
+            for (mut core, branch, target, published_length, published_fork) in branches {
+                core.storage
+                    .finalize_corestore_transaction_after_external_commit()?;
+                core.storage.begin_transaction()?;
+                published.push((branch, target, published_length, published_fork));
+            }
+
+            // Root Hypercore objects are ordinary live readers of the same DB.
+            // Reload them only after the single shared batch has committed so
+            // no observer can see a partially published multi-core atom.
+            let mut parent_generations = HashMap::<usize, u64>::new();
+            for (target, root) in root_targets.iter().zip(roots.iter_mut()) {
+                root.reload_from_storage().await?;
+                parent_generations.insert(Arc::as_ptr(target) as usize, root.storage.generation());
+            }
+            drop(roots);
+
+            for (branch, target, published_length, published_fork) in published {
+                let parent_generation = parent_generations
+                    .get(&(Arc::as_ptr(&target) as usize))
+                    .copied()
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "Missing parent generation after Corestore atom publication"
+                            .into(),
+                    })?;
+                branch
+                    .finish_atomic_epoch(published_length, published_fork, parent_generation)
+                    .await;
+            }
+            return Ok(());
+        }
+
+        // Keep every undo log until all participating cores have published. If a
+        // later core fails, restore earlier cores in reverse order so `flush()`
+        // has true all-or-nothing semantics across the shared atom.
+        let mut applied: Vec<(Arc<Mutex<Hypercore>>, Arc<BranchState>, AppliedAtomicState)> =
+            Vec::with_capacity(live.len());
+        for (entry, key_pair) in live {
+            match apply_atomic_storage_state(&entry.target, &entry.branch, key_pair.as_ref()).await
+            {
+                Ok(state) => applied.push((entry.target.clone(), entry.branch.clone(), state)),
+                Err(error) => {
+                    let mut rollback_error = None;
+                    for (target, _, state) in applied.drain(..).rev() {
+                        if let Err(err) = rollback_atomic_storage_state(&target, state).await
+                            && rollback_error.is_none()
+                        {
+                            rollback_error = Some(err);
+                        }
+                    }
+                    if let Some(rollback_error) = rollback_error {
+                        return Err(HypercoreError::InvalidOperation {
+                            context: format!(
+                                "Shared atom failed ({error}) and rollback also failed ({rollback_error})"
+                            ),
+                        });
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        for (_, branch, state) in applied {
+            branch
+                .finish_atomic_epoch(
+                    state.published_length,
+                    state.published_fork,
+                    state.parent_generation,
+                )
+                .await;
+        }
+        Ok(())
+    }
+}
+
+/// Owned Hypercore Protomux channel state. The application supplies the outer
+/// encrypted/framed duplex transport; this object owns Hypercore channel open,
+/// handshake authentication, wire decode/dispatch, per-peer output and detach.
+#[derive(Debug)]
+pub struct ProtocolChannel {
+    core: SharedCore,
+    peer: PeerId,
+    channel_id: u64,
+    discovery_key: [u8; 32],
+    closed: AtomicBool,
+}
+
+impl ProtocolChannel {
+    /// Scheduler peer id associated with this channel.
+    pub const fn peer(&self) -> PeerId {
+        self.peer
+    }
+
+    /// Protomux channel id used by this owner.
+    pub const fn channel_id(&self) -> u64 {
+        self.channel_id
+    }
+
+    /// Validate and accept the remote `hypercore/alpha` open frame.
+    pub async fn accept_open(&self, frame: &Frame) -> Result<(), HypercoreError> {
+        let Frame::Open {
+            protocol,
+            id,
+            handshake,
+            ..
+        } = frame
+        else {
+            return Err(HypercoreError::BadArgument {
+                context: "Expected a Protomux channel-open frame".into(),
+            });
+        };
+        if protocol != "hypercore/alpha" {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!("Unexpected Protomux protocol {protocol}"),
+            });
+        }
+        if id.as_deref() != Some(self.discovery_key.as_slice()) {
+            return Err(HypercoreError::InvalidChecksum {
+                context: "Hypercore Protomux discovery key does not match".into(),
+            });
+        }
+        let (handshake, _) = WireHandshake::decode(handshake)?;
+        self.core
+            .accept_replication_handshake(self.peer, &handshake)
+            .await
+    }
+
+    /// Feed one complete Protomux packet. Control open/close and Hypercore
+    /// messages are handled here; unrelated channels are ignored.
+    pub async fn receive(&self, packet: &[u8]) -> Result<Vec<PeerEvent>, HypercoreError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(HypercoreError::SessionClosed {
+                context: "Replication channel is closed".into(),
+            });
+        }
+        let frames = Frame::decode(packet)?;
+        let mut events = Vec::new();
+        for frame in frames {
+            match &frame {
+                Frame::Open { .. } => self.accept_open(&frame).await?,
+                Frame::Reject { channel_id } if *channel_id == self.channel_id => {
+                    self.closed.store(true, Ordering::Release);
+                    self.core.remove_replication_peer(self.peer).await?;
+                }
+                Frame::Close { channel_id } if *channel_id == self.channel_id => {
+                    self.closed.store(true, Ordering::Release);
+                    self.core.remove_replication_peer(self.peer).await?;
+                }
+                Frame::Message { channel_id, .. } if *channel_id == self.channel_id => {
+                    if let Some((_, message)) = WireMessage::decode_frame(&frame)? {
+                        events.extend(self.core.replication_message(self.peer, message).await?);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(events)
+    }
+
+    /// Drain this peer's queued Hypercore messages as complete Protomux frames.
+    pub fn drain(&self) -> Result<Vec<Vec<u8>>, HypercoreError> {
+        self.core
+            .replication_outgoing_for(self.peer)
+            .into_iter()
+            .map(|message| {
+                message
+                    .encode_frame(self.channel_id)
+                    .map_err(HypercoreError::from)
+            })
+            .collect()
+    }
+
+    /// Detach the scheduler peer and return the Protomux close frame.
+    pub async fn close(&self) -> Result<Vec<u8>, HypercoreError> {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.core.remove_replication_peer(self.peer).await?;
+        }
+        Ok(Frame::close(self.channel_id)?)
+    }
+}
+
+/// A Hypercore session handle.
+///
+/// Ordinary sessions share one mutable state. Named and atomic sessions own branch states;
+/// snapshots own an isolated read-only state. A single reference-counted state object is used
+/// per shared state, rather than reference-counting individual stores or tree nodes.
+#[derive(Debug, Clone)]
+pub struct SharedCore {
+    state: Arc<Mutex<Hypercore>>,
+    family: Arc<SessionFamily>,
+    kind: SessionKind,
+    name: Option<String>,
+    branch: Option<Arc<BranchState>>,
+    snapshot_compat_length: Option<Arc<AtomicU64>>,
+    snapshot_reorg_limit: Option<Arc<AtomicU64>>,
+    snapshot_length: Option<u64>,
+    snapshot_byte_length: Option<i64>,
+    readonly: bool,
+    wait: bool,
+    timeout_ms: u64,
+    weak: bool,
+    local: Arc<SessionLocal>,
+}
+
+impl From<Hypercore> for SharedCore {
+    fn from(core: Hypercore) -> Self {
+        let key_pair = core.key_pair().cloned();
+        let writable = core.writable();
+        let readonly = core.readonly();
+        let wait = core.wait();
+        let timeout_ms = core.timeout();
+        let active = core.active();
+        let discovery_id = crate::encode_id(&core.discovery_key());
+        let mut replicator_options = core.replicator_options();
+        // Core open enters repair mode when the authenticated head exists but
+        // its roots are missing. Hypercore JS immediately makes the shared
+        // replicator push-only in that state.
+        if core.repair_mode() {
+            replicator_options.push_only = true;
+        }
+        let state = Arc::new(Mutex::new(core));
+        let (mut close_signal, close_receiver) = broadcast(1);
+        close_signal.set_await_active(false);
+        let close_guard = close_receiver.deactivate();
+        let local = Arc::new(SessionLocal {
+            key_pair: StdMutex::new(key_pair),
+            writable: AtomicBool::new(writable),
+            active: AtomicBool::new(active),
+            finding_peers: AtomicUsize::new(0),
+            marking: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            active_requests: RequestContext::new(),
+            close_signal,
+            _close_guard: close_guard,
+            atom_registry: StdMutex::new(None),
+            onseq: None,
+            onwait: None,
+            value_encoding: StdMutex::new(None),
+            encode_batch: StdMutex::new(None),
+            encryption: StdMutex::new(SessionEncryption::Inherit),
+            extensions: StdMutex::new(HashMap::new()),
+            next_extension_id: AtomicU64::new(1),
+        });
+        let (mut shutdown, shutdown_receiver) = broadcast(1);
+        shutdown.set_await_active(false);
+        let shutdown_guard = shutdown_receiver.deactivate();
+        let mut replicator = Replicator::with_options(replicator_options);
+        replicator.set_initial_activity(usize::from(active));
+        let family = Arc::new(SessionFamily {
+            root: state.clone(),
+            replicator: Mutex::new(replicator),
+            replication_outgoing: StdMutex::new(VecDeque::new()),
+            discovery_id,
+            lifecycle: StdMutex::new(()),
+            closing: AtomicBool::new(false),
+            named_creation: std::array::from_fn(|_| Mutex::new(())),
+            named: StdMutex::new(HashMap::new()),
+            branches: StdMutex::new(Vec::new()),
+            snapshots: StdMutex::new(Vec::new()),
+            handles: StdMutex::new(vec![Arc::downgrade(&local)]),
+            shutdown,
+            _shutdown_guard: shutdown_guard,
+            strong_sessions: AtomicUsize::new(1),
+            active_sessions: AtomicUsize::new(usize::from(active)),
+            finding_peers: AtomicUsize::new(0),
+        });
+        Self {
+            state,
+            family,
+            kind: SessionKind::Default,
+            name: None,
+            branch: None,
+            snapshot_compat_length: None,
+            snapshot_reorg_limit: None,
+            snapshot_length: None,
+            snapshot_byte_length: None,
+            readonly,
+            wait,
+            timeout_ms,
+            weak: false,
+            local,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AppliedAtomicState {
+    undo: crate::storage::StorageUndo,
+    outcome: AppendOutcome,
+    published_length: u64,
+    published_fork: u64,
+    parent_generation: u64,
+}
+
+async fn rollback_transaction_error(
+    core: &mut Hypercore,
+    error: HypercoreError,
+    operation: &str,
+) -> HypercoreError {
+    if let Err(rollback_error) = core.storage.rollback_transaction().await {
+        return HypercoreError::InvalidOperation {
+            context: format!(
+                "{operation} failed ({error}) and storage rollback failed ({rollback_error})"
+            ),
+        };
+    }
+    if let Err(reload_error) = core.reload_from_storage().await {
+        return HypercoreError::InvalidOperation {
+            context: format!(
+                "{operation} failed ({error}); storage rolled back but live-state reload failed ({reload_error})"
+            ),
+        };
+    }
+    error
+}
+
+/// Publish the exact storage mutations produced by an atomized branch.
+///
+/// This is deliberately below the Hypercore append/truncate API. Replaying
+/// blocks would manufacture new signatures, cannot represent sparse clears,
+/// and can resurrect dependency bytes that the parent removed after the atom
+/// was created. The storage journal contains only writes/deletes/truncations
+/// actually made by the atom view, so untouched parent state remains live.
+async fn apply_atomic_storage_state(
+    target: &Arc<Mutex<Hypercore>>,
+    branch: &Arc<BranchState>,
+    key_pair: Option<&PartialKeypair>,
+) -> Result<AppliedAtomicState, HypercoreError> {
+    let mut dst = target.lock().await;
+    apply_atomic_storage_state_locked(&mut dst, branch, key_pair).await
+}
+
+async fn apply_atomic_storage_state_locked(
+    dst: &mut Hypercore,
+    branch: &Arc<BranchState>,
+    key_pair: Option<&PartialKeypair>,
+) -> Result<AppliedAtomicState, HypercoreError> {
+    rebase_atomic_branch_locked(dst, branch, key_pair).await?;
+    let parent_user_data = dst.user_data_entries().await?;
+    let remote_contiguous_length = dst.remote_contiguous_length();
+    let recovering = dst.recovering();
+    let touched_user_data = branch
+        .pending_user_data
+        .lock()
+        .expect("atomic user-data journal poisoned")
+        .clone();
+
+    let mut src = branch.core.lock().await;
+    // A Rust branch keeps its own compact header. Rebase the fields that are
+    // CoreStorage-global before flushing it so the final journalled header does
+    // not overwrite unrelated parent user data/hints with values captured when
+    // the branch was created.
+    src.sync_dependency_metadata(
+        &parent_user_data,
+        &touched_user_data,
+        remote_contiguous_length,
+        recovering,
+    )
+    .await?;
+    // Materialize any pending tree/bitfield traces into the branch journal.
+    src.flush().await?;
+    let delta = src.storage.journal_snapshot();
+
+    // Apply the branch delta and dependency clears exactly once inside one
+    // recoverable storage transaction. Earlier code previewed the delta,
+    // rolled it back, reloaded the core, and then applied the same writes a
+    // second time just to derive packed Data clear offsets. Computing clears
+    // against the already-staged transactional state removes that duplicate
+    // I/O while preserving a cross-core undo record for SharedAtom::flush().
+    let dependency_clears = branch
+        .cleared_ranges_snapshot()
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let end = end.min(branch.base_length());
+            (start < end).then_some((start, end))
+        })
+        .collect::<Vec<_>>();
+
+    let saved_journal = dst.storage.journal_snapshot();
+    dst.storage.begin_transaction()?;
+    let publication = async {
+        dst.storage.apply_unjournaled(&delta).await?;
+        dst.reload_from_storage().await?;
+
+        if !dependency_clears.is_empty() {
+            dst.storage.start_journal();
+            for (start, end) in dependency_clears {
+                dst.clear(start, end).await?;
+            }
+            dst.flush().await?;
+        }
+        Ok::<(), HypercoreError>(())
+    }
+    .await;
+
+    if let Err(error) = publication {
+        let error = rollback_transaction_error(dst, error, "Atomic publication").await;
+        dst.storage.replace_journal(saved_journal);
+        return Err(error);
+    }
+
+    let undo = dst.storage.seal_transaction()?;
+    dst.storage.replace_journal(saved_journal);
+
+    Ok(AppliedAtomicState {
+        outcome: AppendOutcome {
+            length: dst.length(),
+            byte_length: dst.encoded_byte_length(),
+        },
+        published_length: dst.length(),
+        published_fork: dst.fork(),
+        parent_generation: dst.storage.generation(),
+        undo,
+    })
+}
+
+async fn rollback_atomic_storage_state(
+    target: &Arc<Mutex<Hypercore>>,
+    applied: AppliedAtomicState,
+) -> Result<(), HypercoreError> {
+    let mut dst = target.lock().await;
+    rollback_atomic_storage_state_locked(&mut dst, applied).await
+}
+
+async fn rollback_atomic_storage_state_locked(
+    dst: &mut Hypercore,
+    applied: AppliedAtomicState,
+) -> Result<(), HypercoreError> {
+    dst.storage.rollback(applied.undo).await?;
+    dst.reload_from_storage().await
+}
+
+/// Legacy bounded atomic commit. `SharedAtom::flush()` never uses this path;
+/// it exists only for the Rust-only `commit(branch, Some(length))` API where a
+/// caller explicitly asks to publish a strict prefix of an atomized session.
+async fn commit_atomic_prefix(
+    target: &Arc<Mutex<Hypercore>>,
+    branch: &Arc<BranchState>,
+    key_pair: Option<&PartialKeypair>,
+    length: u64,
+) -> Result<Option<AppendOutcome>, HypercoreError> {
+    let mut dst = target.lock().await;
+    let mut src = branch.core.lock().await;
+    if length > src.length() {
+        return Err(HypercoreError::BadArgument {
+            context: format!(
+                "Commit length {length} exceeds branch length {}",
+                src.length()
+            ),
+        });
+    }
+    let base_length = branch.base_length();
+    if length < base_length {
+        return Ok(None);
+    }
+
+    let source_fork = src.fork();
+    let overwrite_start = base_length.min(dst.length());
+    dst.storage.begin_transaction()?;
+    let result = async {
+        if dst.length() != overwrite_start || dst.fork() != source_fork {
+            dst.truncate_session(
+                overwrite_start,
+                TruncateOptions {
+                    fork: Some(source_fork),
+                    key_pair,
+                    ..TruncateOptions::default()
+                },
+                false,
+            )
+            .await?;
+        }
+
+        // This compatibility-only prefix commit still has to materialize blocks
+        // because it intentionally publishes only part of an atom. Keep the
+        // working set bounded and wrap the whole operation in one recoverable
+        // transaction so a later sparse hole/signing/I/O failure cannot leave a
+        // partially committed destination.
+        let mut next = overwrite_start;
+        while next < length {
+            let end = (next + 128).min(length);
+            let mut blocks = Vec::with_capacity((end - next) as usize);
+            for index in next..end {
+                let Some(block) = src.get(index).await? else {
+                    return Ok::<Option<AppendOutcome>, HypercoreError>(None);
+                };
+                blocks.push(block);
+            }
+            let refs = blocks.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            dst.append_session(
+                refs,
+                AppendOptions {
+                    key_pair,
+                    ..AppendOptions::default()
+                },
+                None,
+            )
+            .await?;
+            next = end;
+        }
+        Ok(Some(AppendOutcome {
+            length: dst.length(),
+            byte_length: dst.encoded_byte_length(),
+        }))
+    }
+    .await;
+
+    match result {
+        Ok(Some(outcome)) => {
+            dst.storage.commit_transaction()?;
+            branch.record_committed_base(length);
+            Ok(Some(outcome))
+        }
+        Ok(None) => {
+            dst.storage.rollback_transaction().await?;
+            dst.reload_from_storage().await?;
+            Ok(None)
+        }
+        Err(error) => {
+            Err(rollback_transaction_error(&mut dst, error, "Partial atomic commit").await)
+        }
+    }
+}
+
+async fn commit_atomic_state(
+    target: &Arc<Mutex<Hypercore>>,
+    branch: &Arc<BranchState>,
+    key_pair: Option<&PartialKeypair>,
+    length: Option<u64>,
+) -> Result<Option<AppendOutcome>, HypercoreError> {
+    if let Some(length) = length {
+        return commit_atomic_prefix(target, branch, key_pair, length).await;
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    if branch.native_corestore {
+        // Native Corestore atoms already contain the exact logical record
+        // mutations in their private View. Publish that transaction directly;
+        // replaying a Rust journal into the root would manufacture a second
+        // semantic transaction and can diverge from HypercoreStorage Atom.
+        let mut dst = target.lock().await;
+        let mut src = branch.core.lock().await;
+        src.flush().await?;
+        let outcome = AppendOutcome {
+            length: src.length(),
+            byte_length: src.encoded_byte_length(),
+        };
+        let published_fork = src.fork();
+        let prepared = src
+            .storage
+            .prepared_corestore_transaction()
+            .into_iter()
+            .collect::<Vec<_>>();
+        crate::storage::commit_prepared_corestore(&prepared)?;
+        src.storage
+            .finalize_corestore_transaction_after_external_commit()?;
+        src.storage.begin_transaction()?;
+        dst.reload_from_storage().await?;
+        let parent_generation = dst.storage.generation();
+        drop(src);
+        drop(dst);
+        branch
+            .finish_atomic_epoch(outcome.length, published_fork, parent_generation)
+            .await;
+        return Ok(Some(outcome));
+    }
+
+    let applied = apply_atomic_storage_state(target, branch, key_pair).await?;
+    let backend_commit = {
+        let mut dst = target.lock().await;
+        dst.storage.commit_sealed_backend_transaction()
+    };
+    if let Err(error) = backend_commit {
+        return match rollback_atomic_storage_state(target, applied).await {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "Atomic Corestore publication failed ({error}) and rollback also failed ({rollback_error})"
+                ),
+            }),
+        };
+    }
+    branch
+        .finish_atomic_epoch(
+            applied.published_length,
+            applied.published_fork,
+            applied.parent_generation,
+        )
+        .await;
+    Ok(Some(applied.outcome))
+}
+
+impl SharedCore {
+    /// Create a shared session root from a [`Hypercore`].
+    pub fn from_hypercore(core: Hypercore) -> Self {
+        core.into()
+    }
+
+    fn enqueue_replication(&self, messages: impl IntoIterator<Item = (PeerId, WireMessage)>) {
+        self.family
+            .replication_outgoing
+            .lock()
+            .expect("replication output queue poisoned")
+            .extend(messages);
+    }
+
+    async fn notify_default_append(&self, start: u64, length: u64) {
+        if self.kind != SessionKind::Default || length == 0 {
+            return;
+        }
+        let root = self.family.root.lock().await;
+        let mut replicator = self.family.replicator.lock().await;
+        let mut outgoing = replicator.on_local_upgrade(&root);
+        outgoing.extend(replicator.on_local_range(&root, start, length, false));
+        drop(replicator);
+        drop(root);
+        self.enqueue_replication(outgoing);
+    }
+
+    async fn notify_default_clear(&self, start: u64, length: u64) {
+        if self.kind != SessionKind::Default || length == 0 {
+            return;
+        }
+        let root = self.family.root.lock().await;
+        let outgoing = self
+            .family
+            .replicator
+            .lock()
+            .await
+            .on_local_range(&root, start, length, true);
+        drop(root);
+        self.enqueue_replication(outgoing);
+    }
+
+    async fn notify_default_truncate(&self, new_length: u64, truncated: u64) {
+        if self.kind != SessionKind::Default {
+            return;
+        }
+        let root = self.family.root.lock().await;
+        let outgoing = self
+            .family
+            .replicator
+            .lock()
+            .await
+            .on_local_truncate(&root, new_length, truncated);
+        drop(root);
+        self.enqueue_replication(outgoing);
+    }
+
+    async fn schedule_replication(&self) -> Result<(), HypercoreError> {
+        let mut root = self.family.root.lock().await;
+        let mut replicator = self.family.replicator.lock().await;
+        let outgoing = replicator.schedule(&mut root).await?;
+        drop(replicator);
+        drop(root);
+        self.enqueue_replication(outgoing);
+        Ok(())
+    }
+
+    pub(crate) async fn register_download_range(
+        &self,
+        start: u64,
+        end: Option<u64>,
+        linear: bool,
+        blocks: Option<Vec<u64>>,
+        context: Option<&RequestContext>,
+    ) -> Result<RangeRef, HypercoreError> {
+        self.ensure_open()?;
+        let range = self
+            .family
+            .replicator
+            .lock()
+            .await
+            .request_range(start, end, linear, blocks);
+        context
+            .unwrap_or(&self.local.active_requests)
+            .track_range(&range)?;
+        if let Err(error) = self.schedule_replication().await {
+            drop(range);
+            return Err(error);
+        }
+        Ok(range)
+    }
+
+    pub(crate) async fn reschedule_replication(&self) -> Result<(), HypercoreError> {
+        self.schedule_replication().await
+    }
+
+    /// Create and attach an owned Hypercore Protomux channel. The returned
+    /// bytes are the local `hypercore/alpha` open frame; subsequent transport
+    /// packets should be passed to [`ProtocolChannel::receive`].
+    pub async fn create_protocol_channel(
+        &self,
+        channel_id: u64,
+        is_initiator: bool,
+        handshake_hash: [u8; 64],
+    ) -> Result<(ProtocolChannel, Vec<u8>), HypercoreError> {
+        if channel_id == 0 {
+            return Err(HypercoreError::BadArgument {
+                context: "Protomux channel id zero is reserved".into(),
+            });
+        }
+        let discovery_key = self.discovery_key().await?;
+        let (peer, handshake) = self
+            .add_replication_peer(is_initiator, handshake_hash)
+            .await?;
+        let open = match Frame::open(
+            channel_id,
+            "hypercore/alpha",
+            Some(&discovery_key),
+            &handshake,
+        ) {
+            Ok(open) => open,
+            Err(error) => {
+                let _ = self.remove_replication_peer(peer).await;
+                return Err(error.into());
+            }
+        };
+        Ok((
+            ProtocolChannel {
+                core: self.clone(),
+                peer,
+                channel_id,
+                discovery_key,
+                closed: AtomicBool::new(false),
+            },
+            open,
+        ))
+    }
+
+    /// Attach one Hypercore replication channel to the shared core.
+    ///
+    /// The caller owns transport I/O. Send the returned handshake through the
+    /// channel handshake and drain [`SharedCore::replication_outgoing`] for the
+    /// initial sync and any immediately schedulable requests.
+    pub async fn add_replication_peer(
+        &self,
+        is_initiator: bool,
+        handshake_hash: [u8; 64],
+    ) -> Result<(PeerId, WireHandshake), HypercoreError> {
+        self.ensure_open()?;
+        let mut root = self.family.root.lock().await;
+        let mut replicator = self.family.replicator.lock().await;
+        let (id, handshake, sync) = replicator.add_peer(&root, is_initiator, handshake_hash);
+        let mut outgoing = Vec::new();
+        if let Some(sync) = sync {
+            outgoing.push((id, sync));
+        }
+        outgoing.extend(replicator.schedule(&mut root).await?);
+        drop(replicator);
+        drop(root);
+        self.enqueue_replication(outgoing);
+        Ok((id, handshake))
+    }
+
+    /// Authenticate the remote handshake for an attached peer and schedule
+    /// retained high-level requests against it.
+    pub async fn accept_replication_handshake(
+        &self,
+        peer: PeerId,
+        handshake: &WireHandshake,
+    ) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        {
+            let root = self.family.root.lock().await;
+            let opened = self
+                .family
+                .replicator
+                .lock()
+                .await
+                .accept_handshake(&root, peer, handshake)?;
+            self.enqueue_replication(opened.into_iter().map(|message| (peer, message)));
+        }
+        self.schedule_replication().await
+    }
+
+    /// Feed one decoded Hypercore channel message to the high-level
+    /// Replicator. Returned events are observations for the application; wire
+    /// responses and newly scheduled requests are queued for
+    /// [`SharedCore::replication_outgoing`].
+    pub async fn replication_message(
+        &self,
+        peer: PeerId,
+        message: WireMessage,
+    ) -> Result<Vec<PeerEvent>, HypercoreError> {
+        // Hypercore 11.35.2 stops draining requests, push work, ranges, and
+        // background updates as soon as Core.close() starts. Our scheduler is
+        // synchronous rather than queue-driven, so dropping every late frame
+        // at the family closing boundary is the equivalent behavior: no new
+        // proof/storage work and no non-critical close-race error escapes to
+        // the transport.
+        if self.family.closing.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        self.ensure_open()?;
+        let mut root = self.family.root.lock().await;
+        let mut replicator = self.family.replicator.lock().await;
+        let step = replicator.on_message(&mut root, peer, message).await?;
+        let scheduled = replicator.schedule(&mut root).await?;
+        drop(replicator);
+        drop(root);
+        self.enqueue_replication(step.outgoing);
+        self.enqueue_replication(scheduled);
+        for event in &step.events {
+            let PeerEvent::Extension(extension) = event else {
+                continue;
+            };
+            let callbacks = {
+                let mut handles = self
+                    .family
+                    .handles
+                    .lock()
+                    .expect("session handle registry poisoned");
+                let mut callbacks = Vec::new();
+                handles.retain(|weak| {
+                    let Some(local) = weak.upgrade() else {
+                        return false;
+                    };
+                    if local.closed.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    if let Some(callback) = local
+                        .extensions
+                        .lock()
+                        .expect("session extension registry poisoned")
+                        .get(&extension.name)
+                        .and_then(|state| state.on_message.clone())
+                    {
+                        callbacks.push(callback);
+                    }
+                    true
+                });
+                callbacks
+            };
+            for callback in callbacks {
+                callback.call(extension.message.clone(), peer);
+            }
+        }
+        Ok(step.events)
+    }
+
+    /// Register or replace a raw Hypercore extension handler on this session.
+    pub fn register_extension(
+        &self,
+        name: impl Into<String>,
+        on_message: Option<ExtensionHandler>,
+    ) -> Result<Extension, HypercoreError> {
+        self.ensure_open()?;
+        let name = name.into();
+        if name.is_empty() {
+            return Err(HypercoreError::BadArgument {
+                context: "Extension name cannot be empty".into(),
+            });
+        }
+        let callback = on_message;
+        let mut extensions = self
+            .local
+            .extensions
+            .lock()
+            .expect("session extension registry poisoned");
+        let id = if let Some(existing) = extensions.get_mut(&name) {
+            existing.on_message = callback;
+            existing.id
+        } else {
+            let id = self
+                .local
+                .next_extension_id
+                .fetch_add(1, Ordering::AcqRel)
+                .max(1);
+            extensions.insert(
+                name.clone(),
+                SessionExtensionState {
+                    id,
+                    on_message: callback,
+                },
+            );
+            id
+        };
+        Ok(Extension {
+            family: Arc::downgrade(&self.family),
+            local: Arc::downgrade(&self.local),
+            name,
+            id,
+        })
+    }
+
+    /// Remove an attached peer. Any logical request it owned remains pending
+    /// and is reassigned to another peer when possible.
+    pub async fn remove_replication_peer(&self, peer: PeerId) -> Result<bool, HypercoreError> {
+        let removed = self.family.replicator.lock().await.remove_peer(peer);
+        if removed {
+            self.schedule_replication().await?;
+        }
+        Ok(removed)
+    }
+
+    /// Update transport quality used to bound this peer's inflight window.
+    pub async fn set_replication_transport_metrics(
+        &self,
+        peer: PeerId,
+        udx: bool,
+        rtt_ms: u64,
+    ) -> Result<(), HypercoreError> {
+        self.family
+            .replicator
+            .lock()
+            .await
+            .set_transport_metrics(peer, udx, rtt_ms)?;
+        self.schedule_replication().await
+    }
+
+    /// Change the default per-peer replication inflight window at runtime.
+    pub async fn set_replication_inflight_range(
+        &self,
+        min: usize,
+        max: usize,
+    ) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        self.family
+            .replicator
+            .lock()
+            .await
+            .set_inflight_range(min, max);
+        self.schedule_replication().await
+    }
+
+    /// Enable or disable unsolicited proof pushes and immediately publish the
+    /// updated Sync policy to opened peers.
+    pub async fn set_replication_allow_push(&self, allow_push: bool) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        let root = self.family.root.lock().await;
+        let outgoing = self
+            .family
+            .replicator
+            .lock()
+            .await
+            .set_allow_push(&root, allow_push);
+        drop(root);
+        self.enqueue_replication(outgoing);
+        Ok(())
+    }
+
+    /// Push one locally available block to all opened peers that negotiated
+    /// unsolicited pushes.
+    pub async fn replication_push(&self, index: u64) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        let mut root = self.family.root.lock().await;
+        let outgoing = self
+            .family
+            .replicator
+            .lock()
+            .await
+            .push(&mut root, index)
+            .await?;
+        drop(root);
+        self.enqueue_replication(outgoing);
+        Ok(())
+    }
+
+    /// Drain wire messages produced by the high-level Replicator.
+    pub fn replication_outgoing(&self) -> Vec<(PeerId, WireMessage)> {
+        self.family
+            .replication_outgoing
+            .lock()
+            .expect("replication output queue poisoned")
+            .drain(..)
+            .collect()
+    }
+
+    /// Drain only messages belonging to one attached peer. Multi-transport
+    /// callers should use this instead of racing on the all-peers queue.
+    pub fn replication_outgoing_for(&self, peer: PeerId) -> Vec<WireMessage> {
+        let mut queue = self
+            .family
+            .replication_outgoing
+            .lock()
+            .expect("replication output queue poisoned");
+        let mut keep = VecDeque::with_capacity(queue.len());
+        let mut outgoing = Vec::new();
+        while let Some((id, message)) = queue.pop_front() {
+            if id == peer {
+                outgoing.push(message);
+            } else {
+                keep.push_back((id, message));
+            }
+        }
+        *queue = keep;
+        outgoing
+    }
+
+    /// Snapshot high-level replication scheduler counters.
+    pub async fn replication_stats(&self) -> ReplicatorStats {
+        self.family.replicator.lock().await.stats()
+    }
+
+    /// Return whether this session handle has been closed.
+    pub fn closed(&self) -> bool {
+        self.local.closed.load(Ordering::Acquire)
+    }
+
+    /// Stable z-base32-style id for this Hypercore discovery key.
+    pub fn id(&self) -> &str {
+        &self.family.discovery_id
+    }
+
+    /// Whether this session can still be read.
+    pub fn readable(&self) -> bool {
+        !self.closed() && !self.family.closing.load(Ordering::Acquire)
+    }
+
+    /// Public Hypercore key.
+    pub async fn key(&self) -> Result<[u8; 32], HypercoreError> {
+        self.ensure_open()?;
+        Ok(*self.state.lock().await.key())
+    }
+
+    /// Discovery key used by replication discovery.
+    pub async fn discovery_key(&self) -> Result<[u8; 32], HypercoreError> {
+        self.ensure_open()?;
+        Ok(self.state.lock().await.discovery_key())
+    }
+
+    /// Current authentication manifest.
+    pub async fn manifest(&self) -> Result<Option<crate::Manifest>, HypercoreError> {
+        self.ensure_open()?;
+        Ok(self.state.lock().await.manifest().cloned())
+    }
+
+    /// Canonical encoded manifest bytes.
+    pub async fn manifest_raw(&self) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.ensure_open()?;
+        self.state.lock().await.manifest_raw()
+    }
+
+    /// Current authenticated fork.
+    pub async fn fork(&self) -> Result<u64, HypercoreError> {
+        self.ensure_open()?;
+        Ok(self.state.lock().await.fork())
+    }
+
+    async fn encryption_context(&self) -> Result<EncryptionContext, HypercoreError> {
+        self.ensure_open()?;
+        let core = self.state.lock().await;
+        Ok(EncryptionContext {
+            key: *core.key(),
+            compat: core.compat(),
+        })
+    }
+
+    fn encryption_mode(&self) -> SessionEncryption {
+        self.local
+            .encryption
+            .lock()
+            .expect("session encryption poisoned")
+            .clone()
+    }
+
+    /// Replace this session's encryption provider. `None` explicitly disables
+    /// inherited/default encryption for this session and its future children.
+    pub fn set_encryption(
+        &self,
+        provider: Option<Arc<dyn EncryptionProvider>>,
+    ) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        *self
+            .local
+            .encryption
+            .lock()
+            .expect("session encryption poisoned") = match provider {
+            Some(provider) => SessionEncryption::Custom(provider),
+            None => SessionEncryption::Disabled,
+        };
+        Ok(())
+    }
+
+    /// Resume inheriting the core's built-in encryption provider.
+    pub fn inherit_encryption(&self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        *self
+            .local
+            .encryption
+            .lock()
+            .expect("session encryption poisoned") = SessionEncryption::Inherit;
+        Ok(())
+    }
+
+    /// Replace or clear this session's value codec. Child sessions inherit the
+    /// current codec unless they provide their own `SessionOptions::value_encoding`.
+    pub fn set_value_encoding(
+        &self,
+        encoding: Option<Arc<dyn ValueEncoding>>,
+    ) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        *self
+            .local
+            .value_encoding
+            .lock()
+            .expect("session value encoding poisoned") = encoding;
+        Ok(())
+    }
+
+    /// Replace or clear the whole-batch append encoder.
+    pub fn set_batch_encoding(
+        &self,
+        encoding: Option<Arc<dyn BatchEncoding>>,
+    ) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        *self
+            .local
+            .encode_batch
+            .lock()
+            .expect("session batch encoding poisoned") = encoding;
+        Ok(())
+    }
+
+    /// Per-block encryption padding for this session state.
+    pub async fn padding(&self) -> Result<u64, HypercoreError> {
+        match self.encryption_mode() {
+            SessionEncryption::Inherit => Ok(self.state.lock().await.padding() as u64),
+            SessionEncryption::Disabled => Ok(0),
+            SessionEncryption::Custom(provider) => {
+                let core = self.state.lock().await;
+                if core.manifest().is_none() {
+                    return Ok(0);
+                }
+                let context = EncryptionContext {
+                    key: *core.key(),
+                    compat: core.compat(),
+                };
+                let index = core.length();
+                Ok(provider.padding(context, index) as u64)
+            }
+        }
+    }
+
+    /// Contiguous local availability prefix.
+    pub async fn contiguous_length(&self) -> Result<u64, HypercoreError> {
+        self.ensure_open()?;
+        Ok(self.state.lock().await.contiguous_length())
+    }
+
+    /// Contiguous local logical byte length. Hypercore JS exposes this as a
+    /// cached getter; Rust computes it from the authenticated tree/storage.
+    pub async fn contiguous_byte_length(&self) -> Result<u64, HypercoreError> {
+        self.ensure_open()?;
+        Ok(self.state.lock().await.contiguous_byte_length())
+    }
+
+    /// Currently attached replication peers.
+    pub async fn peers(&self) -> Vec<PeerId> {
+        self.family.replicator.lock().await.peer_ids()
+    }
+
+    /// Return whether this session is weak and therefore does not keep the core alive.
+    pub const fn weak(&self) -> bool {
+        self.weak
+    }
+
+    /// Return the session-local missing-data wait policy.
+    pub const fn wait(&self) -> bool {
+        self.wait
+    }
+
+    /// Return the session-local timeout in milliseconds.
+    pub const fn timeout(&self) -> u64 {
+        self.timeout_ms
+    }
+
+    /// Return the session-local active state.
+    pub fn active(&self) -> bool {
+        self.local.active.load(Ordering::Acquire)
+    }
+
+    async fn sync_root_active(&self) {
+        let mut root = self.family.root.lock().await;
+        let active_sessions = {
+            let _lifecycle = self
+                .family
+                .lifecycle
+                .lock()
+                .expect("session lifecycle poisoned");
+            if self.family.closing.load(Ordering::Acquire) {
+                0
+            } else {
+                self.family.active_sessions.load(Ordering::Acquire)
+            }
+        };
+        let active = active_sessions != 0;
+        root.set_active(active);
+        let outgoing = self
+            .family
+            .replicator
+            .lock()
+            .await
+            .update_activity(&root, active_sessions);
+        drop(root);
+        self.enqueue_replication(outgoing);
+    }
+
+    /// Enable or disable this session's contribution to replication activity.
+    pub async fn set_active(&self, active: bool) -> Result<(), HypercoreError> {
+        {
+            let _lifecycle = self
+                .family
+                .lifecycle
+                .lock()
+                .expect("session lifecycle poisoned");
+            self.ensure_open()?;
+            let previous = self.local.active.swap(active, Ordering::AcqRel);
+            if previous == active {
+                return Ok(());
+            }
+            if active {
+                self.family.active_sessions.fetch_add(1, Ordering::AcqRel);
+            } else {
+                let _ = decrement_nonzero(&self.family.active_sessions);
+            }
+        }
+        self.sync_root_active().await;
+        Ok(())
+    }
+
+    /// Mark peer discovery as active until the returned guard is dropped.
+    pub fn finding_peers(&self) -> FindingPeers {
+        let active = {
+            let _lifecycle = self
+                .family
+                .lifecycle
+                .lock()
+                .expect("session lifecycle poisoned");
+            if self.closed() || self.family.closing.load(Ordering::Acquire) {
+                false
+            } else {
+                self.local.finding_peers.fetch_add(1, Ordering::AcqRel);
+                self.family.finding_peers.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+        };
+        FindingPeers {
+            family: Arc::downgrade(&self.family),
+            local: Arc::downgrade(&self.local),
+            active,
+        }
+    }
+
+    /// Return whether this session permits mutation.
+    pub fn writable(&self) -> bool {
+        !self.closed()
+            && !self.family.closing.load(Ordering::Acquire)
+            && self.local.writable.load(Ordering::Acquire)
+    }
+
+    /// Replace this session's signing key pair without changing the shared core identity.
+    /// A matching key pair can promote a manifestless compat core on its next append,
+    /// matching Hypercore JS `setKeyPair()`.
+    pub fn set_key_pair(&self, key_pair: Option<PartialKeypair>) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        *self
+            .local
+            .key_pair
+            .lock()
+            .expect("session key pair poisoned") = key_pair;
+        Ok(())
+    }
+
+    /// Return the persistent Corestore-style group associated with this core family.
+    pub async fn group(&self) -> Result<Option<[u8; 32]>, HypercoreError> {
+        self.ensure_open()?;
+        Ok(self.family.root.lock().await.group())
+    }
+
+    /// Register the underlying core with a persistent group.
+    ///
+    /// Group membership is core-wide in Hypercore JS, so named, atomic and
+    /// snapshot handles all route this operation to the default/root state.
+    pub async fn set_group(&self, group: [u8; 32]) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        self.family.root.lock().await.set_group(group).await
+    }
+
+    /// Number of non-weak ordinary/session handles keeping the shared core alive.
+    pub fn active_sessions(&self) -> usize {
+        self.family.strong_sessions.load(Ordering::Acquire)
+    }
+
+    fn ensure_open(&self) -> Result<(), HypercoreError> {
+        if self.closed() || self.family.closing.load(Ordering::Acquire) {
+            Err(HypercoreError::SessionClosed {
+                context: "Hypercore session is closed".into(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn snapshot_compat_length(&self) -> Option<u64> {
+        self.snapshot_compat_length
+            .as_ref()
+            .map(|length| length.load(Ordering::Acquire))
+    }
+
+    fn snapshotted(&self) -> bool {
+        self.snapshot_compat_length.is_some()
+    }
+
+    fn dependency_parent_for_index(&self, index: u64) -> Option<Arc<Mutex<Hypercore>>> {
+        let branch = self.branch.as_ref()?;
+        if self.kind != SessionKind::Atomic && self.kind != SessionKind::Named {
+            return None;
+        }
+        if branch.native_corestore {
+            return None;
+        }
+        if self.kind == SessionKind::Named && index >= branch.base_length() {
+            return None;
+        }
+        if branch.is_cleared(index) {
+            return None;
+        }
+        branch.dependency_parent.as_ref()?.upgrade()
+    }
+
+    async fn effective_branch_state(&self) -> Result<Option<Hypercore>, HypercoreError> {
+        if self.kind != SessionKind::Atomic && self.kind != SessionKind::Named {
+            return Ok(None);
+        }
+        let Some(branch) = self.branch.as_ref() else {
+            return Ok(None);
+        };
+        if branch.native_corestore {
+            return Ok(None);
+        }
+        let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade) else {
+            return Ok(None);
+        };
+
+        let mut parent = parent.lock().await;
+        let mut effective = parent.dependency_branch_copy(None).await?;
+        drop(parent);
+        if self.kind == SessionKind::Atomic {
+            effective = materialize_atomic_view(effective, branch, false).await?;
+            return Ok(Some(effective));
+        }
+        let named_user_data = branch.core.lock().await.user_data_entries().await?;
+        effective = materialize_named_view(effective, branch, false).await?;
+        effective.clear_user_data_namespace().await?;
+        for (key, value) in named_user_data {
+            effective.set_user_data(key, Some(value)).await?;
+        }
+        Ok(Some(effective))
+    }
+
+    /// Rebase a mutable dependency session when its parent storage changed
+    /// since the branch was last materialized. Rebuild the effective sparse
+    /// state from the current parent prefix plus the branch-owned suffix,
+    /// avoiding stale packed-data offsets without retaining a second operation log.
+    async fn rebase_branch_if_parent_changed(&self) -> Result<(), HypercoreError> {
+        if self.kind != SessionKind::Atomic && self.kind != SessionKind::Named {
+            return Ok(());
+        }
+        let Some(branch) = self.branch.as_ref() else {
+            return Ok(());
+        };
+        if branch.native_corestore {
+            return Ok(());
+        }
+        let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade) else {
+            return Ok(());
+        };
+
+        if self.kind == SessionKind::Atomic {
+            let key_pair = self
+                .local
+                .key_pair
+                .lock()
+                .expect("session key pair poisoned")
+                .clone();
+            return rebase_atomic_branch(&parent, branch, key_pair.as_ref()).await;
+        }
+
+        let mut parent = parent.lock().await;
+        let parent_generation = parent.storage.generation();
+        if parent_generation == branch.parent_generation.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // A same-fork parent extension cannot alter any dependency block below
+        // the named session's boundary. Keep the existing sparse dependency
+        // roots and merely acknowledge the generation. Rebuilding from the
+        // parent's new aggregate root would require historical leaf nodes that
+        // CoreStorage deliberately does not copy into a named session.
+        if parent.fork() == branch.base_fork() && parent.length() >= branch.base_length() {
+            branch
+                .parent_generation
+                .store(parent_generation, Ordering::Release);
+            return Ok(());
+        }
+        let named_user_data = branch.core.lock().await.user_data_entries().await?;
+        let rebased = parent.dependency_branch_copy(None).await?;
+        let parent_generation = parent.storage.generation();
+        drop(parent);
+
+        // Replaying physical byte offsets is incorrect when a dependency block
+        // was rewritten with a different encoded size. Recreate the branch from
+        // its persisted authenticated sparse suffix on top of the current parent
+        // dependency, so this remains correct after close/reopen as well.
+        let mut rebased = materialize_named_view(rebased, branch, true).await?;
+        // The named user-data namespace is independent of the parent data
+        // pointer and survives close/reopen, so restore the final namespace
+        // from the current branch rather than from replay history.
+        rebased.clear_user_data_namespace().await?;
+        for (key, value) in named_user_data {
+            rebased.set_user_data(key, Some(value)).await?;
+        }
+        rebased.flush().await?;
+        let delta = rebased.storage.journal_snapshot();
+        rebased.storage.replace_journal(delta);
+        *branch.core.lock().await = rebased;
+        branch
+            .parent_generation
+            .store(parent_generation, Ordering::Release);
+        Ok(())
+    }
+
+    fn check_snapshot_index(&self, index: u64) -> Result<(), HypercoreError> {
+        let reorg_limit = self
+            .snapshot_reorg_limit
+            .as_ref()
+            .map_or(u64::MAX, |length| length.load(Ordering::Acquire));
+        let compat_length = self.snapshot_compat_length().unwrap_or(u64::MAX);
+        let length = compat_length.min(reorg_limit);
+        if index >= length {
+            return Err(HypercoreError::SnapshotNotAvailable {
+                context: format!(
+                    "snapshot at index {index} not available (max compat length {length}, {})",
+                    self.family.discovery_id,
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn lower_snapshot_compatibility(&self, state: &Arc<Mutex<Hypercore>>, length: u64) {
+        let truncating_default = Arc::ptr_eq(state, &self.family.root);
+        let mut snapshots = self
+            .family
+            .snapshots
+            .lock()
+            .expect("snapshot registry poisoned");
+        snapshots.retain(|registration| {
+            let Some(source) = registration.source.upgrade() else {
+                return false;
+            };
+            let Some(compat_length) = registration.compat_length.upgrade() else {
+                return false;
+            };
+            // Hypercore JS lowers every snapshot when the default state truncates,
+            // and otherwise lowers snapshots belonging to the same session state.
+            if truncating_default || Arc::ptr_eq(&source, state) {
+                compat_length.fetch_min(length, Ordering::AcqRel);
+            }
+            true
+        });
+    }
+
+    /// Create a child session.
+    pub async fn session(&self, options: SessionOptions) -> Result<Self, HypercoreError> {
+        // Native Corestore session creation includes resume/create/atom/snapshot
+        // state machines. Keep that implementation out of the caller's future
+        // so ordinary session construction remains safe on standard stacks.
+        Box::pin(self.session_inner(options)).await
+    }
+
+    async fn session_inner(&self, options: SessionOptions) -> Result<Self, HypercoreError> {
+        self.ensure_open()?;
+        if options.push_only {
+            self.family.replicator.lock().await.set_push_only(true);
+        }
+        let atom = options.atom.clone();
+        let atomic = options.atomic || atom.is_some();
+        let inherited_atom = self
+            .local
+            .atom_registry
+            .lock()
+            .expect("session atom registry poisoned")
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let (Some(atom), Some(existing)) = (atom.as_ref(), inherited_atom.as_ref())
+            && !Arc::ptr_eq(&atom.entries, existing)
+        {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Session is already atomized with a different atom".into(),
+            });
+        }
+        let same_atom = atom
+            .as_ref()
+            .zip(inherited_atom.as_ref())
+            .is_some_and(|(atom, existing)| Arc::ptr_eq(&atom.entries, existing));
+        let register_snapshot = options.snapshot && self.kind != SessionKind::Snapshot;
+        if options.checkout.is_some() && options.name.is_none() && !atomic {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "Checkouts are only supported on atoms or named sessions ({})",
+                    self.family.discovery_id
+                ),
+            });
+        }
+
+        let weak = options.weak.unwrap_or(self.weak);
+        let inherited_readonly = if self.kind == SessionKind::Snapshot && !options.snapshot {
+            // JS does not inherit the snapshot handle capability through an
+            // ordinary `snapshot.session()`: the child reports writable based
+            // on its key capability, while mutations still fail at the frozen
+            // storage state itself.
+            false
+        } else {
+            self.readonly
+        };
+        let readonly = options
+            .writable
+            .map_or(inherited_readonly, |writable| !writable);
+        let wait = self.wait && options.wait != Some(false);
+        let timeout_ms = options.timeout_ms.unwrap_or(self.timeout_ms);
+        let active = options.active.unwrap_or(!weak);
+        let key_pair = options.key_pair.or_else(|| {
+            self.local
+                .key_pair
+                .lock()
+                .expect("session key pair poisoned")
+                .clone()
+        });
+        let marking = self.local.marking.load(Ordering::Acquire);
+        let onseq = options.onseq.or_else(|| self.local.onseq.clone());
+        let onwait = options.onwait.or_else(|| self.local.onwait.clone());
+        let value_encoding = options.value_encoding.or_else(|| {
+            self.local
+                .value_encoding
+                .lock()
+                .expect("session value encoding poisoned")
+                .clone()
+        });
+        let encode_batch = options.encode_batch.or_else(|| {
+            self.local
+                .encode_batch
+                .lock()
+                .expect("session batch encoding poisoned")
+                .clone()
+        });
+        let session_encryption = self
+            .local
+            .encryption
+            .lock()
+            .expect("session encryption poisoned")
+            .clone();
+
+        // Hypercore JS gives an explicit storage atom precedence over `name` and
+        // `snapshot`. Reusing the same atom must share the already atomized state
+        // instead of creating a chained clone whose head would be flushed twice.
+        let (
+            state,
+            kind,
+            branch,
+            mut snapshot_compat_length,
+            mut snapshot_reorg_limit,
+            mut snapshot_length,
+            mut snapshot_byte_length,
+        ) = if atomic {
+            if same_atom && self.kind == SessionKind::Atomic {
+                (
+                    self.state.clone(),
+                    SessionKind::Atomic,
+                    self.branch.clone(),
+                    None,
+                    None,
+                    self.snapshot_length,
+                    None,
+                )
+            } else {
+                let mut parent = self.state.lock().await;
+                let base_length = parent.length();
+                #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+                let native_atom = if parent.storage.is_corestore() {
+                    Some(match atom.as_ref() {
+                        Some(atom) => atom.corestore_atom_for(&parent.storage)?,
+                        None => parent.storage.create_corestore_atom()?,
+                    })
+                } else {
+                    None
+                };
+                #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+                let mut copy = match native_atom.as_ref() {
+                    Some(atom) => parent.corestore_atomic_copy(atom).await?,
+                    None => parent.dependency_branch_copy(None).await?,
+                };
+                #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
+                let mut copy = parent.dependency_branch_copy(None).await?;
+                let native_corestore = copy.storage.is_corestore();
+                if !native_corestore {
+                    copy.storage.start_journal();
+                }
+                let branch = Arc::new(BranchState {
+                    core: Arc::new(Mutex::new(copy)),
+                    native_corestore,
+                    open_handles: AtomicUsize::new(0),
+                    base_length: AtomicU64::new(base_length),
+                    base_fork: AtomicU64::new(parent.fork()),
+                    parent_generation: AtomicU64::new(parent.storage.generation()),
+                    dependency_parent: Some(Arc::downgrade(&self.state)),
+                    pending_user_data: StdMutex::new(HashMap::new()),
+                    cleared_ranges: StdMutex::new(Vec::new()),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    metadata_path: None,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    fork_metadata_path: None,
+                });
+                (
+                    branch.core.clone(),
+                    SessionKind::Atomic,
+                    Some(branch),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+        } else if let Some(name) = options.name.as_deref() {
+            // In JS, `snapshot` is a session capability layered on top of a
+            // named state. It must not discard the name/state selection.
+            let branch = self.named_branch(name, options.overwrite).await?;
+            if options.snapshot {
+                let core = branch.core.lock().await;
+                let length = core.length();
+                let byte_length = core.byte_length();
+                drop(core);
+                let compat_length = Arc::new(AtomicU64::new(length));
+                let reorg_limit = Arc::new(AtomicU64::new(u64::MAX));
+                (
+                    branch.core.clone(),
+                    SessionKind::Named,
+                    Some(branch),
+                    Some(compat_length),
+                    Some(reorg_limit),
+                    Some(length),
+                    Some(byte_length),
+                )
+            } else {
+                (
+                    branch.core.clone(),
+                    SessionKind::Named,
+                    Some(branch),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+        } else if options.snapshot {
+            if self.kind == SessionKind::Snapshot {
+                (
+                    self.state.clone(),
+                    SessionKind::Snapshot,
+                    None,
+                    self.snapshot_compat_length.clone(),
+                    self.snapshot_reorg_limit.clone(),
+                    self.snapshot_length,
+                    self.snapshot_byte_length,
+                )
+            } else {
+                let mut source = self.state.lock().await;
+                let snapshot = source.snapshot().await?;
+                let reorg_limit = Arc::new(AtomicU64::new(u64::MAX));
+                source.register_snapshot_reorg_limit(&reorg_limit);
+                drop(source);
+                let root_length = self.family.root.lock().await.length();
+                let compat_length = Arc::new(AtomicU64::new(snapshot.length().min(root_length)));
+                let length = snapshot.length();
+                let byte_length = snapshot.byte_length();
+                (
+                    Arc::new(Mutex::new(snapshot)),
+                    SessionKind::Snapshot,
+                    None,
+                    Some(compat_length),
+                    Some(reorg_limit),
+                    Some(length),
+                    Some(byte_length),
+                )
+            }
+        } else {
+            // A snapshot capability belongs to the handle, not to the mutable
+            // named/atomic SessionState selected by that handle. Hypercore JS
+            // therefore gives an ordinary child session a live view of that
+            // state even when its parent handle was snapshotted.
+            let inherited_snapshot_length = (self.kind == SessionKind::Snapshot)
+                .then_some(self.snapshot_length)
+                .flatten();
+            let inherited_snapshot_byte_length = (self.kind == SessionKind::Snapshot)
+                .then_some(self.snapshot_byte_length)
+                .flatten();
+            let child_kind = if self.kind == SessionKind::Snapshot {
+                SessionKind::Default
+            } else {
+                self.kind
+            };
+            (
+                self.state.clone(),
+                child_kind,
+                self.branch.clone(),
+                None,
+                None,
+                inherited_snapshot_length,
+                inherited_snapshot_byte_length,
+            )
+        };
+
+        if let Some(checkout) = options.checkout {
+            let mut core = state.lock().await;
+            if checkout > core.length() {
+                return Err(HypercoreError::InvalidOperation {
+                    context: format!("Invalid checkout {checkout}, length is {}", core.length()),
+                });
+            }
+            if core
+                .manifest()
+                .and_then(|manifest| manifest.prologue.as_ref())
+                .is_some_and(|p| checkout < p.length)
+            {
+                return Err(HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Invalid checkout {checkout}: checkout breaks manifest prologue"
+                    ),
+                });
+            }
+            if checkout < core.length() {
+                core.truncate_branch(checkout).await?;
+            }
+            if let Some(branch) = branch.as_ref() {
+                branch.set_base_length(branch.base_length().min(checkout))?;
+            }
+        }
+
+        if options.snapshot && kind != SessionKind::Snapshot {
+            let core = state.lock().await;
+            snapshot_compat_length = Some(Arc::new(AtomicU64::new(core.length())));
+            snapshot_reorg_limit = Some(Arc::new(AtomicU64::new(u64::MAX)));
+            snapshot_length = Some(core.length());
+            snapshot_byte_length = Some(core.byte_length());
+        }
+
+        let (mut close_signal, close_receiver) = broadcast(1);
+        close_signal.set_await_active(false);
+        let close_guard = close_receiver.deactivate();
+        let inherited_atom_registry = if kind == SessionKind::Atomic {
+            atom.as_ref()
+                .map(|atom| Arc::downgrade(&atom.entries))
+                .or_else(|| inherited_atom.as_ref().map(Arc::downgrade))
+        } else {
+            None
+        };
+        let session_writable = !readonly
+            && (kind != SessionKind::Default
+                || key_pair
+                    .as_ref()
+                    .and_then(|pair| pair.secret.as_ref())
+                    .is_some());
+        let local = Arc::new(SessionLocal {
+            key_pair: StdMutex::new(key_pair),
+            writable: AtomicBool::new(session_writable),
+            active: AtomicBool::new(active),
+            finding_peers: AtomicUsize::new(0),
+            marking: AtomicBool::new(marking),
+            closed: AtomicBool::new(false),
+            active_requests: RequestContext::new(),
+            close_signal,
+            _close_guard: close_guard,
+            atom_registry: StdMutex::new(inherited_atom_registry),
+            onseq,
+            onwait,
+            value_encoding: StdMutex::new(value_encoding),
+            encode_batch: StdMutex::new(encode_batch),
+            encryption: StdMutex::new(session_encryption),
+            extensions: StdMutex::new(HashMap::new()),
+            next_extension_id: AtomicU64::new(1),
+        });
+        let activate_root = {
+            let _lifecycle = self
+                .family
+                .lifecycle
+                .lock()
+                .expect("session lifecycle poisoned");
+            self.ensure_open()?;
+            if register_snapshot {
+                let compat_length = snapshot_compat_length
+                    .as_ref()
+                    .expect("new snapshot has compatibility state");
+                let snapshot_source = if kind == SessionKind::Named || kind == SessionKind::Atomic {
+                    &state
+                } else {
+                    &self.state
+                };
+                self.family
+                    .snapshots
+                    .lock()
+                    .expect("snapshot registry poisoned")
+                    .push(SnapshotRegistration {
+                        source: Arc::downgrade(snapshot_source),
+                        compat_length: Arc::downgrade(compat_length),
+                    });
+            }
+            if kind == SessionKind::Atomic {
+                let branch = branch.as_ref().expect("atomic session has branch state");
+                register_branch(&self.family, branch);
+            }
+            if !weak {
+                self.family.strong_sessions.fetch_add(1, Ordering::AcqRel);
+            }
+            let activate_root =
+                active && self.family.active_sessions.fetch_add(1, Ordering::AcqRel) == 0;
+            self.family
+                .handles
+                .lock()
+                .expect("session handle registry poisoned")
+                .push(Arc::downgrade(&local));
+            activate_root
+        };
+        if activate_root {
+            self.sync_root_active().await;
+        }
+        if local.closed.load(Ordering::Acquire) || self.family.closing.load(Ordering::Acquire) {
+            return Err(HypercoreError::SessionClosed {
+                context: "Hypercore session is closed".into(),
+            });
+        }
+        if kind == SessionKind::Named
+            && let Some(branch) = branch.as_ref()
+        {
+            branch.open_handles.fetch_add(1, Ordering::AcqRel);
+        }
+        let session_name = if kind == SessionKind::Named {
+            options.name.clone()
+        } else {
+            None
+        };
+        let session = Self {
+            state,
+            family: self.family.clone(),
+            kind,
+            name: session_name,
+            branch,
+            snapshot_compat_length,
+            snapshot_reorg_limit,
+            snapshot_length,
+            snapshot_byte_length,
+            readonly: readonly || kind == SessionKind::Snapshot,
+            wait,
+            timeout_ms,
+            weak,
+            local,
+        };
+        if let Some(atom) = atom {
+            let branch = session
+                .branch
+                .as_ref()
+                .expect("atom session has branch state")
+                .clone();
+            *session
+                .local
+                .atom_registry
+                .lock()
+                .expect("session atom registry poisoned") = Some(Arc::downgrade(&atom.entries));
+            atom.register(AtomEntry {
+                target: self.state.clone(),
+                branch,
+                local: Arc::downgrade(&session.local),
+            });
+        }
+        Ok(session)
+    }
+
+    /// Move this session handle to another Hypercore family.
+    ///
+    /// JavaScript mutates the session object in place. Rust cannot safely do
+    /// that when cloned handles may exist, so this ownership-safe equivalent
+    /// consumes `self` and returns the migrated handle. Aliased or atomized
+    /// sessions are rejected instead of creating two handles with one logical
+    /// session identity.
+    pub async fn transfer_session(self, destination: &SharedCore) -> Result<Self, HypercoreError> {
+        self.ensure_open()?;
+        destination.ensure_open()?;
+        if Arc::ptr_eq(&self.family, &destination.family) {
+            return Ok(self);
+        }
+        if Arc::strong_count(&self.local) != 1 {
+            return Err(HypercoreError::InvalidOperation {
+                context:
+                    "Cannot transfer an aliased Hypercore session; consume the last live handle"
+                        .into(),
+            });
+        }
+        if self.kind == SessionKind::Atomic {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot transfer an atomized session between Hypercore families".into(),
+            });
+        }
+        if self.local.marking.load(Ordering::Acquire) {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot transfer a session while GC marking is active".into(),
+            });
+        }
+        if self.local.finding_peers.load(Ordering::Acquire) != 0 {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot transfer a session while findingPeers guards are active".into(),
+            });
+        }
+
+        let encryption = self.encryption_mode();
+        let value_encoding = self
+            .local
+            .value_encoding
+            .lock()
+            .expect("session value encoding poisoned")
+            .clone();
+        let encode_batch = self
+            .local
+            .encode_batch
+            .lock()
+            .expect("session batch encoding poisoned")
+            .clone();
+        let options = SessionOptions {
+            key_pair: self
+                .local
+                .key_pair
+                .lock()
+                .expect("session key pair poisoned")
+                .clone(),
+            writable: Some(!self.readonly),
+            wait: Some(self.wait),
+            timeout_ms: Some(self.timeout_ms),
+            weak: Some(self.weak),
+            active: Some(self.local.active.load(Ordering::Acquire)),
+            push_only: false,
+            snapshot: self.snapshotted(),
+            name: self.name.clone(),
+            overwrite: false,
+            atomic: false,
+            atom: None,
+            checkout: None,
+            onseq: self.local.onseq.clone(),
+            onwait: self.local.onwait.clone(),
+            value_encoding,
+            encode_batch,
+        };
+        let moved = destination.session(options).await?;
+        match encryption {
+            SessionEncryption::Inherit => moved.inherit_encryption()?,
+            SessionEncryption::Disabled => moved.set_encryption(None)?,
+            SessionEncryption::Custom(provider) => moved.set_encryption(Some(provider))?,
+        }
+        // JS clears the old core's activeRequests only once the session has
+        // actually switched cores. Keep the same failure boundary here: a
+        // destination-open/configuration error must not cancel source work.
+        self.local.active_requests.clear();
+        self.close().await?;
+        Ok(moved)
+    }
+
+    /// Create an isolated read-only snapshot session.
+    pub async fn snapshot(&self) -> Result<Self, HypercoreError> {
+        self.session(SessionOptions {
+            snapshot: true,
+            ..SessionOptions::default()
+        })
+        .await
+    }
+
+    async fn named_branch(
+        &self,
+        name: &str,
+        overwrite: bool,
+    ) -> Result<Arc<BranchState>, HypercoreError> {
+        let _creation = self.family.named_creation[named_creation_shard(name)]
+            .lock()
+            .await;
+        self.ensure_open()?;
+        if !overwrite {
+            let mut named = self
+                .family
+                .named
+                .lock()
+                .expect("named session registry poisoned");
+            if let Some(branch) = named.get(name).and_then(Weak::upgrade) {
+                if branch.open_handles.load(Ordering::Acquire) != 0 {
+                    return Ok(branch);
+                }
+            }
+            named.remove(name);
+        }
+
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.state.lock().await.storage.is_corestore() {
+            return self.named_corestore_branch(name, overwrite).await;
+        }
+
+        let (
+            mut base_length,
+            mut base_fork,
+            mut parent_generation,
+            parent_key,
+            parent_wait,
+            parent_timeout,
+            parent_active,
+            parent_encryption,
+            dir,
+        ) = {
+            let parent = self.state.lock().await;
+            (
+                parent.length(),
+                parent.fork(),
+                parent.storage.generation(),
+                *parent.key(),
+                parent.wait(),
+                parent.timeout(),
+                parent.active(),
+                parent.encryption_configuration(),
+                #[cfg(not(target_arch = "wasm32"))]
+                parent.named_session_dir(name),
+                #[cfg(target_arch = "wasm32")]
+                None::<std::path::PathBuf>,
+            )
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let existing = dir.as_ref().is_some_and(|path| {
+            !overwrite && path.join("oplog").metadata().is_ok_and(|m| m.len() > 0)
+        });
+        #[cfg(target_arch = "wasm32")]
+        let existing = false;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let metadata_path = dir.as_ref().map(|path| path.join("session-base"));
+        #[cfg(not(target_arch = "wasm32"))]
+        let fork_metadata_path = dir.as_ref().map(|path| path.join("session-fork"));
+        #[cfg(not(target_arch = "wasm32"))]
+        let persisted_base = if existing {
+            metadata_path
+                .as_ref()
+                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|bytes| {
+                    <[u8; 8]>::try_from(bytes.as_slice())
+                        .ok()
+                        .map(u64::from_le_bytes)
+                })
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let persisted_base = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let persisted_fork = if existing {
+            fork_metadata_path
+                .as_ref()
+                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|bytes| {
+                    <[u8; 8]>::try_from(bytes.as_slice())
+                        .ok()
+                        .map(u64::from_le_bytes)
+                })
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let persisted_fork = None;
+
+        let mut core = if existing {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                // Reopening a persisted named state does not need to hold the
+                // parent mutex while the filesystem and oplog are opened.
+                let storage = crate::Storage::new_disk(
+                    dir.as_ref().expect("existing named directory"),
+                    false,
+                )
+                .await?;
+                let mut builder = crate::HypercoreBuilder::new(storage)
+                    .key(parent_key)
+                    .open(true)
+                    .wait(parent_wait)
+                    .timeout(parent_timeout)
+                    .active(parent_active);
+                if let Some((key, block)) = parent_encryption {
+                    builder = if block {
+                        builder.block_encryption_key(key)
+                    } else {
+                        builder.encryption_key(key)
+                    };
+                }
+                builder.build().await?
+            }
+            #[cfg(target_arch = "wasm32")]
+            unreachable!()
+        } else {
+            // New named state creation still needs one consistent dependency
+            // snapshot on the legacy seven-file backend. Re-read its head after
+            // the filesystem probe so a concurrent parent mutation is not missed.
+            let mut parent = self.state.lock().await;
+            base_length = parent.length();
+            base_fork = parent.fork();
+            #[cfg(not(target_arch = "wasm32"))]
+            let copy = parent.dependency_branch_copy(dir.as_ref()).await?;
+            #[cfg(target_arch = "wasm32")]
+            let copy = parent.dependency_branch_copy(None).await?;
+            // Creating the sparse dependency flushes the parent first. Record
+            // the generation after that flush; otherwise a brand-new session
+            // immediately performs a pointless rebase against itself and can
+            // discard the sparse root records it was just created with.
+            parent_generation = parent.storage.generation();
+            copy
+        };
+        if !existing {
+            // Named SessionState user data belongs to the named data pointer. It
+            // starts empty even though block/tree reads depend on the parent state.
+            core.clear_user_data_namespace().await?;
+        }
+        if let Some(persisted_base) = persisted_base
+            && persisted_base > core.length()
+        {
+            return Err(HypercoreError::CorruptStorage {
+                store: crate::Store::Oplog,
+                context: Some(format!(
+                    "Named session dependency {persisted_base} exceeds branch length {}",
+                    core.length(),
+                )),
+            });
+        }
+        if core
+            .key_pair()
+            .and_then(|pair| pair.secret.as_ref())
+            .is_some()
+        {
+            core.make_read_only().await?;
+        }
+        core.storage.start_journal();
+        let branch = Arc::new(BranchState {
+            core: Arc::new(Mutex::new(core)),
+            native_corestore: false,
+            open_handles: AtomicUsize::new(0),
+            // An existing named branch without readable dependency metadata must not
+            // inherit the parent's current length. The parent may have advanced on a
+            // different tail since the branch was created, and treating that newer
+            // length as shared would skip the authenticated overlap check on commit.
+            // Falling back to zero is conservative: it preserves the branch while
+            // forcing any overlap to be verified before it can commit.
+            base_length: AtomicU64::new(if existing {
+                persisted_base.unwrap_or(0)
+            } else {
+                base_length
+            }),
+            base_fork: AtomicU64::new(persisted_fork.unwrap_or(base_fork)),
+            parent_generation: AtomicU64::new(parent_generation),
+            dependency_parent: Some(Arc::downgrade(&self.state)),
+            pending_user_data: StdMutex::new(HashMap::new()),
+            // Hypercore JS keeps dependency clears in the live SessionState,
+            // but they are not part of the persisted named-session dependency.
+            // Reopening resolves those dependency blocks from the parent again.
+            cleared_ranges: StdMutex::new(Vec::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            metadata_path,
+            #[cfg(not(target_arch = "wasm32"))]
+            fork_metadata_path,
+        });
+        if existing {
+            // `generation` is intentionally process-local, so a persisted named
+            // state cannot use it to decide whether the default state changed
+            // while this process was down. Hypercore JS resumes the named data
+            // pointer against the *current* default-state dependency and adopts
+            // the current parent fork while preserving the named sparse suffix.
+            // Materialize that view unconditionally on disk reopen.
+            let mut parent = self.state.lock().await;
+            parent_generation = parent.storage.generation();
+            base_fork = parent.fork();
+            let rebased = parent.dependency_branch_copy(None).await?;
+            drop(parent);
+
+            let named_user_data = branch.core.lock().await.user_data_entries().await?;
+            let mut rebased = materialize_named_view(rebased, &branch, true).await?;
+            let rebased_length = rebased.length();
+            rebased
+                .stage_dependency_checkout(rebased_length, base_fork)
+                .await?;
+            rebased.clear_user_data_namespace().await?;
+            for (key, value) in named_user_data {
+                rebased.set_user_data(key, Some(value)).await?;
+            }
+            rebased.flush().await?;
+            let delta = rebased.storage.journal_snapshot();
+            rebased.storage.replace_journal(delta);
+            *branch.core.lock().await = rebased;
+            branch.set_base_fork(base_fork)?;
+            branch
+                .parent_generation
+                .store(parent_generation, Ordering::Release);
+        } else {
+            branch.set_base_length(base_length)?;
+            branch.set_base_fork(base_fork)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(dir) = dir.as_ref() {
+                let name_path = dir.join("session-name");
+                let temporary = dir.join("session-name.tmp");
+                std::fs::write(&temporary, name.as_bytes())?;
+                std::fs::rename(&temporary, &name_path)?;
+            }
+        }
+        {
+            let _lifecycle = self
+                .family
+                .lifecycle
+                .lock()
+                .expect("session lifecycle poisoned");
+            self.ensure_open()?;
+            register_branch(&self.family, &branch);
+            self.family
+                .named
+                .lock()
+                .expect("named session registry poisoned")
+                .insert(name.to_owned(), Arc::downgrade(&branch));
+        }
+        Ok(branch)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    async fn named_corestore_branch(
+        &self,
+        name: &str,
+        overwrite: bool,
+    ) -> Result<Arc<BranchState>, HypercoreError> {
+        let (
+            storage,
+            base_fork,
+            parent_generation,
+            parent_key,
+            parent_wait,
+            parent_timeout,
+            parent_active,
+            parent_encryption,
+        ) = {
+            let mut parent = self.state.lock().await;
+            let storage = if overwrite {
+                parent.storage.create_corestore_named_session(name).await?
+            } else if let Some(storage) =
+                parent.storage.resume_corestore_named_session(name).await?
+            {
+                storage
+            } else {
+                parent.storage.create_corestore_named_session(name).await?
+            };
+            (
+                storage,
+                parent.fork(),
+                parent.storage.generation(),
+                *parent.key(),
+                parent.wait(),
+                parent.timeout(),
+                parent.active(),
+                parent.encryption_configuration(),
+            )
+        };
+
+        let mut builder = crate::HypercoreBuilder::new(storage)
+            .key(parent_key)
+            .open(true)
+            .wait(parent_wait)
+            .timeout(parent_timeout)
+            .active(parent_active);
+        if let Some((key, block)) = parent_encryption {
+            builder = if block {
+                builder.block_encryption_key(key)
+            } else {
+                builder.encryption_key(key)
+            };
+        }
+        let mut core = builder.build().await?;
+        if core
+            .key_pair()
+            .and_then(|pair| pair.secret.as_ref())
+            .is_some()
+        {
+            core.make_read_only().await?;
+        }
+        let base_length = core.storage.corestore_dependency_length().unwrap_or(0);
+        core.storage.start_journal();
+        let branch = Arc::new(BranchState {
+            core: Arc::new(Mutex::new(core)),
+            native_corestore: true,
+            open_handles: AtomicUsize::new(0),
+            base_length: AtomicU64::new(base_length),
+            base_fork: AtomicU64::new(base_fork),
+            parent_generation: AtomicU64::new(parent_generation),
+            dependency_parent: Some(Arc::downgrade(&self.state)),
+            pending_user_data: StdMutex::new(HashMap::new()),
+            cleared_ranges: StdMutex::new(Vec::new()),
+            metadata_path: None,
+            fork_metadata_path: None,
+        });
+        {
+            let _lifecycle = self
+                .family
+                .lifecycle
+                .lock()
+                .expect("session lifecycle poisoned");
+            self.ensure_open()?;
+            register_branch(&self.family, &branch);
+            self.family
+                .named
+                .lock()
+                .expect("named session registry poisoned")
+                .insert(name.to_owned(), Arc::downgrade(&branch));
+        }
+        Ok(branch)
+    }
+
+    /// Return the current session info.
+    pub async fn info(&self) -> Result<Info, HypercoreError> {
+        let mut info = self.state.lock().await.info();
+        if self.snapshotted() {
+            info.length = self.snapshot_compat_length().unwrap_or(info.length).min(
+                self.snapshot_reorg_limit
+                    .as_ref()
+                    .map_or(u64::MAX, |limit| limit.load(Ordering::Acquire)),
+            );
+            if let Some(byte_length) = self.snapshot_byte_length {
+                info.byte_length = byte_length;
+            }
+        }
+        if self.kind != SessionKind::Default && !self.closed() {
+            info.contiguous_length = self.family.root.lock().await.info().contiguous_length;
+        }
+        if self.closed() {
+            info.length = 0;
+            info.byte_length = 0;
+            info.contiguous_length = 0;
+            info.fork = 0;
+            info.storage = None;
+        } else {
+            info.padding = self.padding().await?;
+            let logical = i128::from(info.byte_length)
+                + i128::from(self.state.lock().await.padding() as u64) * i128::from(info.length)
+                - i128::from(info.padding) * i128::from(info.length);
+            info.byte_length =
+                i64::try_from(logical).unwrap_or(if logical < 0 { i64::MIN } else { i64::MAX });
+        }
+        Ok(info)
+    }
+
+    /// Return the current block length.
+    pub async fn length(&self) -> Result<u64, HypercoreError> {
+        if self.closed() {
+            return Ok(0);
+        }
+        if let Some(length) = self.snapshot_length {
+            return Ok(length);
+        }
+        Ok(self.state.lock().await.length())
+    }
+
+    /// Return the authenticated/base length for this session state.
+    pub async fn signed_length(&self) -> Result<u64, HypercoreError> {
+        if self.closed() {
+            return Ok(0);
+        }
+        if let Some(branch) = self.branch.as_ref() {
+            let state_length = self.state.lock().await.length();
+            let dependency_length =
+                if let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade) {
+                    parent.lock().await.length()
+                } else {
+                    self.family.root.lock().await.length()
+                };
+            return Ok(branch
+                .base_length()
+                .min(state_length)
+                .min(dependency_length));
+        }
+        if let Some(compat_length) = self.snapshot_compat_length() {
+            let snapshot_length = self.state.lock().await.length();
+            let root_length = self.family.root.lock().await.length();
+            let reorg_limit = self
+                .snapshot_reorg_limit
+                .as_ref()
+                .map_or(u64::MAX, |length| length.load(Ordering::Acquire));
+            return Ok(snapshot_length
+                .min(root_length)
+                .min(compat_length)
+                .min(reorg_limit));
+        }
+        Ok(self.state.lock().await.signed_length())
+    }
+
+    /// Return the persisted remote contiguous-length hint for this session.
+    pub async fn remote_contiguous_length(&self) -> Result<u64, HypercoreError> {
+        if self.closed() {
+            return Ok(0);
+        }
+        Ok(self.family.root.lock().await.remote_contiguous_length())
+    }
+
+    /// Return the number of outstanding storage-recovery operations.
+    pub async fn recovering(&self) -> Result<u64, HypercoreError> {
+        if self.closed() {
+            return Ok(0);
+        }
+        Ok(self.family.root.lock().await.recovering())
+    }
+
+    /// Return the current logical byte length.
+    pub async fn byte_length(&self) -> Result<i64, HypercoreError> {
+        if self.closed() {
+            return Ok(0);
+        }
+        if self.snapshotted()
+            && let Some(byte_length) = self.snapshot_byte_length
+            && matches!(self.encryption_mode(), SessionEncryption::Inherit)
+        {
+            return Ok(byte_length);
+        }
+        let core = self.state.lock().await;
+        let encoded = core.encoded_byte_length();
+        let length = core.length();
+        let builtin_padding = core.padding() as u64;
+        drop(core);
+        let padding = self.padding().await?;
+        let logical = i128::from(encoded) - i128::from(length) * i128::from(padding);
+        let _ = builtin_padding;
+        Ok(i64::try_from(logical).unwrap_or(if logical < 0 { i64::MIN } else { i64::MAX }))
+    }
+
+    /// Return the authenticated stored byte length, including encryption padding.
+    pub async fn encoded_byte_length(&self) -> Result<u64, HypercoreError> {
+        if self.closed() {
+            return Ok(0);
+        }
+        Ok(self.state.lock().await.encoded_byte_length())
+    }
+
+    /// Check whether a block is locally available.
+    pub async fn has(&self, index: u64) -> Result<bool, HypercoreError> {
+        if self.kind == SessionKind::Atomic
+            && let Some(branch) = self.branch.as_ref()
+            && let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade)
+        {
+            // HypercoreStorage atoms overlay block/tree writes but their in-memory
+            // availability bitfield continues to reflect the underlying parent until
+            // the atom is flushed. Consequently an atom can `get()` a freshly appended
+            // overlay block while `has()` still reports false for it.
+            return parent.lock().await.has_checked(index);
+        }
+        if self.kind == SessionKind::Named
+            && let Some(branch) = self.branch.as_ref()
+            && index < branch.base_length()
+        {
+            if branch.is_cleared(index) {
+                return Ok(false);
+            }
+            if let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade) {
+                return parent.lock().await.has_checked(index);
+            }
+        }
+        self.state.lock().await.has_checked(index)
+    }
+
+    /// Check whether every block in `[start, end)` is locally available.
+    ///
+    /// Snapshot range checks only inspect the frozen snapshot storage. They intentionally do
+    /// not consult the live-parent fallback used by [`SharedCore::get`], matching Hypercore JS.
+    pub async fn has_range(&self, start: u64, end: u64) -> Result<bool, HypercoreError> {
+        Box::pin(self.has_range_inner(start, end)).await
+    }
+
+    async fn has_range_inner(&self, start: u64, end: u64) -> Result<bool, HypercoreError> {
+        if end < start && self.kind != SessionKind::Default {
+            return Ok(false);
+        }
+        if self.kind == SessionKind::Atomic
+            && let Some(parent) = self
+                .branch
+                .as_ref()
+                .and_then(|branch| branch.dependency_parent.as_ref())
+                .and_then(Weak::upgrade)
+        {
+            return parent.lock().await.has_range(start, end);
+        }
+        if self.kind == SessionKind::Named
+            && let Some(branch) = self.branch.as_ref()
+        {
+            let base = branch.base_length();
+            if start < base {
+                let dependency_end = end.min(base);
+                if branch.overlaps_clear(start, dependency_end) {
+                    return Ok(false);
+                }
+                if let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade)
+                    && !parent.lock().await.has_range(start, dependency_end)?
+                {
+                    return Ok(false);
+                }
+            }
+            if end > base {
+                return self.state.lock().await.has_range(start.max(base), end);
+            }
+            return Ok(true);
+        }
+        self.state.lock().await.has_range(start, end)
+    }
+
+    /// Create an active request context for get/seek operations.
+    pub fn create_request_context(&self) -> RequestContext {
+        RequestContext::new()
+    }
+
+    /// Detach all currently active requests in a context while keeping it reusable.
+    pub fn clear_requests(context: &RequestContext) {
+        context.clear();
+    }
+
+    /// Permanently cancel a request context. Future attempts to attach work to
+    /// it fail with `REQUEST_CANCELLED`.
+    pub fn destroy_requests(context: &RequestContext) {
+        context.destroy();
+    }
+
+    /// Build one Hypercore wire proof from the default replicated state.
+    pub async fn create_proof(
+        &self,
+        block: Option<RequestBlock>,
+        hash: Option<RequestBlock>,
+        seek: Option<RequestSeek>,
+        upgrade: Option<RequestUpgrade>,
+    ) -> Result<Option<Proof>, HypercoreError> {
+        self.ensure_open()?;
+        self.family
+            .root
+            .lock()
+            .await
+            .create_proof(block, hash, seek, upgrade)
+            .await
+    }
+
+    /// Authenticate and apply one incoming proof to the default replicated state.
+    pub async fn verify_and_apply_proof(&self, proof: &Proof) -> Result<bool, HypercoreError> {
+        self.ensure_open()?;
+        self.family
+            .root
+            .lock()
+            .await
+            .verify_and_apply_proof(proof)
+            .await
+    }
+
+    /// Apply a serialized fully-remote recovery proof through Hypercore's
+    /// dedicated repair path. The buffer includes the 32-byte discovery key,
+    /// matching `Hypercore.recoverFromRemoteProof()`.
+    pub async fn recover_from_remote_proof(&self, proof: &[u8]) -> Result<bool, HypercoreError> {
+        self.ensure_open()?;
+        self.family.replicator.lock().await.set_push_only(true);
+        let recovered = self
+            .family
+            .root
+            .lock()
+            .await
+            .recover_from_remote_proof(proof)
+            .await?;
+        if recovered {
+            self.family.replicator.lock().await.set_push_only(false);
+        }
+        Ok(recovered)
+    }
+
+    /// Read a block using this session's default wait and timeout policy.
+    pub async fn get(&self, index: u64) -> Result<Option<Vec<u8>>, HypercoreError> {
+        Box::pin(self.get_with_options(index, ReadOptions::default())).await
+    }
+
+    /// Read a block with per-call wait and timeout overrides.
+    pub async fn get_with_options(
+        &self,
+        index: u64,
+        options: ReadOptions,
+    ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        Box::pin(self.get_with_options_inner(index, options)).await
+    }
+
+    async fn get_with_options_inner(
+        &self,
+        index: u64,
+        options: ReadOptions,
+    ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.rebase_branch_if_parent_changed().await?;
+        if let Some(onseq) = self.local.onseq.as_ref() {
+            onseq.call(index);
+        }
+        if options.raw {
+            return self.get_raw_with_options_inner(index, options).await;
+        }
+        let value_encoding = options.value_encoding.clone().or_else(|| {
+            self.local
+                .value_encoding
+                .lock()
+                .expect("session value encoding poisoned")
+                .clone()
+        });
+        match self.encryption_mode() {
+            SessionEncryption::Disabled => {
+                return match self.get_raw_with_options_inner(index, options).await? {
+                    Some(block) => Ok(Some(Self::decode_value(value_encoding.as_ref(), &block)?)),
+                    None => Ok(None),
+                };
+            }
+            SessionEncryption::Custom(provider) => {
+                let mut block = match self
+                    .get_raw_with_options_inner(index, options.clone())
+                    .await?
+                {
+                    Some(block) => block,
+                    None => return Ok(None),
+                };
+                let context = self.encryption_context().await?;
+                if options.decrypt != Some(false) {
+                    provider.decrypt(index, &mut block, context).await?;
+                }
+                let padding = provider.padding(context, index).min(block.len());
+                block.drain(..padding);
+                return Ok(Some(Self::decode_value(value_encoding.as_ref(), &block)?));
+            }
+            SessionEncryption::Inherit => {}
+        }
+        if options.decrypt == Some(false) {
+            let mut block = match self.get_raw_with_options_inner(index, options).await? {
+                Some(block) => block,
+                None => return Ok(None),
+            };
+            if self.state.lock().await.encryption_configuration().is_some() {
+                let padding = crate::crypto::DefaultEncryption::PADDING.min(block.len());
+                block.drain(..padding);
+            }
+            return Ok(Some(Self::decode_value(value_encoding.as_ref(), &block)?));
+        }
+        self.ensure_open()?;
+        let wait = options.wait.unwrap_or(self.wait);
+        let timeout_ms = options.timeout_ms.unwrap_or(self.timeout_ms);
+        let dependency_parent = self.dependency_parent_for_index(index);
+        let mut events = if self.kind == SessionKind::Snapshot {
+            self.family.root.lock().await.event_subscribe()
+        } else if let Some(parent) = dependency_parent.as_ref() {
+            parent.lock().await.event_subscribe()
+        } else {
+            self.state.lock().await.event_subscribe()
+        };
+        let mut closed = self.local.close_signal.new_receiver();
+        let mut shutdown = self.family.shutdown.new_receiver();
+        let deadline = Self::deadline(timeout_ms);
+        loop {
+            self.ensure_open()?;
+            if self.local.marking.load(Ordering::Acquire) {
+                let end = index
+                    .checked_add(1)
+                    .ok_or_else(|| HypercoreError::BadArgument {
+                        context: "Marked block index overflows u64".into(),
+                    })?;
+                self.mark_block(index, end).await?;
+            }
+            if self.kind == SessionKind::Atomic {
+                if let Some(branch) = self.branch.as_ref()
+                    && branch.is_cleared(index)
+                {
+                    return Ok(None);
+                }
+                if let Some(value) = self.state.lock().await.get_local(index).await? {
+                    return Ok(Some(Self::decode_value(value_encoding.as_ref(), &value)?));
+                }
+                if let Some(parent) = dependency_parent.as_ref()
+                    && let Some(value) = parent.lock().await.get_local(index).await?
+                {
+                    return Ok(Some(Self::decode_value(value_encoding.as_ref(), &value)?));
+                }
+            } else if let Some(parent) = dependency_parent.as_ref() {
+                if let Some(value) = parent.lock().await.get_local(index).await? {
+                    return Ok(Some(Self::decode_value(value_encoding.as_ref(), &value)?));
+                }
+            } else if let Some(value) = self.state.lock().await.get_local(index).await? {
+                return Ok(Some(Self::decode_value(value_encoding.as_ref(), &value)?));
+            }
+            if self.kind == SessionKind::Snapshot {
+                self.check_snapshot_index(index)?;
+                let value = self.family.root.lock().await.get_local(index).await?;
+                self.check_snapshot_index(index)?;
+                if let Some(value) = value {
+                    return Ok(Some(Self::decode_value(value_encoding.as_ref(), &value)?));
+                }
+            }
+            if !wait {
+                return Ok(None);
+            }
+            if let Some(onwait) = options.onwait.as_ref() {
+                onwait.call(index);
+            }
+            if let Some(onwait) = self.local.onwait.as_ref() {
+                onwait.call(index);
+            }
+            if let Some(parent) = dependency_parent.as_ref() {
+                parent.lock().await.emit_get_request(index);
+            } else {
+                self.state.lock().await.emit_get_request(index);
+            }
+            let request = self
+                .family
+                .replicator
+                .lock()
+                .await
+                .request_get(index, options.force);
+            options
+                .context
+                .as_ref()
+                .unwrap_or(&self.local.active_requests)
+                .track(&request)?;
+            self.schedule_replication().await?;
+            let waited = self
+                .wait_for_replication(&mut events, &mut closed, &mut shutdown, deadline)
+                .await;
+            drop(request);
+            self.schedule_replication().await?;
+            waited?;
+        }
+    }
+
+    fn decode_value(
+        encoding: Option<&Arc<dyn ValueEncoding>>,
+        value: &[u8],
+    ) -> Result<Vec<u8>, HypercoreError> {
+        match encoding {
+            Some(encoding) => {
+                encoding
+                    .decode(value)
+                    .map_err(|error| HypercoreError::DecodingError {
+                        context: error.to_string(),
+                    })
+            }
+            None => Ok(value.to_vec()),
+        }
+    }
+
+    /// Read a raw authenticated block without decryption, using per-call wait policy.
+    pub async fn get_raw_with_options(
+        &self,
+        index: u64,
+        options: ReadOptions,
+    ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        if let Some(onseq) = self.local.onseq.as_ref() {
+            onseq.call(index);
+        }
+        Box::pin(self.get_raw_with_options_inner(index, options)).await
+    }
+
+    async fn get_raw_with_options_inner(
+        &self,
+        index: u64,
+        options: ReadOptions,
+    ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.ensure_open()?;
+        self.rebase_branch_if_parent_changed().await?;
+        let wait = options.wait.unwrap_or(self.wait);
+        let timeout_ms = options.timeout_ms.unwrap_or(self.timeout_ms);
+        let dependency_parent = self.dependency_parent_for_index(index);
+        let mut events = if self.kind == SessionKind::Snapshot {
+            self.family.root.lock().await.event_subscribe()
+        } else if let Some(parent) = dependency_parent.as_ref() {
+            parent.lock().await.event_subscribe()
+        } else {
+            self.state.lock().await.event_subscribe()
+        };
+        let mut closed = self.local.close_signal.new_receiver();
+        let mut shutdown = self.family.shutdown.new_receiver();
+        let deadline = Self::deadline(timeout_ms);
+        loop {
+            self.ensure_open()?;
+            if self.local.marking.load(Ordering::Acquire) {
+                let end = index
+                    .checked_add(1)
+                    .ok_or_else(|| HypercoreError::BadArgument {
+                        context: "Marked block index overflows u64".into(),
+                    })?;
+                self.mark_block(index, end).await?;
+            }
+            if self.kind == SessionKind::Atomic {
+                if let Some(branch) = self.branch.as_ref()
+                    && branch.is_cleared(index)
+                {
+                    return Ok(None);
+                }
+                if let Some(value) = self.state.lock().await.get_raw_local(index).await? {
+                    return Ok(Some(value));
+                }
+                if let Some(parent) = dependency_parent.as_ref()
+                    && let Some(value) = parent.lock().await.get_raw_local(index).await?
+                {
+                    return Ok(Some(value));
+                }
+            } else if let Some(parent) = dependency_parent.as_ref() {
+                if let Some(value) = parent.lock().await.get_raw_local(index).await? {
+                    return Ok(Some(value));
+                }
+            } else if let Some(value) = self.state.lock().await.get_raw_local(index).await? {
+                return Ok(Some(value));
+            }
+            if self.kind == SessionKind::Snapshot {
+                self.check_snapshot_index(index)?;
+                let value = self.family.root.lock().await.get_raw_local(index).await?;
+                self.check_snapshot_index(index)?;
+                if value.is_some() {
+                    return Ok(value);
+                }
+            }
+            if !wait {
+                return Ok(None);
+            }
+            if let Some(onwait) = options.onwait.as_ref() {
+                onwait.call(index);
+            }
+            if let Some(onwait) = self.local.onwait.as_ref() {
+                onwait.call(index);
+            }
+            let request = self
+                .family
+                .replicator
+                .lock()
+                .await
+                .request_get(index, options.force);
+            options
+                .context
+                .as_ref()
+                .unwrap_or(&self.local.active_requests)
+                .track(&request)?;
+            self.schedule_replication().await?;
+            let waited = self
+                .wait_for_replication(&mut events, &mut closed, &mut shutdown, deadline)
+                .await;
+            drop(request);
+            self.schedule_replication().await?;
+            waited?;
+        }
+    }
+
+    /// Return the authenticated tree hash at `length`.
+    ///
+    /// Hypercore JS first fetches `length - 1` on sparse cores. The block read
+    /// drives replication so the Merkle nodes required by `getRoots()` are
+    /// available before the hash is calculated.
+    pub async fn tree_hash(&self, length: u64) -> Result<[u8; 32], HypercoreError> {
+        self.ensure_open()?;
+        if length > crate::encoding::JS_MAX_SAFE_UINT {
+            return Err(HypercoreError::BadArgument {
+                context: format!("Invalid tree length {length}"),
+            });
+        }
+        if length > 0 && !self.has(length - 1).await? {
+            let _ = self.get(length - 1).await?;
+        }
+        if let Some(branch) = self.branch.as_ref()
+            && let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade)
+        {
+            if length <= branch.base_length() {
+                return parent.lock().await.tree_hash(length).await;
+            }
+            let parent_generation = parent.lock().await.storage.generation();
+            if parent_generation == branch.parent_generation.load(Ordering::Acquire) {
+                return self.state.lock().await.tree_hash(length).await;
+            }
+            if let Some(mut effective) = self.effective_branch_state().await? {
+                return effective.tree_hash(length).await;
+            }
+        }
+        self.state.lock().await.tree_hash(length).await
+    }
+
+    /// Return the exact bytes signed by Hypercore for the tree at `length`/`fork`.
+    pub async fn signable(&self, length: u64, fork: u64) -> Result<Box<[u8]>, HypercoreError> {
+        self.ensure_open()?;
+        if let Some(branch) = self.branch.as_ref()
+            && let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade)
+        {
+            if length <= branch.base_length() {
+                return parent.lock().await.signable(length, fork).await;
+            }
+            let parent_generation = parent.lock().await.storage.generation();
+            if parent_generation == branch.parent_generation.load(Ordering::Acquire) {
+                return self.state.lock().await.signable(length, fork).await;
+            }
+            if let Some(mut effective) = self.effective_branch_state().await? {
+                return effective.signable(length, fork).await;
+            }
+        }
+        let _ = self.tree_hash(length).await?;
+        self.state.lock().await.signable(length, fork).await
+    }
+
+    /// Seek a byte offset using this session's default wait and timeout policy.
+    pub async fn seek(&self, bytes: u64) -> Result<Option<(u64, u64)>, HypercoreError> {
+        self.seek_with_options(bytes, ReadOptions::default()).await
+    }
+
+    /// Seek a byte offset with per-call wait and timeout overrides.
+    pub async fn seek_with_options(
+        &self,
+        bytes: u64,
+        options: ReadOptions,
+    ) -> Result<Option<(u64, u64)>, HypercoreError> {
+        let wait = options.wait.unwrap_or(self.wait);
+        let timeout_ms = options.timeout_ms.unwrap_or(self.timeout_ms);
+        let mut events = self.state.lock().await.event_subscribe();
+        let mut closed = self.local.close_signal.new_receiver();
+        let mut shutdown = self.family.shutdown.new_receiver();
+        let deadline = Self::deadline(timeout_ms);
+
+        // Hypercore JS first requests an upgrade when an encrypted key-addressed
+        // session does not know its manifest yet. Padding must remain zero until
+        // that authentication metadata arrives.
+        loop {
+            // Closed Hypercore JS sessions still answer seeks that can be
+            // resolved from their retained local tree. Only an unresolved
+            // seek observes SESSION_CLOSED.
+            if self.closed() {
+                break;
+            }
+            self.ensure_open()?;
+            let needs_manifest = {
+                let core = self.state.lock().await;
+                core.encryption_configuration().is_some() && core.manifest().is_none()
+            };
+            if !needs_manifest {
+                break;
+            }
+            let request = self.family.replicator.lock().await.request_upgrade();
+            options
+                .context
+                .as_ref()
+                .unwrap_or(&self.local.active_requests)
+                .track(&request)?;
+            self.schedule_replication().await?;
+            let waited = self
+                .wait_for_replication(&mut events, &mut closed, &mut shutdown, deadline)
+                .await;
+            drop(request);
+            self.schedule_replication().await?;
+            waited?;
+        }
+
+        let mut remote_seek: Option<RequestRef> = None;
+        loop {
+            let padding = self.padding().await?;
+            let (value, pending_seek) = {
+                let mut core = self.state.lock().await;
+                core.seek_with_padding_state(bytes, padding).await?
+            };
+            if let Some(value) = value {
+                drop(remote_seek.take());
+                self.schedule_replication().await?;
+                return Ok(Some(value));
+            }
+            self.ensure_open()?;
+            if !wait {
+                return Ok(None);
+            }
+            let (start, end) = pending_seek.expect("unresolved seek has a remote span");
+            if let Some(request) = remote_seek.as_ref() {
+                if !request.update_seek(start, end) {
+                    return Err(HypercoreError::RequestCancelled);
+                }
+            } else {
+                let request = self.family.replicator.lock().await.request_seek(
+                    bytes,
+                    padding,
+                    start,
+                    end,
+                    options.force,
+                );
+                options
+                    .context
+                    .as_ref()
+                    .unwrap_or(&self.local.active_requests)
+                    .track(&request)?;
+                remote_seek = Some(request);
+            }
+            self.schedule_replication().await?;
+            let waited = self
+                .wait_for_replication(&mut events, &mut closed, &mut shutdown, deadline)
+                .await;
+            if let Err(error) = waited {
+                drop(remote_seek.take());
+                self.schedule_replication().await?;
+                return Err(error);
+            }
+        }
+    }
+
+    /// Wait for an authenticated remote head upgrade.
+    pub async fn update(&self, options: UpdateOptions) -> Result<bool, HypercoreError> {
+        if self.closed() {
+            return Ok(false);
+        }
+        if self.snapshotted() {
+            return Ok(false);
+        }
+        if self.writable() && !options.force {
+            return Ok(false);
+        }
+        let wait = options
+            .wait
+            .unwrap_or_else(|| self.family.finding_peers.load(Ordering::Acquire) != 0);
+        if !wait {
+            return Ok(false);
+        }
+
+        let before = self.family.root.lock().await.info();
+        let mut events = self.family.root.lock().await.event_subscribe();
+        let mut closed = self.local.close_signal.new_receiver();
+        let mut shutdown = self.family.shutdown.new_receiver();
+        let deadline = Self::deadline(options.timeout_ms.unwrap_or(self.timeout_ms));
+        loop {
+            let request = self.family.replicator.lock().await.request_upgrade();
+            options
+                .context
+                .as_ref()
+                .unwrap_or(&self.local.active_requests)
+                .track(&request)?;
+            self.schedule_replication().await?;
+            let now = self.family.root.lock().await.info();
+            if now.fork != before.fork || now.length != before.length {
+                drop(request);
+                self.schedule_replication().await?;
+                return Ok(true);
+            }
+            let may_progress = {
+                let root = self.family.root.lock().await;
+                self.family.replicator.lock().await.upgrade_may_progress(
+                    &root,
+                    self.family.finding_peers.load(Ordering::Acquire) != 0,
+                )
+            };
+            if !may_progress {
+                drop(request);
+                self.schedule_replication().await?;
+                return Ok(false);
+            }
+            let waited = self
+                .wait_for_replication(&mut events, &mut closed, &mut shutdown, deadline)
+                .await;
+            drop(request);
+            self.schedule_replication().await?;
+            waited?;
+            let now = self.family.root.lock().await.info();
+            if now.fork != before.fork || now.length != before.length {
+                return Ok(true);
+            }
+        }
+    }
+
+    fn deadline(timeout_ms: u64) -> Option<Instant> {
+        if timeout_ms == 0 {
+            None
+        } else {
+            Instant::now().checked_add(Duration::from_millis(timeout_ms))
+        }
+    }
+
+    async fn wait_for_replication(
+        &self,
+        events: &mut super::events::EventReceiver,
+        closed: &mut Receiver<()>,
+        shutdown: &mut Receiver<()>,
+        deadline: Option<Instant>,
+    ) -> Result<(), HypercoreError> {
+        let wait_change = async {
+            loop {
+                let event = events.recv().fuse();
+                let close = closed.recv().fuse();
+                let family_close = shutdown.recv().fuse();
+                futures::pin_mut!(event, close, family_close);
+                futures::select! {
+                    event = event => match event {
+                        Ok(Event::Have(_) | Event::DataUpgrade(_)) => return Ok(()),
+                        Ok(_) => continue,
+                        Err(_) => return Err(HypercoreError::SessionClosed { context: "Hypercore session closed while waiting".into() }),
+                    },
+                    _ = close => return Err(HypercoreError::SessionClosed { context: "Hypercore session closed while waiting".into() }),
+                    _ = family_close => return Err(HypercoreError::SessionClosed { context: "Hypercore session closed while waiting".into() }),
+                }
+            }
+        };
+        let Some(deadline) = deadline else {
+            return wait_change.await;
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HypercoreError::RequestTimeout);
+        }
+        futures::pin_mut!(wait_change);
+        let timeout = Delay::new(deadline - now);
+        futures::pin_mut!(timeout);
+        match select(wait_change, timeout).await {
+            Either::Left((result, _)) => result,
+            Either::Right(((), _)) => Err(HypercoreError::RequestTimeout),
+        }
+    }
+
+    /// Return whether automatic mark-on-read is enabled for this session.
+    pub fn marking(&self) -> bool {
+        self.local.marking.load(Ordering::Acquire)
+    }
+
+    /// Persist GC marks for `[start, end)` in this session's storage.
+    /// Snapshot marks intentionally target the parent storage, matching Hypercore JS.
+    pub async fn mark_block(&self, start: u64, end: u64) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        if self.snapshotted() {
+            self.family.root.lock().await.mark_block(start, end).await
+        } else {
+            self.state.lock().await.mark_block(start, end).await
+        }
+    }
+
+    /// Clear persisted GC markings for this session's storage.
+    pub async fn clear_markings(&self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        if self.snapshotted() {
+            self.family.root.lock().await.clear_markings().await
+        } else {
+            self.state.lock().await.clear_markings().await
+        }
+    }
+
+    /// Enable automatic mark-on-read for this session.
+    pub async fn start_marking(&self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        if self.local.marking.load(Ordering::Acquire) {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Hypercore cannot be gc'ed when already in gc mode".into(),
+            });
+        }
+        match self.kind {
+            SessionKind::Named => {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Hypercore cannot be gc'ed when a named session".into(),
+                });
+            }
+            SessionKind::Atomic => {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Hypercore cannot be gc'ed when an atomic session".into(),
+                });
+            }
+            SessionKind::Default | SessionKind::Snapshot => {}
+        }
+        self.clear_markings().await?;
+        self.local.marking.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Clear unmarked blocks and finish a mark-and-sweep pass.
+    pub async fn sweep(&self) -> Result<crate::ClearOutcome, HypercoreError> {
+        self.sweep_with_options(SweepOptions::default()).await
+    }
+
+    /// Sweep with Hypercore JS's `{ batchSize }` option.
+    pub async fn sweep_with_options(
+        &self,
+        options: SweepOptions,
+    ) -> Result<crate::ClearOutcome, HypercoreError> {
+        self.ensure_open()?;
+        if options.batch_size == 0 {
+            return Err(HypercoreError::BadArgument {
+                context: "sweep batchSize must be greater than zero".into(),
+            });
+        }
+        if self.snapshotted() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot sweep a snapshot".into(),
+            });
+        }
+        let outcome = self.state.lock().await.sweep().await?;
+        self.local.marking.store(false, Ordering::Release);
+        Ok(outcome)
+    }
+
+    /// Clear locally stored blocks in `[start, end)`.
+    ///
+    /// Ordinary sessions clear the shared parent storage; named and atomic sessions clear only
+    /// their branch. Snapshots are read-only and reject clear operations, matching Hypercore JS.
+    pub async fn clear(&self, start: u64, end: u64) -> Result<(), HypercoreError> {
+        Box::pin(self.clear_inner(start, end)).await
+    }
+
+    async fn clear_inner(&self, start: u64, end: u64) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        // Hypercore returns before acquiring a snapshot write batch for empty, reversed, or
+        // entirely out-of-range clears, so those no-ops also succeed on snapshots.
+        let length = self.length().await?;
+        if start >= end || start >= length {
+            return Ok(());
+        }
+        if self.kind == SessionKind::Snapshot {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot clear a snapshot".into(),
+            });
+        }
+        self.rebase_branch_if_parent_changed().await?;
+        if let Some(branch) = self.branch.as_ref() {
+            let end = end.min(length);
+            if (self.kind == SessionKind::Atomic || self.kind == SessionKind::Named)
+                && start < branch.base_length()
+            {
+                // The dependency portion is a logical COW tombstone. Do not
+                // physically clear the detached branch copy because its packed
+                // data offsets can be stale by the time the atom is published.
+                let suffix_start = start.max(branch.base_length());
+                if suffix_start < end {
+                    self.state.lock().await.clear(suffix_start, end).await?;
+                }
+                branch.record_clear(start, end)?;
+                return Ok(());
+            }
+            self.state.lock().await.clear(start, end).await?;
+            branch.record_clear(start, end)?;
+            return Ok(());
+        }
+        let end = end.min(length);
+        self.state.lock().await.clear(start, end).await?;
+        self.notify_default_clear(start, end - start).await;
+        Ok(())
+    }
+
+    /// Clear locally stored blocks and return Hypercore 11's public `diff` result.
+    ///
+    /// Hypercore JS 11.35.2 currently leaves `cleared.blocks` at zero even when blocks are
+    /// removed, so this public compatibility method deliberately preserves that observable quirk.
+    pub async fn clear_with_diff(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<crate::ClearOutcome, HypercoreError> {
+        Box::pin(self.clear(start, end)).await?;
+        Ok(crate::ClearOutcome { blocks: 0 })
+    }
+
+    /// Append one block using this session's signing policy.
+    pub async fn append(&self, data: &[u8]) -> Result<AppendOutcome, HypercoreError> {
+        Box::pin(self.append_with_options(data, AppendOptions::default())).await
+    }
+
+    /// Append one block with Hypercore's full append option surface.
+    pub async fn append_with_options(
+        &self,
+        data: &[u8],
+        options: AppendOptions<'_>,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        Box::pin(self.append_batch_with_options([data], options)).await
+    }
+
+    /// Append a batch using this session's signing policy.
+    pub async fn append_batch<A: AsRef<[u8]>, B: AsRef<[A]>>(
+        &self,
+        batch: B,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        Box::pin(self.append_batch_with_options(batch, AppendOptions::default())).await
+    }
+
+    /// Append a batch with max-length, signature, key-pair and writable
+    /// overrides preserved through the shared-session facade.
+    pub async fn append_batch_with_options<A: AsRef<[u8]>, B: AsRef<[A]>>(
+        &self,
+        batch: B,
+        options: AppendOptions<'_>,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        Box::pin(self.append_batch_with_options_inner(batch, options)).await
+    }
+
+    async fn append_batch_with_options_inner<A: AsRef<[u8]>, B: AsRef<[A]>>(
+        &self,
+        batch: B,
+        options: AppendOptions<'_>,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        self.ensure_open()?;
+        if self.readonly {
+            return Err(HypercoreError::NotWritable);
+        }
+        self.rebase_branch_if_parent_changed().await?;
+        let session_key_pair = self
+            .local
+            .key_pair
+            .lock()
+            .expect("session key pair poisoned")
+            .clone();
+        let key_pair = options.key_pair.or(session_key_pair.as_ref());
+        if self.kind == SessionKind::Default
+            && key_pair.and_then(|pair| pair.secret.as_ref()).is_none()
+            && options.signature.is_none()
+            && !options.writable
+        {
+            return Err(HypercoreError::NotWritable);
+        }
+        let encryption_fork = if self.kind == SessionKind::Named || self.kind == SessionKind::Atomic
+        {
+            Some(self.family.root.lock().await.fork())
+        } else {
+            None
+        };
+        let unsigned = self.kind == SessionKind::Named;
+        let core_options = AppendOptions {
+            max_length: options.max_length,
+            signature: options.signature,
+            key_pair,
+            writable: options.writable || unsigned,
+        };
+        let values: Vec<Vec<u8>> = batch
+            .as_ref()
+            .iter()
+            .map(|value| value.as_ref().to_vec())
+            .collect();
+        let encoded = if let Some(encoder) = self
+            .local
+            .encode_batch
+            .lock()
+            .expect("session batch encoding poisoned")
+            .clone()
+        {
+            let encoded = encoder.encode_batch(&values)?;
+            if encoded.len() != values.len() {
+                return Err(HypercoreError::BadArgument {
+                    context: format!(
+                        "encodeBatch returned {} values for {} input values",
+                        encoded.len(),
+                        values.len()
+                    ),
+                });
+            }
+            encoded
+        } else if let Some(encoding) = self
+            .local
+            .value_encoding
+            .lock()
+            .expect("session value encoding poisoned")
+            .clone()
+        {
+            values
+                .iter()
+                .map(|value| encoding.encode(value))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            values
+        };
+        let mode = self.encryption_mode();
+        let append_start = self.state.lock().await.length();
+        let outcome = match mode {
+            SessionEncryption::Inherit => {
+                self.state
+                    .lock()
+                    .await
+                    .append_session(&encoded, core_options, encryption_fork)
+                    .await?
+            }
+            SessionEncryption::Disabled => {
+                self.state
+                    .lock()
+                    .await
+                    .append_session_encoded(&encoded, core_options)
+                    .await?
+            }
+            SessionEncryption::Custom(provider) => {
+                let context = self.encryption_context().await?;
+                let fork = encryption_fork.unwrap_or(self.state.lock().await.fork());
+                // Hypercore encodes the whole batch before preappend; padding is
+                // therefore computed from the pre-append session length for all blocks.
+                let padding = provider.padding(context, append_start);
+                let mut encrypted = Vec::with_capacity(encoded.len());
+                for (offset, source) in encoded.iter().enumerate() {
+                    let length = padding.checked_add(source.len()).ok_or_else(|| {
+                        HypercoreError::BadArgument {
+                            context: "Encrypted application block length overflow".into(),
+                        }
+                    })?;
+                    let mut block = vec![0u8; length];
+                    block[padding..].copy_from_slice(source);
+                    provider
+                        .encrypt(append_start + offset as u64, &mut block, fork, context)
+                        .await?;
+                    encrypted.push(block);
+                }
+                self.state
+                    .lock()
+                    .await
+                    .append_session_encoded(&encrypted, core_options)
+                    .await?
+            }
+        };
+        if let Some(branch) = self.branch.as_ref() {
+            branch.record_available(append_start, outcome.length);
+        }
+        self.notify_default_append(append_start, outcome.length.saturating_sub(append_start))
+            .await;
+        Ok(outcome)
+    }
+
+    /// Truncate this session state.
+    pub async fn truncate(
+        &self,
+        length: u64,
+        fork: Option<u64>,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        Box::pin(self.truncate_with_options(
+            length,
+            TruncateOptions {
+                fork,
+                ..TruncateOptions::default()
+            },
+        ))
+        .await
+    }
+
+    /// Truncate with external signature and key-pair overrides.
+    pub async fn truncate_with_options(
+        &self,
+        length: u64,
+        options: TruncateOptions<'_>,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        Box::pin(self.truncate_with_options_inner(length, options)).await
+    }
+
+    async fn truncate_with_options_inner(
+        &self,
+        length: u64,
+        options: TruncateOptions<'_>,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        self.ensure_open()?;
+        if self.readonly {
+            return Err(HypercoreError::NotWritable);
+        }
+        self.rebase_branch_if_parent_changed().await?;
+        let session_key_pair = self
+            .local
+            .key_pair
+            .lock()
+            .expect("session key pair poisoned")
+            .clone();
+        let key_pair = options.key_pair.or(session_key_pair.as_ref());
+        let mut core = self.state.lock().await;
+        let old_length = core.length();
+        let unsigned = self.kind == SessionKind::Named;
+        let core_options = TruncateOptions {
+            fork: options.fork,
+            signature: options.signature,
+            key_pair,
+        };
+        let outcome = core
+            .truncate_session(length, core_options, unsigned)
+            .await?;
+        let new_fork = core.fork();
+        drop(core);
+        self.lower_snapshot_compatibility(&self.state, length);
+        if let Some(branch) = self.branch.as_ref() {
+            if length < old_length {
+                // A detached SessionState truncation shadows the removed tail;
+                // otherwise atomic reads would incorrectly fall through to the
+                // live parent's still-present blocks.
+                branch.record_clear(length, old_length)?;
+            }
+            if length < branch.base_length() {
+                branch.set_base_length(length)?;
+                branch.set_base_fork(new_fork)?;
+            }
+        }
+        self.notify_default_truncate(length, old_length.saturating_sub(length))
+            .await;
+        Ok(outcome)
+    }
+
+    /// Read a user-data value from this session state.
+    pub async fn user_data(&self, key: &str) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.ensure_open()?;
+        if self.kind == SessionKind::Atomic
+            && let Some(branch) = self.branch.as_ref()
+        {
+            if let Some(value) = branch
+                .pending_user_data
+                .lock()
+                .expect("atomic user-data journal poisoned")
+                .get(key)
+                .cloned()
+            {
+                return Ok(value);
+            }
+            if let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade) {
+                return parent.lock().await.get_user_data(key).await;
+            }
+        }
+        self.state.lock().await.get_user_data(key).await
+    }
+
+    /// Set or remove a user-data value in this session state.
+    pub async fn set_user_data(
+        &self,
+        key: impl Into<String>,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        if self.kind == SessionKind::Snapshot {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot set user data on a storage snapshot".into(),
+            });
+        }
+        let key = key.into();
+        self.state
+            .lock()
+            .await
+            .set_user_data(key.clone(), value.clone())
+            .await?;
+        if self.kind == SessionKind::Atomic
+            && let Some(branch) = self.branch.as_ref()
+        {
+            // Record the explicit operation even when it leaves the isolated branch
+            // unchanged. Hypercore storage atoms replay writes, not a full metadata
+            // snapshot, so a same-value write must still win over a later parent edit.
+            branch
+                .pending_user_data
+                .lock()
+                .expect("atomic user-data journal poisoned")
+                .insert(key, value);
+        }
+        Ok(())
+    }
+
+    /// Commit a named or atomic branch into this session's state.
+    ///
+    /// This wrapper preserves the older Rust `length` argument.
+    pub async fn commit(
+        &self,
+        branch: &SharedCore,
+        length: Option<u64>,
+    ) -> Result<Option<AppendOutcome>, HypercoreError> {
+        Box::pin(self.commit_with_options(
+            branch,
+            CommitOptions {
+                length,
+                ..CommitOptions::default()
+            },
+        ))
+        .await
+    }
+
+    /// Commit with Hypercore 11's signature/keyPair/length/treeLength controls.
+    pub async fn commit_with_options(
+        &self,
+        branch: &SharedCore,
+        options: CommitOptions,
+    ) -> Result<Option<AppendOutcome>, HypercoreError> {
+        Box::pin(self.commit_with_options_inner(branch, options)).await
+    }
+
+    async fn commit_with_options_inner(
+        &self,
+        branch: &SharedCore,
+        options: CommitOptions,
+    ) -> Result<Option<AppendOutcome>, HypercoreError> {
+        self.ensure_open()?;
+        branch.ensure_open()?;
+        if self.kind != SessionKind::Default {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Can only commit into default state".into(),
+            });
+        }
+        if !Arc::ptr_eq(&self.family, &branch.family) {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot commit a session from another Hypercore".into(),
+            });
+        }
+        if branch.kind != SessionKind::Named && branch.kind != SessionKind::Atomic {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Only named or atomic sessions can be committed".into(),
+            });
+        }
+        if Arc::ptr_eq(&self.state, &branch.state) {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot commit a session into itself".into(),
+            });
+        }
+        if self.readonly {
+            return Err(HypercoreError::NotWritable);
+        }
+
+        let branch_state = branch
+            .branch
+            .as_ref()
+            .expect("branch session has branch state");
+        let session_key_pair = self
+            .local
+            .key_pair
+            .lock()
+            .expect("session key pair poisoned")
+            .clone();
+        let key_pair = options.key_pair.as_ref().or(session_key_pair.as_ref());
+
+        if branch.kind == SessionKind::Atomic {
+            if options.signature.is_some() || options.tree_length.is_some() {
+                return Err(HypercoreError::BadArgument {
+                    context:
+                        "signature/treeLength options are not valid for direct atomic publication"
+                            .into(),
+                });
+            }
+            return commit_atomic_state(&self.state, branch_state, key_pair, options.length).await;
+        }
+
+        let mut dst = self.state.lock().await;
+        let mut src = branch_state.core.lock().await;
+        let target = options.length.unwrap_or(src.length());
+        if target > src.length() {
+            return Err(HypercoreError::BadArgument {
+                context: format!(
+                    "Commit length {target} exceeds branch length {}",
+                    src.length()
+                ),
+            });
+        }
+        let tree_length = options.tree_length.unwrap_or(branch_state.base_length());
+        if tree_length > target || tree_length > src.length() {
+            return Err(HypercoreError::BadArgument {
+                context: format!(
+                    "Commit treeLength {tree_length} is outside source prefix 0..={target}"
+                ),
+            });
+        }
+
+        if dst.length() > src.length() || dst.length() > target {
+            return Ok(None);
+        }
+        if dst.length() > tree_length {
+            let length = dst.length();
+            if dst.tree_hash(length).await? != src.tree_hash(length).await? {
+                return Ok(None);
+            }
+        }
+
+        if dst.length() == target && tree_length >= dst.length() {
+            branch_state.finish_named_commit(target, dst.storage.generation());
+            return Ok(Some(AppendOutcome {
+                length: dst.length(),
+                byte_length: dst.encoded_byte_length(),
+            }));
+        }
+
+        dst.storage.begin_transaction()?;
+        let result = async {
+            if dst.length() > tree_length {
+                dst.truncate_branch(tree_length).await?;
+            } else if dst.length() < tree_length {
+                let fork = dst.fork();
+                dst.stage_sparse_dependency_from(&mut src, tree_length, fork)
+                    .await?;
+            }
+
+            let outcome = if tree_length < target {
+                dst.commit_named_suffix_from(
+                    &mut src,
+                    tree_length,
+                    target,
+                    key_pair,
+                    options.signature.as_deref(),
+                )
+                .await?
+            } else {
+                dst.persist_staged_session_head(key_pair, options.signature.as_deref())
+                    .await?
+            };
+            Ok::<AppendOutcome, HypercoreError>(outcome)
+        }
+        .await;
+
+        match result {
+            Ok(outcome) => {
+                dst.storage.commit_transaction()?;
+                #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+                if branch_state.native_corestore {
+                    src.storage
+                        .advance_corestore_named_dependency(tree_length, target)?;
+                }
+                branch_state.finish_named_commit(target, dst.storage.generation());
+                Ok(Some(outcome))
+            }
+            Err(error) => Err(rollback_transaction_error(&mut dst, error, "Named commit").await),
+        }
+    }
+
+    /// Compact the root and every live branch state in this Hypercore family.
+    pub async fn compact(&self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        self.family.root.lock().await.compact().await?;
+        let branches: Vec<Arc<BranchState>> = {
+            let mut registry = self
+                .family
+                .branches
+                .lock()
+                .expect("branch registry poisoned");
+            let mut live = Vec::with_capacity(registry.len());
+            registry.retain(|weak| {
+                if let Some(branch) = weak.upgrade() {
+                    live.push(branch);
+                    true
+                } else {
+                    false
+                }
+            });
+            live
+        };
+        for branch in branches {
+            branch.core.lock().await.compact().await?;
+        }
+        Ok(())
+    }
+
+    /// Flush this session's persisted state.
+    pub async fn flush(&self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        self.state.lock().await.flush().await
+    }
+
+    /// Destroy the root storage and close every session in this Hypercore family.
+    pub async fn purge(&self) -> Result<(), HypercoreError> {
+        {
+            let _lifecycle = self
+                .family
+                .lifecycle
+                .lock()
+                .expect("session lifecycle poisoned");
+            self.ensure_open()?;
+            self.family.closing.store(true, Ordering::Release);
+            self.family.finding_peers.store(0, Ordering::Release);
+        }
+        let branches: Vec<Arc<BranchState>> = self
+            .family
+            .branches
+            .lock()
+            .expect("branch registry poisoned")
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for branch in branches {
+            let _ = branch.core.lock().await.close().await;
+        }
+        self.family
+            .named
+            .lock()
+            .expect("named session registry poisoned")
+            .clear();
+        self.family
+            .branches
+            .lock()
+            .expect("branch registry poisoned")
+            .clear();
+        self.family
+            .snapshots
+            .lock()
+            .expect("snapshot registry poisoned")
+            .clear();
+        for handle in self
+            .family
+            .handles
+            .lock()
+            .expect("session handle registry poisoned")
+            .iter()
+        {
+            if let Some(local) = handle.upgrade() {
+                local.closed.store(true, Ordering::Release);
+                local.active.store(false, Ordering::Release);
+                local.finding_peers.store(0, Ordering::Release);
+                local.active_requests.clear();
+                let _ = local.close_signal.try_broadcast(());
+            }
+        }
+        self.family
+            .handles
+            .lock()
+            .expect("session handle registry poisoned")
+            .clear();
+        {
+            let _lifecycle = self
+                .family
+                .lifecycle
+                .lock()
+                .expect("session lifecycle poisoned");
+            self.family.strong_sessions.store(0, Ordering::Release);
+            self.family.active_sessions.store(0, Ordering::Release);
+        }
+        let _ = self.family.shutdown.try_broadcast(());
+        self.family.root.lock().await.purge().await
+    }
+
+    /// Close this session handle. Shared state remains open while non-weak sessions exist.
+    pub async fn close(&self) -> Result<(), HypercoreError> {
+        if self.local.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.local.active_requests.clear();
+        let _ = self.local.close_signal.try_broadcast(());
+        let (update_root_active, last_strong) = {
+            let _lifecycle = self
+                .family
+                .lifecycle
+                .lock()
+                .expect("session lifecycle poisoned");
+            let local_finding_peers = self.local.finding_peers.swap(0, Ordering::AcqRel);
+            subtract_saturating(&self.family.finding_peers, local_finding_peers);
+            let update_root_active = self.local.active.swap(false, Ordering::AcqRel);
+            if update_root_active {
+                let _ = decrement_nonzero(&self.family.active_sessions);
+            }
+            let last_strong =
+                !self.weak && decrement_nonzero(&self.family.strong_sessions) == Some(0);
+            let mut handles = self
+                .family
+                .handles
+                .lock()
+                .expect("session handle registry poisoned");
+            handles.retain(|handle| {
+                handle
+                    .upgrade()
+                    .is_some_and(|local| !Arc::ptr_eq(&local, &self.local))
+            });
+            if last_strong {
+                self.family.closing.store(true, Ordering::Release);
+                self.family.finding_peers.store(0, Ordering::Release);
+                self.family.active_sessions.store(0, Ordering::Release);
+                for handle in handles.iter() {
+                    if let Some(local) = handle.upgrade() {
+                        local.closed.store(true, Ordering::Release);
+                        local.active.store(false, Ordering::Release);
+                        local.finding_peers.store(0, Ordering::Release);
+                        local.active_requests.clear();
+                        let _ = local.close_signal.try_broadcast(());
+                    }
+                }
+                handles.clear();
+            }
+            (update_root_active || last_strong, last_strong)
+        };
+        if update_root_active {
+            self.sync_root_active().await;
+        }
+        let mut first_error = self.state.lock().await.flush().await.err();
+        if self.kind == SessionKind::Named
+            && let Some(branch) = self.branch.as_ref()
+            && decrement_nonzero(&branch.open_handles) == Some(0)
+        {
+            let mut named = self
+                .family
+                .named
+                .lock()
+                .expect("named session registry poisoned");
+            named.retain(|_, weak| {
+                weak.upgrade()
+                    .is_some_and(|candidate| !Arc::ptr_eq(&candidate, branch))
+            });
+        }
+        if last_strong {
+            let branches: Vec<Arc<BranchState>> = self
+                .family
+                .branches
+                .lock()
+                .expect("branch registry poisoned")
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect();
+            for branch in branches {
+                if let Err(error) = branch.core.lock().await.close().await
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+            }
+            self.family
+                .named
+                .lock()
+                .expect("named session registry poisoned")
+                .clear();
+            self.family
+                .branches
+                .lock()
+                .expect("branch registry poisoned")
+                .clear();
+            self.family
+                .snapshots
+                .lock()
+                .expect("snapshot registry poisoned")
+                .clear();
+            let _ = self.family.shutdown.try_broadcast(());
+            if let Err(error) = self.family.root.lock().await.close().await
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl CoreInfo for SharedCore {
+    // Replication in Hypercore JS is attached to the underlying Core, even when invoked from a
+    // named, atomic, or snapshot session. Keep this trait view rooted; the inherent
+    // `SharedCore::info` method remains session-local.
+    async fn info(&self) -> Info {
+        self.family.root.lock().await.info()
+    }
+    async fn key_pair(&self) -> Option<PartialKeypair> {
+        self.family.root.lock().await.key_pair().cloned()
+    }
+}
+
+impl ReplicationMethods for SharedCore {
+    async fn verify_and_apply_proof(&self, proof: &Proof) -> Result<bool, ReplicationMethodsError> {
+        Ok(self
+            .family
+            .root
+            .lock()
+            .await
+            .verify_and_apply_proof(proof)
+            .await?)
+    }
+    async fn missing_nodes(&self, index: u64) -> Result<u64, ReplicationMethodsError> {
+        Ok(self.family.root.lock().await.missing_nodes(index).await?)
+    }
+    async fn create_proof(
+        &self,
+        block: Option<RequestBlock>,
+        hash: Option<RequestBlock>,
+        seek: Option<RequestSeek>,
+        upgrade: Option<RequestUpgrade>,
+    ) -> Result<Option<Proof>, ReplicationMethodsError> {
+        Ok(self
+            .family
+            .root
+            .lock()
+            .await
+            .create_replication_proof_with_manifest(block, hash, seek, upgrade, false)
+            .await?)
+    }
+    async fn event_subscribe(&self) -> super::events::EventReceiver {
+        self.family.root.lock().await.event_subscribe()
+    }
+}
+
+impl CoreMethods for SharedCore {
+    async fn has(&self, index: u64) -> bool {
+        SharedCore::has(self, index).await.unwrap_or(false)
+    }
+    async fn get(&self, index: u64) -> Result<Option<Vec<u8>>, CoreMethodsError> {
+        Ok(SharedCore::get(self, index).await?)
+    }
+    async fn append(&self, data: &[u8]) -> Result<AppendOutcome, CoreMethodsError> {
+        Ok(SharedCore::append(self, data).await?)
+    }
+    async fn append_batch<A: AsRef<[u8]> + Sync, B: AsRef<[A]> + Send>(
+        &self,
+        batch: B,
+    ) -> Result<AppendOutcome, CoreMethodsError> {
+        Ok(SharedCore::append_batch(self, batch).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{HypercoreBuilder, Storage, crypto::generate_signing_key};
+
+    async fn core_with(values: &[&[u8]]) -> Hypercore {
+        let mut core = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .build()
+            .await
+            .unwrap();
+        core.append_batch(values).await.unwrap();
+        core
+    }
+
+    #[async_std::test]
+    async fn replication_trait_on_named_session_targets_default_core() {
+        let core = SharedCore::from(core_with(&[b"root"]).await);
+        let named = core
+            .session(SessionOptions {
+                name: Some("branch".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        named.append(b"branch").await.unwrap();
+
+        assert_eq!(named.info().await.unwrap().length, 2);
+        assert_eq!(CoreInfo::info(&named).await.length, 1);
+
+        let proof = ReplicationMethods::create_proof(
+            &named,
+            Some(RequestBlock { index: 0, nodes: 0 }),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("root block proof");
+        assert_eq!(proof.fork, 0);
+        assert_eq!(
+            proof
+                .block
+                .as_ref()
+                .and_then(|block| block.value.as_deref()),
+            Some(b"root".as_slice())
+        );
+        assert_eq!(named.get(1).await.unwrap(), Some(b"branch".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn shared_has_accepts_high_positive_indexes_like_javascript() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let unsafe_index = crate::encoding::JS_MAX_SAFE_UINT + 1;
+
+        assert!(!core.has(unsafe_index).await.unwrap());
+        assert!(core.has_range(unsafe_index, unsafe_index).await.unwrap());
+        core.clear(unsafe_index, unsafe_index).await.unwrap();
+        assert_eq!(
+            core.seek_with_options(
+                unsafe_index,
+                ReadOptions {
+                    wait: Some(false),
+                    ..ReadOptions::default()
+                }
+            )
+            .await
+            .unwrap(),
+            None
+        );
+    }
+
+    #[async_std::test]
+    async fn sparse_tree_hash_drives_missing_block_request_like_javascript() {
+        let mut source = core_with(&[b"a"]).await;
+        let expected = source.tree_hash(1).await.unwrap();
+        let mut sparse_state = source.branch_copy(None).await.unwrap();
+        sparse_state.clear(0, 1).await.unwrap();
+        let sparse = SharedCore::from(sparse_state);
+        let mut events = sparse.state.lock().await.event_subscribe();
+        let pending = {
+            let sparse = sparse.clone();
+            async_std::task::spawn(async move { sparse.tree_hash(1).await })
+        };
+
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            Event::Get(crate::replication::events::Get { index: 0, .. })
+        ));
+        let nodes = sparse
+            .family
+            .root
+            .lock()
+            .await
+            .missing_nodes(0)
+            .await
+            .unwrap();
+        let proof = source
+            .create_proof(Some(RequestBlock { index: 0, nodes }), None, None, None)
+            .await
+            .unwrap()
+            .expect("block proof");
+        assert!(
+            sparse
+                .family
+                .root
+                .lock()
+                .await
+                .verify_and_apply_proof(&proof)
+                .await
+                .unwrap()
+        );
+        assert_eq!(pending.await.unwrap(), expected);
+    }
+
+    #[async_std::test]
+    async fn decrypt_false_strips_padding_without_decrypting_payload() {
+        let key = [42u8; 32];
+        let mut state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .encryption_key(key)
+            .build()
+            .await
+            .unwrap();
+        state.append(b"hello").await.unwrap();
+        let core = SharedCore::from(state);
+
+        let raw = core
+            .get_raw_with_options(
+                0,
+                ReadOptions {
+                    wait: Some(false),
+                    raw: true,
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let encoded = core
+            .get_with_options(
+                0,
+                ReadOptions {
+                    wait: Some(false),
+                    decrypt: Some(false),
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            raw.len(),
+            encoded.len() + crate::crypto::DefaultEncryption::PADDING
+        );
+        assert_eq!(
+            encoded.as_slice(),
+            &raw[crate::crypto::DefaultEncryption::PADDING..]
+        );
+        assert_ne!(encoded.as_slice(), b"hello");
+        assert_eq!(core.get(0).await.unwrap(), Some(b"hello".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn readonly_session_can_write_local_user_data() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let readonly = core
+            .session(SessionOptions {
+                writable: Some(false),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(!readonly.writable());
+
+        readonly
+            .set_user_data("local", Some(b"value".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(
+            core.user_data("local").await.unwrap(),
+            Some(b"value".to_vec())
+        );
+    }
+
+    #[async_std::test]
+    async fn session_set_key_pair_promotes_manifestless_compat_core_on_append() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        assert!(state.manifest().is_none());
+        let core = SharedCore::from(state);
+
+        core.set_key_pair(Some(PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        }))
+        .unwrap();
+        assert!(!core.writable());
+        core.append(b"compat").await.unwrap();
+
+        assert!(core.state.lock().await.compat());
+        assert!(core.state.lock().await.manifest().is_some());
+        assert_eq!(core.get(0).await.unwrap(), Some(b"compat".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn public_only_session_key_pair_stays_non_writable_and_does_not_stage_manifest() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        let core = SharedCore::from(state);
+        core.set_key_pair(Some(PartialKeypair {
+            public,
+            secret: None,
+        }))
+        .unwrap();
+
+        assert!(!core.writable());
+        assert!(matches!(
+            core.append(b"x").await,
+            Err(HypercoreError::NotWritable)
+        ));
+        assert!(core.state.lock().await.manifest().is_none());
+    }
+
+    #[async_std::test]
+    async fn session_set_key_pair_keeps_public_writable_snapshot_like_javascript() {
+        let core = SharedCore::from(core_with(&[]).await);
+        assert!(core.writable());
+
+        core.set_key_pair(None).unwrap();
+        assert!(core.writable());
+        assert!(matches!(
+            core.append(b"x").await,
+            Err(HypercoreError::NotWritable)
+        ));
+    }
+
+    #[async_std::test]
+    async fn closed_encrypted_session_keeps_provider_padding() {
+        let mut state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .encryption_key([3u8; 32])
+            .build()
+            .await
+            .unwrap();
+        state.append(b"a").await.unwrap();
+        let core = SharedCore::from(state);
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        child.close().await.unwrap();
+
+        let info = child.info().await.unwrap();
+        assert_eq!(info.length, 0);
+        assert_eq!(info.byte_length, 0);
+        assert_eq!(info.fork, 0);
+        assert_eq!(
+            info.padding,
+            crate::crypto::DefaultEncryption::PADDING as u64
+        );
+    }
+
+    #[async_std::test]
+    async fn closed_session_keeps_javascript_readonly_query_semantics() {
+        let core = SharedCore::from(core_with(&[b"abc", b"de"]).await);
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        child.close().await.unwrap();
+
+        let info = child.info().await.unwrap();
+        assert_eq!(info.length, 0);
+        assert_eq!(info.byte_length, 0);
+        assert_eq!(info.contiguous_length, 0);
+        assert_eq!(info.fork, 0);
+        assert_eq!(info.padding, 0);
+        assert!(info.storage.is_none());
+        assert_eq!(child.length().await.unwrap(), 0);
+        assert_eq!(child.signed_length().await.unwrap(), 0);
+        assert_eq!(child.byte_length().await.unwrap(), 0);
+
+        assert!(child.has(0).await.unwrap());
+        assert!(!child.has(9).await.unwrap());
+        assert!(child.has_range(0, 2).await.unwrap());
+        assert!(child.has_range(2, 1).await.unwrap());
+        assert!(!child.has_range(0, 3).await.unwrap());
+
+        assert_eq!(
+            child
+                .seek_with_options(
+                    0,
+                    ReadOptions {
+                        wait: Some(false),
+                        timeout_ms: None,
+                        ..ReadOptions::default()
+                    }
+                )
+                .await
+                .unwrap(),
+            Some((0, 0))
+        );
+        assert_eq!(
+            child
+                .seek_with_options(
+                    5,
+                    ReadOptions {
+                        wait: Some(false),
+                        timeout_ms: None,
+                        ..ReadOptions::default()
+                    }
+                )
+                .await
+                .unwrap(),
+            Some((2, 0))
+        );
+        assert!(matches!(
+            child
+                .seek_with_options(
+                    6,
+                    ReadOptions {
+                        wait: Some(false),
+                        timeout_ms: None,
+                        ..ReadOptions::default()
+                    }
+                )
+                .await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
+        assert!(
+            !child
+                .update(UpdateOptions {
+                    wait: Some(false),
+                    ..UpdateOptions::default()
+                })
+                .await
+                .unwrap()
+        );
+
+        assert!(matches!(
+            child.get(0).await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
+        core.close().await.unwrap();
+    }
+
+    #[async_std::test]
+    async fn unrepresentable_timeout_does_not_panic() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let value = core
+            .get_with_options(
+                10,
+                ReadOptions {
+                    wait: Some(false),
+                    timeout_ms: Some(u64::MAX),
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(value, None);
+    }
+
+    #[async_std::test]
+    async fn ordinary_sessions_share_state() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let session = core.session(SessionOptions::default()).await.unwrap();
+        session.append(b"b").await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(core.get(1).await.unwrap(), Some(b"b".to_vec()));
+        session.close().await.unwrap();
+        assert!(!core.closed());
+    }
+
+    #[async_std::test]
+    async fn snapshot_is_isolated_and_readonly() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        let snapshot = core.snapshot().await.unwrap();
+        core.append(b"c").await.unwrap();
+        assert_eq!(snapshot.length().await.unwrap(), 2);
+        assert_eq!(snapshot.get(1).await.unwrap(), Some(b"b".to_vec()));
+        assert!(matches!(
+            snapshot.append(b"x").await,
+            Err(HypercoreError::NotWritable)
+        ));
+    }
+
+    #[async_std::test]
+    async fn snapshot_signed_length_tracks_low_water_mark_after_source_truncate() {
+        let core = SharedCore::from(core_with(&[b"a", b"b", b"c"]).await);
+        let snapshot = core.snapshot().await.unwrap();
+        assert_eq!(snapshot.length().await.unwrap(), 3);
+        assert_eq!(snapshot.signed_length().await.unwrap(), 3);
+
+        core.truncate(2, None).await.unwrap();
+        assert_eq!(snapshot.length().await.unwrap(), 3);
+        assert_eq!(snapshot.signed_length().await.unwrap(), 2);
+        assert_eq!(snapshot.get(2).await.unwrap(), Some(b"c".to_vec()));
+
+        core.append(b"replacement").await.unwrap();
+        assert_eq!(snapshot.signed_length().await.unwrap(), 2);
+        assert_eq!(snapshot.get(2).await.unwrap(), Some(b"c".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn sparse_snapshot_can_read_later_parent_block_until_source_truncates() {
+        let core = SharedCore::from(core_with(&[b"a", b"b", b"c"]).await);
+        let mut writer = core
+            .family
+            .root
+            .lock()
+            .await
+            .branch_copy(None)
+            .await
+            .unwrap();
+        core.family.root.lock().await.clear(1, 2).await.unwrap();
+        assert!(!core.has(1).await.unwrap());
+
+        let snapshot = core.snapshot().await.unwrap();
+        assert!(!snapshot.has(1).await.unwrap());
+        assert_eq!(
+            snapshot
+                .get_with_options(
+                    1,
+                    ReadOptions {
+                        wait: Some(false),
+                        timeout_ms: None,
+                        ..ReadOptions::default()
+                    }
+                )
+                .await
+                .unwrap(),
+            None
+        );
+
+        let nodes = core
+            .family
+            .root
+            .lock()
+            .await
+            .missing_nodes(1)
+            .await
+            .unwrap();
+        let proof = writer
+            .create_proof(Some(RequestBlock { index: 1, nodes }), None, None, None)
+            .await
+            .unwrap()
+            .expect("block proof");
+        assert!(
+            core.family
+                .root
+                .lock()
+                .await
+                .verify_and_apply_proof(&proof)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            snapshot
+                .get_with_options(
+                    1,
+                    ReadOptions {
+                        wait: Some(false),
+                        timeout_ms: None,
+                        ..ReadOptions::default()
+                    }
+                )
+                .await
+                .unwrap(),
+            Some(b"b".to_vec())
+        );
+
+        core.truncate(1, None).await.unwrap();
+        let error = snapshot
+            .get_with_options(
+                1,
+                ReadOptions {
+                    wait: Some(false),
+                    timeout_ms: None,
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .expect_err("missing snapshot block beyond truncated compatible prefix");
+        assert!(matches!(error, HypercoreError::SnapshotNotAvailable { .. }));
+        assert!(error.to_string().contains(&snapshot.family.discovery_id));
+    }
+
+    #[async_std::test]
+    async fn remote_reorg_limits_sparse_snapshot_fallback_but_keeps_frozen_blocks() {
+        let signing_key = generate_signing_key();
+        let key_pair = PartialKeypair {
+            public: signing_key.verifying_key(),
+            secret: Some(signing_key),
+        };
+        let mut writer = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key_pair(key_pair)
+            .build()
+            .await
+            .unwrap();
+        writer
+            .append_batch([b"a".as_slice(), b"b".as_slice(), b"c".as_slice()])
+            .await
+            .unwrap();
+
+        let receiver_core = writer.branch_copy(None).await.unwrap();
+        let receiver = SharedCore::from(receiver_core);
+        receiver.family.root.lock().await.clear(0, 3).await.unwrap();
+        let sparse = receiver.snapshot().await.unwrap();
+
+        let nodes = receiver
+            .family
+            .root
+            .lock()
+            .await
+            .missing_nodes(1)
+            .await
+            .unwrap();
+        let old_block = writer
+            .create_proof(Some(RequestBlock { index: 1, nodes }), None, None, None)
+            .await
+            .unwrap()
+            .expect("old block proof");
+        assert!(
+            receiver
+                .family
+                .root
+                .lock()
+                .await
+                .verify_and_apply_proof(&old_block)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            sparse
+                .get_with_options(
+                    1,
+                    ReadOptions {
+                        wait: Some(false),
+                        timeout_ms: None,
+                        ..ReadOptions::default()
+                    }
+                )
+                .await
+                .unwrap(),
+            Some(b"b".to_vec())
+        );
+
+        // A second snapshot captures block 1 locally. Hypercore JS preserves such
+        // already-present snapshot data across a remote reorg, while sparse
+        // fallback data becomes unavailable beyond the common ancestor.
+        let frozen = receiver.snapshot().await.unwrap();
+        assert_eq!(frozen.get(1).await.unwrap(), Some(b"b".to_vec()));
+
+        writer.truncate(1).await.unwrap();
+        writer
+            .append_batch([b"B".as_slice(), b"C".as_slice()])
+            .await
+            .unwrap();
+        let initial = writer
+            .create_proof_with_manifest(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: writer.length(),
+                }),
+                true,
+            )
+            .await
+            .unwrap()
+            .expect("reorg upgrade proof");
+
+        let mut reorg = receiver
+            .family
+            .root
+            .lock()
+            .await
+            .verify_reorg(&initial)
+            .await
+            .unwrap();
+        while let Some(want) = reorg.want {
+            let proof = writer
+                .create_proof(
+                    None,
+                    Some(RequestBlock {
+                        index: 2 * want.start,
+                        nodes: want.nodes,
+                    }),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .expect("reorg hash proof");
+            assert!(
+                receiver
+                    .family
+                    .root
+                    .lock()
+                    .await
+                    .update_reorg(&mut reorg, &proof)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(reorg.changeset.ancestors, 1);
+        assert!(
+            receiver
+                .family
+                .root
+                .lock()
+                .await
+                .apply_reorg(reorg)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(sparse.length().await.unwrap(), 3);
+        assert_eq!(sparse.signed_length().await.unwrap(), 1);
+        assert!(matches!(
+            sparse
+                .get_with_options(
+                    1,
+                    ReadOptions {
+                        wait: Some(false),
+                        timeout_ms: None,
+                        ..ReadOptions::default()
+                    }
+                )
+                .await,
+            Err(HypercoreError::SnapshotNotAvailable { .. })
+        ));
+        assert_eq!(frozen.length().await.unwrap(), 3);
+        assert_eq!(frozen.signed_length().await.unwrap(), 1);
+        assert_eq!(frozen.get(1).await.unwrap(), Some(b"b".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn named_branch_isolated_until_commit() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        let branch = core
+            .session(SessionOptions {
+                name: Some("batch".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        branch.append(b"c").await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(branch.length().await.unwrap(), 3);
+        assert!(core.commit(&branch, None).await.unwrap().is_some());
+        assert_eq!(core.get(2).await.unwrap(), Some(b"c".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn conflicting_branch_does_not_commit() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let branch = core
+            .session(SessionOptions {
+                name: Some("batch".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        core.append(b"parent").await.unwrap();
+        branch.append(b"branch").await.unwrap();
+        assert!(core.commit(&branch, None).await.unwrap().is_none());
+        assert_eq!(core.get(1).await.unwrap(), Some(b"parent".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn commit_accepts_identical_background_extension_without_reading_overlap() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let branch = core
+            .session(SessionOptions {
+                name: Some("batch".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        core.append_batch([b"b".as_slice(), b"c"]).await.unwrap();
+        branch.append_batch([b"b".as_slice(), b"c"]).await.unwrap();
+        assert!(core.commit(&branch, None).await.unwrap().is_some());
+        assert_eq!(core.length().await.unwrap(), 3);
+    }
+
+    #[async_std::test]
+    async fn partial_commit_advances_branch_base() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let branch = core
+            .session(SessionOptions {
+                name: Some("batch".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        branch
+            .append_batch([b"a".as_slice(), b"b", b"c", b"d"])
+            .await
+            .unwrap();
+        core.commit(&branch, Some(2))
+            .await
+            .unwrap()
+            .expect("first partial commit");
+        assert_eq!(branch.signed_length().await.unwrap(), 2);
+        core.commit(&branch, Some(4))
+            .await
+            .unwrap()
+            .expect("second partial commit");
+        assert_eq!(branch.signed_length().await.unwrap(), 4);
+        assert_eq!(core.get(3).await.unwrap(), Some(b"d".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn truncating_below_branch_base_invalidates_commit() {
+        let core = SharedCore::from(core_with(&[b"a", b"b", b"c"]).await);
+        let branch = core
+            .session(SessionOptions {
+                name: Some("batch".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        branch.truncate(2, None).await.unwrap();
+        assert_eq!(branch.signed_length().await.unwrap(), 2);
+        assert!(core.commit(&branch, None).await.unwrap().is_none());
+    }
+
+    #[async_std::test]
+    async fn named_batch_truncate_above_dependency_commits_like_js() {
+        let core = SharedCore::from(core_with(&[b"a", b"b", b"c"]).await);
+        let batch = core
+            .session(SessionOptions {
+                name: Some("batch-truncate".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        batch.append_batch([b"de".as_slice(), b"fg"]).await.unwrap();
+        batch.truncate(4, Some(0)).await.unwrap();
+        assert_eq!(batch.get(3).await.unwrap(), Some(b"de".to_vec()));
+        assert_eq!(
+            batch
+                .get_with_options(
+                    4,
+                    ReadOptions {
+                        wait: Some(false),
+                        timeout_ms: None,
+                        ..ReadOptions::default()
+                    }
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        core.commit(&batch, None)
+            .await
+            .unwrap()
+            .expect("compatible truncated batch commits");
+        assert_eq!(core.length().await.unwrap(), 4);
+        assert_eq!(core.get(3).await.unwrap(), Some(b"de".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn named_checkout_batch_rejects_conflict_then_accepts_matching_tail() {
+        let core = SharedCore::from(core_with(&[b"a", b"b", b"c", b"d"]).await);
+        let batch = core
+            .session(SessionOptions {
+                name: Some("checkout-batch".into()),
+                checkout: Some(2),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(batch.length().await.unwrap(), 2);
+        batch.append_batch([b"c".as_slice(), b"z"]).await.unwrap();
+        assert!(core.commit(&batch, None).await.unwrap().is_none());
+
+        batch.truncate(3, Some(0)).await.unwrap();
+        batch.append(b"d").await.unwrap();
+        core.commit(&batch, None)
+            .await
+            .unwrap()
+            .expect("matching checkout batch commits");
+        assert_eq!(core.length().await.unwrap(), 4);
+        assert_eq!(core.get(3).await.unwrap(), Some(b"d".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn simultaneous_named_batches_match_js_conflict_rules() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let a = core
+            .session(SessionOptions {
+                name: Some("batch-a".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        let b = core
+            .session(SessionOptions {
+                name: Some("batch-b".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        let c = core
+            .session(SessionOptions {
+                name: Some("batch-c".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        a.append(b"a").await.unwrap();
+        b.append_batch([b"a".as_slice(), b"c"]).await.unwrap();
+        c.append(b"c").await.unwrap();
+        core.commit(&a, None).await.unwrap().expect("first batch");
+        core.commit(&b, None)
+            .await
+            .unwrap()
+            .expect("compatible extension");
+        assert!(core.commit(&c, None).await.unwrap().is_none());
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(core.get(0).await.unwrap(), Some(b"a".to_vec()));
+        assert_eq!(core.get(1).await.unwrap(), Some(b"c".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn named_batch_partial_commits_leave_branch_tail_visible() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let batch = core
+            .session(SessionOptions {
+                name: Some("partial-batch".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        batch
+            .append_batch([b"a".as_slice(), b"b", b"c", b"d"])
+            .await
+            .unwrap();
+        core.commit(&batch, Some(2)).await.unwrap().expect("2");
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(batch.length().await.unwrap(), 4);
+        assert_eq!(batch.byte_length().await.unwrap(), 4);
+        core.commit(&batch, Some(3)).await.unwrap().expect("3");
+        core.commit(&batch, Some(4)).await.unwrap().expect("4");
+        assert_eq!(core.length().await.unwrap(), 4);
+        assert_eq!(batch.get(3).await.unwrap(), Some(b"d".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn named_rebase_replays_suffix_when_parent_byte_offsets_change() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        let batch = core
+            .session(SessionOptions {
+                name: Some("offset-rebase".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        batch.append(b"c").await.unwrap();
+
+        core.truncate(1, None).await.unwrap();
+        core.append(b"parent-is-much-longer").await.unwrap();
+
+        assert_eq!(
+            batch.get(1).await.unwrap().as_deref(),
+            Some(b"parent-is-much-longer".as_slice())
+        );
+        batch.append(b"d").await.unwrap();
+        assert_eq!(
+            batch.get(2).await.unwrap().as_deref(),
+            Some(b"c".as_slice())
+        );
+        assert_eq!(
+            batch.get(3).await.unwrap().as_deref(),
+            Some(b"d".as_slice())
+        );
+    }
+
+    #[async_std::test]
+    async fn partial_named_commit_advances_dependency_epoch_without_losing_tail() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let batch = core
+            .session(SessionOptions {
+                name: Some("partial-epoch".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        batch
+            .append_batch([b"a".as_slice(), b"b", b"c", b"d"])
+            .await
+            .unwrap();
+        core.commit(&batch, Some(2))
+            .await
+            .unwrap()
+            .expect("first prefix");
+
+        core.truncate(1, None).await.unwrap();
+        core.append(b"parent-is-longer").await.unwrap();
+        assert_eq!(
+            batch.get(1).await.unwrap().as_deref(),
+            Some(b"parent-is-longer".as_slice())
+        );
+
+        batch.append(b"e").await.unwrap();
+        assert_eq!(
+            batch.get(2).await.unwrap().as_deref(),
+            Some(b"c".as_slice())
+        );
+        assert_eq!(
+            batch.get(3).await.unwrap().as_deref(),
+            Some(b"d".as_slice())
+        );
+        assert_eq!(
+            batch.get(4).await.unwrap().as_deref(),
+            Some(b"e".as_slice())
+        );
+    }
+
+    #[async_std::test]
+    async fn encrypted_named_batch_commits_same_tree_and_plaintext() {
+        let key = [7u8; 32];
+        let mut root = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .encryption_key(key)
+            .build()
+            .await
+            .unwrap();
+        root.append_batch([b"a".as_slice(), b"b"]).await.unwrap();
+        let core = SharedCore::from(root);
+        let batch = core
+            .session(SessionOptions {
+                name: Some("batch".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        batch
+            .append_batch([b"c".as_slice(), b"d", b"e"])
+            .await
+            .unwrap();
+        let branch_hash = batch.state.lock().await.tree_hash(5).await.unwrap();
+        assert!(core.commit(&batch, None).await.unwrap().is_some());
+        assert_eq!(core.length().await.unwrap(), 5);
+        assert_eq!(core.get(4).await.unwrap().as_deref(), Some(b"e".as_slice()));
+        assert_eq!(
+            core.state.lock().await.tree_hash(5).await.unwrap(),
+            branch_hash
+        );
+    }
+
+    #[async_std::test]
+    async fn encrypted_named_branch_uses_root_fork_after_branch_reorg() {
+        let encryption_key = [11u8; 32];
+        let mut root = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .encryption_key(encryption_key)
+            .build()
+            .await
+            .unwrap();
+        root.append_batch([b"a".as_slice(), b"b"]).await.unwrap();
+        let core = SharedCore::from(root);
+        let branch = core
+            .session(SessionOptions {
+                name: Some("forked".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        branch.truncate(1, None).await.unwrap();
+        assert_ne!(
+            branch.state.lock().await.fork(),
+            core.state.lock().await.fork()
+        );
+        branch.append(b"x").await.unwrap();
+
+        let raw = branch
+            .get_raw_with_options(
+                1,
+                ReadOptions {
+                    wait: Some(false),
+                    raw: true,
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let (hypercore_key, root_fork, compat) = {
+            let root = core.state.lock().await;
+            (*root.key(), root.fork(), root.compat())
+        };
+        let encryption = crate::crypto::DefaultEncryption::new(
+            encryption_key,
+            &hypercore_key,
+            false,
+            compat,
+            crate::CompatibilityProfile::Corrected,
+        );
+        let mut expected = vec![0u8; crate::crypto::DefaultEncryption::PADDING + 1];
+        expected[crate::crypto::DefaultEncryption::PADDING] = b'x';
+        encryption.encrypt(1, &mut expected, root_fork).unwrap();
+        assert_eq!(raw, expected);
+    }
+
+    #[async_std::test]
+    async fn atomic_checkout_commit_overwrites_parent_tail_like_atom_flush() {
+        let core = SharedCore::from(core_with(&[b"hello", b"world"]).await);
+        let atomic = core
+            .session(SessionOptions {
+                atomic: true,
+                checkout: Some(1),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        atomic.append(b"edits!").await.unwrap();
+
+        assert_eq!(core.get(0).await.unwrap(), Some(b"hello".to_vec()));
+        assert_eq!(core.get(1).await.unwrap(), Some(b"world".to_vec()));
+        assert_eq!(atomic.get(0).await.unwrap(), Some(b"hello".to_vec()));
+        assert_eq!(atomic.get(1).await.unwrap(), Some(b"edits!".to_vec()));
+
+        assert!(core.commit(&atomic, None).await.unwrap().is_some());
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(core.get(0).await.unwrap(), Some(b"hello".to_vec()));
+        assert_eq!(core.get(1).await.unwrap(), Some(b"edits!".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn shared_atom_flushes_and_can_be_reused() {
+        let core = SharedCore::from(core_with(&[b"hello", b"world"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        atomic.append(b"edits!").await.unwrap();
+        assert_eq!(atomic.length().await.unwrap(), 3);
+        assert_eq!(core.length().await.unwrap(), 2);
+
+        atom.flush().await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 3);
+        assert_eq!(core.get(2).await.unwrap(), Some(b"edits!".to_vec()));
+
+        atomic.append(b"more").await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 3);
+        atom.flush().await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 4);
+        assert_eq!(core.get(3).await.unwrap(), Some(b"more".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn shared_atom_flushes_multiple_cores() {
+        let first = SharedCore::from(core_with(&[]).await);
+        let second = SharedCore::from(core_with(&[]).await);
+        let atom = SharedAtom::new();
+        let a = first
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        let b = second
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        a.append_batch([b"1.1".as_slice(), b"1.2"]).await.unwrap();
+        b.append(b"2.1").await.unwrap();
+        assert_eq!(first.length().await.unwrap(), 0);
+        assert_eq!(second.length().await.unwrap(), 0);
+        atom.flush().await.unwrap();
+        assert_eq!(first.length().await.unwrap(), 2);
+        assert_eq!(second.length().await.unwrap(), 1);
+        assert_eq!(first.get(1).await.unwrap(), Some(b"1.2".to_vec()));
+        assert_eq!(second.get(0).await.unwrap(), Some(b"2.1".to_vec()));
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    #[async_std::test]
+    async fn corestore_atom_holds_root_lock_until_database_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = crate::CorestoreHandle::open(directory.path()).unwrap();
+        let storage = Storage::new_corestore(&handle, None).await.unwrap();
+        let root = SharedCore::from(HypercoreBuilder::new(storage).build().await.unwrap());
+        let atom = SharedAtom::new();
+        let atomic = root
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        atomic.append(b"atomic").await.unwrap();
+
+        CORESTORE_ATOM_TEST_STAGED.store(false, Ordering::Release);
+        CORESTORE_ATOM_TEST_PAUSE.store(true, Ordering::Release);
+        let flush = async {
+            let result = atom.flush().await;
+            CORESTORE_ATOM_TEST_PAUSE.store(false, Ordering::Release);
+            result
+        };
+        let competing_write = async {
+            let staged = async {
+                while !CORESTORE_ATOM_TEST_STAGED.load(Ordering::Acquire) {
+                    async_std::task::yield_now().await;
+                }
+            }
+            .fuse();
+            futures::pin_mut!(staged);
+            if matches!(
+                select(staged, Delay::new(Duration::from_secs(2))).await,
+                Either::Right(_)
+            ) {
+                CORESTORE_ATOM_TEST_PAUSE.store(false, Ordering::Release);
+                panic!("Corestore atom did not reach the staged publication boundary");
+            }
+            let append = root.append(b"ordinary").fuse();
+            futures::pin_mut!(append);
+            match select(append, Delay::new(Duration::from_millis(20))).await {
+                Either::Left((_result, _timer)) => {
+                    CORESTORE_ATOM_TEST_PAUSE.store(false, Ordering::Release);
+                    panic!("ordinary mutation escaped the SharedAtom publication lock");
+                }
+                Either::Right((_elapsed, append)) => {
+                    CORESTORE_ATOM_TEST_PAUSE.store(false, Ordering::Release);
+                    append.await.unwrap();
+                }
+            }
+        };
+        let (flush_result, ()) = futures::join!(flush, competing_write);
+        flush_result.unwrap();
+        assert_eq!(root.length().await.unwrap(), 2);
+        assert_eq!(root.get(0).await.unwrap(), Some(b"atomic".to_vec()));
+        assert_eq!(root.get(1).await.unwrap(), Some(b"ordinary".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn shared_atom_flushes_checkout_and_user_data() {
+        let core = SharedCore::from(core_with(&[b"hello", b"world"]).await);
+        core.set_user_data("hello", Some(b"world".to_vec()))
+            .await
+            .unwrap();
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                checkout: Some(1),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        atomic.append(b"edits!").await.unwrap();
+        atomic
+            .set_user_data("hello", Some(b"done".to_vec()))
+            .await
+            .unwrap();
+        atomic
+            .set_user_data("extra", Some(b"value".to_vec()))
+            .await
+            .unwrap();
+
+        assert_eq!(core.get(1).await.unwrap(), Some(b"world".to_vec()));
+        assert_eq!(
+            core.user_data("hello").await.unwrap(),
+            Some(b"world".to_vec())
+        );
+        atom.flush().await.unwrap();
+        assert_eq!(core.get(1).await.unwrap(), Some(b"edits!".to_vec()));
+        assert_eq!(
+            core.user_data("hello").await.unwrap(),
+            Some(b"done".to_vec())
+        );
+        assert_eq!(
+            core.user_data("extra").await.unwrap(),
+            Some(b"value".to_vec())
+        );
+    }
+
+    #[async_std::test]
+    async fn shared_atom_truncate_isolated_until_flush() {
+        let core = SharedCore::from(core_with(&[b"hello", b"world"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        atomic.truncate(1, None).await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(core.byte_length().await.unwrap(), 10);
+        assert_eq!(atomic.length().await.unwrap(), 1);
+        assert_eq!(atomic.byte_length().await.unwrap(), 5);
+        assert_eq!(atomic.get(0).await.unwrap(), Some(b"hello".to_vec()));
+        assert_eq!(
+            atomic
+                .get_with_options(
+                    1,
+                    ReadOptions {
+                        wait: Some(false),
+                        timeout_ms: None,
+                        ..ReadOptions::default()
+                    }
+                )
+                .await
+                .unwrap(),
+            None
+        );
+
+        atom.flush().await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 1);
+        assert_eq!(core.byte_length().await.unwrap(), 5);
+        assert_eq!(core.get(0).await.unwrap(), Some(b"hello".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn shared_atom_overwrites_parent_tail_appended_after_atom_creation() {
+        let core = SharedCore::from(core_with(&[b"block 1"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        core.append(b"block 2").await.unwrap();
+        atomic.append(b"atom block 2").await.unwrap();
+        assert_eq!(core.get(1).await.unwrap(), Some(b"block 2".to_vec()));
+        assert_eq!(atomic.get(1).await.unwrap(), Some(b"atom block 2".to_vec()));
+
+        atom.flush().await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(core.get(1).await.unwrap(), Some(b"atom block 2".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn shared_atom_flush_keeps_parent_truncation_hole_below_dependency_base() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        atomic.append(b"x").await.unwrap();
+
+        core.truncate(0, None).await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 0);
+        atom.flush().await.unwrap();
+
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(
+            core.get_with_options(
+                0,
+                ReadOptions {
+                    wait: Some(false),
+                    ..ReadOptions::default()
+                }
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(core.get(1).await.unwrap().as_deref(), Some(b"x".as_slice()));
+    }
+
+    #[async_std::test]
+    async fn shared_atom_preserves_mixed_parent_prefix_and_authenticated_gap() {
+        let core = SharedCore::from(core_with(&[b"a", b"b", b"c"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        atomic.append(b"d").await.unwrap();
+
+        core.truncate(1, None).await.unwrap();
+        core.append(b"Q").await.unwrap();
+        atom.flush().await.unwrap();
+
+        assert_eq!(core.length().await.unwrap(), 4);
+        assert_eq!(core.get(0).await.unwrap().as_deref(), Some(b"a".as_slice()));
+        assert_eq!(core.get(1).await.unwrap().as_deref(), Some(b"Q".as_slice()));
+        assert_eq!(
+            core.get_with_options(
+                2,
+                ReadOptions {
+                    wait: Some(false),
+                    ..ReadOptions::default()
+                }
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(core.get(3).await.unwrap().as_deref(), Some(b"d".as_slice()));
+        assert_eq!(core.info().await.unwrap().fork, 0);
+    }
+
+    #[async_std::test]
+    async fn closed_atomized_session_prevents_later_atom_flush() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        atomic.append(b"x").await.unwrap();
+        atomic.close().await.unwrap();
+
+        assert!(matches!(
+            atom.flush().await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
+        assert_eq!(core.length().await.unwrap(), 1);
+        assert_eq!(core.get(0).await.unwrap().as_deref(), Some(b"a".as_slice()));
+    }
+
+    #[async_std::test]
+    async fn successful_atom_flush_rotates_overlay_epoch() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        atomic.append(b"c").await.unwrap();
+        atomic
+            .set_user_data("x", Some(b"atom1".to_vec()))
+            .await
+            .unwrap();
+        atom.flush().await.unwrap();
+
+        core.truncate(2, None).await.unwrap();
+        core.append(b"Q").await.unwrap();
+        core.set_user_data("x", Some(b"root2".to_vec()))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            atomic.get(2).await.unwrap().as_deref(),
+            Some(b"Q".as_slice())
+        );
+        assert_eq!(
+            atomic.user_data("x").await.unwrap().as_deref(),
+            Some(b"root2".as_slice())
+        );
+        atom.flush().await.unwrap();
+        assert_eq!(core.get(2).await.unwrap().as_deref(), Some(b"Q".as_slice()));
+        assert_eq!(
+            core.user_data("x").await.unwrap().as_deref(),
+            Some(b"root2".as_slice())
+        );
+    }
+
+    #[async_std::test]
+    async fn shared_atom_flush_preserves_parent_prefix_but_restores_atom_fork() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        atomic.append(b"c").await.unwrap();
+        assert!(!atomic.has(2).await.unwrap());
+        assert_eq!(
+            atomic.get(2).await.unwrap().as_deref(),
+            Some(b"c".as_slice())
+        );
+
+        core.truncate(1, None).await.unwrap();
+        core.append(b"Q").await.unwrap();
+        assert_eq!(core.info().await.unwrap().fork, 1);
+        // Storage atoms read untouched dependency blocks through the live parent.
+        assert_eq!(
+            atomic.get(1).await.unwrap().as_deref(),
+            Some(b"Q".as_slice())
+        );
+
+        atom.flush().await.unwrap();
+        assert_eq!(core.info().await.unwrap().fork, 0);
+        assert_eq!(core.length().await.unwrap(), 3);
+        assert_eq!(core.get(0).await.unwrap().as_deref(), Some(b"a".as_slice()));
+        assert_eq!(core.get(1).await.unwrap().as_deref(), Some(b"Q".as_slice()));
+        assert_eq!(core.get(2).await.unwrap().as_deref(), Some(b"c".as_slice()));
+        // Reusable atom view is refreshed to the state it just published.
+        assert_eq!(
+            atomic.get(1).await.unwrap().as_deref(),
+            Some(b"Q".as_slice())
+        );
+        assert_eq!(atomic.info().await.unwrap().fork, 0);
+    }
+
+    #[async_std::test]
+    async fn atom_availability_follows_parent_while_reads_use_overlay() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        atomic.clear(1, 2).await.unwrap();
+        assert!(atomic.has(1).await.unwrap());
+        assert_eq!(
+            atomic
+                .get_with_options(
+                    1,
+                    ReadOptions {
+                        wait: Some(false),
+                        ..ReadOptions::default()
+                    }
+                )
+                .await
+                .unwrap(),
+            None
+        );
+
+        atomic.append(b"overlay").await.unwrap();
+        assert!(!atomic.has(2).await.unwrap());
+        assert_eq!(
+            atomic.get(2).await.unwrap().as_deref(),
+            Some(b"overlay".as_slice())
+        );
+    }
+
+    #[async_std::test]
+    async fn branch_append_replaces_old_clear_tombstone_at_same_index() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        atomic.clear(1, 2).await.unwrap();
+        atomic.truncate(1, None).await.unwrap();
+        atomic.append(b"replacement").await.unwrap();
+
+        assert_eq!(
+            atomic.get(1).await.unwrap().as_deref(),
+            Some(b"replacement".as_slice())
+        );
+    }
+
+    #[async_std::test]
+    async fn atom_reads_parent_blocks_beyond_its_logical_head() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        core.append(b"parent").await.unwrap();
+        assert_eq!(atomic.length().await.unwrap(), 1);
+        assert!(atomic.has(1).await.unwrap());
+        assert_eq!(
+            atomic.get(1).await.unwrap().as_deref(),
+            Some(b"parent".as_slice())
+        );
+    }
+
+    #[async_std::test]
+    async fn named_has_range_spans_dependency_and_private_suffix() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        let named = core
+            .session(SessionOptions {
+                name: Some("range".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        named.append(b"c").await.unwrap();
+
+        assert!(named.has_range(0, 3).await.unwrap());
+        core.clear(1, 2).await.unwrap();
+        assert!(!named.has_range(0, 3).await.unwrap());
+    }
+
+    #[async_std::test]
+    async fn atom_checkout_survives_parent_rewrite_before_flush() {
+        let core = SharedCore::from(core_with(&[b"a", b"b", b"c"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                checkout: Some(1),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        atomic.append(b"x").await.unwrap();
+
+        core.truncate(1, None).await.unwrap();
+        core.append(b"Q").await.unwrap();
+        atom.flush().await.unwrap();
+
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(core.get(0).await.unwrap().as_deref(), Some(b"a".as_slice()));
+        assert_eq!(core.get(1).await.unwrap().as_deref(), Some(b"x".as_slice()));
+    }
+
+    #[async_std::test]
+    async fn shared_atom_user_data_delete_isolated_until_flush() {
+        let core = SharedCore::from(core_with(&[]).await);
+        core.set_user_data("hello", Some(b"world".to_vec()))
+            .await
+            .unwrap();
+        core.set_user_data("keep", Some(b"parent".to_vec()))
+            .await
+            .unwrap();
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        atomic.set_user_data("hello", None).await.unwrap();
+        assert_eq!(atomic.user_data("hello").await.unwrap(), None);
+        assert_eq!(
+            core.user_data("hello").await.unwrap(),
+            Some(b"world".to_vec())
+        );
+
+        atom.flush().await.unwrap();
+        assert_eq!(core.user_data("hello").await.unwrap(), None);
+        assert_eq!(
+            core.user_data("keep").await.unwrap(),
+            Some(b"parent".to_vec())
+        );
+    }
+
+    #[async_std::test]
+    async fn closing_unflushed_atom_session_leaves_parent_unchanged() {
+        let core = SharedCore::from(core_with(&[b"hello", b"world"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        atomic.append(b"edits!").await.unwrap();
+        atomic.close().await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(core.get(1).await.unwrap(), Some(b"world".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn shared_atom_user_data_merges_only_touched_keys() {
+        let core = SharedCore::from(core_with(&[]).await);
+        core.set_user_data("a", Some(b"orig".to_vec()))
+            .await
+            .unwrap();
+        core.set_user_data("b", Some(b"orig".to_vec()))
+            .await
+            .unwrap();
+
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        atomic
+            .set_user_data("a", Some(b"atom".to_vec()))
+            .await
+            .unwrap();
+        core.set_user_data("b", Some(b"parent2".to_vec()))
+            .await
+            .unwrap();
+        core.set_user_data("c", Some(b"parent3".to_vec()))
+            .await
+            .unwrap();
+
+        atom.flush().await.unwrap();
+        assert_eq!(core.user_data("a").await.unwrap(), Some(b"atom".to_vec()));
+        assert_eq!(
+            core.user_data("b").await.unwrap(),
+            Some(b"parent2".to_vec())
+        );
+        assert_eq!(
+            core.user_data("c").await.unwrap(),
+            Some(b"parent3".to_vec())
+        );
+    }
+
+    #[async_std::test]
+    async fn shared_atom_explicit_same_value_user_data_write_still_wins() {
+        let core = SharedCore::from(core_with(&[]).await);
+        core.set_user_data("a", Some(b"orig".to_vec()))
+            .await
+            .unwrap();
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        atomic
+            .set_user_data("a", Some(b"orig".to_vec()))
+            .await
+            .unwrap();
+        core.set_user_data("a", Some(b"parent".to_vec()))
+            .await
+            .unwrap();
+        atom.flush().await.unwrap();
+        assert_eq!(core.user_data("a").await.unwrap(), Some(b"orig".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn writable_session_can_supply_keypair() {
+        let signing = generate_signing_key();
+        let pair = PartialKeypair {
+            public: signing.verifying_key(),
+            secret: Some(signing),
+        };
+        let writer = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key_pair(pair.clone())
+            .build()
+            .await
+            .unwrap();
+        let key = *writer.key();
+        let manifest = writer.manifest().expect("writer manifest").clone();
+        let reader = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(key)
+            .manifest(manifest)
+            .build()
+            .await
+            .unwrap();
+        let reader = SharedCore::from(reader);
+        let session = reader
+            .session(SessionOptions {
+                key_pair: Some(pair),
+                writable: Some(true),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        session.append(b"hello").await.unwrap();
+        assert_eq!(reader.length().await.unwrap(), 1);
+    }
+
+    #[async_std::test]
+    async fn checkout_requires_branch() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let discovery_id = crate::encode_id(&core.state.lock().await.discovery_key());
+        let error = core
+            .session(SessionOptions {
+                checkout: Some(0),
+                ..SessionOptions::default()
+            })
+            .await
+            .expect_err("checkout without atom/name");
+        assert!(
+            error
+                .to_string()
+                .contains("Checkouts are only supported on atoms or named sessions")
+        );
+        assert!(error.to_string().contains(&discovery_id));
+    }
+
+    #[async_std::test]
+    async fn purge_closes_every_session() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let other = core.session(SessionOptions::default()).await.unwrap();
+        let weak = core
+            .session(SessionOptions {
+                weak: Some(true),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        core.purge().await.unwrap();
+        assert!(core.closed());
+        assert!(other.closed());
+        assert!(weak.closed());
+        assert!(core.family.named.lock().unwrap().is_empty());
+        assert!(core.family.branches.lock().unwrap().is_empty());
+    }
+
+    #[async_std::test]
+    async fn session_clear_and_range_has_match_parent_while_snapshot_is_read_only() {
+        let core = SharedCore::from(core_with(&[b"a", b"b", b"c", b"d"]).await);
+        let session = core.session(SessionOptions::default()).await.unwrap();
+        let snapshot = core.snapshot().await.unwrap();
+
+        assert!(session.has_range(0, 4).await.unwrap());
+        assert!(snapshot.has_range(0, 4).await.unwrap());
+
+        let diff = session.clear_with_diff(1, 3).await.unwrap();
+        assert_eq!(diff.blocks, 0);
+        assert!(core.has(0).await.unwrap());
+        assert!(!core.has(1).await.unwrap());
+        assert!(!core.has(2).await.unwrap());
+        assert!(core.has(3).await.unwrap());
+        assert!(!session.has_range(0, 4).await.unwrap());
+
+        // A snapshot's own frozen storage is independent of later parent clears.
+        assert!(snapshot.has_range(0, 4).await.unwrap());
+        assert!(matches!(
+            snapshot.clear(0, 1).await,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+
+        // JS short-circuits these before attempting the snapshot write batch.
+        snapshot.clear(2, 1).await.unwrap();
+        snapshot.clear(99, 100).await.unwrap();
+        assert!(core.has_range(2, 1).await.unwrap());
+        assert!(!snapshot.has_range(2, 1).await.unwrap());
+        assert!(snapshot.has_range(1, 1).await.unwrap());
+    }
+
+    #[async_std::test]
+    async fn marking_on_simple_session_clears_parent_blocks() {
+        let core = SharedCore::from(core_with(&[b"a", b"b", b"c", b"d"]).await);
+        let session = core.session(SessionOptions::default()).await.unwrap();
+        session.start_marking().await.unwrap();
+        session.get(1).await.unwrap();
+        session.get(3).await.unwrap();
+        session.sweep().await.unwrap();
+        assert!(!core.has(0).await.unwrap());
+        assert!(core.has(1).await.unwrap());
+        assert!(!core.has(2).await.unwrap());
+        assert!(core.has(3).await.unwrap());
+    }
+
+    #[async_std::test]
+    async fn marking_cannot_start_twice_and_immediate_sweep_clears_all() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        core.start_marking().await.unwrap();
+        assert!(matches!(
+            core.start_marking().await,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+        core.sweep().await.unwrap();
+        assert!(!core.marking());
+        assert!(!core.has(0).await.unwrap());
+        assert!(!core.has(1).await.unwrap());
+    }
+
+    #[async_std::test]
+    async fn explicit_mark_range_keeps_half_open_interval() {
+        let core = SharedCore::from(
+            core_with(&[b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9"]).await,
+        );
+        core.start_marking().await.unwrap();
+        core.mark_block(2, 7).await.unwrap();
+        core.sweep().await.unwrap();
+        assert!(!core.has_range(0, 2).await.unwrap());
+        assert!(core.has_range(2, 7).await.unwrap());
+        assert!(!core.has_range(7, 10).await.unwrap());
+    }
+
+    #[async_std::test]
+    async fn named_and_atomic_sessions_cannot_start_marking() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let named = core
+            .session(SessionOptions {
+                name: Some("named".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        let atomic = core
+            .session(SessionOptions {
+                atomic: true,
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            named.start_marking().await,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            atomic.start_marking().await,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+    }
+
+    #[async_std::test]
+    async fn snapshot_marks_parent_but_cannot_sweep() {
+        let core = SharedCore::from(core_with(&[b"a", b"b", b"c", b"d"]).await);
+        let snapshot = core.snapshot().await.unwrap();
+        snapshot.start_marking().await.unwrap();
+        snapshot.get(1).await.unwrap();
+        snapshot.get(3).await.unwrap();
+        assert!(matches!(
+            snapshot.sweep().await,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+        core.sweep().await.unwrap();
+        assert!(!core.has(0).await.unwrap());
+        assert!(core.has(1).await.unwrap());
+        assert!(!core.has(2).await.unwrap());
+        assert!(core.has(3).await.unwrap());
+    }
+
+    #[async_std::test]
+    async fn weak_sessions_default_inactive_and_activity_is_counted() {
+        let core = SharedCore::from(core_with(&[]).await);
+        assert!(core.active());
+        let weak = core
+            .session(SessionOptions {
+                weak: Some(true),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(!weak.active());
+        weak.set_active(true).await.unwrap();
+        assert!(weak.active());
+        core.set_active(false).await.unwrap();
+        assert!(weak.active());
+        weak.set_active(false).await.unwrap();
+        assert!(!weak.active());
+    }
+
+    #[async_std::test]
+    async fn per_read_wait_override_can_disable_session_wait() {
+        let core = SharedCore::from(core_with(&[]).await);
+        assert_eq!(
+            core.get_with_options(
+                0,
+                ReadOptions {
+                    wait: Some(false),
+                    timeout_ms: None,
+                    ..ReadOptions::default()
+                }
+            )
+            .await
+            .unwrap(),
+            None
+        );
+    }
+
+    #[async_std::test]
+    async fn session_cannot_reenable_parent_wait_false() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let non_waiting = core
+            .session(SessionOptions {
+                wait: Some(false),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        let child = non_waiting
+            .session(SessionOptions {
+                wait: Some(true),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        assert!(!non_waiting.wait);
+        assert!(!child.wait);
+        assert_eq!(child.get(0).await.unwrap(), None);
+    }
+
+    #[async_std::test]
+    async fn named_snapshot_freezes_public_head_without_freezing_named_state() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let snapshot = core
+            .session(SessionOptions {
+                name: Some("named-snapshot".into()),
+                snapshot: true,
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        snapshot.append(b"b").await.unwrap();
+        assert_eq!(snapshot.length().await.unwrap(), 1);
+        assert_eq!(snapshot.byte_length().await.unwrap(), 1);
+
+        let live = snapshot.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(live.length().await.unwrap(), 2);
+        assert_eq!(live.byte_length().await.unwrap(), 2);
+        assert_eq!(live.get(1).await.unwrap().as_deref(), Some(b"b".as_slice()));
+
+        assert!(matches!(
+            snapshot.sweep().await,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+    }
+
+    #[async_std::test]
+    async fn atom_snapshot_freezes_public_head_but_keeps_atom_state_live() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let atom = SharedAtom::new();
+        let snapshot = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                snapshot: true,
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        snapshot.append(b"b").await.unwrap();
+        assert_eq!(snapshot.length().await.unwrap(), 1);
+        assert_eq!(snapshot.byte_length().await.unwrap(), 1);
+
+        let live = snapshot.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(live.length().await.unwrap(), 2);
+        assert_eq!(live.get(1).await.unwrap().as_deref(), Some(b"b".as_slice()));
+
+        atom.flush().await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(snapshot.length().await.unwrap(), 1);
+    }
+
+    #[async_std::test]
+    async fn standalone_snapshot_rejects_user_data_but_named_snapshot_can_write_it() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let snapshot = core.snapshot().await.unwrap();
+        assert!(matches!(
+            snapshot
+                .set_user_data("x", Some(b"snapshot".to_vec()))
+                .await,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+
+        let named = core
+            .session(SessionOptions {
+                name: Some("named-user-data-snapshot".into()),
+                snapshot: true,
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        named
+            .set_user_data("x", Some(b"named".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(
+            named.user_data("x").await.unwrap().as_deref(),
+            Some(b"named".as_slice())
+        );
+    }
+
+    #[async_std::test]
+    async fn writable_update_is_skipped_without_force() {
+        let core = SharedCore::from(core_with(&[]).await);
+        assert!(
+            !core
+                .update(UpdateOptions {
+                    force: false,
+                    wait: Some(true),
+                    timeout_ms: Some(1),
+                    context: None
+                })
+                .await
+                .unwrap()
+        );
+    }
+
+    #[async_std::test]
+    async fn missing_get_respects_timeout() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let timed = core
+            .session(SessionOptions {
+                timeout_ms: Some(10),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            timed.get(0).await,
+            Err(HypercoreError::RequestTimeout)
+        ));
+    }
+
+    #[async_std::test]
+    async fn close_wakes_waiting_get() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let waiting = core.clone();
+        let task = async_std::task::spawn(async move { waiting.get(0).await });
+        async_std::task::yield_now().await;
+        core.close().await.unwrap();
+        assert!(matches!(
+            task.await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
+    }
+
+    #[async_std::test]
+    async fn purge_wakes_waiters_in_other_sessions() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let other = core.session(SessionOptions::default()).await.unwrap();
+        let task = async_std::task::spawn(async move { other.get(0).await });
+        async_std::task::yield_now().await;
+        core.purge().await.unwrap();
+        assert!(matches!(
+            task.await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
+    }
+
+    #[async_std::test]
+    async fn concurrent_close_and_purge_do_not_underflow_session_counts() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let other = core.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 2);
+        assert_eq!(core.family.active_sessions.load(Ordering::Acquire), 2);
+
+        // Hold the root so close() stops after marking the child closed and decrementing its
+        // activity count. purge() can then close the family and zero both counters before the
+        // child resumes.
+        let root_guard = core.family.root.lock().await;
+        let closing = async_std::task::spawn({
+            let other = other.clone();
+            async move { other.close().await }
+        });
+        async_std::task::yield_now().await;
+
+        let purging = async_std::task::spawn({
+            let core = core.clone();
+            async move { core.purge().await }
+        });
+        async_std::future::timeout(std::time::Duration::from_secs(1), async {
+            while core.family.strong_sessions.load(Ordering::Acquire) != 0 {
+                async_std::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("purge should retire strong sessions");
+        assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 0);
+        assert_eq!(core.family.active_sessions.load(Ordering::Acquire), 0);
+        drop(root_guard);
+
+        let _ = closing.await;
+        let _ = purging.await;
+        assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 0);
+        assert_eq!(core.family.active_sessions.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn session_creation_cannot_resurrect_family_after_purge() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+
+        // Snapshot creation passes ensure_open() before acquiring the state lock. Hold that lock
+        // so purge() can close the family while creation is suspended.
+        let root_guard = core.family.root.lock().await;
+        let creating = async_std::task::spawn({
+            let core = core.clone();
+            async move {
+                core.session(SessionOptions {
+                    snapshot: true,
+                    ..SessionOptions::default()
+                })
+                .await
+            }
+        });
+        async_std::task::yield_now().await;
+
+        let purging = async_std::task::spawn({
+            let core = core.clone();
+            async move { core.purge().await }
+        });
+        async_std::future::timeout(std::time::Duration::from_secs(1), async {
+            while !core.family.closing.load(Ordering::Acquire) {
+                async_std::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("purge should enter the closing state");
+        assert!(core.family.closing.load(Ordering::Acquire));
+        drop(root_guard);
+
+        let purge_result = purging.await;
+        let created = creating.await;
+        assert!(purge_result.is_ok());
+        assert!(matches!(created, Err(HypercoreError::SessionClosed { .. })));
+        assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 0);
+        assert_eq!(core.family.active_sessions.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn admitted_session_is_closed_if_purge_wins_before_creation_returns() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        core.set_active(false).await.unwrap();
+
+        // A default active child has no async construction work before lifecycle admission. Hold
+        // the root lock so it admits itself and increments the counters, then stalls before it can
+        // return while setting root activity.
+        let root_guard = core.family.root.lock().await;
+        let creating = async_std::task::spawn({
+            let core = core.clone();
+            async move {
+                core.session(SessionOptions {
+                    active: Some(true),
+                    ..SessionOptions::default()
+                })
+                .await
+            }
+        });
+        async_std::future::timeout(std::time::Duration::from_secs(1), async {
+            while core.family.active_sessions.load(Ordering::Acquire) == 0 {
+                async_std::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("child should reach lifecycle admission");
+
+        let purging = async_std::task::spawn({
+            let core = core.clone();
+            async move { core.purge().await }
+        });
+        async_std::future::timeout(std::time::Duration::from_secs(1), async {
+            while !core.family.closing.load(Ordering::Acquire) {
+                async_std::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("purge should enter closing state");
+        drop(root_guard);
+
+        assert!(purging.await.is_ok());
+        assert!(matches!(
+            creating.await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
+        assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 0);
+        assert_eq!(core.family.active_sessions.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn concurrent_named_sessions_share_one_branch() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+
+        // Force both creators to pass the initial named-registry lookup before either can clone
+        // and publish a branch. They must still converge on one shared named state.
+        let root_guard = core.family.root.lock().await;
+        let first = async_std::task::spawn({
+            let core = core.clone();
+            async move {
+                core.session(SessionOptions {
+                    name: Some("same".into()),
+                    ..SessionOptions::default()
+                })
+                .await
+                .unwrap()
+            }
+        });
+        let second = async_std::task::spawn({
+            let core = core.clone();
+            async move {
+                core.session(SessionOptions {
+                    name: Some("same".into()),
+                    ..SessionOptions::default()
+                })
+                .await
+                .unwrap()
+            }
+        });
+        for _ in 0..32 {
+            async_std::task::yield_now().await;
+        }
+        drop(root_guard);
+
+        let first = first.await;
+        let second = second.await;
+        let first_branch = first.branch.as_ref().unwrap();
+        let second_branch = second.branch.as_ref().unwrap();
+        assert!(Arc::ptr_eq(first_branch, second_branch));
+
+        first.append(b"shared").await.unwrap();
+        assert_eq!(second.get(1).await.unwrap(), Some(b"shared".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn weak_session_cannot_create_new_strong_session_while_last_strong_closes() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        core.set_active(false).await.unwrap();
+        let weak = core
+            .session(SessionOptions {
+                weak: Some(true),
+                active: Some(false),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 1);
+
+        // close() retires the final strong reference before flushing. Hold the root state so the
+        // close pauses after that retirement, then try to admit a fresh strong child through the
+        // still-open weak handle.
+        let root_guard = core.family.root.lock().await;
+        let closing = async_std::task::spawn({
+            let core = core.clone();
+            async move { core.close().await }
+        });
+        async_std::future::timeout(std::time::Duration::from_secs(1), async {
+            while core.family.strong_sessions.load(Ordering::Acquire) != 0 {
+                async_std::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("close should retire the final strong session");
+        assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 0);
+
+        let created = weak
+            .session(SessionOptions {
+                weak: Some(false),
+                active: Some(false),
+                ..SessionOptions::default()
+            })
+            .await;
+        assert!(matches!(created, Err(HypercoreError::SessionClosed { .. })));
+
+        drop(root_guard);
+        closing.await.unwrap();
+        assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn closed_session_cannot_mark_family_as_finding_peers() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        assert!(child.writable());
+        child.close().await.unwrap();
+        assert!(!child.writable());
+        assert_eq!(core.family.finding_peers.load(Ordering::Acquire), 0);
+
+        let mut finding = child.finding_peers();
+        assert_eq!(core.family.finding_peers.load(Ordering::Acquire), 0);
+        finding.done();
+        assert_eq!(core.family.finding_peers.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn closing_session_retires_its_outstanding_finding_peer_guards() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        let mut first = child.finding_peers();
+        let mut second = child.finding_peers();
+        assert_eq!(core.family.finding_peers.load(Ordering::Acquire), 2);
+
+        child.close().await.unwrap();
+        assert_eq!(core.family.finding_peers.load(Ordering::Acquire), 0);
+
+        // Guard cleanup after close must be harmless and must not underflow the family counter.
+        first.done();
+        second.done();
+        assert_eq!(core.family.finding_peers.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn closed_sessions_are_removed_from_family_handle_registry() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(core.family.handles.lock().unwrap().len(), 2);
+
+        child.close().await.unwrap();
+        assert!(child.closed());
+        // Keep `child` alive: the registry should track live open handles, not every handle object
+        // that has ever existed in the family.
+        assert_eq!(core.family.handles.lock().unwrap().len(), 1);
+        assert!(!core.closed());
+    }
+
+    #[async_std::test]
+    async fn last_strong_close_closes_weak_sessions_and_branch_states() {
+        let core = SharedCore::from(core_with(&[b"root"]).await);
+        let weak_named = core
+            .session(SessionOptions {
+                name: Some("weak-branch".into()),
+                weak: Some(true),
+                active: Some(false),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        let branch = weak_named.branch.as_ref().unwrap().clone();
+        assert!(!weak_named.closed());
+        assert!(!branch.core.lock().await.closed());
+
+        core.close().await.unwrap();
+
+        assert!(weak_named.closed());
+        assert!(branch.core.lock().await.closed());
+        assert!(matches!(
+            weak_named.get(0).await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
+        assert!(core.family.named.lock().unwrap().is_empty());
+        assert!(core.family.branches.lock().unwrap().is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn failed_named_base_persistence_does_not_advance_in_memory_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let invalid_target = dir.path().join("session-base");
+        std::fs::create_dir(&invalid_target).unwrap();
+        let branch = BranchState {
+            core: Arc::new(Mutex::new(async_std::task::block_on(core_with(&[])))),
+            native_corestore: false,
+            open_handles: AtomicUsize::new(0),
+            base_length: AtomicU64::new(3),
+            base_fork: AtomicU64::new(0),
+            parent_generation: AtomicU64::new(0),
+            dependency_parent: None,
+            pending_user_data: StdMutex::new(HashMap::new()),
+            cleared_ranges: StdMutex::new(Vec::new()),
+            metadata_path: Some(invalid_target),
+            fork_metadata_path: None,
+        };
+
+        assert!(branch.set_base_length(7).is_err());
+        assert_eq!(branch.base_length(), 3);
+    }
+
+    #[async_std::test]
+    async fn final_family_close_clears_snapshot_registry() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let snapshot = core
+            .session(SessionOptions {
+                snapshot: true,
+                weak: Some(true),
+                active: Some(false),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(core.family.snapshots.lock().unwrap().len(), 1);
+
+        core.close().await.unwrap();
+        assert!(snapshot.closed());
+        assert!(core.family.snapshots.lock().unwrap().is_empty());
+    }
+
+    #[async_std::test]
+    async fn closing_family_ignores_late_wire_work_like_javascript_11_35_2() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        core.family.closing.store(true, Ordering::Release);
+
+        let events = core
+            .replication_message(
+                u64::MAX,
+                WireMessage::Range(crate::messages::WireRange {
+                    drop: false,
+                    start: 0,
+                    length: 1,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(events.is_empty());
+        assert!(core.replication_outgoing().is_empty());
+    }
+
+    #[async_std::test]
+    async fn failed_atomic_checkout_does_not_leave_branch_registry_entry() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let before = core.family.branches.lock().unwrap().len();
+
+        assert!(
+            core.session(SessionOptions {
+                atomic: true,
+                checkout: Some(2),
+                ..SessionOptions::default()
+            })
+            .await
+            .is_err()
+        );
+
+        assert_eq!(core.family.branches.lock().unwrap().len(), before);
+    }
+
+    #[async_std::test]
+    async fn failed_snapshot_checkout_does_not_leave_snapshot_registry_entry() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let before = core.family.snapshots.lock().unwrap().len();
+
+        assert!(
+            core.session(SessionOptions {
+                snapshot: true,
+                atomic: true,
+                checkout: Some(2),
+                ..SessionOptions::default()
+            })
+            .await
+            .is_err()
+        );
+
+        assert_eq!(core.family.snapshots.lock().unwrap().len(), before);
+    }
+}

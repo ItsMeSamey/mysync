@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -42,6 +42,7 @@ const MAX_RTO_MS: u32 = 30_000;
 
 /// Maximum consecutive RTO timeouts before stream failure.
 const MAX_RTO_TIMEOUTS: u32 = 6;
+const RTT_MIN_WINDOW: Duration = Duration::from_secs(300);
 /// Retry interval for zero-window probes (ms).
 const ZERO_WINDOW_PROBE_INTERVAL_MS: u64 = 1_000;
 
@@ -135,6 +136,13 @@ struct SentPacket {
     /// Whether this packet has been detected as lost (SACK gap analysis).
     lost: bool,
     rate_info: Option<super::congestion::rate::PacketRateInfo>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoveryTimer {
+    Rto,
+    RackReo,
+    Tlp,
 }
 
 /// A received out-of-order packet buffered until gaps are filled.
@@ -484,6 +492,20 @@ pub(crate) struct StreamInner {
     rttvar: u32,
     rto: u32,
     rto_timeouts: u32,
+
+    // ── RACK/TLP recovery state (RFC 8985, matching C libudx) ──
+    rtt_min: u32,
+    rtt_min_samples: VecDeque<(Instant, u32)>,
+    rack_rtt: u32,
+    rack_time_sent: Option<Instant>,
+    rack_next_seq: u32,
+    rack_fack: u32,
+    reordering_seen: bool,
+    sacks: u32,
+    tlp_permitted: bool,
+    tlp_in_flight: bool,
+    tlp_is_retrans: bool,
+    tlp_end_seq: u32,
 
     // ── Flow control ──
     /// Remote's last advertised receive window.
@@ -980,6 +1002,11 @@ impl StreamInner {
             let Some(pkt) = self.outgoing.remove(&seq) else {
                 continue;
             };
+            if pkt.sacked {
+                self.sacks = self.sacks.saturating_sub(1);
+            } else {
+                self.update_rack_sample(seq, &pkt);
+            }
             self.send_buffer_bytes = self.send_buffer_bytes.saturating_sub(pkt.packet.len());
             if !rtt_measured && pkt.retransmit_count == 0 {
                 let elapsed =
@@ -1003,6 +1030,12 @@ impl StreamInner {
 
         // Successful ACK resets timeout counter
         self.rto_timeouts = 0;
+        if self.tlp_in_flight
+            && (ack == self.tlp_end_seq || seq_after(ack, self.tlp_end_seq))
+            && (!self.tlp_is_retrans || seq_after(ack, self.tlp_end_seq))
+        {
+            self.tlp_in_flight = false;
+        }
         self.ack_notify.notify_one();
 
         // Complete pending writes whose ACK threshold has been reached in
@@ -1053,22 +1086,32 @@ impl StreamInner {
                     && !seq_after(self.remote_acked, range.start)
             })
             .collect();
-        for (&seq, pkt) in &mut self.outgoing {
-            if valid_ranges
-                .iter()
-                .any(|range| seq_in_range(seq, range.start, range.end))
-                && !pkt.sacked
-            {
-                pkt.sacked = true;
-                if rtt_sample.is_none() && pkt.retransmit_count == 0 {
-                    rtt_sample = Some(
-                        u32::try_from(pkt.time_sent.elapsed().as_millis()).unwrap_or(u32::MAX),
-                    );
-                }
-                if let Some(ref info) = pkt.rate_info {
-                    sack_rate_info.push((seq, *info, pkt.time_sent));
-                }
+        let newly_sacked: Vec<u32> = self
+            .outgoing
+            .iter()
+            .filter(|&(&seq, pkt)| {
+                !pkt.sacked
+                    && valid_ranges
+                        .iter()
+                        .any(|range| seq_in_range(seq, range.start, range.end))
+            })
+            .map(|(&seq, _)| seq)
+            .collect();
+        for seq in newly_sacked {
+            let Some(mut pkt) = self.outgoing.remove(&seq) else {
+                continue;
+            };
+            self.update_rack_sample(seq, &pkt);
+            self.sacks = self.sacks.saturating_add(1);
+            pkt.sacked = true;
+            if rtt_sample.is_none() && pkt.retransmit_count == 0 {
+                rtt_sample =
+                    Some(u32::try_from(pkt.time_sent.elapsed().as_millis()).unwrap_or(u32::MAX));
             }
+            if let Some(ref info) = pkt.rate_info {
+                sack_rate_info.push((seq, *info, pkt.time_sent));
+            }
+            self.outgoing.insert(seq, pkt);
         }
         if let Some(rtt_ms) = rtt_sample {
             self.update_rtt(rtt_ms);
@@ -1078,31 +1121,92 @@ impl StreamInner {
 
     // ── Loss detection ───────────────────────────────────────────────────────
 
-    /// Detect lost packets via SACK gap analysis: any non-sacked, non-lost
-    /// packet with a sequence number below the highest SACKed sequence is
-    /// declared lost. Returns the number of newly detected losses.
-    ///
-    /// This is a simplified approximation of the C libudx RACK-based loss
-    /// detection. It captures the essential behavior (packets below the
-    /// highest SACK are considered lost) without the full timing state.
-    fn detect_losses(&mut self) -> u32 {
-        let highest_sacked = self
-            .outgoing
-            .iter()
-            .filter(|(_, pkt)| pkt.sacked)
-            .map(|(&seq, _)| seq)
-            .max_by_key(|&seq| seq.wrapping_sub(self.remote_acked));
+    fn update_rack_sample(&mut self, seq: u32, pkt: &SentPacket) {
+        let rtt = u32::try_from(pkt.time_sent.elapsed().as_millis()).unwrap_or(u32::MAX);
+        if pkt.retransmit_count == 0 {
+            let now = Instant::now();
+            self.rtt_min_samples.push_back((now, rtt));
+            while self
+                .rtt_min_samples
+                .front()
+                .is_some_and(|(sampled_at, _)| now.duration_since(*sampled_at) > RTT_MIN_WINDOW)
+            {
+                self.rtt_min_samples.pop_front();
+            }
+            self.rtt_min = self
+                .rtt_min_samples
+                .iter()
+                .map(|(_, sample)| *sample)
+                .min()
+                .unwrap_or(rtt);
+            self.tlp_permitted = true;
+        }
+        if pkt.retransmit_count == 0 || rtt >= self.rtt_min {
+            self.rack_rtt = rtt;
+            let next = seq.wrapping_add(1);
+            let newer = self.rack_time_sent.is_none_or(|sent| {
+                pkt.time_sent > sent
+                    || (pkt.time_sent == sent && seq_after(next, self.rack_next_seq))
+            });
+            if newer {
+                self.rack_time_sent = Some(pkt.time_sent);
+                self.rack_next_seq = next;
+            }
+        }
+        let next = seq.wrapping_add(1);
+        if seq_after(next, self.rack_fack) {
+            self.rack_fack = next;
+        } else if next != self.rack_fack && pkt.retransmit_count == 0 {
+            self.reordering_seen = true;
+        }
+    }
 
-        let Some(highest_sacked) = highest_sacked else {
+    fn rack_reo_window(&self) -> u32 {
+        if !self.reordering_seen && (self.congestion.ca_state != CaState::Open || self.sacks >= 3) {
             return 0;
-        };
+        }
+        (self.rtt_min / 4).min(self.srtt)
+    }
 
+    /// RFC 8985 RACK loss detection. Returns newly lost packets and the delay
+    /// until the next packet becomes eligible for loss marking.
+    fn detect_losses(&mut self) -> (u32, Option<Duration>) {
+        let Some(rack_time_sent) = self.rack_time_sent else {
+            return (0, None);
+        };
+        let now = Instant::now();
+        let threshold = Duration::from_millis(u64::from(
+            self.rack_rtt.saturating_add(self.rack_reo_window()),
+        ));
         let lost_seqs: Vec<u32> = self
             .outgoing
             .iter()
-            .filter(|&(&seq, pkt)| !pkt.sacked && !pkt.lost && seq_after(highest_sacked, seq))
+            .filter(|&(&seq, pkt)| {
+                !pkt.sacked
+                    && !pkt.lost
+                    && (pkt.time_sent < rack_time_sent
+                        || (pkt.time_sent == rack_time_sent
+                            && seq_after(self.rack_next_seq, seq.wrapping_add(1))))
+                    && now.saturating_duration_since(pkt.time_sent) >= threshold
+            })
             .map(|(&seq, _)| seq)
             .collect();
+
+        let next_timeout = self
+            .outgoing
+            .iter()
+            .filter(|&(&seq, pkt)| {
+                !pkt.sacked
+                    && !pkt.lost
+                    && (pkt.time_sent < rack_time_sent
+                        || (pkt.time_sent == rack_time_sent
+                            && seq_after(self.rack_next_seq, seq.wrapping_add(1))))
+            })
+            .filter_map(|(_, pkt)| {
+                threshold.checked_sub(now.saturating_duration_since(pkt.time_sent))
+            })
+            .filter(|remaining| !remaining.is_zero())
+            .max();
 
         for &seq in &lost_seqs {
             if let Some(pkt) = self.outgoing.get_mut(&seq) {
@@ -1129,7 +1233,7 @@ impl StreamInner {
             }
         }
 
-        lost_seqs.len() as u32
+        (lost_seqs.len() as u32, next_timeout)
     }
 
     // ── Receive buffering ────────────────────────────────────────────────────
@@ -1318,6 +1422,33 @@ impl StreamInner {
         }
         retransmits
     }
+
+    /// Retransmit the newest outstanding packet as an RFC 8985 tail-loss
+    /// probe. C libudx prefers unsent application data, but all Rust writes are
+    /// packetized before reaching the processor, so the newest outstanding
+    /// packet is the equivalent choice here.
+    fn tail_loss_probe(&mut self) -> Option<Vec<u8>> {
+        if self.tlp_in_flight || !self.tlp_permitted {
+            return None;
+        }
+        let seq = self
+            .outgoing
+            .iter()
+            .filter(|(_, pkt)| !pkt.sacked && !pkt.lost)
+            .map(|(&seq, _)| seq)
+            .max_by_key(|&seq| seq.wrapping_sub(self.remote_acked))?;
+        let ack = self.next_remote_seq;
+        let recv_window = self.advertised_recv_window();
+        let pkt = self.outgoing.get_mut(&seq)?;
+        refresh_piggyback_header(&mut pkt.packet, ack, recv_window);
+        pkt.retransmit_count = pkt.retransmit_count.saturating_add(1);
+        pkt.time_sent = Instant::now();
+        self.tlp_is_retrans = true;
+        self.tlp_in_flight = true;
+        self.tlp_end_seq = seq;
+        self.tlp_permitted = false;
+        Some(pkt.packet.clone())
+    }
 }
 
 /// Strip MTU probe padding from a packet: remove zero bytes between header and payload,
@@ -1433,6 +1564,18 @@ impl UdxStream {
             rttvar: 0,
             rto: INITIAL_RTO_MS,
             rto_timeouts: 0,
+            rtt_min: u32::MAX,
+            rtt_min_samples: VecDeque::new(),
+            rack_rtt: 0,
+            rack_time_sent: None,
+            rack_next_seq: 0,
+            rack_fack: 0,
+            reordering_seen: false,
+            sacks: 0,
+            tlp_permitted: false,
+            tlp_in_flight: false,
+            tlp_is_retrans: false,
+            tlp_end_seq: 0,
             send_rwnd: DEFAULT_RWND,
             send_wl1: 0,
             send_wl2: 0,
@@ -2013,6 +2156,8 @@ async fn process_incoming(
     // RTO timer starts far in the future (no data in flight initially).
     let rto_sleep = time::sleep(FAR_FUTURE);
     tokio::pin!(rto_sleep);
+    let mut recovery_timer = RecoveryTimer::Rto;
+    let mut next_rto_deadline = TokioInstant::now() + FAR_FUTURE;
 
     let pacing_sleep = time::sleep(FAR_FUTURE);
     tokio::pin!(pacing_sleep);
@@ -2295,6 +2440,7 @@ async fn process_incoming(
                     udp_for_retransmit,
                     addr_for_retransmit,
                     ack_advanced,
+                    rack_timeout,
                 ) = {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                     // libudx ignores ACK state beyond the next sequence it
@@ -2308,6 +2454,7 @@ async fn process_incoming(
                             guard.udp.clone(),
                             guard.remote_addr,
                             false,
+                            None,
                         )
                     } else {
                         // RFC-style stale window-update protection used by
@@ -2324,7 +2471,7 @@ async fn process_incoming(
                             acked_rate_info.extend(sack_info);
                         }
 
-                        let lost_count = guard.detect_losses();
+                        let (lost_count, rack_timeout) = guard.detect_losses();
 
                         if !acked_rate_info.is_empty() || lost_count > 0 {
                             let inflight = guard.inflight();
@@ -2349,6 +2496,7 @@ async fn process_incoming(
                             udp,
                             addr,
                             ack_advanced,
+                            rack_timeout,
                         )
                     }
                 };
@@ -2370,12 +2518,43 @@ async fn process_incoming(
                 // ACK must not postpone retransmission forever.
                 if ack_advanced || has_sack {
                     if outgoing_empty {
+                        recovery_timer = RecoveryTimer::Rto;
+                        next_rto_deadline = TokioInstant::now() + FAR_FUTURE;
                         rto_sleep.as_mut().reset(TokioInstant::now() + FAR_FUTURE);
+                    } else if let Some(delay) = rack_timeout {
+                        let rto = inner.lock().unwrap_or_else(|e| e.into_inner()).rto;
+                        next_rto_deadline =
+                            TokioInstant::now() + Duration::from_millis(u64::from(rto));
+                        recovery_timer = RecoveryTimer::RackReo;
+                        rto_sleep.as_mut().reset(TokioInstant::now() + delay);
                     } else {
-                        let rto = inner.lock().unwrap_or_else(|e| e.into_inner()).rto as u64;
-                        rto_sleep.as_mut().reset(
-                            TokioInstant::now() + Duration::from_millis(rto),
-                        );
+                        let (rto, tlp) = {
+                            let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                            let rto = Duration::from_millis(u64::from(guard.rto));
+                            let tlp = if ack_advanced
+                                && guard.congestion.ca_state == CaState::Open
+                                && guard.sacks == 0
+                            {
+                                let delay = if guard.srtt == 0 {
+                                    Duration::from_millis(1_000)
+                                } else {
+                                    let extra = u64::from((guard.inflight() == 1) as u8) * 2;
+                                    Duration::from_millis(u64::from(guard.srtt) * 2 + extra)
+                                };
+                                Some(delay.min(rto))
+                            } else {
+                                None
+                            };
+                            (rto, tlp)
+                        };
+                        next_rto_deadline = TokioInstant::now() + rto;
+                        if let Some(delay) = tlp {
+                            recovery_timer = RecoveryTimer::Tlp;
+                            rto_sleep.as_mut().reset(TokioInstant::now() + delay);
+                        } else {
+                            recovery_timer = RecoveryTimer::Rto;
+                            rto_sleep.as_mut().reset(next_rto_deadline);
+                        }
                     }
                 }
 
@@ -2629,9 +2808,34 @@ async fn process_incoming(
                 }
 
                 if should_arm_rto {
+                    let now = TokioInstant::now();
+                    next_rto_deadline = now + Duration::from_millis(new_rto_ms);
+                    recovery_timer = RecoveryTimer::Tlp;
                     rto_sleep.as_mut().reset(
-                        TokioInstant::now() + Duration::from_millis(new_rto_ms),
+                        now + Duration::from_millis(1_000).min(Duration::from_millis(new_rto_ms)),
                     );
+                } else if !packets_to_send.is_empty() {
+                    let tlp_delay = {
+                        let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.congestion.ca_state == CaState::Open && guard.sacks == 0 {
+                            let delay = if guard.srtt == 0 {
+                                Duration::from_millis(1_000)
+                            } else {
+                                let extra = u64::from((guard.inflight() == 1) as u8) * 2;
+                                Duration::from_millis(u64::from(guard.srtt) * 2 + extra)
+                            };
+                            Some(delay.min(
+                                next_rto_deadline
+                                    .saturating_duration_since(TokioInstant::now()),
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(delay) = tlp_delay {
+                        recovery_timer = RecoveryTimer::Tlp;
+                        rto_sleep.as_mut().reset(TokioInstant::now() + delay);
+                    }
                 }
 
                 let (has_more, zero_window) = {
@@ -2646,6 +2850,47 @@ async fn process_incoming(
             }
 
             _ = &mut rto_sleep => {
+                if recovery_timer == RecoveryTimer::RackReo {
+                    let (retransmits, udp, addr, next_reo) = {
+                        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let (lost, next_reo) = guard.detect_losses();
+                        if lost > 0 {
+                            let inflight = guard.inflight();
+                            guard.congestion.on_ack(&[], lost, inflight, Instant::now());
+                        }
+                        let packets = guard.fast_retransmit();
+                        (packets, guard.udp.clone(), guard.remote_addr, next_reo)
+                    };
+                    if let (Some(udp), Some(addr)) = (udp, addr) {
+                        for packet in retransmits {
+                            let _ = udp.send_to(&packet, addr).await;
+                        }
+                    }
+                    if let Some(delay) = next_reo {
+                        recovery_timer = RecoveryTimer::RackReo;
+                        rto_sleep.as_mut().reset(TokioInstant::now() + delay);
+                    } else {
+                        recovery_timer = RecoveryTimer::Rto;
+                        rto_sleep.as_mut().reset(next_rto_deadline.max(TokioInstant::now()));
+                    }
+                    continue;
+                }
+
+                if recovery_timer == RecoveryTimer::Tlp {
+                    let (probe, udp, addr, rto) = {
+                        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let probe = guard.tail_loss_probe();
+                        (probe, guard.udp.clone(), guard.remote_addr, guard.rto)
+                    };
+                    if let (Some(packet), Some(udp), Some(addr)) = (probe, udp, addr) {
+                        let _ = udp.send_to(&packet, addr).await;
+                        next_rto_deadline = TokioInstant::now() + Duration::from_millis(u64::from(rto));
+                    }
+                    recovery_timer = RecoveryTimer::Rto;
+                    rto_sleep.as_mut().reset(next_rto_deadline.max(TokioInstant::now()));
+                    continue;
+                }
+
                 let (retransmits, udp, remote_addr, new_rto, should_close) = {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -2662,6 +2907,8 @@ async fn process_incoming(
                         (Vec::new(), None, None, 0u64, true)
                     } else {
                         guard.congestion.on_rto();
+                        guard.tlp_in_flight = false;
+                        guard.tlp_is_retrans = false;
                         if let Some(max_seq) = guard
                             .outgoing
                             .keys()
@@ -2713,6 +2960,8 @@ async fn process_incoming(
                 rto_sleep.as_mut().reset(
                     TokioInstant::now() + Duration::from_millis(new_rto),
                 );
+                recovery_timer = RecoveryTimer::Rto;
+                next_rto_deadline = TokioInstant::now() + Duration::from_millis(new_rto);
             }
 
             // ── Zero-window heartbeat probe ─────────────────────────
@@ -2963,6 +3212,18 @@ mod mtu_tests {
             rttvar: 0,
             rto: INITIAL_RTO_MS,
             rto_timeouts: 0,
+            rtt_min: u32::MAX,
+            rtt_min_samples: VecDeque::new(),
+            rack_rtt: 0,
+            rack_time_sent: None,
+            rack_next_seq: 0,
+            rack_fack: 0,
+            reordering_seen: false,
+            sacks: 0,
+            tlp_permitted: false,
+            tlp_in_flight: false,
+            tlp_is_retrans: false,
+            tlp_end_seq: 0,
             send_rwnd: DEFAULT_RWND,
             send_wl1: 0,
             send_wl2: 0,
@@ -2992,6 +3253,63 @@ mod mtu_tests {
             firewall_hook: None,
             firewall_socket: None,
         }
+    }
+
+    fn aged_sent_packet(seq: u32, age: Duration) -> SentPacket {
+        SentPacket {
+            packet: build_data_packet(1, seq, 0, b"x"),
+            time_sent: Instant::now() - age,
+            retransmit_count: 0,
+            sacked: false,
+            is_mtu_probe: false,
+            lost: false,
+            rate_info: None,
+        }
+    }
+
+    #[test]
+    fn rack_marks_only_older_transmissions_lost() {
+        let mut inner = make_stream_inner();
+        inner.next_seq = 4;
+        inner
+            .outgoing
+            .insert(1, aged_sent_packet(1, Duration::from_millis(20)));
+        inner
+            .outgoing
+            .insert(2, aged_sent_packet(2, Duration::from_millis(20)));
+        inner
+            .outgoing
+            .insert(3, aged_sent_packet(3, Duration::from_millis(5)));
+
+        inner.on_sack(&[SackRange { start: 3, end: 4 }]);
+        let (lost, timeout) = inner.detect_losses();
+
+        assert_eq!(lost, 2);
+        assert!(timeout.is_none());
+        assert!(inner.outgoing.get(&1).is_some_and(|packet| packet.lost));
+        assert!(inner.outgoing.get(&2).is_some_and(|packet| packet.lost));
+        assert!(inner.outgoing.get(&3).is_some_and(|packet| packet.sacked));
+    }
+
+    #[test]
+    fn tlp_retransmits_newest_outstanding_packet_once() {
+        let mut inner = make_stream_inner();
+        inner.next_seq = 3;
+        inner.tlp_permitted = true;
+        inner
+            .outgoing
+            .insert(1, aged_sent_packet(1, Duration::from_millis(5)));
+        inner
+            .outgoing
+            .insert(2, aged_sent_packet(2, Duration::from_millis(5)));
+
+        let probe = inner.tail_loss_probe().expect("tail-loss probe");
+        let header = Header::decode(&probe).expect("valid UDX packet");
+        assert_eq!(header.seq, 2);
+        assert!(inner.tlp_in_flight);
+        assert!(inner.tlp_is_retrans);
+        assert_eq!(inner.tlp_end_seq, 2);
+        assert!(inner.tail_loss_probe().is_none());
     }
 
     #[test]

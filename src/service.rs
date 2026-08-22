@@ -4946,6 +4946,105 @@ mod tests {
         .await
         .unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires access to the public HyperDHT bootstrap nodes"]
+    async fn two_real_peers_pair_device_with_explicit_approval() {
+        let first_temp = tempfile::tempdir().unwrap();
+        let first_seed = [42u8; 32];
+        let first_key = peeroxide::KeyPair::from_seed(first_seed);
+        let first_peer = first_key.public_key;
+        let first_public = hex::encode(first_peer);
+        let first_swarm = crate::net::start(first_key).await.unwrap();
+        let first = CenteralService::open_with_state_key(
+            first_temp.path().to_path_buf(),
+            Some(derive_state_key(&first_seed)),
+        )
+        .unwrap()
+        .with_network(first_swarm.clone())
+        .with_pairing_seed(Some(first_seed));
+        first.set_local_public_key(first_public.clone()).await.unwrap();
+        tokio::spawn(first.clone().run_peer_events());
+
+        let Response::DeviceInvite(invite) = first
+            .handle(
+                "mgmt",
+                Request::CreateDeviceInvite {
+                    expires_in_ms: 60_000,
+                },
+            )
+            .await
+        else {
+            panic!("failed to create device invite");
+        };
+
+        let second_seed: [u8; 32] = rand::random();
+        let second_key = peeroxide::KeyPair::from_seed(second_seed);
+        let second_public = hex::encode(second_key.public_key);
+        let second_swarm = crate::net::start(second_key).await.unwrap();
+
+        second_swarm.connect_pairing_code(&invite.code).await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if second_swarm.connected_keys().contains(&first_peer) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let req_frame = serde_json::to_vec(&PeerFrame::DevicePairRequest {
+            code: invite.code,
+            device_name: "Test Secondary".into(),
+            platform: "linux".into(),
+        })
+        .unwrap();
+        second_swarm.send(first_peer, req_frame).await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let requests = first.state.lock().await.device_pairing_requests.clone();
+                if requests.iter().any(|r| r.id == second_public) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let res = first
+            .handle(
+                "mgmt",
+                Request::RespondToDevicePairing {
+                    request_id: second_public.clone(),
+                    accept: true,
+                },
+            )
+            .await;
+        assert_eq!(res, Response::Applied);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(crate::net::NetworkEvent::Frame { peer, bytes }) = second_swarm.receive().await {
+                    if peer == first_peer {
+                        if let Ok(PeerFrame::DevicePairApproved { seed, devices }) =
+                            serde_json::from_slice(&bytes)
+                        {
+                            assert_eq!(seed, first_seed.to_vec());
+                            assert!(devices.iter().any(|d| d.id == second_public));
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
 }
 #[test]
 fn account_device_proofs_bind_the_transport_key_to_the_account() {

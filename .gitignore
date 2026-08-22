@@ -4,3 +4,4 @@ Cargo.lock
 /android/local.properties
 /android/app/build/
 /android/app/src/main/jniLibs/
+__pycache__

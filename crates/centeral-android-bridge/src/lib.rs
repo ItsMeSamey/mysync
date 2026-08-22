@@ -299,9 +299,8 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
         let payload = payload.trim();
         let parsed = serde_json::from_str::<serde_json::Value>(payload).ok();
         let (account_key, code) = if let Some(payload) = parsed {
-            if payload.get("type").and_then(|value| value.as_str())
-                != Some("centeral_device_invite")
-            {
+            let invite_type = payload.get("type").and_then(|value| value.as_str());
+            if invite_type.is_some() && invite_type != Some("centeral_device_invite") {
                 return Err("this QR code is not a Centeral device invite".to_string());
             }
             let account_key: [u8; 32] = hex::decode(

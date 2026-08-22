@@ -15,4 +15,10 @@
         <item name="android:windowDisablePreview">true</item>
         <item name="android:colorAccent">@android:color/transparent</item>
     </style>
+    <style name="Theme.Centeral.Scanner" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
 </resources>

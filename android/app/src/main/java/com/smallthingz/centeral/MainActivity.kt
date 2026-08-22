@@ -1,11 +1,14 @@
 package com.smallthingz.centeral
 
 import android.Manifest
+import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -66,8 +69,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
@@ -275,10 +276,11 @@ private fun DeviceScanDialog(
     var invite by remember { mutableStateOf("") }
     var scanned by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
-        val contents = result.contents
+    val context = LocalContext.current
+    val scanner = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val contents = result.data?.getStringExtra(QrScannerActivity.EXTRA_RESULT)
         if (contents.isNullOrBlank()) {
-            if (result.originalIntent != null) error = "That QR code could not be read"
+            result.data?.getStringExtra(QrScannerActivity.EXTRA_ERROR)?.let { error = it }
         } else {
             invite = contents
             scanned = true
@@ -293,13 +295,7 @@ private fun DeviceScanDialog(
             Column {
                 Button(
                     onClick = {
-                        scanner.launch(
-                            ScanOptions()
-                                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                                .setPrompt("Scan the Centeral pairing QR")
-                                .setBeepEnabled(false)
-                                .setOrientationLocked(false),
-                        )
+                        scanner.launch(Intent(context, QrScannerActivity::class.java))
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(if (scanned) "QR code scanned" else "Scan QR code") }
@@ -482,6 +478,7 @@ private fun DashboardScreen(
                                             put("account_public_key", invite.getString("account_public_key"))
                                             put("code", invite.getString("code"))
                                             put("expires_at", invite.getLong("expires_at"))
+                                            put("endpoints", invite.optJSONArray("endpoints") ?: org.json.JSONArray())
                                         }.toString()
                                     }
                                 }.onSuccess { invitePayload = it }

@@ -14,6 +14,7 @@ class DebugCommandActivity : Activity() {
         runCatching { CenteralBackgroundService.start(this) }
         Thread {
             val result = runCatching {
+                RustBridge.nativeBootstrap(filesDir.absolutePath)
                 when (val command = intent.getStringExtra("command") ?: "snapshot") {
                     "bootstrap" -> RustBridge.nativeBootstrap(filesDir.absolutePath)
                     "create-account" -> RustBridge.nativeCreateAccount()

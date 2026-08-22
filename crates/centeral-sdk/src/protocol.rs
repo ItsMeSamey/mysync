@@ -112,6 +112,10 @@ pub struct DeviceInvite {
     pub account_public_key: String,
     pub code: String,
     pub expires_at: u64,
+    /// Direct endpoint hints tried before public DHT discovery. These are
+    /// short-lived rendezvous hints, not stable account addresses.
+    #[serde(default)]
+    pub endpoints: Vec<String>,
 }
 
 /// A device waiting for explicit approval from an existing account device.

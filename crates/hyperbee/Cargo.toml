@@ -26,7 +26,8 @@ required-features = ["ffi"]
 
 # TODO rm "ffi" from default when we split project into workspaces. So we can avoid using uniffi unless it is needed
 [features]
-default = ["ffi"]
+default = ["ffi", "corestore"]
+corestore = ["hypercore/corestore"]
 clib = ["tokio/rt-multi-thread", "dep:libc"]
 ffi = ["clib", "dep:uniffi"]
 debug = []
@@ -48,7 +49,7 @@ uniffi = { version = "0.26.1", features = ["cli", "tokio"], optional = true }
 path = "../hypercore"
 version = "0.16.0"
 default-features = false
-features = ["sparse", "tokio", "replication", "shared-core", "corestore"]
+features = ["sparse", "tokio", "replication", "shared-core"]
 
 [dependencies.peeroxide]
 path = "../peeroxide/peeroxide"

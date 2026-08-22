@@ -298,7 +298,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
     let result = rust_string(&mut env, &payload).and_then(|payload| {
         let payload = payload.trim();
         let parsed = serde_json::from_str::<serde_json::Value>(payload).ok();
-        let (account_key, code) = if let Some(payload) = parsed {
+        let (account_key, code, endpoints) = if let Some(payload) = parsed {
             let invite_type = payload.get("type").and_then(|value| value.as_str());
             if invite_type.is_some() && invite_type != Some("centeral_device_invite") {
                 return Err("this QR code is not a Centeral device invite".to_string());
@@ -317,7 +317,14 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                 .and_then(|value| value.as_str())
                 .ok_or_else(|| "invite is missing its code".to_string())?
                 .to_string();
-            (Some(account_key), code)
+            let endpoints = payload
+                .get("endpoints")
+                .and_then(|value| value.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect();
+            (Some(account_key), code, endpoints)
         } else {
             let code = payload
                 .strip_prefix("centeral://device/")
@@ -327,7 +334,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
             if !code.starts_with("CNT-") {
                 return Err("enter a Centeral pairing code or scan its QR code".to_string());
             }
-            (None, code)
+            (None, code, Vec::new())
         };
         let device_name = rust_string(&mut env, &device_name)?;
         let platform = rust_string(&mut env, &platform)?;
@@ -338,17 +345,26 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
             let swarm = mobile.runtime.block_on(centeral::net::start(temporary))?;
             let (seed, devices) = mobile.runtime.block_on(async {
                 tokio::time::timeout(std::time::Duration::from_secs(10 * 60), async {
+                    // Pair on the single-use invite rendezvous, not the account
+                    // topic. Existing devices normally use device-specific
+                    // transport keys, so their encrypted peer key is not the
+                    // account public key carried in a QR payload.
+                    swarm.connect_pairing_code(&code).await?;
                     if let Some(account_key) = account_key {
-                        swarm.connect_account(account_key).await?;
-                    } else {
-                        swarm.connect_pairing_code(&code).await?;
+                        // The first account device uses the account identity as
+                        // its transport identity. Explicit peer lookup is a
+                        // useful second route when both devices sit behind the
+                        // same NAT and topic hole-punching cannot hairpin.
+                        if endpoints.is_empty() {
+                            let _ = swarm.connect_peer(account_key).await;
+                        } else {
+                            let _ = swarm.connect_peer_at(account_key, &endpoints).await;
+                        }
                     }
                     let mut pairing_peer = None;
                     loop {
                         match swarm.receive().await {
-                            Some(centeral::net::NetworkEvent::Connected { peer })
-                                if account_key.is_none_or(|expected| peer == expected) =>
-                            {
+                            Some(centeral::net::NetworkEvent::Connected { peer }) => {
                                 pairing_peer = Some(peer);
                                 let request = PairFrame::DevicePairRequest {
                                     code: code.clone(),
@@ -365,9 +381,17 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                                 if let Ok(PairFrame::DevicePairApproved { seed, devices }) =
                                     serde_json::from_slice(&bytes)
                                 {
-                                    let seed = seed.try_into().map_err(|_| {
+                                    let seed: [u8; 32] = seed.try_into().map_err(|_| {
                                         "received account seed is invalid".to_string()
                                     })?;
+                                    if let Some(expected) = account_key
+                                        && peeroxide::KeyPair::from_seed(seed).public_key != expected
+                                    {
+                                        return Err(
+                                            "paired device returned the wrong account identity"
+                                                .to_string(),
+                                        );
+                                    }
                                     return Ok((seed, devices));
                                 }
                                 if let Ok(PairFrame::DevicePairDenied { reason }) =

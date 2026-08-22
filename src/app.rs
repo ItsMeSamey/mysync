@@ -718,6 +718,7 @@ async fn create_device_invite() -> Result<String, String> {
         "account_public_key": invite.account_public_key,
         "code": invite.code,
         "expires_at": invite.expires_at,
+        "endpoints": invite.endpoints,
     }))
     .map_err(|error| error.to_string())
 }

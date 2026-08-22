@@ -14,8 +14,8 @@ class CenteralBackgroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         RustBridge.initialize(this)
-        RustBridge.nativeBootstrap(filesDir.absolutePath)
         startForeground(NOTIFICATION_ID, providerNotification())
+        Thread({ RustBridge.nativeBootstrap(filesDir.absolutePath) }, "centeral-bootstrap").start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY

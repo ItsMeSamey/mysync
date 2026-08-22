@@ -2450,10 +2450,11 @@ impl Handler for CenteralService {
                 state
                     .device_invites
                     .retain(|invite| invite.expires_at > now);
-                let invite = DeviceInvite {
+                let mut invite = DeviceInvite {
                     account_public_key: state.local_public_key.clone(),
                     code: format_device_invite_code(),
                     expires_at: now + expires_in_ms.min(MAX_DEVICE_INVITE_LIFETIME_MS),
+                    endpoints: Vec::new(),
                 };
                 state.device_invites.push(StoredDeviceInvite {
                     code_hash: hash_device_invite(&invite.code),
@@ -2467,6 +2468,9 @@ impl Handler for CenteralService {
                     && let Err(error) = network.announce_pairing_code(&invite.code).await
                 {
                     return rejected("network", &error);
+                }
+                if let Some(network) = &self.network {
+                    invite.endpoints = network.local_endpoints().await;
                 }
                 Response::DeviceInvite(invite)
             }

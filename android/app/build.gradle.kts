@@ -55,7 +55,14 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
+    val cameraXVersion = "1.4.2"
+    implementation("androidx.camera:camera-core:$cameraXVersion")
+    implementation("androidx.camera:camera-camera2:$cameraXVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
+    implementation("androidx.camera:camera-view:$cameraXVersion")
     implementation("com.google.zxing:core:3.5.4")
-    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    // Keep the scanner stack aligned with Binary Eye: CameraX frames decoded by
+    // the current FOSS ZXing-C++ wrapper, including flexible page-size support.
+    implementation("com.github.markusfisch:zxing-cpp:v3.1.0.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

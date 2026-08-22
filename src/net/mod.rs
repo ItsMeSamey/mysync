@@ -85,6 +85,58 @@ impl Swarm {
             .map_err(|error| format!("connect pairing code: {error}"))
     }
 
+    /// Also try the peer's explicit transport identity. Device-invite QR codes
+    /// currently carry the account key, which is the transport key for the
+    /// account's first device; code rendezvous remains active as the fallback
+    /// for linked devices with independent transport keys.
+    pub async fn connect_peer(&self, public_key: [u8; 32]) -> Result<(), String> {
+        self.handle
+            .join_peer(public_key)
+            .await
+            .map_err(|error| format!("connect peer: {error}"))
+    }
+
+    pub async fn connect_peer_at(
+        &self,
+        public_key: [u8; 32],
+        endpoints: &[String],
+    ) -> Result<(), String> {
+        let addresses = endpoints
+            .iter()
+            .filter_map(|endpoint| endpoint.parse::<std::net::SocketAddr>().ok())
+            .map(|address| peeroxide::Ipv4Peer {
+                host: address.ip().to_string(),
+                port: address.port(),
+            })
+            .collect::<Vec<_>>();
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        self.handle
+            .join_peer_at(public_key, addresses)
+            .await
+            .map_err(|error| format!("connect peer at invite endpoint: {error}"))
+    }
+
+    pub async fn local_endpoints(&self) -> Vec<String> {
+        let Ok(port) = self.handle.dht().local_port().await else {
+            return Vec::new();
+        };
+        self.handle
+            .dht()
+            .server_noise_addresses4(port, true)
+            .await
+            .into_iter()
+            .filter_map(|address| {
+                address
+                    .host
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .map(|host| std::net::SocketAddr::new(host, address.port).to_string())
+            })
+            .collect()
+    }
+
     pub async fn send(&self, peer: [u8; 32], bytes: Vec<u8>) -> Result<(), String> {
         let sender = self
             .connections

@@ -852,6 +852,26 @@ impl SwarmHandle {
         reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
     }
 
+    /// Explicitly connect to a peer while trying known network addresses
+    /// before public DHT lookup. This is useful for same-LAN and invite-based
+    /// rendezvous where NAT hairpinning is unavailable.
+    pub async fn join_peer_at(
+        &self,
+        public_key: [u8; 32],
+        addresses: Vec<peeroxide_dht::messages::Ipv4Peer>,
+    ) -> Result<(), SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::JoinPeerAt {
+                public_key,
+                addresses,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)?
+    }
+
     /// Stop reconnecting to a peer previously added with [`SwarmHandle::join_peer`].
     pub async fn leave_peer(&self, public_key: [u8; 32]) -> Result<(), SwarmError> {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -979,6 +999,11 @@ enum SwarmCommand {
     },
     JoinPeer {
         public_key: [u8; 32],
+        reply_tx: oneshot::Sender<Result<(), SwarmError>>,
+    },
+    JoinPeerAt {
+        public_key: [u8; 32],
+        addresses: Vec<peeroxide_dht::messages::Ipv4Peer>,
         reply_tx: oneshot::Sender<Result<(), SwarmError>>,
     },
     LeavePeer {
@@ -1418,7 +1443,16 @@ impl SwarmActor {
                 public_key,
                 reply_tx,
             } => {
-                let result = self.do_join_peer(public_key, connect_result_tx);
+                let result = self.do_join_peer(public_key, Vec::new(), connect_result_tx);
+                let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::JoinPeerAt {
+                public_key,
+                addresses,
+                reply_tx,
+            } => {
+                let result = self.do_join_peer(public_key, addresses, connect_result_tx);
                 let _ = reply_tx.send(result);
                 false
             }
@@ -2013,6 +2047,7 @@ impl SwarmActor {
     fn do_join_peer(
         &mut self,
         public_key: [u8; 32],
+        addresses: Vec<peeroxide_dht::messages::Ipv4Peer>,
         connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
     ) -> Result<(), SwarmError> {
         if public_key == self.key_pair.public_key {
@@ -2021,7 +2056,10 @@ impl SwarmActor {
         let info = self
             .peers
             .entry(public_key)
-            .or_insert_with(|| PeerInfo::new(public_key, Vec::new()));
+            .or_insert_with(|| PeerInfo::new(public_key, addresses.clone()));
+        if !addresses.is_empty() {
+            info.relay_addresses = addresses;
+        }
         info.explicit = true;
         info.reconnecting = true;
         if !self.connections.has(&public_key) && !info.connecting && !info.is_waiting() {

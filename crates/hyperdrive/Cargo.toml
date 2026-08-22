@@ -7,13 +7,15 @@ license = "Apache-2.0"
 repository = "https://github.com/SmallThingz/hyperdrive"
 
 [features]
+default = ["corestore"]
+corestore = ["hypercore/corestore"]
 js_interop_tests = []
 
 [dependencies]
 blake2 = "0.10"
 futures-lite = "2"
 hyperbee = { path = "../hyperbee", default-features = false }
-hypercore = { path = "../hypercore", default-features = false, features = ["tokio", "sparse", "replication", "shared-core", "corestore"] }
+hypercore = { path = "../hypercore", default-features = false, features = ["tokio", "sparse", "replication", "shared-core"] }
 peeroxide = { path = "../peeroxide/peeroxide" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

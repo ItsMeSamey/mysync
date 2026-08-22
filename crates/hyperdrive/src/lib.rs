@@ -21,7 +21,9 @@ use hyperbee::traverse::TraverseConfig;
 use hyperbee::{Hyperbee, Metadata};
 use hypercore::replication::protomux::Frame;
 use hypercore::replication::{ReadOptions, SharedCore};
-use hypercore::{CorestoreHandle, Hypercore, HypercoreBuilder, Manifest, Storage};
+use hypercore::{Hypercore, HypercoreBuilder, Manifest, Storage};
+#[cfg(feature = "corestore")]
+use hypercore::CorestoreHandle;
 use peeroxide::SwarmConnection;
 use std::path::{Path, PathBuf};
 
@@ -125,6 +127,7 @@ impl Hyperdrive {
     /// The Corestore must not be open concurrently in another process. Both
     /// cores are resolved from their Hypercore discovery keys and use the same
     /// RocksDB schema as `corestore@7` / `hypercore-storage@3`.
+    #[cfg(feature = "corestore")]
     pub async fn open_corestore(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         let base = path.as_ref().to_path_buf();
         let store = CorestoreHandle::open(&base)?;

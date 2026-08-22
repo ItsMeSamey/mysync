@@ -23,6 +23,10 @@ impl BlockStore {
         StoreInfo::new_content(Store::Data, offset, value)
     }
 
+    pub(crate) fn put_owned(&self, value: Vec<u8>, offset: u64) -> StoreInfo {
+        StoreInfo::new_content_owned(Store::Data, offset, value.into_boxed_slice())
+    }
+
     pub(crate) fn read(
         &self,
         byte_range: &NodeByteRange,

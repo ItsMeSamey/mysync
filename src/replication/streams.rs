@@ -1,21 +1,21 @@
 //! Rust-native streaming and range-download primitives matching Hypercore 11 semantics.
 
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex as StdMutex,
+    atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(test)]
+use futures::TryStreamExt;
 use futures::{
-    StreamExt, TryStreamExt,
+    FutureExt, StreamExt,
     stream::{self, BoxStream},
 };
 
 use crate::{AppendOutcome, HypercoreError};
 
-use super::{ReadOptions, SharedCore};
+use super::replicator::RangeRef;
+use super::{ReadOptions, RequestContext, SharedCore, UpdateOptions};
 
 /// Options for [`SharedCore::create_read_stream`].
 #[derive(Debug, Clone)]
@@ -36,7 +36,14 @@ pub struct ReadStreamOptions {
 
 impl Default for ReadStreamOptions {
     fn default() -> Self {
-        Self { start: 0, end: None, live: false, snapshot: true, wait: None, timeout_ms: None }
+        Self {
+            start: 0,
+            end: None,
+            live: false,
+            snapshot: true,
+            wait: None,
+            timeout_ms: None,
+        }
     }
 }
 
@@ -47,12 +54,18 @@ pub struct ByteStreamOptions {
     pub byte_offset: u64,
     /// Number of logical bytes to emit. `None` means from `byte_offset` to the current head.
     pub byte_length: Option<u64>,
-    /// Maximum number of blocks fetched ahead as one bounded parallel batch.
+    /// Hypercore JS-compatible prefetch hint. Block delivery never waits on lookahead.
     pub prefetch: usize,
 }
 
 impl Default for ByteStreamOptions {
-    fn default() -> Self { Self { byte_offset: 0, byte_length: None, prefetch: 32 } }
+    fn default() -> Self {
+        Self {
+            byte_offset: 0,
+            byte_length: None,
+            prefetch: 32,
+        }
+    }
 }
 
 /// Options for a cancellable range download.
@@ -62,12 +75,15 @@ pub struct DownloadOptions {
     pub start: u64,
     /// Exclusive end of a contiguous range.
     pub end: Option<u64>,
-    /// Range length. Used only when `end` is absent.
+    /// Range length. When present, this takes precedence over `end`, matching Hypercore JS.
     pub length: Option<u64>,
     /// Explicit block list. When present, contiguous range fields are ignored.
     pub blocks: Option<Vec<u64>>,
     /// Fetch strictly in ascending request order rather than with bounded concurrency.
     pub linear: bool,
+    /// Optional active-request context. `None` attaches the range to this
+    /// session's default request group, matching Hypercore JS.
+    pub context: Option<RequestContext>,
 }
 
 /// Writable Hypercore stream facade.
@@ -81,22 +97,31 @@ impl WriteStream {
     /// Append one block.
     pub async fn write(&self, block: impl AsRef<[u8]>) -> Result<AppendOutcome, HypercoreError> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(HypercoreError::SessionClosed { context: "Hypercore write stream is closed".into() });
+            return Err(HypercoreError::SessionClosed {
+                context: "Hypercore write stream is closed".into(),
+            });
         }
         self.core.append(block.as_ref()).await
     }
 
     /// Append one batch with a single tree/signature update.
-    pub async fn write_batch<A: AsRef<[u8]>, B: AsRef<[A]>>(&self, batch: B) -> Result<AppendOutcome, HypercoreError> {
+    pub async fn write_batch<A: AsRef<[u8]>, B: AsRef<[A]>>(
+        &self,
+        batch: B,
+    ) -> Result<AppendOutcome, HypercoreError> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(HypercoreError::SessionClosed { context: "Hypercore write stream is closed".into() });
+            return Err(HypercoreError::SessionClosed {
+                context: "Hypercore write stream is closed".into(),
+            });
         }
         self.core.append_batch(batch).await
     }
 
     /// Flush pending state and close only this stream, not the Hypercore session.
     pub async fn close(&self) -> Result<(), HypercoreError> {
-        if self.closed.swap(true, Ordering::AcqRel) { return Ok(()); }
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         self.core.flush().await
     }
 }
@@ -107,71 +132,236 @@ pub struct Download {
     core: SharedCore,
     options: DownloadOptions,
     cancelled: Arc<AtomicBool>,
+    settled: Arc<StdMutex<Option<bool>>>,
+    cancel_tx: async_broadcast::Sender<()>,
+    cancel_rx: async_broadcast::InactiveReceiver<()>,
+    range: Arc<StdMutex<Option<RangeRef>>>,
 }
 
 impl Download {
     /// Wait until all requested blocks are locally available.
-    pub async fn done(&self) -> Result<(), HypercoreError> {
-        let indexes = self.indexes().await?;
-        if self.options.linear {
-            for index in indexes {
-                self.check_cancelled()?;
-                self.fetch(index).await?;
-            }
-            return Ok(());
+    pub async fn done(&self) -> Result<bool, HypercoreError> {
+        if let Some(settled) = *self
+            .settled
+            .lock()
+            .expect("download settlement lock poisoned")
+        {
+            return Ok(settled);
         }
+        if self.cancelled.load(Ordering::Acquire) {
+            *self
+                .settled
+                .lock()
+                .expect("download settlement lock poisoned") = Some(false);
+            return Ok(false);
+        }
+        if let Err(error) = self.ensure_range_registered().await {
+            if matches!(error, HypercoreError::RequestCancelled) {
+                *self
+                    .settled
+                    .lock()
+                    .expect("download settlement lock poisoned") = Some(false);
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        let result = self.done_inner().await;
+        self.range
+            .lock()
+            .expect("download range lock poisoned")
+            .take();
+        match result {
+            Ok(()) => {
+                *self
+                    .settled
+                    .lock()
+                    .expect("download settlement lock poisoned") = Some(true);
+                Ok(true)
+            }
+            Err(HypercoreError::RequestCancelled) => {
+                *self
+                    .settled
+                    .lock()
+                    .expect("download settlement lock poisoned") = Some(false);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
 
-        let core = self.core.clone();
-        let cancelled = self.cancelled.clone();
-        stream::iter(indexes)
-            .map(move |index| {
-                let core = core.clone();
-                let cancelled = cancelled.clone();
-                async move {
-                    if cancelled.load(Ordering::Acquire) { return Err(HypercoreError::RequestCancelled); }
-                    match core.get_with_options(index, ReadOptions { wait: Some(true), timeout_ms: None }).await? {
-                        Some(_) => Ok(()),
-                        None => Err(HypercoreError::InvalidOperation { context: format!("Downloaded block {index} is unavailable") }),
+    async fn done_inner(&self) -> Result<(), HypercoreError> {
+        if let Some(blocks) = self.options.blocks.as_ref() {
+            return self.wait_for_blocks(blocks).await;
+        }
+        // JS represents an open-ended download as a live range, not as a
+        // finite range ending at Number.MAX_SAFE_INTEGER. Keep only the
+        // authenticated head in flight and wait for later head growth or
+        // cancellation. This bounds memory/work independently of u64::MAX.
+        if self.options.length.is_none() && self.options.end.is_none() {
+            let mut cursor = self.options.start;
+            loop {
+                self.check_cancelled()?;
+                let head = self.core.length().await?;
+                if cursor < head {
+                    if self.core.has_range(cursor, head).await? {
+                        cursor = head;
+                        continue;
                     }
                 }
-            })
-            .buffer_unordered(32)
-            .try_for_each(|()| async { Ok(()) })
-            .await
+
+                let mut cancel = self.cancel_rx.activate_cloned();
+                self.check_cancelled()?;
+                let cancelled = cancel.recv().fuse();
+                let tick = futures_timer::Delay::new(std::time::Duration::from_millis(25)).fuse();
+                futures::pin_mut!(cancelled, tick);
+                futures::select! {
+                    _ = cancelled => return Err(HypercoreError::RequestCancelled),
+                    _ = tick => self.core.reschedule_replication().await?,
+                }
+            }
+        }
+        let end = self.range_end()?;
+        self.wait_for_range(self.options.start, end).await
+    }
+
+    async fn ensure_range_registered(&self) -> Result<(), HypercoreError> {
+        if self
+            .range
+            .lock()
+            .expect("download range lock poisoned")
+            .is_some()
+        {
+            return Ok(());
+        }
+        let (start, end) = match self.options.blocks.as_ref() {
+            // JS addRange resets the frame to the block-array indexes when a
+            // blocks list is supplied, ignoring start/end/length entirely.
+            Some(blocks) => (0, Some(blocks.len() as u64)),
+            None => (
+                self.options.start,
+                match (self.options.length, self.options.end) {
+                    (Some(length), _) => {
+                        Some(self.options.start.checked_add(length).ok_or_else(|| {
+                            HypercoreError::BadArgument {
+                                context: "Download range overflows u64".into(),
+                            }
+                        })?)
+                    }
+                    (None, end) => end,
+                },
+            ),
+        };
+        let range = self
+            .core
+            .register_download_range(
+                start,
+                end,
+                self.options.linear,
+                self.options.blocks.clone(),
+                self.options.context.as_ref(),
+            )
+            .await?;
+        let mut slot = self.range.lock().expect("download range lock poisoned");
+        if slot.is_none() {
+            *slot = Some(range);
+        }
+        Ok(())
+    }
+
+    async fn wait_for_range(&self, start: u64, end: u64) -> Result<(), HypercoreError> {
+        if start >= end {
+            return Ok(());
+        }
+        loop {
+            self.check_cancelled()?;
+            if self.core.has_range(start, end).await? {
+                return Ok(());
+            }
+            let mut cancel = self.cancel_rx.activate_cloned();
+            self.check_cancelled()?;
+            let cancelled = cancel.recv().fuse();
+            let tick = futures_timer::Delay::new(std::time::Duration::from_millis(25)).fuse();
+            futures::pin_mut!(cancelled, tick);
+            futures::select! {
+                _ = cancelled => return Err(HypercoreError::RequestCancelled),
+                _ = tick => self.core.reschedule_replication().await?,
+            }
+        }
+    }
+
+    async fn wait_for_blocks(&self, blocks: &[u64]) -> Result<(), HypercoreError> {
+        loop {
+            self.check_cancelled()?;
+            let mut complete = true;
+            for &index in blocks {
+                if !self.core.has(index).await? {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                return Ok(());
+            }
+
+            let mut cancel = self.cancel_rx.activate_cloned();
+            self.check_cancelled()?;
+            let cancelled = cancel.recv().fuse();
+            let tick = futures_timer::Delay::new(std::time::Duration::from_millis(25)).fuse();
+            futures::pin_mut!(cancelled, tick);
+            futures::select! {
+                _ = cancelled => return Err(HypercoreError::RequestCancelled),
+                _ = tick => self.core.reschedule_replication().await?,
+            }
+        }
     }
 
     /// Deprecated JS `downloaded()` equivalent.
-    pub async fn downloaded(&self) -> Result<(), HypercoreError> { self.done().await }
+    pub async fn downloaded(&self) -> Result<bool, HypercoreError> {
+        self.done().await
+    }
 
-    /// Cancel this range. In-flight read futures observe cancellation as they complete; no new
-    /// range requests are started after cancellation.
-    pub fn destroy(&self) { self.cancelled.store(true, Ordering::Release); }
+    /// Cancel this range and wake any in-flight reads.
+    pub fn destroy(&self) {
+        if self
+            .settled
+            .lock()
+            .expect("download settlement lock poisoned")
+            .is_some()
+        {
+            return;
+        }
+        self.cancelled.store(true, Ordering::Release);
+        self.range
+            .lock()
+            .expect("download range lock poisoned")
+            .take();
+        let _ = self.cancel_tx.try_broadcast(());
+    }
 
     /// Alias for [`Download::destroy`].
-    pub fn cancel(&self) { self.destroy(); }
+    pub fn cancel(&self) {
+        self.destroy();
+    }
 
-    async fn indexes(&self) -> Result<Vec<u64>, HypercoreError> {
-        if let Some(blocks) = self.options.blocks.as_ref() { return Ok(blocks.clone()); }
-        let end = match (self.options.end, self.options.length) {
-            (Some(end), _) => end,
-            (None, Some(length)) => self.options.start.checked_add(length).ok_or_else(|| HypercoreError::BadArgument {
-                context: "Download range overflows u64".into(),
+    fn range_end(&self) -> Result<u64, HypercoreError> {
+        let end = match (self.options.length, self.options.end) {
+            (Some(length), _) => self.options.start.checked_add(length).ok_or_else(|| {
+                HypercoreError::BadArgument {
+                    context: "Download range overflows u64".into(),
+                }
             })?,
-            (None, None) => self.core.length().await?,
+            (None, Some(end)) => end,
+            // Open-ended ranges are handled by `done()` as live ranges.
+            (None, None) => self.options.start,
         };
-        if end <= self.options.start { return Ok(Vec::new()); }
-        Ok((self.options.start..end).collect())
+        Ok(end.max(self.options.start))
     }
 
     fn check_cancelled(&self) -> Result<(), HypercoreError> {
-        if self.cancelled.load(Ordering::Acquire) { Err(HypercoreError::RequestCancelled) } else { Ok(()) }
-    }
-
-    async fn fetch(&self, index: u64) -> Result<(), HypercoreError> {
-        self.check_cancelled()?;
-        match self.core.get_with_options(index, ReadOptions { wait: Some(true), timeout_ms: None }).await? {
-            Some(_) => Ok(()),
-            None => Err(HypercoreError::InvalidOperation { context: format!("Downloaded block {index} is unavailable") }),
+        if self.cancelled.load(Ordering::Acquire) {
+            Err(HypercoreError::RequestCancelled)
+        } else {
+            Ok(())
         }
     }
 }
@@ -183,7 +373,7 @@ struct ByteState {
     first_offset: u64,
     remaining: u64,
     prefetch: usize,
-    queue: VecDeque<Vec<u8>>,
+    range: Option<RangeRef>,
 }
 
 impl SharedCore {
@@ -192,7 +382,11 @@ impl SharedCore {
         &self,
         options: ReadStreamOptions,
     ) -> Result<BoxStream<'static, Result<Vec<u8>, HypercoreError>>, HypercoreError> {
-        self.info().await?;
+        if options.end.is_none() {
+            self.update(UpdateOptions::default()).await?;
+        } else {
+            self.info().await?;
+        }
         let live = options.end.is_none() && options.live;
         let fixed_end = if let Some(end) = options.end {
             Some(end)
@@ -201,23 +395,37 @@ impl SharedCore {
         } else {
             None
         };
-        let read = ReadOptions { wait: options.wait, timeout_ms: options.timeout_ms };
+        let read = ReadOptions {
+            wait: options.wait,
+            timeout_ms: options.timeout_ms,
+            ..ReadOptions::default()
+        };
         let state = (self.clone(), options.start, fixed_end, live, read);
-        Ok(stream::try_unfold(state, |(core, index, fixed_end, live, read)| async move {
-            let end = match fixed_end {
-                Some(end) => end,
-                None if live => u64::MAX,
-                None => core.length().await?,
-            };
-            if index >= end { return Ok(None); }
-            let Some(block) = core.get_with_options(index, read).await? else { return Ok(None) };
-            Ok(Some((block, (core, index + 1, fixed_end, live, read))))
-        }).boxed())
+        Ok(
+            stream::try_unfold(state, |(core, index, fixed_end, live, read)| async move {
+                let end = match fixed_end {
+                    Some(end) => end,
+                    None if live => u64::MAX,
+                    None => core.length().await?,
+                };
+                if index >= end {
+                    return Ok(None);
+                }
+                let Some(block) = core.get_with_options(index, read.clone()).await? else {
+                    return Ok(None);
+                };
+                Ok(Some((block, (core, index + 1, fixed_end, live, read))))
+            })
+            .boxed(),
+        )
     }
 
     /// Create a writable stream facade over this session.
     pub fn create_write_stream(&self) -> WriteStream {
-        WriteStream { core: self.clone(), closed: Arc::new(AtomicBool::new(false)) }
+        WriteStream {
+            core: self.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Create a logical byte stream. Encryption padding is excluded by `seek`/`get`.
@@ -225,61 +433,124 @@ impl SharedCore {
         &self,
         options: ByteStreamOptions,
     ) -> Result<BoxStream<'static, Result<Vec<u8>, HypercoreError>>, HypercoreError> {
+        if options.byte_length.is_none() {
+            self.update(UpdateOptions::default()).await?;
+        }
         let remaining = match options.byte_length {
             Some(length) => length,
-            None => self.byte_length().await?.saturating_sub(options.byte_offset),
+            None => {
+                let logical = self.byte_length().await?;
+                if logical <= 0 {
+                    0
+                } else {
+                    (logical as u64).saturating_sub(options.byte_offset)
+                }
+            }
         };
-        if remaining == 0 { return Ok(stream::empty().boxed()); }
-        let Some((next_index, first_offset)) = self.seek(options.byte_offset).await? else {
+        if remaining == 0 {
             return Ok(stream::empty().boxed());
+        }
+        let Some((next_index, first_offset)) = self.seek(options.byte_offset).await? else {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "Byte-stream offset {} is outside the available byte range",
+                    options.byte_offset
+                ),
+            });
         };
         let state = ByteState {
             core: self.clone(),
             next_index,
             first_offset,
             remaining,
-            prefetch: options.prefetch.max(1),
-            queue: VecDeque::new(),
+            prefetch: options.prefetch,
+            range: None,
         };
         Ok(stream::try_unfold(state, |mut state| async move {
-            if state.remaining == 0 { return Ok(None); }
-            if state.queue.is_empty() {
-                let length = state.core.length().await?;
-                if state.next_index >= length { return Ok(None); }
-                let count = state.prefetch.min((length - state.next_index) as usize);
-                let core = state.core.clone();
-                let start = state.next_index;
-                let fetched = stream::iter(0..count)
-                    .map(move |offset| {
-                        let core = core.clone();
-                        async move { core.get(start + offset as u64).await }
-                    })
-                    .buffered(count)
-                    .try_collect::<Vec<_>>()
-                    .await?;
-                for block in fetched {
-                    let Some(block) = block else { break };
-                    state.queue.push_back(block);
-                }
+            if state.remaining == 0 {
+                return Ok(None);
             }
-            let Some(mut block) = state.queue.pop_front() else { return Ok(None) };
-            state.next_index += 1;
+
+            // Match ByteStream._readp/_predownload in Hypercore JS. The previous
+            // lookahead is destroyed before a new linear range for the next N blocks
+            // is attached. The range is scheduler-owned and background-only: the
+            // current block read below never waits for lookahead completion.
+            state.range.take();
+            if state.prefetch != 0 {
+                let start =
+                    state
+                        .next_index
+                        .checked_add(1)
+                        .ok_or_else(|| HypercoreError::BadArgument {
+                            context: "Byte-stream prefetch start overflows u64".into(),
+                        })?;
+                let count =
+                    u64::try_from(state.prefetch).map_err(|_| HypercoreError::BadArgument {
+                        context: "Byte-stream prefetch does not fit u64".into(),
+                    })?;
+                let end = start
+                    .checked_add(count)
+                    .ok_or_else(|| HypercoreError::BadArgument {
+                        context: "Byte-stream prefetch end overflows u64".into(),
+                    })?;
+                state.range = Some(
+                    state
+                        .core
+                        .register_download_range(start, Some(end), true, None, None)
+                        .await?,
+                );
+            }
+            let Some(mut block) = state.core.get(state.next_index).await? else {
+                return Err(HypercoreError::InvalidOperation {
+                    context: format!("Byte-stream block {} is unavailable", state.next_index),
+                });
+            };
+            state.next_index =
+                state
+                    .next_index
+                    .checked_add(1)
+                    .ok_or_else(|| HypercoreError::BadArgument {
+                        context: "Byte-stream block index overflow".into(),
+                    })?;
             if state.first_offset != 0 {
-                let offset = usize::try_from(state.first_offset).map_err(|_| HypercoreError::InvalidOperation {
-                    context: "Byte-stream offset does not fit usize".into(),
+                let offset = usize::try_from(state.first_offset).map_err(|_| {
+                    HypercoreError::InvalidOperation {
+                        context: "Byte-stream offset does not fit usize".into(),
+                    }
                 })?;
-                if offset >= block.len() { block.clear(); } else { block.drain(..offset); }
+                if offset >= block.len() {
+                    block.clear();
+                } else {
+                    block.drain(..offset);
+                }
                 state.first_offset = 0;
             }
-            if block.len() as u64 > state.remaining { block.truncate(state.remaining as usize); }
+            if block.len() as u64 > state.remaining {
+                block.truncate(state.remaining as usize);
+            }
             state.remaining = state.remaining.saturating_sub(block.len() as u64);
             Ok(Some((block, state)))
-        }).boxed())
+        })
+        .boxed())
     }
 
     /// Create a cancellable range download.
     pub fn download(&self, options: DownloadOptions) -> Download {
-        Download { core: self.clone(), options, cancelled: Arc::new(AtomicBool::new(false)) }
+        let (cancel_tx, cancel_rx) = async_broadcast::broadcast(1);
+        Download {
+            core: self.clone(),
+            options,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            settled: Arc::new(StdMutex::new(None)),
+            cancel_tx,
+            cancel_rx: cancel_rx.deactivate(),
+            range: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    /// Deprecated Hypercore JS `undownload(range)` compatibility helper.
+    pub fn undownload(&self, download: &Download) {
+        download.destroy();
     }
 }
 
@@ -289,26 +560,154 @@ mod tests {
     use crate::{HypercoreBuilder, Storage};
 
     async fn core() -> SharedCore {
-        let mut core = HypercoreBuilder::new(Storage::new_memory().await.unwrap()).build().await.unwrap();
-        core.append_batch([b"abc".as_slice(), b"", b"defg", b"hi"]).await.unwrap();
+        let mut core = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .build()
+            .await
+            .unwrap();
+        core.append_batch([b"abc".as_slice(), b"", b"defg", b"hi"])
+            .await
+            .unwrap();
         SharedCore::from(core)
     }
 
     #[async_std::test]
     async fn read_stream_snapshots_length() {
         let core = core().await;
-        let stream = core.create_read_stream(ReadStreamOptions::default()).await.unwrap();
+        let stream = core
+            .create_read_stream(ReadStreamOptions::default())
+            .await
+            .unwrap();
         core.append(b"later").await.unwrap();
         let blocks: Vec<Vec<u8>> = stream.try_collect().await.unwrap();
-        assert_eq!(blocks, [b"abc".to_vec(), Vec::new(), b"defg".to_vec(), b"hi".to_vec()]);
+        assert_eq!(
+            blocks,
+            [
+                b"abc".to_vec(),
+                Vec::new(),
+                b"defg".to_vec(),
+                b"hi".to_vec()
+            ]
+        );
     }
 
     #[async_std::test]
     async fn byte_stream_applies_offset_and_length_across_empty_blocks() {
         let core = core().await;
-        let stream = core.create_byte_stream(ByteStreamOptions { byte_offset: 2, byte_length: Some(6), prefetch: 3 }).await.unwrap();
+        let stream = core
+            .create_byte_stream(ByteStreamOptions {
+                byte_offset: 2,
+                byte_length: Some(6),
+                prefetch: 3,
+            })
+            .await
+            .unwrap();
         let chunks: Vec<Vec<u8>> = stream.try_collect().await.unwrap();
         assert_eq!(chunks.concat(), b"cdefgh");
+    }
+
+    #[async_std::test]
+    async fn byte_stream_does_not_wait_for_missing_lookahead() {
+        let core = core().await;
+        core.clear(1, 4).await.unwrap();
+        let stream = core
+            .create_byte_stream(ByteStreamOptions {
+                byte_offset: 0,
+                byte_length: Some(3),
+                prefetch: 32,
+            })
+            .await
+            .unwrap();
+
+        let chunks = async_std::future::timeout(
+            std::time::Duration::from_millis(250),
+            stream.try_collect::<Vec<Vec<u8>>>(),
+        )
+        .await
+        .expect("missing lookahead blocks must not stall the current block")
+        .unwrap();
+        assert_eq!(chunks.concat(), b"abc");
+    }
+
+    #[async_std::test]
+    async fn explicit_byte_stream_errors_past_current_end_like_js() {
+        let mut inner = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .wait(false)
+            .build()
+            .await
+            .unwrap();
+        inner
+            .append_batch([b"abc".as_slice(), b"de"])
+            .await
+            .unwrap();
+        let core = SharedCore::from(inner);
+
+        let beyond = core
+            .create_byte_stream(ByteStreamOptions {
+                byte_offset: 10,
+                byte_length: Some(1),
+                prefetch: 32,
+            })
+            .await;
+        assert!(matches!(
+            beyond,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+
+        let at_end = core
+            .create_byte_stream(ByteStreamOptions {
+                byte_offset: 5,
+                byte_length: Some(1),
+                prefetch: 32,
+            })
+            .await;
+        match at_end {
+            Err(HypercoreError::InvalidOperation { .. }) => {}
+            Ok(stream) => {
+                let error = stream
+                    .try_collect::<Vec<Vec<u8>>>()
+                    .await
+                    .expect_err("explicit positive byte length at EOF must fail like Hypercore JS");
+                assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
+            }
+            Err(error) => panic!("unexpected byte stream error: {error:?}"),
+        }
+
+        let empty = core
+            .create_byte_stream(ByteStreamOptions {
+                byte_offset: 10,
+                byte_length: Some(0),
+                prefetch: 32,
+            })
+            .await
+            .unwrap();
+        assert!(
+            empty
+                .try_collect::<Vec<Vec<u8>>>()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[async_std::test]
+    async fn explicit_byte_stream_waits_for_future_blocks() {
+        let core = core().await;
+        let stream = core
+            .create_byte_stream(ByteStreamOptions {
+                byte_offset: 9,
+                byte_length: Some(2),
+                prefetch: 2,
+            })
+            .await
+            .unwrap();
+
+        let reader = async move { stream.try_collect::<Vec<Vec<u8>>>().await.unwrap() };
+        let writer = async {
+            async_std::task::yield_now().await;
+            core.append(b"jk").await.unwrap();
+        };
+        let (chunks, ()) = futures::join!(reader, writer);
+        assert_eq!(chunks.concat(), b"jk");
     }
 
     #[async_std::test]
@@ -324,9 +723,64 @@ mod tests {
     #[async_std::test]
     async fn download_of_local_range_completes_and_can_cancel() {
         let core = core().await;
-        core.download(DownloadOptions { start: 1, end: Some(4), linear: true, ..DownloadOptions::default() }).done().await.unwrap();
-        let cancelled = core.download(DownloadOptions { start: 0, end: Some(1), ..DownloadOptions::default() });
+        let completed = core.download(DownloadOptions {
+            start: 1,
+            end: Some(4),
+            linear: true,
+            ..DownloadOptions::default()
+        });
+        assert!(completed.done().await.unwrap());
+        assert!(completed.range.lock().unwrap().is_none());
+        assert!(completed.done().await.unwrap());
+        assert!(completed.range.lock().unwrap().is_none());
+        completed.destroy();
+        assert!(completed.done().await.unwrap());
+        let cancelled = core.download(DownloadOptions {
+            start: 0,
+            end: Some(1),
+            ..DownloadOptions::default()
+        });
         cancelled.destroy();
-        assert!(matches!(cancelled.done().await, Err(HypercoreError::RequestCancelled)));
+        assert!(!cancelled.done().await.unwrap());
+    }
+
+    #[async_std::test]
+    async fn download_length_takes_precedence_over_end_like_js() {
+        let core = core().await;
+        let download = core.download(DownloadOptions {
+            start: 1,
+            end: Some(2),
+            length: Some(3),
+            ..DownloadOptions::default()
+        });
+        assert_eq!(download.range_end().unwrap(), 4);
+    }
+
+    #[async_std::test]
+    async fn cancelled_huge_download_range_is_lazy() {
+        let core = core().await;
+        let cancelled = core.download(DownloadOptions {
+            start: 0,
+            end: Some(u64::MAX),
+            linear: true,
+            ..DownloadOptions::default()
+        });
+        cancelled.destroy();
+        assert!(!cancelled.done().await.unwrap());
+    }
+
+    #[async_std::test]
+    async fn open_ended_download_stays_live_and_destroy_wakes_done() {
+        let core = core().await;
+        let download = core.download(DownloadOptions::default());
+
+        let waiter = async { download.done().await };
+        let destroyer = async {
+            async_std::task::sleep(std::time::Duration::from_millis(25)).await;
+            download.destroy();
+        };
+        let (result, ()) = futures::join!(waiter, destroyer);
+
+        assert!(!result.unwrap());
     }
 }

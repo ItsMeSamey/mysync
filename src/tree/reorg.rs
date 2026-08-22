@@ -24,7 +24,9 @@ impl ReorgBatch {
     }
 
     pub(crate) fn update_diff_root(&mut self, diff: Node) {
-        let Some(want) = self.want.as_mut() else { return };
+        let Some(want) = self.want.as_mut() else {
+            return;
+        };
         let left = flat_tree::left_span(diff.index);
         let right = flat_tree::right_span(diff.index);
         let start = left / 2;
@@ -34,10 +36,7 @@ impl ReorgBatch {
         self.changeset.ancestors = start;
         self.diff = Some(diff.clone());
 
-        if diff.index & 1 == 0
-            || want.start >= self.changeset.original_tree_length
-            || length == 0
-        {
+        if diff.index & 1 == 0 || want.start >= self.changeset.original_tree_length || length == 0 {
             self.want = None;
             return;
         }

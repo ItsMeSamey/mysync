@@ -13,7 +13,7 @@ use std::convert::TryInto;
 /// One 32,768-bit availability page. `DynamicBitfield` keeps pages sparse;
 /// Hypercore JS additionally groups pages into in-memory search segments, which
 /// does not change the persisted page representation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct FixedBitfield {
     pub(crate) dirty: bool,
     bitfield: [u32; FIXED_BITFIELD_LENGTH],
@@ -146,7 +146,11 @@ impl FixedBitfield {
 
         let mut word = (position / 32) as usize;
         let bit = position & 31;
-        let mut candidate = if value { self.bitfield[word] } else { !self.bitfield[word] };
+        let mut candidate = if value {
+            self.bitfield[word]
+        } else {
+            !self.bitfield[word]
+        };
         candidate &= u32::MAX << bit;
 
         loop {
@@ -157,7 +161,11 @@ impl FixedBitfield {
             if word == FIXED_BITFIELD_LENGTH {
                 return None;
             }
-            candidate = if value { self.bitfield[word] } else { !self.bitfield[word] };
+            candidate = if value {
+                self.bitfield[word]
+            } else {
+                !self.bitfield[word]
+            };
         }
     }
 
@@ -170,8 +178,16 @@ impl FixedBitfield {
         let position = position.min(FIXED_BITFIELD_BITS_LENGTH as u32 - 1);
         let mut word = (position / 32) as usize;
         let bit = position & 31;
-        let mut candidate = if value { self.bitfield[word] } else { !self.bitfield[word] };
-        let mask = if bit == 31 { u32::MAX } else { (1u32 << (bit + 1)) - 1 };
+        let mut candidate = if value {
+            self.bitfield[word]
+        } else {
+            !self.bitfield[word]
+        };
+        let mask = if bit == 31 {
+            u32::MAX
+        } else {
+            (1u32 << (bit + 1)) - 1
+        };
         candidate &= mask;
 
         loop {
@@ -182,7 +198,11 @@ impl FixedBitfield {
                 return None;
             }
             word -= 1;
-            candidate = if value { self.bitfield[word] } else { !self.bitfield[word] };
+            candidate = if value {
+                self.bitfield[word]
+            } else {
+                !self.bitfield[word]
+            };
         }
     }
 
@@ -191,7 +211,9 @@ impl FixedBitfield {
         if length == 0 || start >= FIXED_BITFIELD_BITS_LENGTH as u32 {
             return 0;
         }
-        let end = start.saturating_add(length).min(FIXED_BITFIELD_BITS_LENGTH as u32);
+        let end = start
+            .saturating_add(length)
+            .min(FIXED_BITFIELD_BITS_LENGTH as u32);
         let mut word = (start / 32) as usize;
         let last_word = ((end - 1) / 32) as usize;
         let mut total = 0u64;
@@ -207,7 +229,6 @@ impl FixedBitfield {
         }
         total
     }
-
 }
 
 #[cfg(test)]

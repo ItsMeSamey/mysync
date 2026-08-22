@@ -33,6 +33,9 @@ emit('REQUEST', hex(c.encode(messages.wire.request, {
   manifest: true,
   priority: 5
 })))
+emit('REQUEST_EMPTY', hex(c.encode(messages.wire.request, {
+  id: 0, fork: 0, block: null, hash: null, seek: null, upgrade: null, manifest: false, priority: 0
+})))
 emit('WANT', hex(c.encode(messages.wire.want, { start: 4096, length: 8192, any: true })))
 emit('RANGE', hex(c.encode(messages.wire.range, { drop: true, start: 9, length: 17 })))
 
@@ -58,6 +61,9 @@ emit('DATA', hex(c.encode(messages.wire.data, {
   },
   manifest
 })))
+emit('DATA_EMPTY', hex(c.encode(messages.wire.data, {
+  request: 0, fork: 0, block: null, hash: null, seek: null, upgrade: null, manifest: null
+})))
 emit('NODATA', hex(c.encode(messages.wire.noData, { request: 77, reason: 2 })))
 emit('NODATA_ZERO', hex(c.encode(messages.wire.noData, { request: 77, reason: 0 })))
 emit('UNWANT', hex(c.encode(messages.wire.unwant, { start: 1024, length: 2048, any: false })))
@@ -72,6 +78,10 @@ emit('SYNC', hex(c.encode(messages.wire.sync, {
   downloading: false,
   hasManifest: true,
   allowPush: true
+})))
+emit('SYNC_FALSE', hex(c.encode(messages.wire.sync, {
+  fork: 0, length: 0, remoteLength: 0, canUpgrade: false, uploading: false,
+  downloading: false, hasManifest: false, allowPush: false
 })))
 emit('REORG', hex(c.encode(messages.wire.reorgHint, { from: 123, to: 77, ancestors: 42 })))
 emit('EXTENSION', hex(c.encode(messages.wire.extension, { name: 'compat-x', message: Buffer.from([0, 1, 2, 255]) })))

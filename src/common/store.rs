@@ -32,7 +32,7 @@ impl std::fmt::Display for Store {
 }
 
 /// Information type about a store.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum StoreInfoType {
     /// Read/write content of the store
     Content,
@@ -42,7 +42,7 @@ pub(crate) enum StoreInfoType {
 
 /// Piece of information about a store. Useful for indicating changes that should be made to random
 /// access storages or information read from them.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct StoreInfo {
     pub(crate) store: Store,
     pub(crate) info_type: StoreInfoType,
@@ -62,6 +62,18 @@ impl StoreInfo {
             index,
             length: Some(data.len() as u64),
             data: Some(data.into()),
+            miss: false,
+        }
+    }
+
+    pub(crate) fn new_content_owned(store: Store, index: u64, data: Box<[u8]>) -> Self {
+        let length = data.len() as u64;
+        Self {
+            store,
+            info_type: StoreInfoType::Content,
+            index,
+            length: Some(length),
+            data: Some(data),
             miss: false,
         }
     }

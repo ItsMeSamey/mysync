@@ -5,7 +5,10 @@ use tracing::instrument;
 
 #[cfg(feature = "cache")]
 use crate::common::cache::CacheOptions;
-use crate::{Hypercore, HypercoreError, Manifest, PartialKeypair, Storage, core::HypercoreOptions};
+use crate::{
+    Hypercore, HypercoreError, Manifest, PartialKeypair, Storage,
+    core::{CompatibilityProfile, HypercoreOptions},
+};
 
 /// Build CacheOptions.
 #[cfg(feature = "cache")]
@@ -14,20 +17,35 @@ pub struct CacheOptionsBuilder(CacheOptions);
 
 #[cfg(feature = "cache")]
 impl Default for CacheOptionsBuilder {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(feature = "cache")]
 impl CacheOptionsBuilder {
     /// Create cache options with defaults.
-    pub fn new() -> Self { Self(CacheOptions::new()) }
+    pub fn new() -> Self {
+        Self(CacheOptions::new())
+    }
     /// Set cache time to live.
-    pub fn time_to_live(mut self, value: Duration) -> Self { self.0.time_to_live = Some(value); self }
+    pub fn time_to_live(mut self, value: Duration) -> Self {
+        self.0.time_to_live = Some(value);
+        self
+    }
     /// Set cache time to idle.
-    pub fn time_to_idle(mut self, value: Duration) -> Self { self.0.time_to_idle = Some(value); self }
+    pub fn time_to_idle(mut self, value: Duration) -> Self {
+        self.0.time_to_idle = Some(value);
+        self
+    }
     /// Set cache max capacity in bytes.
-    pub fn max_capacity(mut self, value: u64) -> Self { self.0.max_capacity = Some(value); self }
-    pub(crate) fn build(self) -> CacheOptions { self.0 }
+    pub fn max_capacity(mut self, value: u64) -> Self {
+        self.0.max_capacity = Some(value);
+        self
+    }
+    pub(crate) fn build(self) -> CacheOptions {
+        self.0
+    }
 }
 
 /// Build a Hypercore instance.
@@ -40,7 +58,10 @@ pub struct HypercoreBuilder {
 impl HypercoreBuilder {
     /// Create a builder using `storage`.
     pub fn new(storage: Storage) -> Self {
-        Self { storage, options: HypercoreOptions::new() }
+        Self {
+            storage,
+            options: HypercoreOptions::new(),
+        }
     }
 
     /// Set the local Ed25519 key pair.
@@ -76,12 +97,17 @@ impl HypercoreBuilder {
         self
     }
 
+    /// Select strict JS 11.35.2-compatible behavior or corrected behavior.
+    pub fn compatibility_profile(mut self, profile: CompatibilityProfile) -> Self {
+        self.options.compatibility_profile = profile;
+        self
+    }
+
     /// Make the session read-only even if a secret key is available.
     pub fn writable(mut self, writable: bool) -> Self {
         self.options.writable = writable;
         self
     }
-
 
     /// Configure Hypercore's built-in XSalsa20 block encryption with an application encryption key.
     pub fn encryption_key(mut self, key: [u8; 32]) -> Self {
@@ -115,6 +141,50 @@ impl HypercoreBuilder {
         self
     }
 
+    /// Eagerly request compatible newer remote heads. Defaults to true.
+    pub fn eager_upgrade(mut self, eager_upgrade: bool) -> Self {
+        self.options.eager_upgrade = eager_upgrade;
+        self
+    }
+
+    /// Permit replication to follow authenticated higher forks. Defaults to true.
+    pub fn allow_fork(mut self, allow_fork: bool) -> Self {
+        self.options.allow_fork = allow_fork;
+        self
+    }
+
+    /// Accept and advertise unsolicited proof pushes.
+    pub fn allow_push(mut self, allow_push: bool) -> Self {
+        self.options.allow_push = allow_push;
+        self
+    }
+
+    /// Suppress ordinary active downloads while still serving uploads.
+    pub fn push_only(mut self, push_only: bool) -> Self {
+        self.options.push_only = push_only;
+        self
+    }
+
+    /// Keep the latest remote block eligible for eager scheduling.
+    pub fn always_latest_block(mut self, always_latest_block: bool) -> Self {
+        self.options.always_latest_block = always_latest_block;
+        self
+    }
+
+    /// Delay before an inactive core stops advertising `downloading`.
+    /// Hypercore JS defaults this to a randomized 20-40 second linger.
+    pub fn not_downloading_linger(mut self, milliseconds: u64) -> Self {
+        self.options.not_downloading_linger_ms = Some(milliseconds);
+        self
+    }
+
+    /// Configure the minimum and maximum per-peer inflight request window.
+    pub fn inflight_range(mut self, min: usize, max: usize) -> Self {
+        self.options.min_inflight = min;
+        self.options.max_inflight = max;
+        self
+    }
+
     /// Register the core with a persistent 32-byte group key.
     pub fn group(mut self, group: [u8; 32]) -> Self {
         self.options.group = Some(group);
@@ -137,6 +207,9 @@ impl HypercoreBuilder {
     /// Open or create the Hypercore.
     #[instrument(err, skip_all)]
     pub async fn build(self) -> Result<Hypercore, HypercoreError> {
-        Hypercore::new(self.storage, self.options).await
+        // Corestore adds several migration/materialization branches to open.
+        // Boxing that state machine keeps the public builder future small on
+        // standard-size executor threads.
+        Box::pin(Hypercore::new(self.storage, self.options)).await
     }
 }

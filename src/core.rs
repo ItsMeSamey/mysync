@@ -3,7 +3,10 @@ use compact_encoding::CompactEncoding;
 use futures::future::Either;
 use std::fmt::Debug;
 #[cfg(feature = "shared-core")]
-use std::sync::{Arc, Mutex as StdMutex, Weak, atomic::{AtomicU64, Ordering}};
+use std::sync::{
+    Arc, Mutex as StdMutex, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 use tracing::instrument;
 
 #[cfg(feature = "cache")]
@@ -11,11 +14,14 @@ use crate::common::cache::CacheOptions;
 use crate::{
     bitfield::Bitfield,
     common::{BitfieldUpdate, HypercoreError, NodeByteRange, StoreInfo, ValuelessProof},
-    crypto::{DefaultEncryption, Manifest, MultiSignature, PartialKeypair, PartialSignature, Verifier, generate_signing_key},
+    crypto::{
+        DefaultEncryption, Manifest, MultiSignature, PartialKeypair, PartialSignature, Verifier,
+        generate_signing_key,
+    },
     data::BlockStore,
     oplog::{Header, MAX_OPLOG_ENTRIES_BYTE_SIZE, Oplog},
     storage::Storage,
-    tree::{MerkleTree, MerkleTreeChangeset},
+    tree::{LogicalSeekResult, MAX_TREE_INDEX, MerkleTree, MerkleTreeChangeset},
 };
 
 #[cfg(feature = "replication")]
@@ -114,6 +120,15 @@ pub(crate) struct HypercoreOptions {
     pub(crate) timeout_ms: u64,
     pub(crate) active: bool,
     pub(crate) group: Option<[u8; 32]>,
+    pub(crate) eager_upgrade: bool,
+    pub(crate) allow_fork: bool,
+    pub(crate) allow_push: bool,
+    pub(crate) push_only: bool,
+    pub(crate) always_latest_block: bool,
+    pub(crate) not_downloading_linger_ms: Option<u64>,
+    pub(crate) min_inflight: usize,
+    pub(crate) max_inflight: usize,
+    pub(crate) compatibility_profile: CompatibilityProfile,
     #[cfg(feature = "cache")]
     pub(crate) node_cache_options: Option<CacheOptions>,
 }
@@ -134,10 +149,30 @@ impl HypercoreOptions {
             timeout_ms: 0,
             active: true,
             group: None,
+            eager_upgrade: true,
+            allow_fork: true,
+            allow_push: false,
+            push_only: false,
+            always_latest_block: false,
+            not_downloading_linger_ms: None,
+            min_inflight: 16,
+            max_inflight: 512,
+            compatibility_profile: CompatibilityProfile::Js11_35_1Strict,
             #[cfg(feature = "cache")]
             node_cache_options: None,
         }
     }
+}
+
+/// Behavioral compatibility profile for observable Hypercore quirks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompatibilityProfile {
+    /// Reproduce observable Hypercore JS 11.35.2 behavior, excluding upstream defects.
+    /// reference defects. This is the default compatibility target.
+    #[default]
+    Js11_35_1Strict,
+    /// Keep corrected Rust behavior where the pinned JS release has a known bug.
+    Corrected,
 }
 
 /// Hypercore is an append-only log structure.
@@ -151,6 +186,7 @@ pub struct Hypercore {
     readonly: bool,
     compat: bool,
     legacy: bool,
+    compatibility_profile: CompatibilityProfile,
     encryption: Option<DefaultEncryption>,
     pub(crate) storage: Storage,
     pub(crate) oplog: Oplog,
@@ -165,6 +201,8 @@ pub struct Hypercore {
     wait: bool,
     timeout_ms: u64,
     group: Option<[u8; 32]>,
+    #[cfg(feature = "shared-core")]
+    replicator_options: crate::replication::ReplicatorOptions,
     skip_flush_count: u8, // autoFlush in Javascript
     header: Header,
     #[cfg(feature = "replication")]
@@ -215,8 +253,10 @@ pub struct Info {
     pub discovery_key: [u8; 32],
     /// Length of the hypercore
     pub length: u64,
-    /// Byte length of the hypercore
-    pub byte_length: u64,
+    /// Logical byte length of the hypercore. This can be negative after
+    /// enabling encryption over pre-existing short plaintext blocks, matching
+    /// Hypercore JS 11.x observable behavior.
+    pub byte_length: i64,
     /// Continuous length of entries in the hypercore with data
     /// starting from index 0
     pub contiguous_length: u64,
@@ -235,6 +275,11 @@ impl Hypercore {
         mut storage: Storage,
         mut options: HypercoreOptions,
     ) -> Result<Hypercore, HypercoreError> {
+        if let Some(manifest) = options.manifest.take() {
+            let manifest = manifest.normalized_structured();
+            manifest.validate()?;
+            options.manifest = Some(manifest);
+        }
         let provided_key_pair = options.key_pair.take();
         let explicit_compat = options.compat == Some(true);
         let creation_compat = options.compat.unwrap_or(false);
@@ -284,7 +329,9 @@ impl Hypercore {
                 }
             }
         };
-        storage.flush_infos(&oplog_open_outcome.infos_to_flush).await?;
+        storage
+            .flush_infos(&oplog_open_outcome.infos_to_flush)
+            .await?;
 
         if let Some(expected_key) = options.key
             && expected_key != oplog_open_outcome.header.key
@@ -293,25 +340,18 @@ impl Hypercore {
                 context: "Stored Hypercore key does not match requested key".into(),
             });
         }
+        let mut persist_option_manifest = false;
         if let Some(expected_manifest) = options.manifest.as_ref() {
-            match oplog_open_outcome.header.manifest.as_ref() {
-                Some(stored) if stored != expected_manifest => {
-                    return Err(HypercoreError::InvalidChecksum {
-                        context: "Stored Hypercore manifest does not match requested manifest".into(),
-                    });
-                }
-                None => {
-                    let hash_matches = crate::crypto::manifest_hash(expected_manifest)?
-                        == oplog_open_outcome.header.key;
-                    let compat_matches = expected_manifest.is_compat(&oplog_open_outcome.header.key);
-                    if !hash_matches && !compat_matches {
-                        return Err(HypercoreError::InvalidChecksum {
-                            context: "Manifest does not authenticate the stored Hypercore key".into(),
-                        });
-                    }
-                    oplog_open_outcome.header.manifest = Some(expected_manifest.clone());
-                }
-                _ => {}
+            if options.key.is_none()
+                && crate::crypto::manifest_hash(expected_manifest)? != oplog_open_outcome.header.key
+            {
+                return Err(HypercoreError::InvalidChecksum {
+                    context: "Manifest does not hash to stored Hypercore key".into(),
+                });
+            }
+            if oplog_open_outcome.header.manifest.is_none() {
+                oplog_open_outcome.header.manifest = Some(expected_manifest.clone());
+                persist_option_manifest = true;
             }
         }
 
@@ -319,12 +359,21 @@ impl Hypercore {
             .header
             .manifest
             .as_ref()
-            .map_or(creation_compat, |manifest| manifest.is_compat(&oplog_open_outcome.header.key));
+            .map_or(creation_compat, |manifest| {
+                manifest.is_compat(&oplog_open_outcome.header.key)
+            });
         let verifier_manifest = oplog_open_outcome.header.manifest.clone().or_else(|| {
             compat.then(|| crate::crypto::default_signer_manifest(oplog_open_outcome.header.key))
         });
         let verifier = verifier_manifest
-            .map(|manifest| Verifier::new(manifest, oplog_open_outcome.header.key, compat, options.legacy))
+            .map(|manifest| {
+                Verifier::new(
+                    manifest,
+                    oplog_open_outcome.header.key,
+                    compat,
+                    options.legacy,
+                )
+            })
             .transpose()?;
 
         // Open/create tree
@@ -357,20 +406,28 @@ impl Hypercore {
         let block_store = BlockStore::default();
 
         // Open bitfield
-        let mut bitfield = match Bitfield::open(None) {
-            Either::Right(value) => value,
-            Either::Left(instruction) => {
-                let info = storage.read_info(instruction).await?;
-                match Bitfield::open(Some(info)) {
-                    Either::Right(value) => value,
-                    Either::Left(instruction) => {
-                        let info = storage.read_info(instruction).await?;
-                        match Bitfield::open(Some(info)) {
-                            Either::Right(value) => value,
-                            Either::Left(_) => {
-                                return Err(HypercoreError::InvalidOperation {
-                                    context: "Could not open bitfield".to_string(),
-                                });
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        let corestore_bitfield_provider = storage.corestore_bitfield_page_provider(false);
+        #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
+        let corestore_bitfield_provider = None;
+        let mut bitfield = if let Some(provider) = corestore_bitfield_provider {
+            Bitfield::with_provider(crate::Store::Bitfield, provider)
+        } else {
+            match Bitfield::open(None) {
+                Either::Right(value) => value,
+                Either::Left(instruction) => {
+                    let info = storage.read_info(instruction).await?;
+                    match Bitfield::open(Some(info)) {
+                        Either::Right(value) => value,
+                        Either::Left(instruction) => {
+                            let info = storage.read_info(instruction).await?;
+                            match Bitfield::open(Some(info)) {
+                                Either::Right(value) => value,
+                                Either::Left(_) => {
+                                    return Err(HypercoreError::InvalidOperation {
+                                        context: "Could not open bitfield".to_string(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -384,19 +441,29 @@ impl Hypercore {
 
         // Open persisted mark-and-sweep pages. Marks are deliberately separate from block
         // availability so GC never perturbs replication state while it is tracing live blocks.
-        let marks = match Bitfield::open_for(crate::Store::Mark, None) {
-            Either::Right(value) => value,
-            Either::Left(instruction) => {
-                let info = storage.read_info(instruction).await?;
-                match Bitfield::open_for(crate::Store::Mark, Some(info)) {
-                    Either::Right(value) => value,
-                    Either::Left(instruction) => {
-                        let info = storage.read_info(instruction).await?;
-                        match Bitfield::open_for(crate::Store::Mark, Some(info)) {
-                            Either::Right(value) => value,
-                            Either::Left(_) => return Err(HypercoreError::InvalidOperation {
-                                context: "Could not open mark bitfield".into(),
-                            }),
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        let corestore_mark_provider = storage.corestore_bitfield_page_provider(true);
+        #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
+        let corestore_mark_provider = None;
+        let marks = if let Some(provider) = corestore_mark_provider {
+            Bitfield::with_provider(crate::Store::Mark, provider)
+        } else {
+            match Bitfield::open_for(crate::Store::Mark, None) {
+                Either::Right(value) => value,
+                Either::Left(instruction) => {
+                    let info = storage.read_info(instruction).await?;
+                    match Bitfield::open_for(crate::Store::Mark, Some(info)) {
+                        Either::Right(value) => value,
+                        Either::Left(instruction) => {
+                            let info = storage.read_info(instruction).await?;
+                            match Bitfield::open_for(crate::Store::Mark, Some(info)) {
+                                Either::Right(value) => value,
+                                Either::Left(_) => {
+                                    return Err(HypercoreError::InvalidOperation {
+                                        context: "Could not open mark bitfield".into(),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -407,31 +474,32 @@ impl Hypercore {
         if let Some(entries) = oplog_open_outcome.entries {
             for entry in entries.iter() {
                 if let Some(user_data) = &entry.user_data {
-                    oplog_open_outcome.header.set_user_data(
-                        user_data.key.clone(),
-                        Some(user_data.value.clone()),
-                    );
+                    oplog_open_outcome
+                        .header
+                        .set_user_data(user_data.key.clone(), Some(user_data.value.clone()));
                 }
                 for node in &entry.tree_nodes {
                     tree.add_node(node.clone());
                 }
 
                 if let Some(bitfield_update) = &entry.bitfield {
-                    bitfield.update(bitfield_update);
+                    bitfield.update(bitfield_update)?;
                     update_contiguous_length(
                         &mut oplog_open_outcome.header,
                         &bitfield,
                         bitfield_update,
-                    );
+                    )?;
                 }
                 if let Some(tree_upgrade) = &entry.tree_upgrade {
                     let mut truncate_infos = Vec::new();
                     let mut changeset = loop {
-                        let infos = (!truncate_infos.is_empty()).then_some(truncate_infos.as_slice());
+                        let infos =
+                            (!truncate_infos.is_empty()).then_some(truncate_infos.as_slice());
                         match tree.truncate(tree_upgrade.length, tree_upgrade.fork, infos)? {
                             Either::Right(value) => break value,
                             Either::Left(instructions) => {
-                                truncate_infos.extend(storage.read_infos_to_vec(&instructions).await?);
+                                truncate_infos
+                                    .extend(storage.read_infos_to_vec(&instructions).await?);
                             }
                         }
                     };
@@ -443,9 +511,16 @@ impl Hypercore {
                         changeset.hash = Some(changeset.hash());
                         changeset.signature = None;
                     } else {
-                        let verifier = verifier.as_ref().ok_or_else(|| HypercoreError::InvalidSignature {
-                            context: "Cannot verify stored tree upgrade before a manifest is known".into(),
-                        })?;
+                        let verifier =
+                            verifier
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    HypercoreError::InvalidSignature {
+                                context:
+                                    "Cannot verify stored tree upgrade before a manifest is known"
+                                        .into(),
+                            }
+                                })?;
                         changeset.verify_and_set_signature(&tree_upgrade.signature, verifier)?;
                     }
 
@@ -466,11 +541,37 @@ impl Hypercore {
             }
         }
 
+        // Legacy Hypercore storage did not always persist an accurate contiguous-length hint.
+        // Hypercore JS migration derives it from the actual availability bitfield, so repair the
+        // hint after oplog replay as well. This also makes crash recovery robust to stale hints.
+        let repaired_contiguous_hint =
+            repair_contiguous_length(&mut oplog_open_outcome.header, &bitfield, tree.length)?;
+
+        if persist_option_manifest || repaired_contiguous_hint {
+            // Hypercore JS persists auth supplied while opening an existing manifestless core.
+            // Materialize replayed traces first because rotating the oplog header clears them.
+            // Do the same when repairing legacy hints so the corrected header is durable.
+            let infos = bitfield.flush();
+            storage.flush_infos(&infos).await?;
+            let infos = tree.flush();
+            storage.flush_infos(&infos).await?;
+            let infos = oplog_open_outcome
+                .oplog
+                .flush(&oplog_open_outcome.header, false)?;
+            storage.flush_infos(&infos).await?;
+        }
+
         let stored_group = storage.read_group().await?;
         let group = match (stored_group, options.group) {
             (Some(stored), Some(requested)) if stored != requested => {
                 return Err(HypercoreError::InvalidOperation {
-                    context: format!("Core is already registered to group: {}", stored.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                    context: format!(
+                        "Core is already registered to group: {}",
+                        stored
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    ),
                 });
             }
             (Some(stored), _) => Some(stored),
@@ -489,7 +590,10 @@ impl Hypercore {
         let key_pair = provided_key_pair.or_else(|| header.key_pair.clone());
         let readonly = !options.writable;
         let writable = !readonly
-            && key_pair.as_ref().and_then(|key_pair| key_pair.secret.as_ref()).is_some();
+            && key_pair
+                .as_ref()
+                .and_then(|key_pair| key_pair.secret.as_ref())
+                .is_some();
 
         Ok(Hypercore {
             key,
@@ -501,12 +605,16 @@ impl Hypercore {
             readonly,
             compat,
             legacy: options.legacy,
-            encryption: options.encryption_key.map(|encryption_key| DefaultEncryption::new(
-                encryption_key,
-                &key,
-                options.encryption_is_block_key,
-                compat,
-            )),
+            compatibility_profile: options.compatibility_profile,
+            encryption: options.encryption_key.map(|encryption_key| {
+                DefaultEncryption::new(
+                    encryption_key,
+                    &key,
+                    options.encryption_is_block_key,
+                    compat,
+                    options.compatibility_profile,
+                )
+            }),
             storage,
             oplog,
             tree,
@@ -519,6 +627,17 @@ impl Hypercore {
             active: options.active,
             wait: options.wait,
             timeout_ms: options.timeout_ms,
+            #[cfg(feature = "shared-core")]
+            replicator_options: crate::replication::ReplicatorOptions {
+                min_inflight: options.min_inflight,
+                max_inflight: options.max_inflight,
+                eager_upgrade: options.eager_upgrade,
+                allow_fork: options.allow_fork,
+                allow_push: options.allow_push,
+                push_only: options.push_only,
+                always_latest_block: options.always_latest_block,
+                not_downloading_linger_ms: options.not_downloading_linger_ms,
+            },
             header,
             skip_flush_count: 0,
             #[cfg(feature = "replication")]
@@ -543,66 +662,103 @@ impl Hypercore {
             .lock()
             .expect("snapshot reorg registry poisoned");
         limits.retain(|limit| {
-            let Some(limit) = limit.upgrade() else { return false; };
+            let Some(limit) = limit.upgrade() else {
+                return false;
+            };
             limit.fetch_min(length, Ordering::AcqRel);
             true
         });
     }
 
-    /// Wait until the core is ready. `HypercoreBuilder::build` opens eagerly, so this only
-    /// validates that the core has not been closed.
+    /// Wait until the core is ready.
+    ///
+    /// `HypercoreBuilder::build` opens eagerly, so readiness is already settled by the
+    /// time a `Hypercore` value exists. Match Hypercore JS by keeping `ready()` successful
+    /// after close instead of turning readiness into a lifecycle check.
     pub async fn ready(&self) -> Result<(), HypercoreError> {
-        self.ensure_open()
+        Ok(())
     }
 
     /// Whether this core has been closed.
-    pub const fn closed(&self) -> bool { self.closed }
+    pub const fn closed(&self) -> bool {
+        self.closed
+    }
 
     /// Whether replication activity is enabled for this core.
-    pub const fn active(&self) -> bool { self.active }
+    pub const fn active(&self) -> bool {
+        self.active
+    }
 
     /// Enable or disable replication activity.
     pub fn set_active(&mut self, active: bool) {
-        if !self.closed { self.active = active; }
+        if !self.closed {
+            self.active = active;
+        }
     }
 
     /// Persistent local group key associated with this core.
-    pub const fn group(&self) -> Option<[u8; 32]> { self.group }
+    pub const fn group(&self) -> Option<[u8; 32]> {
+        self.group
+    }
 
     /// Register this core with a group. A core cannot be moved to a different group later.
     pub async fn set_group(&mut self, group: [u8; 32]) -> Result<(), HypercoreError> {
         self.ensure_open()?;
         match self.group {
             Some(current) if current != group => Err(HypercoreError::InvalidOperation {
-                context: format!("Core is already registered to group: {}", current.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                context: format!(
+                    "Core is already registered to group: {}",
+                    current
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                ),
             }),
             Some(_) => Ok(()),
             None => {
                 self.storage.write_group(group).await?;
                 self.group = Some(group);
+                #[cfg(feature = "replication")]
+                self.emit_group_update();
                 Ok(())
             }
         }
     }
 
     /// Default missing-data wait policy used by high-level shared sessions.
-    pub const fn wait(&self) -> bool { self.wait }
+    pub const fn wait(&self) -> bool {
+        self.wait
+    }
 
     /// Set the default missing-data wait policy.
-    pub fn set_wait(&mut self, wait: bool) { self.wait = wait; }
+    pub fn set_wait(&mut self, wait: bool) {
+        self.wait = wait;
+    }
 
     /// Default request timeout in milliseconds. Zero disables the timeout.
-    pub const fn timeout(&self) -> u64 { self.timeout_ms }
+    pub const fn timeout(&self) -> u64 {
+        self.timeout_ms
+    }
 
     /// Set the default request timeout in milliseconds. Zero disables the timeout.
-    pub fn set_timeout(&mut self, timeout_ms: u64) { self.timeout_ms = timeout_ms; }
+    pub fn set_timeout(&mut self, timeout_ms: u64) {
+        self.timeout_ms = timeout_ms;
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn replicator_options(&self) -> crate::replication::ReplicatorOptions {
+        self.replicator_options.clone()
+    }
 
     /// Flush pending state and close this core. Calling close more than once is harmless.
     pub async fn close(&mut self) -> Result<(), HypercoreError> {
-        if self.closed { return Ok(()); }
+        if self.closed {
+            return Ok(());
+        }
         self.flush().await?;
         self.active = false;
         self.closed = true;
+        self.storage.release_disk_handles();
         Ok(())
     }
 
@@ -610,24 +766,64 @@ impl Hypercore {
     pub async fn compact(&mut self) -> Result<(), HypercoreError> {
         self.ensure_open()?;
         self.flush().await?;
-        self.storage.compact().await
+        match self.storage.compact().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if self.storage.disk_handles_released() {
+                    self.active = false;
+                    self.closed = true;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Remove every persisted byte belonging to this core and close it.
     pub async fn purge(&mut self) -> Result<(), HypercoreError> {
-        if !self.closed { self.flush().await?; }
-        self.storage.purge().await?;
+        if !self.closed {
+            self.flush().await?;
+        }
         self.active = false;
         self.closed = true;
-        Ok(())
+        self.storage.purge().await
     }
 
     fn ensure_open(&self) -> Result<(), HypercoreError> {
         if self.closed {
-            Err(HypercoreError::SessionClosed { context: "Hypercore is closed".into() })
+            Err(HypercoreError::SessionClosed {
+                context: "Hypercore is closed".into(),
+            })
         } else {
             Ok(())
         }
+    }
+
+    fn child_storage_options(&self, open: bool, writable: bool) -> HypercoreOptions {
+        let mut options = HypercoreOptions::new();
+        options.key = Some(self.key);
+        options.open = open;
+        options.writable = writable;
+        options.wait = self.wait;
+        options.timeout_ms = self.timeout_ms;
+        options.active = self.active;
+        options.group = self.group;
+        #[cfg(feature = "shared-core")]
+        {
+            options.min_inflight = self.replicator_options.min_inflight;
+            options.max_inflight = self.replicator_options.max_inflight;
+            options.eager_upgrade = self.replicator_options.eager_upgrade;
+            options.allow_fork = self.replicator_options.allow_fork;
+            options.allow_push = self.replicator_options.allow_push;
+            options.push_only = self.replicator_options.push_only;
+            options.always_latest_block = self.replicator_options.always_latest_block;
+            options.not_downloading_linger_ms = self.replicator_options.not_downloading_linger_ms;
+        }
+        if let Some(encryption) = self.encryption.as_ref() {
+            let (key, block) = encryption.configuration();
+            options.encryption_key = Some(key);
+            options.encryption_is_block_key = block;
+        }
+        options
     }
 
     /// Create an isolated read-only snapshot at the current authenticated state.
@@ -637,22 +833,15 @@ impl Hypercore {
     pub async fn snapshot(&mut self) -> Result<Self, HypercoreError> {
         self.ensure_open()?;
         self.flush().await?;
-        let storage = self.storage.clone_memory().await?;
-        let mut options = HypercoreOptions::new();
-        options.key = Some(self.key);
-        options.open = true;
-        options.writable = false;
-        options.wait = self.wait;
-        options.timeout_ms = self.timeout_ms;
-        options.active = self.active;
-        options.group = self.group;
-        if let Some(encryption) = self.encryption.as_ref() {
-            let (key, block) = encryption.configuration();
-            options.encryption_key = Some(key);
-            options.encryption_is_block_key = block;
-        }
+        let storage = self.storage.clone_snapshot().await?;
+        let options = self.child_storage_options(true, false);
         let mut snapshot = Self::new(storage, options).await?;
-        if snapshot.key_pair.as_ref().and_then(|pair| pair.secret.as_ref()).is_some() {
+        if snapshot
+            .key_pair
+            .as_ref()
+            .and_then(|pair| pair.secret.as_ref())
+            .is_some()
+        {
             snapshot.make_read_only().await?;
             snapshot.readonly = true;
         }
@@ -663,7 +852,7 @@ impl Hypercore {
     pub(crate) async fn branch_copy(
         &mut self,
         #[cfg(not(target_arch = "wasm32"))] disk_dir: Option<&std::path::PathBuf>,
-        #[cfg(target_arch = "wasm32")] _disk_dir: Option<&std::path::PathBuf>,
+        #[cfg(target_arch = "wasm32")] disk_dir: Option<&std::path::PathBuf>,
     ) -> Result<Self, HypercoreError> {
         self.ensure_open()?;
         self.flush().await?;
@@ -675,105 +864,1075 @@ impl Hypercore {
         #[cfg(target_arch = "wasm32")]
         let storage = self.storage.clone_memory().await?;
 
-        let mut options = HypercoreOptions::new();
-        options.key = Some(self.key);
-        options.open = true;
-        options.writable = true;
-        options.wait = self.wait;
-        options.timeout_ms = self.timeout_ms;
-        options.active = self.active;
-        options.group = self.group;
-        if let Some(encryption) = self.encryption.as_ref() {
-            let (key, block) = encryption.configuration();
-            options.encryption_key = Some(key);
-            options.encryption_is_block_key = block;
-        }
+        let options = self.child_storage_options(true, true);
         Self::new(storage, options).await
     }
 
     #[cfg(feature = "shared-core")]
+    fn dependency_branch_options(&self, open: bool) -> HypercoreOptions {
+        let mut options = self.child_storage_options(open, false);
+        options.manifest = self.manifest.clone();
+        options.compat = Some(self.compat);
+        options.legacy = self.legacy;
+        // Dependency branches deliberately do not copy the parent's secret key.
+        // SharedCore supplies the session-local key pair to append/truncate.
+        options
+    }
+
+    #[cfg(feature = "shared-core")]
+    async fn build_sparse_dependency(&mut self, storage: Storage) -> Result<Self, HypercoreError> {
+        self.ensure_open()?;
+        self.flush().await?;
+        let length = self.tree.length;
+        let fork = self.tree.fork;
+        let authenticated_head = self.header.tree.clone();
+
+        let mut branch = Self::new(storage, self.dependency_branch_options(false)).await?;
+        if length != 0 {
+            branch
+                .stage_sparse_dependency_from(self, length, fork)
+                .await?;
+        }
+        // `stage_sparse_dependency_from` reconstructs exactly the authenticated
+        // roots/byte length but intentionally does not manufacture a signature.
+        // Carry the already verified dependency head from the source session.
+        branch.header.tree = authenticated_head;
+        branch.header.key_pair = None;
+        branch.key_pair = None;
+        branch.writable = false;
+        branch.readonly = true;
+        branch.flush().await?;
+        Ok(branch)
+    }
+
+    /// Create a copy-on-write dependency branch without copying block data,
+    /// bitfield pages, marks, or historical tree pages.
+    ///
+    /// HypercoreStorage named/atomic sessions share their parent's data pointer
+    /// below a dependency boundary. The seven-file backend cannot share a DB
+    /// pointer directly, so retain only the O(log n) authenticated Merkle roots
+    /// needed to append from the same head and resolve dependency reads through
+    /// `SharedCore`'s live parent overlay.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn dependency_branch_copy(
+        &mut self,
+        #[cfg(not(target_arch = "wasm32"))] disk_dir: Option<&std::path::PathBuf>,
+        #[cfg(target_arch = "wasm32")] disk_dir: Option<&std::path::PathBuf>,
+    ) -> Result<Self, HypercoreError> {
+        // Preserve the complete historical Merkle namespace so checkouts and
+        // rebases can authenticate any dependency boundary. Block availability
+        // is then removed, making reads resolve through the live parent while
+        // retaining the tree records needed by later local suffix writes.
+        let mut branch = self.branch_copy(disk_dir).await?;
+        let length = branch.length();
+        if length != 0 {
+            branch.bitfield.set_range(0, length, false)?;
+            branch.header.hints.contiguous_length = 0;
+            branch.flush().await?;
+        }
+        branch.header.key_pair = None;
+        branch.key_pair = None;
+        branch.writable = false;
+        branch.readonly = true;
+        Ok(branch)
+    }
+
+    /// Create a HypercoreStorage-style atomized view over the same Corestore
+    /// core/data pointer. Writes are held in the atom's logical overlay and do
+    /// not reach RocksDB until the owning SharedAtom publishes them.
+    #[cfg(all(
+        feature = "shared-core",
+        feature = "corestore",
+        not(target_arch = "wasm32")
+    ))]
+    pub(crate) async fn corestore_atomic_copy(
+        &mut self,
+        atom: &crate::storage::CorestoreAtom,
+    ) -> Result<Self, HypercoreError> {
+        self.ensure_open()?;
+        self.flush().await?;
+        let storage = self.storage.clone_corestore_atom(atom).await?;
+        Self::new(storage, self.dependency_branch_options(true)).await
+    }
+
+    /// Rebuild the in-memory authenticated/storage indexes from this core's
+    /// current storage image without replacing the storage backend itself.
+    ///
+    /// Shared storage atoms publish exact persisted deltas. Reloading in place
+    /// after that publication makes the live `Hypercore` observe the mixed
+    /// parent/atom tree state without replaying blocks or creating a full copy.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn reload_from_storage(&mut self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        self.storage.reload_corestore_view().await?;
+
+        let key = Some(self.key);
+        let mut oplog_open_outcome =
+            match Oplog::open(&key, &None, &None, self.compat, self.compat, true, None)? {
+                Either::Right(value) => value,
+                Either::Left(instructions) => {
+                    let infos = self.storage.read_infos(&instructions).await?;
+                    match Oplog::open(
+                        &key,
+                        &None,
+                        &None,
+                        self.compat,
+                        self.compat,
+                        true,
+                        Some(&infos),
+                    )? {
+                        Either::Right(value) => value,
+                        Either::Left(_) => {
+                            return Err(HypercoreError::InvalidOperation {
+                                context: "Could not reload oplog".into(),
+                            });
+                        }
+                    }
+                }
+            };
+        // Reload is used after a recoverable shared-storage publication. Keep it
+        // read-only so every byte changed by the transaction is represented in
+        // the caller's undo log. Oplog housekeeping can be persisted by the next
+        // normal flush instead of escaping the transaction boundary here.
+        if oplog_open_outcome.header.key != self.key {
+            return Err(HypercoreError::InvalidChecksum {
+                context: "Reloaded Hypercore key does not match live core".into(),
+            });
+        }
+
+        let compat = oplog_open_outcome
+            .header
+            .manifest
+            .as_ref()
+            .map_or(self.compat, |manifest| manifest.is_compat(&self.key));
+        let verifier_manifest = oplog_open_outcome
+            .header
+            .manifest
+            .clone()
+            .or_else(|| compat.then(|| crate::crypto::default_signer_manifest(self.key)));
+        let verifier = verifier_manifest
+            .map(|manifest| Verifier::new(manifest, self.key, compat, self.legacy))
+            .transpose()?;
+
+        let mut tree = match MerkleTree::open(
+            &oplog_open_outcome.header.tree,
+            None,
+            #[cfg(feature = "cache")]
+            &None,
+        )? {
+            Either::Right(value) => value,
+            Either::Left(instructions) => {
+                let infos = self.storage.read_infos(&instructions).await?;
+                match MerkleTree::open(
+                    &oplog_open_outcome.header.tree,
+                    Some(&infos),
+                    #[cfg(feature = "cache")]
+                    &None,
+                )? {
+                    Either::Right(value) => value,
+                    Either::Left(_) => {
+                        return Err(HypercoreError::InvalidOperation {
+                            context: "Could not reload tree".into(),
+                        });
+                    }
+                }
+            }
+        };
+
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        let corestore_bitfield_provider = self.storage.corestore_bitfield_page_provider(false);
+        #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
+        let corestore_bitfield_provider = None;
+        let mut bitfield = if let Some(provider) = corestore_bitfield_provider {
+            Bitfield::with_provider(crate::Store::Bitfield, provider)
+        } else {
+            match Bitfield::open(None) {
+                Either::Right(value) => value,
+                Either::Left(instruction) => {
+                    let info = self.storage.read_info(instruction).await?;
+                    match Bitfield::open(Some(info)) {
+                        Either::Right(value) => value,
+                        Either::Left(instruction) => {
+                            let info = self.storage.read_info(instruction).await?;
+                            match Bitfield::open(Some(info)) {
+                                Either::Right(value) => value,
+                                Either::Left(_) => {
+                                    return Err(HypercoreError::InvalidOperation {
+                                        context: "Could not reload bitfield".into(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        bitfield.ensure_length(tree.length);
+
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        let corestore_mark_provider = self.storage.corestore_bitfield_page_provider(true);
+        #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
+        let corestore_mark_provider = None;
+        let marks = if let Some(provider) = corestore_mark_provider {
+            Bitfield::with_provider(crate::Store::Mark, provider)
+        } else {
+            match Bitfield::open_for(crate::Store::Mark, None) {
+                Either::Right(value) => value,
+                Either::Left(instruction) => {
+                    let info = self.storage.read_info(instruction).await?;
+                    match Bitfield::open_for(crate::Store::Mark, Some(info)) {
+                        Either::Right(value) => value,
+                        Either::Left(instruction) => {
+                            let info = self.storage.read_info(instruction).await?;
+                            match Bitfield::open_for(crate::Store::Mark, Some(info)) {
+                                Either::Right(value) => value,
+                                Either::Left(_) => {
+                                    return Err(HypercoreError::InvalidOperation {
+                                        context: "Could not reload mark bitfield".into(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some(entries) = oplog_open_outcome.entries.as_ref() {
+            for entry in entries.iter() {
+                if let Some(user_data) = &entry.user_data {
+                    oplog_open_outcome
+                        .header
+                        .set_user_data(user_data.key.clone(), Some(user_data.value.clone()));
+                }
+                for node in &entry.tree_nodes {
+                    tree.add_node(node.clone());
+                }
+                if let Some(bitfield_update) = &entry.bitfield {
+                    bitfield.update(bitfield_update)?;
+                    update_contiguous_length(
+                        &mut oplog_open_outcome.header,
+                        &bitfield,
+                        bitfield_update,
+                    )?;
+                }
+                if let Some(tree_upgrade) = &entry.tree_upgrade {
+                    let mut truncate_infos = Vec::new();
+                    let mut changeset = loop {
+                        let infos =
+                            (!truncate_infos.is_empty()).then_some(truncate_infos.as_slice());
+                        match tree.truncate(tree_upgrade.length, tree_upgrade.fork, infos)? {
+                            Either::Right(value) => break value,
+                            Either::Left(instructions) => {
+                                truncate_infos
+                                    .extend(self.storage.read_infos_to_vec(&instructions).await?);
+                            }
+                        }
+                    };
+                    changeset.ancestors = tree_upgrade.ancestors;
+                    changeset.hash = Some(changeset.hash());
+                    changeset.signature = (!tree_upgrade.signature.is_empty())
+                        .then(|| tree_upgrade.signature.clone());
+                    oplog_open_outcome.oplog.update_header_with_changeset(
+                        &changeset,
+                        None,
+                        &mut oplog_open_outcome.header,
+                    )?;
+                    tree.commit(changeset)?;
+                }
+            }
+        }
+
+        repair_contiguous_length(&mut oplog_open_outcome.header, &bitfield, tree.length)?;
+        let group = self.storage.read_group().await?;
+        let repair_mode = oplog_open_outcome.header.tree.length > 0 && tree.roots.is_empty();
+
+        self.oplog = oplog_open_outcome.oplog;
+        self.header = oplog_open_outcome.header;
+        self.manifest = self.header.manifest.clone();
+        self.verifier = verifier;
+        self.compat = compat;
+        self.tree = tree;
+        self.bitfield = bitfield;
+        self.marks = marks;
+        self.block_store = BlockStore::default();
+        self.group = group;
+        self.repair_mode = repair_mode;
+        self.skip_flush_count = 0;
+        if let Some(encryption) = self.encryption.as_mut() {
+            encryption.reload(&self.key, compat);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "shared-core")]
     pub(crate) fn encryption_configuration(&self) -> Option<([u8; 32], bool)> {
-        self.encryption.as_ref().map(DefaultEncryption::configuration)
+        self.encryption
+            .as_ref()
+            .map(DefaultEncryption::configuration)
     }
 
     #[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
     pub(crate) fn named_session_dir(&self, name: &str) -> Option<std::path::PathBuf> {
+        use sha2::{Digest, Sha256};
         let root = self.storage.disk_dir()?;
-        let encoded: String = name.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+        // Filesystems commonly limit one path component to 255 bytes. Hash the
+        // arbitrary session name instead of doubling it with hex encoding.
+        let digest = Sha256::digest(name.as_bytes());
+        let encoded: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         Some(root.join("sessions").join(encoded))
     }
 
+    async fn persist_block_value(
+        &mut self,
+        _index: u64,
+        value: &[u8],
+        byte_offset: u64,
+    ) -> Result<(), HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            return self.storage.corestore_stage_block_put(_index, value);
+        }
+        self.storage
+            .flush_info(self.block_store.put(value, byte_offset))
+            .await
+    }
+
+    async fn persist_block_value_owned(
+        &mut self,
+        _index: u64,
+        value: Vec<u8>,
+        byte_offset: u64,
+    ) -> Result<(), HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            return self.storage.corestore_stage_block_put(_index, &value);
+        }
+        self.storage
+            .flush_info(self.block_store.put_owned(value, byte_offset))
+            .await
+    }
+
+    async fn clear_block_values(
+        &mut self,
+        _start: u64,
+        _end: u64,
+        byte_offset: u64,
+        byte_length: u64,
+    ) -> Result<(), HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            return self
+                .storage
+                .corestore_stage_block_delete_range(_start, Some(_end));
+        }
+        if byte_length == 0 {
+            return Ok(());
+        }
+        self.storage
+            .flush_info(self.block_store.clear(byte_offset, byte_length))
+            .await
+    }
+
+    async fn truncate_block_values(
+        &mut self,
+        _from: u64,
+        byte_length: u64,
+    ) -> Result<(), HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            return self.storage.corestore_stage_block_delete_range(_from, None);
+        }
+        self.storage
+            .flush_info(StoreInfo::new_truncate(crate::Store::Data, byte_length))
+            .await
+    }
+
     #[cfg(feature = "shared-core")]
-    pub(crate) async fn truncate_branch(&mut self, length: u64) -> Result<AppendOutcome, HypercoreError> {
+    pub(crate) async fn truncate_branch(
+        &mut self,
+        length: u64,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        self.truncate_unsigned_branch(length, Some(self.tree.fork))
+            .await
+    }
+
+    #[cfg(feature = "shared-core")]
+    async fn truncate_unsigned_branch(
+        &mut self,
+        length: u64,
+        fork: Option<u64>,
+    ) -> Result<AppendOutcome, HypercoreError> {
         self.ensure_open()?;
+        let fork = match fork {
+            Some(fork) => fork,
+            None => self
+                .tree
+                .fork
+                .checked_add(1)
+                .ok_or_else(|| HypercoreError::BadArgument {
+                    context: "Hypercore fork overflow".into(),
+                })?,
+        };
         if length > self.tree.length {
             return Err(HypercoreError::InvalidOperation {
-                context: format!("Not a truncation, {length} must be less or equal to {}", self.tree.length),
+                context: format!(
+                    "Not a truncation, {length} must be less or equal to {}",
+                    self.tree.length
+                ),
             });
         }
-        if self.manifest.as_ref().and_then(|manifest| manifest.prologue.as_ref()).is_some_and(|p| length < p.length) {
-            return Err(HypercoreError::InvalidOperation { context: "Truncation breaks manifest prologue".into() });
+        if self
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.prologue.as_ref())
+            .is_some_and(|p| length < p.length)
+        {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Truncation breaks manifest prologue".into(),
+            });
         }
         if length == self.tree.length {
-            return Ok(AppendOutcome { length: self.tree.length, byte_length: self.tree.byte_length });
+            return Ok(AppendOutcome {
+                length: self.tree.length,
+                byte_length: self.tree.byte_length,
+            });
         }
         let old_length = self.tree.length;
-        let mut changeset = self.changeset_at(length, self.tree.fork).await?;
+        let mut changeset = self.changeset_at(length, fork).await?;
+        changeset.fork = fork;
         changeset.upgraded = true;
         changeset.hash = Some(changeset.hash());
         changeset.signature = None;
-        let drop = BitfieldUpdate { drop: true, start: length, length: old_length - length };
-        let outcome = self.oplog.append_changeset(&changeset, Some(drop.clone()), false, &self.header)?;
-        self.storage.flush_infos(&outcome.infos_to_flush).await?;
+        let drop = BitfieldUpdate {
+            drop: true,
+            start: length,
+            length: old_length - length,
+        };
+        let oplog_checkpoint = self.oplog.clone();
+        let outcome =
+            self.oplog
+                .append_changeset(&changeset, Some(drop.clone()), false, &self.header)?;
+        self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
+            .await?;
         self.header = outcome.header;
-        self.bitfield.update(&drop);
+        self.bitfield.update(&drop)?;
         self.header.hints.contiguous_length = self.header.hints.contiguous_length.min(length);
-        self.header.hints.remote_contiguous_length = self.header.hints.remote_contiguous_length.min(length);
-        self.storage.flush_info(StoreInfo::new_truncate(crate::Store::Data, changeset.byte_length)).await?;
+        self.header.hints.remote_contiguous_length =
+            self.header.hints.remote_contiguous_length.min(length);
+        let data_byte_length = changeset.byte_length;
         self.tree.commit(changeset)?;
+        // The oplog entry above is the durable logical commit. Publish the same tree
+        // state in memory before the fallible packed-data cleanup so an I/O error cannot
+        // leave the header/bitfield on the new head while `length()` still exposes the old one.
+        self.truncate_block_values(length, data_byte_length).await?;
         self.flush_bitfield_and_tree_and_oplog(false).await?;
-        Ok(AppendOutcome { length: self.tree.length, byte_length: self.tree.byte_length })
+        Ok(AppendOutcome {
+            length: self.tree.length,
+            byte_length: self.tree.byte_length,
+        })
+    }
+
+    /// Extend a detached session tree to `length` using authenticated subtree
+    /// roots from an older dependency view without making the corresponding
+    /// blocks locally available.
+    ///
+    /// Hypercore storage atoms can outlive a parent truncation. In that case the
+    /// atom keeps the authenticated sizes/hashes for the old dependency suffix,
+    /// but reads in that suffix are sparse because the current parent no longer
+    /// has the blocks. A packed Rust data store still needs those byte lengths so
+    /// later atom appends land at the same offsets as Hypercore JS.
+    ///
+    /// This only stages the Merkle state in memory. A following append/truncate
+    /// operation writes the final authenticated head to the oplog. Callers must
+    /// discard the detached core if the later operation fails.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn stage_sparse_dependency_from(
+        &mut self,
+        source: &mut Hypercore,
+        length: u64,
+        fork: u64,
+    ) -> Result<(), HypercoreError> {
+        if length < self.tree.length || length > source.tree.length {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "Cannot stage sparse dependency from length {} to {length} using source length {}",
+                    self.tree.length, source.tree.length
+                ),
+            });
+        }
+        if length == self.tree.length {
+            return Ok(());
+        }
+
+        // Cover [current, length) with the largest aligned power-of-two
+        // subtrees. This keeps work logarithmic for large missing dependency
+        // ranges instead of reading one leaf per unavailable block.
+        let mut position = self.tree.length;
+        let mut dependency_roots = Vec::new();
+        while position < length {
+            let remaining = length - position;
+            let max_power = 1u64 << (63 - remaining.leading_zeros());
+            let alignment = if position == 0 {
+                max_power
+            } else {
+                1u64 << position.trailing_zeros()
+            };
+            let leaves = max_power.min(alignment);
+            let index = position
+                .checked_mul(2)
+                .and_then(|value| value.checked_add(leaves - 1))
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "Sparse dependency Merkle index overflow".into(),
+                })?;
+            if index > MAX_TREE_INDEX || index > crate::encoding::JS_MAX_SAFE_UINT {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Sparse dependency exceeds Merkle storage address space".into(),
+                });
+            }
+            let node = source.tree_storage_node(index).await?.ok_or_else(|| {
+                HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Missing authenticated dependency Merkle node {index} while rebasing atom"
+                    ),
+                }
+            })?;
+            if node.hash.iter().all(|byte| *byte == 0) {
+                return Err(HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Dependency Merkle node {index} was cleared and cannot authenticate an atom rebase"
+                    ),
+                });
+            }
+            dependency_roots.push(node);
+            position =
+                position
+                    .checked_add(leaves)
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "Sparse dependency length overflow".into(),
+                    })?;
+        }
+
+        let mut changeset = self.tree.changeset();
+        for node in dependency_roots {
+            let mut iter = flat_tree::Iterator::new(node.index);
+            changeset.append_root(node, &mut iter)?;
+        }
+        changeset.fork = fork;
+        changeset.upgraded = true;
+        changeset.hash = Some(changeset.hash());
+        changeset.signature = None;
+        self.tree.commit(changeset)?;
+        self.bitfield.ensure_length(length);
+        Ok(())
+    }
+
+    /// Graft the authenticated suffix `[start, source.length())` from another
+    /// detached dependency state onto this core without replaying plaintext
+    /// appends.
+    ///
+    /// Named sessions persist their own sparse suffix but resolve the prefix
+    /// below `start` through the current parent. If that parent later rewrites a
+    /// dependency block to a different byte length, copying the branch's old
+    /// physical Data offsets is wrong. Reconstruct the suffix from Merkle state
+    /// and relocate only blocks that are actually available locally. Missing
+    /// blocks remain authenticated holes exactly as they do in CoreStorage.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn stage_sparse_suffix_from(
+        &mut self,
+        source: &mut Hypercore,
+        start: u64,
+    ) -> Result<(), HypercoreError> {
+        if self.tree.length != start {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "Sparse suffix target length {} does not match dependency boundary {start}",
+                    self.tree.length
+                ),
+            });
+        }
+        if start > source.tree.length {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "Sparse suffix boundary {start} exceeds source length {}",
+                    source.tree.length
+                ),
+            });
+        }
+        if start == source.tree.length {
+            return Ok(());
+        }
+
+        let source_base_offset = source.byte_offset(start).await?;
+        let target_base_offset = self.tree.byte_length;
+        let source_length = source.tree.length;
+        let source_fork = source.tree.fork;
+
+        self.stage_sparse_dependency_from(source, source_length, source_fork)
+            .await?;
+
+        // Copy only Merkle records wholly contained in the private suffix. A
+        // node spanning the dependency boundary contains the old parent's hash
+        // and must never overwrite the freshly materialized parent prefix.
+        let available = source.bitfield.count(start, source_length)?;
+        if available != 0 {
+            let first_node =
+                start
+                    .checked_mul(2)
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "Sparse suffix Merkle start overflow".into(),
+                    })?;
+            let end_node =
+                source_length
+                    .checked_mul(2)
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "Sparse suffix Merkle end overflow".into(),
+                    })?;
+            for index in first_node..end_node {
+                let left = flat_tree::left_span(index) / 2;
+                let right = flat_tree::right_span(index) / 2;
+                if left < start || right >= source_length {
+                    continue;
+                }
+                if let Some(node) = source.tree_storage_node(index).await? {
+                    self.tree.add_node(node);
+                }
+            }
+        }
+
+        // The Rust backend packs block bytes by logical byte offset. Rebase
+        // each locally available suffix block relative to the new parent's byte
+        // length; unavailable blocks still contribute their authenticated size
+        // through the grafted Merkle tree but consume no local Data bytes.
+        let mut next_available = source.bitfield.index_of(true, start)?;
+        while let Some(index) = next_available.filter(|index| *index < source_length) {
+            let source_offset = source.byte_offset(index).await?;
+            let relative = source_offset
+                .checked_sub(source_base_offset)
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context:
+                        "Sparse suffix source byte offset moved before its dependency boundary"
+                            .into(),
+                })?;
+            let target_offset = target_base_offset.checked_add(relative).ok_or_else(|| {
+                HypercoreError::InvalidOperation {
+                    context: "Sparse suffix target byte offset overflow".into(),
+                }
+            })?;
+            let block = source.get_raw_local(index).await?.ok_or_else(|| {
+                HypercoreError::CorruptStorage {
+                    store: crate::Store::Data,
+                    context: Some(format!(
+                        "Bitfield marks named-session block {index} present but Data is missing"
+                    )),
+                }
+            })?;
+            self.persist_block_value(index, &block, target_offset)
+                .await?;
+            self.bitfield.set(index, true)?;
+            next_available = match index.checked_add(1) {
+                Some(next) => source.bitfield.index_of(true, next)?,
+                None => None,
+            };
+        }
+
+        Ok(())
+    }
+
+    /// Stage a dependency checkout in memory without writing an oplog entry or
+    /// requiring a signing key. This is used while materializing a storage-atom
+    /// view against a parent that advanced after the atom was created. A later
+    /// semantic append/truncate writes the final authenticated head.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn stage_dependency_checkout(
+        &mut self,
+        length: u64,
+        fork: u64,
+    ) -> Result<(), HypercoreError> {
+        if length > self.tree.length {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "Cannot stage dependency checkout {length} beyond current length {}",
+                    self.tree.length
+                ),
+            });
+        }
+        let old_length = self.tree.length;
+        let mut changeset = self.changeset_at(length, fork).await?;
+        changeset.fork = fork;
+        changeset.upgraded = true;
+        changeset.hash = Some(changeset.hash());
+        changeset.signature = None;
+        self.tree.commit(changeset)?;
+        if length < old_length {
+            self.bitfield
+                .set_range(length, old_length - length, false)?;
+        }
+        self.header.hints.contiguous_length = self.header.hints.contiguous_length.min(length);
+        self.header.hints.remote_contiguous_length =
+            self.header.hints.remote_contiguous_length.min(length);
+        Ok(())
+    }
+
+    /// Persist the Merkle head currently staged in memory without appending a
+    /// block or performing another logical truncate.
+    ///
+    /// Storage atoms keep their last published head as the dependency boundary
+    /// for the next epoch. If the parent later advances or reorganizes, an empty
+    /// atom flush still has to publish that staged checkout. A normal `flush()`
+    /// only writes dirty tree/bitfield pages and would leave the parent header at
+    /// its newer head, so write an explicit tree upgrade here.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn persist_staged_head(
+        &mut self,
+        key_pair: Option<&PartialKeypair>,
+    ) -> Result<(), HypercoreError> {
+        let mut changeset = self.tree.changeset();
+        changeset.fork = self.tree.fork;
+        changeset.upgraded = true;
+
+        if let Some(secret) = key_pair.and_then(|pair| pair.secret.as_ref()) {
+            let verifier =
+                self.verifier
+                    .as_ref()
+                    .ok_or_else(|| HypercoreError::InvalidSignature {
+                        context:
+                            "Cannot sign an atom dependency head before the core manifest is known"
+                                .into(),
+                    })?;
+            changeset.hash_and_sign(verifier, secret)?;
+        } else {
+            // A storage atom is allowed to publish an unsigned local head. This
+            // is important for read-only/keyless storage views: publication is
+            // a storage transaction, not a second user-level append requiring a
+            // signing key that the atom did not need to retain.
+            changeset.hash = Some(changeset.hash());
+            changeset.signature = None;
+        }
+
+        let oplog_checkpoint = self.oplog.clone();
+        let outcome = self
+            .oplog
+            .append_changeset(&changeset, None, false, &self.header)?;
+        self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
+            .await?;
+        self.header = outcome.header;
+        self.flush_bitfield_and_tree_and_oplog(false).await
     }
 
     #[cfg(feature = "shared-core")]
     pub(crate) async fn append_session<A: AsRef<[u8]>, B: AsRef<[A]>>(
         &mut self,
         batch: B,
-        key_pair: Option<&PartialKeypair>,
-        unsigned: bool,
+        options: AppendOptions<'_>,
+        encryption_fork: Option<u64>,
     ) -> Result<AppendOutcome, HypercoreError> {
         let readonly = self.readonly;
         self.readonly = false;
-        let result = self.append_batch_with_options(
-            batch,
-            AppendOptions { key_pair, writable: unsigned, ..AppendOptions::default() },
-        ).await;
+        let result = self
+            .append_batch_with_options_and_encryption_fork(batch, options, encryption_fork)
+            .await;
         self.readonly = readonly;
         result
+    }
+
+    /// Append blocks that are already application-encoded and encrypted. This is
+    /// used by session-local custom encryption providers so the core-wide default
+    /// provider is not applied a second time.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn append_session_encoded<A: AsRef<[u8]>, B: AsRef<[A]>>(
+        &mut self,
+        batch: B,
+        options: AppendOptions<'_>,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        self.ensure_open()?;
+        let batch = batch.as_ref();
+        if self.repair_mode {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot append while repair mode is on".into(),
+            });
+        }
+        if self.readonly {
+            return Err(HypercoreError::NotWritable);
+        }
+        let effective_key_pair = options.key_pair.or(self.key_pair.as_ref());
+        if options.signature.is_none()
+            && !options.writable
+            && effective_key_pair
+                .and_then(|key_pair| key_pair.secret.as_ref())
+                .is_none()
+        {
+            return Err(HypercoreError::NotWritable);
+        }
+        for block in batch {
+            if block.as_ref().len() > MAX_SUGGESTED_BLOCK_SIZE {
+                return Err(HypercoreError::BadArgument {
+                    context: format!(
+                        "Appended block exceeds the maximum suggested block size ({MAX_SUGGESTED_BLOCK_SIZE} bytes)"
+                    ),
+                });
+            }
+        }
+        let batch_blocks = u64::try_from(batch.len()).map_err(|_| HypercoreError::BadArgument {
+            context: "Append batch length does not fit in u64".into(),
+        })?;
+        let new_length = self.tree.length.checked_add(batch_blocks).ok_or_else(|| {
+            HypercoreError::BadArgument {
+                context: "Hypercore length overflow".into(),
+            }
+        })?;
+        if options.max_length.is_some_and(|max| new_length > max) {
+            return Ok(AppendOutcome {
+                length: self.tree.length,
+                byte_length: self.tree.byte_length,
+            });
+        }
+        if self.verifier.is_none()
+            && effective_key_pair.is_some_and(|key_pair| key_pair.public.to_bytes() == self.key)
+        {
+            if self.stage_manifest(crate::crypto::default_signer_manifest(self.key), true)? {
+                #[cfg(feature = "replication")]
+                let _ = self.events.send(crate::replication::events::DataUpgrade {});
+            }
+        }
+        if batch.is_empty() {
+            self.flush().await?;
+            return Ok(AppendOutcome {
+                length: self.tree.length,
+                byte_length: self.tree.byte_length,
+            });
+        }
+        self.append_encoded_batch(batch, options).await
+    }
+
+    /// Stream a named-session suffix into this core while producing only one
+    /// authenticated head/oplog update.
+    ///
+    /// The caller wraps this in a recoverable storage transaction. Data blocks
+    /// are copied one at a time, so commit memory is bounded by one block plus
+    /// the Merkle changeset instead of a full suffix or a sequence of 128-block
+    /// public appends with intermediate signatures.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn commit_named_suffix_from(
+        &mut self,
+        source: &mut Hypercore,
+        start: u64,
+        end: u64,
+        key_pair: Option<&PartialKeypair>,
+        signature: Option<&[u8]>,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        let readonly = self.readonly;
+        self.readonly = false;
+        let result = self
+            .commit_named_suffix_from_inner(source, start, end, key_pair, signature)
+            .await;
+        self.readonly = readonly;
+        result
+    }
+
+    #[cfg(feature = "shared-core")]
+    async fn commit_named_suffix_from_inner(
+        &mut self,
+        source: &mut Hypercore,
+        start: u64,
+        end: u64,
+        key_pair: Option<&PartialKeypair>,
+        signature: Option<&[u8]>,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        self.ensure_open()?;
+        if self.repair_mode {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot append while repair mode is on".into(),
+            });
+        }
+        if start != self.tree.length || end < start || end > source.length() {
+            return Err(HypercoreError::BadArgument {
+                context: format!(
+                    "Invalid named commit range {start}..{end} for destination length {} and source length {}",
+                    self.tree.length,
+                    source.length(),
+                ),
+            });
+        }
+        if start == end {
+            return Ok(AppendOutcome {
+                length: self.tree.length,
+                byte_length: self.tree.byte_length,
+            });
+        }
+
+        let effective_key_pair = key_pair.cloned().or_else(|| self.key_pair.clone());
+        if self.verifier.is_none()
+            && effective_key_pair
+                .as_ref()
+                .is_some_and(|pair| pair.public.to_bytes() == self.key)
+        {
+            if self.stage_manifest(crate::crypto::default_signer_manifest(self.key), true)? {
+                #[cfg(feature = "replication")]
+                let _ = self.events.send(crate::replication::events::DataUpgrade {});
+            }
+        }
+
+        let verifier = self
+            .verifier
+            .clone()
+            .ok_or_else(|| HypercoreError::InvalidSignature {
+                context: "Cannot verify a named-session commit before the core manifest is known"
+                    .into(),
+            })?;
+        let signing_key = if signature.is_none() {
+            Some(
+                effective_key_pair
+                    .as_ref()
+                    .and_then(|pair| pair.secret.as_ref())
+                    .ok_or(HypercoreError::NotWritable)?,
+            )
+        } else {
+            None
+        };
+
+        let encryption_fork = self.header.tree.fork;
+        let mut changeset = self.tree.changeset();
+        for index in start..end {
+            let Some(plain) = source.get(index).await? else {
+                return Err(HypercoreError::InvalidOperation {
+                    context: format!("Named-session commit source is missing block {index}"),
+                });
+            };
+            if plain.len() > MAX_SUGGESTED_BLOCK_SIZE {
+                return Err(HypercoreError::BadArgument {
+                    context: format!(
+                        "Appended block exceeds the maximum suggested block size ({MAX_SUGGESTED_BLOCK_SIZE} bytes)"
+                    ),
+                });
+            }
+
+            let encoded = if let Some(encryption) = self.encryption.as_ref() {
+                let encoded_len = plain
+                    .len()
+                    .checked_add(DefaultEncryption::PADDING)
+                    .ok_or_else(|| HypercoreError::BadArgument {
+                        context: "Encrypted block length overflow".into(),
+                    })?;
+                let mut encoded = vec![0u8; encoded_len];
+                encoded[DefaultEncryption::PADDING..].copy_from_slice(&plain);
+                encryption.encrypt(index, &mut encoded, encryption_fork)?;
+                encoded
+            } else {
+                plain
+            };
+
+            let data_offset = changeset.byte_length;
+            changeset.append(&encoded)?;
+            self.persist_block_value_owned(index, encoded, data_offset)
+                .await?;
+        }
+
+        if self
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.prologue.as_ref())
+            .is_some_and(|p| changeset.length < p.length)
+        {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Append is not consistent with manifest prologue".into(),
+            });
+        }
+        if let Some(signature) = signature {
+            changeset.verify_and_set_signature(signature, &verifier)?;
+        } else {
+            changeset.hash_and_sign(&verifier, signing_key.expect("signing key checked above"))?;
+        }
+
+        let bitfield_update = BitfieldUpdate {
+            drop: false,
+            start: changeset.ancestors,
+            length: changeset.batch_length,
+        };
+        let oplog_checkpoint = self.oplog.clone();
+        let outcome = self.oplog.append_changeset(
+            &changeset,
+            Some(bitfield_update.clone()),
+            false,
+            &self.header,
+        )?;
+        self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
+            .await?;
+        self.header = outcome.header;
+        self.bitfield.update(&bitfield_update)?;
+        update_contiguous_length(&mut self.header, &self.bitfield, &bitfield_update)?;
+        self.tree.commit(changeset)?;
+        self.flush_bitfield_and_tree_and_oplog(false).await?;
+
+        #[cfg(feature = "replication")]
+        {
+            let _ = self.events.send(crate::replication::events::DataUpgrade {});
+            let _ = self
+                .events
+                .send(crate::replication::events::Have::from(&bitfield_update));
+            self.emit_group_update();
+        }
+
+        Ok(AppendOutcome {
+            length: self.tree.length,
+            byte_length: self.tree.byte_length,
+        })
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn persist_staged_session_head(
+        &mut self,
+        key_pair: Option<&PartialKeypair>,
+        signature: Option<&[u8]>,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        self.ensure_open()?;
+        let verifier = self
+            .verifier
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidSignature {
+                context: "Cannot verify a session commit before the core manifest is known".into(),
+            })?;
+        let mut changeset = self.tree.changeset();
+        changeset.upgraded = true;
+        if let Some(signature) = signature {
+            changeset.verify_and_set_signature(signature, verifier)?;
+        } else {
+            let secret = key_pair
+                .or(self.key_pair.as_ref())
+                .and_then(|pair| pair.secret.as_ref())
+                .ok_or(HypercoreError::NotWritable)?;
+            changeset.hash_and_sign(verifier, secret)?;
+        }
+        let oplog_checkpoint = self.oplog.clone();
+        let outcome = self
+            .oplog
+            .append_changeset(&changeset, None, false, &self.header)?;
+        self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
+            .await?;
+        self.header = outcome.header;
+        self.tree.commit(changeset)?;
+        self.flush_bitfield_and_tree_and_oplog(false).await?;
+        Ok(AppendOutcome {
+            length: self.tree.length,
+            byte_length: self.tree.byte_length,
+        })
     }
 
     #[cfg(feature = "shared-core")]
     pub(crate) async fn truncate_session(
         &mut self,
         length: u64,
-        fork: Option<u64>,
-        key_pair: Option<&PartialKeypair>,
+        options: TruncateOptions<'_>,
         unsigned: bool,
     ) -> Result<AppendOutcome, HypercoreError> {
         if unsigned {
-            if fork.is_some_and(|candidate| candidate != self.tree.fork) {
-                return Err(HypercoreError::InvalidOperation {
-                    context: "Unsigned session truncation cannot change fork".into(),
-                });
-            }
-            return self.truncate_branch(length).await;
+            return self.truncate_unsigned_branch(length, options.fork).await;
         }
         let readonly = self.readonly;
         self.readonly = false;
-        let result = self.truncate_with_options(
-            length,
-            TruncateOptions { fork, key_pair, ..TruncateOptions::default() },
-        ).await;
+        let result = self.truncate_with_options(length, options).await;
         self.readonly = readonly;
         result
     }
@@ -783,10 +1942,10 @@ impl Hypercore {
         Info {
             key: self.key,
             discovery_key: self.discovery_key(),
-            length: self.tree.length,
+            length: self.length(),
             byte_length: self.byte_length(),
-            contiguous_length: self.header.hints.contiguous_length,
-            fork: self.tree.fork,
+            contiguous_length: self.contiguous_length(),
+            fork: self.fork(),
             padding: self.padding() as u64,
             storage: None,
         }
@@ -795,8 +1954,16 @@ impl Hypercore {
     /// Get core info including physical disk allocation when the storage backend exposes it.
     pub async fn info_with_storage(&self) -> Info {
         let mut info = self.info();
+        if self.closed {
+            return info;
+        }
         if let Some((oplog, tree, blocks, bitfield)) = self.storage.disk_usage() {
-            info.storage = Some(StorageUsage { oplog, tree, blocks, bitfield });
+            info.storage = Some(StorageUsage {
+                oplog,
+                tree,
+                blocks,
+                bitfield,
+            });
         }
         info
     }
@@ -805,7 +1972,7 @@ impl Hypercore {
     #[instrument(err, skip_all, fields(data_len = data.len()))]
     pub async fn append(&mut self, data: &[u8]) -> Result<AppendOutcome, HypercoreError> {
         self.ensure_open()?;
-        self.append_batch_with_options(&[data], AppendOptions::default()).await
+        Box::pin(self.append_batch_with_options(&[data], AppendOptions::default())).await
     }
 
     /// Appends a given batch of data slices to the hypercore.
@@ -814,7 +1981,7 @@ impl Hypercore {
         &mut self,
         batch: B,
     ) -> Result<AppendOutcome, HypercoreError> {
-        self.append_batch_with_options(batch, AppendOptions::default()).await
+        Box::pin(self.append_batch_with_options(batch, AppendOptions::default())).await
     }
 
     /// Append blocks with the same signature/key/max-length controls as Hypercore JS.
@@ -824,49 +1991,104 @@ impl Hypercore {
         batch: B,
         options: AppendOptions<'_>,
     ) -> Result<AppendOutcome, HypercoreError> {
+        Box::pin(self.append_batch_with_options_and_encryption_fork(batch, options, None)).await
+    }
+
+    async fn append_batch_with_options_and_encryption_fork<A: AsRef<[u8]>, B: AsRef<[A]>>(
+        &mut self,
+        batch: B,
+        options: AppendOptions<'_>,
+        encryption_fork: Option<u64>,
+    ) -> Result<AppendOutcome, HypercoreError> {
         self.ensure_open()?;
         let batch = batch.as_ref();
         if self.repair_mode {
-            return Err(HypercoreError::InvalidOperation { context: "Cannot append while repair mode is on".into() });
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot append while repair mode is on".into(),
+            });
         }
         if self.readonly {
             return Err(HypercoreError::NotWritable);
         }
-        if batch.is_empty() {
-            self.flush().await?;
-            return Ok(AppendOutcome { length: self.tree.length, byte_length: self.tree.byte_length });
+        let effective_key_pair = options.key_pair.or(self.key_pair.as_ref());
+        if options.signature.is_none()
+            && !options.writable
+            && effective_key_pair
+                .and_then(|key_pair| key_pair.secret.as_ref())
+                .is_none()
+        {
+            // Hypercore JS rejects a non-writable default session before encoding
+            // values or staging a compat manifest.
+            return Err(HypercoreError::NotWritable);
+        }
+        // Hypercore JS validates every encoded application value in Hypercore.append
+        // before SessionState.append applies maxLength. Keep that ordering observable:
+        // an oversized block is still BAD_ARGUMENT even when max_length would make the
+        // append a no-op. Encryption's preappend hook runs only after both checks.
+        for block in batch {
+            if block.as_ref().len() > MAX_SUGGESTED_BLOCK_SIZE {
+                return Err(HypercoreError::BadArgument {
+                    context: format!(
+                        "Appended block exceeds the maximum suggested block size ({MAX_SUGGESTED_BLOCK_SIZE} bytes)"
+                    ),
+                });
+            }
         }
 
         let batch_blocks = u64::try_from(batch.len()).map_err(|_| HypercoreError::BadArgument {
             context: "Append batch length does not fit in u64".into(),
         })?;
-        let new_length = self.tree.length.checked_add(batch_blocks).ok_or_else(|| HypercoreError::BadArgument {
-            context: "Hypercore length overflow".into(),
+        let new_length = self.tree.length.checked_add(batch_blocks).ok_or_else(|| {
+            HypercoreError::BadArgument {
+                context: "Hypercore length overflow".into(),
+            }
         })?;
         if options.max_length.is_some_and(|max| new_length > max) {
-            return Ok(AppendOutcome { length: self.tree.length, byte_length: self.tree.byte_length });
+            return Ok(AppendOutcome {
+                length: self.tree.length,
+                byte_length: self.tree.byte_length,
+            });
         }
 
-        // Hypercore JS validates the encoded application value before its encryption
-        // preappend hook adds the eight-byte fork padding. The encrypted storage block
-        // may therefore be MAX_SUGGESTED_BLOCK_SIZE + PADDING bytes.
-        for block in batch {
-            if block.as_ref().len() > MAX_SUGGESTED_BLOCK_SIZE {
-                return Err(HypercoreError::BadArgument {
-                    context: format!("Appended block exceeds the maximum suggested block size ({MAX_SUGGESTED_BLOCK_SIZE} bytes)"),
-                });
+        if self.verifier.is_none()
+            && effective_key_pair.is_some_and(|key_pair| key_pair.public.to_bytes() == self.key)
+        {
+            // SessionState.append in Hypercore JS stages the compat manifest in the
+            // current write batch before signing. If a later signing/preappend step
+            // fails, the manifest remains visible in memory but is not durable after
+            // reopen. Do the same here instead of flushing it as a separate commit.
+            if self.stage_manifest(crate::crypto::default_signer_manifest(self.key), true)? {
+                #[cfg(feature = "replication")]
+                {
+                    // JS calls replicator.onupgrade() as soon as _setManifest stages
+                    // authentication metadata in SessionState.append.
+                    let _ = self.events.send(crate::replication::events::DataUpgrade {});
+                }
             }
         }
 
+        if batch.is_empty() {
+            self.flush().await?;
+            return Ok(AppendOutcome {
+                length: self.tree.length,
+                byte_length: self.tree.byte_length,
+            });
+        }
+
+        // The encrypted storage block may be MAX_SUGGESTED_BLOCK_SIZE + PADDING bytes.
+
         if let Some(encryption) = self.encryption.as_ref() {
             let start = self.tree.length;
-            let fork = self.header.tree.fork;
+            let fork = encryption_fork.unwrap_or(self.header.tree.fork);
             let mut encoded = Vec::with_capacity(batch.len());
             for (offset, source) in batch.iter().enumerate() {
                 let plain = source.as_ref();
-                let encoded_len = plain.len().checked_add(DefaultEncryption::PADDING).ok_or_else(|| {
-                    HypercoreError::BadArgument { context: "Encrypted block length overflow".into() }
-                })?;
+                let encoded_len = plain
+                    .len()
+                    .checked_add(DefaultEncryption::PADDING)
+                    .ok_or_else(|| HypercoreError::BadArgument {
+                        context: "Encrypted block length overflow".into(),
+                    })?;
                 let mut block = vec![0u8; encoded_len];
                 block[DefaultEncryption::PADDING..].copy_from_slice(plain);
                 encryption.encrypt(start + offset as u64, &mut block, fork)?;
@@ -886,24 +2108,49 @@ impl Hypercore {
         let mut changeset = self.tree.changeset();
         let mut batch_length = 0usize;
         for data in batch {
-            batch_length = batch_length.checked_add(changeset.append(data.as_ref())?).ok_or_else(|| {
-                HypercoreError::BadArgument { context: "Append byte length overflow".into() }
-            })?;
+            batch_length = batch_length
+                .checked_add(changeset.append(data.as_ref())?)
+                .ok_or_else(|| HypercoreError::BadArgument {
+                    context: "Append byte length overflow".into(),
+                })?;
         }
-        if self.manifest.as_ref().and_then(|manifest| manifest.prologue.as_ref()).is_some_and(|p| changeset.length < p.length) {
-            return Err(HypercoreError::InvalidOperation { context: "Append is not consistent with manifest prologue".into() });
+        if self
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.prologue.as_ref())
+            .is_some_and(|p| changeset.length < p.length)
+        {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Append is not consistent with manifest prologue".into(),
+            });
         }
 
         if let Some(signature) = options.signature {
-            let verifier = self.verifier.as_ref().ok_or_else(|| HypercoreError::InvalidSignature {
-                context: "Cannot verify an append signature before the core manifest is known".into(),
-            })?;
+            let verifier =
+                self.verifier
+                    .as_ref()
+                    .ok_or_else(|| HypercoreError::InvalidSignature {
+                        context:
+                            "Cannot verify an append signature before the core manifest is known"
+                                .into(),
+                    })?;
             changeset.verify_and_set_signature(signature, verifier)?;
         } else if let Some(key_pair) = options.key_pair.or(self.key_pair.as_ref()) {
-            let secret = key_pair.secret.as_ref().ok_or(HypercoreError::NotWritable)?;
-            let verifier = self.verifier.as_ref().ok_or_else(|| HypercoreError::InvalidSignature {
-                context: "Cannot sign an append before the core manifest is known".into(),
+            let secret = key_pair.secret.as_ref().ok_or_else(|| {
+                if options.writable {
+                    HypercoreError::BadArgument {
+                        context: "No signing secret was passed".into(),
+                    }
+                } else {
+                    HypercoreError::NotWritable
+                }
             })?;
+            let verifier =
+                self.verifier
+                    .as_ref()
+                    .ok_or_else(|| HypercoreError::InvalidSignature {
+                        context: "Cannot sign an append before the core manifest is known".into(),
+                    })?;
             changeset.hash_and_sign(verifier, secret)?;
         } else if options.writable {
             changeset.hash = Some(changeset.hash());
@@ -912,24 +2159,54 @@ impl Hypercore {
             return Err(HypercoreError::NotWritable);
         }
 
-        let info = self.block_store.append_batch(batch, batch_length, self.tree.byte_length);
-        self.storage.flush_info(info).await?;
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            let start = self.tree.length;
+            for (offset, data) in batch.iter().enumerate() {
+                let offset = u64::try_from(offset).map_err(|_| HypercoreError::BadArgument {
+                    context: "Hypercore block index overflow".into(),
+                })?;
+                let index =
+                    start
+                        .checked_add(offset)
+                        .ok_or_else(|| HypercoreError::BadArgument {
+                            context: "Hypercore block index overflow".into(),
+                        })?;
+                self.storage
+                    .corestore_stage_block_put(index, data.as_ref())?;
+            }
+        } else {
+            let info = self
+                .block_store
+                .append_batch(batch, batch_length, self.tree.byte_length);
+            self.storage.flush_info(info).await?;
+        }
+
+        #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
+        {
+            let info = self
+                .block_store
+                .append_batch(batch, batch_length, self.tree.byte_length);
+            self.storage.flush_info(info).await?;
+        }
 
         let bitfield_update = BitfieldUpdate {
             drop: false,
             start: changeset.ancestors,
             length: changeset.batch_length,
         };
+        let oplog_checkpoint = self.oplog.clone();
         let outcome = self.oplog.append_changeset(
             &changeset,
             Some(bitfield_update.clone()),
             false,
             &self.header,
         )?;
-        self.storage.flush_infos(&outcome.infos_to_flush).await?;
+        self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
+            .await?;
         self.header = outcome.header;
-        self.bitfield.update(&bitfield_update);
-        update_contiguous_length(&mut self.header, &self.bitfield, &bitfield_update);
+        self.bitfield.update(&bitfield_update)?;
+        update_contiguous_length(&mut self.header, &self.bitfield, &bitfield_update)?;
         self.tree.commit(changeset)?;
 
         if self.should_flush_bitfield_and_tree_and_oplog() {
@@ -941,17 +2218,22 @@ impl Hypercore {
             use tracing::trace;
             trace!(bitfield_update = ?bitfield_update, "Hypercore.append_batch emit DataUpgrade & Have");
             let _ = self.events.send(crate::replication::events::DataUpgrade {});
-            let _ = self.events.send(crate::replication::events::Have::from(&bitfield_update));
+            let _ = self
+                .events
+                .send(crate::replication::events::Have::from(&bitfield_update));
             self.emit_group_update();
         }
 
-        Ok(AppendOutcome { length: self.tree.length, byte_length: self.tree.byte_length })
+        Ok(AppendOutcome {
+            length: self.tree.length,
+            byte_length: self.tree.byte_length,
+        })
     }
 
     #[cfg(feature = "replication")]
     /// Subscribe to core events relevant to replication
-    pub fn event_subscribe(&self) -> async_broadcast::Receiver<crate::replication::events::Event> {
-        self.events.channel.new_receiver()
+    pub fn event_subscribe(&self) -> crate::replication::events::EventReceiver {
+        self.events.subscribe()
     }
 
     #[cfg(feature = "replication")]
@@ -971,28 +2253,53 @@ impl Hypercore {
     /// Check if core has the block at the given `index` locally.
     #[instrument(ret, skip(self))]
     pub fn has(&self, index: u64) -> bool {
+        self.bitfield.get(index).unwrap_or(false)
+    }
+
+    pub(crate) fn has_checked(&self, index: u64) -> Result<bool, HypercoreError> {
         self.bitfield.get(index)
     }
 
     /// Check whether every block in `[start, end)` is locally available.
     #[instrument(ret, skip(self))]
     pub fn has_range(&self, start: u64, end: u64) -> Result<bool, HypercoreError> {
-        if end <= start { return Ok(true); }
-        Ok(self.bitfield.has_range(start, end))
+        if end <= start {
+            return Ok(true);
+        }
+        self.bitfield.has_range(start, end)
     }
 
     /// First locally available block at or after `start`. Used by the replication
     /// scheduler to answer large wants without scanning absent blocks one by one.
     #[cfg(feature = "replication")]
-    pub(crate) fn next_available(&self, start: u64) -> Option<u64> {
+    pub(crate) fn next_available(&self, start: u64) -> Result<Option<u64>, HypercoreError> {
         self.bitfield.index_of(true, start)
+    }
+
+    /// First locally missing block at or after `start`. Range replication uses
+    /// this to expand a logical download without allocating one request object
+    /// per block in the requested span.
+    #[cfg(feature = "replication")]
+    pub(crate) fn next_missing(&self, start: u64) -> Result<Option<u64>, HypercoreError> {
+        self.bitfield.index_of(false, start)
+    }
+
+    /// Last locally missing block at or before `end`. Range replication uses
+    /// this to mirror Hypercore JS `clampRange()` without scanning every block.
+    #[cfg(feature = "replication")]
+    pub(crate) fn previous_missing(&self, end: u64) -> Result<Option<u64>, HypercoreError> {
+        self.bitfield.last_index_of(false, end)
     }
 
     /// Encode local availability exactly like `Bitfield.want()` in Hypercore JS.
     /// Starts are 32-bit aligned and responses are split at 2,097,152-bit
     /// segment boundaries.
     #[cfg(feature = "replication")]
-    pub(crate) fn availability_bitfields(&self, mut start: u64, mut length: u64) -> Vec<crate::messages::WireBitfield> {
+    pub(crate) fn availability_bitfields(
+        &self,
+        mut start: u64,
+        mut length: u64,
+    ) -> Result<Vec<crate::messages::WireBitfield>, HypercoreError> {
         const BITS_PER_SEGMENT: u64 = 2_097_152;
         if start & 31 != 0 {
             let d = start & 31;
@@ -1007,7 +2314,9 @@ impl Hypercore {
         while length > 0 {
             if let Some(allocated_words) = self.bitfield.segment_word_length(segment) {
                 let mut end = (segment_offset + length).min(BITS_PER_SEGMENT);
-                if end & 31 != 0 { end += 32 - (end & 31); }
+                if end & 31 != 0 {
+                    end += 32 - (end & 31);
+                }
 
                 let from_word = (segment_offset / 32) as usize;
                 let to_word = ((end / 32) as usize).min(allocated_words);
@@ -1015,7 +2324,7 @@ impl Hypercore {
                 let mut bitfield = Vec::with_capacity(to_word.saturating_sub(from_word));
                 if from_word < allocated_words {
                     for word in 0..(to_word - from_word) {
-                        bitfield.push(self.bitfield.word(first_word + word as u64));
+                        bitfield.push(self.bitfield.word(first_word + word as u64)?);
                     }
                 }
                 out.push(crate::messages::WireBitfield {
@@ -1031,16 +2340,56 @@ impl Hypercore {
             segment += 1;
             length = length.saturating_sub(BITS_PER_SEGMENT);
         }
-        out
+        Ok(out)
     }
 
     /// Read and decrypt a value at `index`, if it is locally available.
     #[instrument(err, skip(self))]
     pub async fn get(&mut self, index: u64) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.get_inner(index, true).await
+    }
+
+    /// Read and decrypt a block without emitting a best-effort replication request.
+    /// SharedCore uses this so it can emit exactly one durable request after releasing
+    /// the core mutex and before it starts waiting for replication.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn get_local(
+        &mut self,
+        index: u64,
+    ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.get_inner(index, false).await
+    }
+
+    async fn get_inner(
+        &mut self,
+        index: u64,
+        emit_request: bool,
+    ) -> Result<Option<Vec<u8>>, HypercoreError> {
         self.ensure_open()?;
-        if self.marking { self.mark_block(index, index + 1).await?; }
-        let Some(mut block) = self.get_raw(index).await? else { return Ok(None) };
+        if index > crate::encoding::JS_MAX_SAFE_UINT {
+            return Err(HypercoreError::BadArgument {
+                context: format!("Invalid block index {index}"),
+            });
+        }
+        if self.marking {
+            let end = index
+                .checked_add(1)
+                .ok_or_else(|| HypercoreError::BadArgument {
+                    context: "Block index is too large to mark".into(),
+                })?;
+            self.mark_block(index, end).await?;
+        }
+        let Some(mut block) = self.get_raw_inner(index, emit_request).await? else {
+            return Ok(None);
+        };
         if let Some(encryption) = self.encryption.as_ref() {
+            if block.len() < DefaultEncryption::PADDING {
+                // JS's default encryption provider slices away its eight-byte
+                // prefix even when a block predates encryption and is shorter
+                // than that prefix. The observable logical value is empty.
+                block.clear();
+                return Ok(Some(block));
+            }
             encryption.decrypt(index, &mut block)?;
             let plain_len = block.len() - DefaultEncryption::PADDING;
             block.copy_within(DefaultEncryption::PADDING.., 0);
@@ -1055,10 +2404,59 @@ impl Hypercore {
     /// payload, exactly as stored, hashed, proved and replicated by Hypercore JS.
     #[instrument(err, skip(self))]
     pub async fn get_raw(&mut self, index: u64) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.get_raw_inner(index, true).await
+    }
+
+    /// Read the raw local block without emitting a best-effort replication request.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn get_raw_local(
+        &mut self,
+        index: u64,
+    ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.get_raw_inner(index, false).await
+    }
+
+    /// Notify low-level/manual transports that a scheduler-owned block request
+    /// became live. The Replicator remains the request authority; this event is
+    /// only an observable wake-up/compatibility signal.
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn emit_get_request(&self, index: u64) {
+        self.events.send_on_get(index);
+    }
+
+    async fn get_raw_inner(
+        &mut self,
+        index: u64,
+        emit_request: bool,
+    ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        #[cfg(not(feature = "replication"))]
+        let _ = emit_request;
         self.ensure_open()?;
-        if !self.bitfield.get(index) {
+        if index > crate::encoding::JS_MAX_SAFE_UINT {
+            return Err(HypercoreError::BadArgument {
+                context: format!("Invalid block index {index}"),
+            });
+        }
+        if index >= self.tree.length {
             #[cfg(feature = "replication")]
-            {
+            if emit_request {
+                self.events.send_on_get(index);
+            }
+            return Ok(None);
+        }
+
+        // Hypercore JS always attempts `state.storage.read().getBlock(index)`
+        // before consulting the core-wide availability bitfield. This matters
+        // for reopened named sessions: their private suffix blocks are keyed
+        // in the session data namespace and remain directly readable even
+        // though they are not represented in the default core bitfield.
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            return self.storage.corestore_get_block(index);
+        }
+        if !self.bitfield.get(index)? {
+            #[cfg(feature = "replication")]
+            if emit_request {
                 use tracing::trace;
                 trace!(index, "Hypercore emit get event");
                 self.events.send_on_get(index);
@@ -1095,24 +2493,38 @@ impl Hypercore {
     pub async fn mark_block(&mut self, start: u64, end: u64) -> Result<(), HypercoreError> {
         self.ensure_open()?;
         // Hypercore JS treats an empty or reversed mark range as a no-op.
-        if end <= start { return Ok(()); }
-        self.marks.set_range(start, end - start, true);
+        if end <= start {
+            return Ok(());
+        }
+        let marks_checkpoint = self.marks.clone();
+        self.marks.set_range(start, end - start, true)?;
         let infos = self.marks.flush();
-        self.storage.flush_infos(&infos).await
+        if let Err(error) = self.storage.flush_infos(&infos).await {
+            self.marks = marks_checkpoint;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Delete all persisted GC marks.
     pub async fn clear_markings(&mut self) -> Result<(), HypercoreError> {
         self.ensure_open()?;
+        let marks_checkpoint = self.marks.clone();
         let info = self.marks.clear_all();
-        self.storage.flush_info(info).await
+        if let Err(error) = self.storage.flush_info(info).await {
+            self.marks = marks_checkpoint;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Start a mark-and-sweep pass. Existing marks are discarded first.
     pub async fn start_marking(&mut self) -> Result<(), HypercoreError> {
         self.ensure_open()?;
         if self.marking {
-            return Err(HypercoreError::InvalidOperation { context: "Hypercore cannot be GC'ed when already in GC mode".into() });
+            return Err(HypercoreError::InvalidOperation {
+                context: "Hypercore cannot be GC'ed when already in GC mode".into(),
+            });
         }
         self.clear_markings().await?;
         self.marking = true;
@@ -1125,7 +2537,7 @@ impl Hypercore {
         let mut removed = 0u64;
         let mut prev = self.tree.length;
         while prev > 0 {
-            let Some(mark) = self.marks.last_index_of(true, prev - 1) else {
+            let Some(mark) = self.marks.last_index_of(true, prev - 1)? else {
                 removed += self.clear_inner(0, prev).await?;
                 break;
             };
@@ -1148,10 +2560,14 @@ impl Hypercore {
 
     /// Clear local block data using Hypercore JS's current `{ diff: true }` semantics.
     ///
-    /// Hypercore 11.35.1 initializes the returned diff to `{ blocks: 0 }` but does not
+    /// Hypercore 11.35.2 initializes the returned diff to `{ blocks: 0 }` but does not
     /// update it in `SessionState.clear`, so the observable block count is always zero.
     #[instrument(err, skip(self))]
-    pub async fn clear_with_diff(&mut self, start: u64, end: u64) -> Result<ClearOutcome, HypercoreError> {
+    pub async fn clear_with_diff(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<ClearOutcome, HypercoreError> {
         self.clear_inner(start, end).await?;
         Ok(ClearOutcome { blocks: 0 })
     }
@@ -1162,7 +2578,7 @@ impl Hypercore {
             return Ok(0);
         }
         let end = end.min(self.tree.length);
-        let blocks = self.bitfield.count(start, end);
+        let blocks = self.bitfield.count(start, end)?;
 
         // Match SessionState.clear in Hypercore JS: drop tree nodes along the
         // cleared block's proof path while neither side is needed by any locally
@@ -1170,14 +2586,19 @@ impl Hypercore {
         // core from continuing to serve proof nodes that JS would have discarded.
         let mut tree_delete_indices = Vec::new();
         let mut iter = flat_tree::Iterator::new(start * 2);
-        while !self.tree.roots.iter().any(|root| root.index == iter.index()) {
+        while !self
+            .tree
+            .roots
+            .iter()
+            .any(|root| root.index == iter.index())
+        {
             let a = iter.index();
             let b = iter.sibling();
             iter.parent();
 
             let s = flat_tree::left_span(b) / 2;
             let e = flat_tree::right_span(b) / 2 + 1;
-            let has = !(s <= start && e <= end) && self.bitfield.count(s, e) != 0;
+            let has = !(s <= start && e <= end) && self.bitfield.count(s, e)? != 0;
             if has {
                 break;
             }
@@ -1192,12 +2613,15 @@ impl Hypercore {
         // impossible to locate.
         let clear_start = if start == 0 {
             0
-        } else if let Some(index) = self.bitfield.last_index_of(true, start - 1) {
+        } else if let Some(index) = self.bitfield.last_index_of(true, start - 1)? {
             index + 1
         } else {
             0
         };
-        let clear_end = self.bitfield.index_of(true, end).unwrap_or(self.tree.length);
+        let clear_end = self
+            .bitfield
+            .index_of(true, end)?
+            .unwrap_or(self.tree.length);
         let clear_byte_range = if clear_start < clear_end {
             let clear_offset = self.byte_offset(clear_start).await?;
             let end_offset = if clear_end == self.tree.length {
@@ -1219,18 +2643,25 @@ impl Hypercore {
             tree_clear_nodes.push((index, node));
         }
 
+        let oplog_checkpoint = self.oplog.clone();
         let infos_to_flush = self.oplog.clear(start, end)?;
-        self.storage.flush_infos(&infos_to_flush).await?;
-        self.bitfield.set_range(start, end - start, false);
+        self.persist_oplog_infos(oplog_checkpoint, &infos_to_flush)
+            .await?;
+        self.bitfield.set_range(start, end - start, false)?;
 
         if start < self.header.hints.contiguous_length {
             self.header.hints.contiguous_length = start;
         }
 
-        if let Some((clear_offset, clear_length)) = clear_byte_range
-            && clear_length != 0
-        {
-            self.storage.flush_info(self.block_store.clear(clear_offset, clear_length)).await?;
+        if let Some((clear_offset, clear_length)) = clear_byte_range {
+            self.clear_block_values(start, end, clear_offset, clear_length)
+                .await?;
+        } else {
+            #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+            if self.storage.is_corestore() {
+                self.storage
+                    .corestore_stage_block_delete_range(start, Some(end))?;
+            }
         }
 
         let tree_deletes = tree_clear_nodes
@@ -1262,28 +2693,47 @@ impl Hypercore {
 
     /// Current block length.
     pub const fn length(&self) -> u64 {
-        self.tree.length
+        if self.closed { 0 } else { self.tree.length }
     }
 
     /// Signed length of this state. A normal session signs its committed tree head.
     pub const fn signed_length(&self) -> u64 {
-        self.header.tree.length
+        if self.closed {
+            0
+        } else {
+            self.header.tree.length
+        }
     }
 
     /// Locally contiguous downloaded prefix, clamped to the current tree length.
     pub fn contiguous_length(&self) -> u64 {
-        self.header.hints.contiguous_length.min(self.tree.length)
+        if self.closed {
+            0
+        } else {
+            self.header.hints.contiguous_length.min(self.tree.length)
+        }
     }
 
     /// Highest contiguous remote prefix learned from peers on the current fork,
     /// clamped to this session's current tree length.
     pub fn remote_contiguous_length(&self) -> u64 {
-        self.header.hints.remote_contiguous_length.min(self.tree.length)
+        if self.closed {
+            0
+        } else {
+            self.header
+                .hints
+                .remote_contiguous_length
+                .min(self.tree.length)
+        }
     }
 
     /// Number of outstanding storage-recovery operations.
     pub const fn recovering(&self) -> u64 {
-        self.header.hints.recovering
+        if self.closed {
+            0
+        } else {
+            self.header.hints.recovering
+        }
     }
 
     /// Whether the core opened with an incomplete Merkle root set and is restricted to repair operations.
@@ -1292,12 +2742,19 @@ impl Hypercore {
     }
 
     #[cfg(feature = "replication")]
-    pub(crate) async fn update_remote_contiguous_length(&mut self, length: u64) -> Result<bool, HypercoreError> {
+    pub(crate) async fn update_remote_contiguous_length(
+        &mut self,
+        length: u64,
+    ) -> Result<bool, HypercoreError> {
         if length <= self.header.hints.remote_contiguous_length {
             return Ok(false);
         }
+        let previous = self.header.hints.remote_contiguous_length;
         self.header.hints.remote_contiguous_length = length;
-        self.flush_bitfield_and_tree_and_oplog(false).await?;
+        if let Err(error) = self.flush_bitfield_and_tree_and_oplog(false).await {
+            self.header.hints.remote_contiguous_length = previous;
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -1307,9 +2764,17 @@ impl Hypercore {
     }
 
     /// Current logical byte length, excluding per-block encryption padding.
-    pub fn byte_length(&self) -> u64 {
-        let padding = self.padding() as u64;
-        self.tree.byte_length.saturating_sub(self.tree.length.saturating_mul(padding))
+    ///
+    /// Hypercore JS computes this as encoded bytes minus one padding prefix per
+    /// authenticated block. Enabling encryption after short plaintext blocks
+    /// already exist can therefore make the public value negative.
+    pub fn byte_length(&self) -> i64 {
+        if self.closed {
+            return 0;
+        }
+        let logical = i128::from(self.tree.byte_length)
+            - i128::from(self.tree.length) * i128::from(self.padding() as u64);
+        i64::try_from(logical).unwrap_or(if logical < 0 { i64::MIN } else { i64::MAX })
     }
 
     /// Current authenticated/stored byte length, including encryption padding.
@@ -1319,15 +2784,21 @@ impl Hypercore {
 
     /// Encryption padding per block.
     pub fn padding(&self) -> usize {
-        self.encryption.as_ref().map_or(0, |_| DefaultEncryption::PADDING)
+        if self.manifest.is_some() && self.encryption.is_some() {
+            DefaultEncryption::PADDING
+        } else {
+            0
+        }
     }
 
     /// Whether this core uses legacy public-key identity semantics.
-    pub const fn compat(&self) -> bool { self.compat }
+    pub const fn compat(&self) -> bool {
+        self.compat
+    }
 
     /// Current fork.
     pub const fn fork(&self) -> u64 {
-        self.tree.fork
+        if self.closed { 0 } else { self.tree.fork }
     }
 
     /// Return the authentication manifest.
@@ -1337,7 +2808,16 @@ impl Hypercore {
 
     /// Return the canonical encoded manifest, matching `getManifest({ raw: true })`.
     pub fn manifest_raw(&self) -> Result<Option<Vec<u8>>, HypercoreError> {
-        self.manifest.as_ref().map(crate::encode_manifest).transpose()
+        use compact_encoding::CompactEncoding;
+        self.manifest
+            .as_ref()
+            .map(|manifest| {
+                let mut out = vec![0u8; manifest.encoded_size()?];
+                let rest = manifest.encode(&mut out)?;
+                debug_assert!(rest.is_empty());
+                Ok(out)
+            })
+            .transpose()
     }
 
     /// Access the local key pair when one is configured.
@@ -1354,7 +2834,7 @@ impl Hypercore {
 
     /// Whether this session can sign normal local writes with its current key pair.
     pub const fn writable(&self) -> bool {
-        self.writable
+        !self.closed && self.writable
     }
 
     /// Whether mutation was explicitly disabled for this session.
@@ -1364,27 +2844,50 @@ impl Hypercore {
 
     /// Enable Hypercore's built-in block encryption using an application encryption key.
     pub fn set_encryption_key(&mut self, key: [u8; 32]) {
-        self.encryption = Some(DefaultEncryption::new(key, &self.key, false, self.compat));
+        self.encryption = Some(DefaultEncryption::new(
+            key,
+            &self.key,
+            false,
+            self.compat,
+            self.compatibility_profile,
+        ));
     }
 
     /// Enable Hypercore's built-in block encryption using an already-derived block key.
     pub fn set_block_encryption_key(&mut self, key: [u8; 32]) {
-        self.encryption = Some(DefaultEncryption::new(key, &self.key, true, self.compat));
+        self.encryption = Some(DefaultEncryption::new(
+            key,
+            &self.key,
+            true,
+            self.compat,
+            self.compatibility_profile,
+        ));
     }
 
     /// Disable block encryption for this session. Stored blocks are not rewritten.
-    pub fn clear_encryption(&mut self) { self.encryption = None; }
+    pub fn clear_encryption(&mut self) {
+        self.encryption = None;
+    }
 
     /// Derive the non-compat block encryption key used by current Hypercore JS.
     pub fn block_encryption_key(key: &[u8; 32], encryption_key: &[u8; 32]) -> [u8; 32] {
         DefaultEncryption::block_encryption_key(key, encryption_key)
     }
 
-    /// Decode and install a canonical raw Hypercore manifest.
+    /// Decode and install a raw Hypercore manifest.
     pub async fn set_manifest_raw(&mut self, encoded: &[u8]) -> Result<bool, HypercoreError> {
         self.ensure_open()?;
-        let manifest = crate::parse_manifest(encoded, None)?;
-        self.set_manifest(manifest).await
+        use compact_encoding::CompactEncoding;
+        if self.manifest.is_some() {
+            return Ok(false);
+        }
+        let (manifest, _) = Manifest::decode(encoded)?;
+        if crate::crypto::manifest_hash(&manifest)? != self.key {
+            return Err(HypercoreError::InvalidChecksum {
+                context: "Manifest hash does not match core key".into(),
+            });
+        }
+        self.install_manifest(manifest, false).await
     }
 
     /// Install and persist an authentication manifest learned out-of-band or from replication.
@@ -1393,26 +2896,62 @@ impl Hypercore {
     /// Existing, different authentication material is never replaced implicitly.
     pub async fn set_manifest(&mut self, manifest: Manifest) -> Result<bool, HypercoreError> {
         self.ensure_open()?;
+        if self.manifest.is_some() {
+            return Ok(false);
+        }
+        let manifest = manifest.normalized_structured();
         manifest.validate()?;
-
-        if let Some(existing) = self.manifest.as_ref() {
-            if existing == &manifest {
-                return Ok(false);
-            }
+        if crate::crypto::manifest_hash(&manifest)? != self.key {
             return Err(HypercoreError::InvalidChecksum {
-                context: "Cannot replace an authenticated Hypercore manifest".into(),
+                context: "Manifest hash does not match core key".into(),
             });
         }
+        self.install_manifest(manifest, false).await
+    }
 
-        let strict = crate::crypto::manifest_hash(&manifest)? == self.key;
-        let compat = manifest.is_compat(&self.key);
-        if !strict && !compat {
-            return Err(HypercoreError::InvalidChecksum {
-                context: "Manifest does not authenticate Hypercore key".into(),
-            });
+    async fn install_manifest(
+        &mut self,
+        manifest: Manifest,
+        compat: bool,
+    ) -> Result<bool, HypercoreError> {
+        if self.manifest.is_some() {
+            return Ok(false);
         }
 
-        let compat = !strict && compat;
+        let compat_checkpoint = self.compat;
+        let encryption_checkpoint = self.encryption.clone();
+        let header_manifest_checkpoint = self.header.manifest.clone();
+        let manifest_checkpoint = self.manifest.clone();
+        let verifier_checkpoint = self.verifier.clone();
+
+        self.stage_manifest(manifest, compat)?;
+
+        // Persist all pending tree/bitfield state before rotating the oplog header; rotating the
+        // header truncates oplog entries and must therefore be atomic with their materialization.
+        if let Err(error) = self.flush_bitfield_and_tree_and_oplog(false).await {
+            self.compat = compat_checkpoint;
+            self.encryption = encryption_checkpoint;
+            self.header.manifest = header_manifest_checkpoint;
+            self.manifest = manifest_checkpoint;
+            self.verifier = verifier_checkpoint;
+            return Err(error);
+        }
+
+        #[cfg(feature = "replication")]
+        {
+            // A manifest-only response completes the same upgrade request that a
+            // tree-head upgrade would complete in Hypercore JS. Wake sessions that
+            // are waiting for authentication metadata before a seek/update.
+            let _ = self.events.send(crate::replication::events::DataUpgrade {});
+        }
+
+        Ok(true)
+    }
+
+    fn stage_manifest(&mut self, manifest: Manifest, compat: bool) -> Result<bool, HypercoreError> {
+        if self.manifest.is_some() {
+            return Ok(false);
+        }
         let verifier = Verifier::new(manifest.clone(), self.key, compat, self.legacy)?;
         self.compat = compat;
         if let Some(encryption) = self.encryption.as_mut() {
@@ -1422,43 +2961,209 @@ impl Hypercore {
         self.manifest = Some(manifest);
         self.verifier = Some(verifier);
 
-        // Persist all pending tree/bitfield state before rotating the oplog header; rotating the
-        // header truncates oplog entries and must therefore be atomic with their materialization.
-        self.flush_bitfield_and_tree_and_oplog(false).await?;
         Ok(true)
     }
 
     /// Read local user data associated with this core. User data is not authenticated or replicated.
-    pub fn get_user_data(&self, key: &str) -> Option<&[u8]> {
-        self.header.user_data(key)
+    ///
+    /// Corestore stores these as keyed records, so this returns an owned value
+    /// and performs a point read instead of requiring the full user-data
+    /// namespace to be materialized when the core opens.
+    pub async fn get_user_data(&mut self, key: &str) -> Result<Option<Vec<u8>>, HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            return self.storage.corestore_get_user_data(key);
+        }
+        Ok(self.header.user_data(key).map(<[u8]>::to_vec))
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn clear_user_data_namespace(&mut self) -> Result<(), HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            return self.storage.corestore_clear_user_data();
+        }
+        let keys: Vec<String> = self
+            .header
+            .user_data
+            .iter()
+            .map(|entry| entry.key.clone())
+            .collect();
+        for key in keys {
+            self.set_user_data(key, None).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn user_data_entries(
+        &mut self,
+    ) -> Result<Vec<(String, Vec<u8>)>, HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            return self.storage.corestore_user_data_entries();
+        }
+        Ok(self
+            .header
+            .user_data
+            .iter()
+            .map(|entry| (entry.key.clone(), entry.value.clone()))
+            .collect())
+    }
+
+    /// Rebase core-wide/local metadata in a branch onto its live dependency
+    /// without changing the branch's authenticated tree head.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn sync_dependency_metadata(
+        &mut self,
+        parent_user_data: &[(String, Vec<u8>)],
+        touched_user_data: &std::collections::HashMap<String, Option<Vec<u8>>>,
+        remote_contiguous_length: u64,
+        recovering: u64,
+    ) -> Result<(), HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            let current = self.storage.corestore_user_data_entries()?;
+            let current: std::collections::HashMap<String, Vec<u8>> = current.into_iter().collect();
+            let parent: std::collections::HashMap<&str, &[u8]> = parent_user_data
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_slice()))
+                .collect();
+            for key in current.keys() {
+                if !touched_user_data.contains_key(key) && !parent.contains_key(key.as_str()) {
+                    self.storage.corestore_set_user_data(key, None)?;
+                }
+            }
+            for (key, value) in parent_user_data {
+                if touched_user_data.contains_key(key) {
+                    continue;
+                }
+                if current.get(key) != Some(value) {
+                    self.storage.corestore_set_user_data(key, Some(value))?;
+                }
+            }
+            for (key, value) in touched_user_data {
+                if current.get(key).map(Vec::as_slice) != value.as_deref() {
+                    self.storage
+                        .corestore_set_user_data(key, value.as_deref())?;
+                }
+            }
+            let mut changed = false;
+            if self.header.hints.remote_contiguous_length != remote_contiguous_length {
+                self.header.hints.remote_contiguous_length = remote_contiguous_length;
+                changed = true;
+            }
+            if self.header.hints.recovering != recovering {
+                self.header.hints.recovering = recovering;
+                changed = true;
+            }
+            if changed {
+                self.flush_bitfield_and_tree_and_oplog(false).await?;
+            }
+            return Ok(());
+        }
+        let parent: std::collections::HashMap<&str, &[u8]> = parent_user_data
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_slice()))
+            .collect();
+        let mut changed = false;
+
+        let stale: Vec<String> = self
+            .header
+            .user_data
+            .iter()
+            .filter(|entry| {
+                !touched_user_data.contains_key(&entry.key)
+                    && !parent.contains_key(entry.key.as_str())
+            })
+            .map(|entry| entry.key.clone())
+            .collect();
+        for key in stale {
+            self.header.set_user_data(key, None);
+            changed = true;
+        }
+        for (key, value) in parent_user_data {
+            if touched_user_data.contains_key(key) {
+                continue;
+            }
+            if self.header.user_data(key) != Some(value.as_slice()) {
+                self.header.set_user_data(key.clone(), Some(value.clone()));
+                changed = true;
+            }
+        }
+        for (key, value) in touched_user_data {
+            if self.header.user_data(key) != value.as_deref() {
+                self.header.set_user_data(key.clone(), value.clone());
+                changed = true;
+            }
+        }
+        if self.header.hints.remote_contiguous_length != remote_contiguous_length {
+            self.header.hints.remote_contiguous_length = remote_contiguous_length;
+            changed = true;
+        }
+        if self.header.hints.recovering != recovering {
+            self.header.hints.recovering = recovering;
+            changed = true;
+        }
+        if changed {
+            self.flush_bitfield_and_tree_and_oplog(false).await?;
+        }
+        Ok(())
     }
 
     /// Set or delete local user data. Passing `None` deletes the key.
-    pub async fn set_user_data(&mut self, key: impl Into<String>, value: Option<Vec<u8>>) -> Result<bool, HypercoreError> {
+    pub async fn set_user_data(
+        &mut self,
+        key: impl Into<String>,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), HypercoreError> {
         self.ensure_open()?;
         let key = key.into();
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            let existing = self.storage.corestore_get_user_data(&key)?;
+            if existing.as_deref() == value.as_deref() {
+                return Ok(());
+            }
+            return self.storage.corestore_set_user_data(&key, value.as_deref());
+        }
         let existing = self.header.user_data(&key);
         if existing == value.as_deref() {
-            return Ok(false);
+            return Ok(());
         }
 
+        let header_checkpoint = self.header.clone();
         self.header.set_user_data(key, value);
         // User data is local state. Persist it immediately in the rotated header instead of
         // abusing an oplog value as a deletion sentinel (empty buffers are valid values).
-        self.flush_bitfield_and_tree_and_oplog(false).await?;
-        Ok(true)
+        if let Err(error) = self.flush_bitfield_and_tree_and_oplog(false).await {
+            self.header = header_checkpoint;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Return the authenticated tree hash at `length`.
     pub async fn tree_hash(&mut self, length: u64) -> Result<[u8; 32], HypercoreError> {
         self.ensure_open()?;
+        if length > crate::encoding::JS_MAX_SAFE_UINT {
+            return Err(HypercoreError::BadArgument {
+                context: format!("Invalid tree length {length}"),
+            });
+        }
         if length > self.tree.length {
-            return Err(HypercoreError::BadArgument { context: "tree_hash length exceeds core length".into() });
+            return Err(HypercoreError::InvalidOperation {
+                context: "Expected Merkle roots beyond the current tree length".into(),
+            });
         }
         let changeset = self.changeset_at(length, self.tree.fork).await?;
-        changeset.hash().as_ref().try_into().map_err(|_| HypercoreError::InvalidChecksum {
-            context: "Tree hash was not 32 bytes".into(),
-        })
+        changeset
+            .hash()
+            .as_ref()
+            .try_into()
+            .map_err(|_| HypercoreError::InvalidChecksum {
+                context: "Tree hash was not 32 bytes".into(),
+            })
     }
 
     /// Whether every Merkle root needed to prove the prefix at `length` is present locally.
@@ -1476,12 +3181,19 @@ impl Hypercore {
         }
 
         let mut roots = Vec::new();
-        flat_tree::full_roots(length.checked_mul(2).ok_or_else(|| HypercoreError::BadArgument {
-            context: "Upgradeable tree length overflow".into(),
-        })?, &mut roots);
+        flat_tree::full_roots(
+            length
+                .checked_mul(2)
+                .ok_or_else(|| HypercoreError::BadArgument {
+                    context: "Upgradeable tree length overflow".into(),
+                })?,
+            &mut roots,
+        );
         let instructions = roots
             .into_iter()
-            .map(|index| StoreInfoInstruction::new_content_allow_miss(crate::Store::Tree, index * 40, 40))
+            .map(|index| {
+                StoreInfoInstruction::new_content_allow_miss(crate::Store::Tree, index * 40, 40)
+            })
             .collect::<Vec<_>>();
         let infos = self.storage.read_infos_to_vec(&instructions).await?;
         Ok(infos.iter().all(|info| !info.miss))
@@ -1490,12 +3202,8 @@ impl Hypercore {
     /// Return the exact bytes signed by Hypercore for the tree at `length`/`fork`.
     pub async fn signable(&mut self, length: u64, fork: u64) -> Result<Box<[u8]>, HypercoreError> {
         self.ensure_open()?;
-        if length > self.tree.length {
-            return Err(HypercoreError::BadArgument { context: "signable length exceeds core length".into() });
-        }
-        let changeset = self.changeset_at(length, fork).await?;
-        let hash = changeset.hash();
-        Ok(crate::crypto::signable_tree(&self.key, &hash, length, fork))
+        let hash = self.tree_hash(length).await?;
+        crate::crypto::signable_tree(&self.key, &hash, length, fork)
     }
 
     /// Produce a partial multisignature proof for this core's current tree.
@@ -1517,8 +3225,8 @@ impl Hypercore {
 
         let to = to.unwrap_or(self.tree.length);
         if to > self.tree.length {
-            return Err(HypercoreError::BadArgument {
-                context: "Partial signature length exceeds core length".into(),
+            return Err(HypercoreError::InvalidOperation {
+                context: "Invalid partial-signature upgrade".into(),
             });
         }
 
@@ -1543,12 +3251,21 @@ impl Hypercore {
             Vec::new()
         } else {
             let proof = self
-                .create_proof(None, None, None, Some(RequestUpgrade { start: from, length: to - from }))
+                .create_proof(
+                    None,
+                    None,
+                    None,
+                    Some(RequestUpgrade {
+                        start: from,
+                        length: to - from,
+                    }),
+                )
                 .await?
                 .ok_or_else(|| HypercoreError::InvalidOperation {
                     context: "Could not create partial-signature upgrade proof".into(),
                 })?;
-            proof.upgrade
+            proof
+                .upgrade
                 .ok_or_else(|| HypercoreError::InvalidOperation {
                     context: "Partial-signature proof did not contain an upgrade".into(),
                 })?
@@ -1566,20 +3283,52 @@ impl Hypercore {
     /// Find the block containing logical byte offset `bytes`, returning `(block_index, block_offset)`.
     /// Encryption padding is excluded, matching Hypercore JS.
     pub async fn seek(&mut self, bytes: u64) -> Result<Option<(u64, u64)>, HypercoreError> {
-        self.ensure_open()?;
-        if bytes > self.byte_length() {
-            return Ok(None);
-        }
+        self.seek_with_padding(bytes, self.padding() as u64).await
+    }
 
-        let padding = self.padding() as u64;
+    pub(crate) async fn seek_with_padding(
+        &mut self,
+        bytes: u64,
+        padding: u64,
+    ) -> Result<Option<(u64, u64)>, HypercoreError> {
+        Ok(self.seek_with_padding_state(bytes, padding).await?.0)
+    }
+
+    pub(crate) async fn seek_with_padding_state(
+        &mut self,
+        bytes: u64,
+        padding: u64,
+    ) -> Result<(Option<(u64, u64)>, Option<(u64, u64)>), HypercoreError> {
         match self.tree.logical_seek(bytes, padding, None)? {
-            Either::Right(value) => Ok(value),
+            Either::Right(LogicalSeekResult::Found(index, offset)) => {
+                Ok((Some((index, offset)), None))
+            }
+            Either::Right(LogicalSeekResult::Pending { start, end }) => {
+                if self.closed {
+                    Err(HypercoreError::SessionClosed {
+                        context: "Hypercore is closed".into(),
+                    })
+                } else {
+                    Ok((None, Some((start, end))))
+                }
+            }
             Either::Left(mut instructions) => {
                 let mut infos = Vec::new();
                 loop {
                     infos.extend(self.storage.read_infos_to_vec(&instructions).await?);
                     match self.tree.logical_seek(bytes, padding, Some(&infos))? {
-                        Either::Right(value) => return Ok(value),
+                        Either::Right(LogicalSeekResult::Found(index, offset)) => {
+                            return Ok((Some((index, offset)), None));
+                        }
+                        Either::Right(LogicalSeekResult::Pending { start, end }) => {
+                            return if self.closed {
+                                Err(HypercoreError::SessionClosed {
+                                    context: "Hypercore is closed".into(),
+                                })
+                            } else {
+                                Ok((None, Some((start, end))))
+                            };
+                        }
                         Either::Left(next) => instructions = next,
                     }
                 }
@@ -1590,7 +3339,8 @@ impl Hypercore {
     /// Truncate to `length` and increment the fork, matching Hypercore JS defaults.
     pub async fn truncate(&mut self, length: u64) -> Result<AppendOutcome, HypercoreError> {
         self.ensure_open()?;
-        self.truncate_with_options(length, TruncateOptions::default()).await
+        self.truncate_with_options(length, TruncateOptions::default())
+            .await
     }
 
     /// Truncate with explicit fork/signature/key controls.
@@ -1601,19 +3351,40 @@ impl Hypercore {
     ) -> Result<AppendOutcome, HypercoreError> {
         self.ensure_open()?;
         if self.repair_mode {
-            return Err(HypercoreError::InvalidOperation { context: "Cannot truncate while repair mode is on".into() });
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot truncate while repair mode is on".into(),
+            });
         }
-        let fork = options.fork.unwrap_or_else(|| self.tree.fork.wrapping_add(1));
+        let fork = match options.fork {
+            Some(fork) => fork,
+            None => self
+                .tree
+                .fork
+                .checked_add(1)
+                .ok_or_else(|| HypercoreError::BadArgument {
+                    context: "Hypercore fork overflow".into(),
+                })?,
+        };
         if self.readonly && (length > 0 || fork != self.tree.fork) {
             return Err(HypercoreError::NotWritable);
         }
         if length > self.tree.length {
             return Err(HypercoreError::InvalidOperation {
-                context: format!("Not a truncation, {length} must be less or equal to {}", self.tree.length),
+                context: format!(
+                    "Not a truncation, {length} must be less or equal to {}",
+                    self.tree.length
+                ),
             });
         }
-        if self.manifest.as_ref().and_then(|manifest| manifest.prologue.as_ref()).is_some_and(|p| length < p.length) {
-            return Err(HypercoreError::InvalidOperation { context: "Truncation breaks manifest prologue".into() });
+        if self
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.prologue.as_ref())
+            .is_some_and(|p| length < p.length)
+        {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Truncation breaks manifest prologue".into(),
+            });
         }
 
         let old_length = self.tree.length;
@@ -1622,12 +3393,22 @@ impl Hypercore {
         changeset.upgraded = true;
 
         if let Some(signature) = options.signature {
-            let verifier = self.verifier.as_ref().ok_or_else(|| HypercoreError::InvalidSignature {
-                context: "Cannot verify a truncation signature before the core manifest is known".into(),
-            })?;
+            let verifier =
+                self.verifier
+                    .as_ref()
+                    .ok_or_else(|| HypercoreError::InvalidSignature {
+                        context:
+                            "Cannot verify a truncation signature before the core manifest is known"
+                                .into(),
+                    })?;
             changeset.verify_and_set_signature(signature, verifier)?;
-        } else if length == 0 && fork == self.tree.fork
-            && options.key_pair.or(self.key_pair.as_ref()).and_then(|pair| pair.secret.as_ref()).is_none()
+        } else if length == 0
+            && fork == self.tree.fork
+            && options
+                .key_pair
+                .or(self.key_pair.as_ref())
+                .and_then(|pair| pair.secret.as_ref())
+                .is_none()
         {
             // Hypercore JS permits the one non-writable truncation that cannot create a
             // new authenticated history: truncating to zero without changing the fork.
@@ -1636,27 +3417,43 @@ impl Hypercore {
             changeset.hash = Some(changeset.hash());
             changeset.signature = None;
         } else if let Some(key_pair) = options.key_pair.or(self.key_pair.as_ref()) {
-            let secret = key_pair.secret.as_ref().ok_or(HypercoreError::NotWritable)?;
-            let verifier = self.verifier.as_ref().ok_or_else(|| HypercoreError::InvalidSignature {
-                context: "Cannot sign a truncation before the core manifest is known".into(),
-            })?;
+            let secret = key_pair
+                .secret
+                .as_ref()
+                .ok_or(HypercoreError::NotWritable)?;
+            let verifier =
+                self.verifier
+                    .as_ref()
+                    .ok_or_else(|| HypercoreError::InvalidSignature {
+                        context: "Cannot sign a truncation before the core manifest is known"
+                            .into(),
+                    })?;
             changeset.hash_and_sign(verifier, secret)?;
         } else {
             return Err(HypercoreError::NotWritable);
         }
 
-        let drop = BitfieldUpdate { drop: true, start: length, length: old_length - length };
-        let outcome = self.oplog.append_changeset(&changeset, Some(drop.clone()), false, &self.header)?;
-        self.storage.flush_infos(&outcome.infos_to_flush).await?;
+        let drop = BitfieldUpdate {
+            drop: true,
+            start: length,
+            length: old_length - length,
+        };
+        let oplog_checkpoint = self.oplog.clone();
+        let outcome =
+            self.oplog
+                .append_changeset(&changeset, Some(drop.clone()), false, &self.header)?;
+        self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
+            .await?;
         self.header = outcome.header;
-        self.bitfield.update(&drop);
+        self.bitfield.update(&drop)?;
         if length < self.header.hints.contiguous_length {
             self.header.hints.contiguous_length = length;
             self.header.hints.remote_contiguous_length =
                 self.header.hints.remote_contiguous_length.min(length);
         }
-        self.storage.flush_info(StoreInfo::new_truncate(crate::Store::Data, changeset.byte_length)).await?;
+        let data_byte_length = changeset.byte_length;
         self.tree.commit(changeset)?;
+        self.truncate_block_values(length, data_byte_length).await?;
         self.flush_bitfield_and_tree_and_oplog(false).await?;
 
         #[cfg(feature = "replication")]
@@ -1665,7 +3462,10 @@ impl Hypercore {
             self.emit_group_update();
         }
 
-        Ok(AppendOutcome { length: self.tree.length, byte_length: self.tree.byte_length })
+        Ok(AppendOutcome {
+            length: self.tree.length,
+            byte_length: self.tree.byte_length,
+        })
     }
 
     /// Create a proof for given request.
@@ -1677,7 +3477,8 @@ impl Hypercore {
         seek: Option<RequestSeek>,
         upgrade: Option<RequestUpgrade>,
     ) -> Result<Option<Proof>, HypercoreError> {
-        self.create_proof_with_manifest(block, hash, seek, upgrade, false).await
+        self.create_proof_inner(block, hash, seek, upgrade, false, false)
+            .await
     }
 
     /// Create a proof and optionally attach this core's authentication manifest.
@@ -1693,10 +3494,41 @@ impl Hypercore {
         upgrade: Option<RequestUpgrade>,
         include_manifest: bool,
     ) -> Result<Option<Proof>, HypercoreError> {
+        self.create_proof_inner(block, hash, seek, upgrade, include_manifest, false)
+            .await
+    }
+
+    /// Replication proof generation differs from the public `proof()` surface in one
+    /// important detail: a requested block that is not locally available must result in
+    /// NoData rather than a Data message carrying `block.value = null`.
+    #[cfg(feature = "replication")]
+    pub(crate) async fn create_replication_proof_with_manifest(
+        &mut self,
+        block: Option<RequestBlock>,
+        hash: Option<RequestBlock>,
+        seek: Option<RequestSeek>,
+        upgrade: Option<RequestUpgrade>,
+        include_manifest: bool,
+    ) -> Result<Option<Proof>, HypercoreError> {
+        self.create_proof_inner(block, hash, seek, upgrade, include_manifest, true)
+            .await
+    }
+
+    async fn create_proof_inner(
+        &mut self,
+        block: Option<RequestBlock>,
+        hash: Option<RequestBlock>,
+        seek: Option<RequestSeek>,
+        upgrade: Option<RequestUpgrade>,
+        include_manifest: bool,
+        require_block_value: bool,
+    ) -> Result<Option<Proof>, HypercoreError> {
         self.ensure_open()?;
         let mut upgrade = upgrade;
         if let (Some(prologue), Some(upgrade)) = (
-            self.manifest.as_ref().and_then(|manifest| manifest.prologue.as_ref()),
+            self.manifest
+                .as_ref()
+                .and_then(|manifest| manifest.prologue.as_ref()),
             upgrade.as_mut(),
         ) && upgrade.start < prologue.length
         {
@@ -1712,7 +3544,11 @@ impl Hypercore {
                 hash: None,
                 seek: None,
                 upgrade: None,
-                manifest: if include_manifest { self.manifest.clone() } else { None },
+                manifest: if include_manifest {
+                    self.manifest.clone()
+                } else {
+                    None
+                },
             }));
         }
 
@@ -1720,10 +3556,11 @@ impl Hypercore {
             .create_valueless_proof(block, hash, seek, upgrade)
             .await?;
         let value = if let Some(block) = valueless_proof.block.as_ref() {
-            match self.get_raw(block.index).await? {
-                Some(value) => Some(value),
-                None => return Ok(None),
+            let value = self.get_raw(block.index).await?;
+            if require_block_value && value.is_none() {
+                return Ok(None);
             }
+            value
         } else {
             None
         };
@@ -1734,11 +3571,11 @@ impl Hypercore {
         Ok(Some(proof))
     }
 
-    fn validate_prologue_upgrade(
-        proof: &Proof,
-        verifier: &Verifier,
-    ) -> Result<(), HypercoreError> {
-        let (Some(prologue), Some(upgrade)) = (verifier.manifest().prologue.as_ref(), proof.upgrade.as_ref()) else {
+    fn validate_prologue_upgrade(proof: &Proof, verifier: &Verifier) -> Result<(), HypercoreError> {
+        let (Some(prologue), Some(upgrade)) = (
+            verifier.manifest().prologue.as_ref(),
+            proof.upgrade.as_ref(),
+        ) else {
             return Ok(());
         };
         if upgrade.start < prologue.length
@@ -1791,13 +3628,27 @@ impl Hypercore {
         &mut self,
         tree_node_index: u64,
     ) -> Result<Vec<u8>, HypercoreError> {
-        let block_proof_index = flat_tree::right_span(tree_node_index) / 2;
+        if tree_node_index > MAX_TREE_INDEX {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Invalid upgrade".into(),
+            });
+        }
+        let right_span = flat_tree::right_span(tree_node_index);
+        if right_span > MAX_TREE_INDEX {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Invalid upgrade".into(),
+            });
+        }
+        let block_proof_index = right_span / 2;
         let proof = self
             .create_proof_with_manifest(
                 None,
                 None,
                 None,
-                Some(RequestUpgrade { start: 0, length: block_proof_index + 1 }),
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: block_proof_index + 1,
+                }),
                 true,
             )
             .await?
@@ -1831,15 +3682,13 @@ impl Hypercore {
                 context: "Remote proof is shorter than its discovery key".into(),
             });
         }
-        let discovery_key: [u8; 32] = remote_proof[..32]
-            .try_into()
-            .expect("length checked above");
+        let discovery_key: [u8; 32] = remote_proof[..32].try_into().expect("length checked above");
         if discovery_key != self.discovery_key() {
             return Ok(false);
         }
 
-        let (data, rest) = WireData::decode(&remote_proof[32..])?;
-        if !rest.is_empty() || data.request != 0 {
+        let (data, _) = WireData::decode(&remote_proof[32..])?;
+        if data.request != 0 {
             return Err(HypercoreError::BadArgument {
                 context: "Invalid fully remote proof framing".into(),
             });
@@ -1849,9 +3698,12 @@ impl Hypercore {
         // The repair helper in JS authenticates against the core's stored auth
         // record, rather than trusting authentication material carried by the
         // remote proof itself.
-        let verifier = self.verifier.clone().ok_or_else(|| HypercoreError::InvalidSignature {
-            context: "Cannot recover tree nodes before the core manifest is known".into(),
-        })?;
+        let verifier = self
+            .verifier
+            .clone()
+            .ok_or_else(|| HypercoreError::InvalidSignature {
+                context: "Cannot recover tree nodes before the core manifest is known".into(),
+            })?;
         Self::validate_prologue_upgrade(&proof, &verifier)?;
         let verified = self.tree.verify_fully_remote(&proof)?;
         verifier.verify_fully_remote_recovery(
@@ -1868,17 +3720,24 @@ impl Hypercore {
         // The reconstructed batch has now been authenticated by the core verifier.
         // JS persists the upgrade nodes supplied by the proof, not every derived
         // parent in the verification batch.
+        let tree_checkpoint = self.tree.clone();
         for node in &upgrade.nodes {
             self.tree.add_node(node.clone());
         }
         let infos = self.tree.flush();
-        self.storage.flush_infos(&infos).await?;
+        if let Err(error) = self.storage.flush_infos(&infos).await {
+            self.tree = tree_checkpoint;
+            return Err(error);
+        }
         drop(verified);
         Ok(true)
     }
 
     #[cfg(feature = "replication")]
-    async fn authenticate_local_conflict_prefix(&mut self, length: u64) -> Result<(), HypercoreError> {
+    async fn authenticate_local_conflict_prefix(
+        &mut self,
+        length: u64,
+    ) -> Result<(), HypercoreError> {
         let proof = self
             .create_proof_with_manifest(
                 None,
@@ -1895,7 +3754,10 @@ impl Hypercore {
     }
 
     #[cfg(feature = "replication")]
-    async fn repair_local_conflict_prefix(&mut self, proof: &Proof) -> Result<bool, HypercoreError> {
+    async fn repair_local_conflict_prefix(
+        &mut self,
+        proof: &Proof,
+    ) -> Result<bool, HypercoreError> {
         if !self.repair_mode {
             return Ok(false);
         }
@@ -1910,14 +3772,22 @@ impl Hypercore {
         // until they can reproduce and authenticate the local signed prefix; an
         // actual fork must never overwrite local Merkle history while merely
         // checking for a conflict.
+        let tree_checkpoint = self.tree.clone();
         let staged = self.tree.stage_repair_nodes(&upgrade.nodes);
-        if self.authenticate_local_conflict_prefix(upgrade.length).await.is_err() {
+        if self
+            .authenticate_local_conflict_prefix(upgrade.length)
+            .await
+            .is_err()
+        {
             self.tree.rollback_repair_nodes(staged);
             return Ok(false);
         }
 
         let infos = self.tree.flush_nodes();
-        self.storage.flush_infos(&infos).await?;
+        if let Err(error) = self.storage.flush_infos(&infos).await {
+            self.tree = tree_checkpoint;
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -1927,7 +3797,10 @@ impl Hypercore {
     /// proof" and for a real conflict whose side effects have already run. Keep
     /// those states distinct here so callers cannot report a false conflict.
     #[cfg(feature = "replication")]
-    pub(crate) async fn check_conflict(&mut self, proof: &Proof) -> Result<ConflictCheck, HypercoreError> {
+    pub(crate) async fn check_conflict(
+        &mut self,
+        proof: &Proof,
+    ) -> Result<ConflictCheck, HypercoreError> {
         let Some(upgrade) = proof.upgrade.as_ref() else {
             return Ok(ConflictCheck::NoConflict);
         };
@@ -1944,7 +3817,10 @@ impl Hypercore {
             return Ok(ConflictCheck::Invalid);
         }
 
-        match self.authenticate_local_conflict_prefix(upgrade.length).await {
+        match self
+            .authenticate_local_conflict_prefix(upgrade.length)
+            .await
+        {
             Ok(()) => {}
             Err(HypercoreError::InvalidOperation { .. }) if self.repair_mode => {
                 return if self.repair_local_conflict_prefix(proof).await? {
@@ -1972,7 +3848,10 @@ impl Hypercore {
 
     /// Verify the signed head of a newer fork and initialize common-ancestor discovery.
     #[cfg(feature = "replication")]
-    pub(crate) async fn verify_reorg(&mut self, proof: &Proof) -> Result<ReorgBatch, HypercoreError> {
+    pub(crate) async fn verify_reorg(
+        &mut self,
+        proof: &Proof,
+    ) -> Result<ReorgBatch, HypercoreError> {
         if proof.fork <= self.tree.fork || proof.upgrade.is_none() {
             return Err(HypercoreError::InvalidOperation {
                 context: "Expected an upgrade proof for a newer fork".into(),
@@ -2001,7 +3880,9 @@ impl Hypercore {
 
         if self.manifest.is_none() {
             if let Some(manifest) = proof.manifest.as_ref() {
-                self.set_manifest(manifest.clone()).await?;
+                let strict = crate::crypto::manifest_hash(manifest)? == self.key;
+                let compat = !strict && manifest.is_compat(&self.key);
+                self.install_manifest(manifest.clone(), compat).await?;
             }
         }
 
@@ -2043,43 +3924,49 @@ impl Hypercore {
         let old_byte_length = self.tree.byte_length;
         let ancestors = changeset.ancestors;
 
-        if ancestors < old_length {
-            let clear_offset = if ancestors == old_length {
-                old_byte_length
-            } else {
-                self.byte_offset(ancestors).await?
-            };
-            if old_byte_length > clear_offset {
-                self.storage
-                    .flush_info(self.block_store.clear(clear_offset, old_byte_length - clear_offset))
-                    .await?;
-            }
-        }
+        let data_clear = if ancestors < old_length {
+            let clear_offset = self.byte_offset(ancestors).await?;
+            Some((clear_offset, old_byte_length.saturating_sub(clear_offset)))
+        } else {
+            None
+        };
 
         let drop = BitfieldUpdate {
             drop: true,
             start: ancestors,
             length: old_length.saturating_sub(ancestors),
         };
+        let oplog_checkpoint = self.oplog.clone();
         let outcome = self.oplog.append_changeset(
             &changeset,
             (drop.length > 0).then_some(drop.clone()),
             false,
             &self.header,
         )?;
-        self.storage.flush_infos(&outcome.infos_to_flush).await?;
+        self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
+            .await?;
         self.header = outcome.header;
 
         if drop.length > 0 {
-            self.bitfield.update(&drop);
+            self.bitfield.update(&drop)?;
         }
         if ancestors < self.header.hints.contiguous_length {
             self.header.hints.contiguous_length = ancestors;
-            self.header.hints.remote_contiguous_length =
-                self.header.hints.remote_contiguous_length.min(changeset.length);
+            self.header.hints.remote_contiguous_length = self
+                .header
+                .hints
+                .remote_contiguous_length
+                .min(changeset.length);
         }
 
         self.tree.commit(changeset)?;
+        // Do not destroy the currently authoritative packed suffix until the replacement
+        // reorg has been journaled and published in memory. If this cleanup fails, the
+        // extra old bytes are unreachable but the logical core remains coherent.
+        if let Some((clear_offset, clear_length)) = data_clear {
+            self.clear_block_values(ancestors, old_length, clear_offset, clear_length)
+                .await?;
+        }
         self.flush_bitfield_and_tree_and_oplog(false).await?;
 
         #[cfg(feature = "shared-core")]
@@ -2089,7 +3976,9 @@ impl Hypercore {
         {
             let _ = self.events.send(crate::replication::events::DataUpgrade {});
             if drop.length > 0 {
-                let _ = self.events.send(crate::replication::events::Have::from(&drop));
+                let _ = self
+                    .events
+                    .send(crate::replication::events::Have::from(&drop));
             }
             self.emit_group_update();
         }
@@ -2134,11 +4023,26 @@ impl Hypercore {
             // Shared proofs are authenticated by an existing local Merkle root, but
             // JS still refuses to persist a supplied manifest whose hash is not the
             // core key. Compat manifests are not persisted on this path.
-            let manifest = proof.manifest.as_ref().expect("learned_manifest implies manifest");
+            let manifest = proof
+                .manifest
+                .as_ref()
+                .expect("learned_manifest implies manifest");
             if crate::crypto::manifest_hash(manifest)? != self.key {
                 return Err(HypercoreError::InvalidChecksum {
                     context: "Manifest hash does not match core key".into(),
                 });
+            }
+        }
+
+        // Hypercore JS persists authentication and the tree mutation in one storage
+        // transaction. Rust uses an oplog plus separate stores, so preserve the same
+        // crash invariant by materializing a newly learned manifest before journaling a
+        // tree upgrade that depends on it. A crash can then leave auth without the proof,
+        // but never an unverifiable proof without its auth record.
+        if learned_manifest && let Some(manifest) = proof.manifest.as_ref() {
+            let strict = crate::crypto::manifest_hash(manifest)? == self.key;
+            if strict || (changeset.upgraded && manifest.is_compat(&self.key)) {
+                self.install_manifest(manifest.clone(), !strict).await?;
             }
         }
 
@@ -2179,8 +4083,8 @@ impl Hypercore {
                 };
 
             // Write the value to the block store
-            let info_to_flush = self.block_store.put(block_value, byte_offset);
-            self.storage.flush_info(info_to_flush).await?;
+            self.persist_block_value(block.index, block_value, byte_offset)
+                .await?;
 
             // Return a bitfield update for the given value
             Some(BitfieldUpdate {
@@ -2194,35 +4098,27 @@ impl Hypercore {
         };
 
         // Append the changeset to the Oplog
+        let oplog_checkpoint = self.oplog.clone();
         let outcome = self.oplog.append_changeset(
             &changeset,
             bitfield_update.clone(),
             false,
             &self.header,
         )?;
-        self.storage.flush_infos(&outcome.infos_to_flush).await?;
+        self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
+            .await?;
         self.header = outcome.header;
 
         if let Some(bitfield_update) = &bitfield_update {
             // Write to bitfield
-            self.bitfield.update(bitfield_update);
+            self.bitfield.update(bitfield_update)?;
 
             // Contiguous length is known only now
-            update_contiguous_length(&mut self.header, &self.bitfield, bitfield_update);
+            update_contiguous_length(&mut self.header, &self.bitfield, bitfield_update)?;
         }
 
         // Commit changeset to in-memory tree
-        let was_upgraded = changeset.upgraded;
         self.tree.commit(changeset)?;
-
-        if learned_manifest {
-            if let Some(manifest) = proof.manifest.as_ref() {
-                let strict = crate::crypto::manifest_hash(manifest)? == self.key;
-                if strict || (was_upgraded && manifest.is_compat(&self.key)) {
-                    self.set_manifest(manifest.clone()).await?;
-                }
-            }
-        }
 
         // Now ready to flush
         if self.should_flush_bitfield_and_tree_and_oplog() {
@@ -2252,10 +4148,21 @@ impl Hypercore {
     #[instrument(err, skip(self))]
     pub async fn missing_nodes(&mut self, index: u64) -> Result<u64, HypercoreError> {
         self.ensure_open()?;
-        let merkle_tree_index = index.checked_mul(2).ok_or_else(|| HypercoreError::BadArgument {
-            context: "Missing-nodes block index overflow".into(),
-        })?;
-        self.missing_nodes_from_merkle_tree_index(merkle_tree_index).await
+        // Hypercore JS asks the Merkle tree about `2 * index`, but the tree returns zero
+        // before touching storage whenever the requested block lies outside the current
+        // head. Preserve that ordering so huge out-of-range indexes do not fail merely
+        // because their packed Merkle/storage address would be unrepresentable here.
+        if index >= self.tree.length {
+            return Ok(0);
+        }
+        let merkle_tree_index =
+            index
+                .checked_mul(2)
+                .ok_or_else(|| HypercoreError::BadArgument {
+                    context: "Missing-nodes block index overflow".into(),
+                })?;
+        self.missing_nodes_from_merkle_tree_index(merkle_tree_index)
+            .await
     }
 
     /// Get missing nodes using a merkle tree index. Advanced variant of missing_nodex
@@ -2292,7 +4199,7 @@ impl Hypercore {
     #[instrument(err, skip_all)]
     pub async fn make_read_only(&mut self) -> Result<bool, HypercoreError> {
         self.ensure_open()?;
-        let Some(key_pair) = self.key_pair.as_mut() else {
+        let Some(key_pair) = self.key_pair.as_ref() else {
             self.writable = false;
             return Ok(false);
         };
@@ -2300,14 +4207,27 @@ impl Hypercore {
             self.writable = false;
             return Ok(false);
         }
-        key_pair.secret = None;
+
+        let key_pair_checkpoint = self.key_pair.clone();
+        let header_key_pair_checkpoint = self.header.key_pair.clone();
+        let writable_checkpoint = self.writable;
+
+        self.key_pair
+            .as_mut()
+            .expect("key pair checked above")
+            .secret = None;
         // Hypercore 11 oplog headers only carry `keyPair` when the writable
         // secret is present. Keep the public-only pair in this Rust session, but
         // remove the persisted key-pair record entirely.
         self.header.key_pair = None;
         self.writable = false;
         // Clear both header slots so the secret cannot survive in the stale slot.
-        self.flush_bitfield_and_tree_and_oplog(true).await?;
+        if let Err(error) = self.flush_bitfield_and_tree_and_oplog(true).await {
+            self.key_pair = key_pair_checkpoint;
+            self.header.key_pair = header_key_pair_checkpoint;
+            self.writable = writable_checkpoint;
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -2317,15 +4237,13 @@ impl Hypercore {
     ) -> Result<Option<hypercore_schema::Node>, HypercoreError> {
         match self.tree.storage_node(index, None)? {
             Either::Right(node) => Ok(node),
-            Either::Left(mut instruction) => {
-                loop {
-                    let infos = self.storage.read_infos_to_vec(&[instruction]).await?;
-                    match self.tree.storage_node(index, Some(&infos))? {
-                        Either::Right(node) => return Ok(node),
-                        Either::Left(next) => instruction = next,
-                    }
+            Either::Left(mut instruction) => loop {
+                let infos = self.storage.read_infos_to_vec(&[instruction]).await?;
+                match self.tree.storage_node(index, Some(&infos))? {
+                    Either::Right(node) => return Ok(node),
+                    Either::Left(next) => instruction = next,
                 }
-            }
+            },
         }
     }
 
@@ -2348,7 +4266,11 @@ impl Hypercore {
         }
     }
 
-    async fn changeset_at(&mut self, length: u64, fork: u64) -> Result<MerkleTreeChangeset, HypercoreError> {
+    async fn changeset_at(
+        &mut self,
+        length: u64,
+        fork: u64,
+    ) -> Result<MerkleTreeChangeset, HypercoreError> {
         if length == self.tree.length {
             let mut changeset = self.tree.changeset();
             changeset.fork = fork;
@@ -2435,10 +4357,7 @@ impl Hypercore {
 
     /// Verify a proof received from a peer. Returns a changeset that should be
     /// applied.
-    async fn verify_proof(
-        &mut self,
-        proof: &Proof,
-    ) -> Result<MerkleTreeChangeset, HypercoreError> {
+    async fn verify_proof(&mut self, proof: &Proof) -> Result<MerkleTreeChangeset, HypercoreError> {
         match self.tree.verify_proof(proof, None)? {
             Either::Right(value) => Ok(value),
             Either::Left(instructions) => {
@@ -2477,6 +4396,14 @@ impl Hypercore {
     }
 
     fn should_flush_bitfield_and_tree_and_oplog(&mut self) -> bool {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            // The Corestore adapter coalesces the data/oplog/tree/bitfield
+            // RandomAccess compatibility writes into one RocksDB batch at this
+            // final header checkpoint. Never leave an oplog-only mutation
+            // pending across public operations.
+            return true;
+        }
         if self.skip_flush_count == 0
             || self.oplog.entries_byte_length >= MAX_OPLOG_ENTRIES_BYTE_SIZE
         {
@@ -2488,16 +4415,50 @@ impl Hypercore {
         }
     }
 
+    async fn persist_oplog_infos(
+        &mut self,
+        checkpoint: Oplog,
+        infos: &[StoreInfo],
+    ) -> Result<(), HypercoreError> {
+        if let Err(error) = self.storage.flush_infos(infos).await {
+            // Oplog entry offsets and header-generation bits are advanced while the
+            // write batch is being prepared. If persistence fails, restore those
+            // counters so the next operation retries at the exact same offsets.
+            self.oplog = checkpoint;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     async fn flush_bitfield_and_tree_and_oplog(
         &mut self,
         clear_traces: bool,
     ) -> Result<(), HypercoreError> {
-        let infos = self.bitfield.flush();
-        self.storage.flush_infos(&infos).await?;
-        let infos = self.tree.flush();
-        self.storage.flush_infos(&infos).await?;
-        let infos = self.oplog.flush(&self.header, clear_traces)?;
-        self.storage.flush_infos(&infos).await?;
+        // `flush()` on these in-memory structures consumes their pending queues before
+        // the corresponding storage writes happen. Preserve checkpoints so a failed I/O
+        // does not make a retry skip dirty bitfield pages, tree nodes, truncations, or an
+        // oplog header rotation that never actually reached storage.
+        let bitfield_checkpoint = self.bitfield.clone();
+        let tree_checkpoint = self.tree.clone();
+        let oplog_checkpoint = self.oplog.clone();
+
+        let result = async {
+            let infos = self.bitfield.flush();
+            self.storage.flush_infos(&infos).await?;
+            let infos = self.tree.flush();
+            self.storage.flush_infos(&infos).await?;
+            let infos = self.oplog.flush(&self.header, clear_traces)?;
+            self.storage.flush_infos(&infos).await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = result {
+            self.bitfield = bitfield_checkpoint;
+            self.tree = tree_checkpoint;
+            self.oplog = oplog_checkpoint;
+            return Err(error);
+        }
         Ok(())
     }
 }
@@ -2506,7 +4467,7 @@ fn update_contiguous_length(
     header: &mut Header,
     bitfield: &Bitfield,
     bitfield_update: &BitfieldUpdate,
-) {
+) -> Result<(), HypercoreError> {
     let end = bitfield_update.start + bitfield_update.length;
     let mut c = header.hints.contiguous_length;
     if bitfield_update.drop {
@@ -2515,7 +4476,7 @@ fn update_contiguous_length(
         }
     } else if c <= end && c >= bitfield_update.start {
         c = end;
-        while bitfield.get(c) {
+        while bitfield.get(c)? {
             c += 1;
         }
     }
@@ -2523,11 +4484,651 @@ fn update_contiguous_length(
     if c != header.hints.contiguous_length {
         header.hints.contiguous_length = c;
     }
+    Ok(())
+}
+
+fn repair_contiguous_length(
+    header: &mut Header,
+    bitfield: &Bitfield,
+    tree_length: u64,
+) -> Result<bool, HypercoreError> {
+    let contiguous_length = bitfield
+        .index_of(false, 0)?
+        .unwrap_or(tree_length)
+        .min(tree_length);
+    if header.hints.contiguous_length == contiguous_length {
+        return Ok(false);
+    }
+    header.hints.contiguous_length = contiguous_length;
+    Ok(true)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[async_std::test]
+    async fn failed_oplog_append_write_restores_entry_offset_for_retry()
+    -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(0).await?;
+        let before_entries = hypercore.oplog.entries_length;
+        let before_bytes = hypercore.oplog.entries_byte_length;
+
+        // append writes block data first, then writes the oplog entry. Fail that
+        // second storage flush after the oplog has prepared and advanced its offset.
+        hypercore.storage.fail_flush_after_for_test(1);
+        assert!(hypercore.append(b"retry me").await.is_err());
+        assert_eq!(hypercore.length(), 0);
+        assert_eq!(hypercore.oplog.entries_length, before_entries);
+        assert_eq!(hypercore.oplog.entries_byte_length, before_bytes);
+
+        hypercore.append(b"retry me").await?;
+        assert_eq!(hypercore.length(), 1);
+        assert_eq!(hypercore.get(0).await?, Some(b"retry me".to_vec()));
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn failed_checkpoint_flush_keeps_dirty_bitfield_for_retry() -> Result<(), HypercoreError>
+    {
+        let mut hypercore = create_hypercore_with_data(2).await?;
+
+        // The second append is still represented by oplog traces plus dirty tree/bitfield
+        // state. Fail the first persistence step of a checkpoint. A retry must rewrite the
+        // consumed dirty bitfield page before rotating away those oplog traces.
+        hypercore.storage.fail_flush_after_for_test(0);
+        assert!(hypercore.flush().await.is_err());
+        hypercore.flush().await?;
+
+        let key = *hypercore.key();
+        let storage = hypercore.storage.clone_memory().await?;
+        let mut options = HypercoreOptions::new();
+        options.key = Some(key);
+        options.open = true;
+        options.writable = false;
+        let mut reopened = Hypercore::new(storage, options).await?;
+        assert_eq!(reopened.length(), 2);
+        assert_eq!(reopened.get(0).await?, Some(b"#0".to_vec()));
+        assert_eq!(reopened.get(1).await?, Some(b"#1".to_vec()));
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn failed_mark_write_can_be_retried_without_losing_dirty_state()
+    -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(1).await?;
+        hypercore.storage.fail_flush_after_for_test(0);
+        assert!(hypercore.mark_block(0, 1).await.is_err());
+
+        hypercore.mark_block(0, 1).await?;
+        let key = *hypercore.key();
+        let storage = hypercore.storage.clone_memory().await?;
+        let mut options = HypercoreOptions::new();
+        options.key = Some(key);
+        options.open = true;
+        options.writable = false;
+        let reopened = Hypercore::new(storage, options).await?;
+        assert!(reopened.marks.get(0)?);
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn failed_user_data_header_flush_rolls_back_live_value() -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(1).await?;
+        hypercore.storage.fail_flush_after_for_test(0);
+
+        assert!(
+            hypercore
+                .set_user_data("key", Some(b"value".to_vec()))
+                .await
+                .is_err()
+        );
+        assert_eq!(hypercore.get_user_data("key").await?, None);
+
+        hypercore
+            .set_user_data("key", Some(b"value".to_vec()))
+            .await?;
+        assert_eq!(
+            hypercore.get_user_data("key").await?,
+            Some(b"value".to_vec())
+        );
+
+        let key = *hypercore.key();
+        let storage = hypercore.storage.clone_memory().await?;
+        let mut options = HypercoreOptions::new();
+        options.key = Some(key);
+        options.open = true;
+        options.writable = false;
+        let mut reopened = Hypercore::new(storage, options).await?;
+        assert_eq!(
+            reopened.get_user_data("key").await?,
+            Some(b"value".to_vec())
+        );
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn failed_make_read_only_can_be_retried() -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(1).await?;
+        assert!(hypercore.writable());
+        assert!(
+            hypercore
+                .key_pair
+                .as_ref()
+                .and_then(|pair| pair.secret.as_ref())
+                .is_some()
+        );
+
+        hypercore.storage.fail_flush_after_for_test(0);
+        assert!(hypercore.make_read_only().await.is_err());
+        assert!(hypercore.writable());
+        assert!(
+            hypercore
+                .key_pair
+                .as_ref()
+                .and_then(|pair| pair.secret.as_ref())
+                .is_some()
+        );
+
+        assert!(hypercore.make_read_only().await?);
+        assert!(!hypercore.writable());
+        assert!(
+            hypercore
+                .key_pair
+                .as_ref()
+                .and_then(|pair| pair.secret.as_ref())
+                .is_none()
+        );
+        assert!(hypercore.header.key_pair.is_none());
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn failed_manifest_install_rolls_back_for_retry() -> Result<(), HypercoreError> {
+        let source = create_hypercore_with_data(1).await?;
+        let manifest = source.manifest().cloned().expect("source manifest");
+        let storage = Storage::new_memory().await?;
+        let mut receiver = Hypercore::new(
+            storage,
+            HypercoreOptions {
+                key: Some(*source.key()),
+                open: false,
+                writable: false,
+                ..HypercoreOptions::new()
+            },
+        )
+        .await?;
+        assert!(receiver.manifest().is_none());
+
+        receiver.storage.fail_flush_after_for_test(0);
+        assert!(receiver.set_manifest(manifest.clone()).await.is_err());
+        assert!(receiver.manifest().is_none());
+
+        assert!(receiver.set_manifest(manifest.clone()).await?);
+        assert_eq!(receiver.manifest(), Some(&manifest));
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn learned_manifest_is_durable_before_dependent_proof_oplog() -> Result<(), HypercoreError>
+    {
+        let mut source = create_hypercore_with_data(2).await?;
+        let proof = source
+            .create_proof_with_manifest(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: source.length(),
+                }),
+                true,
+            )
+            .await?
+            .expect("upgrade proof with manifest");
+        let manifest = source.manifest().cloned().expect("source manifest");
+        let key = *source.key();
+
+        let storage = Storage::new_memory().await?;
+        let mut receiver = Hypercore::new(
+            storage,
+            HypercoreOptions {
+                key: Some(key),
+                open: false,
+                writable: false,
+                ..HypercoreOptions::new()
+            },
+        )
+        .await?;
+        assert!(receiver.manifest().is_none());
+
+        // Manifest installation performs the bitfield/tree/header checkpoint first.
+        // Let that complete, then fail the proof's oplog write. Reopening the durable
+        // state must still see the manifest while the tree remains at its old head.
+        receiver.storage.fail_flush_after_for_test(3);
+        assert!(receiver.verify_and_apply_proof(&proof).await.is_err());
+        assert_eq!(receiver.manifest(), Some(&manifest));
+        assert_eq!(receiver.length(), 0);
+
+        let durable = receiver.storage.clone_memory().await?;
+        let reopened = Hypercore::new(
+            durable,
+            HypercoreOptions {
+                key: Some(key),
+                open: true,
+                writable: false,
+                ..HypercoreOptions::new()
+            },
+        )
+        .await?;
+        assert_eq!(reopened.manifest(), Some(&manifest));
+        assert_eq!(reopened.length(), 0);
+
+        assert!(receiver.verify_and_apply_proof(&proof).await?);
+        assert_eq!(receiver.length(), source.length());
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn high_positive_query_values_follow_javascript_noop_semantics()
+    -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(1).await?;
+        let unsafe_index = crate::encoding::JS_MAX_SAFE_UINT + 1;
+
+        // Hypercore JS accepts positive indexes above Number.MAX_SAFE_INTEGER for
+        // has/clear/seek. A missing get still reaches compact-encoding and rejects
+        // this value in JS, so get/getRaw retain their safe-integer guard.
+        assert!(!hypercore.has(unsafe_index));
+        assert!(hypercore.has_range(unsafe_index, unsafe_index)?);
+        hypercore.clear(unsafe_index, unsafe_index).await?;
+        assert_eq!(hypercore.seek(unsafe_index).await?, None);
+        assert!(matches!(
+            hypercore.tree_hash(unsafe_index).await,
+            Err(HypercoreError::BadArgument { .. })
+        ));
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn key_only_core_promotes_matching_key_pair_to_compat_manifest_on_append()
+    -> Result<(), HypercoreError> {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let key = public.to_bytes();
+        let storage = Storage::new_memory().await?;
+        let mut hypercore = Hypercore::new(
+            storage,
+            HypercoreOptions {
+                key: Some(key),
+                ..HypercoreOptions::new()
+            },
+        )
+        .await?;
+        assert!(hypercore.manifest().is_none());
+        assert!(!hypercore.writable());
+
+        hypercore.set_key_pair(Some(PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        }));
+        // JS setKeyPair() intentionally does not refresh the public `writable`
+        // property, even though append starts using the new key pair immediately.
+        assert!(!hypercore.writable());
+        hypercore.append(b"compat").await?;
+
+        assert!(hypercore.compat());
+        assert!(hypercore.manifest().is_some());
+        assert_eq!(hypercore.get(0).await?, Some(b"compat".to_vec()));
+
+        hypercore.set_key_pair(None);
+        assert!(!hypercore.writable());
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn set_key_pair_keeps_public_writable_snapshot_like_javascript()
+    -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(0).await?;
+        assert!(hypercore.writable());
+
+        hypercore.set_key_pair(None);
+        assert!(hypercore.writable());
+        assert!(matches!(
+            hypercore.append(b"x").await,
+            Err(HypercoreError::NotWritable)
+        ));
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn failed_compat_manifest_promotion_is_not_durable() -> Result<(), HypercoreError> {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let key = public.to_bytes();
+        let mut hypercore = Hypercore::new(
+            Storage::new_memory().await?,
+            HypercoreOptions {
+                key: Some(key),
+                ..HypercoreOptions::new()
+            },
+        )
+        .await?;
+        hypercore.set_key_pair(Some(PartialKeypair {
+            public,
+            secret: None,
+        }));
+
+        let error = hypercore
+            .append_batch_with_options(
+                [b"x".as_slice()],
+                AppendOptions {
+                    writable: true,
+                    ..AppendOptions::default()
+                },
+            )
+            .await
+            .expect_err("public-only key pair cannot sign");
+        assert!(matches!(error, HypercoreError::BadArgument { .. }));
+        assert!(hypercore.manifest().is_some());
+        assert!(hypercore.compat());
+
+        let storage = hypercore.storage.clone_memory().await?;
+        drop(hypercore);
+        let reopened = Hypercore::new(
+            storage,
+            HypercoreOptions {
+                key: Some(key),
+                open: true,
+                writable: false,
+                ..HypercoreOptions::new()
+            },
+        )
+        .await?;
+        assert!(reopened.manifest().is_none());
+        assert!(!reopened.compat());
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn encrypted_key_only_reader_keeps_padding_zero_until_manifest_arrives()
+    -> Result<(), HypercoreError> {
+        let source = create_hypercore_with_data(0).await?;
+        let storage = Storage::new_memory().await?;
+        let mut options = HypercoreOptions::new();
+        options.key = Some(*source.key());
+        options.writable = false;
+        options.encryption_key = Some([9u8; 32]);
+        let mut reader = Hypercore::new(storage, options).await?;
+
+        assert!(reader.manifest().is_none());
+        assert_eq!(reader.padding(), 0);
+
+        reader
+            .set_manifest(source.manifest().cloned().expect("source manifest"))
+            .await?;
+        assert_eq!(reader.padding(), DefaultEncryption::PADDING);
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn failed_data_cleanup_after_truncate_keeps_live_tree_on_committed_head()
+    -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(3).await?;
+
+        // The truncation oplog entry is the first write. Let it commit, then fail the
+        // packed data-file truncate. The logical head must already be the new one because
+        // crash recovery will replay that persisted oplog entry as committed.
+        hypercore.storage.fail_flush_after_for_test(1);
+        assert!(hypercore.truncate(1).await.is_err());
+        assert_eq!(hypercore.length(), 1);
+        assert_eq!(hypercore.contiguous_length(), 1);
+        assert_eq!(hypercore.get(1).await?, None);
+
+        hypercore.flush().await?;
+        let key = *hypercore.key();
+        let storage = hypercore.storage.clone_memory().await?;
+        let mut options = HypercoreOptions::new();
+        options.key = Some(key);
+        options.open = true;
+        options.writable = false;
+        let mut reopened = Hypercore::new(storage, options).await?;
+        assert_eq!(reopened.length(), 1);
+        assert_eq!(reopened.get(0).await?, Some(b"#0".to_vec()));
+        assert_eq!(reopened.get(1).await?, None);
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn append_validates_block_size_before_max_length() -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(0).await?;
+        let oversized = vec![0u8; MAX_SUGGESTED_BLOCK_SIZE + 1];
+
+        let error = hypercore
+            .append_batch_with_options(
+                [&oversized],
+                AppendOptions {
+                    max_length: Some(0),
+                    ..AppendOptions::default()
+                },
+            )
+            .await
+            .expect_err("Hypercore JS rejects an oversized block before applying maxLength");
+
+        assert!(matches!(error, HypercoreError::BadArgument { .. }));
+        assert_eq!(hypercore.length(), 0);
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn marked_get_rejects_unrepresentable_end_index() -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(0).await?;
+        hypercore.start_marking().await?;
+
+        let error = hypercore
+            .get(u64::MAX)
+            .await
+            .expect_err("marking index + 1 must not overflow");
+
+        assert!(matches!(error, HypercoreError::BadArgument { .. }));
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn get_rejects_indexes_above_javascript_safe_integer() -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(1).await?;
+
+        assert_eq!(
+            hypercore.get(crate::encoding::JS_MAX_SAFE_UINT).await?,
+            None
+        );
+        assert_eq!(
+            hypercore.get_raw(crate::encoding::JS_MAX_SAFE_UINT).await?,
+            None
+        );
+
+        let unsafe_index = crate::encoding::JS_MAX_SAFE_UINT + 1;
+        assert!(matches!(
+            hypercore.get(unsafe_index).await,
+            Err(HypercoreError::BadArgument { .. })
+        ));
+        assert!(matches!(
+            hypercore.get_raw(unsafe_index).await,
+            Err(HypercoreError::BadArgument { .. })
+        ));
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn tree_hash_beyond_length_matches_javascript_error_class() -> Result<(), HypercoreError>
+    {
+        let mut hypercore = create_hypercore_with_data(2).await?;
+
+        let error = hypercore
+            .tree_hash(3)
+            .await
+            .expect_err("Hypercore JS fails when a requested tree root is not present");
+
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn signable_beyond_length_matches_tree_hash_error_class() -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(2).await?;
+
+        let error = hypercore
+            .signable(3, hypercore.fork())
+            .await
+            .expect_err("Hypercore JS signable delegates to treeHash for the requested length");
+
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn partial_signature_beyond_length_matches_javascript_upgrade_error()
+    -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(2).await?;
+        let signature = hypercore.tree.signature.clone().expect("signed test core");
+
+        let error = hypercore
+            .partial_signature(0, 1, Some(3), Some(&signature))
+            .await
+            .expect_err("Hypercore JS rejects an upgrade past the current tree");
+
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn open_repairs_stale_contiguous_hint_from_bitfield() -> Result<(), HypercoreError> {
+        let mut core = create_hypercore_with_data(3).await?;
+        assert_eq!(core.contiguous_length(), 3);
+
+        core.header.hints.contiguous_length = 0;
+        core.flush().await?;
+        let storage = std::mem::replace(&mut core.storage, Storage::new_memory().await?);
+        drop(core);
+
+        let mut reopened = crate::HypercoreBuilder::new(storage)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened.contiguous_length(), 3);
+
+        // The repair is persisted during open, not merely fixed in memory.
+        let storage = std::mem::replace(&mut reopened.storage, Storage::new_memory().await?);
+        drop(reopened);
+        let reopened_again = crate::HypercoreBuilder::new(storage)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened_again.contiguous_length(), 3);
+        Ok(())
+    }
+
+    #[cfg(feature = "replication")]
+    #[async_std::test]
+    async fn remote_contiguous_hint_survives_reopen() -> Result<(), HypercoreError> {
+        let mut core = create_hypercore_with_data(4).await?;
+        assert!(core.update_remote_contiguous_length(3).await?);
+        assert_eq!(core.remote_contiguous_length(), 3);
+
+        let storage = std::mem::replace(&mut core.storage, Storage::new_memory().await?);
+        drop(core);
+        let reopened = crate::HypercoreBuilder::new(storage)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened.remote_contiguous_length(), 3);
+        Ok(())
+    }
+
+    #[cfg(feature = "replication")]
+    #[async_std::test]
+    async fn failed_remote_contiguous_hint_flush_can_be_retried() -> Result<(), HypercoreError> {
+        let mut core = create_hypercore_with_data(4).await?;
+        core.storage.fail_flush_after_for_test(0);
+
+        assert!(core.update_remote_contiguous_length(3).await.is_err());
+        assert_eq!(core.remote_contiguous_length(), 0);
+
+        assert!(core.update_remote_contiguous_length(3).await?);
+        assert_eq!(core.remote_contiguous_length(), 3);
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn default_truncate_rejects_fork_above_javascript_safe_integer()
+    -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(1).await?;
+        hypercore
+            .truncate_with_options(
+                1,
+                TruncateOptions {
+                    fork: Some(crate::encoding::JS_MAX_SAFE_UINT),
+                    ..TruncateOptions::default()
+                },
+            )
+            .await?;
+        assert_eq!(hypercore.fork(), crate::encoding::JS_MAX_SAFE_UINT);
+
+        let error = hypercore.truncate(0).await.expect_err(
+            "the default fork increment must stay within JavaScript's safe integer range",
+        );
+
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
+        assert_eq!(hypercore.fork(), crate::encoding::JS_MAX_SAFE_UINT);
+        assert_eq!(hypercore.length(), 1);
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn explicit_truncate_rejects_fork_above_javascript_safe_integer()
+    -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(1).await?;
+        let original_fork = hypercore.fork();
+
+        let error = hypercore
+            .truncate_with_options(
+                1,
+                TruncateOptions {
+                    fork: Some(crate::encoding::JS_MAX_SAFE_UINT + 1),
+                    ..TruncateOptions::default()
+                },
+            )
+            .await
+            .expect_err("JavaScript compact encoding cannot persist an unsafe fork");
+
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
+        assert_eq!(hypercore.fork(), original_fork);
+        assert_eq!(hypercore.length(), 1);
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn signable_rejects_fork_above_javascript_uint64_range() -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(1).await?;
+        assert!(
+            hypercore
+                .signable(1, crate::encoding::JS_MAX_SAFE_UINT + 1)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn remote_tree_proof_rejects_unrepresentable_tree_index_like_js()
+    -> Result<(), HypercoreError> {
+        let mut hypercore = create_hypercore_with_data(1).await?;
+        let error = hypercore
+            .generate_remote_proof_for_tree_node(u64::MAX)
+            .await
+            .expect_err("invalid flat-tree input must be rejected instead of panicking");
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
+        Ok(())
+    }
 
     #[async_std::test]
     async fn core_create_proof_block_only() -> Result<(), HypercoreError> {
@@ -2679,7 +5280,10 @@ pub(crate) mod tests {
             .create_proof(
                 None,
                 None,
-                Some(RequestSeek { bytes: u64::MAX, padding: u64::MAX }),
+                Some(RequestSeek {
+                    bytes: u64::MAX,
+                    padding: u64::MAX,
+                }),
                 None,
             )
             .await?
@@ -2698,7 +5302,10 @@ pub(crate) mod tests {
             .create_proof(
                 Some(RequestBlock { index: 4, nodes: 2 }),
                 None,
-                Some(RequestSeek { bytes: 8, padding: 0 }),
+                Some(RequestSeek {
+                    bytes: 8,
+                    padding: 0,
+                }),
                 None,
             )
             .await?
@@ -2720,7 +5327,10 @@ pub(crate) mod tests {
             .create_proof(
                 Some(RequestBlock { index: 4, nodes: 2 }),
                 None,
-                Some(RequestSeek { bytes: 10, padding: 0 }),
+                Some(RequestSeek {
+                    bytes: 10,
+                    padding: 0,
+                }),
                 None,
             )
             .await?
@@ -2742,7 +5352,10 @@ pub(crate) mod tests {
             .create_proof(
                 Some(RequestBlock { index: 4, nodes: 2 }),
                 None,
-                Some(RequestSeek { bytes: 13, padding: 0 }),
+                Some(RequestSeek {
+                    bytes: 13,
+                    padding: 0,
+                }),
                 None,
             )
             .await?
@@ -2766,7 +5379,10 @@ pub(crate) mod tests {
             .create_proof(
                 Some(RequestBlock { index: 0, nodes: 4 }),
                 None,
-                Some(RequestSeek { bytes: 7, padding: 1 }),
+                Some(RequestSeek {
+                    bytes: 7,
+                    padding: 1,
+                }),
                 None,
             )
             .await?
@@ -2775,7 +5391,11 @@ pub(crate) mod tests {
         let seek = proof.seek.unwrap();
         assert_eq!(proof.upgrade, None);
         assert_eq!(
-            block.nodes.iter().map(|node| node.index).collect::<Vec<_>>(),
+            block
+                .nodes
+                .iter()
+                .map(|node| node.index)
+                .collect::<Vec<_>>(),
             vec![2, 5, 23]
         );
         assert_eq!(
@@ -2792,7 +5412,10 @@ pub(crate) mod tests {
             .create_proof(
                 Some(RequestBlock { index: 0, nodes: 4 }),
                 None,
-                Some(RequestSeek { bytes: 26, padding: 0 }),
+                Some(RequestSeek {
+                    bytes: 26,
+                    padding: 0,
+                }),
                 None,
             )
             .await?
@@ -2817,7 +5440,10 @@ pub(crate) mod tests {
             .create_proof(
                 Some(RequestBlock { index: 4, nodes: 2 }),
                 None,
-                Some(RequestSeek { bytes: 13, padding: 0 }),
+                Some(RequestSeek {
+                    bytes: 13,
+                    padding: 0,
+                }),
                 Some(RequestUpgrade {
                     start: 8,
                     length: 2,
@@ -2847,7 +5473,10 @@ pub(crate) mod tests {
             .create_proof(
                 None,
                 None,
-                Some(RequestSeek { bytes: 13, padding: 0 }),
+                Some(RequestSeek {
+                    bytes: 13,
+                    padding: 0,
+                }),
                 Some(RequestUpgrade {
                     start: 0,
                     length: 10,
@@ -2900,10 +5529,19 @@ pub(crate) mod tests {
         let mut core = create_hypercore_with_data(0).await?;
         let proof = core
             .create_proof(
-                Some(RequestBlock { index: u64::MAX, nodes: u64::MAX }),
+                Some(RequestBlock {
+                    index: u64::MAX,
+                    nodes: u64::MAX,
+                }),
                 None,
-                Some(RequestSeek { bytes: u64::MAX, padding: u64::MAX }),
-                Some(RequestUpgrade { start: 0, length: 1 }),
+                Some(RequestSeek {
+                    bytes: u64::MAX,
+                    padding: u64::MAX,
+                }),
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: 1,
+                }),
             )
             .await?
             .expect("empty-tree proof");
@@ -2911,6 +5549,85 @@ pub(crate) mod tests {
         assert!(proof.hash.is_none());
         assert!(proof.seek.is_none());
         assert!(proof.upgrade.is_none());
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn proof_requests_reject_indexes_above_javascript_safe_integer()
+    -> Result<(), HypercoreError> {
+        let mut core = create_hypercore_with_data(2).await?;
+        let unsafe_index = crate::encoding::JS_MAX_SAFE_UINT + 1;
+
+        assert!(matches!(
+            core.create_proof(
+                Some(RequestBlock {
+                    index: unsafe_index,
+                    nodes: 0
+                }),
+                None,
+                None,
+                None
+            )
+            .await,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            core.create_proof(
+                None,
+                Some(RequestBlock {
+                    index: unsafe_index,
+                    nodes: 0
+                }),
+                None,
+                None
+            )
+            .await,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn direct_seek_proof_rejects_unsafe_node_index_like_javascript()
+    -> Result<(), HypercoreError> {
+        let mut core = create_hypercore_with_data(1).await?;
+        let proof = Proof {
+            fork: core.fork(),
+            block: None,
+            hash: None,
+            seek: Some(crate::messages::DataSeek {
+                bytes: 0,
+                nodes: vec![hypercore_schema::Node::new(
+                    crate::encoding::JS_MAX_SAFE_UINT + 1,
+                    vec![0; 32],
+                    1,
+                )],
+            }),
+            upgrade: None,
+            manifest: None,
+        };
+
+        assert!(matches!(
+            core.verify_and_apply_proof(&proof).await,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn public_block_proof_preserves_missing_value_like_javascript()
+    -> Result<(), HypercoreError> {
+        let mut core = create_hypercore_with_data(2).await?;
+
+        let proof = core
+            .create_proof(Some(RequestBlock { index: 3, nodes: 0 }), None, None, None)
+            .await?
+            .expect("Hypercore JS returns a proof object for an unavailable block");
+
+        let block = proof.block.expect("block proof shape is preserved");
+        assert_eq!(block.index, 3);
+        assert!(block.value.is_none());
+        assert!(block.nodes.is_empty());
         Ok(())
     }
 
@@ -2934,6 +5651,26 @@ pub(crate) mod tests {
             .await?
             .expect("manifest-only Hypercore proof");
         assert_eq!(proof.manifest, core.manifest().cloned());
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn missing_nodes_returns_zero_for_huge_out_of_tree_indexes_like_js()
+    -> Result<(), HypercoreError> {
+        let mut core = create_hypercore_with_data(1).await?;
+
+        assert_eq!(core.missing_nodes(1).await?, 0);
+        assert_eq!(
+            core.missing_nodes(crate::encoding::JS_MAX_SAFE_UINT + 1)
+                .await?,
+            0
+        );
+        assert_eq!(core.missing_nodes(1u64 << 60).await?, 0);
+        assert_eq!(core.missing_nodes(u64::MAX).await?, 0);
+        assert_eq!(
+            core.missing_nodes_from_merkle_tree_index(u64::MAX).await?,
+            0
+        );
         Ok(())
     }
 
@@ -2982,7 +5719,8 @@ pub(crate) mod tests {
     }
 
     #[async_std::test]
-    async fn shorter_upgrade_rejects_before_signature_verification_like_js() -> Result<(), HypercoreError> {
+    async fn shorter_upgrade_rejects_before_signature_verification_like_js()
+    -> Result<(), HypercoreError> {
         let signing_key = generate_signing_key();
         let key_pair = PartialKeypair {
             public: signing_key.verifying_key(),
@@ -2992,7 +5730,15 @@ pub(crate) mod tests {
         let mut local = create_hypercore_with_data_and_key_pair(2, key_pair).await?;
 
         let mut proof = remote
-            .create_proof(None, None, None, Some(RequestUpgrade { start: 0, length: 1 }))
+            .create_proof(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: 1,
+                }),
+            )
             .await?
             .expect("upgrade proof");
         let signature = proof
@@ -3002,17 +5748,23 @@ pub(crate) mod tests {
             .expect("signed upgrade");
         signature[0] ^= 0x80;
 
-        // Hypercore JS 11.35.1 rejects this shape in MerkleTree.verify before it
+        // Hypercore JS 11.35.2 rejects this shape in MerkleTree.verify before it
         // reaches downgrade/signature verification: `Expected node 5, got node 0`.
-        let error = local.verify_and_apply_proof(&proof).await.expect_err("shorter upgrade should reject");
-        assert!(matches!(error, HypercoreError::InvalidOperation { ref context } if context == "Expected node 5, got node 0"));
+        let error = local
+            .verify_and_apply_proof(&proof)
+            .await
+            .expect_err("shorter upgrade should reject");
+        assert!(
+            matches!(error, HypercoreError::InvalidOperation { ref context } if context == "Expected node 5, got node 0")
+        );
         assert_eq!(local.length(), 2);
         Ok(())
     }
 
     #[cfg(feature = "replication")]
     #[async_std::test]
-    async fn reorg_finds_common_ancestor_and_keeps_remote_suffix_sparse() -> Result<(), HypercoreError> {
+    async fn reorg_finds_common_ancestor_and_keeps_remote_suffix_sparse()
+    -> Result<(), HypercoreError> {
         let signing_key = generate_signing_key();
         let key_pair = PartialKeypair {
             public: signing_key.verifying_key(),
@@ -3030,7 +5782,10 @@ pub(crate) mod tests {
                 None,
                 None,
                 None,
-                Some(RequestUpgrade { start: 0, length: remote.length() }),
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: remote.length(),
+                }),
                 true,
             )
             .await?
@@ -3041,7 +5796,10 @@ pub(crate) mod tests {
             let proof = remote
                 .create_proof(
                     None,
-                    Some(RequestBlock { index: 2 * want.start, nodes: want.nodes }),
+                    Some(RequestBlock {
+                        index: 2 * want.start,
+                        nodes: want.nodes,
+                    }),
                     None,
                     None,
                 )
@@ -3059,8 +5817,67 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "replication")]
     #[async_std::test]
-    async fn proof_upgrade_inside_prologue_expands_to_full_prologue() -> Result<(), HypercoreError> {
+    async fn reorg_is_journaled_before_divergent_data_is_destroyed() -> Result<(), HypercoreError> {
+        let signing_key = generate_signing_key();
+        let key_pair = PartialKeypair {
+            public: signing_key.verifying_key(),
+            secret: Some(signing_key),
+        };
+        let mut local = create_hypercore_with_data_and_key_pair(5, key_pair.clone()).await?;
+        let mut remote = create_hypercore_with_data_and_key_pair(5, key_pair).await?;
+        remote.truncate(4).await?;
+        remote.append(b"different").await?;
+
+        let initial = remote
+            .create_proof_with_manifest(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: remote.length(),
+                }),
+                true,
+            )
+            .await?
+            .expect("fork proof");
+        let mut reorg = local.verify_reorg(&initial).await?;
+        while let Some(want) = reorg.want {
+            let proof = remote
+                .create_proof(
+                    None,
+                    Some(RequestBlock {
+                        index: 2 * want.start,
+                        nodes: want.nodes,
+                    }),
+                    None,
+                    None,
+                )
+                .await?
+                .expect("reorg hash proof");
+            assert!(local.update_reorg(&mut reorg, &proof).await?);
+        }
+
+        // Let the reorg oplog write succeed, then fail the packed-data cleanup. Once
+        // the journal write is durable the live tree must already expose the new fork;
+        // otherwise a returned I/O error would leave the old head pointing at bytes that
+        // had already been destroyed by the cleanup.
+        local.storage.fail_flush_after_for_test(1);
+        assert!(local.apply_reorg(reorg).await.is_err());
+        assert_eq!(local.fork(), 1);
+        assert_eq!(local.length(), 5);
+        assert_eq!(local.get(3).await?.as_deref(), Some(b"#3".as_slice()));
+        assert!(local.get(4).await?.is_none());
+
+        local.flush().await?;
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn proof_upgrade_inside_prologue_expands_to_full_prologue() -> Result<(), HypercoreError>
+    {
         let mut source = create_hypercore_with_data(8).await?;
         let prologue_hash = source.tree_hash(8).await?;
         let mut manifest = source.manifest.clone().expect("source manifest");
@@ -3075,7 +5892,10 @@ pub(crate) mod tests {
                 None,
                 None,
                 None,
-                Some(RequestUpgrade { start: 3, length: 1 }),
+                Some(RequestUpgrade {
+                    start: 3,
+                    length: 1,
+                }),
             )
             .await?
             .expect("normalized prologue proof");
@@ -3094,19 +5914,34 @@ pub(crate) mod tests {
             allow_patch: false,
             quorum: 0,
             signers: vec![],
-            prologue: Some(crate::crypto::ManifestPrologue { hash: prologue_hash, length: 8 }),
+            prologue: Some(crate::crypto::ManifestPrologue {
+                hash: prologue_hash,
+                length: 8,
+            }),
             linked: None,
             user_data: None,
         };
         let storage = Storage::new_memory().await?;
         let verifier_core = Hypercore::new(
             storage,
-            HypercoreOptions { manifest: Some(manifest), compat: Some(false), ..HypercoreOptions::new() },
+            HypercoreOptions {
+                manifest: Some(manifest),
+                compat: Some(false),
+                ..HypercoreOptions::new()
+            },
         )
         .await?;
 
         let mut proof = source
-            .create_proof(None, None, None, Some(RequestUpgrade { start: 0, length: 8 }))
+            .create_proof(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: 8,
+                }),
+            )
             .await?
             .expect("upgrade proof");
         proof.manifest = None;
@@ -3136,9 +5971,9 @@ pub(crate) mod tests {
                 manifest: source.manifest.clone(),
                 compat: Some(source.compat),
                 open: false,
-            wait: true,
-            timeout_ms: 0,
-            active: true,
+                wait: true,
+                timeout_ms: 0,
+                active: true,
                 ..HypercoreOptions::new()
             },
         )
@@ -3148,7 +5983,35 @@ pub(crate) mod tests {
     }
 
     #[async_std::test]
-    async fn explicit_readonly_blocks_append_overrides_but_allows_zero_same_fork_truncate() -> Result<(), HypercoreError> {
+    async fn fully_remote_repair_ignores_trailing_extension_bytes_like_js()
+    -> Result<(), HypercoreError> {
+        let mut source = create_hypercore_with_data(8).await?;
+        let mut remote = source.generate_remote_proof_for_tree_node(3).await?;
+        remote.extend_from_slice(&[0xff, 1, 2, 3]);
+
+        let storage = Storage::new_memory().await?;
+        let mut repair = Hypercore::new(
+            storage,
+            HypercoreOptions {
+                key: Some(source.key),
+                manifest: source.manifest.clone(),
+                compat: Some(source.compat),
+                open: false,
+                wait: true,
+                timeout_ms: 0,
+                active: true,
+                ..HypercoreOptions::new()
+            },
+        )
+        .await?;
+
+        assert!(repair.recover_from_remote_proof(&remote).await?);
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn explicit_readonly_blocks_append_overrides_but_allows_zero_same_fork_truncate()
+    -> Result<(), HypercoreError> {
         let storage = Storage::new_memory().await?;
         let mut options = HypercoreOptions::new();
         options.writable = false;
@@ -3156,14 +6019,31 @@ pub(crate) mod tests {
         assert!(core.readonly());
         assert!(!core.writable());
 
-        assert!(matches!(core.append(b"x").await, Err(HypercoreError::NotWritable)));
         assert!(matches!(
-            core.append_batch_with_options(&[b"x".as_slice()], AppendOptions { writable: true, ..AppendOptions::default() }).await,
+            core.append(b"x").await,
+            Err(HypercoreError::NotWritable)
+        ));
+        assert!(matches!(
+            core.append_batch_with_options(
+                &[b"x".as_slice()],
+                AppendOptions {
+                    writable: true,
+                    ..AppendOptions::default()
+                }
+            )
+            .await,
             Err(HypercoreError::NotWritable)
         ));
 
         let fork = core.fork();
-        core.truncate_with_options(0, TruncateOptions { fork: Some(fork), ..TruncateOptions::default() }).await?;
+        core.truncate_with_options(
+            0,
+            TruncateOptions {
+                fork: Some(fork),
+                ..TruncateOptions::default()
+            },
+        )
+        .await?;
         assert_eq!(core.fork(), fork);
         Ok(())
     }
@@ -3175,18 +6055,18 @@ pub(crate) mod tests {
         let mut core = Hypercore::new(storage, HypercoreOptions::new()).await?;
 
         // A fresh JS bitfield always has segment 0 with 1,024 words.
-        let initial = core.availability_bitfields(0, 2_097_152);
+        let initial = core.availability_bitfields(0, 2_097_152)?;
         assert_eq!(initial.len(), 1);
         assert_eq!(initial[0].bitfield.len(), 1_024);
 
         // Crossing page 1 grows segment 0 by x4, not merely to two pages.
-        core.bitfield.set(32_768, true);
-        let grown = core.availability_bitfields(0, 2_097_152);
+        core.bitfield.set(32_768, true)?;
+        let grown = core.availability_bitfields(0, 2_097_152)?;
         assert_eq!(grown[0].bitfield.len(), 4_096);
 
         // A non-zero segment, once present, is allocated at full segment size.
-        core.bitfield.set(2_097_152, true);
-        let second = core.availability_bitfields(2_097_152, 32);
+        core.bitfield.set(2_097_152, true)?;
+        let second = core.availability_bitfields(2_097_152, 32)?;
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].bitfield.len(), 1);
         assert_eq!(second[0].bitfield[0], 1);
@@ -3217,9 +6097,9 @@ pub(crate) mod tests {
             HypercoreOptions {
                 key_pair: Some(key_pair),
                 open: false,
-            wait: true,
-            timeout_ms: 0,
-            active: true,
+                wait: true,
+                timeout_ms: 0,
+                active: true,
                 ..HypercoreOptions::new()
             },
         )

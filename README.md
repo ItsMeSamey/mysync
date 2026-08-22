@@ -4,9 +4,20 @@
 
 Hypercore is a secure, distributed append-only log. This crate is a Rust port of
 [holepunchto/hypercore](https://github.com/holepunchto/hypercore), targeting
-interoperability with Hypercore JS 11.35.1. It includes current manifest,
+interoperability with Hypercore JS 11.35.2. It includes current manifest,
 proof/message encoding, replication primitives, encryption, and compatible
 Merkle/oplog semantics alongside the original storage API.
+
+The optional `corestore` feature opens the `hypercore-storage` 3.2.1 RocksDB
+schema directly. Root cores, named-session dependency pointers, Corestore atoms,
+read snapshots, migration/recovery state, aliases and store metadata are native
+Corestore records. No JavaScript conversion step is part of the compatibility
+path. The bundled bridge is retained only as an offline diagnostic/import tool
+for historical seven-file Rust stores.
+
+Strict compatibility work is tracked in `compat/ledger.json`. A row is marked
+`exact` only after an oracle-backed differential test passes against the bundled
+Hypercore JS 11.35.2 reference.
 
 - [Documentation][8]
 - [Crates.io][2]
@@ -23,6 +34,7 @@ Merkle/oplog semantics alongside the original storage API.
 - [x] Test Javascript interoperability for supported features
 - [x] Add optional read cache
 - [x] Support Hypercore 11 manifests and manifest-hash identities
+- [x] Optional native HypercoreStorage/Corestore RocksDB storage
 - [ ] Finalize documentation and release v1.0.0
 
 ## Usage
@@ -51,11 +63,53 @@ cargo run --example disk
 cargo run --example replication
 ```
 
+To use a Corestore directory directly, enable `corestore` and reuse one
+`CorestoreHandle` for all cores in that database:
+
+```rust
+use hypercore::{CorestoreHandle, HypercoreBuilder, Storage};
+
+let store = CorestoreHandle::open("./corestore").unwrap();
+let storage = Storage::new_corestore(&store, None).await.unwrap();
+let mut core = HypercoreBuilder::new(storage).build().await.unwrap();
+
+core.append(b"native Corestore").await.unwrap();
+```
+
+Pass a discovery key to `Storage::new_corestore` to reopen a specific existing
+core. `CorestoreHandle::default_discovery_key()` returns the store's default
+core when one is recorded.
+
+The native backend uses the same `CORE_SESSIONS` and `DATA_DEPENDENCY`
+records as `hypercore-storage` for named sessions. Corestore atomic sessions use
+private logical record overlays and a `SharedAtom` spanning several cores in one
+`CorestoreHandle` publishes one RocksDB batch. Read-only snapshots hold one
+RocksDB read snapshot instead of copying a checkpoint directory. Legacy v0/v1
+stores are migrated by Rust, and `CORESTORE`/`RECOVERING` lifecycle files are
+handled by the native backend. A Corestore directory must not be opened by JS
+and Rust at the same time because both implementations enforce exclusive store
+locking.
+
 ## Installation
 
 ```bash
 cargo add hypercore
 ```
+
+The native Corestore backend is opt-in:
+
+```bash
+cargo add hypercore --features corestore
+```
+
+The feature uses the maintained `rust-rocksdb` 0.52 binding (renamed to
+`rocksdb` internally) with compression codecs disabled. This keeps the native
+dependency current while avoiding the binary-size cost of Snappy, LZ4, Zstd,
+zlib, and bzip2 that this Corestore column family does not use. The repository
+keeps the Corestore table format at version 6 for interoperability; opening a
+database written by this newer RocksDB build with an older JS RocksDB build
+should still be validated in the target deployment before relying on
+bidirectional same-directory operation.
 
 ## Safety
 
@@ -69,6 +123,15 @@ To test interoperability with Javascript, enable the `js_interop_tests` feature:
 ```bash
 cargo test --features js_interop_tests
 ```
+
+The strict compatibility oracle is `tools/js-oracle.js`; it resolves the pinned
+Hypercore JS 11.35.2 tree supplied with the compatibility test fixture. The
+legacy `tools/corestore-bridge.js` utility is not used by native compatibility
+tests or runtime code.
+
+The public logical `byte_length()`/`Info::byte_length` is signed so it can match
+Hypercore JS when encryption is enabled over pre-existing short plaintext. Use
+`encoded_byte_length()` when an unsigned authenticated storage offset is needed.
 
 Run benches with:
 

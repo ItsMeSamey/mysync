@@ -72,8 +72,9 @@ pub fn decode_id(input: &str) -> Result<[u8; 32], HypercoreError> {
         }
     }
 
-    // 256 input bits use 52 symbols and therefore leave four zero padding bits.
-    if out_index != 32 || bits != 4 || acc != 0 {
+    // hypercore-id-encoding ignores the unused low four bits in the last z32
+    // symbol. Keep decode/is_valid permissive and let normalize_id canonicalize.
+    if out_index != 32 || bits != 4 {
         return Err(invalid_id());
     }
     Ok(out)
@@ -99,7 +100,9 @@ fn hex(byte: u8) -> Option<u8> {
 }
 
 fn invalid_id() -> HypercoreError {
-    HypercoreError::BadArgument { context: "Invalid Hypercore key".into() }
+    HypercoreError::BadArgument {
+        context: "Invalid Hypercore key".into(),
+    }
 }
 
 #[cfg(test)]
@@ -113,7 +116,20 @@ mod tests {
         assert_eq!(encode_id(&key), id);
         assert_eq!(decode_id(id).unwrap(), key);
         assert_eq!(decode_id(&format!("pear://{id}/foo")).unwrap(), key);
-        assert_eq!(decode_id(&key.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap(), key);
+        assert_eq!(
+            decode_id(&key.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap(),
+            key
+        );
         assert!(!is_valid_id("not-an-id"));
+    }
+
+    #[test]
+    fn javascript_accepts_noncanonical_final_z32_nibble() {
+        let key = [b'a'; 32];
+        let canonical = "cfosnambcfosnambcfosnambcfosnambcfosnambcfosnambcfoo";
+        let noncanonical = "cfosnambcfosnambcfosnambcfosnambcfosnambcfosnambcfot";
+        assert_eq!(decode_id(noncanonical).unwrap(), key);
+        assert!(is_valid_id(noncanonical));
+        assert_eq!(normalize_id(noncanonical).unwrap(), canonical);
     }
 }

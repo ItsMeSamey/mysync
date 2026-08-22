@@ -5,20 +5,17 @@ use tempfile::Builder;
 #[cfg(feature = "tokio")]
 use tokio::main as async_main;
 
-/// Example about using an in-memory hypercore.
+/// Example about using a disk-backed hypercore.
 #[async_main]
 async fn main() {
     // For the purposes of this example, first create a
     // temporary directory to hold hypercore.
-    let dir = Builder::new()
-        .prefix("examples_disk")
-        .tempdir()
-        .unwrap()
-        .keep();
+    let dir = Builder::new().prefix("examples_disk").tempdir().unwrap();
+    let path = dir.path().to_path_buf();
 
     // Create a disk storage, overwriting existing values.
     let overwrite = true;
-    let storage = Storage::new_disk(&dir, overwrite)
+    let storage = Storage::new_disk(&path, overwrite)
         .await
         .expect("Could not create disk storage");
 
@@ -38,7 +35,7 @@ async fn main() {
     // Open hypercore again from same directory, not
     // overwriting.
     let overwrite = false;
-    let storage = Storage::new_disk(&dir, overwrite)
+    let storage = Storage::new_disk(&path, overwrite)
         .await
         .expect("Could not open existing disk storage");
     let mut hypercore = HypercoreBuilder::new(storage)

@@ -6,7 +6,7 @@ use rand::rngs::OsRng;
 use crate::HypercoreError;
 
 /// Key pair where for read-only hypercores the secret key can also be missing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartialKeypair {
     /// Public key
     pub public: VerifyingKey,

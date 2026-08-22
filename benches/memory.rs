@@ -121,7 +121,7 @@ async fn clear_memory(iters: u64) -> Duration {
     }
     let start = Instant::now();
     for i in 0..iters {
-        black_box(hypercore.clear(i, 1).await.unwrap());
+        black_box(hypercore.clear(i, i + 1).await.unwrap());
     }
     start.elapsed()
 }

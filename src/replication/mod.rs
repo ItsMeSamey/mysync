@@ -2,15 +2,20 @@
 pub mod events;
 pub mod peer;
 pub mod protomux;
-pub mod wire;
-pub mod wants;
-#[cfg(feature = "shared-core")]
-pub mod streams;
+pub mod replicator;
 #[cfg(feature = "shared-core")]
 pub mod shared_core;
+#[cfg(feature = "shared-core")]
+pub mod streams;
+pub mod wants;
+pub mod wire;
 
 #[cfg(feature = "shared-core")]
-pub use shared_core::{FindingPeers, ReadOptions, SessionOptions, SharedAtom, SharedCore, UpdateOptions};
+pub use shared_core::{
+    BatchEncoding, CommitOptions, EncryptionContext, EncryptionProvider, Extension,
+    ExtensionHandler, FindingPeers, ProtocolChannel, ReadOptions, RequestContext, SessionHook,
+    SessionOptions, SharedAtom, SharedCore, SweepOptions, UpdateOptions, ValueEncoding,
+};
 #[cfg(feature = "shared-core")]
 pub use streams::{ByteStreamOptions, Download, DownloadOptions, ReadStreamOptions, WriteStream};
 
@@ -18,9 +23,9 @@ use crate::{AppendOutcome, HypercoreError, Info, PartialKeypair};
 
 use crate::messages::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
 
-pub use events::Event;
+pub use events::{Event, EventReceiver};
+pub use replicator::{PeerId, Replicator, ReplicatorOptions, ReplicatorStats, ReplicatorStep};
 
-use async_broadcast::Receiver;
 use std::future::Future;
 
 /// Methods related to just this core's information
@@ -63,7 +68,7 @@ pub trait ReplicationMethods: CoreInfo + Send {
         upgrade: Option<RequestUpgrade>,
     ) -> impl Future<Output = Result<Option<Proof>, ReplicationMethodsError>> + Send;
     /// subscribe to core events
-    fn event_subscribe(&self) -> impl Future<Output = Receiver<Event>>;
+    fn event_subscribe(&self) -> impl Future<Output = EventReceiver>;
 }
 
 /// Error for CoreMethods trait

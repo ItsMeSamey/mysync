@@ -36,6 +36,7 @@ function wireProof (request, proof) { return c.encode(messages.wire.data, { requ
   emit('FORK_PROOF', hex(wireProof(11, await core.proof({ block: { index: 3, nodes: 0 }, upgrade: { start: 0, length: core.length } }))))
 
   await core.close()
+  emit('CLOSED_HEAD', `${core.length}:${core.byteLength}:${core.fork}:${core.signedLength}:${core.contiguousLength}:${core.remoteContiguousLength}:${core.recovering}:${core.writable}`)
   fs.rmSync(dir, { recursive: true, force: true })
 })().catch(err => {
   console.error(err && err.stack ? err.stack : err)

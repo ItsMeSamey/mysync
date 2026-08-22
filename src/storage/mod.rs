@@ -1,11 +1,34 @@
 //! Save data to a desired storage backend.
 
+#[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+mod corestore;
+
+#[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+pub use corestore::{
+    CorestoreAuth, CorestoreConfig, CorestoreHandle, CorestoreHead, CorestoreHints, CorestoreInfo,
+};
+
+#[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+pub(crate) use corestore::{CorestoreAtom, PreparedCorestoreCommit};
+
+#[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+pub(crate) fn commit_prepared_corestore(
+    commits: &[PreparedCorestoreCommit],
+) -> Result<(), HypercoreError> {
+    corestore::commit_prepared(commits)
+}
+
 use futures::future::FutureExt;
 #[cfg(not(target_arch = "wasm32"))]
 use random_access_disk::RandomAccessDisk;
 use random_access_memory::RandomAccessMemory;
 use random_access_storage::{RandomAccess, RandomAccessError};
 use std::fmt::Debug;
+#[cfg(feature = "shared-core")]
+use std::sync::{
+    Arc, Mutex as StdMutex,
+    atomic::{AtomicU64, Ordering},
+};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     io::{Read, Seek, SeekFrom, Write},
@@ -27,6 +50,10 @@ impl<T: RandomAccess + Debug> StorageTraits for T {}
 pub struct Storage {
     #[cfg(not(target_arch = "wasm32"))]
     disk_dir: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    disk_handles_released: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    ephemeral_disk_dir: bool,
     tree: Box<dyn StorageTraits + Send>,
     data: Box<dyn StorageTraits + Send>,
     bitfield: Box<dyn StorageTraits + Send>,
@@ -34,6 +61,108 @@ pub struct Storage {
     header: Box<dyn StorageTraits + Send>,
     mark: Box<dyn StorageTraits + Send>,
     group: Box<dyn StorageTraits + Send>,
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    corestore: Option<corestore::CorestoreRuntime>,
+    #[cfg(feature = "shared-core")]
+    generation: u64,
+    #[cfg(feature = "shared-core")]
+    journal: Option<Arc<StdMutex<Vec<StoreInfo>>>>,
+    #[cfg(feature = "shared-core")]
+    transaction_undo: Option<Vec<StorageUndoOp>>,
+    #[cfg(feature = "shared-core")]
+    transaction_generation: Option<u64>,
+    #[cfg(test)]
+    fail_flush_after: Option<usize>,
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.ephemeral_disk_dir {
+            let directory = self.disk_dir.clone();
+            // Drop RandomAccessDisk handles before deleting the temporary
+            // snapshot directory. This also makes cleanup work on Windows.
+            self.replace_handles_with_memory();
+            if let Some(directory) = directory {
+                let _ = std::fs::remove_dir_all(directory);
+            }
+            self.disk_dir = None;
+            self.ephemeral_disk_dir = false;
+        }
+    }
+}
+
+#[cfg(feature = "shared-core")]
+#[derive(Debug)]
+enum StorageUndoOp {
+    Write {
+        store: Store,
+        index: u64,
+        old_len: u64,
+        old: UndoData,
+    },
+    Delete {
+        store: Store,
+        index: u64,
+        old_len: u64,
+        old: UndoData,
+    },
+    Truncate {
+        store: Store,
+        new_len: u64,
+        old_len: u64,
+        tail: UndoData,
+    },
+}
+
+#[cfg(feature = "shared-core")]
+#[derive(Debug)]
+enum UndoData {
+    Memory(Box<[u8]>),
+    #[cfg(not(target_arch = "wasm32"))]
+    File {
+        path: PathBuf,
+        len: u64,
+    },
+}
+
+#[cfg(feature = "shared-core")]
+impl UndoData {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Memory(bytes) => bytes.len() as u64,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File { len, .. } => *len,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
+impl Drop for UndoData {
+    fn drop(&mut self) {
+        if let Self::File { path, .. } = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
+static UNDO_FILE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Undo log for a set of already-applied storage mutations.
+///
+/// The log stores only overwritten/deleted/truncated byte ranges, rather than
+/// cloning complete stores. Atom flush can therefore roll back a later failure
+/// without making transaction memory proportional to the whole core size.
+#[cfg(feature = "shared-core")]
+#[derive(Debug)]
+pub(crate) struct StorageUndo {
+    ops: Vec<StorageUndoOp>,
+    generation: u64,
 }
 
 pub(crate) fn map_random_access_err(err: RandomAccessError) -> HypercoreError {
@@ -60,14 +189,40 @@ pub(crate) fn map_random_access_err(err: RandomAccessError) -> HypercoreError {
     }
 }
 
-
 #[cfg(not(target_arch = "wasm32"))]
 fn compact_sparse_file(path: &Path) -> Result<(), HypercoreError> {
-    if !path.exists() { return Ok(()); }
+    if !path.exists() {
+        return Ok(());
+    }
+    let tmp = path.with_extension("compact-tmp");
+    if tmp.exists() {
+        std::fs::remove_file(&tmp)?;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // Coreutils uses extent-aware kernel copy paths where available and
+        // creates holes for zero runs. This avoids pulling a very large sparse
+        // logical file through a Rust userspace buffer on the common path.
+        let status = std::process::Command::new("cp")
+            .arg("--reflink=never")
+            .arg("--sparse=always")
+            .arg("--")
+            .arg(path)
+            .arg(&tmp)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if status.is_ok_and(|status| status.success()) {
+            std::fs::File::open(&tmp)?.sync_all()?;
+            install_compacted_file(path, &tmp)?;
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
     let mut source = std::fs::File::open(path)?;
     let length = source.metadata()?.len();
-    let tmp = path.with_extension("compact-tmp");
-    if tmp.exists() { std::fs::remove_file(&tmp)?; }
     let mut target = std::fs::File::create(&tmp)?;
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut remaining = length;
@@ -85,13 +240,130 @@ fn compact_sparse_file(path: &Path) -> Result<(), HypercoreError> {
     target.sync_all()?;
     drop(target);
     drop(source);
+    install_compacted_file(path, &tmp)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_compacted_file(path: &Path, tmp: &Path) -> Result<(), HypercoreError> {
+    #[cfg(not(windows))]
+    std::fs::rename(tmp, path)?;
     #[cfg(windows)]
-    std::fs::remove_file(path)?;
-    std::fs::rename(&tmp, path)?;
+    {
+        // Windows cannot atomically rename over an existing file. Do not delete the
+        // original before installing the compacted copy: if that rename fails, keep
+        // the original recoverable and put it back in place.
+        let backup = path.with_extension("compact-backup");
+        if backup.exists() {
+            std::fs::remove_file(&backup)?;
+        }
+        std::fs::rename(path, &backup)?;
+        if let Err(error) = std::fs::rename(tmp, path) {
+            let _ = std::fs::rename(&backup, path);
+            return Err(error.into());
+        }
+        std::fs::remove_file(&backup)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_sparse_file(source: &Path, target: &Path) -> Result<(), HypercoreError> {
+    const COPY_CHUNK: usize = 1024 * 1024;
+
+    #[cfg(target_os = "linux")]
+    {
+        // The crate forbids unsafe code. Ask coreutils for a real reflink first
+        // and fall back to the bounded sparse copier below if unsupported.
+        // Correctness does not depend on this optimisation being available.
+        let status = std::process::Command::new("cp")
+            .arg("--reflink=always")
+            .arg("--sparse=always")
+            .arg("--")
+            .arg(source)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if status.is_ok_and(|status| status.success()) {
+            std::fs::File::open(target)?.sync_all()?;
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(target);
+
+        // If reflinks are unavailable, coreutils still has substantially better
+        // sparse/extent copy paths than a userspace zero scanner on large files.
+        let status = std::process::Command::new("cp")
+            .arg("--reflink=never")
+            .arg("--sparse=always")
+            .arg("--")
+            .arg(source)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if status.is_ok_and(|status| status.success()) {
+            std::fs::File::open(target)?.sync_all()?;
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(target);
+    }
+
+    let source_file = std::fs::File::open(source)?;
+    let length = source_file.metadata()?.len();
+    let target_file = std::fs::File::create(target)?;
+    let mut source_file = source_file;
+    let mut target_file = target_file;
+    let mut buffer = vec![0u8; COPY_CHUNK];
+    let mut remaining = length;
+    while remaining != 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        source_file.read_exact(&mut buffer[..want])?;
+        if buffer[..want].iter().all(|&byte| byte == 0) {
+            target_file.seek(SeekFrom::Current(want as i64))?;
+        } else {
+            target_file.write_all(&buffer[..want])?;
+        }
+        remaining -= want as u64;
+    }
+    target_file.set_len(length)?;
+    target_file.sync_all()?;
     Ok(())
 }
 
 impl Storage {
+    fn replace_handles_with_memory(&mut self) {
+        self.tree = Box::new(RandomAccessMemory::default());
+        self.data = Box::new(RandomAccessMemory::default());
+        self.bitfield = Box::new(RandomAccessMemory::default());
+        self.oplog = Box::new(RandomAccessMemory::default());
+        self.header = Box::new(RandomAccessMemory::default());
+        self.mark = Box::new(RandomAccessMemory::default());
+        self.group = Box::new(RandomAccessMemory::default());
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.disk_dir.is_some() {
+            self.disk_handles_released = true;
+        }
+    }
+
+    /// Release native disk file handles after a core has been closed while retaining the
+    /// directory path so a later purge can still remove the persisted files.
+    pub(crate) fn release_disk_handles(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.disk_dir.is_some() {
+            let directory = self.disk_dir.clone();
+            let ephemeral = self.ephemeral_disk_dir;
+            self.replace_handles_with_memory();
+            if ephemeral {
+                if let Some(directory) = directory {
+                    let _ = std::fs::remove_dir_all(directory);
+                }
+                self.disk_dir = None;
+                self.ephemeral_disk_dir = false;
+                self.disk_handles_released = false;
+            }
+        }
+    }
+
     /// Create a new instance. Takes a callback to create new storage instances and overwrite flag.
     pub async fn open<Cb>(create: Cb, overwrite: bool) -> Result<Self, HypercoreError>
     where
@@ -142,6 +414,10 @@ impl Storage {
         let instance = Self {
             #[cfg(not(target_arch = "wasm32"))]
             disk_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            disk_handles_released: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            ephemeral_disk_dir: false,
             tree,
             data,
             bitfield,
@@ -149,6 +425,18 @@ impl Storage {
             header,
             mark,
             group,
+            #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+            corestore: None,
+            #[cfg(feature = "shared-core")]
+            generation: 0,
+            #[cfg(feature = "shared-core")]
+            journal: None,
+            #[cfg(feature = "shared-core")]
+            transaction_undo: None,
+            #[cfg(feature = "shared-core")]
+            transaction_generation: None,
+            #[cfg(test)]
+            fail_flush_after: None,
         };
 
         Ok(instance)
@@ -182,14 +470,17 @@ impl Storage {
         if info_instructions.is_empty() {
             return Ok(vec![]);
         }
-        let mut current_store: Store = info_instructions[0].store.clone();
-        let mut storage = self.get_random_access_mut(&current_store);
         let mut infos: Vec<StoreInfo> = Vec::with_capacity(info_instructions.len());
         for instruction in info_instructions.iter() {
-            if instruction.store != current_store {
-                current_store = instruction.store.clone();
-                storage = self.get_random_access_mut(&current_store);
+            #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+            if let Some(runtime) = self.corestore.as_ref()
+                && let Some(info) = runtime.read_instruction(instruction)?
+            {
+                infos.push(info);
+                continue;
             }
+            let current_store = instruction.store.clone();
+            let storage = self.get_random_access_mut(&current_store);
             match instruction.info_type {
                 StoreInfoType::Content => {
                     let read_length = match instruction.length {
@@ -224,10 +515,18 @@ impl Storage {
                 }
                 StoreInfoType::Size => {
                     let length = storage.len().await.map_err(map_random_access_err)?;
+                    let remaining = length.checked_sub(instruction.index).ok_or_else(|| {
+                        HypercoreError::InvalidOperation {
+                            context: format!(
+                                "Could not size store {current_store} from index {} beyond store length {length}",
+                                instruction.index
+                            ),
+                        }
+                    })?;
                     infos.push(StoreInfo::new_size(
                         instruction.store.clone(),
                         instruction.index,
-                        length - instruction.index,
+                        remaining,
                     ));
                 }
             }
@@ -242,16 +541,44 @@ impl Storage {
 
     /// Flush infos to storage
     pub(crate) async fn flush_infos(&mut self, infos: &[StoreInfo]) -> Result<(), HypercoreError> {
+        self.flush_infos_inner(infos, true).await
+    }
+
+    async fn flush_infos_inner(
+        &mut self,
+        infos: &[StoreInfo],
+        record_journal: bool,
+    ) -> Result<(), HypercoreError> {
+        #[cfg(not(feature = "shared-core"))]
+        let _ = record_journal;
+        #[cfg(test)]
+        if let Some(remaining) = self.fail_flush_after.as_mut() {
+            if *remaining == 0 {
+                self.fail_flush_after = None;
+                return Err(HypercoreError::IO {
+                    context: Some("Injected storage flush failure".into()),
+                    source: std::io::Error::other("injected storage flush failure"),
+                });
+            }
+            *remaining -= 1;
+        }
         if infos.is_empty() {
             return Ok(());
         }
-        let mut current_store: Store = infos[0].store.clone();
-        let mut storage = self.get_random_access_mut(&current_store);
+        #[cfg(feature = "shared-core")]
+        let journal = if record_journal {
+            self.journal.clone()
+        } else {
+            None
+        };
         for info in infos.iter() {
-            if info.store != current_store {
-                current_store = info.store.clone();
-                storage = self.get_random_access_mut(&current_store);
-            }
+            #[cfg(feature = "shared-core")]
+            let transaction_preimage = if self.transaction_undo.is_some() {
+                Some(self.capture_undo(info).await?)
+            } else {
+                None
+            };
+            let storage = self.get_random_access_mut(&info.store);
             match info.info_type {
                 StoreInfoType::Content => {
                     if !info.miss {
@@ -284,8 +611,422 @@ impl Storage {
                     }
                 }
             }
+            #[cfg(feature = "shared-core")]
+            if let Some(journal) = journal.as_ref() {
+                journal
+                    .lock()
+                    .expect("storage journal poisoned")
+                    .push(info.clone());
+            }
+            #[cfg(feature = "shared-core")]
+            if let Some(preimage) = transaction_preimage {
+                self.transaction_undo
+                    .as_mut()
+                    .expect("transaction disappeared while flushing")
+                    .push(preimage);
+            }
+            #[cfg(feature = "shared-core")]
+            {
+                // Count each successfully persisted mutation, not only complete
+                // batches. A later item in the same batch may fail after earlier
+                // writes reached storage; dependency sessions must still notice
+                // that the parent image changed and rebase before their next write.
+                self.generation = self.generation.wrapping_add(1);
+            }
+        }
+
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if let Some(mut runtime) = self.corestore.take() {
+            let result = runtime.commit(self, infos).await;
+            self.corestore = Some(runtime);
+            result?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn replace_journal(&mut self, infos: Vec<StoreInfo>) {
+        let journal = self.start_journal();
+        *journal.lock().expect("storage journal poisoned") = infos;
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn start_journal(&mut self) -> Arc<StdMutex<Vec<StoreInfo>>> {
+        let journal = Arc::new(StdMutex::new(Vec::new()));
+        self.journal = Some(journal.clone());
+        journal
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn journal_snapshot(&self) -> Vec<StoreInfo> {
+        self.journal
+            .as_ref()
+            .map(|journal| journal.lock().expect("storage journal poisoned").clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn clear_journal_prefix(&mut self, count: usize) {
+        let Some(journal) = self.journal.as_ref() else {
+            return;
+        };
+        let mut journal = journal.lock().expect("storage journal poisoned");
+        let count = count.min(journal.len());
+        journal.drain(..count);
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn begin_transaction(&mut self) -> Result<(), HypercoreError> {
+        if self.transaction_undo.is_some() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Storage transaction already active".into(),
+            });
+        }
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if let Some(runtime) = self.corestore.as_mut() {
+            runtime.begin_transaction()?;
+        }
+        self.transaction_undo = Some(Vec::new());
+        self.transaction_generation = Some(self.generation);
+        Ok(())
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn transaction_active(&self) -> bool {
+        if self.transaction_undo.is_some() {
+            return true;
+        }
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self
+            .corestore
+            .as_ref()
+            .is_some_and(corestore::CorestoreRuntime::transaction_active)
+        {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn commit_transaction(&mut self) -> Result<(), HypercoreError> {
+        if self.transaction_undo.is_none() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "No storage transaction is active".into(),
+            });
+        }
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if let Some(runtime) = self.corestore.as_mut() {
+            // Do not discard the byte-store preimages until the durable
+            // Corestore batch succeeds. The caller can still roll the complete
+            // transaction back if RocksDB returns an error here.
+            runtime.commit_transaction()?;
+        }
+        self.transaction_undo.take();
+        self.transaction_generation = None;
+        Ok(())
+    }
+
+    /// Finish a transaction but retain its preimages so a higher-level
+    /// multi-core transaction can still roll this storage image back.
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn seal_transaction(&mut self) -> Result<StorageUndo, HypercoreError> {
+        let ops = self
+            .transaction_undo
+            .take()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "No storage transaction is active".into(),
+            })?;
+        let generation = self
+            .transaction_generation
+            .take()
+            .unwrap_or(self.generation);
+        Ok(StorageUndo { ops, generation })
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn rollback_transaction(&mut self) -> Result<(), HypercoreError> {
+        let undo =
+            self.transaction_undo
+                .take()
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "No storage transaction is active".into(),
+                })?;
+        for op in undo.into_iter().rev() {
+            self.restore_undo_op(op).await?;
+        }
+        if let Some(generation) = self.transaction_generation.take() {
+            self.generation = generation;
+        }
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if let Some(runtime) = self.corestore.as_mut()
+            && runtime.transaction_active()
+        {
+            runtime.rollback_transaction()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "shared-core")]
+    async fn capture_undo_data(
+        &mut self,
+        store: &Store,
+        start: u64,
+        length: u64,
+    ) -> Result<UndoData, HypercoreError> {
+        const MEMORY_UNDO_LIMIT: u64 = 8 * 1024 * 1024;
+        const UNDO_CHUNK: u64 = 1024 * 1024;
+        if length == 0 {
+            return Ok(UndoData::Memory(Vec::<u8>::new().into_boxed_slice()));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if length > MEMORY_UNDO_LIMIT {
+            let root = self
+                .disk_dir
+                .as_ref()
+                .and_then(|dir| dir.parent())
+                .map_or_else(std::env::temp_dir, Path::to_path_buf);
+            let nonce = UNDO_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!(
+                ".hypercore-undo-{}-{nonce}-{:?}",
+                std::process::id(),
+                store,
+            ));
+            let mut file = std::fs::File::create(&path)?;
+            let storage = self.get_random_access_mut(store);
+            let mut offset = 0;
+            let result = async {
+                while offset < length {
+                    let amount = (length - offset).min(UNDO_CHUNK);
+                    let bytes = storage
+                        .read(start + offset, amount)
+                        .await
+                        .map_err(map_random_access_err)?;
+                    file.write_all(&bytes)?;
+                    offset += amount;
+                }
+                file.flush()?;
+                Ok::<(), HypercoreError>(())
+            }
+            .await;
+            if let Err(error) = result {
+                let _ = std::fs::remove_file(&path);
+                return Err(error);
+            }
+            return Ok(UndoData::File { path, len: length });
+        }
+
+        let storage = self.get_random_access_mut(store);
+        Ok(UndoData::Memory(
+            storage
+                .read(start, length)
+                .await
+                .map_err(map_random_access_err)?
+                .into(),
+        ))
+    }
+
+    #[cfg(feature = "shared-core")]
+    async fn restore_undo_data(
+        storage: &mut Box<dyn StorageTraits + Send>,
+        index: u64,
+        data: &UndoData,
+    ) -> Result<(), HypercoreError> {
+        match data {
+            UndoData::Memory(bytes) => {
+                if !bytes.is_empty() {
+                    storage
+                        .write(index, bytes)
+                        .await
+                        .map_err(map_random_access_err)?;
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            UndoData::File { path, len } => {
+                const UNDO_CHUNK: usize = 1024 * 1024;
+                let mut file = std::fs::File::open(path)?;
+                let mut buffer = vec![0u8; UNDO_CHUNK];
+                let mut written = 0u64;
+                while written < *len {
+                    let amount = usize::try_from((*len - written).min(UNDO_CHUNK as u64))
+                        .expect("undo chunk fits usize");
+                    file.read_exact(&mut buffer[..amount])?;
+                    storage
+                        .write(index + written, &buffer[..amount])
+                        .await
+                        .map_err(map_random_access_err)?;
+                    written += amount as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "shared-core")]
+    async fn capture_undo(&mut self, info: &StoreInfo) -> Result<StorageUndoOp, HypercoreError> {
+        let old_len = self
+            .get_random_access_mut(&info.store)
+            .len()
+            .await
+            .map_err(map_random_access_err)?;
+        match info.info_type {
+            StoreInfoType::Content if !info.miss => {
+                let write_len = info.data.as_deref().map_or(0, |data| data.len() as u64);
+                let end = info.index.saturating_add(write_len).min(old_len);
+                let old = self
+                    .capture_undo_data(&info.store, info.index, end.saturating_sub(info.index))
+                    .await?;
+                Ok(StorageUndoOp::Write {
+                    store: info.store.clone(),
+                    index: info.index,
+                    old_len,
+                    old,
+                })
+            }
+            StoreInfoType::Content => {
+                let delete_len = info.length.unwrap_or(0);
+                let end = info.index.saturating_add(delete_len).min(old_len);
+                let old = self
+                    .capture_undo_data(&info.store, info.index, end.saturating_sub(info.index))
+                    .await?;
+                Ok(StorageUndoOp::Delete {
+                    store: info.store.clone(),
+                    index: info.index,
+                    old_len,
+                    old,
+                })
+            }
+            StoreInfoType::Size => {
+                let new_len = info.index;
+                let tail = self
+                    .capture_undo_data(&info.store, new_len, old_len.saturating_sub(new_len))
+                    .await?;
+                Ok(StorageUndoOp::Truncate {
+                    store: info.store.clone(),
+                    new_len,
+                    old_len,
+                    tail,
+                })
+            }
+        }
+    }
+
+    #[cfg(feature = "shared-core")]
+    async fn restore_undo_op(&mut self, undo: StorageUndoOp) -> Result<(), HypercoreError> {
+        match undo {
+            StorageUndoOp::Write {
+                store,
+                index,
+                old_len,
+                old,
+            }
+            | StorageUndoOp::Delete {
+                store,
+                index,
+                old_len,
+                old,
+            } => {
+                let storage = self.get_random_access_mut(&store);
+                Self::restore_undo_data(storage, index, &old).await?;
+                let current_len = storage.len().await.map_err(map_random_access_err)?;
+                if current_len > old_len {
+                    storage
+                        .truncate(old_len)
+                        .await
+                        .map_err(map_random_access_err)?;
+                } else if current_len < old_len {
+                    // The captured bytes normally extend the store back to its old
+                    // length. If the overwritten range did not reach the old tail,
+                    // write a single zero byte to restore the logical length, then
+                    // leave the previous contents intact.
+                    if old_len != 0 {
+                        storage
+                            .write(old_len - 1, &[0])
+                            .await
+                            .map_err(map_random_access_err)?;
+                    }
+                }
+            }
+            StorageUndoOp::Truncate {
+                store,
+                new_len,
+                old_len,
+                tail,
+            } => {
+                let storage = self.get_random_access_mut(&store);
+                let current_len = storage.len().await.map_err(map_random_access_err)?;
+                if current_len > old_len {
+                    storage
+                        .truncate(old_len)
+                        .await
+                        .map_err(map_random_access_err)?;
+                }
+                if !tail.is_empty() {
+                    Self::restore_undo_data(storage, new_len, &tail).await?;
+                } else if current_len < old_len && old_len != 0 {
+                    storage
+                        .write(old_len - 1, &[0])
+                        .await
+                        .map_err(map_random_access_err)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply a storage delta while retaining enough preimage bytes to roll it back.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn apply_recoverable(
+        &mut self,
+        infos: &[StoreInfo],
+    ) -> Result<StorageUndo, HypercoreError> {
+        let mut undo = StorageUndo {
+            ops: Vec::with_capacity(infos.len()),
+            generation: self.generation,
+        };
+        for info in infos {
+            undo.ops.push(self.capture_undo(info).await?);
+        }
+        if let Err(error) = self.flush_infos_inner(infos, false).await {
+            let _ = self.rollback(undo).await;
+            return Err(error);
+        }
+        Ok(undo)
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn apply_unjournaled(
+        &mut self,
+        infos: &[StoreInfo],
+    ) -> Result<(), HypercoreError> {
+        self.flush_infos_inner(infos, false).await
+    }
+
+    /// Roll back a previously applied recoverable delta.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn rollback(&mut self, undo: StorageUndo) -> Result<(), HypercoreError> {
+        let generation = undo.generation;
+        for op in undo.ops.into_iter().rev() {
+            self.restore_undo_op(op).await?;
+        }
+        self.generation = generation;
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if let Some(runtime) = self.corestore.as_mut()
+            && runtime.transaction_active()
+        {
+            runtime.rollback_transaction()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_flush_after_for_test(&mut self, successful_flushes: usize) {
+        self.fail_flush_after = Some(successful_flushes);
     }
 
     fn get_random_access_mut(&mut self, store: &Store) -> &mut Box<dyn StorageTraits + Send> {
@@ -301,39 +1042,75 @@ impl Storage {
     }
 
     async fn copy_into(&mut self, target: &mut Self) -> Result<(), HypercoreError> {
-        for store in [Store::Tree, Store::Data, Store::Bitfield, Store::Oplog, Store::Header, Store::Mark, Store::Group] {
+        const COPY_CHUNK: u64 = 1024 * 1024;
+        for store in [
+            Store::Tree,
+            Store::Data,
+            Store::Bitfield,
+            Store::Oplog,
+            Store::Header,
+            Store::Mark,
+            Store::Group,
+        ] {
             let source = self.get_random_access_mut(&store);
             let len = source.len().await.map_err(map_random_access_err)?;
             let destination = target.get_random_access_mut(&store);
             if destination.len().await.map_err(map_random_access_err)? != 0 {
-                destination.truncate(0).await.map_err(map_random_access_err)?;
+                destination
+                    .truncate(0)
+                    .await
+                    .map_err(map_random_access_err)?;
             }
-            if len == 0 { continue; }
-            let bytes = source.read(0, len).await.map_err(map_random_access_err)?;
-            destination.write(0, &bytes).await.map_err(map_random_access_err)?;
+            if len == 0 {
+                continue;
+            }
+            // Never allocate a complete store just to create a session/snapshot.
+            // Hypercores can be many gigabytes and the old one-shot read made a
+            // tiny branch operation capable of exhausting process memory.
+            let mut offset = 0;
+            while offset < len {
+                let amount = (len - offset).min(COPY_CHUNK);
+                let bytes = source
+                    .read(offset, amount)
+                    .await
+                    .map_err(map_random_access_err)?;
+                destination
+                    .write(offset, &bytes)
+                    .await
+                    .map_err(map_random_access_err)?;
+                offset += amount;
+            }
         }
         Ok(())
     }
 
     pub(crate) async fn read_group(&mut self) -> Result<Option<[u8; 32]>, HypercoreError> {
         let len = self.group.len().await.map_err(map_random_access_err)?;
-        if len == 0 { return Ok(None); }
+        if len == 0 {
+            return Ok(None);
+        }
         if len != 32 {
             return Err(HypercoreError::CorruptStorage {
                 store: Store::Group,
                 context: Some(format!("Expected 32-byte group key, found {len} bytes")),
             });
         }
-        let bytes = self.group.read(0, 32).await.map_err(map_random_access_err)?;
-        Ok(Some(bytes[..].try_into().expect("validated group key length")))
+        let bytes = self
+            .group
+            .read(0, 32)
+            .await
+            .map_err(map_random_access_err)?;
+        Ok(Some(
+            bytes[..].try_into().expect("validated group key length"),
+        ))
     }
 
     pub(crate) async fn write_group(&mut self, group: [u8; 32]) -> Result<(), HypercoreError> {
-        self.group.write(0, &group).await.map_err(map_random_access_err)?;
-        if self.group.len().await.map_err(map_random_access_err)? != 32 {
-            self.group.truncate(32).await.map_err(map_random_access_err)?;
-        }
-        Ok(())
+        self.flush_infos(&[
+            StoreInfo::new_content(Store::Group, 0, &group),
+            StoreInfo::new_truncate(Store::Group, 32),
+        ])
+        .await
     }
 
     /// Clone the complete storage image into independent in-memory random-access stores.
@@ -343,18 +1120,148 @@ impl Storage {
         Ok(target)
     }
 
+    /// Clone storage for a read-only snapshot without forcing a disk-backed
+    /// core through a complete in-memory copy.
+    pub(crate) async fn clone_snapshot(&mut self) -> Result<Self, HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if let Some(runtime) = self.corestore.as_ref() {
+            return runtime.clone_snapshot().await;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(source_dir) = self.disk_dir.as_ref() {
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            let parent = source_dir
+                .parent()
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Snapshot source path has no parent: {}",
+                        source_dir.display()
+                    ),
+                })?;
+            let source_name = source_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("core");
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let snapshot_root = parent.join(".hypercore-snapshots");
+            let snapshot_dir =
+                snapshot_root.join(format!("{source_name}-{}-{nonce}", std::process::id()));
+            std::fs::create_dir_all(&snapshot_dir)?;
+
+            let result = (|| -> Result<(), HypercoreError> {
+                for name in [
+                    "tree", "data", "bitfield", "oplog", "header", "mark", "group",
+                ] {
+                    copy_sparse_file(&source_dir.join(name), &snapshot_dir.join(name))?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                let _ = std::fs::remove_dir_all(&snapshot_dir);
+                return Err(error);
+            }
+
+            let mut snapshot = Self::new_disk(&snapshot_dir, false).await?;
+            snapshot.ephemeral_disk_dir = true;
+            return Ok(snapshot);
+        }
+
+        self.clone_memory().await
+    }
+
     /// Clone the complete storage image to an independent disk directory.
     #[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
     pub(crate) async fn clone_disk(&mut self, dir: &PathBuf) -> Result<Self, HypercoreError> {
-        std::fs::create_dir_all(dir)?;
-        let mut target = Self::new_disk(dir, true).await?;
-        self.copy_into(&mut target).await?;
-        Ok(target)
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let parent = dir
+            .parent()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: format!("Named-session path has no parent: {}", dir.display()),
+            })?;
+        std::fs::create_dir_all(parent)?;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let leaf = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("session");
+        let staging = parent.join(format!(".{leaf}.tmp-{}-{nonce}", std::process::id()));
+        let backup = parent.join(format!(".{leaf}.old-{}-{nonce}", std::process::id()));
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging)?;
+        }
+
+        let result = async {
+            if let Some(source_dir) = self.disk_dir.as_ref() {
+                // Both sides are files. Prefer reflink/extent-aware copies over
+                // reading every logical byte through RandomAccess, especially
+                // for sparse Data/Tree files.
+                std::fs::create_dir_all(&staging)?;
+                for name in [
+                    "tree", "data", "bitfield", "oplog", "header", "mark", "group",
+                ] {
+                    copy_sparse_file(&source_dir.join(name), &staging.join(name))?;
+                }
+            } else {
+                let mut target = Self::new_disk(&staging, true).await?;
+                self.copy_into(&mut target).await?;
+                // Close file handles before publishing the directory. This is
+                // required on Windows and also makes the rename the sole visible
+                // commit point on Unix.
+                target.release_disk_handles();
+            }
+
+            if dir.exists() {
+                if backup.exists() {
+                    std::fs::remove_dir_all(&backup)?;
+                }
+                std::fs::rename(dir, &backup)?;
+            }
+            if let Err(error) = std::fs::rename(&staging, dir) {
+                if backup.exists() {
+                    let _ = std::fs::rename(&backup, dir);
+                }
+                return Err(HypercoreError::from(error));
+            }
+            if backup.exists() {
+                std::fs::remove_dir_all(&backup)?;
+            }
+            Self::new_disk(dir, false).await
+        }
+        .await;
+
+        if staging.exists() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        if result.is_err() && backup.exists() && !dir.exists() {
+            let _ = std::fs::rename(&backup, dir);
+        }
+        result
     }
 
     /// Backing disk directory, when this storage was opened with `new_disk`.
     #[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
-    pub(crate) fn disk_dir(&self) -> Option<&PathBuf> { self.disk_dir.as_ref() }
+    pub(crate) fn disk_dir(&self) -> Option<&PathBuf> {
+        self.disk_dir.as_ref()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disk_handles_released(&self) -> bool {
+        self.disk_dir.is_some() && self.disk_handles_released
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) const fn disk_handles_released(&self) -> bool {
+        false
+    }
 
     /// Rewrite persisted stores into compact sparse files and reopen them.
     ///
@@ -362,47 +1269,74 @@ impl Storage {
     /// left unchanged. Disk-backed stores preserve every logical byte while zero runs are emitted
     /// as sparse holes.
     pub async fn compact(&mut self) -> Result<(), HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if let Some(runtime) = self.corestore.as_ref() {
+            return runtime.compact();
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(dir) = self.disk_dir.clone() {
             // Drop every RandomAccessDisk handle before replacing its inode. This also makes the
             // operation work on platforms that reject renaming open files.
-            self.tree = Box::new(RandomAccessMemory::default());
-            self.data = Box::new(RandomAccessMemory::default());
-            self.bitfield = Box::new(RandomAccessMemory::default());
-            self.oplog = Box::new(RandomAccessMemory::default());
-            self.header = Box::new(RandomAccessMemory::default());
-            self.mark = Box::new(RandomAccessMemory::default());
-            self.group = Box::new(RandomAccessMemory::default());
+            self.replace_handles_with_memory();
 
-            for name in ["tree", "data", "bitfield", "oplog", "header", "mark", "group"] {
-                compact_sparse_file(&dir.join(name))?;
-            }
+            let compact_result: Result<(), HypercoreError> = (|| {
+                for name in [
+                    "tree", "data", "bitfield", "oplog", "header", "mark", "group",
+                ] {
+                    compact_sparse_file(&dir.join(name))?;
+                }
+                Ok(())
+            })();
+            // Reopen even when compaction fails so the live core is never left
+            // attached to the temporary empty memory handles above.
             *self = Self::new_disk(&dir, false).await?;
+            compact_result?;
         }
         Ok(())
     }
 
     /// Destroy every persisted store while keeping the configured root directory usable.
     pub async fn purge(&mut self) -> Result<(), HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.corestore.is_some() {
+            let mut runtime = self
+                .corestore
+                .take()
+                .expect("corestore runtime disappeared");
+            let result = runtime.purge();
+            if result.is_ok() {
+                self.replace_handles_with_memory();
+            }
+            self.corestore = Some(runtime);
+            return result;
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(dir) = self.disk_dir.clone() {
-            self.tree = Box::new(RandomAccessMemory::default());
-            self.data = Box::new(RandomAccessMemory::default());
-            self.bitfield = Box::new(RandomAccessMemory::default());
-            self.oplog = Box::new(RandomAccessMemory::default());
-            self.header = Box::new(RandomAccessMemory::default());
-            self.mark = Box::new(RandomAccessMemory::default());
-            self.group = Box::new(RandomAccessMemory::default());
+            self.replace_handles_with_memory();
             if dir.exists() {
                 for entry in std::fs::read_dir(&dir)? {
                     let path = entry?.path();
-                    if path.is_dir() { std::fs::remove_dir_all(path)?; } else { std::fs::remove_file(path)?; }
+                    if path.is_dir() {
+                        std::fs::remove_dir_all(path)?;
+                    } else {
+                        std::fs::remove_file(path)?;
+                    }
                 }
             }
             return Ok(());
         }
 
-        for store in [Store::Tree, Store::Data, Store::Bitfield, Store::Oplog, Store::Header, Store::Mark, Store::Group] {
+        for store in [
+            Store::Tree,
+            Store::Data,
+            Store::Bitfield,
+            Store::Oplog,
+            Store::Header,
+            Store::Mark,
+            Store::Group,
+        ] {
             let storage = self.get_random_access_mut(&store);
             if storage.len().await.map_err(map_random_access_err)? != 0 {
                 storage.truncate(0).await.map_err(map_random_access_err)?;
@@ -420,6 +1354,329 @@ impl Storage {
         };
         // No reason to overwrite, as this is a new memory segment
         Self::open(create, false).await
+    }
+
+    /// Open a core directly from a HypercoreStorage/Corestore RocksDB database.
+    ///
+    /// The durable representation is the same `corestore` column family used by
+    /// Hypercore JS. The RandomAccess API remains the compatibility boundary for
+    /// the current Rust core implementation: block Data is fetched lazily from
+    /// Corestore while compact control stores are mirrored in memory. Pass
+    /// `None` to create a fresh core or an existing discovery key to reopen it.
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub async fn new_corestore(
+        handle: &CorestoreHandle,
+        discovery_key: Option<[u8; 32]>,
+    ) -> Result<Self, HypercoreError> {
+        corestore::open_storage(handle, discovery_key).await
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn is_corestore(&self) -> bool {
+        self.corestore.is_some()
+    }
+
+    #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
+    pub(crate) fn is_corestore(&self) -> bool {
+        false
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_bitfield_page_provider(
+        &self,
+        mark: bool,
+    ) -> Option<Arc<dyn crate::bitfield::BitfieldPageProvider>> {
+        self.corestore.as_ref()?.bitfield_page_provider(mark)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_stage_block_put(
+        &mut self,
+        index: u64,
+        value: &[u8],
+    ) -> Result<(), HypercoreError> {
+        self.corestore
+            .as_mut()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Logical block writes require Corestore-backed storage".into(),
+            })?
+            .stage_block_put(index, value)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_stage_block_delete_range(
+        &mut self,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<(), HypercoreError> {
+        self.corestore
+            .as_mut()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Logical block writes require Corestore-backed storage".into(),
+            })?
+            .stage_block_delete_range(start, end)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_get_block(
+        &self,
+        index: u64,
+    ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Logical block reads require Corestore-backed storage".into(),
+            })?
+            .get_block(index)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_get_local(
+        &self,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Local records require Corestore-backed storage".into(),
+            })?
+            .get_local(key)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_put_local(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), HypercoreError> {
+        self.corestore
+            .as_mut()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Local records require Corestore-backed storage".into(),
+            })?
+            .put_local(key, value)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_get_user_data(
+        &self,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "User-data records require Corestore-backed storage".into(),
+            })?
+            .get_user_data(key)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_user_data_entries(
+        &self,
+    ) -> Result<Vec<(String, Vec<u8>)>, HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "User-data records require Corestore-backed storage".into(),
+            })?
+            .user_data_entries()
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_set_user_data(
+        &mut self,
+        key: &str,
+        value: Option<&[u8]>,
+    ) -> Result<(), HypercoreError> {
+        self.corestore
+            .as_mut()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "User-data records require Corestore-backed storage".into(),
+            })?
+            .set_user_data(key, value)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_clear_user_data(&mut self) -> Result<(), HypercoreError> {
+        self.corestore
+            .as_mut()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "User-data records require Corestore-backed storage".into(),
+            })?
+            .clear_user_data()
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn is_corestore_session_view(&self) -> bool {
+        self.corestore
+            .as_ref()
+            .is_some_and(|runtime| !runtime.is_default_view())
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) async fn resume_corestore_named_session(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<Self>, HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Named Corestore sessions require Corestore-backed storage".into(),
+            })?
+            .resume_named_session(name)
+            .await
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) async fn create_corestore_named_session(
+        &mut self,
+        name: &str,
+    ) -> Result<Self, HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Named Corestore sessions require Corestore-backed storage".into(),
+            })?
+            .create_named_session(name)
+            .await
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn delete_corestore_sessions(&self) -> Result<(), HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Deleting Corestore sessions requires Corestore-backed storage".into(),
+            })?
+            .delete_sessions()
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_dependency_length(&self) -> Option<u64> {
+        self.corestore
+            .as_ref()
+            .and_then(corestore::CorestoreRuntime::dependency_length)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn advance_corestore_named_dependency(
+        &mut self,
+        gc_start: u64,
+        length: u64,
+    ) -> Result<(), HypercoreError> {
+        self.corestore
+            .as_mut()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Named dependency updates require Corestore-backed storage".into(),
+            })?
+            .advance_named_dependency(gc_start, length)
+    }
+
+    /// Stable identity for the open Corestore database backing this storage.
+    /// Used only to prove that a multi-core SharedAtom can be one RocksDB batch.
+    pub(crate) fn corestore_db_identity(&self) -> Option<usize> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        {
+            return self
+                .corestore
+                .as_ref()
+                .map(corestore::CorestoreRuntime::database_identity);
+        }
+        #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
+        {
+            None
+        }
+    }
+
+    /// Refresh the transient Hypercore codec view from the durable logical
+    /// Corestore records. This is required after another view publishes a
+    /// RocksDB batch while this `Storage` was locked but otherwise idle.
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) async fn reload_corestore_view(&mut self) -> Result<(), HypercoreError> {
+        let Some(mut runtime) = self.corestore.take() else {
+            return Ok(());
+        };
+        // Oplog::open chooses between redundant header slots. Overlaying a
+        // newly materialized header on the old transient bytes can leave the
+        // previous valid slot selectable, so rebuild every codec-facing store
+        // from an actually empty image.
+        let mut fresh = Self::new_memory().await?;
+        std::mem::swap(&mut self.tree, &mut fresh.tree);
+        std::mem::swap(&mut self.data, &mut fresh.data);
+        std::mem::swap(&mut self.bitfield, &mut fresh.bitfield);
+        std::mem::swap(&mut self.oplog, &mut fresh.oplog);
+        std::mem::swap(&mut self.header, &mut fresh.header);
+        std::mem::swap(&mut self.mark, &mut fresh.mark);
+        std::mem::swap(&mut self.group, &mut fresh.group);
+        let result = if runtime.has_binding() {
+            runtime.materialize(self).await
+        } else {
+            Ok(())
+        };
+        self.corestore = Some(runtime);
+        result
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn create_corestore_atom(&self) -> Result<CorestoreAtom, HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Corestore atom requires Corestore-backed storage".into(),
+            })?
+            .create_atom()
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) async fn clone_corestore_atom(
+        &mut self,
+        atom: &CorestoreAtom,
+    ) -> Result<Self, HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Corestore atom requires Corestore-backed storage".into(),
+            })?
+            .atomize(atom)
+            .await
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn prepared_corestore_transaction(&self) -> Option<PreparedCorestoreCommit> {
+        self.corestore
+            .as_ref()
+            .and_then(corestore::CorestoreRuntime::prepared_transaction)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn finalize_corestore_transaction_after_external_commit(
+        &mut self,
+    ) -> Result<(), HypercoreError> {
+        if let Some(runtime) = self.corestore.as_mut()
+            && runtime.transaction_active()
+        {
+            runtime.finalize_transaction_after_external_commit()?;
+        }
+        // A native Corestore atom keeps the ordinary Storage transaction open
+        // while its RocksDB batch is published externally with the other cores
+        // in the atom. Once that shared batch has committed, the byte-view undo
+        // log is no longer needed either. Clear both layers together so the
+        // branch can immediately begin its next atomic epoch.
+        self.transaction_undo.take();
+        self.transaction_generation.take();
+        Ok(())
+    }
+
+    /// Publish a sealed transaction for a single Corestore-backed core.
+    /// Legacy storage has already persisted its byte mutations and is a no-op.
+    pub(crate) fn commit_sealed_backend_transaction(&mut self) -> Result<(), HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if let Some(runtime) = self.corestore.as_mut()
+            && runtime.transaction_active()
+        {
+            runtime.commit_transaction()?;
+        }
+        Ok(())
     }
 
     /// New storage backed by a `RandomAccessDisk` instance.
@@ -447,6 +1704,8 @@ impl Storage {
         };
         let mut opened = Self::open(storage, overwrite).await?;
         opened.disk_dir = Some(dir.clone());
+        opened.disk_handles_released = false;
+        opened.ephemeral_disk_dir = false;
         Ok(opened)
     }
 
@@ -466,7 +1725,8 @@ impl Storage {
                 Ok(metadata.len())
             }
         }
-        let oplog = used(&dir.join("oplog")).unwrap_or(0)
+        let oplog = used(&dir.join("oplog"))
+            .unwrap_or(0)
             .saturating_add(used(&dir.join("header")).unwrap_or(0))
             .saturating_add(used(&dir.join("group")).unwrap_or(0));
         Some((
@@ -479,5 +1739,7 @@ impl Storage {
 
     /// Non-filesystem backends cannot report physical allocation.
     #[cfg(target_arch = "wasm32")]
-    pub(crate) const fn disk_usage(&self) -> Option<(u64, u64, u64, u64)> { None }
+    pub(crate) const fn disk_usage(&self) -> Option<(u64, u64, u64, u64)> {
+        None
+    }
 }

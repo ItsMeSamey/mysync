@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use criterion::async_executor::AsyncStdExecutor;
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use hypercore::{Hypercore, HypercoreBuilder, HypercoreError, Storage};
-use tempfile::Builder as TempfileBuilder;
+use tempfile::{Builder as TempfileBuilder, TempDir};
 
 fn bench_create_disk(c: &mut Criterion) {
     let mut group = c.benchmark_group("slow_call");
@@ -23,28 +23,24 @@ fn bench_create_disk(c: &mut Criterion) {
 }
 
 #[cfg(feature = "cache")]
-async fn create_hypercore(name: &str) -> Result<Hypercore, HypercoreError> {
-    let dir = TempfileBuilder::new()
-        .prefix(name)
-        .tempdir()
-        .unwrap()
-        .keep();
-    let storage = Storage::new_disk(&dir, true).await?;
-    HypercoreBuilder::new(storage)
+async fn create_hypercore(name: &str) -> Result<(Hypercore, TempDir), HypercoreError> {
+    let dir = TempfileBuilder::new().prefix(name).tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let storage = Storage::new_disk(&path, true).await?;
+    let core = HypercoreBuilder::new(storage)
         .node_cache_options(hypercore::CacheOptionsBuilder::new())
         .build()
-        .await
+        .await?;
+    Ok((core, dir))
 }
 
 #[cfg(not(feature = "cache"))]
-async fn create_hypercore(name: &str) -> Result<Hypercore, HypercoreError> {
-    let dir = TempfileBuilder::new()
-        .prefix(name)
-        .tempdir()
-        .unwrap()
-        .keep();
-    let storage = Storage::new_disk(&dir, true).await?;
-    HypercoreBuilder::new(storage).build().await
+async fn create_hypercore(name: &str) -> Result<(Hypercore, TempDir), HypercoreError> {
+    let dir = TempfileBuilder::new().prefix(name).tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let storage = Storage::new_disk(&path, true).await?;
+    let core = HypercoreBuilder::new(storage).build().await?;
+    Ok((core, dir))
 }
 
 fn bench_write_disk(c: &mut Criterion) {
@@ -63,13 +59,16 @@ fn bench_write_disk(c: &mut Criterion) {
 }
 
 async fn write_disk(iters: u64) -> Duration {
-    let mut hypercore = create_hypercore("write").await.unwrap();
+    let (mut hypercore, dir) = create_hypercore("write").await.unwrap();
     let data = Vec::from("hello");
     let start = Instant::now();
     for _ in 0..iters {
         black_box(hypercore.append(&data).await.unwrap());
     }
-    start.elapsed()
+    let elapsed = start.elapsed();
+    drop(hypercore);
+    drop(dir);
+    elapsed
 }
 
 fn bench_read_disk(c: &mut Criterion) {
@@ -88,7 +87,7 @@ fn bench_read_disk(c: &mut Criterion) {
 }
 
 async fn read_disk(iters: u64) -> Duration {
-    let mut hypercore = create_hypercore("read").await.unwrap();
+    let (mut hypercore, dir) = create_hypercore("read").await.unwrap();
     let data = Vec::from("hello");
     for _ in 0..iters {
         hypercore.append(&data).await.unwrap();
@@ -97,7 +96,10 @@ async fn read_disk(iters: u64) -> Duration {
     for i in 0..iters {
         black_box(hypercore.get(i).await.unwrap());
     }
-    start.elapsed()
+    let elapsed = start.elapsed();
+    drop(hypercore);
+    drop(dir);
+    elapsed
 }
 
 fn bench_clear_disk(c: &mut Criterion) {
@@ -117,16 +119,19 @@ fn bench_clear_disk(c: &mut Criterion) {
 
 #[allow(clippy::unit_arg)]
 async fn clear_disk(iters: u64) -> Duration {
-    let mut hypercore = create_hypercore("clear").await.unwrap();
+    let (mut hypercore, dir) = create_hypercore("clear").await.unwrap();
     let data = Vec::from("hello");
     for _ in 0..iters {
         hypercore.append(&data).await.unwrap();
     }
     let start = Instant::now();
     for i in 0..iters {
-        black_box(hypercore.clear(i, 1).await.unwrap());
+        black_box(hypercore.clear(i, i + 1).await.unwrap());
     }
-    start.elapsed()
+    let elapsed = start.elapsed();
+    drop(hypercore);
+    drop(dir);
+    elapsed
 }
 
 criterion_group!(

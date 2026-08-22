@@ -54,6 +54,9 @@ pub enum HypercoreError {
         /// Context for the error.
         context: String,
     },
+    /// Operation cannot continue because the session state was transferred.
+    #[error("Session moved")]
+    SessionMoved,
     /// Replication request exceeded its timeout.
     #[error("Request timeout")]
     RequestTimeout,
@@ -64,6 +67,12 @@ pub enum HypercoreError {
     #[error("Snapshot not available. {context}")]
     SnapshotNotAvailable {
         /// Context for the unavailable snapshot read.
+        context: String,
+    },
+    /// Compact/value decoding failed.
+    #[error("Decoding error. {context}")]
+    DecodingError {
+        /// Context for the decoding failure.
         context: String,
     },
     /// Unexpected IO error occured
@@ -78,6 +87,32 @@ pub enum HypercoreError {
     },
 }
 
+impl HypercoreError {
+    /// Stable Hypercore-JS-compatible error category.
+    ///
+    /// Rust callers normally match the enum directly, but exposing a code makes
+    /// differential tests and FFI bindings able to compare the same observable
+    /// error category used by Hypercore 11.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::BadArgument { .. } => "BAD_ARGUMENT",
+            Self::NotWritable => "SESSION_NOT_WRITABLE",
+            Self::InvalidSignature { .. } => "INVALID_SIGNATURE",
+            Self::InvalidChecksum { .. } => "INVALID_CHECKSUM",
+            Self::EmptyStorage { .. } | Self::CorruptStorage { .. } | Self::IO { .. } => {
+                "STORAGE_CONFLICT"
+            }
+            Self::InvalidOperation { .. } => "ASSERTION",
+            Self::SessionClosed { .. } => "SESSION_CLOSED",
+            Self::SessionMoved => "SESSION_MOVED",
+            Self::RequestTimeout => "REQUEST_TIMEOUT",
+            Self::RequestCancelled => "REQUEST_CANCELLED",
+            Self::SnapshotNotAvailable { .. } => "SNAPSHOT_NOT_AVAILABLE",
+            Self::DecodingError { .. } => "DECODING_ERROR",
+        }
+    }
+}
+
 impl From<std::io::Error> for HypercoreError {
     fn from(err: std::io::Error) -> Self {
         Self::IO {
@@ -89,8 +124,8 @@ impl From<std::io::Error> for HypercoreError {
 
 impl From<EncodingError> for HypercoreError {
     fn from(err: EncodingError) -> Self {
-        Self::InvalidOperation {
-            context: format!("Encoding failed: {err}"),
+        Self::DecodingError {
+            context: err.to_string(),
         }
     }
 }

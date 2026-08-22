@@ -42,12 +42,18 @@ impl MerkleTreeChangeset {
 
     pub(crate) fn append(&mut self, data: &[u8]) -> Result<usize, HypercoreError> {
         let len = data.len();
-        let batch_length = self.batch_length.checked_add(1).ok_or_else(|| {
-            HypercoreError::InvalidOperation { context: "Merkle batch length overflow".into() }
-        })?;
-        let head = self.length.checked_mul(2).ok_or_else(|| HypercoreError::InvalidOperation {
-            context: "Merkle tree length overflow".into(),
-        })?;
+        let batch_length =
+            self.batch_length
+                .checked_add(1)
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "Merkle batch length overflow".into(),
+                })?;
+        let head = self
+            .length
+            .checked_mul(2)
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Merkle tree length overflow".into(),
+            })?;
         if head > MAX_TREE_INDEX {
             return Err(HypercoreError::InvalidOperation {
                 context: "Merkle tree exceeds storage address space".into(),
@@ -65,25 +71,36 @@ impl MerkleTreeChangeset {
         node: Node,
         iter: &mut flat_tree::Iterator,
     ) -> Result<(), HypercoreError> {
-        if node.index > MAX_TREE_INDEX {
+        if node.index > MAX_TREE_INDEX || node.index > crate::encoding::JS_MAX_SAFE_UINT {
             return Err(HypercoreError::InvalidOperation {
-                context: "Merkle node exceeds storage address space".into(),
+                context: "Merkle node index exceeds JavaScript's safe integer range".into(),
             });
         }
         let length = self.length.checked_add(iter.factor() / 2).ok_or_else(|| {
-            HypercoreError::InvalidOperation { context: "Merkle tree length overflow".into() }
+            HypercoreError::InvalidOperation {
+                context: "Merkle tree length overflow".into(),
+            }
         })?;
-        let head = length.checked_mul(2).ok_or_else(|| HypercoreError::InvalidOperation {
-            context: "Merkle tree length overflow".into(),
-        })?;
+        let head = length
+            .checked_mul(2)
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Merkle tree length overflow".into(),
+            })?;
         if head > MAX_TREE_INDEX {
             return Err(HypercoreError::InvalidOperation {
                 context: "Merkle tree exceeds storage address space".into(),
             });
         }
         let byte_length = self.byte_length.checked_add(node.length).ok_or_else(|| {
-            HypercoreError::InvalidOperation { context: "Merkle tree byte length overflow".into() }
+            HypercoreError::InvalidOperation {
+                context: "Merkle tree byte length overflow".into(),
+            }
         })?;
+        if byte_length > crate::encoding::JS_MAX_SAFE_UINT {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Merkle tree byte length exceeds JavaScript's maximum safe integer".into(),
+            });
+        }
 
         // Stage the merge chain before mutating the batch. A malformed remote
         // proof can overflow while hashing a parent; do not leave a half-mutated
@@ -101,16 +118,24 @@ impl MerkleTreeChangeset {
             }
 
             let parent_length = root.length.checked_add(b.length).ok_or_else(|| {
-                HypercoreError::InvalidOperation { context: "Merkle parent byte length overflow".into() }
+                HypercoreError::InvalidOperation {
+                    context: "Merkle parent byte length overflow".into(),
+                }
             })?;
+            if parent_length > crate::encoding::JS_MAX_SAFE_UINT {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Merkle parent byte length exceeds JavaScript's maximum safe integer"
+                        .into(),
+                });
+            }
             let node = Node::new(
                 iter.parent(),
                 Hash::parent(&root, b).as_bytes().into(),
                 parent_length,
             );
-            if node.index > MAX_TREE_INDEX {
+            if node.index > MAX_TREE_INDEX || node.index > crate::encoding::JS_MAX_SAFE_UINT {
                 return Err(HypercoreError::InvalidOperation {
-                    context: "Merkle parent exceeds storage address space".into(),
+                    context: "Merkle parent index exceeds JavaScript's safe integer range".into(),
                 });
             }
             nodes.push(node.clone());
@@ -155,5 +180,30 @@ impl MerkleTreeChangeset {
     /// Calculate the tree hash for this batch.
     pub(crate) fn hash(&self) -> Box<[u8]> {
         Hash::tree(&self.roots).as_bytes().into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merkle_sizes_reject_values_javascript_uint64_cannot_hash() {
+        let mut changeset =
+            MerkleTreeChangeset::new(0, crate::encoding::JS_MAX_SAFE_UINT, 0, vec![]);
+        let mut iter = flat_tree::Iterator::new(0);
+        let node = Node::new(0, vec![1; 32], 1);
+        assert!(changeset.append_root(node, &mut iter).is_err());
+
+        let root = Node::new(0, vec![2; 32], crate::encoding::JS_MAX_SAFE_UINT);
+        let mut changeset = MerkleTreeChangeset::new(1, 0, 0, vec![root]);
+        let mut iter = flat_tree::Iterator::new(2);
+        let node = Node::new(2, vec![3; 32], 1);
+        assert!(changeset.append_root(node, &mut iter).is_err());
+
+        let mut changeset = MerkleTreeChangeset::new(0, 0, 0, vec![]);
+        let mut iter = flat_tree::Iterator::new(crate::encoding::JS_MAX_SAFE_UINT + 1);
+        let node = Node::new(crate::encoding::JS_MAX_SAFE_UINT + 1, vec![4; 32], 0);
+        assert!(changeset.append_root(node, &mut iter).is_err());
     }
 }

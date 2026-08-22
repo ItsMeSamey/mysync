@@ -1,6 +1,9 @@
 #[cfg(feature = "async-std")]
 use async_std::main as async_main;
-use hypercore::{Hypercore, HypercoreBuilder, HypercoreError, PartialKeypair, RequestBlock, RequestUpgrade, Storage};
+use hypercore::{
+    Hypercore, HypercoreBuilder, HypercoreError, PartialKeypair, RequestBlock, RequestUpgrade,
+    Storage,
+};
 use tempfile::Builder;
 #[cfg(feature = "tokio")]
 use tokio::main as async_main;
@@ -15,12 +18,12 @@ async fn main() {
     let dir = Builder::new()
         .prefix("examples_replication")
         .tempdir()
-        .unwrap()
-        .keep();
+        .unwrap();
+    let path = dir.path().to_path_buf();
 
     // Create a disk storage, overwriting existing values.
     let overwrite = true;
-    let storage = Storage::new_disk(&dir, overwrite)
+    let storage = Storage::new_disk(&path, overwrite)
         .await
         .expect("Could not create disk storage");
 
@@ -35,7 +38,10 @@ async fn main() {
     origin_hypercore.append_batch(batch).await.unwrap();
 
     // Store the public key
-    let origin_public_key = origin_hypercore.key_pair().expect("origin core should have a key pair").public;
+    let origin_public_key = origin_hypercore
+        .key_pair()
+        .expect("origin core should have a key pair")
+        .public;
 
     // Create a peer of the origin hypercore using the public key
     let mut replicated_hypercore = HypercoreBuilder::new(
@@ -72,7 +78,9 @@ async fn replicate_index(
     replicated_hypercore: &mut Hypercore,
     request_index: u64,
 ) {
-    let missing_nodes = origin_hypercore
+    // The requester reports how many Merkle nodes it is missing, matching Hypercore's wire
+    // replicator. Asking the origin would describe the sender's tree instead of the receiver's.
+    let missing_nodes = replicated_hypercore
         .missing_nodes(request_index)
         .await
         .expect("Could not get missing nodes");

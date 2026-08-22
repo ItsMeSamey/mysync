@@ -10,12 +10,12 @@ use crate::Store;
 #[cfg(feature = "cache")]
 use crate::common::cache::CacheOptions;
 use crate::common::{HypercoreError, NodeByteRange, ValuelessProof};
-use crate::oplog::HeaderTree;
 use crate::common::{StoreInfo, StoreInfoInstruction};
-use hypercore_schema::{Hash, Node};
 use crate::messages::{
     DataBlock, DataHash, DataSeek, DataUpgrade, Proof, RequestBlock, RequestSeek, RequestUpgrade,
 };
+use crate::oplog::HeaderTree;
+use hypercore_schema::{Hash, Node};
 
 use super::MerkleTreeChangeset;
 #[cfg(feature = "replication")]
@@ -23,7 +23,7 @@ use super::{ReorgBatch, ReorgWant};
 
 /// Merkle tree.
 /// See https://github.com/hypercore-protocol/hypercore/blob/master/lib/merkle-tree.js
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct MerkleTree {
     pub(crate) roots: Vec<Node>,
     pub(crate) length: u64,
@@ -42,6 +42,12 @@ pub(super) const NODE_SIZE: u64 = 40;
 // larger flat-tree indices before arithmetic can wrap the storage offset.
 pub(crate) const MAX_TREE_INDEX: u64 = u64::MAX / NODE_SIZE;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogicalSeekResult {
+    Found(u64, u64),
+    Pending { start: u64, end: u64 },
+}
+
 impl MerkleTree {
     /// Opens MerkleTree, based on read infos.
     pub(crate) fn open(
@@ -49,38 +55,48 @@ impl MerkleTree {
         infos: Option<&[StoreInfo]>,
         #[cfg(feature = "cache")] node_cache_options: &Option<CacheOptions>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, Self>, HypercoreError> {
-        let head = header_tree.length.checked_mul(2).ok_or_else(|| HypercoreError::CorruptStorage {
-            store: Store::Tree,
-            context: Some("Stored tree length overflows flat-tree indexing".into()),
-        })?;
+        let head =
+            header_tree
+                .length
+                .checked_mul(2)
+                .ok_or_else(|| HypercoreError::CorruptStorage {
+                    store: Store::Tree,
+                    context: Some("Stored tree length overflows flat-tree indexing".into()),
+                })?;
         if head > MAX_TREE_INDEX {
             return Err(HypercoreError::CorruptStorage {
                 store: Store::Tree,
                 context: Some("Stored tree is too large for Merkle storage offsets".into()),
             });
         }
+        let root_indices = get_root_indices(&header_tree.length);
+        if root_indices
+            .iter()
+            .any(|&index| index > crate::encoding::JS_MAX_SAFE_UINT)
+        {
+            return Err(HypercoreError::CorruptStorage {
+                store: Store::Tree,
+                context: Some(
+                    "Stored Merkle root index exceeds JavaScript's safe integer range".into(),
+                ),
+            });
+        }
 
         match infos {
-            None => {
-                let root_indices = get_root_indices(&header_tree.length);
-
-                Ok(Either::Left(
-                    root_indices
-                        .iter()
-                        .map(|&index| {
-                            StoreInfoInstruction::new_content_allow_miss(
-                                Store::Tree,
-                                NODE_SIZE * index,
-                                NODE_SIZE,
-                            )
-                        })
-                        .collect::<Vec<StoreInfoInstruction>>()
-                        .into_boxed_slice(),
-                ))
-            }
+            None => Ok(Either::Left(
+                root_indices
+                    .iter()
+                    .map(|&index| {
+                        StoreInfoInstruction::new_content_allow_miss(
+                            Store::Tree,
+                            NODE_SIZE * index,
+                            NODE_SIZE,
+                        )
+                    })
+                    .collect::<Vec<StoreInfoInstruction>>()
+                    .into_boxed_slice(),
+            )),
             Some(infos) => {
-                let root_indices = get_root_indices(&header_tree.length);
-
                 let mut roots: Vec<Node> = Vec::with_capacity(infos.len());
                 let mut byte_length: u64 = 0;
                 let mut length: u64 = 0;
@@ -113,16 +129,20 @@ impl MerkleTree {
                         })?;
                         // This is totalSpan in Javascript. Root indices are ordered,
                         // but keep the subtraction checked so corrupt storage cannot panic.
-                        let span = node.index.checked_sub(length)
+                        let span = node
+                            .index
+                            .checked_sub(length)
                             .and_then(|span| span.checked_add(1))
                             .and_then(|span| span.checked_mul(2))
                             .ok_or_else(|| HypercoreError::CorruptStorage {
                                 store: Store::Tree,
                                 context: Some("Stored Merkle root span overflow".into()),
                             })?;
-                        length = length.checked_add(span).ok_or_else(|| HypercoreError::CorruptStorage {
-                            store: Store::Tree,
-                            context: Some("Stored Merkle tree length overflow".into()),
+                        length = length.checked_add(span).ok_or_else(|| {
+                            HypercoreError::CorruptStorage {
+                                store: Store::Tree,
+                                context: Some("Stored Merkle tree length overflow".into()),
+                            }
                         })?;
 
                         roots.push(node);
@@ -212,9 +232,9 @@ impl MerkleTree {
         bytes: u64,
         padding: u64,
         infos: Option<&[StoreInfo]>,
-    ) -> Result<Either<Box<[StoreInfoInstruction]>, Option<(u64, u64)>>, HypercoreError> {
+    ) -> Result<Either<Box<[StoreInfoInstruction]>, LogicalSeekResult>, HypercoreError> {
         if bytes == 0 {
-            return Ok(Either::Right(Some((0, 0))));
+            return Ok(Either::Right(LogicalSeekResult::Found(0, 0)));
         }
 
         let nodes = self.infos_to_nodes(infos)?;
@@ -226,8 +246,9 @@ impl MerkleTree {
                     .checked_add(2)
                     .ok_or_else(|| HypercoreError::InvalidOperation {
                         context: "Seek index overflow".into(),
-                    })? / 2;
-                return Ok(Either::Right(Some((next, 0))));
+                    })?
+                    / 2;
+                return Ok(Either::Right(LogicalSeekResult::Found(next, 0)));
             }
             if remaining > size {
                 remaining -= size;
@@ -242,19 +263,15 @@ impl MerkleTree {
                         return Ok(Either::Left(vec![instruction].into_boxed_slice()));
                     }
                     Either::Right(Some(node)) => {
-                        let size = unpadded_node_length_with_leaves(
-                            &node,
-                            padding,
-                            iter.factor() / 2,
-                        )?;
+                        let size =
+                            unpadded_node_length_with_leaves(&node, padding, iter.factor() / 2)?;
                         if size == remaining {
-                            let next = iter
-                                .right_span()
-                                .checked_add(2)
-                                .ok_or_else(|| HypercoreError::InvalidOperation {
+                            let next = iter.right_span().checked_add(2).ok_or_else(|| {
+                                HypercoreError::InvalidOperation {
                                     context: "Seek index overflow".into(),
-                                })? / 2;
-                            return Ok(Either::Right(Some((next, 0))));
+                                }
+                            })? / 2;
+                            return Ok(Either::Right(LogicalSeekResult::Found(next, 0)));
                         }
                         if size > remaining {
                             continue;
@@ -262,13 +279,24 @@ impl MerkleTree {
                         remaining -= size;
                         iter.sibling();
                     }
-                    Either::Right(None) => return Ok(Either::Right(None)),
+                    Either::Right(None) => {
+                        iter.parent();
+                        let start = flat_tree::left_span(iter.index()) / 2;
+                        let end = flat_tree::right_span(iter.index()) / 2 + 1;
+                        return Ok(Either::Right(LogicalSeekResult::Pending { start, end }));
+                    }
                 }
             }
-            return Ok(Either::Right(Some((iter.index() / 2, remaining))));
+            return Ok(Either::Right(LogicalSeekResult::Found(
+                iter.index() / 2,
+                remaining,
+            )));
         }
 
-        Ok(Either::Right(None))
+        Ok(Either::Right(LogicalSeekResult::Pending {
+            start: self.length,
+            end: 0,
+        }))
     }
 
     /// Get storage byte range of given hypercore index
@@ -340,6 +368,23 @@ impl MerkleTree {
             return Ok(Either::Right(self.byte_length));
         }
         let index = hypercore_index_into_merkle_tree_index(hypercore_index)?;
+        // A sparse block can itself be a newly authenticated changeset root.
+        // No proof-path node then equals the target leaf, so the ancestry walk
+        // below has no `parent`. Its byte offset is nevertheless known exactly:
+        // it is the sum of all preceding changeset roots. This occurs on live
+        // reorgs when a peer combines a suffix upgrade with the last requested
+        // block value.
+        if let Some(position) = changeset.roots.iter().position(|root| root.index == index) {
+            let mut offset = 0u64;
+            for root in changeset.roots.iter().take(position) {
+                offset = offset.checked_add(root.length).ok_or_else(|| {
+                    HypercoreError::InvalidOperation {
+                        context: "Merkle byte offset overflow".into(),
+                    }
+                })?;
+            }
+            return Ok(Either::Right(offset));
+        }
         let mut iter = flat_tree::Iterator::new(index);
         let mut tree_offset: u64 = 0;
         let mut is_right = false;
@@ -391,7 +436,8 @@ impl MerkleTree {
 
         match self.byte_offset_from_index(search_index, infos)? {
             Either::Left(instructions) => Ok(Either::Left(instructions)),
-            Either::Right(offset) => offset.checked_add(tree_offset)
+            Either::Right(offset) => offset
+                .checked_add(tree_offset)
                 .map(Either::Right)
                 .ok_or_else(|| HypercoreError::InvalidOperation {
                     context: "Merkle byte offset overflow".into(),
@@ -456,10 +502,7 @@ impl MerkleTree {
         let blank = Node::new(index, vec![0; 32], node.length);
         let buffer = (|| {
             let hash = as_array::<32>(&blank.hash)?;
-            Ok::<Box<[u8]>, EncodingError>(to_encoded_bytes!(
-                blank.length.as_fixed_width(),
-                hash
-            ))
+            Ok::<Box<[u8]>, EncodingError>(to_encoded_bytes!(blank.length.as_fixed_width(), hash))
         })()
         .expect("blank node encoding has fixed widths");
         StoreInfo::new_content(Store::Tree, index * NODE_SIZE, &buffer)
@@ -482,9 +525,11 @@ impl MerkleTree {
         fork: u64,
         infos: Option<&[StoreInfo]>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, MerkleTreeChangeset>, HypercoreError> {
-        let head = length.checked_mul(2).ok_or_else(|| HypercoreError::BadArgument {
-            context: "Tree length overflows flat-tree indexing".into(),
-        })?;
+        let head = length
+            .checked_mul(2)
+            .ok_or_else(|| HypercoreError::BadArgument {
+                context: "Tree length overflows flat-tree indexing".into(),
+            })?;
         if head > MAX_TREE_INDEX {
             return Err(HypercoreError::BadArgument {
                 context: "Tree length exceeds Merkle storage address space".into(),
@@ -523,9 +568,10 @@ impl MerkleTree {
             changeset.length = length;
             changeset.ancestors = length;
             changeset.byte_length = changeset.roots.iter().try_fold(0u64, |acc, node| {
-                acc.checked_add(node.length).ok_or_else(|| HypercoreError::InvalidOperation {
-                    context: "Truncated Merkle byte length overflow".into(),
-                })
+                acc.checked_add(node.length)
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "Truncated Merkle byte length overflow".into(),
+                    })
             })?;
             changeset.upgraded = true;
             Ok(Either::Right(changeset))
@@ -548,23 +594,33 @@ impl MerkleTree {
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let fork = self.fork;
         let signature = self.signature.clone();
-        let head = self.length.checked_mul(2).ok_or_else(|| HypercoreError::InvalidOperation {
-            context: "Tree length overflows flat-tree indexing".into(),
-        })?;
-        let (from, to) = if let Some(upgrade) = upgrade.as_ref() {
-            let from = upgrade.start.checked_mul(2).ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Upgrade start overflows flat-tree indexing".into(),
+        let head = self
+            .length
+            .checked_mul(2)
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Tree length overflows flat-tree indexing".into(),
             })?;
-            let span = upgrade.length.checked_mul(2).ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Upgrade length overflows flat-tree indexing".into(),
-            })?;
-            let to = from.checked_add(span).ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Upgrade range overflows flat-tree indexing".into(),
-            })?;
-            (from, to)
-        } else {
-            (0, head)
-        };
+        let (from, to) =
+            if let Some(upgrade) = upgrade.as_ref() {
+                let from = upgrade.start.checked_mul(2).ok_or_else(|| {
+                    HypercoreError::InvalidOperation {
+                        context: "Upgrade start overflows flat-tree indexing".into(),
+                    }
+                })?;
+                let span = upgrade.length.checked_mul(2).ok_or_else(|| {
+                    HypercoreError::InvalidOperation {
+                        context: "Upgrade length overflows flat-tree indexing".into(),
+                    }
+                })?;
+                let to =
+                    from.checked_add(span)
+                        .ok_or_else(|| HypercoreError::InvalidOperation {
+                            context: "Upgrade range overflows flat-tree indexing".into(),
+                        })?;
+                (from, to)
+            } else {
+                (0, head)
+            };
 
         // Hypercore JS returns an empty proof immediately for an empty tree. In
         // particular it does this before validating block/hash/seek/upgrade shape,
@@ -580,11 +636,13 @@ impl MerkleTree {
             }));
         }
 
-        if block.is_some_and(|block| block.index > MAX_TREE_INDEX / 2)
-            || hash.is_some_and(|hash| hash.index > MAX_TREE_INDEX)
-        {
+        if block.is_some_and(|block| {
+            block.index > crate::encoding::JS_MAX_SAFE_UINT || block.index > MAX_TREE_INDEX / 2
+        }) || hash.is_some_and(|hash| {
+            hash.index > crate::encoding::JS_MAX_SAFE_UINT || hash.index > MAX_TREE_INDEX
+        }) {
             return Err(HypercoreError::InvalidOperation {
-                context: "Proof request index exceeds Merkle storage address space".into(),
+                context: "Proof request index exceeds Hypercore's supported integer range".into(),
             });
         }
         let indexed = normalize_indexed(block, hash);
@@ -646,8 +704,12 @@ impl MerkleTree {
                 sub_tree = indexed.index;
             }
         }
-        if !untrusted_sub_tree && upgrade.is_some() && let Some(seek) = seek.as_ref() {
-            let index_or_instructions = self.seek_from_head(to, seek.bytes, seek.padding, &nodes)?;
+        if !untrusted_sub_tree
+            && upgrade.is_some()
+            && let Some(seek) = seek.as_ref()
+        {
+            let index_or_instructions =
+                self.seek_from_head(to, seek.bytes, seek.padding, &nodes)?;
             sub_tree = match index_or_instructions {
                 Either::Left(new_instructions) => {
                     instructions.extend(new_instructions);
@@ -759,12 +821,7 @@ impl MerkleTree {
         )?;
 
         if let Some(upgrade) = proof.upgrade.as_ref()
-            && verify_upgrade(
-                proof.fork,
-                upgrade,
-                unverified.as_ref(),
-                &mut changeset,
-            )?
+            && verify_upgrade(proof.fork, upgrade, unverified.as_ref(), &mut changeset)?
         {
             unverified = None;
         }
@@ -838,9 +895,12 @@ impl MerkleTree {
         proof: &Proof,
         infos: Option<&[StoreInfo]>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, ReorgBatch>, HypercoreError> {
-        let upgrade = proof.upgrade.as_ref().ok_or_else(|| HypercoreError::InvalidOperation {
-            context: "Reorg proof requires a tree upgrade".into(),
-        })?;
+        let upgrade = proof
+            .upgrade
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Reorg proof requires a tree upgrade".into(),
+            })?;
 
         let mut changeset = self.changeset();
         changeset.fork = proof.fork;
@@ -885,7 +945,11 @@ impl MerkleTree {
         let mut batch = ReorgBatch {
             changeset,
             diff: None,
-            want: Some(ReorgWant { nodes: 0, start: 0, end: 0 }),
+            want: Some(ReorgWant {
+                nodes: 0,
+                start: 0,
+                end: 0,
+            }),
         };
         if let Some(diff) = diff {
             batch.update_diff_root(diff);
@@ -930,7 +994,8 @@ impl MerkleTree {
             proof.hash.as_ref(),
             proof.seek.as_ref(),
             &mut probe,
-        )? else {
+        )?
+        else {
             return Ok(Either::Right(false));
         };
         if root.hash != current_diff.hash {
@@ -972,7 +1037,9 @@ impl MerkleTree {
 
         while iter.index() & 1 != 0 {
             let left_index = iter.left_child();
-            let Some(left) = by_index.get(&left_index).copied() else { break };
+            let Some(left) = by_index.get(&left_index).copied() else {
+                break;
+            };
 
             match self.optional_node(left.index, stored)? {
                 Either::Left(instruction) => {
@@ -992,9 +1059,11 @@ impl MerkleTree {
         let Some(diff) = diff else {
             return Ok(Either::Right(false));
         };
-        if batch.diff.as_ref().is_none_or(|node| {
-            node.index != current_diff.index || node.hash != current_diff.hash
-        }) {
+        if batch
+            .diff
+            .as_ref()
+            .is_none_or(|node| node.index != current_diff.index || node.hash != current_diff.hash)
+        {
             return Ok(Either::Right(false));
         }
 
@@ -1008,16 +1077,25 @@ impl MerkleTree {
         index: u64,
         infos: Option<&[StoreInfo]>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, u64>, HypercoreError> {
-        let head = self.length.checked_mul(2).ok_or_else(|| HypercoreError::InvalidOperation {
-            context: "Tree length overflows flat-tree indexing".into(),
-        })?;
+        let head = self
+            .length
+            .checked_mul(2)
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Tree length overflows flat-tree indexing".into(),
+            })?;
+        // Hypercore JS returns zero for an index outside the current tree before
+        // asking flat-tree or storage to interpret that index.
+        if index >= head {
+            return Ok(Either::Right(0));
+        }
         if index > MAX_TREE_INDEX {
             return Err(HypercoreError::BadArgument {
                 context: "Merkle index exceeds storage address space".into(),
             });
         }
         let mut iter = flat_tree::Iterator::new(index);
-        let iter_right_span = iter.index()
+        let iter_right_span = iter
+            .index()
             .checked_add(iter.factor() / 2)
             .and_then(|span| span.checked_sub(1))
             .ok_or_else(|| HypercoreError::BadArgument {
@@ -1102,7 +1180,8 @@ impl MerkleTree {
                 loop {
                     let index = iter.index();
                     if iter.contains(head) && index < head {
-                        self.unflushed.insert(index, Node::new(index, vec![0; 32], 0));
+                        self.unflushed
+                            .insert(index, Node::new(index, vec![0; 32], 0));
                     }
 
                     if iter.offset() == 0 {
@@ -1173,9 +1252,12 @@ impl MerkleTree {
         }
 
         // Check bounds.
-        let head = self.length.checked_mul(2).ok_or_else(|| HypercoreError::InvalidOperation {
-            context: "Tree length overflows flat-tree indexing".into(),
-        })?;
+        let head = self
+            .length
+            .checked_mul(2)
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Tree length overflows flat-tree indexing".into(),
+            })?;
         let compare_index = if index & 1 == 0 {
             index
         } else {
@@ -1221,19 +1303,25 @@ impl MerkleTree {
         let mut offset: u64 = 0;
 
         for root_node in &self.roots {
-            let span = root_node.index.checked_sub(head)
+            let span = root_node
+                .index
+                .checked_sub(head)
                 .and_then(|span| span.checked_add(1))
                 .and_then(|span| span.checked_mul(2))
                 .ok_or_else(|| HypercoreError::InvalidOperation {
                     context: "Invalid Merkle root span".into(),
                 })?;
-            head = head.checked_add(span).ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Merkle root span overflow".into(),
-            })?;
+            head = head
+                .checked_add(span)
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "Merkle root span overflow".into(),
+                })?;
 
             if index >= head {
                 offset = offset.checked_add(root_node.length).ok_or_else(|| {
-                    HypercoreError::InvalidOperation { context: "Merkle byte offset overflow".into() }
+                    HypercoreError::InvalidOperation {
+                        context: "Merkle byte offset overflow".into(),
+                    }
                 })?;
                 continue;
             }
@@ -1329,7 +1417,11 @@ impl MerkleTree {
                     Ok(Either::Right(None))
                 } else {
                     Err(HypercoreError::InvalidOperation {
-                        context: format!("Could not load logical node: {}, store {}", index, Store::Tree),
+                        context: format!(
+                            "Could not load logical node: {}, store {}",
+                            index,
+                            Store::Tree
+                        ),
                     })
                 }
             }
@@ -1364,7 +1456,11 @@ impl MerkleTree {
                 Ok(Either::Right(None))
             } else {
                 Err(HypercoreError::InvalidOperation {
-                    context: format!("Could not load node: {}, store {}, empty", index, Store::Tree),
+                    context: format!(
+                        "Could not load node: {}, store {}, empty",
+                        index,
+                        Store::Tree
+                    ),
                 })
             };
         }
@@ -1459,11 +1555,8 @@ impl MerkleTree {
                 }
                 Either::Right(node) => {
                     if let Some(node) = node {
-                        let size = unpadded_node_length_with_leaves(
-                            &node,
-                            padding,
-                            iter.factor() / 2,
-                        )?;
+                        let size =
+                            unpadded_node_length_with_leaves(&node, padding, iter.factor() / 2)?;
                         if size == bytes {
                             return Ok(Either::Right(iter.index()));
                         }
@@ -1871,9 +1964,11 @@ impl MerkleTree {
 /// odd. That's why we need to double the hypercore index value to get
 /// the right merkle tree index.
 fn hypercore_index_into_merkle_tree_index(hypercore_index: u64) -> Result<u64, HypercoreError> {
-    hypercore_index.checked_mul(2).ok_or_else(|| HypercoreError::BadArgument {
-        context: format!("Hypercore index {hypercore_index} overflows flat-tree indexing"),
-    })
+    hypercore_index
+        .checked_mul(2)
+        .ok_or_else(|| HypercoreError::BadArgument {
+            context: format!("Hypercore index {hypercore_index} overflows flat-tree indexing"),
+        })
 }
 
 fn verify_tree(
@@ -1882,10 +1977,15 @@ fn verify_tree(
     seek: Option<&DataSeek>,
     changeset: &mut MerkleTreeChangeset,
 ) -> Result<Option<Node>, HypercoreError> {
-    if block.is_some_and(|block| block.index > MAX_TREE_INDEX / 2)
-        || hash.is_some_and(|hash| hash.index > MAX_TREE_INDEX)
-        || seek.is_some_and(|seek| seek.nodes.iter().any(|node| node.index > MAX_TREE_INDEX))
-        || block.is_some_and(|block| block.nodes.iter().any(|node| node.index > MAX_TREE_INDEX))
+    if block.is_some_and(|block| {
+        block.index > crate::encoding::JS_MAX_SAFE_UINT || block.index > MAX_TREE_INDEX / 2
+    }) || hash.is_some_and(|hash| {
+        hash.index > crate::encoding::JS_MAX_SAFE_UINT || hash.index > MAX_TREE_INDEX
+    }) || seek.is_some_and(|seek| {
+        seek.nodes.iter().any(|node| {
+            node.index > crate::encoding::JS_MAX_SAFE_UINT || node.index > MAX_TREE_INDEX
+        })
+    }) || block.is_some_and(|block| block.nodes.iter().any(|node| node.index > MAX_TREE_INDEX))
         || hash.is_some_and(|hash| hash.nodes.iter().any(|node| node.index > MAX_TREE_INDEX))
     {
         return Err(HypercoreError::InvalidOperation {
@@ -1917,9 +2017,14 @@ fn verify_tree(
         changeset.nodes.push(node);
         while q.length > 0 {
             let node = q.shift(iter.sibling())?;
-            if current_root.length.checked_add(node.length).is_none() {
+            if current_root
+                .length
+                .checked_add(node.length)
+                .is_none_or(|length| length > crate::encoding::JS_MAX_SAFE_UINT)
+            {
                 return Err(HypercoreError::InvalidOperation {
-                    context: "Merkle parent byte length overflow".into(),
+                    context: "Merkle parent byte length exceeds JavaScript's safe integer range"
+                        .into(),
                 });
             }
             let parent_node = parent_node(iter.parent(), &current_root, &node);
@@ -1943,9 +2048,14 @@ fn verify_tree(
         changeset.nodes.push(node);
         while q.length > 0 {
             let node = q.shift(iter.sibling())?;
-            if current_root.length.checked_add(node.length).is_none() {
+            if current_root
+                .length
+                .checked_add(node.length)
+                .is_none_or(|length| length > crate::encoding::JS_MAX_SAFE_UINT)
+            {
                 return Err(HypercoreError::InvalidOperation {
-                    context: "Merkle parent byte length overflow".into(),
+                    context: "Merkle parent byte length exceeds JavaScript's safe integer range"
+                        .into(),
                 });
             }
             let parent_node = parent_node(iter.parent(), &current_root, &node);
@@ -1970,15 +2080,22 @@ pub(crate) fn apply_upgrade_to_changeset(
     };
     let mut grow = !changeset.roots.is_empty();
     let mut i = 0usize;
-    let end = upgrade.start.checked_add(upgrade.length).ok_or_else(|| HypercoreError::InvalidOperation {
-        context: "Upgrade range overflow".into(),
+    let end = upgrade.start.checked_add(upgrade.length).ok_or_else(|| {
+        HypercoreError::InvalidOperation {
+            context: "Upgrade range overflow".into(),
+        }
     })?;
-    let to = end.checked_mul(2).ok_or_else(|| HypercoreError::InvalidOperation {
-        context: "Upgrade range overflows flat-tree indexing".into(),
-    })?;
+    let to = end
+        .checked_mul(2)
+        .ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "Upgrade range overflows flat-tree indexing".into(),
+        })?;
     if to > MAX_TREE_INDEX
         || upgrade.nodes.iter().any(|node| node.index > MAX_TREE_INDEX)
-        || upgrade.additional_nodes.iter().any(|node| node.index > MAX_TREE_INDEX)
+        || upgrade
+            .additional_nodes
+            .iter()
+            .any(|node| node.index > MAX_TREE_INDEX)
     {
         return Err(HypercoreError::InvalidOperation {
             context: "Upgrade proof exceeds Merkle storage address space".into(),
@@ -2009,9 +2126,12 @@ pub(crate) fn apply_upgrade_to_changeset(
     }
 
     let extra = &upgrade.additional_nodes;
-    let last_root = changeset.roots.last().ok_or_else(|| HypercoreError::InvalidOperation {
-        context: "Upgrade produced no Merkle roots".into(),
-    })?;
+    let last_root = changeset
+        .roots
+        .last()
+        .ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "Upgrade produced no Merkle roots".into(),
+        })?;
     iter.seek(last_root.index);
     i = 0;
 
@@ -2069,6 +2189,14 @@ fn node_from_bytes(index: &u64, data: &[u8]) -> Result<Node, HypercoreError> {
     let len_buf = &data[..8];
     let hash = &data[8..];
     let len = map_decode!(len_buf, [FixedWidthU64<'_>]).0.0;
+    if len > crate::encoding::JS_MAX_SAFE_UINT {
+        return Err(HypercoreError::CorruptStorage {
+            store: Store::Tree,
+            context: Some(
+                "Stored Merkle node byte length exceeds JavaScript's maximum safe integer".into(),
+            ),
+        });
+    }
     Ok(Node::new(*index, hash.to_vec(), len))
 }
 
@@ -2093,12 +2221,16 @@ fn unpadded_node_length_with_leaves(
     if padding == 0 {
         return Ok(node.length);
     }
-    let padded = padding.checked_mul(leaves).ok_or_else(|| HypercoreError::InvalidOperation {
-        context: "Seek padding size overflow".into(),
-    })?;
-    node.length.checked_sub(padded).ok_or_else(|| HypercoreError::InvalidOperation {
-        context: "Seek padding exceeds authenticated node length".into(),
-    })
+    let padded = padding
+        .checked_mul(leaves)
+        .ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "Seek padding size overflow".into(),
+        })?;
+    node.length
+        .checked_sub(padded)
+        .ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "Seek padding exceeds authenticated node length".into(),
+        })
 }
 
 fn normalize_indexed(
@@ -2225,5 +2357,23 @@ impl NodeQueue {
         }
         self.length -= 1;
         Ok(node)
+    }
+}
+
+#[cfg(test)]
+mod storage_codec_tests {
+    use super::*;
+
+    #[test]
+    fn stored_tree_node_rejects_unsafe_javascript_uint64_length() {
+        let mut data = [0u8; NODE_SIZE as usize];
+        data[..8].copy_from_slice(&(crate::encoding::JS_MAX_SAFE_UINT + 1).to_le_bytes());
+        assert!(node_from_bytes(&0, &data).is_err());
+
+        data[..8].copy_from_slice(&crate::encoding::JS_MAX_SAFE_UINT.to_le_bytes());
+        assert_eq!(
+            node_from_bytes(&0, &data).unwrap().length,
+            crate::encoding::JS_MAX_SAFE_UINT
+        );
     }
 }

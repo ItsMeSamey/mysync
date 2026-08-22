@@ -1,6 +1,6 @@
 //! Hypercore 11 wire messages.
 //!
-//! These types mirror `lib/messages.js` in Hypercore 11.35.1.  The encoding is
+//! These types mirror `lib/messages.js` in Hypercore 11.35.2.  The encoding is
 //! deliberately kept in this crate instead of depending on the old
 //! `hypercore_schema` request/proof model, because the Hypercore 11 protocol
 //! added manifest exchange, request priorities, seek padding and additional
@@ -9,7 +9,11 @@
 use compact_encoding::{CompactEncoding, EncodingError, take_array, write_slice};
 use hypercore_schema::Node;
 
-use crate::crypto::Manifest;
+use crate::{
+    crypto::Manifest,
+    encoding::{encode_uint, uint_encoded_size},
+    tree::MAX_TREE_INDEX,
+};
 
 const MAX_COMPACT_ARRAY_LEN: usize = 0x100000;
 
@@ -17,9 +21,8 @@ fn checked_len(len: u64, what: &'static str) -> Result<usize, EncodingError> {
     usize::try_from(len).map_err(|_| EncodingError::invalid_data(what))
 }
 
-
 fn decode_node_array(buffer: &[u8]) -> Result<(Vec<Node>, &[u8]), EncodingError> {
-    let (len, mut rest) = u64::decode(buffer)?;
+    let (len, mut rest) = crate::encoding::decode_uint(buffer)?;
     let len = checked_len(len, "node array too large")?;
     if len > MAX_COMPACT_ARRAY_LEN {
         return Err(EncodingError::invalid_data("node array is too large"));
@@ -27,17 +30,51 @@ fn decode_node_array(buffer: &[u8]) -> Result<(Vec<Node>, &[u8]), EncodingError>
     // Each node is two non-empty compact uints plus a fixed 32-byte hash.
     // Reject impossible counts before reserving attacker-controlled capacity.
     if len > rest.len() / 34 {
-        return Err(EncodingError::invalid_data("node array exceeds message length"));
+        return Err(EncodingError::invalid_data(
+            "node array exceeds message length",
+        ));
     }
     let mut nodes = Vec::with_capacity(len);
     for _ in 0..len {
-        let (index, next) = u64::decode(rest)?;
-        let (length, next) = u64::decode(next)?;
+        let (index, next) = crate::encoding::decode_uint(rest)?;
+        if index > MAX_TREE_INDEX {
+            return Err(EncodingError::invalid_data(
+                "node index exceeds Merkle storage address space",
+            ));
+        }
+        let (length, next) = crate::encoding::decode_uint(next)?;
         let (hash, next) = take_array::<32>(next)?;
         nodes.push(Node::new(index, hash.to_vec(), length));
         rest = next;
     }
     Ok((nodes, rest))
+}
+
+fn node_array_size(nodes: &[Node]) -> Result<usize, EncodingError> {
+    let mut size = uint_encoded_size(nodes.len() as u64)?;
+    for node in nodes {
+        if node.hash.len() != 32 {
+            return Err(EncodingError::invalid_data("node hash must be 32 bytes"));
+        }
+        size += uint_encoded_size(node.index)? + uint_encoded_size(node.length)? + 32;
+    }
+    Ok(size)
+}
+
+fn encode_node_array<'a>(
+    nodes: &[Node],
+    buffer: &'a mut [u8],
+) -> Result<&'a mut [u8], EncodingError> {
+    let mut rest = encode_uint(nodes.len() as u64, buffer)?;
+    for node in nodes {
+        if node.hash.len() != 32 {
+            return Err(EncodingError::invalid_data("node hash must be 32 bytes"));
+        }
+        rest = encode_uint(node.index, rest)?;
+        rest = encode_uint(node.length, rest)?;
+        rest = write_slice(&node.hash, rest)?;
+    }
+    Ok(rest)
 }
 
 fn optional_buffer_size(value: &Option<Vec<u8>>) -> Result<usize, EncodingError> {
@@ -63,13 +100,15 @@ fn encode_optional_buffer<'a>(
 }
 
 fn decode_optional_buffer(buffer: &[u8]) -> Result<(Option<Vec<u8>>, &[u8]), EncodingError> {
-    let (encoded_len, rest) = u64::decode(buffer)?;
+    let (encoded_len, rest) = crate::encoding::decode_uint(buffer)?;
     if encoded_len == 0 {
         return Ok((None, rest));
     }
     let len = checked_len(encoded_len, "optional buffer too large")?;
     if rest.len() < len {
-        return Err(EncodingError::invalid_data("optional buffer exceeds message length"));
+        return Err(EncodingError::invalid_data(
+            "optional buffer exceeds message length",
+        ));
     }
     Ok((Some(rest[..len].to_vec()), &rest[len..]))
 }
@@ -94,9 +133,15 @@ impl CompactEncoding for WireHandshake {
     }
 
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (flags, rest) = u64::decode(buffer)?;
+        let (flags, rest) = crate::encoding::decode_uint(buffer)?;
         let (capability, rest) = take_array::<32>(rest)?;
-        Ok((Self { seeks: flags & 1 != 0, capability }, rest))
+        Ok((
+            Self {
+                seeks: flags & 1 != 0,
+                capability,
+            },
+            rest,
+        ))
     }
 }
 
@@ -111,15 +156,15 @@ pub struct RequestBlock {
 
 impl CompactEncoding for RequestBlock {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        Ok(self.index.encoded_size()? + self.nodes.encoded_size()?)
+        Ok(uint_encoded_size(self.index)? + uint_encoded_size(self.nodes)?)
     }
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let rest = self.index.encode(buffer)?;
-        self.nodes.encode(rest)
+        let rest = encode_uint(self.index, buffer)?;
+        encode_uint(self.nodes, rest)
     }
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (index, rest) = u64::decode(buffer)?;
-        let (nodes, rest) = u64::decode(rest)?;
+        let (index, rest) = crate::encoding::decode_uint(buffer)?;
+        let (nodes, rest) = crate::encoding::decode_uint(rest)?;
         Ok((Self { index, nodes }, rest))
     }
 }
@@ -135,20 +180,22 @@ pub struct RequestSeek {
 
 impl RequestSeek {
     /// Construct a seek with no padding.
-    pub const fn new(bytes: u64) -> Self { Self { bytes, padding: 0 } }
+    pub const fn new(bytes: u64) -> Self {
+        Self { bytes, padding: 0 }
+    }
 }
 
 impl CompactEncoding for RequestSeek {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        Ok(self.bytes.encoded_size()? + self.padding.encoded_size()?)
+        Ok(uint_encoded_size(self.bytes)? + uint_encoded_size(self.padding)?)
     }
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let rest = self.bytes.encode(buffer)?;
-        self.padding.encode(rest)
+        let rest = encode_uint(self.bytes, buffer)?;
+        encode_uint(self.padding, rest)
     }
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (bytes, rest) = u64::decode(buffer)?;
-        let (padding, rest) = u64::decode(rest)?;
+        let (bytes, rest) = crate::encoding::decode_uint(buffer)?;
+        let (padding, rest) = crate::encoding::decode_uint(rest)?;
         Ok((Self { bytes, padding }, rest))
     }
 }
@@ -164,15 +211,15 @@ pub struct RequestUpgrade {
 
 impl CompactEncoding for RequestUpgrade {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        Ok(self.start.encoded_size()? + self.length.encoded_size()?)
+        Ok(uint_encoded_size(self.start)? + uint_encoded_size(self.length)?)
     }
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let rest = self.start.encode(buffer)?;
-        self.length.encode(rest)
+        let rest = encode_uint(self.start, buffer)?;
+        encode_uint(self.length, rest)
     }
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (start, rest) = u64::decode(buffer)?;
-        let (length, rest) = u64::decode(rest)?;
+        let (start, rest) = crate::encoding::decode_uint(buffer)?;
+        let (length, rest) = crate::encoding::decode_uint(rest)?;
         Ok((Self { start, length }, rest))
     }
 }
@@ -200,12 +247,23 @@ pub struct WireRequest {
 
 impl CompactEncoding for WireRequest {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        let mut size = 0u64.encoded_size()? + self.id.encoded_size()? + self.fork.encoded_size()?;
-        if let Some(v) = &self.block { size += v.encoded_size()?; }
-        if let Some(v) = &self.hash { size += v.encoded_size()?; }
-        if let Some(v) = &self.seek { size += v.encoded_size()?; }
-        if let Some(v) = &self.upgrade { size += v.encoded_size()?; }
-        if self.priority != 0 { size += self.priority.encoded_size()?; }
+        let mut size =
+            0u64.encoded_size()? + uint_encoded_size(self.id)? + uint_encoded_size(self.fork)?;
+        if let Some(v) = &self.block {
+            size += v.encoded_size()?;
+        }
+        if let Some(v) = &self.hash {
+            size += v.encoded_size()?;
+        }
+        if let Some(v) = &self.seek {
+            size += v.encoded_size()?;
+        }
+        if let Some(v) = &self.upgrade {
+            size += v.encoded_size()?;
+        }
+        if self.priority != 0 {
+            size += uint_encoded_size(self.priority)?;
+        }
         Ok(size)
     }
 
@@ -217,26 +275,78 @@ impl CompactEncoding for WireRequest {
             | (if self.manifest { 16 } else { 0 })
             | (if self.priority != 0 { 32 } else { 0 });
         let mut rest = flags.encode(buffer)?;
-        rest = self.id.encode(rest)?;
-        rest = self.fork.encode(rest)?;
-        if let Some(v) = &self.block { rest = v.encode(rest)?; }
-        if let Some(v) = &self.hash { rest = v.encode(rest)?; }
-        if let Some(v) = &self.seek { rest = v.encode(rest)?; }
-        if let Some(v) = &self.upgrade { rest = v.encode(rest)?; }
-        if self.priority != 0 { rest = self.priority.encode(rest)?; }
+        rest = encode_uint(self.id, rest)?;
+        rest = encode_uint(self.fork, rest)?;
+        if let Some(v) = &self.block {
+            rest = v.encode(rest)?;
+        }
+        if let Some(v) = &self.hash {
+            rest = v.encode(rest)?;
+        }
+        if let Some(v) = &self.seek {
+            rest = v.encode(rest)?;
+        }
+        if let Some(v) = &self.upgrade {
+            rest = v.encode(rest)?;
+        }
+        if self.priority != 0 {
+            rest = encode_uint(self.priority, rest)?;
+        }
         Ok(rest)
     }
 
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (flags, rest) = u64::decode(buffer)?;
-        let (id, rest) = u64::decode(rest)?;
-        let (fork, mut rest) = u64::decode(rest)?;
-        let block = if flags & 1 != 0 { let (v, r) = RequestBlock::decode(rest)?; rest = r; Some(v) } else { None };
-        let hash = if flags & 2 != 0 { let (v, r) = RequestBlock::decode(rest)?; rest = r; Some(v) } else { None };
-        let seek = if flags & 4 != 0 { let (v, r) = RequestSeek::decode(rest)?; rest = r; Some(v) } else { None };
-        let upgrade = if flags & 8 != 0 { let (v, r) = RequestUpgrade::decode(rest)?; rest = r; Some(v) } else { None };
-        let priority = if flags & 32 != 0 { let (v, r) = u64::decode(rest)?; rest = r; v } else { 0 };
-        Ok((Self { id, fork, block, hash, seek, upgrade, manifest: flags & 16 != 0, priority }, rest))
+        let (flags, rest) = crate::encoding::decode_uint(buffer)?;
+        let (id, rest) = crate::encoding::decode_uint(rest)?;
+        let (fork, mut rest) = crate::encoding::decode_uint(rest)?;
+        let block = if flags & 1 != 0 {
+            let (v, r) = RequestBlock::decode(rest)?;
+            rest = r;
+            Some(v)
+        } else {
+            None
+        };
+        let hash = if flags & 2 != 0 {
+            let (v, r) = RequestBlock::decode(rest)?;
+            rest = r;
+            Some(v)
+        } else {
+            None
+        };
+        let seek = if flags & 4 != 0 {
+            let (v, r) = RequestSeek::decode(rest)?;
+            rest = r;
+            Some(v)
+        } else {
+            None
+        };
+        let upgrade = if flags & 8 != 0 {
+            let (v, r) = RequestUpgrade::decode(rest)?;
+            rest = r;
+            Some(v)
+        } else {
+            None
+        };
+        let priority = if flags & 32 != 0 {
+            let (v, r) = crate::encoding::decode_uint(rest)?;
+            rest = r;
+            v
+        } else {
+            0
+        };
+        Ok((
+            Self {
+                id,
+                fork,
+                block,
+                hash,
+                seek,
+                upgrade,
+                manifest: flags & 16 != 0,
+                priority,
+            },
+            rest,
+        ))
     }
 }
 
@@ -288,68 +398,105 @@ pub struct DataUpgrade {
 }
 
 fn data_block_size(v: &DataBlock) -> Result<usize, EncodingError> {
-    Ok(v.index.encoded_size()? + optional_buffer_size(&v.value)? + v.nodes.encoded_size()?)
+    let value = v
+        .value
+        .as_ref()
+        .ok_or_else(|| EncodingError::invalid_data("Hypercore wire data block requires a value"))?;
+    Ok(uint_encoded_size(v.index)?
+        + uint_encoded_size(value.len() as u64)?
+        + value.len()
+        + node_array_size(&v.nodes)?)
 }
-fn encode_data_block<'a>(v: &DataBlock, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-    let rest = v.index.encode(buffer)?;
-    let rest = encode_optional_buffer(&v.value, rest)?;
-    v.nodes.encode(rest)
+fn encode_data_block<'a>(
+    v: &DataBlock,
+    buffer: &'a mut [u8],
+) -> Result<&'a mut [u8], EncodingError> {
+    let value = v
+        .value
+        .as_ref()
+        .ok_or_else(|| EncodingError::invalid_data("Hypercore wire data block requires a value"))?;
+    let rest = encode_uint(v.index, buffer)?;
+    let rest = encode_uint(value.len() as u64, rest)?;
+    let rest = write_slice(value, rest)?;
+    encode_node_array(&v.nodes, rest)
 }
 fn decode_data_block(buffer: &[u8]) -> Result<(DataBlock, &[u8]), EncodingError> {
-    let (index, rest) = u64::decode(buffer)?;
+    let (index, rest) = crate::encoding::decode_uint(buffer)?;
     // `dataBlock.value` is `c.buffer` in Hypercore JS, not `c.optionalBuffer`.
     // The byte representation uses the same length prefix, but zero means an
     // empty buffer here. Do not collapse an empty Hypercore block into `None`.
     let (value, rest) = decode_optional_buffer(rest)?;
     let value = Some(value.unwrap_or_default());
     let (nodes, rest) = decode_node_array(rest)?;
-    Ok((DataBlock { index, value, nodes }, rest))
+    Ok((
+        DataBlock {
+            index,
+            value,
+            nodes,
+        },
+        rest,
+    ))
 }
 
 fn data_hash_size(v: &DataHash) -> Result<usize, EncodingError> {
-    Ok(v.index.encoded_size()? + v.nodes.encoded_size()?)
+    Ok(uint_encoded_size(v.index)? + node_array_size(&v.nodes)?)
 }
 fn encode_data_hash<'a>(v: &DataHash, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-    let rest = v.index.encode(buffer)?;
-    v.nodes.encode(rest)
+    let rest = encode_uint(v.index, buffer)?;
+    encode_node_array(&v.nodes, rest)
 }
 fn decode_data_hash(buffer: &[u8]) -> Result<(DataHash, &[u8]), EncodingError> {
-    let (index, rest) = u64::decode(buffer)?;
+    let (index, rest) = crate::encoding::decode_uint(buffer)?;
     let (nodes, rest) = decode_node_array(rest)?;
     Ok((DataHash { index, nodes }, rest))
 }
 
 fn data_seek_size(v: &DataSeek) -> Result<usize, EncodingError> {
-    Ok(v.bytes.encoded_size()? + v.nodes.encoded_size()?)
+    Ok(uint_encoded_size(v.bytes)? + node_array_size(&v.nodes)?)
 }
 fn encode_data_seek<'a>(v: &DataSeek, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-    let rest = v.bytes.encode(buffer)?;
-    v.nodes.encode(rest)
+    let rest = encode_uint(v.bytes, buffer)?;
+    encode_node_array(&v.nodes, rest)
 }
 fn decode_data_seek(buffer: &[u8]) -> Result<(DataSeek, &[u8]), EncodingError> {
-    let (bytes, rest) = u64::decode(buffer)?;
+    let (bytes, rest) = crate::encoding::decode_uint(buffer)?;
     let (nodes, rest) = decode_node_array(rest)?;
     Ok((DataSeek { bytes, nodes }, rest))
 }
 
 fn data_upgrade_size(v: &DataUpgrade) -> Result<usize, EncodingError> {
-    Ok(v.start.encoded_size()? + v.length.encoded_size()? + v.nodes.encoded_size()?
-        + v.additional_nodes.encoded_size()? + optional_buffer_size(&v.signature)?)
+    Ok(uint_encoded_size(v.start)?
+        + uint_encoded_size(v.length)?
+        + node_array_size(&v.nodes)?
+        + node_array_size(&v.additional_nodes)?
+        + optional_buffer_size(&v.signature)?)
 }
-fn encode_data_upgrade<'a>(v: &DataUpgrade, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-    let rest = v.start.encode(buffer)?;
-    let rest = v.length.encode(rest)?;
-    let rest = v.nodes.encode(rest)?;
-    let rest = v.additional_nodes.encode(rest)?;
+fn encode_data_upgrade<'a>(
+    v: &DataUpgrade,
+    buffer: &'a mut [u8],
+) -> Result<&'a mut [u8], EncodingError> {
+    let rest = encode_uint(v.start, buffer)?;
+    let rest = encode_uint(v.length, rest)?;
+    let rest = encode_node_array(&v.nodes, rest)?;
+    let rest = encode_node_array(&v.additional_nodes, rest)?;
     encode_optional_buffer(&v.signature, rest)
 }
 fn decode_data_upgrade(buffer: &[u8]) -> Result<(DataUpgrade, &[u8]), EncodingError> {
-    let (start, rest) = u64::decode(buffer)?;
-    let (length, rest) = u64::decode(rest)?;
+    let (start, rest) = crate::encoding::decode_uint(buffer)?;
+    let (length, rest) = crate::encoding::decode_uint(rest)?;
     let (nodes, rest) = decode_node_array(rest)?;
     let (additional_nodes, rest) = decode_node_array(rest)?;
     let (signature, rest) = decode_optional_buffer(rest)?;
-    Ok((DataUpgrade { start, length, nodes, additional_nodes, signature }, rest))
+    Ok((
+        DataUpgrade {
+            start,
+            length,
+            nodes,
+            additional_nodes,
+            signature,
+        },
+        rest,
+    ))
 }
 
 /// Value/proof portion of a Hypercore data response.
@@ -404,12 +551,23 @@ impl WireData {
 
 impl CompactEncoding for WireData {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        let mut size = 0u64.encoded_size()? + self.request.encoded_size()? + self.fork.encoded_size()?;
-        if let Some(v) = &self.block { size += data_block_size(v)?; }
-        if let Some(v) = &self.hash { size += data_hash_size(v)?; }
-        if let Some(v) = &self.seek { size += data_seek_size(v)?; }
-        if let Some(v) = &self.upgrade { size += data_upgrade_size(v)?; }
-        if let Some(v) = &self.manifest { size += v.encoded_size()?; }
+        let mut size =
+            0u64.encoded_size()? + uint_encoded_size(self.request)? + uint_encoded_size(self.fork)?;
+        if let Some(v) = &self.block {
+            size += data_block_size(v)?;
+        }
+        if let Some(v) = &self.hash {
+            size += data_hash_size(v)?;
+        }
+        if let Some(v) = &self.seek {
+            size += data_seek_size(v)?;
+        }
+        if let Some(v) = &self.upgrade {
+            size += data_upgrade_size(v)?;
+        }
+        if let Some(v) = &self.manifest {
+            size += v.encoded_size()?;
+        }
         Ok(size)
     }
 
@@ -420,33 +578,86 @@ impl CompactEncoding for WireData {
             | (if self.upgrade.is_some() { 8 } else { 0 })
             | (if self.manifest.is_some() { 16 } else { 0 });
         let mut rest = flags.encode(buffer)?;
-        rest = self.request.encode(rest)?;
-        rest = self.fork.encode(rest)?;
-        if let Some(v) = &self.block { rest = encode_data_block(v, rest)?; }
-        if let Some(v) = &self.hash { rest = encode_data_hash(v, rest)?; }
-        if let Some(v) = &self.seek { rest = encode_data_seek(v, rest)?; }
-        if let Some(v) = &self.upgrade { rest = encode_data_upgrade(v, rest)?; }
-        if let Some(v) = &self.manifest { rest = v.encode(rest)?; }
+        rest = encode_uint(self.request, rest)?;
+        rest = encode_uint(self.fork, rest)?;
+        if let Some(v) = &self.block {
+            rest = encode_data_block(v, rest)?;
+        }
+        if let Some(v) = &self.hash {
+            rest = encode_data_hash(v, rest)?;
+        }
+        if let Some(v) = &self.seek {
+            rest = encode_data_seek(v, rest)?;
+        }
+        if let Some(v) = &self.upgrade {
+            rest = encode_data_upgrade(v, rest)?;
+        }
+        if let Some(v) = &self.manifest {
+            rest = v.encode(rest)?;
+        }
         Ok(rest)
     }
 
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (flags, rest) = u64::decode(buffer)?;
-        let (request, rest) = u64::decode(rest)?;
-        let (fork, mut rest) = u64::decode(rest)?;
-        let block = if flags & 1 != 0 { let (v, r) = decode_data_block(rest)?; rest = r; Some(v) } else { None };
-        let hash = if flags & 2 != 0 { let (v, r) = decode_data_hash(rest)?; rest = r; Some(v) } else { None };
-        let seek = if flags & 4 != 0 { let (v, r) = decode_data_seek(rest)?; rest = r; Some(v) } else { None };
-        let upgrade = if flags & 8 != 0 { let (v, r) = decode_data_upgrade(rest)?; rest = r; Some(v) } else { None };
-        let manifest = if flags & 16 != 0 { let (v, r) = Manifest::decode(rest)?; rest = r; Some(v) } else { None };
-        Ok((Self { request, fork, block, hash, seek, upgrade, manifest }, rest))
+        let (flags, rest) = crate::encoding::decode_uint(buffer)?;
+        let (request, rest) = crate::encoding::decode_uint(rest)?;
+        let (fork, mut rest) = crate::encoding::decode_uint(rest)?;
+        let block = if flags & 1 != 0 {
+            let (v, r) = decode_data_block(rest)?;
+            rest = r;
+            Some(v)
+        } else {
+            None
+        };
+        let hash = if flags & 2 != 0 {
+            let (v, r) = decode_data_hash(rest)?;
+            rest = r;
+            Some(v)
+        } else {
+            None
+        };
+        let seek = if flags & 4 != 0 {
+            let (v, r) = decode_data_seek(rest)?;
+            rest = r;
+            Some(v)
+        } else {
+            None
+        };
+        let upgrade = if flags & 8 != 0 {
+            let (v, r) = decode_data_upgrade(rest)?;
+            rest = r;
+            Some(v)
+        } else {
+            None
+        };
+        let manifest = if flags & 16 != 0 {
+            let (v, r) = Manifest::decode(rest)?;
+            rest = r;
+            Some(v)
+        } else {
+            None
+        };
+        Ok((
+            Self {
+                request,
+                fork,
+                block,
+                hash,
+                seek,
+                upgrade,
+                manifest,
+            },
+            rest,
+        ))
     }
 }
 
 /// Wire cancellation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WireCancel { /// Request id to cancel.
-    pub request: u64 }
+pub struct WireCancel {
+    /// Request id to cancel.
+    pub request: u64,
+}
 
 /// Peer availability range (`want`, `unwant`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,79 +741,165 @@ pub struct WireNoData {
 }
 
 impl CompactEncoding for WireCancel {
-    fn encoded_size(&self) -> Result<usize, EncodingError> { self.request.encoded_size() }
-    fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> { self.request.encode(buffer) }
-    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> { let (request, rest) = u64::decode(buffer)?; Ok((Self { request }, rest)) }
+    fn encoded_size(&self) -> Result<usize, EncodingError> {
+        uint_encoded_size(self.request)
+    }
+    fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
+        encode_uint(self.request, buffer)
+    }
+    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
+        let (request, rest) = crate::encoding::decode_uint(buffer)?;
+        Ok((Self { request }, rest))
+    }
 }
 
 impl CompactEncoding for WireWant {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        Ok(self.start.encoded_size()? + self.length.encoded_size()? + if self.any { 1u64.encoded_size()? } else { 0 })
+        Ok(uint_encoded_size(self.start)?
+            + uint_encoded_size(self.length)?
+            + if self.any { 1u64.encoded_size()? } else { 0 })
     }
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let rest = self.start.encode(buffer)?;
-        let rest = self.length.encode(rest)?;
-        if self.any { 1u64.encode(rest) } else { Ok(rest) }
+        let rest = encode_uint(self.start, buffer)?;
+        let rest = encode_uint(self.length, rest)?;
+        if self.any {
+            1u64.encode(rest)
+        } else {
+            Ok(rest)
+        }
     }
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (start, rest) = u64::decode(buffer)?;
-        let (length, rest) = u64::decode(rest)?;
-        if rest.is_empty() { return Ok((Self { start, length, any: false }, rest)); }
-        let (flags, rest) = u64::decode(rest)?;
-        Ok((Self { start, length, any: flags & 1 != 0 }, rest))
+        let (start, rest) = crate::encoding::decode_uint(buffer)?;
+        let (length, rest) = crate::encoding::decode_uint(rest)?;
+        if rest.is_empty() {
+            return Ok((
+                Self {
+                    start,
+                    length,
+                    any: false,
+                },
+                rest,
+            ));
+        }
+        let (flags, rest) = crate::encoding::decode_uint(rest)?;
+        Ok((
+            Self {
+                start,
+                length,
+                any: flags & 1 != 0,
+            },
+            rest,
+        ))
     }
 }
 
 impl CompactEncoding for WireRange {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        Ok(0u64.encoded_size()? + self.start.encoded_size()? + if self.length == 1 { 0 } else { self.length.encoded_size()? })
+        Ok(0u64.encoded_size()?
+            + uint_encoded_size(self.start)?
+            + if self.length == 1 {
+                0
+            } else {
+                uint_encoded_size(self.length)?
+            })
     }
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
         let flags: u64 = (if self.drop { 1 } else { 0 }) | (if self.length == 1 { 2 } else { 0 });
         let rest = flags.encode(buffer)?;
-        let rest = self.start.encode(rest)?;
-        if self.length == 1 { Ok(rest) } else { self.length.encode(rest) }
+        let rest = encode_uint(self.start, rest)?;
+        if self.length == 1 {
+            Ok(rest)
+        } else {
+            encode_uint(self.length, rest)
+        }
     }
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (flags, rest) = u64::decode(buffer)?;
-        let (start, rest) = u64::decode(rest)?;
-        if flags & 2 != 0 { return Ok((Self { drop: flags & 1 != 0, start, length: 1 }, rest)); }
-        let (length, rest) = u64::decode(rest)?;
-        Ok((Self { drop: flags & 1 != 0, start, length }, rest))
+        let (flags, rest) = crate::encoding::decode_uint(buffer)?;
+        let (start, rest) = crate::encoding::decode_uint(rest)?;
+        if flags & 2 != 0 {
+            return Ok((
+                Self {
+                    drop: flags & 1 != 0,
+                    start,
+                    length: 1,
+                },
+                rest,
+            ));
+        }
+        let (length, rest) = crate::encoding::decode_uint(rest)?;
+        Ok((
+            Self {
+                drop: flags & 1 != 0,
+                start,
+                length,
+            },
+            rest,
+        ))
     }
 }
 
 impl CompactEncoding for WireSync {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        Ok(0u64.encoded_size()? + self.fork.encoded_size()? + self.length.encoded_size()? + self.remote_length.encoded_size()?)
+        Ok(0u64.encoded_size()?
+            + uint_encoded_size(self.fork)?
+            + uint_encoded_size(self.length)?
+            + uint_encoded_size(self.remote_length)?)
     }
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let flags: u64 = (if self.can_upgrade { 1 } else { 0 }) | (if self.uploading { 2 } else { 0 })
-            | (if self.downloading { 4 } else { 0 }) | (if self.has_manifest { 8 } else { 0 })
+        let flags: u64 = (if self.can_upgrade { 1 } else { 0 })
+            | (if self.uploading { 2 } else { 0 })
+            | (if self.downloading { 4 } else { 0 })
+            | (if self.has_manifest { 8 } else { 0 })
             | (if self.allow_push { 16 } else { 0 });
         let rest = flags.encode(buffer)?;
-        let rest = self.fork.encode(rest)?;
-        let rest = self.length.encode(rest)?;
-        self.remote_length.encode(rest)
+        let rest = encode_uint(self.fork, rest)?;
+        let rest = encode_uint(self.length, rest)?;
+        encode_uint(self.remote_length, rest)
     }
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (flags, rest) = u64::decode(buffer)?;
-        let (fork, rest) = u64::decode(rest)?;
-        let (length, rest) = u64::decode(rest)?;
-        let (remote_length, rest) = u64::decode(rest)?;
-        Ok((Self { fork, length, remote_length, can_upgrade: flags & 1 != 0, uploading: flags & 2 != 0,
-            downloading: flags & 4 != 0, has_manifest: flags & 8 != 0, allow_push: flags & 16 != 0 }, rest))
+        let (flags, rest) = crate::encoding::decode_uint(buffer)?;
+        let (fork, rest) = crate::encoding::decode_uint(rest)?;
+        let (length, rest) = crate::encoding::decode_uint(rest)?;
+        let (remote_length, rest) = crate::encoding::decode_uint(rest)?;
+        Ok((
+            Self {
+                fork,
+                length,
+                remote_length,
+                can_upgrade: flags & 1 != 0,
+                uploading: flags & 2 != 0,
+                downloading: flags & 4 != 0,
+                has_manifest: flags & 8 != 0,
+                allow_push: flags & 16 != 0,
+            },
+            rest,
+        ))
     }
 }
 
 impl CompactEncoding for WireReorgHint {
-    fn encoded_size(&self) -> Result<usize, EncodingError> { Ok(self.from.encoded_size()? + self.to.encoded_size()? + self.ancestors.encoded_size()?) }
+    fn encoded_size(&self) -> Result<usize, EncodingError> {
+        Ok(uint_encoded_size(self.from)?
+            + uint_encoded_size(self.to)?
+            + uint_encoded_size(self.ancestors)?)
+    }
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let rest = self.from.encode(buffer)?; let rest = self.to.encode(rest)?; self.ancestors.encode(rest)
+        let rest = encode_uint(self.from, buffer)?;
+        let rest = encode_uint(self.to, rest)?;
+        encode_uint(self.ancestors, rest)
     }
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (from, rest) = u64::decode(buffer)?; let (to, rest) = u64::decode(rest)?; let (ancestors, rest) = u64::decode(rest)?;
-        Ok((Self { from, to, ancestors }, rest))
+        let (from, rest) = crate::encoding::decode_uint(buffer)?;
+        let (to, rest) = crate::encoding::decode_uint(rest)?;
+        let (ancestors, rest) = crate::encoding::decode_uint(rest)?;
+        Ok((
+            Self {
+                from,
+                to,
+                ancestors,
+            },
+            rest,
+        ))
     }
 }
 
@@ -612,11 +909,18 @@ impl CompactEncoding for WireExtension {
         Ok(self.name.encoded_size()? + self.message.len())
     }
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let rest = self.name.encode(buffer)?; write_slice(&self.message, rest)
+        let rest = self.name.encode(buffer)?;
+        write_slice(&self.message, rest)
     }
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (name, rest) = String::decode(buffer)?;
-        Ok((Self { name, message: rest.to_vec() }, &[]))
+        let (name, rest) = crate::encoding::decode_string_lossy(buffer)?;
+        Ok((
+            Self {
+                name,
+                message: rest.to_vec(),
+            },
+            &[],
+        ))
     }
 }
 
@@ -624,20 +928,33 @@ impl CompactEncoding for WireNoData {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
         // JS always emits the flags uint, even when `reason` is zero. Older
         // peers may omit it, which the decoder accepts below.
-        Ok(self.request.encoded_size()? + 0u64.encoded_size()?
-            + if self.reason == 0 { 0 } else { self.reason.encoded_size()? })
+        Ok(uint_encoded_size(self.request)?
+            + 0u64.encoded_size()?
+            + if self.reason == 0 {
+                0
+            } else {
+                uint_encoded_size(self.reason)?
+            })
     }
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let rest = self.request.encode(buffer)?;
+        let rest = encode_uint(self.request, buffer)?;
         let rest = (if self.reason == 0 { 0u64 } else { 1u64 }).encode(rest)?;
-        if self.reason == 0 { Ok(rest) } else { self.reason.encode(rest) }
+        if self.reason == 0 {
+            Ok(rest)
+        } else {
+            encode_uint(self.reason, rest)
+        }
     }
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (request, rest) = u64::decode(buffer)?;
-        if rest.is_empty() { return Ok((Self { request, reason: 0 }, rest)); }
-        let (flags, rest) = u64::decode(rest)?;
-        if flags & 1 == 0 { return Ok((Self { request, reason: 0 }, rest)); }
-        let (reason, rest) = u64::decode(rest)?;
+        let (request, rest) = crate::encoding::decode_uint(buffer)?;
+        if rest.is_empty() {
+            return Ok((Self { request, reason: 0 }, rest));
+        }
+        let (flags, rest) = crate::encoding::decode_uint(rest)?;
+        if flags & 1 == 0 {
+            return Ok((Self { request, reason: 0 }, rest));
+        }
+        let (reason, rest) = crate::encoding::decode_uint(rest)?;
         Ok((Self { request, reason }, rest))
     }
 }
@@ -647,29 +964,46 @@ impl CompactEncoding for WireBitfield {
         // JS c.uint32array prefixes the number of elements, then writes the
         // little-endian u32 payload.
         let count = self.bitfield.len();
-        let byte_len = count.checked_mul(4).ok_or_else(|| EncodingError::invalid_data("bitfield too large"))?;
-        Ok(self.start.encoded_size()? + count.encoded_size()? + byte_len)
+        let byte_len = count
+            .checked_mul(4)
+            .ok_or_else(|| EncodingError::invalid_data("bitfield too large"))?;
+        Ok(uint_encoded_size(self.start)? + uint_encoded_size(count as u64)? + byte_len)
     }
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
         let count = self.bitfield.len();
-        let byte_len = count.checked_mul(4).ok_or_else(|| EncodingError::invalid_data("bitfield too large"))?;
-        let mut rest = self.start.encode(buffer)?;
-        rest = count.encode(rest)?;
-        if rest.len() < byte_len { return Err(EncodingError::invalid_data("bitfield output buffer too small")); }
-        for (chunk, word) in rest[..byte_len].chunks_exact_mut(4).zip(&self.bitfield) { chunk.copy_from_slice(&word.to_le_bytes()); }
+        let byte_len = count
+            .checked_mul(4)
+            .ok_or_else(|| EncodingError::invalid_data("bitfield too large"))?;
+        let mut rest = encode_uint(self.start, buffer)?;
+        rest = encode_uint(count as u64, rest)?;
+        if rest.len() < byte_len {
+            return Err(EncodingError::invalid_data(
+                "bitfield output buffer too small",
+            ));
+        }
+        for (chunk, word) in rest[..byte_len].chunks_exact_mut(4).zip(&self.bitfield) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
         Ok(&mut rest[byte_len..])
     }
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError> {
-        let (start, rest) = u64::decode(buffer)?;
-        let (count, rest) = usize::decode(rest)?;
-        let byte_len = count.checked_mul(4).ok_or_else(|| EncodingError::invalid_data("bitfield too large"))?;
-        if rest.len() < byte_len { return Err(EncodingError::invalid_data("invalid uint32array")); }
+        let (start, rest) = crate::encoding::decode_uint(buffer)?;
+        let (count, rest) = crate::encoding::decode_uint(rest)?;
+        let count = usize::try_from(count)
+            .map_err(|_| EncodingError::invalid_data("bitfield too large"))?;
+        let byte_len = count
+            .checked_mul(4)
+            .ok_or_else(|| EncodingError::invalid_data("bitfield too large"))?;
+        if rest.len() < byte_len {
+            return Err(EncodingError::invalid_data("invalid uint32array"));
+        }
         let mut bitfield = Vec::with_capacity(count);
-        for chunk in rest[..byte_len].chunks_exact(4) { bitfield.push(u32::from_le_bytes(chunk.try_into().expect("exact chunk"))); }
+        for chunk in rest[..byte_len].chunks_exact(4) {
+            bitfield.push(u32::from_le_bytes(chunk.try_into().expect("exact chunk")));
+        }
         Ok((Self { start, bitfield }, &rest[byte_len..]))
     }
 }
-
 
 impl WireData {
     /// Attach a request id to a locally generated proof for wire transmission.
@@ -692,10 +1026,57 @@ mod tests {
     use compact_encoding::CompactEncoding;
 
     #[test]
+    fn node_array_rejects_unrepresentable_index_before_node_construction() {
+        let mut encoded = vec![0u8; 128];
+        let mut rest = 1u64.encode(&mut encoded).unwrap();
+        rest = u64::MAX.encode(rest).unwrap();
+        rest = 1u64.encode(rest).unwrap();
+        rest[..32].fill(9);
+        let unused = rest.len() - 32;
+        let _ = rest;
+        encoded.truncate(128 - unused);
+        assert!(decode_node_array(&encoded).is_err());
+    }
+
+    #[test]
     fn proof_node_count_cannot_exceed_message_bytes() {
         let mut encoded = vec![0; u64::MAX.encoded_size().unwrap()];
         u64::MAX.encode(&mut encoded).unwrap();
         assert!(decode_node_array(&encoded).is_err());
+    }
+
+    #[test]
+    fn encoders_reject_uints_javascript_cannot_represent() {
+        let unsafe_uint = crate::encoding::JS_MAX_SAFE_UINT + 1;
+        assert!(
+            WireCancel {
+                request: unsafe_uint
+            }
+            .encoded_size()
+            .is_err()
+        );
+        assert!(
+            RequestSeek {
+                bytes: unsafe_uint,
+                padding: 0
+            }
+            .encoded_size()
+            .is_err()
+        );
+
+        let data = WireData {
+            request: 0,
+            fork: 0,
+            block: None,
+            hash: Some(DataHash {
+                index: 0,
+                nodes: vec![Node::new(0, vec![1; 32], unsafe_uint)],
+            }),
+            seek: None,
+            upgrade: None,
+            manifest: None,
+        };
+        assert!(data.encoded_size().is_err());
     }
 
     #[test]
@@ -718,14 +1099,46 @@ mod tests {
 
     #[test]
     fn data_block_empty_value_decodes_as_present_empty_buffer() {
-        let block = DataBlock { index: 7, value: Some(vec![]), nodes: vec![] };
+        let block = DataBlock {
+            index: 7,
+            value: Some(vec![]),
+            nodes: vec![],
+        };
         let mut encoded = vec![0u8; data_block_size(&block).unwrap()];
         let rest = encode_data_block(&block, &mut encoded).unwrap();
         assert!(rest.is_empty());
         assert_eq!(encoded, vec![7, 0, 0]);
         let (decoded, rest) = decode_data_block(&encoded).unwrap();
         assert!(rest.is_empty());
-        assert_eq!(decoded, DataBlock { index: 7, value: Some(vec![]), nodes: vec![] });
+        assert_eq!(
+            decoded,
+            DataBlock {
+                index: 7,
+                value: Some(vec![]),
+                nodes: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn data_block_missing_value_is_not_wire_encodable_like_javascript() {
+        let data = WireData {
+            request: 1,
+            fork: 0,
+            block: Some(DataBlock {
+                index: 7,
+                value: None,
+                nodes: vec![],
+            }),
+            hash: None,
+            seek: None,
+            upgrade: None,
+            manifest: None,
+        };
+
+        assert!(data.encoded_size().is_err());
+        let mut encoded = vec![0u8; 64];
+        assert!(data.encode(&mut encoded).is_err());
     }
 
     #[test]

@@ -10,7 +10,7 @@ const TEST_PUBLIC_KEY_BYTES: [u8; PUBLIC_KEY_LENGTH] = [
     0x97, 0x60, 0x6c, 0xaa, 0xd2, 0xb0, 0x8c, 0x1d, 0x5f, 0xe1, 0x64, 0x2e, 0xee, 0xa5, 0x62, 0xcb,
     0x91, 0xd6, 0x55, 0xe2, 0x00, 0xc8, 0xd4, 0x3a, 0x32, 0x09, 0x1d, 0x06, 0x4a, 0x33, 0x1e, 0xe3,
 ];
-// NB: In the javascript version this is 64 bytes, but that's because sodium appends the the public
+// NB: In the JavaScript version this is 64 bytes, but that's because sodium appends the public
 // key after the secret key for some reason. Only the first 32 bytes are actually used in
 // javascript side too for signing.
 const TEST_SECRET_KEY_BYTES: [u8; SECRET_KEY_LENGTH] = [

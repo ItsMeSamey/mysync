@@ -1,4 +1,7 @@
-use blake2::{Blake2bVar, digest::{Update, VariableOutput}};
+use blake2::{
+    Blake2bVar,
+    digest::{Update, VariableOutput},
+};
 use compact_encoding::{CompactEncoding, EncodingError};
 
 use crate::HypercoreError;
@@ -30,7 +33,10 @@ pub struct ManifestSigner {
 impl ManifestSigner {
     /// Construct an Ed25519 signer using the default Hypercore namespace.
     pub fn new(public_key: [u8; 32]) -> Self {
-        Self { namespace: DEFAULT_NAMESPACE, public_key }
+        Self {
+            namespace: DEFAULT_NAMESPACE,
+            public_key,
+        }
     }
 }
 
@@ -67,32 +73,51 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    pub(crate) fn normalized_structured(&self) -> Self {
+        let mut manifest = self.clone();
+        if manifest.linked.as_ref().is_some_and(Vec::is_empty) {
+            manifest.linked = None;
+        }
+        manifest
+    }
+
     /// Canonicalize and validate a manifest before hashing or use.
     pub fn validate(&self) -> Result<(), HypercoreError> {
-        if self.version > 2 {
-            return Err(HypercoreError::BadArgument { context: format!("Unknown manifest version {}", self.version) });
-        }
         if self.quorum > self.signers.len() as u64 {
-            return Err(HypercoreError::BadArgument { context: "Quorum should not be higher than the number of signers".into() });
+            return Err(HypercoreError::BadArgument {
+                context: "Quorum should not be higher than the number of signers".into(),
+            });
         }
-        if self.version < 2 && self.linked.is_some() {
-            return Err(HypercoreError::BadArgument { context: "Invalid field: linked".into() });
+        if self.version < 2
+            && self
+                .linked
+                .as_ref()
+                .is_some_and(|linked| !linked.is_empty())
+        {
+            return Err(HypercoreError::BadArgument {
+                context: "Invalid field: linked".into(),
+            });
         }
         if self.version < 2 && self.user_data.is_some() {
-            return Err(HypercoreError::BadArgument { context: "Invalid field: userData".into() });
+            return Err(HypercoreError::BadArgument {
+                context: "Invalid field: userData".into(),
+            });
         }
         Ok(())
     }
 
     /// Compute the Hypercore key for this manifest.
     pub fn key(&self, compat: bool) -> Result<[u8; 32], HypercoreError> {
-        self.validate()?;
         if compat {
-            return self.signers.first().map(|s| s.public_key).ok_or_else(|| HypercoreError::BadArgument {
-                context: "Compat manifests require at least one signer".into(),
+            return self.signers.first().map(|s| s.public_key).ok_or_else(|| {
+                HypercoreError::BadArgument {
+                    context: "Compat manifests require at least one signer".into(),
+                }
             });
         }
-        manifest_hash(self).map_err(Into::into)
+        let manifest = self.normalized_structured();
+        manifest.validate()?;
+        manifest_hash(&manifest).map_err(Into::into)
     }
 
     /// Whether `key` is the legacy/compat identity of this manifest.
@@ -125,6 +150,8 @@ pub fn manifest_hash(manifest: &Manifest) -> Result<[u8; 32], EncodingError> {
     hasher.update(&MANIFEST_NAMESPACE);
     hasher.update(&encoded);
     let mut out = [0u8; 32];
-    hasher.finalize_variable(&mut out).expect("output length was fixed at construction");
+    hasher
+        .finalize_variable(&mut out)
+        .expect("output length was fixed at construction");
     Ok(out)
 }

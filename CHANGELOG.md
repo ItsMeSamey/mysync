@@ -11,10 +11,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+* Added an offline bidirectional Hypercore JS 11.35.2 Corestore storage bridge, including multi-core stores, named sessions, sparse holes, groups, and group update indexing.
+* Added an oracle-pinned Hypercore 11.35.2 compatibility delta and a live shutdown-boundary regression.
+* Added retained replication request intents so block/seek/upgrade requests survive late transport subscription.
+* Added receiver-local retained-request replay and a compact request scheduler that deduplicates block/seek/upgrade intents.
+* Added regression coverage for composite snapshots, atomic availability/checkout behavior, named dependency ranges, wait inheritance, encryption retargeting, and branch clear replacement.
+
 ### Changed
+
+* Updated the JavaScript oracle to `hypercore` 11.35.2 and `hypercore-storage` 3.2.1.
+* Ignore late replication work once shared-core closing begins, matching Hypercore 11.35.2.
+* Address Corestore group records by `corePointer`, matching the corrected HypercoreStorage 3.2.1 layout.
+* Reworked named and atomic shared sessions around copy-on-write dependency views instead of full-core clones and block replay.
+* Shared atom flushes now serialize publication, preserve clears/holes and unsigned state, and roll back already-published cores when a later participant fails.
+* Disk snapshots use filesystem copy-on-write when available with a bounded sparse-copy fallback.
+* Named session paths are hashed so arbitrary JS session names do not exceed filesystem component limits.
+* Oplog leader CRCs are validated on read.
+* Snapshot capability is tracked independently from named/atomic SessionState selection, so public snapshot heads stay frozen while the selected state remains live.
+* `wait: false` is monotonic through child sessions, matching Hypercore JS.
+* Atomic and named availability now resolves through their dependency views instead of the detached sparse bitfield alone.
+* Atomic rebasing now grafts the final authenticated sparse suffix onto the current parent instead of retaining and replaying a second payload-bearing operation log.
+* `SharedCore::append_batch` no longer makes an extra payload copy; the storage journal is the sole retained atomic mutation source.
+* Named commits stream into one final authenticated head instead of generating intermediate heads in fixed-size append batches.
+* Large recoverable truncate preimages spill to temporary undo files instead of requiring RAM proportional to the removed suffix.
+* Sparse disk snapshots and compaction prefer filesystem reflink/sparse-copy fast paths with bounded Rust fallbacks.
+* Logical `byte_length()` and `Info::byte_length` are signed to preserve Hypercore JS encryption-retargeting behavior; `encoded_byte_length()` exposes the unsigned authenticated length.
+* Named-session creation locking is sharded, and existing named-session reopen work avoids holding the parent lock across filesystem I/O.
 
 ### Removed
 
+* Removed the duplicate semantic atomic `BranchOp` replay journal and retained append payload copies.
 
 
 ## [0.16.0] - 2026-02-18

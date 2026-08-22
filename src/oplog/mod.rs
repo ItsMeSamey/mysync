@@ -6,9 +6,9 @@ use futures::future::Either;
 use std::convert::TryFrom;
 
 use crate::common::{BitfieldUpdate, Store, StoreInfo, StoreInfoInstruction};
+use crate::crypto::Manifest;
 use crate::tree::MerkleTreeChangeset;
 use crate::{HypercoreError, PartialKeypair};
-use crate::crypto::Manifest;
 
 use hypercore_schema::Node;
 
@@ -16,6 +16,8 @@ pub(crate) mod entry;
 mod header;
 
 pub(crate) use entry::{Entry, EntryTreeUpgrade};
+#[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+pub(crate) use header::HeaderHints;
 pub(crate) use header::{ExternalHeader, Header, HeaderDescriptor, HeaderTree};
 
 pub(crate) const MAX_OPLOG_ENTRIES_BYTE_SIZE: u64 = 65536;
@@ -33,7 +35,7 @@ const LEADER_SIZE: usize = CRC_SIZE + LEN_PARTIAL_AND_HEADER_INFO_SIZE;
 /// There are two memory areas for an `Header` in `RandomAccessStorage`: one is the current
 /// and one is the older. Which one is used depends on the value stored in the eigth byte's
 /// eight bit of the stored headers.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Oplog {
     header_bits: [bool; 2],
     pub(crate) entries_length: u64,
@@ -89,6 +91,7 @@ enum OplogSlot {
 #[derive(Debug)]
 struct ValidateLeaderOutcome<'a> {
     state: &'a [u8],
+    rest: &'a [u8],
     header_bit: bool,
     partial_bit: bool,
 }
@@ -98,6 +101,93 @@ struct ValidateLeaderOutcome<'a> {
 const INITIAL_HEADER_BITS: [bool; 2] = [true, false];
 
 impl Oplog {
+    /// Decode the legacy filesystem oplog used by hypercore-storage migration 0.
+    ///
+    /// The JS migration intentionally ignores the old CRC words and stops at
+    /// the first incomplete/invalid entry. Normal core open remains strict and
+    /// continues validating checksums through [`Oplog::open`].
+    pub(crate) fn open_legacy_migration(
+        oplog: &[u8],
+        external_headers: &[u8],
+    ) -> Result<Option<(Header, Box<[Entry]>)>, HypercoreError> {
+        fn decode_leader(buffer: &[u8]) -> Option<ValidateLeaderOutcome<'_>> {
+            let leader = buffer.get(..LEADER_SIZE)?;
+            let combined = u32::from_le_bytes(leader[CRC_SIZE..LEADER_SIZE].try_into().ok()?);
+            let len = usize::try_from(combined >> 2).ok()?;
+            let data = buffer.get(LEADER_SIZE..LEADER_SIZE.checked_add(len)?)?;
+            if len == 0 {
+                return None;
+            }
+            Some(ValidateLeaderOutcome {
+                header_bit: combined & 1 == 1,
+                partial_bit: combined & 2 == 2,
+                state: data,
+                rest: buffer.get(LEADER_SIZE + len..)?,
+            })
+        }
+
+        fn decode_header(buffer: &[u8]) -> Option<ValidateLeaderOutcome<'_>> {
+            let outcome = decode_leader(buffer)?;
+            Header::decode_descriptor(outcome.state).ok()?;
+            Some(outcome)
+        }
+
+        let h1 = oplog.get(..HEADER_SIZE).and_then(decode_header);
+        let h2 = oplog
+            .get(HEADER_SIZE..HEADER_SIZE * 2)
+            .and_then(decode_header);
+        let (header_state, current_header_bit) = match (h1, h2) {
+            (None, None) => return Ok(None),
+            (Some(h1), None) => (h1.state, h1.header_bit),
+            (None, Some(h2)) => (h2.state, h2.header_bit),
+            (Some(h1), Some(h2)) => {
+                if h1.header_bit == h2.header_bit {
+                    (h1.state, false)
+                } else {
+                    (h2.state, true)
+                }
+            }
+        };
+
+        let header = Self::resolve_header(header_state, external_headers)?;
+        let mut rest = oplog.get(HEADER_SIZE * 2..).unwrap_or_default();
+        let mut decoded = Vec::new();
+        while let Some(outcome) = decode_leader(rest) {
+            if outcome.header_bit != current_header_bit {
+                break;
+            }
+            let Ok((entry, _)) = Entry::decode(outcome.state) else {
+                break;
+            };
+            decoded.push((entry, outcome.partial_bit));
+            rest = outcome.rest;
+        }
+        while decoded.last().is_some_and(|(_, partial)| *partial) {
+            decoded.pop();
+        }
+        Ok(Some((
+            header,
+            decoded
+                .into_iter()
+                .map(|(entry, _)| entry)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        )))
+    }
+
+    /// Encode a complete logical header into a fresh oplog image.
+    ///
+    /// Corestore stores the logical header fields as records rather than the
+    /// legacy Rust/RandomAccess oplog pages. The native Corestore adapter uses
+    /// this helper to materialize the existing in-memory storage interface
+    /// without duplicating the oplog framing format.
+    pub(crate) fn materialize_header_infos(
+        header: &Header,
+    ) -> Result<Box<[StoreInfo]>, HypercoreError> {
+        let (_, infos, _) = Self::insert_header(header, 0, INITIAL_HEADER_BITS, true, 0)?;
+        Ok(infos)
+    }
+
     /// Opens an existing Oplog from existing byte buffer or creates a new one.
     pub(crate) fn open(
         key: &Option<[u8; 32]>,
@@ -138,14 +228,14 @@ impl Oplog {
         let h1_outcome = if let Some(h1) =
             existing.get(OplogSlot::FirstHeader as usize..OplogSlot::SecondHeader as usize)
         {
-            Self::validate_leader(h1)?
+            Self::validate_header_leader(h1)?
         } else {
             None
         };
         let h2_outcome = if let Some(h2) =
             existing.get(OplogSlot::SecondHeader as usize..OplogSlot::Entries as usize)
         {
-            Self::validate_leader(h2)?
+            Self::validate_header_leader(h2)?
         } else {
             None
         };
@@ -194,7 +284,9 @@ impl Oplog {
                 Box::new([]),
             )
         } else if require_existing {
-            return Err(HypercoreError::EmptyStorage { store: Store::Oplog });
+            return Err(HypercoreError::EmptyStorage {
+                store: Store::Oplog,
+            });
         } else if key.is_some() || key_pair.is_some() || manifest.is_some() {
             Self::fresh(
                 *key,
@@ -212,19 +304,48 @@ impl Oplog {
 
         if existing.len() > OplogSlot::Entries as usize {
             let mut entries_buff = get_slices_checked(existing, OplogSlot::Entries as usize)?.1;
-            let mut entries = Vec::new();
-            let mut partials = Vec::new();
+            let current_header_bit = outcome.oplog.get_current_header_bit();
+            let mut decoded = Vec::new();
             while let Some(entry_outcome) = Self::validate_leader(entries_buff)? {
-                let (entry, rest) = Entry::decode(entry_outcome.state)?;
-                entries.push(entry);
-                entries_buff = rest;
-                partials.push(entry_outcome.partial_bit);
+                if entry_outcome.header_bit != current_header_bit {
+                    break;
+                }
+                let Ok((entry, _)) = Entry::decode(entry_outcome.state) else {
+                    break;
+                };
+                let byte_length = LEADER_SIZE
+                    .checked_add(entry_outcome.state.len())
+                    .and_then(|length| u64::try_from(length).ok())
+                    .ok_or_else(|| HypercoreError::CorruptStorage {
+                        store: Store::Oplog,
+                        context: Some("Recovered oplog entry length overflow".into()),
+                    })?;
+                decoded.push((entry, entry_outcome.partial_bit, byte_length));
+                entries_buff = entry_outcome.rest;
             }
 
-            while partials.last().copied() == Some(true) {
-                partials.pop();
-                entries.pop();
+            while decoded.last().is_some_and(|(_, partial, _)| *partial) {
+                decoded.pop();
             }
+
+            outcome.oplog.entries_length =
+                u64::try_from(decoded.len()).map_err(|_| HypercoreError::CorruptStorage {
+                    store: Store::Oplog,
+                    context: Some("Recovered oplog entry count overflow".into()),
+                })?;
+            outcome.oplog.entries_byte_length =
+                decoded.iter().try_fold(0u64, |total, (_, _, length)| {
+                    total
+                        .checked_add(*length)
+                        .ok_or_else(|| HypercoreError::CorruptStorage {
+                            store: Store::Oplog,
+                            context: Some("Recovered oplog byte length overflow".into()),
+                        })
+                })?;
+            let entries = decoded
+                .into_iter()
+                .map(|(entry, _, _)| entry)
+                .collect::<Vec<_>>();
             outcome.entries = Some(entries.into_boxed_slice());
         }
         Ok(Either::Right(outcome))
@@ -244,11 +365,12 @@ impl Oplog {
                         context: "External header length does not fit this platform".into(),
                     }
                 })?;
-                let end = start.checked_add(length).ok_or_else(|| {
-                    HypercoreError::InvalidOperation {
-                        context: "External header range overflow".into(),
-                    }
-                })?;
+                let end =
+                    start
+                        .checked_add(length)
+                        .ok_or_else(|| HypercoreError::InvalidOperation {
+                            context: "External header range overflow".into(),
+                        })?;
                 let encoded = external_headers.get(start..end).ok_or_else(|| {
                     HypercoreError::InvalidOperation {
                         context: format!(
@@ -370,15 +492,14 @@ impl Oplog {
             let mut combined = first_infos.into_vec();
             // Both insertions produce the same oplog truncate. Keep only the second one.
             combined.pop();
-            let (second_bits, second_infos, second_external_length) = Self::insert_header(
-                header,
-                0,
-                first_bits,
-                true,
-                first_external_length,
-            )?;
+            let (second_bits, second_infos, second_external_length) =
+                Self::insert_header(header, 0, first_bits, true, first_external_length)?;
             combined.extend(second_infos);
-            (second_bits, combined.into_boxed_slice(), second_external_length)
+            (
+                second_bits,
+                combined.into_boxed_slice(),
+                second_external_length,
+            )
         } else {
             Self::insert_header(
                 header,
@@ -480,22 +601,26 @@ impl Oplog {
         debug_assert!(rest.is_empty());
 
         let mut infos = Vec::with_capacity(3);
-        let (payload, next_external_header_length) = if LEADER_SIZE + header_bytes.len() > HEADER_SIZE {
-            let length = u64::try_from(header_bytes.len()).map_err(|_| HypercoreError::BadArgument {
-                context: "External oplog header is too large".into(),
-            })?;
-            let start = external_header_length;
-            let end = start.checked_add(length).ok_or_else(|| HypercoreError::BadArgument {
-                context: "External oplog header offset overflow".into(),
-            })?;
-            infos.push(StoreInfo::new_content(Store::Header, start, &header_bytes));
-            (
-                Header::encode_external_descriptor(ExternalHeader { start, length })?,
-                end,
-            )
-        } else {
-            (header_bytes, external_header_length)
-        };
+        let (payload, next_external_header_length) =
+            if LEADER_SIZE + header_bytes.len() > HEADER_SIZE {
+                let length =
+                    u64::try_from(header_bytes.len()).map_err(|_| HypercoreError::BadArgument {
+                        context: "External oplog header is too large".into(),
+                    })?;
+                let start = external_header_length;
+                let end = start
+                    .checked_add(length)
+                    .ok_or_else(|| HypercoreError::BadArgument {
+                        context: "External oplog header offset overflow".into(),
+                    })?;
+                infos.push(StoreInfo::new_content(Store::Header, start, &header_bytes));
+                (
+                    Header::encode_external_descriptor(ExternalHeader { start, length })?,
+                    end,
+                )
+            } else {
+                (header_bytes, external_header_length)
+            };
 
         let record_size = LEADER_SIZE + payload.len();
         if record_size > HEADER_SIZE {
@@ -503,16 +628,28 @@ impl Oplog {
                 context: "External oplog header descriptor exceeds header page".into(),
             });
         }
-        let size = if clear_traces { HEADER_SIZE } else { record_size };
+        let size = if clear_traces {
+            HEADER_SIZE
+        } else {
+            record_size
+        };
         let mut buffer = vec![0u8; size];
         encode_bytes_with_leader(&payload, false, header_bit, &mut buffer)?;
 
-        infos.push(StoreInfo::new_content(Store::Oplog, oplog_slot as u64, &buffer));
+        infos.push(StoreInfo::new_content(
+            Store::Oplog,
+            oplog_slot as u64,
+            &buffer,
+        ));
         infos.push(StoreInfo::new_truncate(
             Store::Oplog,
             OplogSlot::Entries as u64 + entries_byte_length,
         ));
-        Ok((new_header_bits, infos.into_boxed_slice(), next_external_header_length))
+        Ok((
+            new_header_bits,
+            infos.into_boxed_slice(),
+            next_external_header_length,
+        ))
     }
 
     /// Validates that leader at given index is valid, and returns header and partial bits and
@@ -527,30 +664,44 @@ impl Oplog {
         let len = usize::try_from(combined >> 2)
             .expect("Attempted converting to a 32 bit usize on below 32 bit system");
 
-        // NB: In the Javascript version IIUC zero length is caught only with a mismatch
-        // of checksums, which is silently interpreted to only mean "no value". That doesn't sound good:
-        // better to throw an error on mismatch and let the caller at least log the problem.
         if len == 0 || data_buff.len() < len {
+            return Ok(None);
+        }
+
+        // The checksum covers the encoded length/metadata word plus exactly the
+        // declared payload bytes. A torn or corrupted record must not be accepted
+        // as valid oplog state merely because its compact payload still decodes.
+        let mut hasher = crc32fast::Hasher::new();
+        // Hash the exact encoded bytes, rather than re-encoding `combined`, so
+        // validation stays correct if compact-encoding's fixed-width byte order
+        // differs from the host or changes independently of this module.
+        hasher.update(&buffer[CRC_SIZE..LEADER_SIZE]);
+        hasher.update(&data_buff[..len]);
+        if hasher.finalize() != stored_checksum {
             return Ok(None);
         }
 
         let header_bit = combined & 1 == 1;
         let partial_bit = combined & 2 == 2;
 
-        let to_hash = &buffer[CRC_SIZE..LEADER_SIZE + len];
-        let calculated_checksum = crc32fast::hash(to_hash);
-        if calculated_checksum != stored_checksum {
-            return Err(HypercoreError::InvalidChecksum {
-                context: format!(
-                    "Calculated signature [{calculated_checksum}] does not match oplog signature [{stored_checksum}]"
-                ),
-            });
-        };
         Ok(Some(ValidateLeaderOutcome {
             header_bit,
             partial_bit,
-            state: data_buff,
+            state: &data_buff[..len],
+            rest: &data_buff[len..],
         }))
+    }
+
+    fn validate_header_leader(
+        buffer: &[u8],
+    ) -> Result<Option<ValidateLeaderOutcome<'_>>, HypercoreError> {
+        let Some(outcome) = Self::validate_leader(buffer)? else {
+            return Ok(None);
+        };
+        if Header::decode_descriptor(outcome.state).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(outcome))
     }
 
     /// Gets the current header bit
@@ -654,4 +805,57 @@ fn encode_with_leader<'a>(
         data_buff,
     )?;
     Ok(rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leader_decode_clamps_state_to_declared_record() {
+        let first_payload = [1u8, 2, 3];
+        let second_payload = [4u8, 5];
+        let mut first = vec![0; LEADER_SIZE + first_payload.len()];
+        let mut second = vec![0; LEADER_SIZE + second_payload.len()];
+        assert!(
+            encode_bytes_with_leader(&first_payload, false, true, &mut first)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            encode_bytes_with_leader(&second_payload, false, true, &mut second)
+                .unwrap()
+                .is_empty()
+        );
+        let mut combined = first;
+        combined.extend_from_slice(&second);
+        let decoded = Oplog::validate_leader(&combined).unwrap().unwrap();
+        assert_eq!(decoded.state, first_payload);
+        assert_eq!(decoded.rest, second);
+    }
+
+    #[test]
+    fn leader_decode_rejects_invalid_crc() {
+        let payload = [1u8, 2, 3];
+        let mut encoded = vec![0; LEADER_SIZE + payload.len()];
+        assert!(
+            encode_bytes_with_leader(&payload, false, true, &mut encoded)
+                .unwrap()
+                .is_empty()
+        );
+        encoded[0] ^= 0xff;
+        assert!(Oplog::validate_leader(&encoded).unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_header_payload_is_treated_as_missing_slot() {
+        let payload = [0xff];
+        let mut encoded = vec![0; LEADER_SIZE + payload.len()];
+        assert!(
+            encode_bytes_with_leader(&payload, false, true, &mut encoded)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(Oplog::validate_header_leader(&encoded).unwrap().is_none());
+    }
 }

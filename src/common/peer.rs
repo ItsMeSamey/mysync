@@ -1,4 +1,4 @@
-//! Types needed for passing information with with peers.
+//! Types needed for passing information with peers.
 //! hypercore-protocol-rs uses these types and wraps them
 //! into wire messages.
 
@@ -21,7 +21,7 @@ impl ValuelessProof {
         let block = self.block.take().map(|block| DataBlock {
             index: block.index,
             nodes: block.nodes,
-            value: Some(block_value.expect("Data block needs to be given")),
+            value: block_value,
         });
         Proof {
             fork: self.fork,

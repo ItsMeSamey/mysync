@@ -8,8 +8,8 @@ use compact_encoding::{CompactEncoding, EncodingError};
 use super::protomux::Frame;
 
 use crate::messages::{
-    WireBitfield, WireCancel, WireData, WireExtension, WireNoData, WireRange,
-    WireRequest, WireSync, WireWant,
+    WireBitfield, WireCancel, WireData, WireExtension, WireNoData, WireRange, WireRequest,
+    WireSync, WireWant,
 };
 
 /// Hypercore 11's Protomux message indices, in protocol order.
@@ -115,37 +115,46 @@ impl WireMessage {
 
     /// Decode one Hypercore message payload by Protomux message id.
     pub fn decode(message_id: u64, payload: &[u8]) -> Result<Self, EncodingError> {
-        macro_rules! decode_exact {
+        macro_rules! decode_compat {
             ($ty:ty, $variant:ident) => {{
-                let (value, rest) = <$ty>::decode(payload)?;
-                if !rest.is_empty() {
-                    return Err(EncodingError::invalid_data("trailing bytes in Hypercore wire message"));
-                }
+                let (value, _) = <$ty>::decode(payload)?;
                 Ok(Self::$variant(value))
             }};
         }
         match message_id {
-            Self::SYNC => decode_exact!(WireSync, Sync),
-            Self::REQUEST => decode_exact!(WireRequest, Request),
-            Self::CANCEL => decode_exact!(WireCancel, Cancel),
-            Self::DATA => decode_exact!(WireData, Data),
-            Self::NO_DATA => decode_exact!(WireNoData, NoData),
-            Self::WANT => decode_exact!(WireWant, Want),
-            Self::UNWANT => decode_exact!(WireWant, Unwant),
-            Self::BITFIELD => decode_exact!(WireBitfield, Bitfield),
-            Self::RANGE => decode_exact!(WireRange, Range),
+            Self::SYNC => decode_compat!(WireSync, Sync),
+            Self::REQUEST => decode_compat!(WireRequest, Request),
+            Self::CANCEL => decode_compat!(WireCancel, Cancel),
+            Self::DATA => decode_compat!(WireData, Data),
+            Self::NO_DATA => decode_compat!(WireNoData, NoData),
+            Self::WANT => decode_compat!(WireWant, Want),
+            Self::UNWANT => decode_compat!(WireWant, Unwant),
+            Self::BITFIELD => decode_compat!(WireBitfield, Bitfield),
+            Self::RANGE => decode_compat!(WireRange, Range),
             Self::EXTENSION => {
                 // Extension's message is c.raw, so its decoder intentionally consumes the remainder.
                 let (value, _) = WireExtension::decode(payload)?;
                 Ok(Self::Extension(value))
             }
-            _ => Err(EncodingError::invalid_data("unknown Hypercore wire message id")),
+            _ => Err(EncodingError::invalid_data(
+                "unknown Hypercore wire message id",
+            )),
         }
     }
 
     /// Decode a normal Protomux frame into a Hypercore message.
     pub fn decode_frame(frame: &Frame) -> Result<Option<(u64, Self)>, EncodingError> {
-        let Frame::Message { channel_id, message_id, payload } = frame else { return Ok(None) };
+        let Frame::Message {
+            channel_id,
+            message_id,
+            payload,
+        } = frame
+        else {
+            return Ok(None);
+        };
+        if *message_id > Self::EXTENSION {
+            return Ok(None);
+        }
         Ok(Some((*channel_id, Self::decode(*message_id, payload)?)))
     }
 }
@@ -158,7 +167,10 @@ mod tests {
         let mut payload = vec![0; message.encoded_payload_size().unwrap()];
         let rest = message.encode_payload(&mut payload).unwrap();
         assert!(rest.is_empty());
-        assert_eq!(WireMessage::decode(message.message_id(), &payload).unwrap(), message);
+        assert_eq!(
+            WireMessage::decode(message.message_id(), &payload).unwrap(),
+            message
+        );
     }
 
     #[test]
@@ -174,11 +186,29 @@ mod tests {
             allow_push: false,
         }));
         roundtrip(WireMessage::Cancel(WireCancel { request: 91 }));
-        roundtrip(WireMessage::Want(WireWant { start: 4, length: 8, any: true }));
-        roundtrip(WireMessage::Unwant(WireWant { start: 4, length: 8, any: false }));
-        roundtrip(WireMessage::Range(WireRange { drop: false, start: 12, length: 1 }));
-        roundtrip(WireMessage::NoData(WireNoData { request: 7, reason: 2 }));
-        roundtrip(WireMessage::Extension(WireExtension { name: "x".into(), message: vec![1,2,3] }));
+        roundtrip(WireMessage::Want(WireWant {
+            start: 4,
+            length: 8,
+            any: true,
+        }));
+        roundtrip(WireMessage::Unwant(WireWant {
+            start: 4,
+            length: 8,
+            any: false,
+        }));
+        roundtrip(WireMessage::Range(WireRange {
+            drop: false,
+            start: 12,
+            length: 1,
+        }));
+        roundtrip(WireMessage::NoData(WireNoData {
+            request: 7,
+            reason: 2,
+        }));
+        roundtrip(WireMessage::Extension(WireExtension {
+            name: "x".into(),
+            message: vec![1, 2, 3],
+        }));
     }
 
     #[test]
@@ -201,4 +231,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn framed_decoders_ignore_trailing_payload_like_javascript() {
+        let sync = WireMessage::Sync(WireSync {
+            fork: 0,
+            length: 1,
+            remote_length: 0,
+            can_upgrade: false,
+            uploading: true,
+            downloading: true,
+            has_manifest: false,
+            allow_push: false,
+        });
+        let mut payload = vec![0; sync.encoded_payload_size().unwrap()];
+        assert!(sync.encode_payload(&mut payload).unwrap().is_empty());
+        payload.push(0xff);
+        assert_eq!(
+            WireMessage::decode(WireMessage::SYNC, &payload).unwrap(),
+            sync
+        );
+    }
+
+    #[test]
+    fn decode_frame_ignores_unknown_message_ids_like_protomux_js() {
+        let frame = Frame::Message {
+            channel_id: 1,
+            message_id: 10,
+            payload: vec![0xff],
+        };
+        assert!(WireMessage::decode_frame(&frame).unwrap().is_none());
+    }
+
+    #[test]
+    fn extension_name_uses_javascript_lossy_utf8_decode() {
+        let decoded = WireMessage::decode(WireMessage::EXTENSION, &[1, 0xff, 1, 2]).unwrap();
+        let WireMessage::Extension(extension) = decoded else {
+            panic!()
+        };
+        assert_eq!(extension.name, "�");
+        assert_eq!(extension.message, vec![1, 2]);
+    }
 }

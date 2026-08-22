@@ -1,7 +1,13 @@
-use blake2::{Blake2bMac, Blake2bVar, digest::{KeyInit, Mac, Update, VariableOutput, consts::U32}};
-use salsa20::{XSalsa20, cipher::{KeyIvInit, StreamCipher}};
+use blake2::{
+    Blake2bMac, Blake2bVar,
+    digest::{KeyInit, Mac, Update, VariableOutput, consts::U32},
+};
+use salsa20::{
+    XSalsa20,
+    cipher::{KeyIvInit, StreamCipher},
+};
 
-use crate::HypercoreError;
+use crate::{CompatibilityProfile, HypercoreError};
 
 /// `crypto.namespace('hypercore', 6)[5]`.
 const DEFAULT_ENCRYPTION_NAMESPACE: [u8; 32] = [
@@ -22,6 +28,8 @@ pub(crate) struct DefaultEncryption {
     blinding_key: [u8; 32],
     compat: bool,
     direct_block_key: bool,
+    profile: CompatibilityProfile,
+    reload_broken: bool,
 }
 
 impl DefaultEncryption {
@@ -32,19 +40,18 @@ impl DefaultEncryption {
         hypercore_key: &[u8; 32],
         direct_block_key: bool,
         compat: bool,
+        profile: CompatibilityProfile,
     ) -> Self {
-        let (block_key, blinding_key) = Self::derive_keys(
-            &encryption_key,
-            hypercore_key,
-            direct_block_key,
-            compat,
-        );
+        let (block_key, blinding_key) =
+            Self::derive_keys(&encryption_key, hypercore_key, direct_block_key, compat);
         Self {
             original_key: encryption_key,
             block_key,
             blinding_key,
             compat,
             direct_block_key,
+            profile,
+            reload_broken: false,
         }
     }
 
@@ -56,6 +63,15 @@ impl DefaultEncryption {
         if self.compat == compat {
             return;
         }
+        if self.profile == CompatibilityProfile::Js11_35_1Strict {
+            // Hypercore 11.35.2 `_reload()` destructures `{ block, blinding }`
+            // but assigns `keys.blockKey`/`keys.blindingKey`. Those properties
+            // are undefined, so the provider becomes unusable on the next
+            // crypt operation. Preserve that observable bug in strict mode.
+            self.compat = compat;
+            self.reload_broken = true;
+            return;
+        }
         let (block_key, blinding_key) = Self::derive_keys(
             &self.original_key,
             hypercore_key,
@@ -65,6 +81,7 @@ impl DefaultEncryption {
         self.block_key = block_key;
         self.blinding_key = blinding_key;
         self.compat = compat;
+        self.reload_broken = false;
     }
 
     pub(crate) fn block_encryption_key(
@@ -97,6 +114,16 @@ impl DefaultEncryption {
         block: &mut [u8],
         fork: u64,
     ) -> Result<(), HypercoreError> {
+        if self.reload_broken {
+            return Err(HypercoreError::InvalidOperation {
+                context: "DefaultEncryption reload produced invalid JS 11.35.2 keys".into(),
+            });
+        }
+        if index > crate::encoding::JS_MAX_SAFE_UINT || fork > crate::encoding::JS_MAX_SAFE_UINT {
+            return Err(HypercoreError::BadArgument {
+                context: "Encrypted block index and fork must fit JavaScript uint64".into(),
+            });
+        }
         if block.len() < Self::PADDING {
             return Err(HypercoreError::BadArgument {
                 context: "Encrypted Hypercore block is missing its 8-byte padding".into(),
@@ -115,6 +142,16 @@ impl DefaultEncryption {
     }
 
     pub(crate) fn decrypt(&self, index: u64, block: &mut [u8]) -> Result<(), HypercoreError> {
+        if self.reload_broken {
+            return Err(HypercoreError::InvalidOperation {
+                context: "DefaultEncryption reload produced invalid JS 11.35.2 keys".into(),
+            });
+        }
+        if index > crate::encoding::JS_MAX_SAFE_UINT {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Encrypted block index must fit JavaScript uint64".into(),
+            });
+        }
         if block.len() < Self::PADDING {
             return Err(HypercoreError::InvalidOperation {
                 context: "Encrypted Hypercore block is shorter than its 8-byte padding".into(),
@@ -140,7 +177,9 @@ fn hash_batch(parts: &[&[u8]]) -> [u8; 32] {
         hasher.update(part);
     }
     let mut out = [0u8; 32];
-    hasher.finalize_variable(&mut out).expect("output size fixed at construction");
+    hasher
+        .finalize_variable(&mut out)
+        .expect("output size fixed at construction");
     out
 }
 
@@ -163,7 +202,13 @@ mod tests {
     fn current_hypercore_encryption_vector() {
         let encryption_key: [u8; 32] = core::array::from_fn(|i| i as u8);
         let hypercore_key: [u8; 32] = core::array::from_fn(|i| (i + 32) as u8);
-        let encryption = DefaultEncryption::new(encryption_key, &hypercore_key, false, false);
+        let encryption = DefaultEncryption::new(
+            encryption_key,
+            &hypercore_key,
+            false,
+            false,
+            CompatibilityProfile::Corrected,
+        );
         assert_eq!(
             DefaultEncryption::block_encryption_key(&hypercore_key, &encryption_key),
             hex32("507214c5ad587cf12d6d9037ec6b6963c7646fe0eb7d563280cc5b13dcd33eea")
@@ -172,9 +217,28 @@ mod tests {
         let mut block = vec![0; DefaultEncryption::PADDING];
         block.extend_from_slice(b"hello hypercore");
         encryption.encrypt(7, &mut block, 3).unwrap();
-        assert_eq!(to_hex(&block), "5b1bc9cf4d0be3ebb214cc25f45067b954f3b7b0792065");
+        assert_eq!(
+            to_hex(&block),
+            "5b1bc9cf4d0be3ebb214cc25f45067b954f3b7b0792065"
+        );
         encryption.decrypt(7, &mut block).unwrap();
         assert_eq!(&block[DefaultEncryption::PADDING..], b"hello hypercore");
+    }
+
+    #[test]
+    fn rejects_uint64_values_javascript_cannot_encode() {
+        let encryption = DefaultEncryption::new(
+            [1; 32],
+            &[2; 32],
+            false,
+            false,
+            CompatibilityProfile::Corrected,
+        );
+        let mut block = vec![0u8; DefaultEncryption::PADDING + 1];
+        let unsafe_uint = crate::encoding::JS_MAX_SAFE_UINT + 1;
+        assert!(encryption.encrypt(unsafe_uint, &mut block, 0).is_err());
+        assert!(encryption.encrypt(0, &mut block, unsafe_uint).is_err());
+        assert!(encryption.decrypt(unsafe_uint, &mut block).is_err());
     }
 
     fn hex32(s: &str) -> [u8; 32] {

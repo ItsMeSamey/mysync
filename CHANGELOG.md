@@ -16,7 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   diff streams, peek, `get_by_seq`, headers, identity/lifecycle accessors, and
   key/version watchers.
 - Peeroxide/Hyperswarm replication through the local `peeroxide` stack.
+- The JS-compatible Hyperbee wire extension, including sparse point and range
+  hints plus cache-block responses.
 - Native Hypercore 11 Corestore storage support alongside legacy disk stores.
+- Bidirectional Node/Rust live-wire compatibility fixtures covering sparse
+  queries, historical views, binary edge cases, live updates, and reconnects.
 
 ### Changed
 
@@ -27,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Use the local Hypercore 11-compatible `../hypercore` implementation and
   current JS Hyperbee 2.27.3 / Hypercore 11.35.2 interoperability fixtures.
 - Hyperbee versions now match JS semantics and are never lower than 1.
+- Atomic batches now publish the same canonical block graph as JS Hyperbee and
+  serialize concurrent writers without losing either batch.
 
 ### Removed
 

@@ -68,11 +68,17 @@ Hypercore stores remain readable.
 - [x] `getBySeq`, header, identity, and lifecycle APIs
 - [x] key and version watchers
 - [x] Hypercore 11 replication over Peeroxide/Hyperswarm
+- [x] Hyperbee `cache`, `get`, and range-iterator extension protocol
+- [x] bidirectional sparse replication against JS Hyperbee 2.27.3
+
+Compatibility is continuously checked with byte-for-byte disk fixtures and
+live Rust-to-Node and Node-to-Rust wire tests. The wire suite covers sparse
+point/range reads, binary and empty data, deletes/replacements, historical
+checkouts, reverse and exclusive ranges, live appends, and reconnects.
 
 ## Future work
 
 - [x] Build FFI wrappers
-- [ ] improved wire format
 - [ ] configurable tree parameters
 
 ## Development

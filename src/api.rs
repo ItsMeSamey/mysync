@@ -1,14 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use async_stream::try_stream;
 use futures_lite::{Stream, StreamExt};
-use hypercore::replication::{ReadOptions, SessionOptions, SharedAtom, SharedCore, UpdateOptions};
+use hypercore::replication::{ReadOptions, SessionOptions, SharedCore, UpdateOptions};
 use peeroxide::SwarmConnection;
 use prost::Message;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::messages::Header;
+use crate::messages::{Header, Node as NodeSchema, YoloIndex};
 use crate::traverse::{KeyDataStream, TraverseConfig};
 use crate::{Hyperbee, HyperbeeError, HyperbeeHeader, KeyValueData, Tree};
 
@@ -62,19 +66,28 @@ pub struct WatchEvent {
     pub previous: Hyperbee,
 }
 
-/// Atomic write batch backed by a Hypercore storage atom.
+/// Atomic write batch published with JavaScript-compatible block layout.
 #[derive(Debug)]
 pub struct Batch {
+    parent: Hyperbee,
+    operation_lock: Mutex<()>,
+    state: Mutex<Option<BatchState>>,
+    write_lock: Arc<Mutex<()>>,
+    write_guard: Mutex<Option<OwnedMutexGuard<()>>>,
+    closed: AtomicBool,
+}
+
+#[derive(Debug)]
+struct BatchState {
     bee: Hyperbee,
     core: SharedCore,
-    atom: SharedAtom,
-    closed: AtomicBool,
+    start: u64,
 }
 
 impl Batch {
     pub async fn get(&self, key: &[u8]) -> Result<Option<KeyValueData>, HyperbeeError> {
-        self.ensure_open()?;
-        self.bee.get_entry(key).await
+        let _operation = self.operation_lock.lock().await;
+        self.read_bee().await?.get_entry(key).await
     }
 
     pub async fn put(
@@ -82,34 +95,40 @@ impl Batch {
         key: &[u8],
         value: Option<&[u8]>,
     ) -> Result<(Option<u64>, u64), HyperbeeError> {
-        self.ensure_open()?;
-        self.bee.put(key, value).await
+        let _operation = self.operation_lock.lock().await;
+        self.active_bee()
+            .await?
+            .tree
+            .read()
+            .await
+            .put(key, value)
+            .await
     }
 
     pub async fn del(&self, key: &[u8]) -> Result<Option<u64>, HyperbeeError> {
-        self.ensure_open()?;
-        self.bee.del(key).await
+        let _operation = self.operation_lock.lock().await;
+        self.active_bee().await?.tree.read().await.del(key).await
     }
 
     pub async fn get_by_seq(&self, seq: u64) -> Result<Option<KeyValueData>, HyperbeeError> {
-        self.ensure_open()?;
-        self.bee.get_by_seq(seq).await
+        let _operation = self.operation_lock.lock().await;
+        self.read_bee().await?.get_by_seq(seq).await
     }
 
     pub async fn peek(
         &self,
         config: TraverseConfig,
     ) -> Result<Option<KeyValueData>, HyperbeeError> {
-        self.ensure_open()?;
-        self.bee.peek(config).await
+        let _operation = self.operation_lock.lock().await;
+        self.read_bee().await?.peek(config).await
     }
 
     pub async fn create_read_stream(
         &self,
         config: TraverseConfig,
     ) -> Result<KeyDataStream, HyperbeeError> {
-        self.ensure_open()?;
-        self.bee.traverse(config).await
+        let _operation = self.operation_lock.lock().await;
+        self.read_bee().await?.traverse(config).await
     }
 
     pub async fn put_compare_and_swap(
@@ -118,8 +137,14 @@ impl Batch {
         value: Option<&[u8]>,
         cas: impl FnOnce(Option<&KeyValueData>, &KeyValueData) -> bool,
     ) -> Result<(Option<u64>, Option<u64>), HyperbeeError> {
-        self.ensure_open()?;
-        self.bee.put_compare_and_swap(key, value, cas).await
+        let _operation = self.operation_lock.lock().await;
+        self.active_bee()
+            .await?
+            .tree
+            .read()
+            .await
+            .put_compare_and_swap(key, value, cas)
+            .await
     }
 
     pub async fn del_compare_and_swap(
@@ -127,19 +152,40 @@ impl Batch {
         key: &[u8],
         cas: impl FnOnce(&KeyValueData) -> bool,
     ) -> Result<Option<(bool, u64)>, HyperbeeError> {
-        self.ensure_open()?;
-        self.bee.del_compare_and_swap(key, cas).await
+        let _operation = self.operation_lock.lock().await;
+        self.active_bee()
+            .await?
+            .tree
+            .read()
+            .await
+            .del_compare_and_swap(key, cas)
+            .await
     }
 
     pub async fn flush(&self) -> Result<(), HyperbeeError> {
+        let _operation = self.operation_lock.lock().await;
         self.ensure_open()?;
-        self.atom.flush().await?;
+        let mut state = self.state.lock().await;
+        if let Some(active) = state.as_ref() {
+            let blocks = canonical_batch_blocks(active).await?;
+            if !blocks.is_empty() {
+                self.parent.core().await.append_batch(blocks).await?;
+            }
+            active.core.close().await?;
+        }
+        state.take();
+        drop(state);
+        self.write_guard.lock().await.take();
         Ok(())
     }
 
     pub async fn close(&self) -> Result<(), HyperbeeError> {
+        let _operation = self.operation_lock.lock().await;
         if !self.closed.swap(true, Ordering::AcqRel) {
-            self.core.close().await?;
+            if let Some(active) = self.state.lock().await.take() {
+                active.core.close().await?;
+            }
+            self.write_guard.lock().await.take();
         }
         Ok(())
     }
@@ -150,6 +196,44 @@ impl Batch {
         } else {
             Ok(())
         }
+    }
+
+    async fn read_bee(&self) -> Result<Hyperbee, HyperbeeError> {
+        self.ensure_open()?;
+        Ok(self
+            .state
+            .lock()
+            .await
+            .as_ref()
+            .map_or_else(|| self.parent.clone(), |state| state.bee.clone()))
+    }
+
+    async fn active_bee(&self) -> Result<Hyperbee, HyperbeeError> {
+        self.ensure_open()?;
+        let mut guard = self.write_guard.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.write_lock.clone().lock_owned().await);
+            self.ensure_open()?;
+        }
+        let mut state = self.state.lock().await;
+        if state.is_none() {
+            let parent_core = self.parent.core().await;
+            let start = parent_core.info().await?.length;
+            let core = parent_core
+                .session(SessionOptions {
+                    atomic: true,
+                    ..SessionOptions::default()
+                })
+                .await?;
+            let mut tree = Tree::from_hypercore(core.clone())?;
+            tree.write_lock = self.write_lock.clone();
+            *state = Some(BatchState {
+                bee: Hyperbee::from_tree(tree)?,
+                core,
+                start,
+            });
+        }
+        Ok(state.as_ref().expect("batch state initialized").bee.clone())
     }
 }
 
@@ -293,6 +377,7 @@ impl Hyperbee {
         }
         Self::from_tree(Tree {
             blocks: tree.blocks.clone(),
+            write_lock: tree.write_lock.clone(),
             checkout: Some(version),
         })
     }
@@ -334,20 +419,13 @@ impl Hyperbee {
         if !self.writable().await {
             return Err(HyperbeeError::ReadOnly);
         }
-        let atom = SharedAtom::new();
-        let core = self
-            .core()
-            .await
-            .session(SessionOptions {
-                atom: Some(atom.clone()),
-                ..SessionOptions::default()
-            })
-            .await?;
-        let bee = Self::from_hypercore(core.clone())?;
+        let write_lock = self.tree.read().await.write_lock.clone();
         Ok(Batch {
-            bee,
-            core,
-            atom,
+            parent: self.clone(),
+            operation_lock: Mutex::new(()),
+            state: Mutex::new(None),
+            write_lock,
+            write_guard: Mutex::new(None),
             closed: AtomicBool::new(false),
         })
     }
@@ -511,7 +589,7 @@ impl Hyperbee {
         &self,
         mut connection: SwarmConnection,
     ) -> Result<ReplicationTask, HyperbeeError> {
-        self.register_extension().await?;
+        let _extension = self.register_extension().await?;
         let core = self.core().await;
         let handshake_hash = *connection.peer.stream.handshake_hash();
         let (channel, open) = core
@@ -524,29 +602,38 @@ impl Hyperbee {
                 .write(&open)
                 .await
                 .map_err(|e| HyperbeeError::PeeroxideReplication(e.to_string()))?;
-            loop {
-                for packet in channel.drain()? {
-                    connection
-                        .peer
-                        .stream
-                        .write(&packet)
-                        .await
-                        .map_err(|e| HyperbeeError::PeeroxideReplication(e.to_string()))?;
-                }
-                match tokio::time::timeout(Duration::from_millis(20), connection.peer.stream.read())
+            let result = async {
+                loop {
+                    for packet in channel.drain()? {
+                        connection
+                            .peer
+                            .stream
+                            .write(&packet)
+                            .await
+                            .map_err(|e| HyperbeeError::PeeroxideReplication(e.to_string()))?;
+                    }
+                    match tokio::time::timeout(
+                        Duration::from_millis(20),
+                        connection.peer.stream.read(),
+                    )
                     .await
-                {
-                    Ok(Ok(Some(packet))) => {
-                        channel.receive(&packet).await?;
+                    {
+                        Ok(Ok(Some(packet))) => {
+                            channel.receive(&packet).await?;
+                        }
+                        Ok(Ok(None)) => break Ok(()),
+                        Ok(Err(error)) => {
+                            break Err(HyperbeeError::PeeroxideReplication(error.to_string()))
+                        }
+                        Err(_) => {}
                     }
-                    Ok(Ok(None)) => break,
-                    Ok(Err(error)) => {
-                        return Err(HyperbeeError::PeeroxideReplication(error.to_string()))
-                    }
-                    Err(_) => {}
                 }
             }
-            Ok(())
+            .await;
+            if let Ok(close) = channel.close().await {
+                let _ = connection.peer.stream.write(&close).await;
+            }
+            result
         }))
     }
 }
@@ -560,6 +647,117 @@ async fn collect_entries(
         entries.insert(entry.key.clone(), entry);
     }
     Ok(entries)
+}
+
+async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, HyperbeeError> {
+    let end = active.core.info().await?.length;
+    if end <= active.start {
+        return Ok(Vec::new());
+    }
+
+    let mut raw = BTreeMap::new();
+    let mut nodes = BTreeMap::new();
+    for seq in active.start..end {
+        let block = active
+            .core
+            .get(seq)
+            .await?
+            .ok_or(HyperbeeError::NoBlockAtSeqError(seq))?;
+        if seq > 0 {
+            nodes.insert(seq, NodeSchema::decode(block.as_slice())?);
+        }
+        raw.insert(seq, block);
+    }
+
+    let final_seq = end - 1;
+    let mut reachable = BTreeMap::<u64, BTreeSet<usize>>::new();
+    let mut stack = vec![(final_seq, 0_usize)];
+    while let Some((seq, offset)) = stack.pop() {
+        if !reachable.entry(seq).or_default().insert(offset) {
+            continue;
+        }
+        let Some(node) = nodes.get(&seq) else {
+            continue;
+        };
+        let index = YoloIndex::decode(node.index.as_slice())?;
+        let Some(level) = index.levels.get(offset) else {
+            return Err(HyperbeeError::InvalidArgument(format!(
+                "batch node {seq}:{offset} is out of bounds"
+            )));
+        };
+        for child in level.children.chunks_exact(2) {
+            stack.push((
+                child[0],
+                usize::try_from(child[1]).map_err(|error| {
+                    HyperbeeError::InvalidArgument(format!("batch child offset overflow: {error}"))
+                })?,
+            ));
+        }
+    }
+
+    let mut orders = BTreeMap::<u64, Vec<usize>>::new();
+    let mut offsets = BTreeMap::<(u64, u64), u64>::new();
+    for (&seq, node) in &nodes {
+        let index = YoloIndex::decode(node.index.as_slice())?;
+        let order = if seq == final_seq {
+            (0..index.levels.len()).collect::<Vec<_>>()
+        } else {
+            let owned = reachable.get(&seq).cloned().unwrap_or_default();
+            let mut pending = (0..index.levels.len())
+                .map(|offset| owned.contains(&offset).then_some(offset))
+                .collect::<Vec<_>>();
+            if !pending.is_empty() {
+                pending[0] = None;
+            }
+            let mut compacted = Vec::new();
+            let mut cursor = 0;
+            while cursor < pending.len() {
+                if let Some(offset) = pending[cursor] {
+                    compacted.push(offset);
+                    cursor += 1;
+                } else if cursor + 1 == pending.len() {
+                    pending.pop();
+                } else {
+                    pending[cursor] = pending.pop().expect("non-empty pending index");
+                }
+            }
+            compacted
+        };
+        for (new_offset, old_offset) in order.iter().copied().enumerate() {
+            offsets.insert((seq, old_offset as u64), new_offset as u64);
+        }
+        orders.insert(seq, order);
+    }
+
+    let mut result = Vec::with_capacity((end - active.start) as usize);
+    for seq in active.start..end {
+        if seq == 0 {
+            result.push(raw.remove(&seq).expect("header block loaded"));
+            continue;
+        }
+        let node = nodes.remove(&seq).expect("node block decoded");
+        let index = YoloIndex::decode(node.index.as_slice())?;
+        let mut levels = Vec::new();
+        for old_offset in orders.remove(&seq).unwrap_or_default() {
+            let mut level = index.levels[old_offset].clone();
+            for child in level.children.chunks_exact_mut(2) {
+                if let Some(new_offset) = offsets.get(&(child[0], child[1])) {
+                    child[1] = *new_offset;
+                }
+            }
+            levels.push(level);
+        }
+        let index = YoloIndex { levels }.encode_to_vec();
+        result.push(
+            NodeSchema {
+                index,
+                key: node.key,
+                value: node.value,
+            }
+            .encode_to_vec(),
+        );
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -578,9 +776,9 @@ mod tests {
         assert_eq!(bee.version().await, 3);
         assert_eq!(batch.get(b"a").await?.unwrap().value, Some(b"one".to_vec()));
 
-        let old = bee.checkout(2).await?;
+        let old = bee.checkout(3).await?;
         assert!(old.get(b"a").await?.is_some());
-        assert!(old.get(b"b").await?.is_none());
+        assert!(old.get(b"b").await?.is_some());
         assert!(matches!(
             old.put(b"x", None).await,
             Err(HyperbeeError::ReadOnly)
@@ -754,12 +952,34 @@ mod tests {
 
         let first = bee.batch().await?;
         let second = bee.batch().await?;
-        first.put(b"a", Some(b"one")).await?;
-        second.put(b"b", Some(b"two")).await?;
-        first.flush().await?;
-        second.flush().await?;
+        let (first_result, second_result) = tokio::join!(
+            async move {
+                first.put(b"a", Some(b"one")).await?;
+                first.flush().await
+            },
+            async move {
+                second.put(b"b", Some(b"two")).await?;
+                second.flush().await
+            }
+        );
+        first_result?;
+        second_result?;
         assert_eq!(bee.get(b"a").await?.unwrap().1, Some(b"one".to_vec()));
         assert_eq!(bee.get(b"b").await?.unwrap().1, Some(b"two".to_vec()));
+
+        let batch = bee.batch().await?;
+        let (third, fourth, fifth) = tokio::join!(
+            batch.put(b"c", Some(b"three")),
+            batch.put(b"d", Some(b"four")),
+            batch.put(b"e", Some(b"five")),
+        );
+        third?;
+        fourth?;
+        fifth?;
+        batch.flush().await?;
+        assert_eq!(bee.get(b"c").await?.unwrap().1, Some(b"three".to_vec()));
+        assert_eq!(bee.get(b"d").await?.unwrap().1, Some(b"four".to_vec()));
+        assert_eq!(bee.get(b"e").await?.unwrap().1, Some(b"five".to_vec()));
         Ok(())
     }
 }

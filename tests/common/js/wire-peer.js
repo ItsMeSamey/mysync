@@ -24,6 +24,18 @@ if (mode === 'writer') {
   await batch.flush()
   await bee.del(Buffer.from('key-010'))
   await bee.put(Buffer.from('key-050'), Buffer.from('replacement'))
+  const onmessage = bee.extension.onmessage.bind(bee.extension)
+  let appendedLive = false
+  bee.extension.onmessage = (message, from) => {
+    process.stdout.write('extension-request\n')
+    onmessage(message, from)
+    if (!appendedLive) {
+      appendedLive = true
+      bee.put(Buffer.from('live-key'), Buffer.from('live-value')).then(() => {
+        process.stdout.write('live-appended\n')
+      }).catch(fail)
+    }
+  }
 }
 
 const server = net.createServer(socket => {
@@ -36,15 +48,27 @@ const server = net.createServer(socket => {
       bee.get(Buffer.from('key-000')),
       bee.get(Buffer.from('key-010')),
       bee.get(Buffer.from('key-050')),
+      bee.get(Buffer.from([0])),
       bee.get(Buffer.from([0, 255])),
-      collect(bee.createReadStream({ gte: Buffer.from('key-090'), limit: 3 }))
-    ])).then(([first, deleted, replaced, binary, range]) => {
+      bee.get(Buffer.from([255])),
+      collect(bee.createReadStream({ gte: Buffer.from('key-090'), limit: 3 })),
+      collect(bee.createReadStream({ gt: Buffer.from('key-020'), lt: Buffer.from('key-024') })),
+      collect(bee.createReadStream({ lte: Buffer.from('key-005'), reverse: true, limit: 3 })),
+      bee.checkout(bee.version - 2).get(Buffer.from('key-010')),
+      bee.checkout(bee.version - 2).get(Buffer.from('key-050'))
+    ])).then(([first, deleted, replaced, empty, binary, high, range, exclusive, reverse, oldDeleted, oldReplaced]) => {
       process.stdout.write(JSON.stringify({
         first: first?.value.toString(),
         deleted,
         replaced: replaced?.value.toString(),
+        empty: empty?.value.toString('hex'),
         binary: binary?.value.toString('hex'),
-        range: range.map(entry => entry.key.toString())
+        high: high?.value.toString('hex'),
+        range: range.map(entry => entry.key.toString()),
+        exclusive: exclusive.map(entry => entry.key.toString()),
+        reverse: reverse.map(entry => entry.key.toString()),
+        oldDeleted: oldDeleted?.value.toString(),
+        oldReplaced: oldReplaced?.value.toString()
       }) + '\n')
       socket.end()
     }).catch(fail)

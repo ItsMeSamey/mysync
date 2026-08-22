@@ -40,6 +40,8 @@ impl Hyperbee {
         &self,
         metadata: Option<Metadata>,
     ) -> Result<AppendOutcome, HyperbeeError> {
+        let write_lock = self.tree.read().await.write_lock.clone();
+        let _guard = write_lock.lock().await;
         self.tree.read().await.create_header(metadata).await
     }
 
@@ -59,6 +61,7 @@ impl Hyperbee {
     /// # Errors
     /// When `Hyperbee.get_root` fails
     pub async fn get(&self, key: &[u8]) -> Result<Option<(u64, Option<Vec<u8>>)>, HyperbeeError> {
+        self.request_extension_get(key).await?;
         self.tree.read().await.get(key).await
     }
 
@@ -71,6 +74,8 @@ impl Hyperbee {
         key: &[u8],
         value: Option<&[u8]>,
     ) -> Result<(Option<u64>, u64), HyperbeeError> {
+        let write_lock = self.tree.read().await.write_lock.clone();
+        let _guard = write_lock.lock().await;
         self.tree.read().await.put(key, value).await
     }
 
@@ -84,6 +89,8 @@ impl Hyperbee {
         value: Option<&[u8]>,
         cas: impl FnOnce(Option<&KeyValueData>, &KeyValueData) -> bool,
     ) -> Result<(Option<u64>, Option<u64>), HyperbeeError> {
+        let write_lock = self.tree.read().await.write_lock.clone();
+        let _guard = write_lock.lock().await;
         self.tree
             .read()
             .await
@@ -94,6 +101,8 @@ impl Hyperbee {
     /// Delete the given key from the tree.
     /// Returns the `seq` from the key if it was deleted.
     pub async fn del(&self, key: &[u8]) -> Result<Option<u64>, HyperbeeError> {
+        let write_lock = self.tree.read().await.write_lock.clone();
+        let _guard = write_lock.lock().await;
         self.tree.read().await.del(key).await
     }
 
@@ -107,6 +116,8 @@ impl Hyperbee {
         key: &[u8],
         cas: impl FnOnce(&KeyValueData) -> bool,
     ) -> Result<Option<(bool, u64)>, HyperbeeError> {
+        let write_lock = self.tree.read().await.write_lock.clone();
+        let _guard = write_lock.lock().await;
         self.tree.read().await.del_compare_and_swap(key, cas).await
     }
 
@@ -117,6 +128,7 @@ impl Hyperbee {
 
     /// Traverse the tree based on the given [`TraverseConfig`]
     pub async fn traverse(&self, conf: TraverseConfig) -> Result<KeyDataStream, HyperbeeError> {
+        self.request_extension_iterator(&conf).await?;
         self.tree.read().await.traverse(conf).await
     }
 

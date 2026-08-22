@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use compact_encoding::CompactEncoding;
 use futures_lite::StreamExt;
 use hypercore::replication::{
     DownloadOptions, Extension as CoreExtension, ExtensionHandler, PeerId, SessionHook,
@@ -17,27 +18,126 @@ const FLUSH_BATCH: usize = 128;
 const MAX_ACTIVE_BATCH: usize = 2048 + FLUSH_BATCH;
 
 impl Hyperbee {
-    pub(crate) async fn register_extension(&self) -> Result<(), HyperbeeError> {
-        let tree = Arc::downgrade(&self.tree);
+    pub(crate) async fn register_extension(&self) -> Result<CoreExtension, HyperbeeError> {
+        let tree = self.tree.read().await;
+        let blocks = Arc::downgrade(&tree.blocks);
+        let write_lock = tree.write_lock.clone();
+        drop(tree);
         let extension = Arc::new(OnceLock::<CoreExtension>::new());
         let outgoing = extension.clone();
         let core = self.tree.read().await.blocks.read().await.core();
         let registered = core.register_extension(
             "hyperbee",
             Some(ExtensionHandler::new(move |message, peer| {
-                let tree = tree.clone();
+                let blocks = blocks.clone();
+                let write_lock = write_lock.clone();
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
-                    let Some(tree) = tree.upgrade() else { return };
+                    let Some(blocks) = blocks.upgrade() else {
+                        return;
+                    };
                     let Some(outgoing) = outgoing.get().cloned() else {
                         return;
                     };
+                    let tree = Arc::new(RwLock::new(Tree {
+                        blocks,
+                        write_lock,
+                        checkout: None,
+                    }));
                     handle_message(tree, outgoing, peer, message).await;
                 });
             })),
         )?;
-        let _ = extension.set(registered);
+        let _ = extension.set(registered.clone());
+        Ok(registered)
+    }
+
+    pub(crate) async fn request_extension_get(&self, key: &[u8]) -> Result<(), HyperbeeError> {
+        let version = self.version().await;
+        if version <= 1 {
+            return Ok(());
+        }
+        let core = self.tree.read().await.blocks.read().await.core();
+        if core.has(version - 1).await? {
+            return Ok(());
+        }
+        let outgoing = self.register_extension().await?;
+        outgoing
+            .broadcast(
+                Extension {
+                    cache: None,
+                    get: Some(extension::Get {
+                        version: Some(version),
+                        key: Some(key.to_vec()),
+                    }),
+                    iterator: None,
+                }
+                .encode_to_vec()
+                .to_encoded_bytes()
+                .expect("extension payload length is encodable")
+                .into_vec(),
+            )
+            .await?;
         Ok(())
+    }
+
+    pub(crate) async fn request_extension_iterator(
+        &self,
+        config: &TraverseConfig,
+    ) -> Result<(), HyperbeeError> {
+        if config.limit == Some(0) {
+            return Ok(());
+        }
+        let version = self.version().await;
+        if version <= 1 {
+            return Ok(());
+        }
+        let core = self.tree.read().await.blocks.read().await.core();
+        if core.has(version - 1).await? {
+            return Ok(());
+        }
+        let (gte, gt) = encode_lower_bound(config);
+        let (lte, lt) = encode_upper_bound(config);
+        self.register_extension()
+            .await?
+            .broadcast(
+                Extension {
+                    cache: None,
+                    get: None,
+                    iterator: Some(extension::Iterator {
+                        version: Some(version),
+                        gte,
+                        gt,
+                        lte,
+                        lt,
+                        limit: Some(config.limit.unwrap_or(0) as u64),
+                        reverse: Some(config.reversed),
+                        checkpoint: Vec::new(),
+                    }),
+                }
+                .encode_to_vec()
+                .to_encoded_bytes()
+                .expect("extension payload length is encodable")
+                .into_vec(),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+fn encode_lower_bound(config: &TraverseConfig) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    match &config.min_value {
+        LimitValue::Finite(value) if config.min_inclusive => (Some(value.clone()), None),
+        LimitValue::Finite(value) => (None, Some(value.clone())),
+        LimitValue::Infinite(_) => (None, None),
+    }
+}
+
+fn encode_upper_bound(config: &TraverseConfig) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    match &config.max_value {
+        LimitValue::Finite(value) if config.max_inclusive => (Some(value.clone()), None),
+        LimitValue::Finite(value) => (None, Some(value.clone())),
+        LimitValue::Infinite(_) => (None, None),
     }
 }
 
@@ -47,7 +147,13 @@ async fn handle_message(
     peer: PeerId,
     bytes: Vec<u8>,
 ) {
-    let Ok(message) = Extension::decode(bytes.as_slice()) else {
+    let Ok((payload, rest)) = <Vec<u8> as CompactEncoding>::decode(bytes.as_slice()) else {
+        return;
+    };
+    if !rest.is_empty() {
+        return;
+    }
+    let Ok(message) = Extension::decode(payload.as_slice()) else {
         return;
     };
     let core = tree.read().await.blocks.read().await.core();
@@ -119,7 +225,12 @@ async fn answer_get(
     let Ok((bee, seen)) = tracing_bee(tree, version).await else {
         return;
     };
-    let _ = bee.get(get.key.as_deref().unwrap_or_default()).await;
+    let _ = bee
+        .tree
+        .read()
+        .await
+        .get(get.key.as_deref().unwrap_or_default())
+        .await;
     send_blocks(&outgoing, peer, take_unique(&seen, 0)).await;
 }
 
@@ -170,9 +281,9 @@ async fn answer_iterator(
             .filter(|limit| *limit != 0)
             .and_then(|limit| usize::try_from(limit).ok()),
     };
-    if let Ok(mut stream) = bee.traverse(config).await {
+    if let Ok(mut stream) = bee.tree.read().await.traverse(config).await {
         while stream.next().await.is_some() {
-            if seen.lock().expect("extension trace poisoned").len() >= MAX_ACTIVE_BATCH {
+            if unique_count_after(&seen, iterator.checkpoint.len()) >= MAX_ACTIVE_BATCH {
                 break;
             }
         }
@@ -183,6 +294,16 @@ async fn answer_iterator(
         take_unique(&seen, iterator.checkpoint.len()),
     )
     .await;
+}
+
+fn unique_count_after(seen: &Mutex<Vec<u64>>, skip: usize) -> usize {
+    seen.lock()
+        .expect("extension trace poisoned")
+        .iter()
+        .skip(skip)
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 fn take_unique(seen: &Mutex<Vec<u64>>, skip: usize) -> Vec<u64> {
@@ -212,7 +333,12 @@ async fn send_blocks(outgoing: &CoreExtension, peer: PeerId, blocks: Vec<u64>) {
             get: None,
             iterator: None,
         };
-        let _ = outgoing.send(message.encode_to_vec(), peer).await;
+        let payload = message
+            .encode_to_vec()
+            .to_encoded_bytes()
+            .expect("extension payload length is encodable")
+            .into_vec();
+        let _ = outgoing.send(payload, peer).await;
     }
 }
 
@@ -267,6 +393,7 @@ mod tests {
     async fn run_wire(
         core: hypercore::replication::SharedCore,
         port: u16,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<(), HyperbeeError> {
         let socket = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -282,30 +409,41 @@ mod tests {
             .write(&open)
             .await
             .map_err(|error| HyperbeeError::PeeroxideReplication(error.to_string()))?;
-        loop {
-            for packet in channel.drain()? {
-                stream
-                    .write(&packet)
-                    .await
-                    .map_err(|error| HyperbeeError::PeeroxideReplication(error.to_string()))?;
-            }
-            match tokio::time::timeout(Duration::from_millis(20), stream.read()).await {
-                Ok(Ok(Some(packet))) => {
-                    channel.receive(&packet).await?;
+        let result = async {
+            loop {
+                for packet in channel.drain()? {
+                    stream
+                        .write(&packet)
+                        .await
+                        .map_err(|error| HyperbeeError::PeeroxideReplication(error.to_string()))?;
                 }
-                Ok(Ok(None)) => break,
-                Ok(Err(error)) => {
-                    return Err(HyperbeeError::PeeroxideReplication(error.to_string()));
+                tokio::select! {
+                    _ = &mut stop => break Ok(()),
+                    incoming = tokio::time::timeout(Duration::from_millis(20), stream.read()) => {
+                        match incoming {
+                            Ok(Ok(Some(packet))) => {
+                                channel.receive(&packet).await?;
+                            }
+                            Ok(Ok(None)) => break Ok(()),
+                            Ok(Err(error)) => break Err(HyperbeeError::PeeroxideReplication(
+                                error.to_string(),
+                            )),
+                            Err(_) => {}
+                        }
+                    }
                 }
-                Err(_) => {}
             }
         }
-        Ok(())
+        .await;
+        if let Ok(close) = channel.close().await {
+            let _ = stream.write(&close).await;
+        }
+        result
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rust_reads_javascript_hyperbee_over_live_wire() -> Result<(), HyperbeeError> {
-        let (_js, _stdout, port, key) = spawn_js_peer("writer", None);
+        let (_js, mut stdout, port, key) = spawn_js_peer("writer", None);
         let core = hypercore::replication::SharedCore::from_hypercore(
             HypercoreBuilder::new(Storage::new_memory().await?)
                 .key(key)
@@ -314,7 +452,8 @@ mod tests {
         );
         let bee = Hyperbee::from_hypercore(core.clone())?;
         bee.register_extension().await?;
-        let wire = tokio::spawn(run_wire(core, port));
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let wire = tokio::spawn(run_wire(core.clone(), port, stopped));
 
         tokio::time::timeout(Duration::from_secs(15), async {
             while bee.version().await <= 1 {
@@ -325,6 +464,18 @@ mod tests {
         })
         .await
         .expect("JavaScript update timed out")?;
+        let initial_version = bee.version().await;
+        let range = bee
+            .traverse(TraverseConfig {
+                min_value: LimitValue::Finite(b"key-090".to_vec()),
+                limit: Some(3),
+                ..TraverseConfig::default()
+            })
+            .await?;
+        let range = range.collect::<Vec<_>>().await;
+        assert_eq!(range.len(), 3);
+        assert_eq!(range[0].as_ref().unwrap().key, b"key-090");
+        assert_eq!(range[2].as_ref().unwrap().key, b"key-092");
         assert_eq!(
             bee.get(b"key-000").await?.unwrap().1,
             Some(b"value-0".to_vec())
@@ -334,8 +485,91 @@ mod tests {
             bee.get(b"key-050").await?.unwrap().1,
             Some(b"replacement".to_vec())
         );
+        assert_eq!(bee.get(&[0]).await?.unwrap().1, Some(Vec::new()));
         assert_eq!(bee.get(&[0, 255]).await?.unwrap().1, Some(vec![0, 1, 255]));
-        wire.abort();
+        assert_eq!(bee.get(&[255]).await?.unwrap().1, Some(vec![255, 0]));
+        let exclusive = bee
+            .traverse(TraverseConfig {
+                min_value: LimitValue::Finite(b"key-020".to_vec()),
+                min_inclusive: false,
+                max_value: LimitValue::Finite(b"key-024".to_vec()),
+                max_inclusive: false,
+                ..TraverseConfig::default()
+            })
+            .await?
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            exclusive
+                .into_iter()
+                .map(|entry| entry.unwrap().key)
+                .collect::<Vec<_>>(),
+            [b"key-021", b"key-022", b"key-023"]
+        );
+        let reverse = bee
+            .traverse(TraverseConfig {
+                max_value: LimitValue::Finite(b"key-005".to_vec()),
+                reversed: true,
+                limit: Some(3),
+                ..TraverseConfig::default()
+            })
+            .await?
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            reverse
+                .into_iter()
+                .map(|entry| entry.unwrap().key)
+                .collect::<Vec<_>>(),
+            [b"key-005", b"key-004", b"key-003"]
+        );
+        let old = bee.checkout(initial_version - 2).await?;
+        assert_eq!(
+            old.get(b"key-010").await?.unwrap().1,
+            Some(b"value-10".to_vec())
+        );
+        assert_eq!(
+            old.get(b"key-050").await?.unwrap().1,
+            Some(b"value-50".to_vec())
+        );
+        let markers = tokio::task::spawn_blocking(move || {
+            let mut markers = Vec::new();
+            for _ in 0..2 {
+                let mut line = String::new();
+                stdout
+                    .read_line(&mut line)
+                    .expect("read JavaScript extension marker");
+                markers.push(line);
+            }
+            markers
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), markers)
+                .await
+                .expect("JavaScript did not receive the Rust extension request")
+                .expect("extension marker reader"),
+            vec!["extension-request\n", "live-appended\n"]
+        );
+        let _ = stop.send(());
+        wire.await.expect("first wire task")?;
+
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let wire = tokio::spawn(run_wire(core, port, stopped));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while bee.version().await <= initial_version {
+                bee.update().await?;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<(), HyperbeeError>(())
+        })
+        .await
+        .expect("JavaScript reconnect update timed out")?;
+        assert_eq!(
+            bee.get(b"live-key").await?.unwrap().1,
+            Some(b"live-value".to_vec())
+        );
+        let _ = stop.send(());
+        wire.await.expect("second wire task")?;
         Ok(())
     }
 
@@ -355,12 +589,19 @@ mod tests {
         bee.del(b"key-010").await?;
         bee.put(b"key-050", Some(b"replacement")).await?;
         bee.register_extension().await?;
+        // A historical sparse read may re-register the session extension. It must
+        // not make the shared handler serve only that checkout afterward.
+        bee.checkout(bee.version().await - 2)
+            .await?
+            .register_extension()
+            .await?;
 
         let core = bee.tree.read().await.blocks.read().await.core();
         let key = core.key().await?;
         let (_js, mut stdout, port, advertised_key) = spawn_js_peer("reader", Some(key));
         assert_eq!(advertised_key, key);
-        let wire = tokio::spawn(run_wire(core, port));
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let wire = tokio::spawn(run_wire(core, port, stopped));
 
         let result = tokio::task::spawn_blocking(move || {
             let mut line = String::new();
@@ -376,11 +617,23 @@ mod tests {
         assert_eq!(result["first"], "value-0");
         assert!(result["deleted"].is_null());
         assert_eq!(result["replaced"], "replacement");
+        assert_eq!(result["empty"], "");
         assert_eq!(result["binary"], "0001ff");
+        assert_eq!(result["high"], "ff00");
         assert_eq!(
             result["range"],
             serde_json::json!(["key-090", "key-091", "key-092"])
         );
+        assert_eq!(
+            result["exclusive"],
+            serde_json::json!(["key-021", "key-022", "key-023"])
+        );
+        assert_eq!(
+            result["reverse"],
+            serde_json::json!(["key-005", "key-004", "key-003"])
+        );
+        assert_eq!(result["oldDeleted"], "value-10");
+        assert_eq!(result["oldReplaced"], "value-50");
         wire.await.expect("wire task")?;
         Ok(())
     }

@@ -178,6 +178,8 @@ async fn order_via_depth_first_search() -> Result<()> {
     {
         let jshb = Hyperbee::from_storage_dir(&jsdir).await?;
         assert_eq!(hb.print().await?, jshb.print().await?);
+        jshb.close().await?;
+        drop(jshb);
     }
 
     hb.close().await?;
@@ -227,6 +229,8 @@ async fn big_random_test() -> Result<()> {
     {
         let jshb = Hyperbee::from_storage_dir(&jsdir).await?;
         assert_eq!(hb.print().await?, jshb.print().await?);
+        jshb.close().await?;
+        drop(jshb);
     }
 
     hb.close().await?;
@@ -234,4 +238,87 @@ async fn big_random_test() -> Result<()> {
 
     diff_dirs(&jsdir, &rsdir)?;
     Ok(())
+}
+
+#[tokio::test]
+async fn mixed_binary_operations_are_byte_identical() -> Result<()> {
+    let (jsdir, rdir) = create_storage_dirs_with_same_keys()?;
+    let hb = Hyperbee::from_storage_dir(&rdir).await?;
+    let mut operations = Vec::new();
+    let mut state = 0x9e37_79b9_u32;
+
+    for index in 0..400_u32 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let key = match index % 17 {
+            0 => Vec::new(),
+            1 => vec![0],
+            2 => vec![255],
+            _ => vec![(state >> 24) as u8, (index % 73) as u8, (state >> 8) as u8],
+        };
+        if index % 5 == 0 {
+            hb.del(&key).await?;
+            operations.push(serde_json::json!({ "type": "del", "key": to_hex(&key) }));
+        } else {
+            let value = match index % 11 {
+                0 => None,
+                1 => Some(Vec::new()),
+                _ => Some(vec![
+                    (state >> 16) as u8,
+                    index as u8,
+                    0,
+                    255,
+                    (state >> 1) as u8,
+                ]),
+            };
+            hb.put(&key, value.as_deref()).await?;
+            operations.push(serde_json::json!({
+                "type": "put",
+                "key": to_hex(&key),
+                "value": value.as_ref().map(|value| to_hex(value)),
+            }));
+        }
+    }
+
+    let js_code = format!(
+        "const operations = {}; for (const op of operations) {{ const key = Buffer.from(op.key, 'hex'); if (op.type === 'del') await hb.del(key); else await hb.put(key, op.value === null ? null : Buffer.from(op.value, 'hex')); }}",
+        serde_json::to_string(&operations)?,
+    );
+    run_js_writable(&jsdir, &js_code)?;
+    hb.close().await?;
+    drop(hb);
+    diff_dirs(&jsdir, &rdir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn atomic_batch_is_byte_identical() -> Result<()> {
+    let (jsdir, rdir) = create_storage_dirs_with_same_keys()?;
+    let hb = Hyperbee::from_storage_dir(&rdir).await?;
+    let batch = hb.batch().await?;
+    for index in 0..128_u32 {
+        let key = index.to_be_bytes();
+        let value = (index.wrapping_mul(17)).to_le_bytes();
+        batch.put(&key, Some(&value)).await?;
+    }
+    for index in (0..128_u32).step_by(7) {
+        batch.del(&index.to_be_bytes()).await?;
+    }
+    for index in (0..128_u32).step_by(9) {
+        batch.put(&index.to_be_bytes(), Some(&[])).await?;
+    }
+    batch.flush().await?;
+
+    run_js_writable(
+        jsdir.path(),
+        "const batch = hb.batch(); for (let i = 0; i < 128; i++) { const key = Buffer.alloc(4); key.writeUInt32BE(i); const value = Buffer.alloc(4); value.writeUInt32LE((i * 17) >>> 0); await batch.put(key, value); } for (let i = 0; i < 128; i += 7) { const key = Buffer.alloc(4); key.writeUInt32BE(i); await batch.del(key); } for (let i = 0; i < 128; i += 9) { const key = Buffer.alloc(4); key.writeUInt32BE(i); await batch.put(key, Buffer.alloc(0)); } await batch.flush();",
+    )?;
+    drop(batch);
+    hb.close().await?;
+    drop(hb);
+    diff_dirs(&jsdir, &rdir)?;
+    Ok(())
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

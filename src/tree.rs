@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// A key/value store built on [`hypercore::Hypercore`]. It uses an append only
 /// [B-Tree](https://en.wikipedia.org/wiki/B-tree) and is compatible with the [JavaScript Hyperbee
@@ -27,6 +27,8 @@ use tokio::sync::RwLock;
 #[builder(pattern = "owned", derive(Debug))]
 pub struct Tree {
     pub blocks: Shared<Blocks>,
+    #[builder(default = "Arc::new(Mutex::new(()))")]
+    pub(crate) write_lock: Arc<Mutex<()>>,
     #[builder(default)]
     pub(crate) checkout: Option<u64>,
 }
@@ -196,6 +198,7 @@ impl Clone for Tree {
     fn clone(&self) -> Self {
         Self {
             blocks: self.blocks.clone(),
+            write_lock: self.write_lock.clone(),
             checkout: self.checkout,
         }
     }

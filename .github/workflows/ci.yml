@@ -16,6 +16,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --all-targets
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      # Hypercore, Hyperbee, Hyperdrive, and Peeroxide are imported upstream
+      # histories. Keep them in the build/test graph, but do not make a new
+      # Clippy release's advisory lints fatal to Centeral's CI.
+      - name: Lint Centeral crates
+        run: >-
+          cargo clippy
+          -p centeral
+          -p centeral-core
+          -p centeral-sdk
+          -p centeral-android-bridge
+          --all-targets
+          --no-deps
+          -- -D warnings
+      - name: Check complete workspace
+        run: cargo check --workspace --all-targets
+      - name: Test complete workspace
+        run: cargo test --workspace --all-targets

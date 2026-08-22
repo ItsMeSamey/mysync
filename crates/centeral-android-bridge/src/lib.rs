@@ -20,18 +20,19 @@ struct MobileRuntime {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
 enum PairFrame {
-    DevicePairRequest {
+    #[serde(rename = "device_pair_request")]
+    Request {
         code: String,
         device_name: String,
         platform: String,
     },
-    DevicePairApproved {
+    #[serde(rename = "device_pair_approved")]
+    Approved {
         seed: Vec<u8>,
         devices: Vec<centeral_sdk::protocol::DeviceRecord>,
     },
-    DevicePairDenied {
-        reason: String,
-    },
+    #[serde(rename = "device_pair_denied")]
+    Denied { reason: String },
 }
 
 impl MobileRuntime {
@@ -401,7 +402,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                         match swarm.receive().await {
                             Some(centeral::net::NetworkEvent::Connected { peer }) => {
                                 pairing_peer = Some(peer);
-                                let request = PairFrame::DevicePairRequest {
+                                let request = PairFrame::Request {
                                     code: code.clone(),
                                     device_name: device_name.clone(),
                                     platform: platform.clone(),
@@ -413,7 +414,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                             Some(centeral::net::NetworkEvent::Frame { peer, bytes })
                                 if pairing_peer == Some(peer) =>
                             {
-                                if let Ok(PairFrame::DevicePairApproved { seed, devices }) =
+                                if let Ok(PairFrame::Approved { seed, devices }) =
                                     serde_json::from_slice(&bytes)
                                 {
                                     let seed: [u8; 32] = seed.try_into().map_err(|_| {
@@ -430,7 +431,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                                     }
                                     return Ok((seed, devices));
                                 }
-                                if let Ok(PairFrame::DevicePairDenied { reason }) =
+                                if let Ok(PairFrame::Denied { reason }) =
                                     serde_json::from_slice(&bytes)
                                 {
                                     return Err(reason);

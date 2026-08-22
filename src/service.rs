@@ -1913,24 +1913,29 @@ impl CenteralService {
         app_id: &str,
         resource_id: &str,
         kinds: &[ResourceKind],
-    ) -> Result<ResourceRecord, Response> {
+    ) -> Result<ResourceRecord, Box<Response>> {
         let state = self.state.lock().await;
         let resource = state
             .resources
             .iter()
             .find(|item| item.key.app_id == app_id && item.key.resource_id == resource_id)
             .cloned()
-            .ok_or_else(|| rejected("not_found", "application resource is not registered"))?;
+            .ok_or_else(|| {
+                Box::new(rejected(
+                    "not_found",
+                    "application resource is not registered",
+                ))
+            })?;
         if !kinds.contains(&resource.kind) {
-            return Err(rejected(
+            return Err(Box::new(rejected(
                 "resource_kind",
                 "operation is invalid for this resource kind",
-            ));
+            )));
         }
         Ok(resource)
     }
 
-    async fn ensure_resource_write(&self, resource: &ResourceRecord) -> Result<(), Response> {
+    async fn ensure_resource_write(&self, resource: &ResourceRecord) -> Result<(), Box<Response>> {
         let state = self.state.lock().await;
         let shared_groups = state
             .groups
@@ -1946,10 +1951,10 @@ impl CenteralService {
         {
             Ok(())
         } else {
-            Err(rejected(
+            Err(Box::new(rejected(
                 "permission_denied",
                 "the local account has spectator access to this resource",
-            ))
+            )))
         }
     }
 
@@ -1968,7 +1973,7 @@ impl CenteralService {
             .await
         {
             Ok(resource) => resource,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
         let drive_path = self.resource_path(&resource.key);
         let mutation = match &operation {
@@ -1984,7 +1989,7 @@ impl CenteralService {
         if mutation.is_some()
             && let Err(response) = self.ensure_resource_write(&resource).await
         {
-            return response;
+            return *response;
         }
         match self.backends.file(drive_path, operation).await {
             Ok(FileResult::Applied) => {
@@ -2042,7 +2047,7 @@ impl CenteralService {
             .await
         {
             Ok(resource) => resource,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
         match self.backends.files(self.resource_path(&resource.key)).await {
             Ok(files) => Response::Files(
@@ -2902,14 +2907,14 @@ impl Handler for CenteralService {
                     .await
                 {
                     Ok(resource) => resource,
-                    Err(response) => return response,
+                    Err(response) => return *response,
                 };
                 let block = match encode_kv_operation(&self.state, key, Some(value)).await {
                     Ok(block) => block,
                     Err(error) => return rejected("storage", &error),
                 };
                 if let Err(response) = self.ensure_resource_write(&resource).await {
-                    return response;
+                    return *response;
                 }
                 let length = match self
                     .backends
@@ -2934,7 +2939,7 @@ impl Handler for CenteralService {
                     .await
                 {
                     Ok(resource) => resource,
-                    Err(response) => return response,
+                    Err(response) => return *response,
                 };
                 match self
                     .backends
@@ -2952,14 +2957,14 @@ impl Handler for CenteralService {
                     .await
                 {
                     Ok(resource) => resource,
-                    Err(response) => return response,
+                    Err(response) => return *response,
                 };
                 let block = match encode_kv_operation(&self.state, key, None).await {
                     Ok(block) => block,
                     Err(error) => return rejected("storage", &error),
                 };
                 if let Err(response) = self.ensure_resource_write(&resource).await {
-                    return response;
+                    return *response;
                 }
                 let length = match self
                     .backends
@@ -2984,10 +2989,10 @@ impl Handler for CenteralService {
                     .await
                 {
                     Ok(resource) => resource,
-                    Err(response) => return response,
+                    Err(response) => return *response,
                 };
                 if let Err(response) = self.ensure_resource_write(&resource).await {
-                    return response;
+                    return *response;
                 }
                 let length = match self
                     .backends
@@ -3016,7 +3021,7 @@ impl Handler for CenteralService {
                     .await
                 {
                     Ok(resource) => resource,
-                    Err(response) => return response,
+                    Err(response) => return *response,
                 };
                 match self
                     .backends

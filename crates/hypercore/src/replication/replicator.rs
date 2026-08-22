@@ -1,0 +1,1955 @@
+//! High-level Hypercore 11 request scheduler and peer owner.
+//!
+//! [`Peer`](super::peer::Peer) owns one channel's wire/proof state. This module
+//! owns the cross-peer request lifecycle: a logical request survives peer
+//! churn, is assigned to one eligible peer at a time, and is retried without
+//! relying on broadcast event replay as the transport scheduler.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant},
+};
+
+use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
+
+use crate::{Hypercore, HypercoreError};
+
+use super::{
+    events::PendingRequest,
+    peer::{INVALID_REQUEST, NOT_AVAILABLE, Peer, PeerEvent},
+    wire::WireMessage,
+};
+use crate::messages::WireHandshake;
+
+/// Default minimum number of locally-owned requests allowed in flight per peer.
+pub const DEFAULT_MIN_INFLIGHT: usize = 16;
+/// Default maximum number of locally-owned requests allowed in flight per peer.
+pub const DEFAULT_MAX_INFLIGHT: usize = 512;
+/// Hypercore 11 latency scaling reference, in milliseconds.
+pub const SCALE_LATENCY_MS: u64 = 50;
+/// Maximum number of peers used by the reference scheduler for upgrade work.
+pub const MAX_PEERS_UPGRADE: usize = 3;
+/// Number of tail blocks treated specially by the reference scheduler.
+pub const LAST_BLOCKS: u64 = 256;
+/// Maximum number of coalesced range requests in the reference scheduler.
+pub const MAX_RANGES: usize = 64;
+/// Invalid-request threshold used by Hypercore 11 peers.
+pub const MAX_INVALID_REQUESTS: usize = 64;
+/// Maximum scheduler backoff count retained per peer.
+pub const MAX_BACKOFFS: usize = 32;
+
+/// Stable identifier for one attached replication peer.
+pub type PeerId = u64;
+
+#[derive(Debug, Clone, Copy)]
+struct RequestEntry {
+    refs: usize,
+    forced_refs: usize,
+}
+
+#[derive(Debug, Default)]
+struct RequestRegistry {
+    pending: BTreeMap<PendingRequest, RequestEntry>,
+    next_seek_id: u64,
+}
+
+#[derive(Debug, Clone)]
+struct RangeEntry {
+    origin_start: u64,
+    start: u64,
+    end: Option<u64>,
+    linear: bool,
+    blocks: Option<Arc<[u64]>>,
+}
+
+#[derive(Debug, Default)]
+struct RangeRegistry {
+    next_id: u64,
+    ranges: BTreeMap<u64, RangeEntry>,
+}
+
+impl RangeRegistry {
+    fn attach(
+        &mut self,
+        start: u64,
+        end: Option<u64>,
+        linear: bool,
+        blocks: Option<Vec<u64>>,
+    ) -> u64 {
+        let id = self.next_id.max(1);
+        self.next_id = id.checked_add(1).unwrap_or(1).max(1);
+        self.ranges.insert(
+            id,
+            RangeEntry {
+                origin_start: start,
+                start,
+                end,
+                linear,
+                blocks: blocks.map(Arc::<[u64]>::from),
+            },
+        );
+        id
+    }
+
+    fn detach(&mut self, id: u64) {
+        self.ranges.remove(&id);
+    }
+
+    fn snapshot(&self) -> Vec<RangeEntry> {
+        self.ranges.values().cloned().collect()
+    }
+
+    fn clamp(&mut self, core: &Hypercore) -> Result<Vec<RangeEntry>, HypercoreError> {
+        let mut resolved = Vec::new();
+        for (id, range) in self.ranges.iter_mut() {
+            if let Some(blocks) = range.blocks.as_deref() {
+                let mut start = usize::try_from(range.start)
+                    .unwrap_or(usize::MAX)
+                    .min(blocks.len());
+                let mut end = range
+                    .end
+                    .and_then(|end| usize::try_from(end).ok())
+                    .unwrap_or(blocks.len())
+                    .min(blocks.len());
+                while start < end && core.has(blocks[start]) {
+                    start += 1;
+                }
+                while start < end && core.has(blocks[end - 1]) {
+                    end -= 1;
+                }
+                range.start = start as u64;
+                range.end = Some(end as u64);
+                if start >= end {
+                    resolved.push(*id);
+                }
+                continue;
+            }
+
+            // Live/open-ended ranges remain attached across reorgs. Their
+            // working cursor may have reached the old head, but a fork can
+            // clear blocks behind it; rescan from the caller's original start
+            // just as Hypercore JS's live RangeRequest does.
+            let scan_start = if range.end.is_none() {
+                range.origin_start
+            } else {
+                range.start
+            };
+            let first = core.next_missing(scan_start)?;
+            match range.end {
+                None => range.start = first.unwrap_or(core.length()),
+                Some(end) => {
+                    let Some(first) = first.filter(|first| *first < end) else {
+                        range.start = end;
+                        resolved.push(*id);
+                        continue;
+                    };
+                    range.start = first;
+                    let Some(last_index) = end.checked_sub(1) else {
+                        range.end = Some(first);
+                        resolved.push(*id);
+                        continue;
+                    };
+                    let Some(last) = core.previous_missing(last_index)? else {
+                        range.end = Some(first);
+                        resolved.push(*id);
+                        continue;
+                    };
+                    if last < first {
+                        range.end = Some(first);
+                        resolved.push(*id);
+                    } else {
+                        range.end = Some(last.saturating_add(1));
+                    }
+                }
+            }
+        }
+        for id in resolved {
+            self.ranges.remove(&id);
+        }
+        Ok(self.snapshot())
+    }
+
+    fn wants_latest_block(&self) -> bool {
+        self.ranges
+            .values()
+            .any(|range| range.blocks.is_none() && range.end.is_none())
+    }
+}
+
+impl RangeEntry {
+    fn contains_index(&self, index: u64) -> bool {
+        match self.blocks.as_deref() {
+            Some(blocks) => {
+                let start = usize::try_from(self.start)
+                    .unwrap_or(usize::MAX)
+                    .min(blocks.len());
+                let end = self
+                    .end
+                    .and_then(|end| usize::try_from(end).ok())
+                    .unwrap_or(blocks.len())
+                    .min(blocks.len());
+                blocks
+                    .get(start..end)
+                    .is_some_and(|blocks| blocks.contains(&index))
+            }
+            None => index >= self.start && self.end.is_none_or(|end| index < end),
+        }
+    }
+}
+
+impl RequestRegistry {
+    fn attach(&mut self, request: PendingRequest, force: bool) {
+        let entry = self.pending.entry(request).or_insert(RequestEntry {
+            refs: 0,
+            forced_refs: 0,
+        });
+        entry.refs = entry.refs.saturating_add(1);
+        if force {
+            entry.forced_refs = entry.forced_refs.saturating_add(1);
+        }
+    }
+
+    fn detach(&mut self, request: PendingRequest, force: bool) {
+        let Some(entry) = self.pending.get_mut(&request) else {
+            return;
+        };
+        entry.refs = entry.refs.saturating_sub(1);
+        if force {
+            entry.forced_refs = entry.forced_refs.saturating_sub(1);
+        }
+        if entry.refs == 0 {
+            self.pending.remove(&request);
+        }
+    }
+
+    fn attach_seek(
+        &mut self,
+        bytes: u64,
+        padding: u64,
+        start: u64,
+        end: u64,
+        force: bool,
+    ) -> PendingRequest {
+        let id = self.next_seek_id.max(1);
+        self.next_seek_id = id.checked_add(1).unwrap_or(1).max(1);
+        let request = PendingRequest::Seek {
+            id,
+            bytes,
+            padding,
+            start,
+            end,
+        };
+        self.attach(request, force);
+        request
+    }
+
+    fn update_seek(&mut self, old: PendingRequest, start: u64, end: u64) -> Option<PendingRequest> {
+        let PendingRequest::Seek {
+            id, bytes, padding, ..
+        } = old
+        else {
+            return None;
+        };
+        let entry = self.pending.remove(&old)?;
+        let request = PendingRequest::Seek {
+            id,
+            bytes,
+            padding,
+            start,
+            end,
+        };
+        self.pending.insert(request, entry);
+        Some(request)
+    }
+
+    fn complete(&mut self, request: PendingRequest) {
+        self.pending.remove(&request);
+    }
+
+    fn pending(&self) -> Vec<PendingRequest> {
+        self.pending.keys().copied().collect()
+    }
+
+    fn forced(&self, request: PendingRequest) -> bool {
+        self.pending
+            .get(&request)
+            .is_some_and(|entry| entry.forced_refs != 0)
+    }
+
+    fn explicit(&self, request: PendingRequest) -> bool {
+        self.pending.contains_key(&request)
+    }
+}
+
+/// One independently cancellable waiter attached to the shared logical request registry.
+#[derive(Debug)]
+pub(crate) struct RequestLease {
+    request: StdMutex<PendingRequest>,
+    requests: Arc<StdMutex<RequestRegistry>>,
+    force: bool,
+    active: std::sync::atomic::AtomicBool,
+}
+
+impl RequestLease {
+    fn detach(&self) {
+        if !self.active.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let request = *self
+            .request
+            .lock()
+            .expect("replicator request lease poisoned");
+        self.requests
+            .lock()
+            .expect("replicator request registry poisoned")
+            .detach(request, self.force);
+    }
+
+    fn update_seek(&self, start: u64, end: u64) -> bool {
+        if !self.active.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let mut request = self
+            .request
+            .lock()
+            .expect("replicator request lease poisoned");
+        let mut requests = self
+            .requests
+            .lock()
+            .expect("replicator request registry poisoned");
+        let Some(next) = requests.update_seek(*request, start, end) else {
+            return false;
+        };
+        *request = next;
+        true
+    }
+}
+
+impl Drop for RequestLease {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+/// Weak cancellation token used by a session request context. Cancelling one
+/// token detaches only that waiter, never another waiter for the same logical request.
+#[derive(Debug, Clone)]
+pub(crate) enum RequestCancel {
+    Request(std::sync::Weak<RequestLease>),
+    Range(std::sync::Weak<RangeLease>),
+}
+
+impl RequestCancel {
+    pub(crate) fn cancel(&self) {
+        match self {
+            Self::Request(lease) => {
+                if let Some(lease) = lease.upgrade() {
+                    lease.detach();
+                }
+            }
+            Self::Range(lease) => {
+                if let Some(lease) = lease.upgrade() {
+                    lease.detach();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        match self {
+            Self::Request(lease) => lease
+                .upgrade()
+                .is_some_and(|lease| lease.active.load(std::sync::atomic::Ordering::Acquire)),
+            Self::Range(lease) => lease
+                .upgrade()
+                .is_some_and(|lease| lease.active.load(std::sync::atomic::Ordering::Acquire)),
+        }
+    }
+}
+
+/// Reference-counted ownership of one high-level remote request. The registry
+/// lives inside Replicator, so Events is notification-only and cannot become a
+/// second request authority.
+#[derive(Debug)]
+pub(crate) struct RequestRef {
+    lease: Arc<RequestLease>,
+}
+
+impl RequestRef {
+    fn new(
+        request: PendingRequest,
+        force: bool,
+        requests: &Arc<StdMutex<RequestRegistry>>,
+    ) -> Self {
+        Self {
+            lease: Arc::new(RequestLease {
+                request: StdMutex::new(request),
+                requests: requests.clone(),
+                force,
+                active: std::sync::atomic::AtomicBool::new(true),
+            }),
+        }
+    }
+
+    pub(crate) fn update_seek(&self, start: u64, end: u64) -> bool {
+        self.lease.update_seek(start, end)
+    }
+
+    pub(crate) fn canceller(&self) -> RequestCancel {
+        RequestCancel::Request(Arc::downgrade(&self.lease))
+    }
+}
+
+/// Lifetime handle for one scheduler-owned download range. Dropping the last
+/// public Download removes the range on the next scheduler reconciliation and
+/// emits cancels for any block assignments that were expanded from it.
+#[derive(Debug)]
+pub(crate) struct RangeLease {
+    id: u64,
+    ranges: Arc<StdMutex<RangeRegistry>>,
+    active: std::sync::atomic::AtomicBool,
+}
+
+impl RangeLease {
+    fn detach(&self) {
+        if !self.active.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        self.ranges
+            .lock()
+            .expect("replicator range registry poisoned")
+            .detach(self.id);
+    }
+}
+
+impl Drop for RangeLease {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RangeRef {
+    lease: Arc<RangeLease>,
+}
+
+impl RangeRef {
+    fn new(id: u64, ranges: &Arc<StdMutex<RangeRegistry>>) -> Self {
+        Self {
+            lease: Arc::new(RangeLease {
+                id,
+                ranges: ranges.clone(),
+                active: std::sync::atomic::AtomicBool::new(true),
+            }),
+        }
+    }
+
+    pub(crate) fn canceller(&self) -> RequestCancel {
+        RequestCancel::Range(Arc::downgrade(&self.lease))
+    }
+}
+
+/// High-level scheduler policy.
+#[derive(Debug, Clone)]
+pub struct ReplicatorOptions {
+    /// Minimum per-peer request window.
+    pub min_inflight: usize,
+    /// Maximum per-peer request window.
+    pub max_inflight: usize,
+    /// Eagerly request remote upgrades when a compatible newer head is announced.
+    pub eager_upgrade: bool,
+    /// Permit automatic fork/reorg upgrades.
+    pub allow_fork: bool,
+    /// Accept and advertise unsolicited proof pushes.
+    pub allow_push: bool,
+    /// Do not actively download ordinary requests.
+    pub push_only: bool,
+    /// Keep the latest block eligible for eager requesting.
+    pub always_latest_block: bool,
+    /// Delay before an inactive core stops advertising `downloading`.
+    /// `None` selects Hypercore 11.35.2's randomized 20-40 second default.
+    pub not_downloading_linger_ms: Option<u64>,
+}
+
+impl Default for ReplicatorOptions {
+    fn default() -> Self {
+        Self {
+            min_inflight: DEFAULT_MIN_INFLIGHT,
+            max_inflight: DEFAULT_MAX_INFLIGHT,
+            eager_upgrade: true,
+            allow_fork: true,
+            allow_push: false,
+            push_only: false,
+            always_latest_block: false,
+            not_downloading_linger_ms: None,
+        }
+    }
+}
+
+/// Observable scheduler counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplicatorStats {
+    /// Currently attached peers.
+    pub peers: usize,
+    /// High-level requests currently owned by a peer.
+    pub inflight: usize,
+    /// Requests reassigned after peer loss or negative response.
+    pub retries: u64,
+    /// Duplicate block requests issued through the hotswap path.
+    pub hotswaps: u64,
+    /// Remote proof payloads that failed verification.
+    pub invalid_data: u64,
+    /// Invalid-request responses seen from remotes.
+    pub invalid_requests: u64,
+    /// INVALID_REQUEST no-data backoffs received while downloading.
+    pub backoffs: u64,
+    /// NOT_AVAILABLE no-data backoffs received while downloading.
+    pub not_available_backoffs: u64,
+    /// Whether active sessions currently advertise downloading.
+    pub downloading: bool,
+}
+
+/// Result of processing one incoming message.
+#[derive(Debug, Default)]
+pub struct ReplicatorStep {
+    /// Messages to write to peer channels.
+    pub outgoing: Vec<(PeerId, WireMessage)>,
+    /// Application-visible observations from the addressed peer.
+    pub events: Vec<PeerEvent>,
+}
+
+#[derive(Debug)]
+struct AttachedPeer {
+    peer: Peer,
+    opened: bool,
+    max_inflight: usize,
+    udx: bool,
+    rtt_ms: u64,
+    invalid_requests: usize,
+    backoffs: usize,
+    not_available_backoffs: usize,
+    paused: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Assignment {
+    peer: PeerId,
+    wire: u64,
+}
+
+impl AttachedPeer {
+    fn new(peer: Peer, min_inflight: usize) -> Self {
+        Self {
+            peer,
+            opened: false,
+            max_inflight: min_inflight,
+            udx: false,
+            rtt_ms: SCALE_LATENCY_MS,
+            invalid_requests: 0,
+            backoffs: 0,
+            not_available_backoffs: 0,
+            paused: false,
+        }
+    }
+}
+
+fn max_inflight(min: usize, max: usize, udx: bool, rtt_ms: u64, peers: usize) -> usize {
+    if !udx {
+        return min.saturating_mul(3).min(max);
+    }
+
+    let scale = if rtt_ms <= SCALE_LATENCY_MS {
+        1.0
+    } else {
+        (rtt_ms as f64 / SCALE_LATENCY_MS as f64) * (2.0 / peers.max(1) as f64).min(1.0)
+    };
+    let scaled = (min as f64 * scale).min(max as f64).round() as usize;
+    scaled.max(min)
+}
+
+/// One authority for high-level remote work across all attached peers.
+#[derive(Debug)]
+pub struct Replicator {
+    options: ReplicatorOptions,
+    peers: BTreeMap<PeerId, AttachedPeer>,
+    next_peer: PeerId,
+    had_peers: bool,
+    rng: StdRng,
+    assigned: BTreeMap<PendingRequest, Vec<Assignment>>,
+    /// Logical requests seen on the previous reconciliation pass. This is
+    /// separate from `assigned`: a request can own Want subscriptions without
+    /// having a wire Request inflight yet.
+    wanted: BTreeSet<PendingRequest>,
+    // One wire request can satisfy more than one high-level owner. Hypercore
+    // routinely piggybacks the current UpgradeRequest onto an ordinary block,
+    // range or seek proof. Keep every logical owner so completion/cancellation
+    // can retire the same request from all participating registries.
+    by_wire: BTreeMap<(PeerId, u64), BTreeSet<PendingRequest>>,
+    reorg_owner: Option<PeerId>,
+    retries: u64,
+    hotswaps: u64,
+    invalid_data: u64,
+    invalid_requests: u64,
+    backoffs: u64,
+    not_available_backoffs: u64,
+    active_sessions: usize,
+    downloading: bool,
+    not_downloading_linger_ms: u64,
+    not_downloading_until: Option<Instant>,
+    requests: Arc<StdMutex<RequestRegistry>>,
+    ranges: Arc<StdMutex<RangeRegistry>>,
+}
+
+impl Default for Replicator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Replicator {
+    /// Create a scheduler with Hypercore 11-compatible default bounds.
+    pub fn new() -> Self {
+        Self::with_options(ReplicatorOptions::default())
+    }
+
+    /// Create a scheduler with explicit policy.
+    pub fn with_options(options: ReplicatorOptions) -> Self {
+        Self::with_rng(options, StdRng::from_entropy())
+    }
+
+    fn with_rng(mut options: ReplicatorOptions, mut rng: StdRng) -> Self {
+        let not_downloading_linger_ms = options
+            .not_downloading_linger_ms
+            .unwrap_or_else(|| rng.gen_range(20_000..40_000));
+        options.not_downloading_linger_ms = Some(not_downloading_linger_ms);
+        Self {
+            options,
+            peers: BTreeMap::new(),
+            next_peer: 1,
+            had_peers: false,
+            rng,
+            assigned: BTreeMap::new(),
+            wanted: BTreeSet::new(),
+            by_wire: BTreeMap::new(),
+            reorg_owner: None,
+            retries: 0,
+            hotswaps: 0,
+            invalid_data: 0,
+            invalid_requests: 0,
+            backoffs: 0,
+            not_available_backoffs: 0,
+            active_sessions: 0,
+            downloading: false,
+            not_downloading_linger_ms,
+            not_downloading_until: None,
+            requests: Arc::new(StdMutex::new(RequestRegistry::default())),
+            ranges: Arc::new(StdMutex::new(RangeRegistry::default())),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_seed(options: ReplicatorOptions, seed: u64) -> Self {
+        Self::with_rng(options, StdRng::seed_from_u64(seed))
+    }
+
+    pub(crate) fn request_get(&self, index: u64, force: bool) -> RequestRef {
+        self.request(PendingRequest::Get(index), force)
+    }
+
+    pub(crate) fn request_seek(
+        &self,
+        bytes: u64,
+        padding: u64,
+        start: u64,
+        end: u64,
+        force: bool,
+    ) -> RequestRef {
+        let request = self
+            .requests
+            .lock()
+            .expect("replicator request registry poisoned")
+            .attach_seek(bytes, padding, start, end, force);
+        RequestRef::new(request, force, &self.requests)
+    }
+
+    pub(crate) fn request_upgrade(&self) -> RequestRef {
+        self.request(PendingRequest::Upgrade, true)
+    }
+
+    pub(crate) fn request_range(
+        &self,
+        start: u64,
+        end: Option<u64>,
+        linear: bool,
+        blocks: Option<Vec<u64>>,
+    ) -> RangeRef {
+        let id = self
+            .ranges
+            .lock()
+            .expect("replicator range registry poisoned")
+            .attach(start, end, linear, blocks);
+        RangeRef::new(id, &self.ranges)
+    }
+
+    fn request(&self, request: PendingRequest, force: bool) -> RequestRef {
+        self.requests
+            .lock()
+            .expect("replicator request registry poisoned")
+            .attach(request, force);
+        RequestRef::new(request, force, &self.requests)
+    }
+
+    fn pending_requests(
+        &mut self,
+        core: &Hypercore,
+    ) -> Result<Vec<PendingRequest>, HypercoreError> {
+        let mut pending = self
+            .requests
+            .lock()
+            .expect("replicator request registry poisoned")
+            .pending();
+        let mut seen = pending.iter().copied().collect::<BTreeSet<_>>();
+        if self.options.eager_upgrade {
+            let local_fork = core.fork();
+            let local_length = core.length();
+            let should_upgrade = self.peers.values().any(|peer| {
+                peer.opened && {
+                    (peer.peer.remote_fork == local_fork
+                        && peer.peer.remote_length > local_length
+                        && peer.peer.remote_can_upgrade
+                        && peer.peer.remote_ack_length == local_length)
+                        || (self.options.allow_fork
+                            && peer.peer.remote_fork > local_fork
+                            && peer.peer.remote_length > 0)
+                }
+            });
+            if should_upgrade && seen.insert(PendingRequest::Upgrade) {
+                pending.push(PendingRequest::Upgrade);
+            }
+        }
+        let remote_length = self
+            .peers
+            .values()
+            .filter(|peer| peer.opened)
+            .map(|peer| peer.peer.remote_length)
+            .max()
+            .unwrap_or(core.length());
+        let mut ranges = self
+            .ranges
+            .lock()
+            .expect("replicator range registry poisoned")
+            .clamp(core)?;
+        if ranges.is_empty() {
+            return Ok(pending);
+        }
+
+        // Keep already assigned range blocks live even when every peer's
+        // regular inflight window is full. Otherwise the reconciliation pass
+        // would cancel healthy inflights simply because no new range work can
+        // be admitted on this tick.
+        for request in self.assigned.keys().copied() {
+            let PendingRequest::Get(index) = request else {
+                continue;
+            };
+            if core.has(index) {
+                continue;
+            }
+            if ranges.iter().any(|range| range.contains_index(index)) && seen.insert(request) {
+                pending.push(request);
+            }
+        }
+
+        // JS samples range objects in random order and caps the number tried,
+        // rather than scanning one stable ordered prefix forever.
+        ranges.shuffle(&mut self.rng);
+
+        // Bound generated block work by aggregate regular inflight capacity.
+        // Range request objects themselves remain independently cancellable.
+        let capacity = self
+            .peers
+            .values()
+            .filter(|peer| peer.opened)
+            .map(|peer| peer.max_inflight)
+            .sum::<usize>();
+        let assigned_wires = self.assigned.values().map(Vec::len).sum::<usize>();
+        let reserved = pending
+            .iter()
+            .filter(|request| !self.assigned.contains_key(request))
+            .count();
+        let mut budget = capacity
+            .saturating_sub(assigned_wires)
+            .saturating_sub(reserved);
+        let range_limit = ranges.len().min(MAX_RANGES);
+
+        for range in ranges.into_iter().take(range_limit) {
+            if budget == 0 {
+                break;
+            }
+            if let Some(blocks) = range.blocks.as_deref() {
+                let start = usize::try_from(range.start)
+                    .unwrap_or(usize::MAX)
+                    .min(blocks.len());
+                let end = range
+                    .end
+                    .and_then(|end| usize::try_from(end).ok())
+                    .unwrap_or(blocks.len())
+                    .min(blocks.len());
+                let mut want_only = 0usize;
+                for &index in &blocks[start..end] {
+                    if core.has(index) {
+                        continue;
+                    }
+                    let request = PendingRequest::Get(index);
+                    let available = self.peers.values().any(|peer| {
+                        peer.opened
+                            && !peer.paused
+                            && peer.peer.remote_fork == core.fork()
+                            && peer.peer.remote_has_block(index)
+                    });
+                    if available && seen.insert(request) {
+                        pending.push(request);
+                        budget -= 1;
+                        if budget == 0 {
+                            break;
+                        }
+                    } else if !available && want_only < 3 && seen.insert(request) {
+                        // A Want is control-plane work, not an inflight data
+                        // request. Keep a few unavailable blocks visible so
+                        // peers advertise the corresponding WANT_BATCH while
+                        // continuing to search for blocks another peer already
+                        // says it can serve.
+                        pending.push(request);
+                        want_only += 1;
+                    }
+                }
+                continue;
+            }
+            let end = range
+                .end
+                .unwrap_or(remote_length)
+                .min(remote_length.max(core.length()));
+            if range.start >= end {
+                continue;
+            }
+
+            // Linear ranges start at the left edge. Non-linear JS ranges pick
+            // a random offset and wrap within their candidate batch. This
+            // scheduler does not materialize JS RangeBatch objects, so use the
+            // same random-start/wrap selection over the currently eligible
+            // span instead of deterministically preferring low indices.
+            let first = if range.linear {
+                range.start
+            } else {
+                self.rng.gen_range(range.start..end)
+            };
+            for (segment_start, segment_end) in [(first, end), (range.start, first)] {
+                let mut cursor = segment_start;
+                while cursor < segment_end && budget != 0 {
+                    let Some(missing) = core.next_missing(cursor)? else {
+                        break;
+                    };
+                    if missing >= segment_end {
+                        break;
+                    }
+                    let Some(index) =
+                        self.first_remote_range_candidate(core, missing, segment_end)?
+                    else {
+                        // A missing local block does not imply that this peer
+                        // set is unable to make progress. JS range selection
+                        // intersects the missing set with remote availability;
+                        // an unavailable hole is skipped so later advertised
+                        // blocks in the same range can still be scheduled.
+                        cursor = missing.saturating_add(1);
+                        continue;
+                    };
+                    if index > missing {
+                        let request = PendingRequest::Get(missing);
+                        if seen.insert(request) {
+                            pending.push(request);
+                        }
+                    }
+                    let request = PendingRequest::Get(index);
+                    if seen.insert(request) {
+                        pending.push(request);
+                        budget -= 1;
+                    }
+                    cursor = index.checked_add(1).unwrap_or(segment_end);
+                }
+                if budget == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(pending)
+    }
+
+    fn first_remote_range_candidate(
+        &self,
+        core: &Hypercore,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<u64>, HypercoreError> {
+        let mut best = None;
+        for peer in self.peers.values() {
+            if !peer.opened || peer.paused || peer.peer.remote_fork != core.fork() {
+                continue;
+            }
+            if let Some(missing) = core.next_missing(start)?
+                && missing < end
+                && let Some(available) = peer.peer.first_remote_present(missing, end)
+            {
+                // JS selects the first block the peer can actually provide,
+                // not only the case where that block happens to be the local
+                // missing cursor. Keeping the advertised offset here avoids
+                // filling the scheduler with unavailable holes when another
+                // peer can satisfy a later block in the same range.
+                best = Some(best.map_or(available, |current: u64| current.min(available)));
+            }
+        }
+        Ok(best)
+    }
+
+    /// Attach one transport channel and return its local handshake. The peer is
+    /// not scheduler-visible until [`Self::accept_handshake`] authenticates the
+    /// remote capability, matching Hypercore's `Peer.onopen` ordering.
+    pub fn add_peer(
+        &mut self,
+        core: &Hypercore,
+        is_initiator: bool,
+        handshake_hash: [u8; 64],
+    ) -> (PeerId, WireHandshake, Option<WireMessage>) {
+        let id = self.next_peer;
+        self.next_peer = self.next_peer.checked_add(1).unwrap_or(1).max(1);
+        let mut peer = Peer::new(is_initiator, handshake_hash);
+        // Replicator owns eager upgrade/reorg scheduling. Keep Peer policy
+        // disabled here so Sync handling cannot allocate an untracked wire
+        // request outside `assigned`/`by_wire`.
+        peer.set_upgrade_policy(false, self.options.allow_fork);
+        let handshake = peer.local_handshake(core);
+        // JS `pushOnly` only suppresses outbound request selection. It does not
+        // change the `downloading` bit advertised in Sync frames.
+        self.peers
+            .insert(id, AttachedPeer::new(peer, self.options.min_inflight));
+        self.refresh_inflight_limits();
+        // JS adds a Peer to the active Replicator only from `Peer.onopen`, after
+        // the remote capability has been authenticated. Do not send Sync or
+        // schedule work before `accept_handshake` reaches that point.
+        (id, handshake, None)
+    }
+
+    /// Authenticate the remote channel handshake.
+    pub fn accept_handshake(
+        &mut self,
+        core: &Hypercore,
+        id: PeerId,
+        handshake: &WireHandshake,
+    ) -> Result<Vec<WireMessage>, HypercoreError> {
+        self.expire_downloading_linger();
+        let downloading = self.is_downloading();
+        // JS `isAllowingPush()` is based on the explicit session downloading
+        // state, not `isDownloading()`. The latter stays true while old
+        // inflights drain after the last active session stops.
+        let allow_push = self.is_allowing_push();
+        let outgoing = {
+            let peer = self.peer_mut(id)?;
+            peer.peer.accept_handshake(core, handshake)?;
+            if peer.opened {
+                return Ok(Vec::new());
+            }
+            peer.opened = true;
+
+            let mut outgoing = Vec::with_capacity(2);
+            if let Some(sync) = peer.peer.sync(core, downloading, allow_push) {
+                outgoing.push(sync);
+            }
+            let contiguous = core.contiguous_length();
+            if contiguous != 0
+                && let Some(range) =
+                    peer.peer
+                        .broadcast_range(core, 0, contiguous, false, LAST_BLOCKS)
+            {
+                outgoing.push(range);
+            }
+            outgoing
+        };
+        self.had_peers = true;
+        self.refresh_inflight_limits();
+        Ok(outgoing)
+    }
+
+    /// Detach a peer. Requests owned by it remain pending and can be assigned to
+    /// another peer on the next scheduling pass.
+    pub fn remove_peer(&mut self, id: PeerId) -> bool {
+        if self.peers.remove(&id).is_none() {
+            return false;
+        }
+        if self.reorg_owner == Some(id) {
+            self.reorg_owner = None;
+        }
+        let lost = self
+            .by_wire
+            .keys()
+            .filter(|(peer, _)| *peer == id)
+            .copied()
+            .collect::<Vec<_>>();
+        for key in lost {
+            if let Some(requests) = self.by_wire.remove(&key) {
+                for request in requests {
+                    if let Some(assignments) = self.assigned.get_mut(&request) {
+                        assignments
+                            .retain(|assignment| assignment.peer != id || assignment.wire != key.1);
+                        if assignments.is_empty() {
+                            self.assigned.remove(&request);
+                        }
+                    }
+                    self.retries = self.retries.saturating_add(1);
+                }
+            }
+        }
+        self.refresh_inflight_limits();
+        true
+    }
+
+    /// Update transport quality using Hypercore's transport-specific inflight
+    /// scaling. The limit is recomputed for every peer because UDX scaling also
+    /// depends on the current peer count.
+    pub fn set_transport_metrics(
+        &mut self,
+        id: PeerId,
+        udx: bool,
+        rtt_ms: u64,
+    ) -> Result<(), HypercoreError> {
+        let state = self.peer_mut(id)?;
+        state.udx = udx;
+        state.rtt_ms = rtt_ms.max(1);
+        self.refresh_inflight_limits();
+        Ok(())
+    }
+
+    /// Current scheduler counters.
+    pub fn stats(&self) -> ReplicatorStats {
+        ReplicatorStats {
+            peers: self.peers.values().filter(|peer| peer.opened).count(),
+            inflight: self.assigned.values().map(Vec::len).sum(),
+            retries: self.retries,
+            hotswaps: self.hotswaps,
+            invalid_data: self.invalid_data,
+            invalid_requests: self.invalid_requests,
+            backoffs: self.backoffs,
+            not_available_backoffs: self.not_available_backoffs,
+            downloading: self.is_downloading(),
+        }
+    }
+
+    /// Update the number of active sessions and return Sync frames required to
+    /// publish the new downloading/allow-push state to attached peers.
+    pub(crate) fn update_activity(
+        &mut self,
+        core: &Hypercore,
+        active_sessions: usize,
+    ) -> Vec<(PeerId, WireMessage)> {
+        self.expire_downloading_linger();
+        let was_downloading = self.is_downloading();
+        let was_allowing_push = self.is_allowing_push();
+        self.active_sessions = active_sessions;
+        if active_sessions != 0 {
+            self.not_downloading_until = None;
+            self.downloading = true;
+        } else if self.downloading {
+            if self.not_downloading_linger_ms == 0 {
+                self.not_downloading_until = None;
+                self.downloading = false;
+            } else {
+                self.not_downloading_until =
+                    Some(Instant::now() + Duration::from_millis(self.not_downloading_linger_ms));
+            }
+        }
+        let is_downloading = self.is_downloading();
+        let allow_push = self.is_allowing_push();
+        if was_downloading == is_downloading && was_allowing_push == allow_push {
+            return Vec::new();
+        }
+        let advertised = is_downloading;
+        self.peers
+            .iter_mut()
+            .filter_map(|(id, peer)| {
+                peer.opened
+                    .then(|| peer.peer.sync(core, advertised, allow_push))
+                    .flatten()
+                    .map(|sync| (*id, sync))
+            })
+            .collect()
+    }
+
+    /// Current active-session count tracked by the scheduler.
+    pub fn active_sessions(&self) -> usize {
+        self.active_sessions
+    }
+
+    /// Whether the scheduler currently advertises downloading.
+    pub fn downloading(&self) -> bool {
+        self.is_downloading()
+    }
+
+    fn is_downloading(&self) -> bool {
+        let explicit = self.downloading
+            && self
+                .not_downloading_until
+                .is_none_or(|deadline| Instant::now() < deadline);
+        explicit
+            || self
+                .assigned
+                .values()
+                .any(|assignments| !assignments.is_empty())
+    }
+
+    fn is_allowing_push(&self) -> bool {
+        self.options.allow_push && self.not_downloading_until.is_none() && self.downloading
+    }
+
+    fn expire_downloading_linger(&mut self) -> bool {
+        let Some(deadline) = self.not_downloading_until else {
+            return false;
+        };
+        if Instant::now() < deadline {
+            return false;
+        }
+        let was_downloading = self.is_downloading();
+        let was_allowing_push = self.is_allowing_push();
+        self.not_downloading_until = None;
+        self.downloading = false;
+        was_downloading != self.is_downloading() || was_allowing_push != self.is_allowing_push()
+    }
+
+    pub(crate) fn set_initial_activity(&mut self, active_sessions: usize) {
+        self.active_sessions = active_sessions;
+        self.downloading = active_sessions != 0;
+        self.not_downloading_until = None;
+    }
+
+    /// Hypercore JS treats `pushOnly` as a shared-core policy. Session opens
+    /// can turn it on for the whole replicator and do not restore it when that
+    /// session closes.
+    pub(crate) fn set_push_only(&mut self, push_only: bool) {
+        self.options.push_only = push_only;
+    }
+
+    /// Change the default per-peer inflight range at runtime.
+    ///
+    /// Hypercore JS deliberately stores the supplied pair verbatim. Existing
+    /// peers that use the replicator default inherit the new pair. Rust does
+    /// not expose a separate per-peer override, so every attached peer uses
+    /// this default and is recomputed here.
+    pub fn set_inflight_range(&mut self, min: usize, max: usize) {
+        self.options.min_inflight = min;
+        self.options.max_inflight = max;
+        self.refresh_inflight_limits();
+    }
+
+    /// Change unsolicited-push policy and publish a fresh Sync to every opened
+    /// peer, matching Hypercore JS `Replicator.setAllowPush()`.
+    pub fn set_allow_push(
+        &mut self,
+        core: &Hypercore,
+        allow_push: bool,
+    ) -> Vec<(PeerId, WireMessage)> {
+        if self.options.allow_push == allow_push {
+            return Vec::new();
+        }
+        self.options.allow_push = allow_push;
+        let downloading = self.is_downloading();
+        let allowing_push = self.is_allowing_push();
+        self.peers
+            .iter_mut()
+            .filter_map(|(id, peer)| {
+                peer.opened
+                    .then(|| peer.peer.sync(core, downloading, allowing_push))
+                    .flatten()
+                    .map(|sync| (*id, sync))
+            })
+            .collect()
+    }
+
+    /// Push one locally available block to every opened peer that negotiated
+    /// push support. `Peer::push` applies the same remote state/fork/bitfield
+    /// eligibility checks as Hypercore JS.
+    pub async fn push(
+        &mut self,
+        core: &mut Hypercore,
+        index: u64,
+    ) -> Result<Vec<(PeerId, WireMessage)>, HypercoreError> {
+        let peers = self
+            .peers
+            .iter()
+            .filter_map(|(id, peer)| peer.opened.then_some(*id))
+            .collect::<Vec<_>>();
+        let mut outgoing = Vec::new();
+        for id in peers {
+            let peer = self.peer_mut(id)?;
+            if let Some(message) = peer.peer.push(core, index).await? {
+                outgoing.push((id, message));
+            }
+        }
+        Ok(outgoing)
+    }
+
+    /// Whether an attached `update()` request still has a JS-visible reason to
+    /// wait. Hypercore resolves an upgrade request to `false` once peer
+    /// discovery is exhausted, opened peers are synced, no compatible upgrade
+    /// is advertised, and no upgrade/reorg request is inflight.
+    pub(crate) fn upgrade_may_progress(&self, core: &Hypercore, finding_peers: bool) -> bool {
+        let opened = self
+            .peers
+            .values()
+            .filter(|peer| peer.opened)
+            .collect::<Vec<_>>();
+        let opening = self.peers.values().filter(|peer| !peer.opened).count();
+
+        if opening != 0 && opened.len() < 3 {
+            return true;
+        }
+        if !self.had_peers && finding_peers {
+            return true;
+        }
+
+        for peer in opened.iter().take(3) {
+            if !peer.peer.remote_synced {
+                return true;
+            }
+            if core.length() == 0 && peer.peer.remote_length > 0 {
+                return true;
+            }
+            if peer.peer.remote_fork != core.fork() || peer.peer.remote_length <= core.length() {
+                continue;
+            }
+            if peer.peer.remote_ack_length != core.length() {
+                return true;
+            }
+            if peer.peer.remote_can_upgrade {
+                return true;
+            }
+        }
+
+        self.reorg_owner.is_some()
+            || self
+                .assigned
+                .get(&PendingRequest::Upgrade)
+                .is_some_and(|assignments| !assignments.is_empty())
+    }
+
+    fn upgrade_sync_frames(&mut self, core: &Hypercore) -> Vec<(PeerId, WireMessage)> {
+        self.expire_downloading_linger();
+        let downloading = self.is_downloading();
+        let allow_push = self.is_allowing_push();
+        self.peers
+            .iter_mut()
+            .filter_map(|(id, peer)| {
+                if peer.paused || !peer.opened {
+                    return None;
+                }
+                peer.peer
+                    .sync(core, downloading, allow_push)
+                    .map(|message| (*id, message))
+            })
+            .collect()
+    }
+
+    /// Mirror JS `replicator.onupgrade()` for a locally published head change.
+    pub(crate) fn on_local_upgrade(&mut self, core: &Hypercore) -> Vec<(PeerId, WireMessage)> {
+        self.requests
+            .lock()
+            .expect("replicator request registry poisoned")
+            .complete(PendingRequest::Upgrade);
+        self.upgrade_sync_frames(core)
+    }
+
+    /// Mirror JS `replicator.onhave()` range publication policy.
+    pub(crate) fn on_local_range(
+        &mut self,
+        core: &Hypercore,
+        start: u64,
+        length: u64,
+        drop: bool,
+    ) -> Vec<(PeerId, WireMessage)> {
+        self.peers
+            .iter_mut()
+            .filter_map(|(id, peer)| {
+                if peer.paused || !peer.opened {
+                    return None;
+                }
+                peer.peer
+                    .broadcast_range(core, start, length, drop, LAST_BLOCKS)
+                    .map(|message| (*id, message))
+            })
+            .collect()
+    }
+
+    /// Mirror the default SessionState/Core truncation publication order:
+    /// reset per-peer contiguous signalling, publish the dropped range, then
+    /// advertise the new authenticated head.
+    pub(crate) fn on_local_truncate(
+        &mut self,
+        core: &Hypercore,
+        new_length: u64,
+        truncated: u64,
+    ) -> Vec<(PeerId, WireMessage)> {
+        for peer in self.peers.values_mut() {
+            peer.peer.on_local_truncate(new_length);
+        }
+        let mut outgoing = if truncated == 0 {
+            Vec::new()
+        } else {
+            self.on_local_range(core, new_length, truncated, true)
+        };
+        outgoing.extend(self.on_local_upgrade(core));
+        outgoing
+    }
+
+    /// Attached peer ids in stable scheduler order.
+    pub fn peer_ids(&self) -> Vec<PeerId> {
+        self.peers
+            .iter()
+            .filter_map(|(id, peer)| peer.opened.then_some(*id))
+            .collect()
+    }
+
+    /// Encode one extension frame through the addressed peer so repeated-name
+    /// elision remains peer-local, exactly like Hypercore's Peer.extension().
+    pub fn extension(
+        &mut self,
+        peer: PeerId,
+        name: &str,
+        message: Vec<u8>,
+    ) -> Result<WireMessage, HypercoreError> {
+        Ok(self.peer_mut(peer)?.peer.extension(name, message))
+    }
+
+    /// Reconcile and assign the current logical request set.
+    pub(crate) async fn schedule(
+        &mut self,
+        core: &mut Hypercore,
+    ) -> Result<Vec<(PeerId, WireMessage)>, HypercoreError> {
+        let linger_expired = self.expire_downloading_linger();
+        let mut outgoing = if linger_expired {
+            self.upgrade_sync_frames(core)
+        } else {
+            Vec::new()
+        };
+        let pending = self.pending_requests(core)?;
+        outgoing.extend(self.schedule_skipping(core, &pending).await?);
+        Ok(outgoing)
+    }
+
+    /// Process one decoded peer message, service queued uploads, retire the
+    /// matching high-level request, then schedule other pending work.
+    pub async fn on_message(
+        &mut self,
+        core: &mut Hypercore,
+        id: PeerId,
+        message: WireMessage,
+    ) -> Result<ReplicatorStep, HypercoreError> {
+        let linger_expired = self.expire_downloading_linger();
+        let was_downloading = self.is_downloading();
+        let local_fork_before = core.fork();
+        let received_block = match &message {
+            WireMessage::Data(data) => data.block.as_ref().map(|block| block.index),
+            _ => None,
+        };
+        let received_upgrade =
+            matches!(&message, WireMessage::Data(data) if data.upgrade.is_some());
+        let received_reorg =
+            matches!(&message, WireMessage::Data(data) if data.fork > local_fork_before);
+        let response_id = match &message {
+            WireMessage::Data(data) if data.request != 0 => Some(data.request),
+            WireMessage::NoData(no_data) if no_data.request != 0 => Some(no_data.request),
+            _ => None,
+        };
+        let mut step = ReplicatorStep::default();
+        if linger_expired {
+            step.outgoing.extend(self.upgrade_sync_frames(core));
+        }
+        let (peer_step, uploads, invalid_uploads, reorg_in_progress) = {
+            let peer = self.peer_mut(id)?;
+            let peer_step = peer.peer.on_message(core, message).await?;
+            if peer_step.conflict_cleared {
+                peer.paused = false;
+            }
+            let invalid_before = peer.peer.invalid_requests();
+            let active = !peer.paused;
+            let uploads = peer
+                .peer
+                .drain_uploads_active(core, MAX_RANGES, active)
+                .await;
+            let invalid_after = peer.peer.invalid_requests();
+            peer.invalid_requests = invalid_after;
+            let reorg_in_progress = peer.peer.reorg_in_progress();
+            (
+                peer_step,
+                uploads,
+                invalid_after.saturating_sub(invalid_before),
+                reorg_in_progress,
+            )
+        };
+        let reorg_followups = if reorg_in_progress {
+            peer_step
+                .outgoing
+                .iter()
+                .filter_map(|message| match message {
+                    WireMessage::Request(request) if request.id != 0 => Some(request.id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        self.invalid_requests = self.invalid_requests.saturating_add(invalid_uploads as u64);
+        let uploads = uploads?;
+        let reorg_truncate = peer_step.reorg_truncate;
+        step.outgoing
+            .extend(peer_step.outgoing.into_iter().map(|message| (id, message)));
+        step.events = peer_step.events;
+        step.outgoing
+            .extend(uploads.into_iter().map(|message| (id, message)));
+        if let Some((new_length, truncated)) = reorg_truncate {
+            step.outgoing
+                .extend(self.on_local_truncate(core, new_length, truncated));
+        }
+
+        // Peer owns the low-level proof cursor, while Replicator owns the
+        // public upgrade request. Keep every follow-up reorg wire request under
+        // that same logical owner so `update()` cannot resolve after only the
+        // first proof fragment.
+        if reorg_in_progress {
+            self.reorg_owner = Some(id);
+            let assignments = self.assigned.entry(PendingRequest::Upgrade).or_default();
+            for wire in reorg_followups {
+                let owners = self.by_wire.entry((id, wire)).or_default();
+                if !owners.insert(PendingRequest::Upgrade) {
+                    continue;
+                }
+                assignments.push(Assignment { peer: id, wire });
+            }
+        }
+
+        // A matching Data frame is not a successful request by itself. Peer
+        // validation can classify it as InvalidData/INVALID_REQUEST after proof
+        // verification. Retire/retry only from the validated PeerEvent outcome.
+        if let Some(wire) = response_id {
+            let disposition = step.events.iter().find_map(|event| match event {
+                PeerEvent::Data { request, applied } if *request == wire => {
+                    Some((Ok(()), false, Some(*applied)))
+                }
+                PeerEvent::NoData { request, reason } if *request == wire => {
+                    Some((Err(*reason), false, None))
+                }
+                PeerEvent::InvalidData { request, .. } if *request == wire => {
+                    Some((Err(0), true, None))
+                }
+                _ => None,
+            });
+            if let Some((mut disposition, invalid_data, applied)) = disposition
+                && let Some(requests) = self.by_wire.remove(&(id, wire))
+            {
+                // A higher-fork response that neither applied a reorg nor
+                // established a reorg cursor is a neutral failed response, not
+                // a completed update.
+                if requests.contains(&PendingRequest::Upgrade)
+                    && received_reorg
+                    && applied == Some(false)
+                    && !reorg_in_progress
+                {
+                    disposition = Err(0);
+                }
+                for request in requests {
+                    let hold_reorg = request == PendingRequest::Upgrade && reorg_in_progress;
+                    if let Some(assignments) = self.assigned.get_mut(&request) {
+                        assignments
+                            .retain(|assignment| assignment.peer != id || assignment.wire != wire);
+                        if assignments.is_empty() {
+                            self.assigned.remove(&request);
+                        }
+                    }
+
+                    if let Err(reason) = disposition {
+                        self.retries = self.retries.saturating_add(1);
+                        if invalid_data {
+                            self.invalid_data = self.invalid_data.saturating_add(1);
+                            // Normal push mode tolerates occasional bad pushed
+                            // data, but JS always pauses a peer whose reorg
+                            // proof fails verification.
+                            if (received_reorg || !self.options.allow_push)
+                                && let Some(peer) = self.peers.get_mut(&id)
+                            {
+                                peer.paused = true;
+                            }
+                        } else if reason == INVALID_REQUEST {
+                            self.backoffs = self.backoffs.saturating_add(1);
+                            if let Some(peer) = self.peers.get_mut(&id) {
+                                peer.backoffs = peer.backoffs.saturating_add(1);
+                                if peer.backoffs >= MAX_BACKOFFS {
+                                    peer.paused = true;
+                                }
+                            }
+                        } else if reason == NOT_AVAILABLE {
+                            self.not_available_backoffs =
+                                self.not_available_backoffs.saturating_add(1);
+                            if let Some(peer) = self.peers.get_mut(&id) {
+                                peer.not_available_backoffs =
+                                    peer.not_available_backoffs.saturating_add(1);
+                                if peer.not_available_backoffs >= MAX_BACKOFFS {
+                                    peer.paused = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if hold_reorg {
+                        continue;
+                    }
+
+                    if request == PendingRequest::Upgrade && self.reorg_owner == Some(id) {
+                        self.reorg_owner = None;
+                    }
+                    if let Some(assignments) = self.assigned.remove(&request) {
+                        for assignment in assignments {
+                            let key = (assignment.peer, assignment.wire);
+                            let mut cancel = false;
+                            if let Some(owners) = self.by_wire.get_mut(&key) {
+                                owners.remove(&request);
+                                cancel = owners.is_empty();
+                            }
+                            if cancel {
+                                self.by_wire.remove(&key);
+                                if let Some(peer) = self.peers.get_mut(&assignment.peer)
+                                    && let Some(frame) = peer.peer.cancel(assignment.wire)
+                                {
+                                    step.outgoing.push((assignment.peer, frame));
+                                }
+                            }
+                        }
+                    }
+                    self.requests
+                        .lock()
+                        .expect("replicator request registry poisoned")
+                        .complete(request);
+                }
+
+                if disposition.is_ok() {
+                    if let Some(index) = received_block
+                        && core.has(index)
+                    {
+                        step.outgoing
+                            .extend(self.on_local_range(core, index, 1, false));
+                    }
+                    if received_upgrade {
+                        step.outgoing.extend(self.upgrade_sync_frames(core));
+                    }
+                }
+            }
+        }
+        if was_downloading && !self.is_downloading() {
+            step.outgoing.extend(self.upgrade_sync_frames(core));
+        }
+        Ok(step)
+    }
+
+    async fn schedule_skipping(
+        &mut self,
+        core: &mut Hypercore,
+        pending: &[PendingRequest],
+    ) -> Result<Vec<(PeerId, WireMessage)>, HypercoreError> {
+        let pending_set = pending.iter().copied().collect::<BTreeSet<_>>();
+        let released_wants = self
+            .wanted
+            .difference(&pending_set)
+            .copied()
+            .collect::<Vec<_>>();
+        self.wanted.clone_from(&pending_set);
+        let mut outgoing = Vec::new();
+        for request in released_wants {
+            for (peer_id, peer) in self.peers.iter_mut() {
+                if !peer.opened {
+                    continue;
+                }
+                outgoing.extend(
+                    peer.peer
+                        .clear_request_wants(request)
+                        .into_iter()
+                        .map(|message| (*peer_id, message)),
+                );
+            }
+        }
+        let stale = self
+            .assigned
+            .keys()
+            .filter(|request| !pending_set.contains(request))
+            .copied()
+            .collect::<Vec<_>>();
+        for request in stale {
+            let Some(assignments) = self.assigned.remove(&request) else {
+                continue;
+            };
+            for assignment in assignments {
+                let key = (assignment.peer, assignment.wire);
+                let mut cancel = false;
+                if let Some(owners) = self.by_wire.get_mut(&key) {
+                    owners.remove(&request);
+                    cancel = owners.is_empty();
+                }
+                if cancel {
+                    self.by_wire.remove(&key);
+                    if let Some(peer) = self.peers.get_mut(&assignment.peer)
+                        && let Some(frame) = peer.peer.cancel(assignment.wire)
+                    {
+                        outgoing.push((assignment.peer, frame));
+                    }
+                }
+            }
+        }
+
+        // Seek scheduling must not request a hash for a block that already has
+        // a block request inflight on another peer. JS checks its global block
+        // tracker here, not just the current peer's pending-request table.
+        let mut block_inflight = self
+            .assigned
+            .iter()
+            .filter_map(|(request, assignments)| match request {
+                PendingRequest::Get(index) if !assignments.is_empty() => Some(*index),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+
+        let mut peer_ids = self
+            .peers
+            .iter()
+            .filter_map(|(id, peer)| peer.opened.then_some(*id))
+            .collect::<Vec<_>>();
+        if peer_ids.is_empty() {
+            return Ok(outgoing);
+        }
+        peer_ids.shuffle(&mut self.rng);
+        let include_latest_block = self.options.always_latest_block
+            || self
+                .ranges
+                .lock()
+                .expect("replicator range registry poisoned")
+                .wants_latest_block();
+
+        for request in pending.iter().copied() {
+            if request == PendingRequest::Upgrade && self.reorg_owner.is_some() {
+                continue;
+            }
+            if self.assigned.contains_key(&request) {
+                continue;
+            }
+            if self.options.push_only {
+                // JS only lets `force` bypass push-only suppression for block
+                // requests. Seek, range and upgrade work remain disabled.
+                let forced_block = matches!(request, PendingRequest::Get(_))
+                    && self
+                        .requests
+                        .lock()
+                        .expect("replicator request registry poisoned")
+                        .forced(request);
+                if !forced_block {
+                    continue;
+                }
+            }
+            let mut assigned = false;
+            for peer_id in peer_ids.iter().copied() {
+                let owned = self
+                    .by_wire
+                    .range((peer_id, 0)..=(peer_id, u64::MAX))
+                    .count();
+                let Some(peer) = self.peers.get_mut(&peer_id) else {
+                    continue;
+                };
+                if !peer.opened || owned >= peer.max_inflight || peer.paused {
+                    continue;
+                }
+                let block_priority = if matches!(request, PendingRequest::Get(_))
+                    && self
+                        .requests
+                        .lock()
+                        .expect("replicator request registry poisoned")
+                        .explicit(request)
+                {
+                    1
+                } else {
+                    0
+                };
+                let auto_upgrade = request != PendingRequest::Upgrade
+                    && pending_set.contains(&PendingRequest::Upgrade)
+                    && !self.assigned.contains_key(&PendingRequest::Upgrade)
+                    && self.reorg_owner.is_none();
+                let event = request.event();
+                let messages = peer
+                    .peer
+                    .request_event_batch(
+                        core,
+                        &event,
+                        include_latest_block,
+                        block_priority,
+                        Some(&block_inflight),
+                        auto_upgrade,
+                        false,
+                        Some(request),
+                    )
+                    .await?;
+                let mut sent_request = false;
+                for message in messages {
+                    if let WireMessage::Request(wire_request) = &message {
+                        let wire_id = wire_request.id;
+                        self.assigned.entry(request).or_default().push(Assignment {
+                            peer: peer_id,
+                            wire: wire_id,
+                        });
+                        let owners = self.by_wire.entry((peer_id, wire_id)).or_default();
+                        owners.insert(request);
+                        if request != PendingRequest::Upgrade
+                            && wire_request.upgrade.is_some()
+                            && pending_set.contains(&PendingRequest::Upgrade)
+                            && owners.insert(PendingRequest::Upgrade)
+                        {
+                            self.assigned
+                                .entry(PendingRequest::Upgrade)
+                                .or_default()
+                                .push(Assignment {
+                                    peer: peer_id,
+                                    wire: wire_id,
+                                });
+                        }
+                        sent_request = true;
+                    }
+                    outgoing.push((peer_id, message));
+                }
+                if sent_request {
+                    if let PendingRequest::Get(index) = request {
+                        block_inflight.insert(index);
+                    }
+                    assigned = true;
+                    break;
+                }
+            }
+            if assigned {
+                // RandomIterator requeues productive peers. Re-shuffling here
+                // gives the next logical request a fresh peer order instead of
+                // pinning a long burst to one deterministic peer rotation.
+                peer_ids.shuffle(&mut self.rng);
+            }
+        }
+        // Hypercore JS permits up to three concurrent block inflights. Its
+        // HotswapQueue is consumed once per peer, with 48 eligible yields for
+        // one-owner blocks and 32 for two-owner blocks. Same-peer entries are
+        // skipped without consuming that budget. Hotswaps also intentionally
+        // bypass remoteUploading, unlike ordinary request selection.
+        let hotswap = self
+            .assigned
+            .iter()
+            .filter_map(|(request, assignments)| match request {
+                PendingRequest::Get(_) if !assignments.is_empty() && assignments.len() < 3 => {
+                    Some((
+                        assignments.len(),
+                        *request,
+                        assignments
+                            .iter()
+                            .map(|assignment| assignment.peer)
+                            .collect::<BTreeSet<_>>(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut one_inflight = hotswap
+            .iter()
+            .filter(|entry| entry.0 == 1)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut two_inflight = hotswap
+            .iter()
+            .filter(|entry| entry.0 == 2)
+            .cloned()
+            .collect::<Vec<_>>();
+        peer_ids.shuffle(&mut self.rng);
+        for candidate_id in peer_ids.iter().copied() {
+            let Some(candidate) = self.peers.get(&candidate_id) else {
+                continue;
+            };
+            let mut owned = self
+                .by_wire
+                .range((candidate_id, 0)..=(candidate_id, u64::MAX))
+                .count();
+            // JS compares integer inflight against a possibly half-integer
+            // limit. Integer admission therefore behaves as ceil(inf / 2).
+            let max_hotswaps = 16usize.max(candidate.max_inflight.div_ceil(2));
+            if !candidate.opened || candidate.paused || owned >= max_hotswaps {
+                continue;
+            }
+
+            one_inflight.shuffle(&mut self.rng);
+            two_inflight.shuffle(&mut self.rng);
+            for (queue, ticks) in [(&one_inflight, 48usize), (&two_inflight, 32usize)] {
+                let mut yielded = 0usize;
+                for (_, request, snapshot_owners) in queue.iter() {
+                    if owned >= max_hotswaps || yielded >= ticks {
+                        break;
+                    }
+
+                    let Some(assignments) = self.assigned.get(request) else {
+                        continue;
+                    };
+                    if assignments.is_empty() || assignments.len() >= 3 {
+                        continue;
+                    }
+                    // A peer that already owns this block is skipped without
+                    // consuming a HotswapQueue tick.
+                    if snapshot_owners.contains(&candidate_id)
+                        || assignments
+                            .iter()
+                            .any(|assignment| assignment.peer == candidate_id)
+                    {
+                        continue;
+                    }
+                    yielded += 1;
+
+                    let block_priority = if self
+                        .requests
+                        .lock()
+                        .expect("replicator request registry poisoned")
+                        .explicit(*request)
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    let auto_upgrade = pending_set.contains(&PendingRequest::Upgrade)
+                        && !self.assigned.contains_key(&PendingRequest::Upgrade)
+                        && self.reorg_owner.is_none();
+                    let event = request.event();
+                    let messages = self
+                        .peers
+                        .get_mut(&candidate_id)
+                        .expect("hotswap candidate disappeared")
+                        .peer
+                        .request_event_batch(
+                            core,
+                            &event,
+                            include_latest_block,
+                            block_priority,
+                            Some(&block_inflight),
+                            auto_upgrade,
+                            true,
+                            Some(*request),
+                        )
+                        .await?;
+                    for message in messages {
+                        if let WireMessage::Request(wire_request) = &message {
+                            let wire = wire_request.id;
+                            self.assigned.entry(*request).or_default().push(Assignment {
+                                peer: candidate_id,
+                                wire,
+                            });
+                            let owners = self.by_wire.entry((candidate_id, wire)).or_default();
+                            owners.insert(*request);
+                            if wire_request.upgrade.is_some()
+                                && pending_set.contains(&PendingRequest::Upgrade)
+                                && owners.insert(PendingRequest::Upgrade)
+                            {
+                                self.assigned
+                                    .entry(PendingRequest::Upgrade)
+                                    .or_default()
+                                    .push(Assignment {
+                                        peer: candidate_id,
+                                        wire,
+                                    });
+                            }
+                            self.hotswaps = self.hotswaps.saturating_add(1);
+                            owned += 1;
+                        }
+                        outgoing.push((candidate_id, message));
+                    }
+                }
+            }
+        }
+
+        Ok(outgoing)
+    }
+
+    fn peer_mut(&mut self, id: PeerId) -> Result<&mut AttachedPeer, HypercoreError> {
+        self.peers
+            .get_mut(&id)
+            .ok_or_else(|| HypercoreError::BadArgument {
+                context: format!("Unknown replication peer {id}"),
+            })
+    }
+
+    fn refresh_inflight_limits(&mut self) {
+        let min = self.options.min_inflight;
+        let max = self.options.max_inflight;
+        let peers = self.peers.values().filter(|peer| peer.opened).count();
+        for peer in self.peers.values_mut() {
+            peer.max_inflight = max_inflight(min, max, peer.udx, peer.rtt_ms, peers);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_inflight_matches_hypercore_transport_scaling() {
+        assert_eq!(max_inflight(16, 512, false, 1, 1), 48);
+        assert_eq!(max_inflight(16, 40, false, 500, 1), 40);
+        assert_eq!(max_inflight(16, 512, true, 25, 1), 16);
+        assert_eq!(max_inflight(16, 512, true, 100, 1), 32);
+        assert_eq!(max_inflight(16, 512, true, 100, 4), 16);
+        assert_eq!(max_inflight(16, 512, true, 200, 4), 32);
+        assert_eq!(max_inflight(16, 8, false, 1, 1), 8);
+        assert_eq!(max_inflight(0, 512, false, 1, 1), 0);
+    }
+
+    #[test]
+    fn runtime_inflight_range_is_stored_verbatim() {
+        let mut replicator = Replicator::with_seed(ReplicatorOptions::default(), 1);
+        replicator.set_inflight_range(32, 7);
+        assert_eq!(replicator.options.min_inflight, 32);
+        assert_eq!(replicator.options.max_inflight, 7);
+    }
+
+    #[test]
+    fn default_downloading_linger_matches_js_range() {
+        let replicator = Replicator::with_seed(ReplicatorOptions::default(), 1);
+        assert!((20_000..40_000).contains(&replicator.not_downloading_linger_ms));
+
+        let explicit = Replicator::with_seed(
+            ReplicatorOptions {
+                not_downloading_linger_ms: Some(0),
+                ..ReplicatorOptions::default()
+            },
+            1,
+        );
+        assert_eq!(explicit.not_downloading_linger_ms, 0);
+    }
+
+    #[test]
+    fn seeks_are_unique_and_keep_identity_when_the_span_moves() {
+        let mut requests = RequestRegistry::default();
+        let first = requests.attach_seek(42, 8, 0, 16, false);
+        let second = requests.attach_seek(42, 8, 0, 16, false);
+        assert_ne!(first, second);
+
+        let moved = requests.update_seek(first, 8, 24).expect("live seek");
+        assert!(matches!(
+            (first, moved),
+            (
+                PendingRequest::Seek { id: before, bytes: 42, padding: 8, .. },
+                PendingRequest::Seek { id: after, bytes: 42, padding: 8, start: 8, end: 24 }
+            ) if before == after
+        ));
+        assert!(!requests.pending.contains_key(&first));
+        assert!(requests.pending.contains_key(&moved));
+        assert!(requests.pending.contains_key(&second));
+    }
+}

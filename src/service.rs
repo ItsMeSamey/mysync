@@ -4608,47 +4608,26 @@ impl CenteralService {
             return;
         };
 
-        if let Some(incoming_counter) = incoming_kv_revision {
-            let mut state = self.state.lock().await;
-            let previous = state
-                .kv_revision_sequences
-                .get(&resource_storage_id)
-                .copied();
-            if incoming_counter > previous.unwrap_or(0) {
-                state
-                    .kv_revision_sequences
-                    .insert(resource_storage_id.clone(), incoming_counter);
-                if self.persist(&state).is_err() {
-                    match previous {
-                        Some(counter) => {
-                            state
-                                .kv_revision_sequences
-                                .insert(resource_storage_id.clone(), counter);
-                        }
-                        None => {
-                            state.kv_revision_sequences.remove(&resource_storage_id);
-                        }
-                    }
-                    return;
-                }
-            }
-        }
-
         // Exact core dedupe is rebuilt lazily from authoritative core blocks after
-        // restart, then cached in memory. File mutations use per-path revisions below.
-        if matches!(&mutation, ResourceMutation::CoreBlock { .. }) {
+        // restart, then cached in memory. A duplicate skips only the backend append:
+        // durable ordering/resource metadata still has to converge after a prior
+        // registry-persistence failure.
+        let core_already_applied = if matches!(&mutation, ResourceMutation::CoreBlock { .. }) {
             match self.core_mutation_seen(&canonical_resource, mutation_id).await {
-                Ok(true) | Err(_) => return,
-                Ok(false) => {}
+                Ok(seen) => seen,
+                Err(_) => return,
             }
-        }
+        } else {
+            false
+        };
 
         let path = self.resource_path(&canonical_resource.key);
-        if self
-            .backends
-            .create(path.clone(), canonical_resource.kind)
-            .await
-            .is_err()
+        if !core_already_applied
+            && self
+                .backends
+                .create(path.clone(), canonical_resource.kind)
+                .await
+                .is_err()
         {
             return;
         }
@@ -4669,41 +4648,45 @@ impl CenteralService {
         // the in-process flight guard serializes identical concurrent deliveries.
 
         let applied_mutation = mutation.clone();
-        let applied = match mutation {
-            ResourceMutation::CoreBlock { block }
-                if matches!(
-                    canonical_resource.kind,
-                    ResourceKind::KeyValue | ResourceKind::AppendOnlyLog
-                ) =>
-            {
-                match encode_core_entry(mutation_id, &block) {
-                    Ok(stored) => self.backends.append(path.clone(), stored).await.map(|_| ()),
-                    Err(error) => Err(error),
+        let applied = if core_already_applied {
+            Ok(())
+        } else {
+            match mutation {
+                ResourceMutation::CoreBlock { block }
+                    if matches!(
+                        canonical_resource.kind,
+                        ResourceKind::KeyValue | ResourceKind::AppendOnlyLog
+                    ) =>
+                {
+                    match encode_core_entry(mutation_id, &block) {
+                        Ok(stored) => self.backends.append(path.clone(), stored).await.map(|_| ()),
+                        Err(error) => Err(error),
+                    }
                 }
+                ResourceMutation::FilePut { path: name, bytes }
+                    if matches!(
+                        canonical_resource.kind,
+                        ResourceKind::Hyperdrive | ResourceKind::BlobStore
+                    ) =>
+                {
+                    self.backends
+                        .file(path.clone(), FileOperation::Put(name, bytes))
+                        .await
+                        .map(|_| ())
+                }
+                ResourceMutation::FileDelete { path: name }
+                    if matches!(
+                        canonical_resource.kind,
+                        ResourceKind::Hyperdrive | ResourceKind::BlobStore
+                    ) =>
+                {
+                    self.backends
+                        .file(path.clone(), FileOperation::Delete(name))
+                        .await
+                        .map(|_| ())
+                }
+                _ => Err("resource mutation kind does not match resource".into()),
             }
-            ResourceMutation::FilePut { path: name, bytes }
-                if matches!(
-                    canonical_resource.kind,
-                    ResourceKind::Hyperdrive | ResourceKind::BlobStore
-                ) =>
-            {
-                self.backends
-                    .file(path.clone(), FileOperation::Put(name, bytes))
-                    .await
-                    .map(|_| ())
-            }
-            ResourceMutation::FileDelete { path: name }
-                if matches!(
-                    canonical_resource.kind,
-                    ResourceKind::Hyperdrive | ResourceKind::BlobStore
-                ) =>
-            {
-                self.backends
-                    .file(path.clone(), FileOperation::Delete(name))
-                    .await
-                    .map(|_| ())
-            }
-            _ => Err("resource mutation kind does not match resource".into()),
         };
         if applied.is_err() {
             return;
@@ -4737,6 +4720,10 @@ impl CenteralService {
             .resource_mutation_sequences
             .get(&resource_storage_id)
             .copied();
+        let previous_kv_clock = state
+            .kv_revision_sequences
+            .get(&resource_storage_id)
+            .copied();
         let previous_tombstones = state.file_tombstones.get(&resource_storage_id).cloned();
         let previous_revisions = state.file_revisions.get(&resource_storage_id).cloned();
         let resource_was_present = state
@@ -4758,6 +4745,13 @@ impl CenteralService {
             state.resources.push(canonical_resource.clone());
         }
         advance_resource_mutation_clock(&mut state, &resource_storage_id, mutation_id);
+        if let Some(incoming_counter) = incoming_kv_revision {
+            let counter = state
+                .kv_revision_sequences
+                .entry(resource_storage_id.clone())
+                .or_default();
+            *counter = (*counter).max(incoming_counter);
+        }
         let tombstones = state
             .file_tombstones
             .entry(resource_storage_id.clone())
@@ -4805,6 +4799,16 @@ impl CenteralService {
                 }
                 None => {
                     state.resource_mutation_sequences.remove(&resource_storage_id);
+                }
+            }
+            match previous_kv_clock {
+                Some(counter) => {
+                    state
+                        .kv_revision_sequences
+                        .insert(resource_storage_id.clone(), counter);
+                }
+                None => {
+                    state.kv_revision_sequences.remove(&resource_storage_id);
                 }
             }
             match previous_tombstones {
@@ -13183,6 +13187,81 @@ mod tests {
         .unwrap();
         let local = centeral_core::kv::KvOp::decode(&local).unwrap();
         assert_eq!(local.revision.counter, remote_counter + 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_core_replay_repairs_missing_durable_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [75; 32];
+        service.state.lock().await.devices.push(DeviceRecord {
+            id: hex::encode(peer),
+            name: "Phone".into(),
+            platform: "android".into(),
+            added_at: 1,
+            last_seen_at: 1,
+            current: false,
+            revoked: false,
+        });
+        let resource = ResourceRecord {
+            key: ResourceKey {
+                app_id: "sync.app".into(),
+                resource_id: "recovered-kv".into(),
+            },
+            display_name: "Recovered KV".into(),
+            kind: ResourceKind::KeyValue,
+            public_key: String::new(),
+            metadata: BTreeMap::new(),
+        };
+        let storage = storage_id(&resource.key);
+        let mutation_id = format!(
+            "{:016x}{}{}{}",
+            9_u64,
+            hex::encode(peer),
+            storage,
+            "00".repeat(8)
+        );
+        let remote_counter = 700_u64;
+        let block = centeral_core::kv::KvOp::put(
+            "key",
+            b"already durable".to_vec(),
+            centeral_core::kv::Revision {
+                counter: remote_counter,
+                writer: peer,
+            },
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let backend_path = service.resource_path(&resource.key);
+        service
+            .backends
+            .create(backend_path.clone(), ResourceKind::KeyValue)
+            .await
+            .unwrap();
+        service
+            .backends
+            .append(
+                backend_path,
+                encode_core_entry(&mutation_id, &block).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        service
+            .apply_resource_mutation(
+                peer,
+                "",
+                resource.clone(),
+                &mutation_id,
+                ResourceMutation::CoreBlock { block },
+            )
+            .await;
+
+        let state = service.state.lock().await;
+        assert!(state.resources.iter().any(|item| item == &resource));
+        assert_eq!(state.resource_mutation_sequences.get(&storage), Some(&9));
+        assert_eq!(state.kv_revision_sequences.get(&storage), Some(&remote_counter));
     }
 
     #[tokio::test]

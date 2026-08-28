@@ -10,6 +10,8 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 const CONNECTION_QUEUE: usize = 256;
 const INCOMING_QUEUE: usize = 1_024;
 const MAX_TRANSPORT_CONNECTIONS: usize = 32_768;
+const MAX_DIRECT_ENDPOINTS: usize = 32;
+const PEER_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 #[derive(Clone)]
 struct ConnectionEntry {
     generation: u64,
@@ -143,6 +145,9 @@ impl Swarm {
         if endpoints.is_empty() {
             return Err("no invite endpoints were provided".into());
         }
+        if endpoints.len() > MAX_DIRECT_ENDPOINTS {
+            return Err("too many invite endpoints were provided".into());
+        }
         let mut addresses = Vec::with_capacity(endpoints.len());
         for endpoint in endpoints {
             let address = endpoint
@@ -188,13 +193,27 @@ impl Swarm {
             .map(|entry| entry.sender.clone())
             .ok_or_else(|| "peer is not connected".to_string())?;
         let (ack_tx, ack_rx) = oneshot::channel();
-        sender
-            .send(OutgoingFrame { bytes, ack: ack_tx })
-            .await
-            .map_err(|_| "peer connection closed".to_string())?;
-        ack_rx
-            .await
-            .map_err(|_| "peer connection closed before write completed".to_string())?
+        match tokio::time::timeout(
+            PEER_SEND_TIMEOUT,
+            sender.send(OutgoingFrame { bytes, ack: ack_tx }),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err("peer connection closed".into()),
+            Err(_) => {
+                self.disconnect(peer);
+                return Err("peer send queue timed out".into());
+            }
+        }
+        match tokio::time::timeout(PEER_SEND_TIMEOUT, ack_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("peer connection closed before write completed".into()),
+            Err(_) => {
+                self.disconnect(peer);
+                Err("peer stream write timed out".into())
+            }
+        }
     }
 
     /// Closes the retained encrypted stream to a peer immediately.

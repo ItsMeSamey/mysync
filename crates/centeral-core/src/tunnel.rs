@@ -141,6 +141,9 @@ impl Datagram {
             return Err(Error::Protocol("truncated datagram".into()));
         }
         let length = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+        if length > MAX_UDP_PAYLOAD {
+            return Err(Error::Protocol("UDP datagram exceeds 65507 bytes".into()));
+        }
         if bytes.len() != length + 2 {
             return Err(Error::Protocol("invalid datagram length".into()));
         }
@@ -177,6 +180,15 @@ mod tests {
         )
         .unwrap();
         request.authorize(&acl, &user.public_key(), 1).unwrap();
+    }
+
+    #[test]
+    fn oversized_encoded_datagram_is_rejected() {
+        let length = MAX_UDP_PAYLOAD + 1;
+        let mut bytes = Vec::with_capacity(length + 2);
+        bytes.extend_from_slice(&(length as u16).to_be_bytes());
+        bytes.resize(length + 2, 0);
+        assert!(Datagram::decode(&bytes).is_err());
     }
 
     #[test]

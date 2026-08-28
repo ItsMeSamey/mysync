@@ -665,7 +665,12 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
             rand_suffix()
         ));
 
-        let mut temp_file = match tokio::fs::File::create(&temp_path).await {
+        let mut temp_file = match tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp_path)
+            .await
+        {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("error: failed to create temp file: {e}");

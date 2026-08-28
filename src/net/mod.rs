@@ -380,13 +380,22 @@ fn spawn_connection(
                         let _ = ack.send(Err("peer connection was replaced".into()));
                         break;
                     }
-                    match connection.peer.stream.write(&bytes).await {
-                        Ok(()) => {
+                    match tokio::time::timeout(
+                        PEER_SEND_TIMEOUT,
+                        connection.peer.stream.write(&bytes),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
                             let _ = ack.send(Ok(()));
                         }
-                        Err(error) => {
+                        Ok(Err(error)) => {
                             let message = format!("peer stream write failed: {error}");
                             let _ = ack.send(Err(message));
+                            break;
+                        }
+                        Err(_) => {
+                            let _ = ack.send(Err("peer stream write timed out".into()));
                             break;
                         }
                     }

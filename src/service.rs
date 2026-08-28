@@ -4239,6 +4239,9 @@ impl CenteralService {
             if !own_device && !sender_role.is_some_and(GroupRole::can_write) {
                 return;
             }
+            if state.pending_resource_deletions.contains(&resource.key) {
+                return;
+            }
             if let Some(existing) = state.resources.iter().find(|item| item.key == resource.key) {
                 if existing != &resource {
                     return;
@@ -4368,6 +4371,10 @@ impl CenteralService {
         let sender_device = hex::encode(peer);
         let sender = self.peer_account_id(peer);
         let resource_storage_id = storage_id(&resource.key);
+        let _lifecycle_guard = self
+            .resource_lifecycle_lock(&resource_storage_id)
+            .lock_owned()
+            .await;
         let _file_mutation_guard = match &mutation {
             ResourceMutation::FilePut { path, .. } | ResourceMutation::FileDelete { path } => {
                 Some(
@@ -4395,7 +4402,7 @@ impl CenteralService {
                     .map(|member| member.role)
             });
             let authorized = own_device || sender_role.is_some_and(GroupRole::can_write);
-            if !authorized {
+            if !authorized || state.pending_resource_deletions.contains(&resource.key) {
                 return;
             }
             let resource_entity = resource_entity_id(&resource.key);
@@ -4546,6 +4553,9 @@ impl CenteralService {
                 .await;
         }
         let mut state = self.state.lock().await;
+        if state.pending_resource_deletions.contains(&canonical_resource.key) {
+            return;
+        }
         if let ResourceMutation::FilePut { path: file_path, .. }
         | ResourceMutation::FileDelete { path: file_path } = &applied_mutation
             && state.file_revisions.get(&resource_storage_id).is_some_and(|revisions| {
@@ -5915,12 +5925,30 @@ impl CenteralService {
         if block.len() > MAX_RESOURCE_MUTATION_BYTES {
             return Err("resource mutation exceeds maximum replicated size".into());
         }
+        let storage = storage_id(&resource.key);
+        let _lifecycle_guard = self.resource_lifecycle_lock(&storage).lock_owned().await;
+        {
+            let state = self.state.lock().await;
+            if state.pending_resource_deletions.contains(&resource.key)
+                || !state.resources.iter().any(|item| item.key == resource.key)
+            {
+                return Err("resource was deleted before the mutation could be applied".into());
+            }
+        }
         self.ensure_core_mutation_index(resource).await?;
         let mutation_id = self.reserve_mutation_id(&resource.key).await?;
         let stored = encode_core_entry(&mutation_id, &block)?;
         self.backends
             .append(self.resource_path(&resource.key), stored)
             .await?;
+        {
+            let state = self.state.lock().await;
+            if state.pending_resource_deletions.contains(&resource.key)
+                || !state.resources.iter().any(|item| item.key == resource.key)
+            {
+                return Err("resource was deleted while the mutation was being applied".into());
+            }
+        }
         self.remember_core_mutation(&resource.key, &mutation_id).await;
         self.broadcast_resource_mutation(
             resource.clone(),
@@ -5985,6 +6013,14 @@ impl CenteralService {
 
     async fn ensure_resource_write(&self, resource: &ResourceRecord) -> Result<(), Box<Response>> {
         let state = self.state.lock().await;
+        if state.pending_resource_deletions.contains(&resource.key)
+            || !state.resources.iter().any(|item| item.key == resource.key)
+        {
+            return Err(Box::new(rejected(
+                "not_found",
+                "application resource is no longer registered",
+            )));
+        }
         let entity_id = resource_entity_id(&resource.key);
         let owner = state.resource_owners.get(&entity_id);
         let locally_owned = owner
@@ -6049,6 +6085,11 @@ impl CenteralService {
             Err(response) => return *response,
         };
         let drive_path = self.resource_path(&resource.key);
+        let resource_storage_id = storage_id(&resource.key);
+        let _lifecycle_guard = self
+            .resource_lifecycle_lock(&resource_storage_id)
+            .lock_owned()
+            .await;
         let mutation = match &operation {
             FileOperation::Put(path, bytes) => Some(ResourceMutation::FilePut {
                 path: path.clone(),
@@ -6062,7 +6103,7 @@ impl CenteralService {
         let _file_mutation_guard = match &mutation {
             Some(ResourceMutation::FilePut { path, .. })
             | Some(ResourceMutation::FileDelete { path }) => Some(
-                self.file_mutation_lock(&storage_id(&resource.key), path)
+                self.file_mutation_lock(&resource_storage_id, path)
                     .lock_owned()
                     .await,
             ),
@@ -6129,7 +6170,14 @@ impl CenteralService {
                     };
                     {
                         let mut state = self.state.lock().await;
-                        let resource_storage_id = storage_id(&resource.key);
+                        if state.pending_resource_deletions.contains(&resource.key)
+                            || !state.resources.iter().any(|item| item.key == resource.key)
+                        {
+                            return rejected(
+                                "not_found",
+                                "application resource was deleted while the mutation was being applied",
+                            );
+                        }
                         if state.file_revisions.get(&resource_storage_id).is_some_and(|revisions| {
                             !revisions.contains_key(&mutation_path)
                                 && revisions.len() >= MAX_RESOURCE_FILE_PATHS
@@ -12666,6 +12714,58 @@ mod tests {
                 .await,
             Response::Value(Some(b"from phone".to_vec()))
         );
+    }
+
+    #[tokio::test]
+    async fn pending_resource_deletion_blocks_replicated_resurrection() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [72; 32];
+        let key = ResourceKey {
+            app_id: "sync.app".into(),
+            resource_id: "deleted-folder".into(),
+        };
+        service.state.lock().await.devices.push(DeviceRecord {
+            id: hex::encode(peer),
+            name: "Phone".into(),
+            platform: "android".into(),
+            added_at: 1,
+            last_seen_at: 1,
+            current: false,
+            revoked: false,
+        });
+        service
+            .state
+            .lock()
+            .await
+            .pending_resource_deletions
+            .push(key.clone());
+        let resource = ResourceRecord {
+            key: key.clone(),
+            display_name: "Deleted folder".into(),
+            kind: ResourceKind::Hyperdrive,
+            public_key: String::new(),
+            metadata: BTreeMap::new(),
+        };
+
+        service
+            .apply_resource_mutation(
+                peer,
+                "",
+                resource,
+                "device-mutation",
+                ResourceMutation::FilePut {
+                    path: "phone.txt".into(),
+                    bytes: b"from phone".to_vec(),
+                },
+            )
+            .await;
+
+        let state = service.state.lock().await;
+        assert!(!state.resources.iter().any(|resource| resource.key == key));
+        assert!(state.pending_resource_deletions.contains(&key));
+        drop(state);
+        assert!(!service.resource_path(&key).exists());
     }
 
     #[tokio::test]

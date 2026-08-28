@@ -10603,6 +10603,45 @@ fn valid_account_state_shape(
         && tunnels.iter().all(valid_tunnel_record_shape)
 }
 
+fn valid_fingerprint_map(map: &BTreeMap<String, String>, max_entries: usize) -> bool {
+    map.len() <= max_entries
+        && map.iter().all(|(entity, fingerprint)| {
+            !entity.is_empty()
+                && entity.len() <= 4096
+                && fingerprint.len() <= 64
+                && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+fn valid_storage_id(storage_id: &str) -> bool {
+    storage_id.len() == 64 && storage_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_file_revision_state(
+    revisions: &BTreeMap<String, BTreeMap<String, String>>,
+    tombstones: &BTreeMap<String, BTreeSet<String>>,
+    allowed_storage_ids: &HashSet<String>,
+) -> bool {
+    let max_scoped_resources = MAX_ACCOUNT_RESOURCES + MAX_PENDING_RESOURCE_DELETIONS;
+    if revisions.len() > max_scoped_resources || tombstones.len() > max_scoped_resources {
+        return false;
+    }
+    revisions.iter().all(|(storage_id, paths)| {
+        allowed_storage_ids.contains(storage_id)
+            && valid_storage_id(storage_id)
+            && paths.len() <= MAX_RESOURCE_FILE_PATHS
+            && paths.iter().all(|(path, revision)| {
+                path.len() <= MAX_RESOURCE_PATH_BYTES
+                    && valid_resource_mutation_id(revision, storage_id)
+            })
+    }) && tombstones.iter().all(|(storage_id, paths)| {
+        allowed_storage_ids.contains(storage_id)
+            && valid_storage_id(storage_id)
+            && paths.len() <= MAX_RESOURCE_FILE_PATHS
+            && paths.iter().all(|path| path.len() <= MAX_RESOURCE_PATH_BYTES)
+    })
+}
+
 fn valid_session_route_shape(route: &SessionRoute) -> bool {
     validate_public_key(&route.account_public_key).is_ok()
         && route
@@ -10653,7 +10692,8 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
         return false;
     }
     if state.session_routes.iter().any(|(session_id, routes)| {
-        session_id.is_empty()
+        !session_ids.contains(session_id.as_str())
+            || session_id.is_empty()
             || session_id.len() > MAX_SESSION_ID_BYTES
             || routes.len() > MAX_SESSION_ROUTES
             || routes.iter().any(|route| !valid_session_route_shape(route))
@@ -10670,12 +10710,93 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
         return false;
     }
 
-    state.device_pairing_requests.iter().all(valid_device_pairing_request)
-        && state.pending_pairing_commits.iter().all(|(device_id, code_hash)| {
+    if !state.device_pairing_requests.iter().all(valid_device_pairing_request)
+        || !state.pending_pairing_commits.iter().all(|(device_id, code_hash)| {
             validate_public_key(device_id).is_ok()
                 && code_hash.len() == 64
                 && code_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
+        || state.group_revisions.len() > MAX_ACCOUNT_GROUPS
+        || state.group_tombstones.len() > MAX_REPLICATION_TOMBSTONES
+        || state.group_revision_sequences.len()
+            > MAX_ACCOUNT_GROUPS + MAX_REPLICATION_TOMBSTONES
+        || state.group_revisions.iter().any(|(group_id, revision)| {
+            group_id.is_empty()
+                || group_id.len() > 1024
+                || revision.len() > MAX_REVISION_BYTES
+        })
+        || state.group_tombstones.iter().any(|(group_id, revision)| {
+            group_id.is_empty()
+                || group_id.len() > 1024
+                || revision.len() > MAX_REVISION_BYTES
+        })
+        || state.group_revision_sequences.keys().any(|group_id| {
+            group_id.is_empty() || group_id.len() > 1024
+        })
+        || !valid_fingerprint_map(
+            &state.account_entity_fingerprints.apps,
+            MAX_ACCOUNT_APPS,
+        )
+        || !valid_fingerprint_map(
+            &state.account_entity_fingerprints.resources,
+            MAX_ACCOUNT_RESOURCES,
+        )
+        || !valid_fingerprint_map(
+            &state.account_entity_fingerprints.people,
+            MAX_ACCOUNT_PEOPLE,
+        )
+        || !valid_fingerprint_map(
+            &state.account_entity_fingerprints.connection_requests,
+            MAX_PENDING_CONNECTION_REQUESTS,
+        )
+        || !valid_fingerprint_map(
+            &state.account_entity_fingerprints.pending_connection_decisions,
+            MAX_PENDING_CONNECTION_REQUESTS,
+        )
+        || !valid_fingerprint_map(
+            &state.account_entity_fingerprints.pending_disconnects,
+            MAX_PENDING_CONNECTION_REQUESTS,
+        )
+        || !valid_fingerprint_map(
+            &state.account_entity_fingerprints.tunnels,
+            MAX_ACCOUNT_TUNNELS,
+        )
+        || [
+            &state.account_state_fingerprints.connection_policy,
+            &state.account_state_fingerprints.apps,
+            &state.account_state_fingerprints.resources,
+            &state.account_state_fingerprints.people,
+            &state.account_state_fingerprints.connection_requests,
+            &state.account_state_fingerprints.pending_connection_decisions,
+            &state.account_state_fingerprints.pending_disconnects,
+            &state.account_state_fingerprints.tunnels,
+        ]
+        .into_iter()
+        .any(|fingerprint| fingerprint.len() > 64)
+    {
+        return false;
+    }
+
+    let allowed_storage_ids = state
+        .resources
+        .iter()
+        .map(|resource| storage_id(&resource.key))
+        .chain(state.pending_resource_deletions.iter().map(storage_id))
+        .collect::<HashSet<_>>();
+    let max_scoped_resources = MAX_ACCOUNT_RESOURCES + MAX_PENDING_RESOURCE_DELETIONS;
+    let valid_clock_map = |map: &BTreeMap<String, u64>| {
+        map.len() <= max_scoped_resources
+            && map
+                .keys()
+                .all(|storage_id| allowed_storage_ids.contains(storage_id) && valid_storage_id(storage_id))
+    };
+    valid_clock_map(&state.resource_mutation_sequences)
+        && valid_clock_map(&state.kv_revision_sequences)
+        && valid_file_revision_state(
+            &state.file_revisions,
+            &state.file_tombstones,
+            &allowed_storage_ids,
+        )
 }
 
 fn valid_group_record_shape(group: &GroupRecord) -> bool {
@@ -13609,6 +13730,18 @@ mod tests {
             apps,
             ..ServiceState::default()
         };
+        persist_state(temp.path(), &state, None).unwrap();
+        let error = CenteralService::open(temp.path().to_path_buf()).unwrap_err();
+        assert!(error.contains("service registry is malformed"));
+    }
+
+    #[test]
+    fn startup_rejects_orphaned_resource_clock_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = ServiceState::default();
+        state
+            .resource_mutation_sequences
+            .insert(hex::encode([9_u8; 32]), 7);
         persist_state(temp.path(), &state, None).unwrap();
         let error = CenteralService::open(temp.path().to_path_buf()).unwrap_err();
         assert!(error.contains("service registry is malformed"));

@@ -540,16 +540,14 @@ impl Hyperdrive {
                     Error::InvalidBlockMap("mapped blob byteLength overflows u64".into())
                 })
             })?;
-            if mapped_length != id.byte_length {
-                return Err(Error::InvalidBlockMap(format!(
-                    "block map byteLength {mapped_length} does not match blob byteLength {}",
-                    id.byte_length
-                )));
-            }
+            // For block-map blobs, `id.byte_length` describes the encoded map itself,
+            // not the logical bytes referenced by its entries. Size the returned value from
+            // the mapped entries, but do not eagerly reserve an attacker-controlled total.
             let capacity = usize::try_from(mapped_length).map_err(|_| {
                 Error::InvalidBlockMap("logical blob length overflows usize".into())
             })?;
-            let mut output = Vec::with_capacity(capacity);
+            let eager_capacity = BLOB_BLOCK_SIZE.checked_mul(16).unwrap_or(BLOB_BLOCK_SIZE);
+            let mut output = Vec::with_capacity(capacity.min(eager_capacity));
             for mapped in map {
                 let block = self
                     .content

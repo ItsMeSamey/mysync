@@ -51,6 +51,7 @@ const BITFIELD_PAGE_BYTES: u64 = 4096;
 const JS_MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
 const LEGACY_OPLOG_MAX_BYTES: u64 = 8_192 + MAX_OPLOG_ENTRIES_BYTE_SIZE;
 const MAX_DEVICE_FILE_BYTES: u64 = 1024 * 1024;
+const SNAPSHOT_COMMAND_QUEUE: usize = 64;
 
 const TL_HEAD: u64 = 0;
 const TL_CORE_BY_DKEY: u64 = 1;
@@ -696,7 +697,7 @@ enum SnapshotCommand {
 /// thread so the snapshot can own one stable sequence point without unsafe
 /// self-references or checkpoint-directory copies.
 struct CorestoreSnapshotReader {
-    tx: mpsc::Sender<SnapshotCommand>,
+    tx: mpsc::SyncSender<SnapshotCommand>,
     worker: StdMutex<Option<JoinHandle<()>>>,
 }
 
@@ -709,7 +710,7 @@ impl fmt::Debug for CorestoreSnapshotReader {
 
 impl CorestoreSnapshotReader {
     fn new(db: Arc<CorestoreDb>) -> Result<Arc<Self>, HypercoreError> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(SNAPSHOT_COMMAND_QUEUE);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("hypercore-corestore-snapshot".into())

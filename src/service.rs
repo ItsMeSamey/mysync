@@ -672,6 +672,35 @@ impl CenteralService {
         state_key: Option<[u8; 32]>,
     ) -> Result<Self, String> {
         let mut state = load_state(&base_path, state_key.as_ref())?;
+        if !state.local_public_key.is_empty() {
+            validate_public_key(&state.local_public_key)
+                .map_err(|_| "persisted account public key is malformed".to_string())?;
+        }
+        if !state.current_device_id.is_empty() {
+            validate_public_key(&state.current_device_id)
+                .map_err(|_| "persisted current device id is malformed".to_string())?;
+        }
+        if !valid_device_records(&state.devices) {
+            return Err("persisted device registry is malformed or exceeds provider limits".into());
+        }
+        if !state.current_device_id.is_empty()
+            && state
+                .devices
+                .iter()
+                .find(|device| device.id == state.current_device_id)
+                .is_some_and(|device| device.revoked)
+        {
+            return Err("persisted current device is revoked".into());
+        }
+        if !state.current_device_id.is_empty()
+            && !state
+                .devices
+                .iter()
+                .any(|device| device.id == state.current_device_id)
+            && state.devices.len() >= MAX_ACCOUNT_DEVICES
+        {
+            return Err("persisted device registry has no capacity for the current device".into());
+        }
         let mut dirty = sanitize_persisted_events(&mut state);
         state.next_event_sequence = state.next_event_sequence.max(
             unix_millis().saturating_mul(1_000_000),
@@ -13384,6 +13413,53 @@ mod tests {
             .expect("event waiter was not notified")
             .unwrap();
         assert!(matches!(response, Response::Events(events) if !events.is_empty()));
+    }
+
+    #[test]
+    fn startup_rejects_revoked_current_device_in_registry() {
+        let temp = tempfile::tempdir().unwrap();
+        let current = hex::encode([33_u8; 32]);
+        let state = ServiceState {
+            local_public_key: hex::encode([34_u8; 32]),
+            current_device_id: current.clone(),
+            devices: vec![DeviceRecord {
+                id: current,
+                name: "Revoked phone".into(),
+                platform: "android".into(),
+                added_at: 1,
+                last_seen_at: 1,
+                current: true,
+                revoked: true,
+            }],
+            ..ServiceState::default()
+        };
+        persist_state(temp.path(), &state, None).unwrap();
+        let error = CenteralService::open(temp.path().to_path_buf()).unwrap_err();
+        assert!(error.contains("current device is revoked"));
+    }
+
+    #[test]
+    fn startup_rejects_duplicate_persisted_devices() {
+        let temp = tempfile::tempdir().unwrap();
+        let current = hex::encode([35_u8; 32]);
+        let device = DeviceRecord {
+            id: current.clone(),
+            name: "Phone".into(),
+            platform: "android".into(),
+            added_at: 1,
+            last_seen_at: 1,
+            current: true,
+            revoked: false,
+        };
+        let state = ServiceState {
+            local_public_key: hex::encode([36_u8; 32]),
+            current_device_id: current,
+            devices: vec![device.clone(), device],
+            ..ServiceState::default()
+        };
+        persist_state(temp.path(), &state, None).unwrap();
+        let error = CenteralService::open(temp.path().to_path_buf()).unwrap_err();
+        assert!(error.contains("device registry is malformed"));
     }
 
     #[tokio::test]

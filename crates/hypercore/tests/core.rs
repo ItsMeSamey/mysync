@@ -779,7 +779,7 @@ async fn failed_purge_still_closes_core() -> Result<()> {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test(async_test)]
-async fn failed_compaction_reopens_disk_storage() -> Result<()> {
+async fn compaction_ignores_stale_legacy_temp_path() -> Result<()> {
     let dir = Builder::new()
         .prefix("hypercore_compact_failure")
         .tempdir()?;
@@ -789,10 +789,10 @@ async fn failed_compaction_reopens_disk_storage() -> Result<()> {
     core.append(b"before").await?;
     core.flush().await?;
 
-    // compact_sparse_file removes a stale temporary file first. A directory at that path makes
-    // the operation fail without altering the original store, exercising the reopen-on-error path.
+    // Old versions used this predictable path. A stale entry there must neither block nor be
+    // reused by compaction now that staging files are created under exclusive unique names.
     std::fs::create_dir(path.join("tree.compact-tmp"))?;
-    assert!(core.compact().await.is_err());
+    core.compact().await?;
 
     assert_eq!(core.get(0).await?.as_deref(), Some(b"before".as_slice()));
     core.append(b"after").await?;

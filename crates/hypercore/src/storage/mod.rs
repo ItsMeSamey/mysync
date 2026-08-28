@@ -195,13 +195,38 @@ fn compact_sparse_file(path: &Path) -> Result<(), HypercoreError> {
     if !path.exists() {
         return Ok(());
     }
-    let tmp = path.with_extension("compact-tmp");
-    if tmp.exists() {
-        std::fs::remove_file(&tmp)?;
+    let mut tmp = None;
+    for _ in 0..16 {
+        let candidate = path.with_extension(format!(
+            "compact-tmp-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
+    let Some((tmp, mut target)) = tmp else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique compaction file",
+        )
+        .into());
+    };
 
     #[cfg(target_os = "linux")]
     {
+        drop(target);
         // Coreutils uses extent-aware kernel copy paths where available and
         // creates holes for zero runs. This avoids pulling a very large sparse
         // logical file through a Rust userspace buffer on the common path.
@@ -219,12 +244,15 @@ fn compact_sparse_file(path: &Path) -> Result<(), HypercoreError> {
             install_compacted_file(path, &tmp)?;
             return Ok(());
         }
-        let _ = std::fs::remove_file(&tmp);
+        target = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
     }
 
     let mut source = std::fs::File::open(path)?;
     let length = source.metadata()?.len();
-    let mut target = std::fs::File::create(&tmp)?;
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut remaining = length;
     while remaining != 0 {

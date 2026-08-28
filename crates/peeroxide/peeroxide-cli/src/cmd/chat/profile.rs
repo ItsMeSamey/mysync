@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::{Mutex, OnceLock};
@@ -107,19 +107,7 @@ pub fn create_profile(name: &str, screen_name: Option<&str>) -> io::Result<Profi
 pub fn load_profile(name: &str) -> io::Result<Profile> {
     let dir = profile_dir(name);
 
-    let seed_bytes = fs::read(dir.join("seed"))?;
-    if seed_bytes.len() != 32 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "profile '{}': seed file must be exactly 32 bytes, got {}",
-                name,
-                seed_bytes.len()
-            ),
-        ));
-    }
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&seed_bytes);
+    let seed = read_seed(&dir.join("seed"), name)?;
 
     let screen_name = match read_optional_text(&dir.join("name"))? {
         Some(name) => Some(name),
@@ -282,6 +270,29 @@ pub(crate) fn test_home_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+fn read_seed(path: &std::path::Path, profile_name: &str) -> io::Result<[u8; 32]> {
+    let mut file = fs::File::open(path)?;
+    let mut seed = [0u8; 32];
+    file.read_exact(&mut seed).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("profile '{profile_name}': seed file must be exactly 32 bytes"),
+            )
+        } else {
+            error
+        }
+    })?;
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("profile '{profile_name}': seed file must be exactly 32 bytes"),
+        ));
+    }
+    Ok(seed)
+}
+
 fn read_optional_text(path: &std::path::Path) -> io::Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(s) => {
@@ -407,6 +418,16 @@ mod tests {
         assert_eq!(created.screen_name.as_deref(), Some(expected.as_str()));
         let loaded = do_load_profile(tmp.path(), "bob").unwrap();
         assert_eq!(loaded.screen_name.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn profile_seed_reader_rejects_oversized_file_without_bulk_read() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("seed");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(1024 * 1024 * 1024).unwrap();
+        let error = read_seed(&path, "oversized").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

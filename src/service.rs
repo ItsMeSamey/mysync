@@ -5642,6 +5642,19 @@ impl CenteralService {
                 "the resource was concurrently registered with another kind",
             );
         }
+        if state.pending_resource_deletions.contains(&resource.key) {
+            drop(state);
+            if let Err(error) = self.finish_resource_deletion_locked(&resource.key).await {
+                return rejected("storage", &error);
+            }
+            return rejected(
+                "resource_deleted",
+                "the resource was deleted while registration was creating its backend",
+            );
+        }
+        if state.resources.len() >= MAX_ACCOUNT_RESOURCES {
+            return rejected("resource_limit", "resource registration limit reached");
+        }
         let previous_resources = state.resources.clone();
         let previous_owners = state.resource_owners.clone();
         let event_rollback = snapshot_app_events(&state, app_id);

@@ -47,6 +47,7 @@ const TREE_NODE_SIZE: u64 = 40;
 const BITFIELD_PAGE_BYTES: u64 = 4096;
 const JS_MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
 const LEGACY_OPLOG_MAX_BYTES: u64 = 8_192 + MAX_OPLOG_ENTRIES_BYTE_SIZE;
+const LEGACY_EXTERNAL_HEADER_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 const TL_HEAD: u64 = 0;
 const TL_CORE_BY_DKEY: u64 = 1;
@@ -4324,8 +4325,22 @@ fn read_legacy_oplog(
     oplog_file
         .take(LEGACY_OPLOG_MAX_BYTES)
         .read_to_end(&mut oplog)?;
-    let external = match std::fs::read(directory.join("header")) {
-        Ok(header) => header,
+    let header_path = directory.join("header");
+    let external = match File::open(&header_path) {
+        Ok(file) => {
+            if file.metadata()?.len() > LEGACY_EXTERNAL_HEADER_MAX_BYTES {
+                return Err(HypercoreError::CorruptStorage {
+                    store: Store::Header,
+                    context: Some(format!(
+                        "legacy external header exceeds {LEGACY_EXTERNAL_HEADER_MAX_BYTES} bytes"
+                    )),
+                });
+            }
+            let mut header = Vec::new();
+            file.take(LEGACY_EXTERNAL_HEADER_MAX_BYTES)
+                .read_to_end(&mut header)?;
+            header
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.into()),
     };
@@ -5809,6 +5824,21 @@ mod tests {
         assert!(matches!(
             error,
             HypercoreError::CorruptStorage { store: Store::Oplog, .. }
+        ));
+    }
+
+    #[test]
+    fn oversized_legacy_external_header_is_rejected_before_reading() {
+        let directory = tempfile::tempdir().unwrap();
+        File::create(directory.path().join("oplog")).unwrap();
+        let header = File::create(directory.path().join("header")).unwrap();
+        header
+            .set_len(LEGACY_EXTERNAL_HEADER_MAX_BYTES + 1)
+            .unwrap();
+        let error = read_legacy_oplog(directory.path()).unwrap_err();
+        assert!(matches!(
+            error,
+            HypercoreError::CorruptStorage { store: Store::Header, .. }
         ));
     }
 

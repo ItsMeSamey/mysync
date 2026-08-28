@@ -3247,9 +3247,27 @@ impl SharedCore {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(dir) = dir.as_ref() {
                 let name_path = dir.join("session-name");
-                let temporary = dir.join("session-name.tmp");
-                std::fs::write(&temporary, name.as_bytes())?;
-                std::fs::rename(&temporary, &name_path)?;
+                let temporary = dir.join(format!(
+                    "session-name.tmp-{}-{:016x}",
+                    std::process::id(),
+                    rand::random::<u64>()
+                ));
+                let write_result = (|| -> Result<(), HypercoreError> {
+                    use std::io::Write;
+                    let mut file = std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&temporary)?;
+                    file.write_all(name.as_bytes())?;
+                    file.sync_all()?;
+                    drop(file);
+                    std::fs::rename(&temporary, &name_path)?;
+                    Ok(())
+                })();
+                if write_result.is_err() {
+                    let _ = std::fs::remove_file(&temporary);
+                }
+                write_result?;
             }
         }
         {

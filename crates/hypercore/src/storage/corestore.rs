@@ -50,7 +50,7 @@ const TREE_NODE_SIZE: u64 = 40;
 const BITFIELD_PAGE_BYTES: u64 = 4096;
 const JS_MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
 const LEGACY_OPLOG_MAX_BYTES: u64 = 8_192 + MAX_OPLOG_ENTRIES_BYTE_SIZE;
-
+const MAX_DEVICE_FILE_BYTES: u64 = 1024 * 1024;
 
 const TL_HEAD: u64 = 0;
 const TL_CORE_BY_DKEY: u64 = 1;
@@ -1097,6 +1097,9 @@ impl CorestoreDeviceFile {
         body.push_str(&format!("device/platform={}\n", device_platform()));
         body.push_str(&format!("device/inode={}\n", device_inode(&metadata)));
         body.push_str(&format!("device/created={created}\n"));
+        if body.len() as u64 > MAX_DEVICE_FILE_BYTES {
+            return Err(device_file_error("configured id makes the file too large"));
+        }
         // device-file treats xattrs as optional. Rust creates the valid
         // no-xattr form so no extra native dependency is needed here.
         self.file.set_len(0)?;
@@ -1107,9 +1110,15 @@ impl CorestoreDeviceFile {
     }
 
     fn verify(file: &mut File, config: &CorestoreConfig) -> Result<(), HypercoreError> {
+        if file.metadata()?.len() > MAX_DEVICE_FILE_BYTES {
+            return Err(device_file_error("file is too large"));
+        }
         let mut text = String::new();
         file.seek(SeekFrom::Start(0))?;
-        file.read_to_string(&mut text)?;
+        file.take(MAX_DEVICE_FILE_BYTES + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_DEVICE_FILE_BYTES {
+            return Err(device_file_error("file is too large"));
+        }
         let mut values = HashMap::<String, String>::new();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
@@ -5846,6 +5855,19 @@ mod tests {
             error,
             HypercoreError::CorruptStorage { store: Store::Header, .. }
         ));
+    }
+
+    #[test]
+    fn oversized_device_file_is_rejected_before_reading() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("CORESTORE");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_DEVICE_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        let error = CorestoreDeviceFile::open(directory.path(), &CorestoreConfig::default())
+            .unwrap_err();
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
     }
 
     #[test]

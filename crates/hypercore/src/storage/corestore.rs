@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, MutexGuard, OnceLock, Weak,
@@ -4493,34 +4493,54 @@ fn migrate_legacy_core_v0(
         }
     }
 
-    let bitfield = match std::fs::read(directory.join("bitfield")) {
-        Ok(bitfield) => bitfield,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let bitfield = match File::open(directory.join("bitfield")) {
+        Ok(file) => Some(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
     let roots = legacy_roots_from_storage(db, record.data_pointer, head.length)?;
     let mut pages = BTreeMap::<u64, Vec<u8>>::new();
-    let mut available = BTreeSet::<u64>::new();
     let mut data = File::open(directory.join("data"))?;
 
-    for (byte_index, byte) in bitfield.iter().copied().enumerate() {
-        if byte == 0 {
-            continue;
-        }
-        for bit in 0..8u64 {
-            if byte & (1u8 << bit) == 0 {
-                continue;
+    if let Some(bitfield) = bitfield {
+        let max_bytes = head
+            .length
+            .checked_add(7)
+            .ok_or_else(|| overflow("legacy bitfield length"))?
+            / 8;
+        let mut bitfield = BufReader::new(bitfield).take(max_bytes);
+        let mut buffer = [0u8; 8192];
+        let mut byte_offset = 0u64;
+        loop {
+            let read = bitfield.read(&mut buffer)?;
+            if read == 0 {
+                break;
             }
-            let index = (byte_index as u64)
-                .checked_mul(8)
-                .and_then(|n| n.checked_add(bit))
-                .ok_or_else(|| overflow("legacy bitfield index"))?;
-            if index >= head.length || header_bits.get(&index) == Some(&false) {
-                continue;
+            for (offset, byte) in buffer[..read].iter().copied().enumerate() {
+                if byte == 0 {
+                    continue;
+                }
+                let byte_index = byte_offset
+                    .checked_add(offset as u64)
+                    .ok_or_else(|| overflow("legacy bitfield byte index"))?;
+                for bit in 0..8u64 {
+                    if byte & (1u8 << bit) == 0 {
+                        continue;
+                    }
+                    let index = byte_index
+                        .checked_mul(8)
+                        .and_then(|n| n.checked_add(bit))
+                        .ok_or_else(|| overflow("legacy bitfield index"))?;
+                    if index >= head.length || header_bits.get(&index) == Some(&false) {
+                        continue;
+                    }
+                    migrate_legacy_block(db, record.data_pointer, index, &roots, &mut data)?;
+                    set_page_bit(&mut pages, index);
+                }
             }
-            migrate_legacy_block(db, record.data_pointer, index, &roots, &mut data)?;
-            set_page_bit(&mut pages, index);
-            available.insert(index);
+            byte_offset = byte_offset
+                .checked_add(read as u64)
+                .ok_or_else(|| overflow("legacy bitfield byte offset"))?;
         }
     }
 
@@ -4530,17 +4550,13 @@ fn migrate_legacy_core_v0(
         }
         migrate_legacy_block(db, record.data_pointer, index, &roots, &mut data)?;
         set_page_bit(&mut pages, index);
-        available.insert(index);
     }
 
+    let contiguous = contiguous_page_prefix(&pages, head.length);
     let cf = db.cf()?;
     let mut pages_batch = CorestoreBatch::default();
     for (index, page) in pages {
         pages_batch.put_cf(cf, key_bitfield(record.data_pointer, index), page);
-    }
-    let mut contiguous = 0u64;
-    while available.contains(&contiguous) {
-        contiguous += 1;
     }
     if contiguous != 0 {
         pages_batch.put_cf(
@@ -4729,6 +4745,23 @@ fn migrate_legacy_block(
     let mut batch = CorestoreBatch::default();
     batch.put_cf(db.cf()?, key_block(data_pointer, block_index), block);
     db.write(&batch)
+}
+
+fn contiguous_page_prefix(pages: &BTreeMap<u64, Vec<u8>>, length: u64) -> u64 {
+    let mut index = 0u64;
+    while index < length {
+        let page_index = index / (BITFIELD_PAGE_BYTES * 8);
+        let local = index % (BITFIELD_PAGE_BYTES * 8);
+        let Some(page) = pages.get(&page_index) else {
+            break;
+        };
+        let byte = page[(local / 8) as usize];
+        if byte & (1u8 << (local & 7)) == 0 {
+            break;
+        }
+        index += 1;
+    }
+    index
 }
 
 fn set_page_bit(pages: &mut BTreeMap<u64, Vec<u8>>, index: u64) {
@@ -5752,6 +5785,18 @@ fn decode_group(raw: &[u8]) -> Result<GroupRecord, HypercoreError> {
 mod tests {
     use super::*;
     use crate::HypercoreBuilder;
+
+    #[test]
+    fn contiguous_page_prefix_stops_at_first_missing_bit() {
+        let mut pages = BTreeMap::new();
+        for index in 0..10 {
+            set_page_bit(&mut pages, index);
+        }
+        assert_eq!(contiguous_page_prefix(&pages, 20), 10);
+        set_page_bit(&mut pages, 10);
+        assert_eq!(contiguous_page_prefix(&pages, 11), 11);
+        assert_eq!(contiguous_page_prefix(&BTreeMap::new(), 100), 0);
+    }
 
     #[test]
     fn data_overlay_checkpoint_restores_length_and_patches() {

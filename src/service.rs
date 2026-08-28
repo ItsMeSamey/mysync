@@ -59,6 +59,9 @@ const MAX_REVISION_BYTES: usize = 256;
 const MAX_REPLICATION_TOMBSTONES: usize = 65_536;
 const MAX_DEVICE_NAME_BYTES: usize = 256;
 const MAX_DEVICE_PLATFORM_BYTES: usize = 128;
+const MAX_PAIRING_INVITE_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_PAIRING_INVITE_ENDPOINTS: usize = 32;
+const MAX_PAIRING_INVITE_ENDPOINT_BYTES: usize = 128;
 const MAX_ACCOUNT_DEVICES: usize = 256;
 const MAX_REMOTE_ACCOUNT_TRANSPORTS: usize = MAX_ACCOUNT_DEVICES;
 const MAX_PEER_ACCOUNT_MAPPINGS: usize = 32_768;
@@ -653,14 +656,7 @@ impl CenteralService {
         state_key: Option<[u8; 32]>,
     ) -> Result<Self, String> {
         let mut state = load_state(&base_path, state_key.as_ref())?;
-        let mut dirty = false;
-        for events in state.events.values_mut() {
-            let previous_len = events.len();
-            events.retain(|record| !is_transient_session_event(&record.event));
-            dirty |= events.len() != previous_len;
-        }
-        state.events.retain(|_, events| !events.is_empty());
-        rebuild_event_bytes(&mut state);
+        let mut dirty = sanitize_persisted_events(&mut state);
         state.next_event_sequence = state.next_event_sequence.max(
             unix_millis().saturating_mul(1_000_000),
         );
@@ -3489,9 +3485,7 @@ impl CenteralService {
     }
 
     async fn apply_device_sync(&self, peer: [u8; 32], devices: Vec<DeviceRecord>) {
-        if devices.len() > MAX_ACCOUNT_DEVICES
-            || devices.iter().any(|device| !valid_device_record_shape(device))
-        {
+        if !valid_device_records(&devices) {
             return;
         }
         let sender = hex::encode(peer);
@@ -8239,7 +8233,29 @@ impl PendingDevicePairing {
     }
 }
 
+fn normalize_pairing_code(code: &str) -> Result<String, String> {
+    let code = code.trim().to_ascii_uppercase();
+    let Some(rest) = code.strip_prefix("CNT-") else {
+        return Err("invite contains an invalid Centeral pairing code".into());
+    };
+    let mut groups = rest.split('-');
+    if !(0..5).all(|_| {
+        groups
+            .next()
+            .is_some_and(|group| {
+                group.len() == 4 && group.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+    }) || groups.next().is_some()
+    {
+        return Err("invite contains an invalid Centeral pairing code".into());
+    }
+    Ok(code)
+}
+
 fn parse_pairing_invite(payload: &str) -> Result<ParsedPairingInvite, String> {
+    if payload.len() > MAX_PAIRING_INVITE_PAYLOAD_BYTES {
+        return Err("pairing invite exceeds 64 KiB".into());
+    }
     let payload = payload.trim();
     if payload.is_empty() {
         return Err("pairing code or invite is required".into());
@@ -8264,22 +8280,35 @@ fn parse_pairing_invite(payload: &str) -> Result<ParsedPairingInvite, String> {
                 })
                 .transpose()
         };
-        let code = value
-            .get("code")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| "invite is missing its code".to_string())?
-            .trim()
-            .to_ascii_uppercase();
-        if !code.starts_with("CNT-") {
-            return Err("invite contains an invalid Centeral pairing code".into());
-        }
+        let code = normalize_pairing_code(
+            value
+                .get("code")
+                .and_then(|value| value.as_str())
+                .ok_or_else(|| "invite is missing its code".to_string())?,
+        )?;
         let endpoints = value
             .get("endpoints")
             .and_then(|value| value.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|value| value.as_str().map(str::to_owned))
-            .collect();
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if endpoints.len() > MAX_PAIRING_INVITE_ENDPOINTS {
+            return Err("pairing invite contains too many endpoint hints".into());
+        }
+        let endpoints = endpoints
+            .iter()
+            .map(|value| {
+                let endpoint = value
+                    .as_str()
+                    .ok_or_else(|| "pairing invite contains a non-string endpoint".to_string())?;
+                if endpoint.is_empty() || endpoint.len() > MAX_PAIRING_INVITE_ENDPOINT_BYTES {
+                    return Err("pairing invite contains an invalid endpoint hint".into());
+                }
+                endpoint
+                    .parse::<std::net::SocketAddr>()
+                    .map_err(|error| format!("invalid invite endpoint {endpoint:?}: {error}"))?;
+                Ok(endpoint.to_owned())
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         return Ok(ParsedPairingInvite {
             account_key: decode_key("account_public_key")?,
             device_key: decode_key("device_public_key")?,
@@ -8288,14 +8317,12 @@ fn parse_pairing_invite(payload: &str) -> Result<ParsedPairingInvite, String> {
         });
     }
 
-    let code = payload
-        .strip_prefix("centeral://device/")
-        .unwrap_or(payload)
-        .trim()
-        .to_ascii_uppercase();
-    if !code.starts_with("CNT-") {
-        return Err("enter a Centeral pairing code or invite JSON".into());
-    }
+    let code = normalize_pairing_code(
+        payload
+            .strip_prefix("centeral://device/")
+            .unwrap_or(payload),
+    )
+    .map_err(|_| "enter a Centeral pairing code or invite JSON".to_string())?;
     Ok(ParsedPairingInvite {
         account_key: None,
         device_key: None,
@@ -8411,10 +8438,8 @@ pub async fn request_device_pairing(
                     }
                     match serde_json::from_slice::<PeerFrame>(&bytes) {
                         Ok(PeerFrame::DevicePairApproved { seed, devices }) => {
-                            if devices.len() > MAX_ACCOUNT_DEVICES
-                                || devices.iter().any(|device| !valid_device_record_shape(device))
-                            {
-                                return Err("paired device list exceeds provider limits".into());
+                            if !valid_device_records(&devices) {
+                                return Err("paired device list is malformed or exceeds provider limits".into());
                             }
                             let seed: [u8; 32] = seed
                                 .try_into()
@@ -8455,6 +8480,31 @@ pub fn import_paired_devices(
     platform: String,
     mut devices: Vec<DeviceRecord>,
 ) -> Result<(), String> {
+    validate_public_key(&current_device_id)?;
+    let device_name = device_name.trim();
+    if device_name.is_empty() || device_name.len() > MAX_DEVICE_NAME_BYTES {
+        return Err("device name is empty or exceeds provider limits".into());
+    }
+    let platform = platform.trim();
+    if platform.is_empty() || platform.len() > MAX_DEVICE_PLATFORM_BYTES {
+        return Err("device platform is empty or exceeds provider limits".into());
+    }
+    if !valid_device_records(&devices) {
+        return Err("paired device list is malformed or exceeds provider limits".into());
+    }
+    if devices
+        .iter()
+        .find(|device| device.id == current_device_id)
+        .is_some_and(|device| device.revoked)
+    {
+        return Err("paired current device is revoked".into());
+    }
+    if !devices.iter().any(|device| device.id == current_device_id)
+        && devices.len() >= MAX_ACCOUNT_DEVICES
+    {
+        return Err("paired device list has no capacity for the current device".into());
+    }
+
     let key = derive_state_key(account_seed);
     let mut state = load_state(base_path, Some(&key))?;
     let now = unix_millis();
@@ -8467,8 +8517,8 @@ pub fn import_paired_devices(
     } else {
         devices.push(DeviceRecord {
             id: current_device_id.clone(),
-            name: fallback_name(&device_name, "Android device"),
-            platform: fallback_name(&platform, "Android"),
+            name: device_name.to_string(),
+            platform: platform.to_string(),
             added_at: now,
             last_seen_at: now,
             current: true,
@@ -8744,6 +8794,44 @@ fn refresh_event_bytes_for_app(state: &mut ServiceState, app_id: &str) {
     } else {
         state.event_bytes.insert(app_id.to_string(), bytes);
     }
+}
+
+fn sanitize_persisted_events(state: &mut ServiceState) -> bool {
+    let allowed_apps = state
+        .apps
+        .iter()
+        .map(|app| app.id.as_str())
+        .collect::<HashSet<_>>();
+    let mut dirty = false;
+    state.events.retain(|app_id, events| {
+        if !allowed_apps.contains(app_id.as_str()) {
+            dirty = true;
+            return false;
+        }
+
+        let previous_len = events.len();
+        events.retain(|record| !is_transient_session_event(&record.event));
+        dirty |= events.len() != previous_len;
+
+        let mut payload_bytes = events.iter().fold(0usize, |total, record| {
+            total.saturating_add(event_payload_bytes(&record.event))
+        });
+        while events.len() > MAX_EVENTS_PER_APP || payload_bytes > MAX_EVENT_BYTES_PER_APP {
+            let Some(removed) = events.pop_front() else {
+                break;
+            };
+            payload_bytes = payload_bytes.saturating_sub(event_payload_bytes(&removed.event));
+            dirty = true;
+        }
+        if events.is_empty() {
+            dirty = true;
+            false
+        } else {
+            true
+        }
+    });
+    rebuild_event_bytes(state);
+    dirty
 }
 
 fn rebuild_event_bytes(state: &mut ServiceState) {
@@ -9627,6 +9715,16 @@ fn valid_device_record_shape(device: &DeviceRecord) -> bool {
         && device.name.trim().len() <= MAX_DEVICE_NAME_BYTES
         && !device.platform.trim().is_empty()
         && device.platform.trim().len() <= MAX_DEVICE_PLATFORM_BYTES
+}
+
+fn valid_device_records(devices: &[DeviceRecord]) -> bool {
+    if devices.len() > MAX_ACCOUNT_DEVICES
+        || devices.iter().any(|device| !valid_device_record_shape(device))
+    {
+        return false;
+    }
+    let mut ids = HashSet::with_capacity(devices.len());
+    devices.iter().all(|device| ids.insert(device.id.as_str()))
 }
 
 fn valid_account_record_shape(account: &AccountRecord) -> bool {
@@ -10668,6 +10766,52 @@ mod tests {
         advance_group_revision_clock(&mut state, "group", &revision);
         assert_eq!(state.next_mutation_sequence, 11);
         assert_eq!(state.group_revision_sequences.get("group"), Some(&0x100));
+    }
+
+    #[test]
+    fn persisted_event_repair_enforces_registered_apps_and_queue_limits() {
+        let mut state = ServiceState::default();
+        state.apps.push(AppRecord {
+            id: "events.app".into(),
+            display_name: "Events".into(),
+            protocols: Vec::new(),
+        });
+        let events = state.events.entry("events.app".into()).or_default();
+        for sequence in 0..=MAX_EVENTS_PER_APP as u64 {
+            events.push_back(EventRecord {
+                sequence,
+                created_at: sequence,
+                event: Event::NotificationDelivered { tag: None },
+            });
+        }
+        events.push_back(EventRecord {
+            sequence: 99_999,
+            created_at: 0,
+            event: Event::Message {
+                from: hex::encode([1u8; 32]),
+                target: Target::device(hex::encode([2u8; 32])),
+                protocol: "events.test".into(),
+                payload: vec![0; MAX_EVENT_BYTES_PER_APP + 1],
+            },
+        });
+        state.events.insert(
+            "removed.app".into(),
+            VecDeque::from([EventRecord {
+                sequence: 1,
+                created_at: 1,
+                event: Event::NotificationDelivered { tag: None },
+            }]),
+        );
+
+        assert!(sanitize_persisted_events(&mut state));
+        assert!(!state.events.contains_key("removed.app"));
+        let events = state.events.get("events.app").unwrap();
+        assert!(events.len() <= MAX_EVENTS_PER_APP);
+        let payload_bytes = events.iter().fold(0usize, |total, record| {
+            total.saturating_add(event_payload_bytes(&record.event))
+        });
+        assert!(payload_bytes <= MAX_EVENT_BYTES_PER_APP);
+        assert_eq!(state.event_bytes.get("events.app").copied().unwrap_or(0), payload_bytes);
     }
 
     #[test]
@@ -11806,22 +11950,49 @@ mod tests {
 
     #[test]
     fn pairing_invite_parser_accepts_code_and_json() {
-        let code = parse_pairing_invite("CNT-AAAA-BBBB-CCCC").unwrap();
-        assert_eq!(code.code, "CNT-AAAA-BBBB-CCCC");
+        let code = parse_pairing_invite("CNT-AAAA-BBBB-CCCC-DDDD-EEEE").unwrap();
+        assert_eq!(code.code, "CNT-AAAA-BBBB-CCCC-DDDD-EEEE");
         assert!(code.account_key.is_none());
         let payload = serde_json::json!({
             "type": "centeral_device_invite",
             "account_public_key": hex::encode([1u8; 32]),
             "device_public_key": hex::encode([2u8; 32]),
-            "code": "cnt-dddd-eeee-ffff",
+            "code": "cnt-dddd-eeee-ffff-0000-1111",
             "endpoints": ["127.0.0.1:1234"]
         })
         .to_string();
         let parsed = parse_pairing_invite(&payload).unwrap();
         assert_eq!(parsed.account_key, Some([1u8; 32]));
         assert_eq!(parsed.device_key, Some([2u8; 32]));
-        assert_eq!(parsed.code, "CNT-DDDD-EEEE-FFFF");
+        assert_eq!(parsed.code, "CNT-DDDD-EEEE-FFFF-0000-1111");
         assert_eq!(parsed.endpoints, vec!["127.0.0.1:1234"]);
+    }
+
+    #[test]
+    fn pairing_invite_parser_rejects_malformed_codes_and_endpoint_abuse() {
+        assert!(parse_pairing_invite("CNT-AAAA-BBBB-CCCC").is_err());
+        assert!(parse_pairing_invite("CNT-AAAA-BBBB-CCCC-DDDD-GGGG").is_err());
+
+        let too_many_endpoints = serde_json::json!({
+            "type": "centeral_device_invite",
+            "code": "CNT-AAAA-BBBB-CCCC-DDDD-EEEE",
+            "endpoints": (0..=MAX_PAIRING_INVITE_ENDPOINTS)
+                .map(|index| format!("127.0.0.1:{}", 10_000 + index))
+                .collect::<Vec<_>>()
+        })
+        .to_string();
+        assert!(parse_pairing_invite(&too_many_endpoints).is_err());
+
+        let invalid_endpoint = serde_json::json!({
+            "type": "centeral_device_invite",
+            "code": "CNT-AAAA-BBBB-CCCC-DDDD-EEEE",
+            "endpoints": ["not-a-socket"]
+        })
+        .to_string();
+        assert!(parse_pairing_invite(&invalid_endpoint).is_err());
+
+        let oversized = "x".repeat(MAX_PAIRING_INVITE_PAYLOAD_BYTES + 1);
+        assert!(parse_pairing_invite(&oversized).is_err());
     }
 
     #[test]
@@ -12403,6 +12574,42 @@ mod tests {
         CenteralService::merge_device_record(&mut right, left_input);
         assert_eq!(left.name, "Zulu");
         assert_eq!(right.name, "Zulu");
+    }
+
+    #[test]
+    fn paired_device_import_rejects_duplicate_and_revoked_current_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let current_id = hex::encode([7u8; 32]);
+        let current = DeviceRecord {
+            id: current_id.clone(),
+            name: "Laptop".into(),
+            platform: "linux".into(),
+            added_at: 1,
+            last_seen_at: 1,
+            current: false,
+            revoked: false,
+        };
+        assert!(import_paired_devices(
+            temp.path(),
+            &[9u8; 32],
+            current_id.clone(),
+            "Laptop".into(),
+            "linux".into(),
+            vec![current.clone(), current.clone()],
+        )
+        .is_err());
+
+        let mut revoked = current;
+        revoked.revoked = true;
+        assert!(import_paired_devices(
+            temp.path(),
+            &[9u8; 32],
+            current_id,
+            "Laptop".into(),
+            "linux".into(),
+            vec![revoked],
+        )
+        .is_err());
     }
 
     #[tokio::test]

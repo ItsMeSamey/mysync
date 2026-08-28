@@ -9,6 +9,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 const CONNECTION_QUEUE: usize = 256;
 const INCOMING_QUEUE: usize = 1_024;
+const MAX_TRANSPORT_CONNECTIONS: usize = 32_768;
 #[derive(Clone)]
 struct ConnectionEntry {
     generation: u64,
@@ -178,6 +179,7 @@ impl Swarm {
     }
 
     pub async fn send(&self, peer: [u8; 32], bytes: Vec<u8>) -> Result<(), String> {
+        validate_frame_size(bytes.len())?;
         let sender = self
             .connections
             .lock()
@@ -280,6 +282,9 @@ fn spawn_connection(
     let (outgoing_tx, mut outgoing_rx) = mpsc::channel(CONNECTION_QUEUE);
     let generation = rand::random::<u64>();
     if let Ok(mut registry) = connections.lock() {
+        if !registry.contains_key(&peer) && registry.len() >= MAX_TRANSPORT_CONNECTIONS {
+            return;
+        }
         registry.insert(
             peer,
             ConnectionEntry {
@@ -321,6 +326,9 @@ fn spawn_connection(
                 result = connection.peer.stream.read() => {
                     match result {
                         Ok(Some(bytes)) => {
+                            if validate_frame_size(bytes.len()).is_err() {
+                                break;
+                            }
                             if incoming.send(NetworkEvent::Frame { peer, bytes }).await.is_err() {
                                 break;
                             }
@@ -346,6 +354,14 @@ fn spawn_connection(
     });
 }
 
+fn validate_frame_size(len: usize) -> Result<(), String> {
+    if len > centeral_core::protocol::MAX_FRAME_SIZE {
+        Err("peer frame exceeds maximum size".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn account_discovery_key(public_key: &[u8; 32]) -> [u8; 32] {
     discovery_key(public_key)
 }
@@ -362,6 +378,12 @@ fn pairing_discovery_key(code: &str) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_frame_size_limit_applies_before_transport_queueing() {
+        assert!(validate_frame_size(centeral_core::protocol::MAX_FRAME_SIZE).is_ok());
+        assert!(validate_frame_size(centeral_core::protocol::MAX_FRAME_SIZE + 1).is_err());
+    }
 
     #[test]
     fn pairing_codes_are_case_and_whitespace_insensitive() {

@@ -49,6 +49,11 @@ pub async fn run(args: NexusArgs, cfg: &ResolvedConfig) -> i32 {
 
     let mut setters_applied = false;
     if let Some(ref name) = args.set_name {
+        let name = name.trim();
+        if let Err(e) = profile::validate_profile_text(name) {
+            eprintln!("error: invalid screen name: {e}");
+            return 1;
+        }
         let dir = match profile::profile_dir(&args.profile) {
             Ok(path) => path,
             Err(e) => {
@@ -56,15 +61,20 @@ pub async fn run(args: NexusArgs, cfg: &ResolvedConfig) -> i32 {
                 return 1;
             }
         };
-        if let Err(e) = std::fs::write(dir.join("name"), name.trim()) {
+        if let Err(e) = std::fs::write(dir.join("name"), name) {
             eprintln!("error: failed to write name: {e}");
             return 1;
         }
-        println!("Screen name updated to: {}", name.trim());
+        println!("Screen name updated to: {name}");
         setters_applied = true;
     }
 
     if let Some(ref bio) = args.set_bio {
+        let bio = bio.trim();
+        if let Err(e) = profile::validate_profile_text(bio) {
+            eprintln!("error: invalid bio: {e}");
+            return 1;
+        }
         let dir = match profile::profile_dir(&args.profile) {
             Ok(path) => path,
             Err(e) => {
@@ -72,7 +82,7 @@ pub async fn run(args: NexusArgs, cfg: &ResolvedConfig) -> i32 {
                 return 1;
             }
         };
-        if let Err(e) = std::fs::write(dir.join("bio"), bio.trim()) {
+        if let Err(e) = std::fs::write(dir.join("bio"), bio) {
             eprintln!("error: failed to write bio: {e}");
             return 1;
         }

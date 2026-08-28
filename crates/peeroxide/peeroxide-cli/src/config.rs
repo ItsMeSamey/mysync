@@ -3,18 +3,24 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn validate_config_size(contents: &str) -> io::Result<()> {
+    if contents.len() > MAX_CONFIG_BYTES {
+        Err(io::Error::new(io::ErrorKind::InvalidData, "config file is too large"))
+    } else {
+        Ok(())
+    }
+}
 
 pub(crate) fn read_config(path: &Path) -> io::Result<String> {
     let file = std::fs::File::open(path)?;
-    if file.metadata()?.len() > MAX_CONFIG_BYTES {
+    if file.metadata()?.len() > MAX_CONFIG_BYTES as u64 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "config file is too large"));
     }
     let mut contents = String::new();
-    file.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut contents)?;
-    if contents.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "config file is too large"));
-    }
+    file.take(MAX_CONFIG_BYTES as u64 + 1).read_to_string(&mut contents)?;
+    validate_config_size(&contents)?;
     Ok(contents)
 }
 

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::config::read_config;
+use crate::config::{read_config, validate_config_size};
 
 use clap::Args;
 
@@ -138,6 +138,10 @@ fn run_config(args: InitArgs, ctx: InitContext) -> i32 {
     }
 
     let content = generate_config_content(args.public, &args.bootstrap);
+    if let Err(e) = validate_config_size(&content) {
+        eprintln!("error: generated config is invalid: {e}");
+        return 1;
+    }
     if let Err(e) = std::fs::write(&config_path, &content) {
         eprintln!("error: failed to write config: {e}");
         return 1;
@@ -241,7 +245,12 @@ fn run_update(config_path: &Path, args: &InitArgs) -> i32 {
         }
     }
 
-    if let Err(e) = std::fs::write(config_path, doc.to_string()) {
+    let content = doc.to_string();
+    if let Err(e) = validate_config_size(&content) {
+        eprintln!("error: updated config is invalid: {e}");
+        return 1;
+    }
+    if let Err(e) = std::fs::write(config_path, content) {
         eprintln!("error: failed to write config: {e}");
         return 1;
     }

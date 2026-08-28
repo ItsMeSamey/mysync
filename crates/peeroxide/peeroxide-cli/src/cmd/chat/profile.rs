@@ -26,6 +26,14 @@ use peeroxide_dht::hyperdht::KeyPair;
 use super::names;
 
 const MAX_PROFILE_TEXT_BYTES: u64 = 64 * 1024;
+
+pub(super) fn validate_profile_text(value: &str) -> io::Result<()> {
+    if value.len() as u64 > MAX_PROFILE_TEXT_BYTES {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "profile text is too large"))
+    } else {
+        Ok(())
+    }
+}
 const MAX_FRIENDS_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn read_text_limited(path: &std::path::Path, max_bytes: u64) -> io::Result<String> {
@@ -129,6 +137,7 @@ pub fn create_profile(name: &str, screen_name: Option<&str>) -> io::Result<Profi
         Some(sn) => sn.to_owned(),
         None => names::generate_name_from_seed(&KeyPair::from_seed(seed).public_key),
     };
+    validate_profile_text(&effective_screen_name)?;
     fs::write(dir.join("name"), &effective_screen_name)?;
 
     Ok(Profile {

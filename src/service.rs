@@ -70,6 +70,7 @@ const MAX_ACTIVE_DEVICE_INVITES: usize = 64;
 const MAX_PENDING_CONNECTION_REQUESTS: usize = 1_024;
 const MAX_ACCOUNT_APPS: usize = 4_096;
 const MAX_ACCOUNT_RESOURCES: usize = 16_384;
+const MAX_PENDING_RESOURCE_DELETIONS: usize = MAX_ACCOUNT_RESOURCES;
 const MAX_ACCOUNT_PEOPLE: usize = 16_384;
 const MAX_ACCOUNT_TUNNELS: usize = 4_096;
 const MAX_RESOURCE_MUTATION_BYTES: usize = centeral_core::protocol::MAX_FRAME_SIZE;
@@ -3422,6 +3423,19 @@ impl CenteralService {
             })
             .unwrap_or_default();
         drop(incoming_members);
+        let new_resource_count = advertised
+            .values()
+            .filter(|(resource, _)| !state.resources.iter().any(|item| item.key == resource.key))
+            .count();
+        if state
+            .resources
+            .len()
+            .checked_add(new_resource_count)
+            .is_none_or(|count| count > MAX_ACCOUNT_RESOURCES)
+        {
+            return;
+        }
+
         let previous_state = state.clone();
         let mut revoked_routes = Vec::new();
         for account in &removed_members {
@@ -3783,6 +3797,17 @@ impl CenteralService {
             .filter(|previous| !current_resource_keys.contains(&previous.key))
             .map(|resource| resource.key.clone())
             .collect::<Vec<_>>();
+        if !pending_resource_deletions_within_limit(
+            &state.pending_resource_deletions,
+            &removed_resources,
+        ) {
+            *state = previous_state;
+            tracing::warn!(
+                peer = %hex::encode(peer),
+                "ignored account-state sync that would overflow pending resource deletions"
+            );
+            return;
+        }
         let current_people = state
             .people
             .iter()
@@ -6601,6 +6626,15 @@ impl Handler for CenteralService {
                     .filter(|session| session.owner_app == app_id)
                     .map(|session| session.id.clone())
                     .collect::<Vec<_>>();
+                if !pending_resource_deletions_within_limit(
+                    &state.pending_resource_deletions,
+                    &removed_resources,
+                ) {
+                    return rejected(
+                        "resource_deletion_limit",
+                        "too many resource deletions are awaiting storage cleanup",
+                    );
+                }
                 state.apps.retain(|app| app.id != app_id);
                 state
                     .resources
@@ -10146,6 +10180,23 @@ fn valid_group_record_shape(group: &GroupRecord) -> bool {
             || !validate_resource_id(&key.resource_id)
             || !resources.insert(key)
     })
+}
+
+fn pending_resource_deletions_within_limit(
+    existing: &[ResourceKey],
+    additions: &[ResourceKey],
+) -> bool {
+    if existing.len() > MAX_PENDING_RESOURCE_DELETIONS {
+        return false;
+    }
+    let mut unique = existing.iter().collect::<HashSet<_>>();
+    for key in additions {
+        unique.insert(key);
+        if unique.len() > MAX_PENDING_RESOURCE_DELETIONS {
+            return false;
+        }
+    }
+    true
 }
 
 fn resource_metadata_within_limits(metadata: &BTreeMap<String, String>) -> bool {

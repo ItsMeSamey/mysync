@@ -180,6 +180,7 @@ impl Swarm {
                     .ok()
                     .map(|host| std::net::SocketAddr::new(host, address.port).to_string())
             })
+            .take(MAX_DIRECT_ENDPOINTS)
             .collect()
     }
 

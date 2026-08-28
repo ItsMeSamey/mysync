@@ -13,7 +13,7 @@ Stores arbitrary bytes on DHT nodes, addressed by the BLAKE2b-256 hash of the va
 |----------|--------|
 | Data stored | Raw `Vec<u8>` — arbitrary bytes, no signing, no keys, no seq |
 | Addressing | `hash(value)` — immutable; changing the value yields a different address |
-| Max payload | ~900–1000 bytes (UDP framing; no explicit code constant) |
+| Max payload | **1000 bytes** (`MAX_DHT_VALUE_SIZE`; preserves UDP framing headroom) |
 | Wire commands | `IMMUTABLE_PUT = 8`, `IMMUTABLE_GET = 9` |
 | Discoverability | The reader must already know the hash (given out-of-band or via a mutable pointer) |
 
@@ -28,7 +28,7 @@ Stores arbitrary bytes signed by an Ed25519 keypair, addressed by `hash(public_k
 |----------|--------|
 | Data stored | `{ public_key: [u8;32], seq: u64, value: Vec<u8>, signature: [u8;64] }` |
 | Addressing | `hash(public_key)` — one mutable slot per keypair |
-| Max payload (value) | **~1002 bytes** (token present, `seq ≤ 252`; derived in [Size Budget for `mutable_put`](#size-budget-for-mutable_put) below) |
+| Max payload (value) | **1000 bytes** (`MAX_DHT_VALUE_SIZE`; the theoretical framing ceiling is ~1002 bytes for `seq ≤ 252`) |
 | Seq semantics | Strictly monotonic. `SEQ_REUSED (16)` error if equal; `SEQ_TOO_LOW (17)` if lower |
 | Salt support | Not implemented — there is no salt field; one record per keypair |
 | Wire commands | `MUTABLE_PUT = 6`, `MUTABLE_GET = 7` |

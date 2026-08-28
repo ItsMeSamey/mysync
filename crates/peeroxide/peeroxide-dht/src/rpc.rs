@@ -36,6 +36,10 @@ const MAX_REPINGING: u32 = 3;
 const MAX_CHECKS: u32 = 10;
 const DOWN_HINTS_RATE_LIMIT: u32 = 50;
 const MAX_INFLIGHT_USER_REQUESTS: usize = 2048;
+const MAX_ADDRESS_SAMPLES: usize = 256;
+const MAX_INFLIGHT_DELAYED_PINGS: usize = 256;
+const MAX_DEFERRED_REPLIES: usize = 512;
+const MAX_FORWARDED_REPLY_DATAGRAMS: usize = 256;
 const DELAYED_PING_NETWORK_OVERHEAD_MS: u64 = 1_000;
 
 const CMD_PING: u64 = Command::Ping as u64;
@@ -340,7 +344,6 @@ pub struct UserRequest {
     pub value: Option<Vec<u8>>,
     pub(crate) inbound_socket: Option<UdxSocket>,
     reply_tx: Option<oneshot::Sender<UserReply>>,
-    _admission: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl UserRequest {
@@ -513,11 +516,6 @@ enum DhtCommand {
     RemoteAddress {
         reply_tx: oneshot::Sender<(Option<Ipv4Peer>, u64)>,
     },
-    #[allow(dead_code)] // constructed by T6 forwarder task; variant + handler land in T4
-    InboundReplyBytes {
-        addr: SocketAddr,
-        data: Vec<u8>,
-    },
     PingViaSocket {
         target: Ipv4Peer,
         socket: UdxSocket,
@@ -570,6 +568,7 @@ struct DeferredReply {
 #[derive(Clone)]
 pub struct DhtHandle {
     cmd_tx: mpsc::UnboundedSender<DhtCommand>,
+    inbound_reply_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     wire: crate::io::WireCounters,
     table: Arc<Mutex<RoutingTable>>,
     max_ping_delay: Duration,
@@ -616,9 +615,7 @@ impl DhtHandle {
     /// task. Fire-and-forget; the actor is the source of truth for TID
     /// resolution.
     pub(crate) fn forward_inbound_reply_bytes(&self, addr: SocketAddr, data: Vec<u8>) {
-        let _ = self
-            .cmd_tx
-            .send(DhtCommand::InboundReplyBytes { addr, data });
+        let _ = self.inbound_reply_tx.try_send((addr, data));
     }
 
     /// Insert a node directly into the local routing table, bypassing the
@@ -1127,8 +1124,10 @@ struct DhtNode {
     next_query_id: u64,
 
     cmd_rx: mpsc::UnboundedReceiver<DhtCommand>,
+    inbound_reply_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     request_subscribers: Vec<mpsc::UnboundedSender<UserRequest>>,
     request_admission: Arc<Semaphore>,
+    delayed_ping_admission: Arc<Semaphore>,
 
     destroyed: bool,
     suspended: bool,
@@ -1136,11 +1135,11 @@ struct DhtNode {
     down_hints_per_tick: u32,
     bootstrap_query_id: Option<u64>,
     bootstrap_fallbacks: HashMap<(String, u16), (String, u16)>,
-    deferred_reply_tx: mpsc::UnboundedSender<DeferredReply>,
-    deferred_reply_rx: mpsc::UnboundedReceiver<DeferredReply>,
+    deferred_reply_tx: mpsc::Sender<DeferredReply>,
+    deferred_reply_rx: mpsc::Receiver<DeferredReply>,
 
     needs_id_update: bool,
-    addr_samples: Vec<Ipv4Peer>,
+    addr_samples: std::collections::VecDeque<Ipv4Peer>,
     nat: Nat,
     adaptive: bool,
     stable_ticks: u64,
@@ -1209,6 +1208,12 @@ impl DhtNode {
 
                 Some(reply) = self.deferred_reply_rx.recv() => {
                     self.handle_deferred_reply(reply);
+                },
+
+                Some((addr, data)) = self.inbound_reply_rx.recv() => {
+                    if let Some(event) = self.io.handle_inbound_reply_bytes(addr, data) {
+                        self.handle_io_event(event);
+                    }
                 },
 
                 Some(cmd) = self.cmd_rx.recv() => {
@@ -1280,7 +1285,7 @@ impl DhtNode {
                         }
                 {
                     if self.needs_id_update {
-                        self.addr_samples.push(req.to.clone());
+                        self.record_address_sample(req.to.clone());
                     }
                     self.nat.add(&req.to, &req.from);
                 }
@@ -1312,7 +1317,7 @@ impl DhtNode {
                     && !to.host.is_empty()
                 {
                     if self.needs_id_update {
-                        self.addr_samples.push(to.clone());
+                        self.record_address_sample(to.clone());
                     }
                     self.nat.add(&to, &from);
                 }
@@ -1458,6 +1463,9 @@ impl DhtNode {
         if Duration::from_millis(u64::from(delay_ms)) > max_delay {
             return;
         }
+        let Ok(admission) = Arc::clone(&self.delayed_ping_admission).try_acquire_owned() else {
+            return;
+        };
 
         let duration = Duration::from_millis(delay_ms as u64);
         let tx = self.deferred_reply_tx.clone();
@@ -1473,8 +1481,9 @@ impl DhtNode {
             include_closer_nodes: false,
         };
         tokio::spawn(async move {
+            let _admission = admission;
             tokio::time::sleep(duration).await;
-            let _ = tx.send(reply);
+            let _ = tx.send(reply).await;
         });
     }
 
@@ -1571,7 +1580,6 @@ impl DhtNode {
             value: req.value.clone(),
             inbound_socket: Some(req.reply_ctx.socket.clone()),
             reply_tx: Some(reply_tx),
-            _admission: Some(admission),
         };
 
         let mut maybe_req = Some(user_req);
@@ -1598,6 +1606,7 @@ impl DhtNode {
             let tid = req.tid;
             let target = req.target;
             tokio::spawn(async move {
+                let _admission = admission;
                 let outcome = match reply_rx.await {
                     Ok((SUPPRESS_REPLY_SENTINEL, _, _, _, _, _)) => None,
                     Ok((
@@ -1626,17 +1635,19 @@ impl DhtNode {
                     socket_override,
                 )) = outcome
                 {
-                    let _ = deferred_tx.send(DeferredReply {
-                        to,
-                        reply_ctx,
-                        socket_override,
-                        tid,
-                        target,
-                        error,
-                        value,
-                        include_token,
-                        include_closer_nodes,
-                    });
+                    let _ = deferred_tx
+                        .send(DeferredReply {
+                            to,
+                            reply_ctx,
+                            socket_override,
+                            tid,
+                            target,
+                            error,
+                            value,
+                            include_token,
+                            include_closer_nodes,
+                        })
+                        .await;
                 }
             });
         }
@@ -2518,11 +2529,6 @@ impl DhtNode {
                 let firewall = self.nat.firewall;
                 let _ = reply_tx.send((addr, firewall));
             }
-            DhtCommand::InboundReplyBytes { addr, data } => {
-                if let Some(event) = self.io.handle_inbound_reply_bytes(addr, data) {
-                    self.handle_io_event(event);
-                }
-            }
             DhtCommand::PingViaSocket {
                 target,
                 socket,
@@ -2895,6 +2901,13 @@ impl DhtNode {
         }
     }
 
+    fn record_address_sample(&mut self, sample: Ipv4Peer) {
+        if self.addr_samples.len() >= MAX_ADDRESS_SAMPLES {
+            self.addr_samples.pop_front();
+        }
+        self.addr_samples.push_back(sample);
+    }
+
     fn determine_address_from_samples(&self) -> Option<Ipv4Peer> {
         if self.addr_samples.is_empty() {
             return None;
@@ -3021,7 +3034,8 @@ pub async fn spawn(
     config.bootstrap = resolved_bootstrap;
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (deferred_reply_tx, deferred_reply_rx) = mpsc::unbounded_channel();
+    let (inbound_reply_tx, inbound_reply_rx) = mpsc::channel(MAX_FORWARDED_REPLY_DATAGRAMS);
+    let (deferred_reply_tx, deferred_reply_rx) = mpsc::channel(MAX_DEFERRED_REPLIES);
 
     let firewalled = config.firewalled;
     let max_ping_delay = config.max_ping_delay;
@@ -3044,8 +3058,10 @@ pub async fn spawn(
         standalone_tids: HashMap::new(),
         next_query_id: 0,
         cmd_rx,
+        inbound_reply_rx,
         request_subscribers: Vec::new(),
         request_admission: Arc::new(Semaphore::new(MAX_INFLIGHT_USER_REQUESTS)),
+        delayed_ping_admission: Arc::new(Semaphore::new(MAX_INFLIGHT_DELAYED_PINGS)),
         destroyed: false,
         suspended: false,
         last_tick_time: Instant::now(),
@@ -3055,7 +3071,7 @@ pub async fn spawn(
         deferred_reply_tx,
         deferred_reply_rx,
         needs_id_update,
-        addr_samples: Vec::new(),
+        addr_samples: std::collections::VecDeque::new(),
         nat: Nat::new(firewalled),
         adaptive,
         stable_ticks: if adaptive { STABLE_TICKS } else { 0 },
@@ -3069,6 +3085,7 @@ pub async fn spawn(
     let handle = tokio::spawn(node.run());
     let dht_handle = DhtHandle {
         cmd_tx,
+        inbound_reply_tx,
         wire,
         table: Arc::clone(&table_for_handle),
         max_ping_delay,
@@ -3097,7 +3114,6 @@ mod tests {
             value: None,
             inbound_socket: None,
             reply_tx: Some(reply_tx),
-            _admission: None,
         }
     }
 

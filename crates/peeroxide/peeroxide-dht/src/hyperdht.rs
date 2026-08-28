@@ -55,6 +55,23 @@ use crate::socket_pool::SocketPool;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
+/// Maximum opaque value payload accepted by HyperDHT mutable/immutable storage.
+///
+/// This leaves the framing headroom required to keep PUT requests within the
+/// DHT's single-datagram payload budget. Higher-level protocols in this
+/// workspace use the same 1000-byte record budget.
+pub const MAX_DHT_VALUE_SIZE: usize = 1000;
+
+fn ensure_dht_value_size(value: &[u8]) -> Result<(), HyperDhtError> {
+    if value.len() > MAX_DHT_VALUE_SIZE {
+        return Err(HyperDhtError::ValueTooLarge {
+            actual: value.len(),
+            max: MAX_DHT_VALUE_SIZE,
+        });
+    }
+    Ok(())
+}
+
 static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_stream_id() -> u32 {
@@ -182,6 +199,14 @@ pub enum HyperDhtError {
     /// A content hash did not match.
     #[error("invalid hash")]
     InvalidHash,
+    /// A mutable or immutable DHT value exceeds the single-datagram budget.
+    #[error("DHT value too large: {actual} bytes (max {max})")]
+    ValueTooLarge {
+        /// Supplied value length in bytes.
+        actual: usize,
+        /// Maximum accepted value length in bytes.
+        max: usize,
+    },
     /// A string-form Hypercore/HyperDHT public key was malformed.
     #[error("Invalid Hypercore key")]
     InvalidPeerId,
@@ -293,6 +318,7 @@ impl HyperDhtError {
             Self::SecurePayload(_) => "HOLEPUNCH_INVALID",
             Self::InvalidSignature => "INVALID_SIGNATURE",
             Self::InvalidHash => "INVALID_HASH",
+            Self::ValueTooLarge { .. } => "VALUE_TOO_LARGE",
             Self::InvalidPeerId => "INVALID_HYPERCORE_KEY",
             Self::Udx(_) | Self::StreamEstablishment(_) => "STREAM_NOT_CONNECTED",
             Self::SecretStream(_) => "PEER_CONNECTION_FAILED",
@@ -993,6 +1019,7 @@ struct ReusableRoute {
 type ReusableRoutes = Arc<Mutex<std::collections::HashMap<[u8; 32], ReusableRoute>>>;
 
 const RELAY_ADDRESS_CACHE_MAX_SIZE: usize = 512;
+const MAX_REUSABLE_ROUTES: usize = 1024;
 
 #[derive(Default)]
 struct RelayAddressCache {
@@ -1046,6 +1073,21 @@ impl RouteReservation {
                     .is_none_or(|deadline| deadline > tokio::time::Instant::now())
             });
             if self.active.load(Ordering::Acquire) {
+                if !routes.contains_key(&self.public_key)
+                    && routes.len() >= MAX_REUSABLE_ROUTES
+                {
+                    // Reusable routes are only a reconnect optimization. Prefer
+                    // evicting a lingering closed route, then the oldest active
+                    // route, rather than allowing rapid peer churn to retain an
+                    // unbounded number of UDX socket references.
+                    let evict = routes
+                        .iter()
+                        .min_by_key(|(_, route)| (route.expires_at.is_none(), route.generation))
+                        .map(|(key, _)| *key);
+                    if let Some(key) = evict {
+                        routes.remove(&key);
+                    }
+                }
                 routes.insert(
                     self.public_key,
                     ReusableRoute {
@@ -1386,10 +1428,12 @@ pub struct HyperDhtConnectionPool {
     inner: Arc<HyperDhtConnectionPoolInner>,
 }
 
+const CONNECTION_POOL_STALE_SWEEP_THRESHOLD: usize = 1024;
+
 #[derive(Default)]
 struct HyperDhtConnectionPoolInner {
     entries: Mutex<std::collections::HashMap<[u8; 32], Weak<PooledPeerConnectionInner>>>,
-    key_locks: Mutex<std::collections::HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>,
+    key_locks: Mutex<std::collections::HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>,
     connecting: AtomicUsize,
 }
 
@@ -1413,15 +1457,26 @@ impl HyperDhtConnectionPool {
             .key_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            locks
-                .entry(public_key)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
+        if locks.len() >= CONNECTION_POOL_STALE_SWEEP_THRESHOLD {
+            locks.retain(|_, lock| lock.strong_count() > 0);
+        }
+        if let Some(lock) = locks.get(&public_key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(public_key, Arc::downgrade(&lock));
+        lock
     }
 
     fn insert(&self, connection: PooledPeerConnection) {
         let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= CONNECTION_POOL_STALE_SWEEP_THRESHOLD {
+            entries.retain(|_, connection| {
+                connection.upgrade().is_some_and(|inner| {
+                    !inner.released.load(Ordering::Acquire) && inner.control.is_connected()
+                })
+            });
+        }
         entries.insert(
             connection.remote_public_key(),
             Arc::downgrade(&connection.inner),
@@ -2206,6 +2261,8 @@ fn server_event_sender(
 const MAX_INFLIGHT_SERVER_HANDSHAKES: usize = 256;
 const MAX_DUPLICATE_HANDSHAKES_PER_NOISE: usize = 32;
 const MAX_INFLIGHT_SERVER_HOLEPUNCHES: usize = 512;
+const MAX_STAGED_PASSIVE_SERVER_ROUTES: usize = 256;
+const MAX_ACTIVE_SERVER_SESSIONS: usize = 2048;
 const SERVER_REQUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct PendingServerHandshake {
@@ -2327,6 +2384,9 @@ impl HighLevelServerAnnouncer {
     }
 }
 
+const MAX_PENDING_SERVER_CONNECTIONS: usize = 256;
+const MAX_INFLIGHT_HIGH_LEVEL_SERVER_ESTABLISHMENTS: usize = 256;
+
 /// High-level HyperDHT server handle corresponding to JavaScript `createServer()`.
 pub struct HyperDhtServer {
     dht: HyperDhtHandle,
@@ -2334,16 +2394,16 @@ pub struct HyperDhtServer {
     state: Arc<Mutex<HyperDhtServerState>>,
     command_tx: Mutex<Option<mpsc::UnboundedSender<HyperDhtServerCommand>>>,
     task: Mutex<Option<JoinHandle<()>>>,
-    connections_tx: mpsc::UnboundedSender<PeerConnection>,
-    connections_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<PeerConnection>>,
-    pooled_tx: mpsc::UnboundedSender<PooledPeerConnection>,
-    pooled_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<PooledPeerConnection>>,
+    connections_tx: mpsc::Sender<PeerConnection>,
+    connections_rx: tokio::sync::Mutex<mpsc::Receiver<PeerConnection>>,
+    pooled_tx: mpsc::Sender<PooledPeerConnection>,
+    pooled_rx: tokio::sync::Mutex<mpsc::Receiver<PooledPeerConnection>>,
 }
 
 impl HyperDhtServer {
     fn new(dht: HyperDhtHandle, options: HyperDhtServerOptions) -> Self {
-        let (connections_tx, connections_rx) = mpsc::unbounded_channel();
-        let (pooled_tx, pooled_rx) = mpsc::unbounded_channel();
+        let (connections_tx, connections_rx) = mpsc::channel(MAX_PENDING_SERVER_CONNECTIONS);
+        let (pooled_tx, pooled_rx) = mpsc::channel(MAX_PENDING_SERVER_CONNECTIONS);
         Self {
             dht,
             options,
@@ -2612,8 +2672,8 @@ fn deliver_high_level_server_connection(
     options: &HyperDhtServerOptions,
     local_public_key: [u8; 32],
     connection: PeerConnection,
-    connections_tx: &mpsc::UnboundedSender<PeerConnection>,
-    pooled_tx: &mpsc::UnboundedSender<PooledPeerConnection>,
+    connections_tx: &mpsc::Sender<PeerConnection>,
+    pooled_tx: &mpsc::Sender<PooledPeerConnection>,
 ) {
     if let Some(pool) = &options.pool {
         let remote = connection.remote_public_key;
@@ -2625,14 +2685,14 @@ fn deliver_high_level_server_connection(
         {
             return;
         }
-        if pooled_tx.send(pooled.clone()).is_err() {
+        if pooled_tx.try_send(pooled.clone()).is_err() {
             pooled.release();
         }
         return;
     }
 
-    if let Err(err) = connections_tx.send(connection) {
-        err.0.transport_control().destroy();
+    if let Err(err) = connections_tx.try_send(connection) {
+        err.into_inner().transport_control().destroy();
     }
 }
 
@@ -2757,8 +2817,8 @@ async fn run_high_level_server(
     mut event_rx: mpsc::UnboundedReceiver<ServerEvent>,
     mut command_rx: mpsc::UnboundedReceiver<HyperDhtServerCommand>,
     state: Arc<Mutex<HyperDhtServerState>>,
-    connections_tx: mpsc::UnboundedSender<PeerConnection>,
-    pooled_tx: mpsc::UnboundedSender<PooledPeerConnection>,
+    connections_tx: mpsc::Sender<PeerConnection>,
+    pooled_tx: mpsc::Sender<PooledPeerConnection>,
     ready_tx: oneshot::Sender<Result<(), HyperDhtError>>,
 ) {
     let runtime = UdxRuntime::shared(Arc::clone(&dht.runtime_handle));
@@ -2772,6 +2832,8 @@ async fn run_high_level_server(
     engine.set_secret_stream_factory(options.create_secret_stream.clone());
     engine.holepunch_policy = options.holepunch.clone();
     let (route_tx, mut route_rx) = mpsc::unbounded_channel();
+    let server_establishment_slots =
+        Arc::new(Semaphore::new(MAX_INFLIGHT_HIGH_LEVEL_SERVER_ESTABLISHMENTS));
     let mut announcer = HighLevelServerAnnouncer::default();
 
     // `dht.destroy()` owns listening servers. A server is registered before
@@ -2898,6 +2960,7 @@ async fn run_high_level_server(
                     ServerEvent::PeerHandshake { msg, from, peer_address, target: _, reply_tx } => {
                         handle_high_level_server_handshake(
                             &dht, &options, &mut engine, &announcer, route_tx.clone(),
+                            &server_establishment_slots,
                             msg, from, peer_address, None, reply_tx,
                             &connections_tx, &pooled_tx,
                         ).await;
@@ -2905,6 +2968,7 @@ async fn run_high_level_server(
                     ServerEvent::PeerHandshakeOnSocket { msg, from, peer_address, target: _, socket, reply_tx } => {
                         handle_high_level_server_handshake(
                             &dht, &options, &mut engine, &announcer, route_tx.clone(),
+                            &server_establishment_slots,
                             msg, from, peer_address, Some(socket), reply_tx,
                             &connections_tx, &pooled_tx,
                         ).await;
@@ -3019,13 +3083,14 @@ async fn handle_high_level_server_handshake(
     engine: &mut HyperDhtServerEngine,
     announcer: &HighLevelServerAnnouncer,
     route_tx: mpsc::UnboundedSender<ServerRouteEvent>,
+    server_establishment_slots: &Arc<Semaphore>,
     msg: HandshakeMessage,
     from: Ipv4Peer,
     peer_address: Option<Ipv4Peer>,
     request_socket: Option<UdxSocket>,
     reply_tx: oneshot::Sender<Option<Vec<u8>>>,
-    connections_tx: &mpsc::UnboundedSender<PeerConnection>,
-    pooled_tx: &mpsc::UnboundedSender<PooledPeerConnection>,
+    connections_tx: &mpsc::Sender<PeerConnection>,
+    pooled_tx: &mpsc::Sender<PooledPeerConnection>,
 ) {
     let direct = peer_address.is_none();
     let handshake = match engine.begin_handshake(&msg, &from, peer_address.as_ref()) {
@@ -3072,6 +3137,7 @@ async fn handle_high_level_server_handshake(
 
     let staged = if reply_error == ERROR_NONE
         && !direct
+        && remote_payload.firewall != FIREWALL_OPEN
         && reply_firewall != FIREWALL_OPEN
         && options.holepunch_enabled
     {
@@ -3092,6 +3158,19 @@ async fn handle_high_level_server_handshake(
     } else {
         None
     };
+
+    let mut server_establishment_permit =
+        if reply_error == ERROR_NONE && staged.is_none() {
+            match Arc::clone(server_establishment_slots).try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    let _ = reply_tx.send(None);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
     let port = dht.local_port().await.unwrap_or(0);
     let addresses4 = engine
@@ -3159,6 +3238,9 @@ async fn handle_high_level_server_handshake(
         dht.stats_counters
             .punch_open
             .fetch_add(1, Ordering::Relaxed);
+        let establishment_permit = server_establishment_permit
+            .take()
+            .expect("non-passive handshake reserved establishment capacity");
         let options_owned = options.clone();
         let connections_tx = connections_tx.clone();
         let pooled_tx = pooled_tx.clone();
@@ -3193,6 +3275,7 @@ async fn handle_high_level_server_handshake(
             ))
         };
         tokio::spawn(async move {
+            let _establishment_permit = establishment_permit;
             if let Ok((conn, _runtime)) = future.await {
                 deliver_high_level_server_connection(
                     &options_owned,
@@ -3280,6 +3363,9 @@ async fn handle_high_level_server_handshake(
     let Some(remote_udx) = remote_payload.udx else {
         return;
     };
+    let establishment_permit = server_establishment_permit
+        .take()
+        .expect("non-passive handshake reserved establishment capacity");
     let options_owned = options.clone();
     let connections_tx = connections_tx.clone();
     let pooled_tx = pooled_tx.clone();
@@ -3299,6 +3385,7 @@ async fn handle_high_level_server_handshake(
         );
         let stats = Arc::clone(&dht.stats_counters);
         tokio::spawn(async move {
+            let _establishment_permit = establishment_permit;
             match relay_fut.await {
                 Ok((mut conn, _runtime)) => {
                     stats.relay_successes.fetch_add(1, Ordering::Relaxed);
@@ -3344,6 +3431,7 @@ async fn handle_high_level_server_handshake(
             )),
         };
         tokio::spawn(async move {
+            let _establishment_permit = establishment_permit;
             if let Ok((conn, _runtime)) = future.await {
                 deliver_high_level_server_connection(
                     &options_owned,
@@ -3380,7 +3468,11 @@ fn take_server_reply_socket(
 fn map_lookup_reply(reply: QueryReply) -> Option<LookupResult> {
     let value = reply.value.as_deref()?;
     let raw = decode_lookup_raw_reply_from_bytes(value).ok()?;
-    if raw.peers.is_empty() {
+    // HyperDHT LOOKUP replies contain at most K records. Reject oversized
+    // pages from malicious/non-conforming nodes before they can fan out into
+    // Hyperswarm discovery state. The compact decoder's generic array limit
+    // is intentionally much larger because it is shared by other messages.
+    if raw.peers.is_empty() || raw.peers.len() > K {
         return None;
     }
 
@@ -4645,6 +4737,7 @@ impl HyperDhtHandle {
         value: &[u8],
         options: HyperDhtQueryOptions,
     ) -> Result<ImmutablePutResult, HyperDhtError> {
+        ensure_dht_value_size(value)?;
         let target = hash(value);
 
         let replies = self
@@ -4787,6 +4880,7 @@ impl HyperDhtHandle {
         options: MutablePutOptions,
         query_options: HyperDhtQueryOptions,
     ) -> Result<MutablePutResult, HyperDhtError> {
+        ensure_dht_value_size(value)?;
         let signature = match options.signer.as_ref() {
             Some(signer) => {
                 signer(MutableSignRequest {
@@ -4842,6 +4936,7 @@ impl HyperDhtHandle {
         signer: MutableSigner,
         query_options: HyperDhtQueryOptions,
     ) -> Result<MutablePutResult, HyperDhtError> {
+        ensure_dht_value_size(value)?;
         let signature = signer(MutableSignRequest {
             public_key,
             seq,
@@ -4860,6 +4955,7 @@ impl HyperDhtHandle {
         signature: [u8; 64],
         query_options: HyperDhtQueryOptions,
     ) -> Result<MutablePutResult, HyperDhtError> {
+        ensure_dht_value_size(value)?;
         let target = hash(&public_key);
 
         let put = MutablePutRequest {
@@ -7748,6 +7844,7 @@ pub struct HyperDhtServerEngine {
     handshake_clear_wait: Duration,
     sessions: std::collections::HashMap<u64, ServerEngineSession>,
     sessions_by_peer: std::collections::HashMap<[u8; 32], u64>,
+    session_order: VecDeque<u64>,
     attempts: std::collections::HashMap<u64, ServerConnectionAttempt>,
     next_session_id: u64,
     holepunch_policy: Option<HolepunchPolicy>,
@@ -8118,6 +8215,7 @@ impl HyperDhtServerEngine {
             handshake_clear_wait: normalized_server_handshake_clear_wait(handshake_clear_wait),
             sessions: std::collections::HashMap::new(),
             sessions_by_peer: std::collections::HashMap::new(),
+            session_order: VecDeque::new(),
             attempts: std::collections::HashMap::new(),
             next_session_id: 0,
             holepunch_policy: None,
@@ -8241,6 +8339,28 @@ impl HyperDhtServerEngine {
             }
         }
 
+        while self.sessions.len() >= MAX_ACTIVE_SERVER_SESSIONS {
+            let Some(oldest_id) = self.session_order.pop_front() else {
+                // Defensive fallback for state created by future code that
+                // bypasses register_holepunch_session().
+                let Some(oldest_id) = self
+                    .sessions
+                    .iter()
+                    .min_by_key(|(_, session)| session.created_at)
+                    .map(|(id, _)| *id)
+                else {
+                    break;
+                };
+                self.remove_holepunch_session(oldest_id);
+                self.remove_attempt_only(oldest_id);
+                continue;
+            };
+            if self.sessions.contains_key(&oldest_id) {
+                self.remove_holepunch_session(oldest_id);
+                self.remove_attempt_only(oldest_id);
+            }
+        }
+
         self.sessions.insert(
             id,
             ServerEngineSession {
@@ -8249,6 +8369,7 @@ impl HyperDhtServerEngine {
                 created_at: Instant::now(),
             },
         );
+        self.session_order.push_back(id);
         previous.filter(|old_id| *old_id != id)
     }
 
@@ -8400,6 +8521,12 @@ impl HyperDhtServerEngine {
         relay_retry_available: bool,
         event_tx: mpsc::UnboundedSender<ServerRouteEvent>,
     ) -> Result<u64, HyperDhtError> {
+        if self.attempts.len() >= MAX_STAGED_PASSIVE_SERVER_ROUTES {
+            return Err(HyperDhtError::HandshakeFailed(
+                "passive server route capacity exhausted".into(),
+            ));
+        }
+
         let remote_id = u32::try_from(remote_udx.id).map_err(|_| {
             HyperDhtError::StreamEstablishment("remote UDX id out of u32 range".into())
         })?;
@@ -9284,23 +9411,16 @@ impl HyperDhtServerEngine {
     }
 
     fn clear_expired_sessions(&mut self, now: Instant) {
-        let mut expired = Vec::new();
-        self.sessions.retain(|id, session| {
-            let keep =
-                now.saturating_duration_since(session.created_at) < self.handshake_clear_wait;
-            if !keep {
-                expired.push((*id, session.remote_public_key));
+        while let Some(id) = self.session_order.front().copied() {
+            let Some(session) = self.sessions.get(&id) else {
+                self.session_order.pop_front();
+                continue;
+            };
+            if now.saturating_duration_since(session.created_at) < self.handshake_clear_wait {
+                break;
             }
-            keep
-        });
-        for (id, peer) in expired {
-            if self
-                .sessions_by_peer
-                .get(&peer)
-                .is_some_and(|current| *current == id)
-            {
-                self.sessions_by_peer.remove(&peer);
-            }
+            self.session_order.pop_front();
+            self.remove_holepunch_session(id);
             self.remove_attempt_only(id);
         }
     }
@@ -10797,6 +10917,18 @@ mod tests {
     use super::*;
     use crate::hyperdht_messages::{FIREWALL_CONSISTENT, FIREWALL_RANDOM};
 
+    #[test]
+    fn dht_value_size_budget_accepts_boundary_and_rejects_oversize() {
+        assert!(ensure_dht_value_size(&vec![0u8; MAX_DHT_VALUE_SIZE]).is_ok());
+        let err = ensure_dht_value_size(&vec![0u8; MAX_DHT_VALUE_SIZE + 1]).unwrap_err();
+        assert!(matches!(
+            err,
+            HyperDhtError::ValueTooLarge { actual, max }
+                if actual == MAX_DHT_VALUE_SIZE + 1 && max == MAX_DHT_VALUE_SIZE
+        ));
+        assert_eq!(err.code(), "VALUE_TOO_LARGE");
+    }
+
     async fn connected_test_peer(
         runtime: &UdxRuntime,
         remote_public_key: [u8; 32],
@@ -10860,6 +10992,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reusable_route_cache_is_capacity_bounded_and_prefers_lingering_routes() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let socket = runtime.create_socket().await.expect("socket");
+        socket
+            .bind("127.0.0.1:0".parse().expect("bind addr"))
+            .await
+            .expect("bind");
+        let routes: ReusableRoutes = Arc::new(Mutex::new(HashMap::new()));
+        let address = Ipv4Peer {
+            host: "127.0.0.1".to_string(),
+            port: 49737,
+        };
+
+        for i in 0..MAX_REUSABLE_ROUTES {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            RouteReservation {
+                public_key: key,
+                generation: i as u64,
+                routes: Arc::clone(&routes),
+                active: Arc::new(AtomicBool::new(true)),
+            }
+            .commit(socket.clone(), address.clone());
+        }
+
+        let lingering_key = [0u8; 32];
+        routes
+            .lock()
+            .expect("routes")
+            .get_mut(&lingering_key)
+            .expect("oldest route")
+            .expires_at = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+
+        let replacement_key = [0xff; 32];
+        RouteReservation {
+            public_key: replacement_key,
+            generation: MAX_REUSABLE_ROUTES as u64,
+            routes: Arc::clone(&routes),
+            active: Arc::new(AtomicBool::new(true)),
+        }
+        .commit(socket, address);
+
+        let routes = routes.lock().expect("routes");
+        assert_eq!(routes.len(), MAX_REUSABLE_ROUTES);
+        assert!(!routes.contains_key(&lingering_key));
+        assert!(routes.contains_key(&replacement_key));
+    }
+
+    #[tokio::test]
     async fn connection_pool_reuses_identity_and_arbitrates_duplicates_like_node() {
         let runtime = UdxRuntime::new().expect("runtime");
         let pool = HyperDhtConnectionPool::new();
@@ -10888,6 +11069,124 @@ mod tests {
 
         third.release();
         assert!(pool.get(&remote).is_none());
+    }
+
+    #[test]
+    fn connection_pool_compacts_stale_metadata_indexes() {
+        let pool = HyperDhtConnectionPool::new();
+        {
+            let mut entries = pool
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for i in 0..CONNECTION_POOL_STALE_SWEEP_THRESHOLD {
+                let mut key = [0u8; 32];
+                key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                entries.insert(key, Weak::new());
+            }
+        }
+        {
+            let mut locks = pool
+                .inner
+                .key_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for i in 0..CONNECTION_POOL_STALE_SWEEP_THRESHOLD {
+                let mut key = [0u8; 32];
+                key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                locks.insert(key, Weak::new());
+            }
+        }
+
+        let live_lock = pool.key_lock([0xff; 32]);
+        assert_eq!(
+            pool.inner
+                .key_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+        drop(live_lock);
+
+        let entries = pool
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(entries.len(), CONNECTION_POOL_STALE_SWEEP_THRESHOLD);
+        drop(entries);
+    }
+
+    #[tokio::test]
+    async fn connection_pool_insert_compacts_dead_connection_entries() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let pool = HyperDhtConnectionPool::new();
+        {
+            let mut entries = pool
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for i in 0..CONNECTION_POOL_STALE_SWEEP_THRESHOLD {
+                let mut key = [0u8; 32];
+                key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                entries.insert(key, Weak::new());
+            }
+        }
+
+        let remote = [0xfe; 32];
+        let (connection, _remote_stream) = connected_test_peer(&runtime, remote, true).await;
+        let pooled = pool.attach_connection([0x80; 32], connection);
+        assert_eq!(
+            pool.inner
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+        pooled.release();
+    }
+
+    #[tokio::test]
+    async fn high_level_server_connection_queue_rejects_overflow() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let options = HyperDhtServerOptions::default();
+        let (connections_tx, mut connections_rx) = mpsc::channel(1);
+        let (pooled_tx, _pooled_rx) = mpsc::channel(1);
+
+        let (first, _first_remote) = connected_test_peer(&runtime, [0x31; 32], true).await;
+        deliver_high_level_server_connection(
+            &options,
+            [0x21; 32],
+            first,
+            &connections_tx,
+            &pooled_tx,
+        );
+        assert_eq!(connections_rx.len(), 1);
+
+        let (second, _second_remote) = connected_test_peer(&runtime, [0x32; 32], true).await;
+        let second_control = second.transport_control();
+        deliver_high_level_server_connection(
+            &options,
+            [0x21; 32],
+            second,
+            &connections_tx,
+            &pooled_tx,
+        );
+
+        assert_eq!(connections_rx.len(), 1);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while second_control.is_connected() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("overflow transport destroyed");
+        let accepted = connections_rx.recv().await.expect("queued connection");
+        assert_eq!(accepted.remote_public_key, [0x31; 32]);
     }
 
     #[tokio::test]
@@ -12083,6 +12382,30 @@ mod tests {
     }
 
     #[test]
+    fn lookup_mapping_rejects_oversized_peer_pages() {
+        use crate::hyperdht_messages::{LookupRawReply, encode_lookup_raw_reply_to_bytes};
+
+        let addr = Ipv4Peer {
+            host: "127.0.0.1".into(),
+            port: 49737,
+        };
+        let peers = (0..=K)
+            .map(|i| {
+                let mut public_key = [0x31; 32];
+                public_key[0] = u8::try_from(i).expect("K fits in u8");
+                HyperPeer {
+                    public_key,
+                    relay_addresses: vec![],
+                }
+            })
+            .collect();
+        let value = encode_lookup_raw_reply_to_bytes(&LookupRawReply { peers, bump: 0 })
+            .expect("encode oversized lookup");
+
+        assert!(map_lookup_reply(query_reply_with_value(addr.clone(), addr, value)).is_none());
+    }
+
+    #[test]
     fn unannounce_filter_matches_hyperdht_visibility_rule() {
         use crate::hyperdht_messages::{LookupRawReply, encode_lookup_raw_reply_to_bytes};
 
@@ -13127,6 +13450,47 @@ mod tests {
             .expect("decode reply");
         assert_eq!(reply.mode, crate::hyperdht_messages::MODE_FROM_SERVER);
         assert_eq!(reply.id, 0);
+
+        let _ = handle.destroy().await;
+    }
+
+    #[tokio::test]
+    async fn server_engine_holepunch_sessions_are_capacity_bounded() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let cfg = HyperDhtConfig {
+            dht: crate::rpc::DhtConfig {
+                bootstrap: vec![],
+                ephemeral: Some(true),
+                ..crate::rpc::DhtConfig::default()
+            },
+            ..HyperDhtConfig::default()
+        };
+        let (_task, handle, _rx) = spawn(&runtime, cfg).await.expect("spawn");
+        let key_pair = KeyPair::from_seed([0x72; 32]);
+        let mut engine = HyperDhtServerEngine::new(key_pair, &handle, &runtime);
+
+        for i in 0..=MAX_ACTIVE_SERVER_SESSIONS {
+            let mut remote_public_key = [0u8; 32];
+            remote_public_key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let noise = NoiseWrapResult {
+                is_initiator: false,
+                remote_public_key,
+                holepunch_secret: [0x55; 32],
+                handshake_hash: [0; 64],
+                tx: [0; 32],
+                rx: [0; 32],
+            };
+            engine.register_holepunch_session(i as u64, &noise);
+        }
+
+        assert_eq!(engine.sessions.len(), MAX_ACTIVE_SERVER_SESSIONS);
+        assert_eq!(engine.sessions_by_peer.len(), MAX_ACTIVE_SERVER_SESSIONS);
+        assert!(!engine.sessions.contains_key(&0));
+        assert!(
+            engine
+                .sessions
+                .contains_key(&(MAX_ACTIVE_SERVER_SESSIONS as u64))
+        );
 
         let _ = handle.destroy().await;
     }

@@ -39,6 +39,7 @@ const FLAG_TOKEN: u8 = 0b0000_0010;
 const FLAG_INTERNAL_OR_CLOSER: u8 = 0b0000_0100;
 const FLAG_TARGET_OR_ERROR: u8 = 0b0000_1000;
 const FLAG_VALUE: u8 = 0b0001_0000;
+const MAX_CLOSER_NODES: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 /// A peer network address (host and port).
@@ -137,7 +138,7 @@ fn encode_ipv4_array(state: &mut State, peers: &[Ipv4Peer]) -> Result<(), Encodi
 
 fn decode_ipv4_array(state: &mut State) -> Result<Vec<Ipv4Peer>, EncodingError> {
     let raw_len = compact_encoding::decode_uint(state)?;
-    if raw_len > 1_048_576 {
+    if raw_len > MAX_CLOSER_NODES as u64 {
         return Err(EncodingError::ArrayTooLarge(
             usize::try_from(raw_len).unwrap_or(usize::MAX),
         ));
@@ -580,6 +581,28 @@ mod tests {
                 decode_message(&[type_version, 0]),
                 Err(EncodingError::InvalidMessageType(v)) if v == type_version
             ));
+        }
+    }
+
+    #[test]
+    fn ipv4_array_rejects_more_than_protocol_k() {
+        let peers = (0..=MAX_CLOSER_NODES)
+            .map(|i| Ipv4Peer {
+                host: format!("10.0.0.{}", i + 1),
+                port: 1000 + i as u16,
+            })
+            .collect::<Vec<_>>();
+        let mut state = State::new();
+        preencode_ipv4_array(&mut state, &peers);
+        state.alloc();
+        encode_ipv4_array(&mut state, &peers).expect("encode oversized fixture");
+
+        let mut dec = State::from_buffer(&state.buffer);
+        match decode_ipv4_array(&mut dec) {
+            Err(EncodingError::ArrayTooLarge(len)) => {
+                assert_eq!(len, MAX_CLOSER_NODES + 1);
+            }
+            other => panic!("expected oversized closer-node rejection, got {other:?}"),
         }
     }
 

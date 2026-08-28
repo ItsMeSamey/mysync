@@ -36,7 +36,7 @@ pub use status::{DhtActivityGuard, RecvFetchGuard, StatusState};
 /// system notice — e.g. `"  nexus published (seq=…)"` or `"warning: feed
 /// mutable_put failed: …"`.
 ///
-/// Notices flow into a `mpsc::UnboundedSender<String>`; the main loop in
+/// Notices flow into a bounded `mpsc::Sender<String>`; the main loop in
 /// `join.rs` drains the corresponding receiver and forwards each line through
 /// [`ChatUi::render_system`]. This keeps spawned tasks free of `ChatUi`
 /// references and makes it impossible for a background task to accidentally
@@ -138,10 +138,10 @@ pub type IgnoreSet = Arc<RwLock<HashSet<[u8; 32]>>>;
 /// whether we're in line mode or interactive TUI mode.
 pub trait ChatUi: Send {
     /// Render an inbound (or self-echoed) chat message.
-    fn render_message(&self, msg: &DisplayMessage);
+    fn render_message<'a>(&'a self, msg: &'a DisplayMessage) -> futures::future::BoxFuture<'a, ()>;
 
     /// Render a system notice (`*** ...`, debug log, probe trace).
-    fn render_system(&self, line: &str);
+    fn render_system<'a>(&'a self, line: &'a str) -> futures::future::BoxFuture<'a, ()>;
 
     /// Snapshot of observable status counters. Updated by publisher / reader /
     /// dht-poll task; consumed by the status bar renderer.

@@ -35,6 +35,8 @@ use crate::config::ResolvedConfig;
 use libudx::UdxRuntime;
 use peeroxide_dht::hyperdht::{self, KeyPair};
 
+const DISPLAY_QUEUE_CAPACITY: usize = 512;
+
 /// All inputs needed to run one chat-session lifecycle. `chat join`
 /// builds this from a channel name + optional salt; `chat dm` builds it
 /// from a recipient pubkey + DM-specific extras.
@@ -142,20 +144,20 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
     let (task, handle, _server_rx) = match hyperdht::spawn(&runtime, dht_config).await {
         Ok(v) => v,
         Err(e) => {
-            ui.render_system(&format!("error: failed to start DHT: {e}"));
+            ui.render_system(&format!("error: failed to start DHT: {e}")).await;
             return 1;
         }
     };
 
     if let Err(e) = handle.bootstrapped().await {
-        ui.render_system(&format!("error: bootstrap failed: {e}"));
+        ui.render_system(&format!("error: bootstrap failed: {e}")).await;
         return 1;
     }
 
     let table_size = handle.table_size().await.unwrap_or(0);
     ui.render_system(&format!(
         "*** connection established with DHT ({table_size} peers in routing table)"
-    ));
+    )).await;
 
     let feed_keypair = if !read_only {
         Some(KeyPair::generate())
@@ -179,13 +181,14 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
 
     status.set_dht_peers(table_size);
 
-    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<display::DisplayMessage>();
+    let (msg_tx, mut msg_rx) =
+        mpsc::channel::<display::DisplayMessage>(DISPLAY_QUEUE_CAPACITY);
 
     let friends = profile::load_friends(&profile_name).unwrap_or_default();
     let mut display_state =
         display::DisplayState::new(friends, SharedKnownUsers::load_from_shared());
 
-    ui.render_system(&greeting);
+    ui.render_system(&greeting).await;
 
     // --- DM-specific: invite-feed-keypair + initial invite ---
     //
@@ -216,7 +219,7 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
             )
             .await
             {
-                ui.render_system(&format!("warning: invite send failed: {e}"));
+                ui.render_system(&format!("warning: invite send failed: {e}")).await;
             }
         }
     }
@@ -400,12 +403,12 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
     loop {
         tokio::select! {
             Some(line) = notice_rx.recv() => {
-                ui.render_system(&line);
+                ui.render_system(&line).await;
             }
             Some(msg) = msg_rx.recv() => {
                 if !backlog_done && msg.content.is_empty() && msg.id_pubkey == [0u8; 32] && msg.timestamp == 0 {
                     backlog_done = true;
-                    ui.render_system("*** — live —");
+                    ui.render_system("*** — live —").await;
                     continue;
                 }
                 let ignored = {
@@ -417,9 +420,9 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
                 }
                 let out = display_state.render_to(&msg);
                 for notice in &out.system_notices {
-                    ui.render_system(notice);
+                    ui.render_system(notice).await;
                 }
-                ui.render_message(&msg);
+                ui.render_message(&msg).await;
                 let _ = out;
             }
             _ = friends_reload_tick.tick() => {
@@ -445,7 +448,7 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
                                 biased;
                                 _ = tokio::signal::ctrl_c() => {
                                     status.dec_send_pending();
-                                    ui.render_system("*** shutting down");
+                                    ui.render_system("*** shutting down").await;
                                     break;
                                 }
                                 send_res = tx.send(PubJob::Message(text)) => {
@@ -455,7 +458,7 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
                                 }
                             }
                         } else {
-                            ui.render_system("*** read-only mode; message not sent");
+                            ui.render_system("*** read-only mode; message not sent").await;
                         }
                     }
                     Some(UiInput::Command(cmd)) => {
@@ -467,7 +470,7 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
                             &status,
                             inbox_state.as_ref(),
                         ).await {
-                            ui.render_system("*** shutting down");
+                            ui.render_system("*** shutting down").await;
                             break;
                         }
                     }
@@ -475,7 +478,7 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
                         if !eof_handled {
                             eof_handled = true;
                             if stay_after_eof {
-                                ui.render_system("*** stdin closed, entering read-only mode");
+                                ui.render_system("*** stdin closed, entering read-only mode").await;
                             } else {
                                 graceful_eof_exit = true;
                                 want_exit = true;
@@ -483,7 +486,7 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
                         }
                     }
                     Some(UiInput::Interrupt) => {
-                        ui.render_system("*** shutting down");
+                        ui.render_system("*** shutting down").await;
                         break;
                     }
                     None => {
@@ -495,11 +498,11 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                ui.render_system("*** shutting down");
+                ui.render_system("*** shutting down").await;
                 break;
             }
             _ = sigterm_recv() => {
-                ui.render_system("*** shutting down (SIGTERM)");
+                ui.render_system("*** shutting down (SIGTERM)").await;
                 break;
             }
         }
@@ -510,13 +513,13 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
 
     if let Some(h) = publisher_handle {
         if graceful_eof_exit {
-            ui.render_system("*** flushing publish queue (Ctrl-C to abort)…");
+            ui.render_system("*** flushing publish queue (Ctrl-C to abort)…").await;
             tokio::select! {
                 _ = h => {
-                    ui.render_system("*** publish queue flushed");
+                    ui.render_system("*** publish queue flushed").await;
                 }
                 _ = tokio::signal::ctrl_c() => {
-                    ui.render_system("*** abort: outgoing messages may not have reached the network");
+                    ui.render_system("*** abort: outgoing messages may not have reached the network").await;
                 }
             }
         } else {
@@ -574,41 +577,41 @@ async fn dispatch_slash(
     match cmd {
         SlashCommand::Quit => return true,
         SlashCommand::Help => {
-            ui.render_system(commands::help_text());
+            ui.render_system(commands::help_text()).await;
         }
         SlashCommand::IgnoreList => {
             let g = ignore.read().await;
             if g.is_empty() {
-                ui.render_system("*** ignore list is empty");
+                ui.render_system("*** ignore list is empty").await;
             } else {
                 let mut lines = vec!["*** ignoring:".to_string()];
                 for pk in g.iter() {
                     let short = &hex::encode(pk)[..8];
                     lines.push(format!("    {short}"));
                 }
-                ui.render_system(&lines.join("\n"));
+                ui.render_system(&lines.join("\n")).await;
             }
         }
         SlashCommand::Ignore(arg) => match resolve_pubkey(profile_name, &arg) {
             Ok(pk) => {
                 ignore.write().await.insert(pk);
-                ui.render_system(&format!("*** ignoring {}", &hex::encode(pk)[..8]));
+                ui.render_system(&format!("*** ignoring {}", &hex::encode(pk)[..8])).await;
             }
-            Err(e) => ui.render_system(&format!("*** /ignore: {e}")),
+            Err(e) => ui.render_system(&format!("*** /ignore: {e}")).await,
         },
         SlashCommand::Unignore(arg) => match resolve_pubkey(profile_name, &arg) {
             Ok(pk) => {
                 let removed = ignore.write().await.remove(&pk);
                 if removed {
-                    ui.render_system(&format!("*** unignored {}", &hex::encode(pk)[..8]));
+                    ui.render_system(&format!("*** unignored {}", &hex::encode(pk)[..8])).await;
                 } else {
-                    ui.render_system("*** not in ignore list");
+                    ui.render_system("*** not in ignore list").await;
                 }
             }
-            Err(e) => ui.render_system(&format!("*** /unignore: {e}")),
+            Err(e) => ui.render_system(&format!("*** /unignore: {e}")).await,
         },
         SlashCommand::FriendList => match profile::load_friends(profile_name) {
-            Ok(friends) if friends.is_empty() => ui.render_system("*** no friends"),
+            Ok(friends) if friends.is_empty() => ui.render_system("*** no friends").await,
             Ok(friends) => {
                 let mut lines = vec!["*** friends:".to_string()];
                 for f in &friends {
@@ -620,9 +623,9 @@ async fn dispatch_slash(
                         lines.push(format!("    {short}  {alias}"));
                     }
                 }
-                ui.render_system(&lines.join("\n"));
+                ui.render_system(&lines.join("\n")).await;
             }
-            Err(e) => ui.render_system(&format!("*** /friend: {e}")),
+            Err(e) => ui.render_system(&format!("*** /friend: {e}")).await,
         },
         SlashCommand::Friend(arg) => match resolve_pubkey(profile_name, &arg) {
             Ok(pk) => {
@@ -634,51 +637,51 @@ async fn dispatch_slash(
                 };
                 match profile::save_friend(profile_name, &friend) {
                     Ok(()) => {
-                        ui.render_system(&format!("*** added friend {}", &hex::encode(pk)[..8]))
+                        ui.render_system(&format!("*** added friend {}", &hex::encode(pk)[..8])).await
                     }
-                    Err(e) => ui.render_system(&format!("*** /friend: {e}")),
+                    Err(e) => ui.render_system(&format!("*** /friend: {e}")).await,
                 }
             }
-            Err(e) => ui.render_system(&format!("*** /friend: {e}")),
+            Err(e) => ui.render_system(&format!("*** /friend: {e}")).await,
         },
         SlashCommand::Unfriend(arg) => match resolve_pubkey(profile_name, &arg) {
             Ok(pk) => match profile::remove_friend(profile_name, &pk) {
-                Ok(()) => ui.render_system(&format!("*** removed friend {}", &hex::encode(pk)[..8])),
-                Err(e) => ui.render_system(&format!("*** /unfriend: {e}")),
+                Ok(()) => ui.render_system(&format!("*** removed friend {}", &hex::encode(pk)[..8])).await,
+                Err(e) => ui.render_system(&format!("*** /unfriend: {e}")).await,
             },
-            Err(e) => ui.render_system(&format!("*** /unfriend: {e}")),
+            Err(e) => ui.render_system(&format!("*** /unfriend: {e}")).await,
         },
         SlashCommand::Inbox => match inbox_state {
             None => ui.render_system(
                 "*** inbox monitoring disabled (started with --no-inbox); restart without that flag to enable",
-            ),
+            ).await,
             Some(monitor) => {
                 let drained = monitor.take_unread();
                 let known = monitor.known_users().to_vec();
                 status.set_inbox_unread(0);
                 if drained.is_empty() {
-                    ui.render_system("*** inbox: no new invites");
+                    ui.render_system("*** inbox: no new invites").await;
                 } else {
                     let n = drained.len();
-                    ui.render_system(&format!("*** inbox: {n} new invite(s)"));
+                    ui.render_system(&format!("*** inbox: {n} new invite(s)")).await;
                     for inv in &drained {
                         for line in crate::cmd::chat::inbox_monitor::format_invite_lines(
                             inv,
                             profile_name,
                             &known,
                         ) {
-                            ui.render_system(&line);
+                            ui.render_system(&line).await;
                         }
                     }
                 }
             }
         },
         SlashCommand::Unknown(s) => {
-            ui.render_system(&format!("*** unknown command: /{s}"));
-            ui.render_system(commands::help_text());
+            ui.render_system(&format!("*** unknown command: /{s}")).await;
+            ui.render_system(commands::help_text()).await;
         }
         SlashCommand::Empty => {
-            ui.render_system(commands::help_text());
+            ui.render_system(commands::help_text()).await;
         }
     }
     false

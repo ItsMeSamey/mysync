@@ -35,16 +35,20 @@ impl LineUi {
 }
 
 impl ChatUi for LineUi {
-    fn render_message(&self, msg: &DisplayMessage) {
-        let rendered = render_message_line(msg);
-        for notice in &rendered.system_notices {
-            eprintln!("{notice}");
-        }
-        println!("{}", rendered.message_line);
+    fn render_message<'a>(&'a self, msg: &'a DisplayMessage) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let rendered = render_message_line(msg);
+            for notice in &rendered.system_notices {
+                eprintln!("{notice}");
+            }
+            println!("{}", rendered.message_line);
+        })
     }
 
-    fn render_system(&self, line: &str) {
-        eprintln!("{line}");
+    fn render_system<'a>(&'a self, line: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            eprintln!("{line}");
+        })
     }
 
     fn status(&self) -> Arc<StatusState> {

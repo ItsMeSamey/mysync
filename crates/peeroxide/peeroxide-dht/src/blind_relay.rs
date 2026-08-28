@@ -437,6 +437,9 @@ pub struct MatchedPairing {
     /// Cancellation signal for the short interval between matching the
     /// control-plane token and wiring the raw relay streams.
     pub(crate) cancel_rx: watch::Receiver<bool>,
+    /// Identity of this exact token match. A token may be unpaired and reused
+    /// by the same sessions before an older bridge task finishes tearing down.
+    pairing_generation: Arc<()>,
 }
 
 /// Instructions from the server engine to a session's driver task.
@@ -524,6 +527,7 @@ struct ActivePairing {
     session_ids: [u64; 2],
     cancel_tx: watch::Sender<bool>,
     teardown_tx: Option<mpsc::UnboundedSender<()>>,
+    generation: Arc<()>,
 }
 
 struct ServerState {
@@ -866,6 +870,7 @@ impl BlindRelayServer {
             .fetch_add(1, Ordering::Relaxed);
         let session_ids = [first.session_id, second.session_id];
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let pairing_generation = Arc::new(());
         self.inner
             .active_pairings
             .lock()
@@ -876,6 +881,7 @@ impl BlindRelayServer {
                     session_ids,
                     cancel_tx,
                     teardown_tx: None,
+                    generation: Arc::clone(&pairing_generation),
                 },
             );
         self.inner
@@ -893,6 +899,7 @@ impl BlindRelayServer {
             first,
             second,
             cancel_rx,
+            pairing_generation,
         })
     }
 
@@ -908,15 +915,6 @@ impl BlindRelayServer {
         session_ids: [u64; 2],
         teardown_tx: mpsc::UnboundedSender<()>,
     ) {
-        let _ = self.attach_active(token, session_ids, teardown_tx);
-    }
-
-    pub(crate) fn attach_active(
-        &self,
-        token: [u8; 32],
-        session_ids: [u64; 2],
-        teardown_tx: mpsc::UnboundedSender<()>,
-    ) -> bool {
         let mut active = self
             .inner
             .active_pairings
@@ -924,9 +922,35 @@ impl BlindRelayServer {
             .unwrap_or_else(|e| e.into_inner());
         let Some(pair) = active.get_mut(&token) else {
             let _ = teardown_tx.send(());
-            return false;
+            return;
         };
         if pair.session_ids != session_ids {
+            let _ = teardown_tx.send(());
+            return;
+        }
+        if let Some(old) = pair.teardown_tx.replace(teardown_tx) {
+            let _ = old.send(());
+        }
+    }
+
+    pub(crate) fn attach_matched_active(
+        &self,
+        matched: &MatchedPairing,
+        teardown_tx: mpsc::UnboundedSender<()>,
+    ) -> bool {
+        let mut active = self
+            .inner
+            .active_pairings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(pair) = active.get_mut(&matched.token) else {
+            let _ = teardown_tx.send(());
+            return false;
+        };
+        let session_ids = [matched.first.session_id, matched.second.session_id];
+        if pair.session_ids != session_ids
+            || !Arc::ptr_eq(&pair.generation, &matched.pairing_generation)
+        {
             let _ = teardown_tx.send(());
             return false;
         }
@@ -936,19 +960,20 @@ impl BlindRelayServer {
         true
     }
 
-    pub(crate) fn abort_active(&self, token: [u8; 32], session_ids: [u64; 2]) {
+    pub(crate) fn abort_matched_active(&self, matched: &MatchedPairing) {
         let mut active = self
             .inner
             .active_pairings
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !active
-            .get(&token)
-            .is_some_and(|pair| pair.session_ids == session_ids)
-        {
+        let session_ids = [matched.first.session_id, matched.second.session_id];
+        if !active.get(&matched.token).is_some_and(|pair| {
+            pair.session_ids == session_ids
+                && Arc::ptr_eq(&pair.generation, &matched.pairing_generation)
+        }) {
             return;
         }
-        let Some(pair) = active.remove(&token) else {
+        let Some(pair) = active.remove(&matched.token) else {
             return;
         };
         let _ = pair.cancel_tx.send(true);
@@ -961,7 +986,7 @@ impl BlindRelayServer {
             .fetch_sub(1, Ordering::Relaxed);
         drop(active);
         for session_id in pair.session_ids {
-            self.untrack_session_pairing(session_id, token);
+            self.untrack_session_pairing(session_id, matched.token);
         }
     }
 
@@ -1144,6 +1169,20 @@ pub struct BlindRelaySession {
     outbound_tx: mpsc::UnboundedSender<SessionOutbound>,
 }
 
+enum MatchedPairingSink<'a> {
+    Unbounded(&'a mpsc::UnboundedSender<MatchedPairing>),
+    Bounded(&'a mpsc::Sender<MatchedPairing>),
+}
+
+impl MatchedPairingSink<'_> {
+    async fn send(&self, matched: MatchedPairing) -> Result<(), MatchedPairing> {
+        match self {
+            Self::Unbounded(tx) => tx.send(matched).map_err(|err| err.0),
+            Self::Bounded(tx) => tx.send(matched).await.map_err(|err| err.0),
+        }
+    }
+}
+
 impl BlindRelaySession {
     /// Wrap an already-open (or opening) `"blind-relay"` channel for a
     /// newly-accepted connection. Returns `None` if the server is at
@@ -1178,6 +1217,16 @@ impl BlindRelaySession {
     /// Returns when the underlying channel closes (remote close, error, or
     /// server shutdown). Always releases the session slot on return.
     pub async fn run(&mut self, matched_tx: &mpsc::UnboundedSender<MatchedPairing>) {
+        self.run_with_sink(MatchedPairingSink::Unbounded(matched_tx))
+            .await;
+    }
+
+    pub(crate) async fn run_bounded(&mut self, matched_tx: &mpsc::Sender<MatchedPairing>) {
+        self.run_with_sink(MatchedPairingSink::Bounded(matched_tx))
+            .await;
+    }
+
+    async fn run_with_sink(&mut self, matched_sink: MatchedPairingSink<'_>) {
         loop {
             tokio::select! {
                 biased;
@@ -1203,7 +1252,12 @@ impl BlindRelaySession {
                 event = self.channel.recv() => {
                     match event {
                         Some(ChannelEvent::Message { message_type, data }) => {
-                            self.on_message(message_type, &data, matched_tx);
+                            if let Some(matched) = self.on_message(message_type, &data) {
+                                if let Err(matched) = matched_sink.send(matched).await {
+                                    self.server.abort_matched_active(&matched);
+                                    break;
+                                }
+                            }
                         }
                         Some(ChannelEvent::Opened { .. }) => {}
                         Some(ChannelEvent::Closed { .. }) | None => break,
@@ -1215,17 +1269,12 @@ impl BlindRelaySession {
         self.server.release_session(self.session_id);
     }
 
-    fn on_message(
-        &mut self,
-        message_type: u32,
-        data: &[u8],
-        matched_tx: &mpsc::UnboundedSender<MatchedPairing>,
-    ) {
+    fn on_message(&mut self, message_type: u32, data: &[u8]) -> Option<MatchedPairing> {
         match message_type {
             MSG_TYPE_PAIR => {
                 let Ok(msg) = decode_pair_from_slice(data) else {
                     trace!("blind-relay: dropping malformed pair message");
-                    return;
+                    return None;
                 };
                 let outcome = self.server.try_pair(
                     self.session_id,
@@ -1236,31 +1285,31 @@ impl BlindRelaySession {
                     self.outbound_tx.clone(),
                 );
                 match outcome {
-                    PairOutcome::Pending => {}
-                    PairOutcome::Matched(matched) => {
-                        let token = matched.token;
-                        let session_ids = [matched.first.session_id, matched.second.session_id];
-                        if matched_tx.send(matched).is_err() {
-                            self.server.abort_active(token, session_ids);
-                        }
-                    }
-                    PairOutcome::AlreadyPairing | PairOutcome::LimitExceeded => {}
+                    PairOutcome::Matched(matched) => Some(matched),
+                    PairOutcome::Pending
+                    | PairOutcome::AlreadyPairing
+                    | PairOutcome::LimitExceeded => None,
                 }
             }
             MSG_TYPE_UNPAIR => {
                 let Ok(msg) = decode_unpair_from_slice(data) else {
                     trace!("blind-relay: dropping malformed unpair message");
-                    return;
+                    return None;
                 };
                 let _ = self.server.unpair(self.session_id, msg.token);
+                None
             }
-            _ => {}
+            _ => None,
         }
     }
 }
 
 impl Drop for BlindRelaySession {
     fn drop(&mut self) {
+        // `run_with_sink` releases on the normal close path, while callers may
+        // also drop a session before `run` starts or abort its owning task.
+        // `release_session` is idempotent, so make the reservation lifetime
+        // match the `BlindRelaySession` value itself.
         self.server.release_session(self.session_id);
     }
 }
@@ -1863,6 +1912,56 @@ mod tests {
 
         assert_eq!(server.sweep_expired_pairings(), 0);
         assert_eq!(server.stats().pairings_pending, 1);
+    }
+
+    #[test]
+    fn stale_bridge_completion_cannot_abort_reused_token_generation() {
+        let server = BlindRelayServer::new(BlindRelayServerConfig::default());
+        let first_session = server.try_accept_session().expect("first session");
+        let second_session = server.try_accept_session().expect("second session");
+        let token = [0x6a; 32];
+
+        assert!(matches!(
+            server.try_pair(first_session, true, token, 1, 0, noop_outbound()),
+            PairOutcome::Pending
+        ));
+        let first_match = match server.try_pair(
+            second_session,
+            false,
+            token,
+            2,
+            0,
+            noop_outbound(),
+        ) {
+            PairOutcome::Matched(matched) => matched,
+            _ => panic!("first token generation should match"),
+        };
+        let (old_teardown_tx, _old_teardown_rx) = mpsc::unbounded_channel();
+        assert!(server.attach_matched_active(&first_match, old_teardown_tx));
+        assert_eq!(server.unpair(first_session, token), UnpairOutcome::Destroyed);
+
+        assert!(matches!(
+            server.try_pair(first_session, true, token, 3, 0, noop_outbound()),
+            PairOutcome::Pending
+        ));
+        let second_match = match server.try_pair(
+            second_session,
+            false,
+            token,
+            4,
+            0,
+            noop_outbound(),
+        ) {
+            PairOutcome::Matched(matched) => matched,
+            _ => panic!("reused token generation should match"),
+        };
+        let (new_teardown_tx, _new_teardown_rx) = mpsc::unbounded_channel();
+        assert!(server.attach_matched_active(&second_match, new_teardown_tx));
+
+        server.abort_matched_active(&first_match);
+        assert_eq!(server.stats().pairings_active, 1);
+        assert_eq!(server.unpair(first_session, token), UnpairOutcome::Destroyed);
+        assert_eq!(server.stats().pairings_active, 0);
     }
 
     // ── BlindRelaySession end-to-end (two real BlindRelayClients vs two

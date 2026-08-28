@@ -26,6 +26,10 @@ type Blake2bMac256 = Blake2bMac<U32>;
 
 const ERROR_INVALID_TOKEN: u64 = 2;
 const DEFAULT_TIMEOUT_MS: u64 = 1000;
+/// DHT-RPC keeps UDP datagrams below the network MTU budget used by HyperDHT.
+/// Larger packets are not protocol-compatible and create avoidable decode and
+/// query-retention amplification if accepted from arbitrary UDP senders.
+const MAX_DHT_DATAGRAM_SIZE: usize = 1200;
 const DEFAULT_RETRIES: u32 = 3;
 
 /// Configuration for dht-rpc's optional `adaptiveTimeout` request estimator.
@@ -841,6 +845,10 @@ impl Io {
                 return None;
             }
         };
+        if buffer.len() > MAX_DHT_DATAGRAM_SIZE {
+            tracing::warn!(len = buffer.len(), "create_request: encoded datagram exceeds protocol budget");
+            return None;
+        }
 
         self.stats.active += 1;
         self.stats.total += 1;
@@ -946,6 +954,10 @@ impl Io {
                 return None;
             }
         };
+        if buffer.len() > MAX_DHT_DATAGRAM_SIZE {
+            tracing::warn!(len = buffer.len(), "send_request_via_socket: encoded datagram exceeds protocol budget");
+            return None;
+        }
 
         let buffer_len = buffer.len() as u64;
         let send_result = match params.ttl.filter(|ttl| *ttl > 0) {
@@ -1175,6 +1187,10 @@ impl Io {
                 return false;
             }
         };
+        if buffer.len() > MAX_DHT_DATAGRAM_SIZE {
+            tracing::warn!(len = buffer.len(), "relay: encoded datagram exceeds protocol budget");
+            return false;
+        }
 
         let socket = match socket_override {
             Some(socket) => socket,
@@ -1356,6 +1372,10 @@ impl Io {
                 return;
             }
         };
+        if bytes.len() > MAX_DHT_DATAGRAM_SIZE {
+            tracing::warn!(len = bytes.len(), "send_reply_internal: encoded datagram exceeds protocol budget");
+            return;
+        }
 
         let addr_str = format!("{}:{}", to.host, to.port);
         let addr: SocketAddr = match addr_str.parse() {
@@ -1429,7 +1449,7 @@ impl Io {
 
     /// Decode and dispatch a datagram from either socket.
     fn process_datagram(&mut self, datagram: Datagram, socket_kind: SocketKind) -> Option<IoEvent> {
-        if datagram.data.len() < 2 {
+        if datagram.data.len() < 2 || datagram.data.len() > MAX_DHT_DATAGRAM_SIZE {
             return None;
         }
 
@@ -1641,6 +1661,12 @@ async fn bind_client_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dht_datagram_budget_matches_protocol_mtu() {
+        assert_eq!(MAX_DHT_DATAGRAM_SIZE, 1200);
+        assert!(MAX_DHT_DATAGRAM_SIZE > crate::hyperdht::MAX_DHT_VALUE_SIZE);
+    }
 
     #[test]
     fn bind_address_supports_ipv6_hosts() {

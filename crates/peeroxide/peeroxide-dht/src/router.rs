@@ -12,6 +12,7 @@ use crate::messages::Ipv4Peer;
 
 const DEFAULT_FORWARD_TTL: Duration = Duration::from_secs(20 * 60);
 const DEFAULT_FORWARD_MAX_SIZE: usize = 65_536;
+const FORWARD_ORDER_STALE_SLACK: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -125,6 +126,7 @@ impl Router {
                 self.forwarded_count = self.forwarded_count.saturating_sub(1);
             }
             self.forwards.insert(*target, entry);
+            self.compact_forward_order_if_needed();
             return;
         }
 
@@ -148,6 +150,7 @@ impl Router {
         let inserted = entry.inserted;
         self.forwards.insert(*target, entry);
         self.forward_order.push(Reverse((inserted, *target)));
+        self.compact_forward_order_if_needed();
     }
 
     pub fn get(&self, target: &[u8; 32]) -> Option<&ForwardEntry> {
@@ -171,6 +174,25 @@ impl Router {
         {
             self.forwarded_count = self.forwarded_count.saturating_sub(1);
         }
+        self.compact_forward_order_if_needed();
+    }
+
+    fn compact_forward_order_if_needed(&mut self) {
+        let max_len = self
+            .forwarded_count
+            .saturating_mul(2)
+            .saturating_add(FORWARD_ORDER_STALE_SLACK);
+        if self.forward_order.len() <= max_len {
+            return;
+        }
+
+        self.forward_order = self
+            .forwards
+            .iter()
+            .filter_map(|(target, entry)| {
+                (!entry.has_server).then_some(Reverse((entry.inserted, *target)))
+            })
+            .collect();
     }
 
     pub fn gc(&mut self) {
@@ -663,6 +685,35 @@ mod tests {
         );
         assert!(!router.forwards.contains_key(&expired));
         assert!(router.forwards.contains_key(&fresh));
+    }
+
+    #[test]
+    fn repeated_forward_refreshes_do_not_grow_expiry_heap_without_bound() {
+        let mut router = Router::with_limits(8, Duration::from_secs(60));
+        let key = target_key();
+
+        for _ in 0..10_000 {
+            router.set(
+                &key,
+                ForwardEntry {
+                    relay: Some(peer("5.5.5.5", 2000)),
+                    has_server: false,
+                    inserted: Instant::now(),
+                },
+            );
+        }
+
+        assert_eq!(router.forwards.len(), 1);
+        assert_eq!(router.forwarded_count, 1);
+        assert!(router.get(&key).is_some());
+        assert!(
+            router.forward_order.len()
+                <= router
+                    .forwarded_count
+                    .saturating_mul(2)
+                    .saturating_add(FORWARD_ORDER_STALE_SLACK),
+            "stale expiry records must be compacted"
+        );
     }
 
     #[test]

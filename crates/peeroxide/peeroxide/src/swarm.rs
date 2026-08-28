@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use rand::Rng;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use std::sync::Arc;
@@ -30,6 +30,10 @@ const DEFAULT_MAX_PEERS: usize = 64;
 const DEFAULT_MAX_PARALLEL: usize = 3;
 const DEFAULT_MAX_CLIENT_CONNECTIONS: usize = usize::MAX;
 const DEFAULT_MAX_SERVER_CONNECTIONS: usize = usize::MAX;
+const MAX_DISCOVERY_EVENT_BACKLOG: usize = 512;
+const MAX_CONNECTION_EVENT_BACKLOG: usize = 512;
+const MAX_INFLIGHT_SERVER_ESTABLISHMENTS: usize = 256;
+const MAX_CACHED_FIREWALL_BANS: usize = 4096;
 
 /// Per-peer firewall callback, matching Hyperswarm's `firewall` option.
 ///
@@ -187,6 +191,15 @@ fn hyperswarm_flush_ready(
     queue_empty
 }
 
+fn server_connection_capacity_available(
+    current: usize,
+    limit: usize,
+    within_max_peers: bool,
+    replacing_existing_server: bool,
+) -> bool {
+    replacing_existing_server || (current < limit && within_max_peers)
+}
+
 fn should_replace_duplicate(
     local_public_key: &[u8; 32],
     remote_public_key: &[u8; 32],
@@ -337,8 +350,8 @@ pub struct SwarmConfig {
     pub max_client_connections: usize,
     /// Maximum incoming server connections (default unlimited).
     ///
-    /// Hyperswarm 4.17 stores this option but does not currently enforce it.
-    /// Peeroxide preserves that observable behavior for compatibility.
+    /// The total [`SwarmConfig::max_peers`] budget still applies. An explicit
+    /// finite value adds a stricter server-side cap.
     pub max_server_connections: usize,
     /// Optional retry backoff tiers `[short, medium, long, extra-long]`.
     /// `None` uses Hyperswarm 4.17's defaults.
@@ -1040,6 +1053,7 @@ struct ActorConfig {
     max_peers: usize,
     max_parallel: usize,
     max_client_connections: usize,
+    max_server_connections: usize,
     retry_delays: [Duration; 4],
     peer_firewall: Option<PeerFirewall>,
     legacy_firewall: u64,
@@ -1062,9 +1076,10 @@ struct SwarmActor {
     legacy_topics: HashMap<[u8; 32], JoinSpec>,
     topic_sessions: HashMap<[u8; 32], HashMap<u64, JoinSpec>>,
     topic_limits: HashMap<[u8; 32], Option<usize>>,
-    discovery_event_tx: mpsc::UnboundedSender<DiscoveryEvent>,
+    discovery_event_tx: mpsc::Sender<DiscoveryEvent>,
 
     peers: HashMap<[u8; 32], PeerInfo>,
+    firewall_bans: VecDeque<[u8; 32]>,
     connections: ConnectionSet,
     queue: Vec<[u8; 32]>,
 
@@ -1087,12 +1102,13 @@ struct SwarmActor {
     next_connection_id: u64,
     flush_waiters: Vec<oneshot::Sender<Result<(), SwarmError>>>,
     session_flush_waiters: HashMap<[u8; 32], Vec<(u64, oneshot::Sender<Result<(), SwarmError>>)>>,
-    connection_event_tx: mpsc::UnboundedSender<ConnectionEvent>,
+    connection_event_tx: mpsc::Sender<ConnectionEvent>,
     server_engine: HyperDhtServerEngine,
 
     // Route protocol state lives in server_engine. The actor only consumes
     // materialization/arbitration events and applies swarm admission policy.
     passive_hp_event_tx: mpsc::UnboundedSender<ServerRouteEvent>,
+    server_establishment_slots: Arc<Semaphore>,
 }
 
 struct ConnectAttemptResult {
@@ -1157,8 +1173,8 @@ pub async fn spawn(
     // bounded by the swarm's own peer budget instead of inserting an
     // unbounded historical FIFO between the actor and the application.
     let (conn_tx, conn_rx) = mpsc::channel(config.max_peers.max(1));
-    let (discovery_event_tx, discovery_event_rx) = mpsc::unbounded_channel();
-    let (connection_event_tx, connection_event_rx) = mpsc::unbounded_channel();
+    let (discovery_event_tx, discovery_event_rx) = mpsc::channel(MAX_DISCOVERY_EVENT_BACKLOG);
+    let (connection_event_tx, connection_event_rx) = mpsc::channel(MAX_CONNECTION_EVENT_BACKLOG);
     let (passive_hp_event_tx, passive_hp_event_rx) = mpsc::unbounded_channel();
 
     let handle_dht = dht.clone();
@@ -1173,6 +1189,7 @@ pub async fn spawn(
             max_peers: config.max_peers,
             max_parallel: config.max_parallel,
             max_client_connections: config.max_client_connections,
+            max_server_connections: config.max_server_connections,
             retry_delays,
             peer_firewall: config.peer_firewall.clone(),
             legacy_firewall: config.firewall,
@@ -1194,6 +1211,7 @@ pub async fn spawn(
         topic_limits: HashMap::new(),
         discovery_event_tx,
         peers: HashMap::new(),
+        firewall_bans: VecDeque::new(),
         connections: ConnectionSet::new(),
         queue: Vec::new(),
         conn_tx,
@@ -1216,6 +1234,9 @@ pub async fn spawn(
         connection_event_tx,
         server_engine,
         passive_hp_event_tx,
+        server_establishment_slots: Arc::new(Semaphore::new(
+            MAX_INFLIGHT_SERVER_ESTABLISHMENTS,
+        )),
     };
 
     // Keep the DHT runtime alive for the swarm's lifetime.
@@ -1250,9 +1271,9 @@ impl SwarmActor {
     async fn run(
         mut self,
         mut cmd_rx: mpsc::Receiver<SwarmCommand>,
-        mut discovery_rx: mpsc::UnboundedReceiver<DiscoveryEvent>,
+        mut discovery_rx: mpsc::Receiver<DiscoveryEvent>,
         mut server_rx: mpsc::UnboundedReceiver<ServerEvent>,
-        mut connection_event_rx: mpsc::UnboundedReceiver<ConnectionEvent>,
+        mut connection_event_rx: mpsc::Receiver<ConnectionEvent>,
         mut passive_hp_event_rx: mpsc::UnboundedReceiver<ServerRouteEvent>,
         mut network_change_rx: tokio::sync::broadcast::Receiver<u64>,
     ) {
@@ -2237,6 +2258,26 @@ impl SwarmActor {
             .retain(|pk, info| connections.has(pk) || !info.should_gc());
     }
 
+    fn cache_firewall_ban(&mut self, public_key: [u8; 32]) {
+        self.firewall_bans.push_back(public_key);
+        while self.firewall_bans.len() > MAX_CACHED_FIREWALL_BANS {
+            let Some(expired) = self.firewall_bans.pop_front() else {
+                break;
+            };
+            let removable = self.peers.get(&expired).is_some_and(|info| {
+                info.banned
+                    && !info.explicit
+                    && !info.queued
+                    && !info.connecting
+                    && !info.is_waiting()
+                    && !self.connections.has(&expired)
+            });
+            if removable {
+                self.peers.remove(&expired);
+            }
+        }
+    }
+
     fn reserve_connection_slot(
         &mut self,
         public_key: [u8; 32],
@@ -2314,9 +2355,17 @@ impl SwarmActor {
         Some(connection_id)
     }
 
-    fn can_accept_server_connection(&self, _public_key: &[u8; 32]) -> bool {
-        // Hyperswarm exposes maxServerConnections but does not consult it.
-        true
+    fn can_accept_server_connection(&self, public_key: &[u8; 32]) -> bool {
+        let replacing_existing_server = self
+            .connections
+            .get(public_key)
+            .is_some_and(|existing| existing.opened && !existing.is_initiator);
+        server_connection_capacity_available(
+            self.server_connections,
+            self.config.max_server_connections,
+            self.within_max_peers(),
+            replacing_existing_server,
+        )
     }
 
     fn explicit_peer_count(&self) -> usize {
@@ -2392,12 +2441,17 @@ impl SwarmActor {
 
             if let Some(firewall) = &self.config.peer_firewall {
                 if firewall(&pk, None) {
+                    let mut newly_banned = false;
                     if let Some(info) = self.peers.get_mut(&pk) {
                         info.queued = false;
                         if !info.banned {
                             info.banned = true;
+                            newly_banned = true;
                             self.stats.banned_peers = self.stats.banned_peers.saturating_add(1);
                         }
+                    }
+                    if newly_banned {
+                        self.cache_firewall_ban(pk);
                     }
                     continue;
                 }
@@ -2537,6 +2591,7 @@ impl SwarmActor {
                     info.disconnected();
                 }
                 self.schedule_retry(result.public_key);
+                self.gc_peers();
             }
         }
 
@@ -2557,11 +2612,13 @@ impl SwarmActor {
         let event_tx = self.connection_event_tx.clone();
         tokio::spawn(async move {
             let _ = close_rx.await;
-            let _ = event_tx.send(ConnectionEvent::Closed {
-                public_key,
-                connection_id,
-                is_initiator,
-            });
+            let _ = event_tx
+                .send(ConnectionEvent::Closed {
+                    public_key,
+                    connection_id,
+                    is_initiator,
+                })
+                .await;
         });
     }
 
@@ -2671,7 +2728,9 @@ impl SwarmActor {
         let event_tx = self.discovery_event_tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            let _ = event_tx.send(DiscoveryEvent::RetryReady { public_key: pk });
+            let _ = event_tx
+                .send(DiscoveryEvent::RetryReady { public_key: pk })
+                .await;
         });
     }
 
@@ -2800,6 +2859,7 @@ impl SwarmActor {
                     self.peers.insert(remote_pk, info);
                 }
                 self.stats.banned_peers = self.stats.banned_peers.saturating_add(1);
+                self.cache_firewall_ban(remote_pk);
             }
             let _ = reply_tx.send(None);
             return;
@@ -2869,6 +2929,23 @@ impl SwarmActor {
         } else {
             None
         };
+
+        // Direct/relay establishment continues after the handshake reply and
+        // can block on transport setup. Keep that post-handshake task fan-out
+        // finite. A failed passive-holepunch setup falls back to this lane, so
+        // admission is based on the actual staged result rather than intent.
+        let mut server_establishment_permit =
+            if reply_error == ERROR_NONE && holepunch_setup.is_none() {
+                match Arc::clone(&self.server_establishment_slots).try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        let _ = reply_tx.send(None);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
 
         // `addresses4` is the LAN shortcut advertised by HyperDHT's server,
         // not the holepunch socket. Node derives these addresses from
@@ -3014,6 +3091,9 @@ impl SwarmActor {
         let connection_event_tx = self.connection_event_tx.clone();
 
         if let Some(relay_request) = relay_request {
+            let establishment_permit = server_establishment_permit
+                .take()
+                .expect("non-holepunch handshake reserved establishment capacity");
             let relay_fut = self.server_engine.establish_relay_connection(
                 relay_request.public_key,
                 relay_request.direct_address,
@@ -3024,6 +3104,7 @@ impl SwarmActor {
                 local_stream_id,
             );
             tokio::spawn(async move {
+                let _establishment_permit = establishment_permit;
                 match relay_fut.await {
                     Ok((mut conn, runtime)) => {
                         let (accepted_tx, accepted_rx) = oneshot::channel();
@@ -3033,6 +3114,7 @@ impl SwarmActor {
                                 control: conn.transport_control(),
                                 accepted_tx,
                             })
+                            .await
                             .is_err()
                         {
                             conn.transport_control().destroy();
@@ -3049,11 +3131,13 @@ impl SwarmActor {
                             let event_tx = connection_event_tx.clone();
                             tokio::spawn(async move {
                                 let _ = close_rx.await;
-                                let _ = event_tx.send(ConnectionEvent::Closed {
-                                    public_key: remote_pk,
-                                    connection_id,
-                                    is_initiator: false,
-                                });
+                                let _ = event_tx
+                                    .send(ConnectionEvent::Closed {
+                                        public_key: remote_pk,
+                                        connection_id,
+                                        is_initiator: false,
+                                    })
+                                    .await;
                             });
                         }
                         let delivery_control = conn.transport_control();
@@ -3074,6 +3158,9 @@ impl SwarmActor {
                 }
             });
         } else {
+            let establishment_permit = server_establishment_permit
+                .take()
+                .expect("non-holepunch handshake reserved establishment capacity");
             let connection_event_tx = self.connection_event_tx.clone();
             let reusable_socket = self.config.reusable_socket && remote_udx.reusable_socket;
             let direct_fut: std::pin::Pin<
@@ -3103,6 +3190,7 @@ impl SwarmActor {
                 )),
             };
             tokio::spawn(async move {
+                let _establishment_permit = establishment_permit;
                 match direct_fut.await {
                     Ok((mut conn, runtime)) => {
                         let (accepted_tx, accepted_rx) = oneshot::channel();
@@ -3112,6 +3200,7 @@ impl SwarmActor {
                                 control: conn.transport_control(),
                                 accepted_tx,
                             })
+                            .await
                             .is_err()
                         {
                             conn.transport_control().destroy();
@@ -3128,11 +3217,13 @@ impl SwarmActor {
                             let event_tx = connection_event_tx.clone();
                             tokio::spawn(async move {
                                 let _ = close_rx.await;
-                                let _ = event_tx.send(ConnectionEvent::Closed {
-                                    public_key: remote_pk,
-                                    connection_id,
-                                    is_initiator: false,
-                                });
+                                let _ = event_tx
+                                    .send(ConnectionEvent::Closed {
+                                        public_key: remote_pk,
+                                        connection_id,
+                                        is_initiator: false,
+                                    })
+                                    .await;
                             });
                         }
                         let delivery_control = conn.transport_control();
@@ -3666,6 +3757,15 @@ mod tests {
     fn short_hex_format() {
         let bytes = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33];
         assert_eq!(short_hex(&bytes), "deadbeef");
+    }
+
+    #[test]
+    fn finite_server_connection_limit_rejects_new_capacity_but_allows_replacement() {
+        assert!(server_connection_capacity_available(3, 4, true, false));
+        assert!(!server_connection_capacity_available(4, 4, true, false));
+        assert!(!server_connection_capacity_available(3, 4, false, false));
+        assert!(server_connection_capacity_available(4, 4, false, true));
+        assert!(!server_connection_capacity_available(0, 0, true, false));
     }
 
     #[test]

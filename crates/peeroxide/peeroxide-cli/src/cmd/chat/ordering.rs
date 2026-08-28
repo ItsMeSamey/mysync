@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
 
 use crate::cmd::chat::display::DisplayMessage;
@@ -150,7 +149,7 @@ impl ChainGate {
         &mut self,
         msg: PendingMessage,
         dedup: &mut DedupRing,
-        tx: &mpsc::UnboundedSender<DisplayMessage>,
+        released: &mut Vec<DisplayMessage>,
     ) -> SubmitOutcome {
         let key = key_of(&msg);
         let prev = msg.prev_msg_hash;
@@ -164,8 +163,8 @@ impl ChainGate {
         let chains = self.last_released.get(&key) == Some(&prev);
 
         if anchor || chains {
-            self.release(msg, dedup, tx);
-            self.drain(&key, dedup, tx);
+            self.release(msg, dedup, released);
+            self.drain(&key, dedup, released);
             return SubmitOutcome::Released;
         }
 
@@ -185,7 +184,7 @@ impl ChainGate {
         &mut self,
         msg: PendingMessage,
         dedup: &mut DedupRing,
-        tx: &mpsc::UnboundedSender<DisplayMessage>,
+        released: &mut Vec<DisplayMessage>,
     ) {
         let key = key_of(&msg);
         let hash = msg.msg_hash;
@@ -202,7 +201,7 @@ impl ChainGate {
                 preview,
             );
         }
-        let _ = tx.send(msg.display);
+        released.push(msg.display);
         self.last_released.insert(key, hash);
     }
 
@@ -210,7 +209,7 @@ impl ChainGate {
         &mut self,
         key: &ChainKey,
         dedup: &mut DedupRing,
-        tx: &mpsc::UnboundedSender<DisplayMessage>,
+        released: &mut Vec<DisplayMessage>,
     ) {
         loop {
             let cursor = match self.last_released.get(key) {
@@ -225,7 +224,7 @@ impl ChainGate {
                 return;
             };
             self.pending_count -= 1;
-            self.release(msg, dedup, tx);
+            self.release(msg, dedup, released);
         }
     }
 
@@ -239,7 +238,7 @@ impl ChainGate {
         now: Instant,
         timeout: Duration,
         dedup: &mut DedupRing,
-        tx: &mpsc::UnboundedSender<DisplayMessage>,
+        released: &mut Vec<DisplayMessage>,
     ) -> Vec<[u8; 32]> {
         let mut abandoned_predecessors: Vec<[u8; 32]> = Vec::new();
 
@@ -276,8 +275,8 @@ impl ChainGate {
 
             for m in expired_msgs {
                 let prev = m.prev_msg_hash;
-                self.release(m, dedup, tx);
-                self.drain(&key, dedup, tx);
+                self.release(m, dedup, released);
+                self.drain(&key, dedup, released);
                 abandoned_predecessors.push(prev);
             }
         }
@@ -372,7 +371,6 @@ pub fn chain_sort(messages: Vec<PendingMessage>) -> Vec<PendingMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::mpsc::unbounded_channel;
 
     fn h(b: u8) -> [u8; 32] {
         [b; 32]
@@ -402,138 +400,136 @@ mod tests {
         }
     }
 
-    fn collect(rx: &mut mpsc::UnboundedReceiver<DisplayMessage>) -> Vec<String> {
-        let mut out = Vec::new();
-        while let Ok(m) = rx.try_recv() {
-            out.push(m.content);
-        }
-        out
+    fn collect(released: &mut Vec<DisplayMessage>) -> Vec<String> {
+        std::mem::take(released)
+            .into_iter()
+            .map(|message| message.content)
+            .collect()
     }
 
-    fn collect_with_late(rx: &mut mpsc::UnboundedReceiver<DisplayMessage>) -> Vec<(String, bool)> {
-        let mut out = Vec::new();
-        while let Ok(m) = rx.try_recv() {
-            out.push((m.content, m.late));
-        }
-        out
+    fn collect_with_late(released: &mut Vec<DisplayMessage>) -> Vec<(String, bool)> {
+        std::mem::take(released)
+            .into_iter()
+            .map(|message| (message.content, message.late))
+            .collect()
     }
 
     #[test]
     fn in_order_release() {
-        let (tx, mut rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(1000);
         assert!(matches!(
-            g.submit(msg(1, 1, 0, 1), &mut d, &tx),
+            g.submit(msg(1, 1, 0, 1), &mut d, &mut released),
             SubmitOutcome::Released
         ));
         assert!(matches!(
-            g.submit(msg(1, 2, 1, 2), &mut d, &tx),
+            g.submit(msg(1, 2, 1, 2), &mut d, &mut released),
             SubmitOutcome::Released
         ));
         assert!(matches!(
-            g.submit(msg(1, 3, 2, 3), &mut d, &tx),
+            g.submit(msg(1, 3, 2, 3), &mut d, &mut released),
             SubmitOutcome::Released
         ));
-        assert_eq!(collect(&mut rx), vec!["msg-1", "msg-2", "msg-3"]);
+        assert_eq!(collect(&mut released), vec!["msg-1", "msg-2", "msg-3"]);
     }
 
     #[test]
     fn reverse_arrival_buffers_then_drains() {
-        let (tx, mut rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(1000);
         // First message anchors the chain.
-        let r1 = g.submit(msg(1, 1, 0, 1), &mut d, &tx);
+        let r1 = g.submit(msg(1, 1, 0, 1), &mut d, &mut released);
         assert!(matches!(r1, SubmitOutcome::Released));
         // msg 3 arrives before msg 2 — must buffer.
-        let r3 = g.submit(msg(1, 3, 2, 3), &mut d, &tx);
+        let r3 = g.submit(msg(1, 3, 2, 3), &mut d, &mut released);
         assert!(matches!(
             r3,
             SubmitOutcome::Buffered { missing_predecessor } if missing_predecessor == h(2)
         ));
         // msg 2 arrives — releases 2 then drains 3.
-        let r2 = g.submit(msg(1, 2, 1, 2), &mut d, &tx);
+        let r2 = g.submit(msg(1, 2, 1, 2), &mut d, &mut released);
         assert!(matches!(r2, SubmitOutcome::Released));
-        assert_eq!(collect(&mut rx), vec!["msg-1", "msg-2", "msg-3"]);
+        assert_eq!(collect(&mut released), vec!["msg-1", "msg-2", "msg-3"]);
     }
 
     #[test]
     fn gap_timeout_releases_late() {
-        let (tx, mut rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(1000);
-        let _ = g.submit(msg(1, 1, 0, 1), &mut d, &tx);
+        let _ = g.submit(msg(1, 1, 0, 1), &mut d, &mut released);
         // Skip msg 2; submit msg 3 — buffered.
-        let _ = g.submit(msg(1, 3, 2, 3), &mut d, &tx);
+        let _ = g.submit(msg(1, 3, 2, 3), &mut d, &mut released);
         // Drain msg 1.
-        let _ = collect(&mut rx);
+        let _ = collect(&mut released);
 
         let later = Instant::now() + Duration::from_secs(10);
-        let abandoned = g.expire(later, Duration::from_secs(5), &mut d, &tx);
+        let abandoned = g.expire(later, Duration::from_secs(5), &mut d, &mut released);
         assert_eq!(abandoned, vec![h(2)]);
-        let got = collect_with_late(&mut rx);
+        let got = collect_with_late(&mut released);
         assert_eq!(got, vec![("msg-3".to_string(), true)]);
     }
 
     #[test]
     fn gap_timeout_then_chain_resumes() {
-        let (tx, mut rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(1000);
-        let _ = g.submit(msg(1, 1, 0, 1), &mut d, &tx);
-        let _ = g.submit(msg(1, 3, 2, 3), &mut d, &tx);
-        let _ = collect(&mut rx);
+        let _ = g.submit(msg(1, 1, 0, 1), &mut d, &mut released);
+        let _ = g.submit(msg(1, 3, 2, 3), &mut d, &mut released);
+        let _ = collect(&mut released);
 
         let later = Instant::now() + Duration::from_secs(10);
-        let _ = g.expire(later, Duration::from_secs(5), &mut d, &tx);
-        let _ = collect(&mut rx);
+        let _ = g.expire(later, Duration::from_secs(5), &mut d, &mut released);
+        let _ = collect(&mut released);
 
         // After timeout, last_released should be msg 3's hash. msg 4 chains forward.
-        let r4 = g.submit(msg(1, 4, 3, 4), &mut d, &tx);
+        let r4 = g.submit(msg(1, 4, 3, 4), &mut d, &mut released);
         assert!(matches!(r4, SubmitOutcome::Released));
-        assert_eq!(collect(&mut rx), vec!["msg-4"]);
+        assert_eq!(collect(&mut released), vec!["msg-4"]);
     }
 
     #[test]
     fn two_sender_interleave_preserves_per_sender_chain() {
-        let (tx, mut rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(1000);
         // A1, B1, A2, B2 arriving interleaved
-        let _ = g.submit(msg(1, 10, 0, 1), &mut d, &tx);
-        let _ = g.submit(msg(2, 20, 0, 1), &mut d, &tx);
-        let _ = g.submit(msg(1, 11, 10, 2), &mut d, &tx);
-        let _ = g.submit(msg(2, 21, 20, 2), &mut d, &tx);
-        let got = collect(&mut rx);
+        let _ = g.submit(msg(1, 10, 0, 1), &mut d, &mut released);
+        let _ = g.submit(msg(2, 20, 0, 1), &mut d, &mut released);
+        let _ = g.submit(msg(1, 11, 10, 2), &mut d, &mut released);
+        let _ = g.submit(msg(2, 21, 20, 2), &mut d, &mut released);
+        let got = collect(&mut released);
         // Cross-sender order is arrival-order, not enforced; but per-sender chain is.
         assert_eq!(got, vec!["msg-10", "msg-20", "msg-11", "msg-21"]);
     }
 
     #[test]
     fn anchor_on_mid_stream_join() {
-        let (tx, mut rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(1000);
         // We join when sender has already published; the first thing we receive
         // is msg 5 (no predecessor available locally). It should anchor.
-        let r = g.submit(msg(1, 5, 4, 5), &mut d, &tx);
+        let r = g.submit(msg(1, 5, 4, 5), &mut d, &mut released);
         assert!(matches!(r, SubmitOutcome::Released));
         // msg 6 chains forward.
-        let r6 = g.submit(msg(1, 6, 5, 6), &mut d, &tx);
+        let r6 = g.submit(msg(1, 6, 5, 6), &mut d, &mut released);
         assert!(matches!(r6, SubmitOutcome::Released));
-        assert_eq!(collect(&mut rx), vec!["msg-5", "msg-6"]);
+        assert_eq!(collect(&mut released), vec!["msg-5", "msg-6"]);
     }
 
     #[test]
     fn duplicate_submit_ignored() {
-        let (tx, mut rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(1000);
-        let _ = g.submit(msg(1, 1, 0, 1), &mut d, &tx);
-        let r = g.submit(msg(1, 1, 0, 1), &mut d, &tx);
+        let _ = g.submit(msg(1, 1, 0, 1), &mut d, &mut released);
+        let r = g.submit(msg(1, 1, 0, 1), &mut d, &mut released);
         assert!(matches!(r, SubmitOutcome::Duplicate));
-        assert_eq!(collect(&mut rx), vec!["msg-1"]);
+        assert_eq!(collect(&mut released), vec!["msg-1"]);
     }
 
     #[test]
@@ -543,41 +539,41 @@ mod tests {
         // via a refetch path or a duplicate FeedRecord entry). Without the
         // shared dedup ring the per-sender `last_released` no longer matches
         // and the gate would re-release. With the ring, it is rejected.
-        let (tx, mut rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(1000);
-        let _ = g.submit(msg(1, 1, 0, 1), &mut d, &tx);
-        let _ = g.submit(msg(1, 2, 1, 2), &mut d, &tx);
-        let _ = g.submit(msg(1, 3, 2, 3), &mut d, &tx);
-        assert_eq!(collect(&mut rx), vec!["msg-1", "msg-2", "msg-3"]);
+        let _ = g.submit(msg(1, 1, 0, 1), &mut d, &mut released);
+        let _ = g.submit(msg(1, 2, 1, 2), &mut d, &mut released);
+        let _ = g.submit(msg(1, 3, 2, 3), &mut d, &mut released);
+        assert_eq!(collect(&mut released), vec!["msg-1", "msg-2", "msg-3"]);
 
         // Same hash arrives again from a different code path — must be a no-op.
-        let r = g.submit(msg(1, 1, 0, 1), &mut d, &tx);
+        let r = g.submit(msg(1, 1, 0, 1), &mut d, &mut released);
         assert!(matches!(r, SubmitOutcome::Duplicate));
-        let r = g.submit(msg(1, 2, 1, 2), &mut d, &tx);
+        let r = g.submit(msg(1, 2, 1, 2), &mut d, &mut released);
         assert!(matches!(r, SubmitOutcome::Duplicate));
-        assert!(collect(&mut rx).is_empty());
+        assert!(collect(&mut released).is_empty());
     }
 
     #[test]
     fn dedup_ring_blocks_re_release_after_expire() {
         // A buffered message is force-released as late; submitting it again
         // afterwards (e.g. a slow refetch finally returns) must not re-emit.
-        let (tx, mut rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(1000);
-        let _ = g.submit(msg(1, 1, 0, 1), &mut d, &tx);
-        let _ = g.submit(msg(1, 3, 2, 3), &mut d, &tx);
-        let _ = collect(&mut rx);
+        let _ = g.submit(msg(1, 1, 0, 1), &mut d, &mut released);
+        let _ = g.submit(msg(1, 3, 2, 3), &mut d, &mut released);
+        let _ = collect(&mut released);
 
         let later = Instant::now() + Duration::from_secs(10);
-        let _ = g.expire(later, Duration::from_secs(5), &mut d, &tx);
-        let _ = collect(&mut rx);
+        let _ = g.expire(later, Duration::from_secs(5), &mut d, &mut released);
+        let _ = collect(&mut released);
 
         // msg 3 is now in the ring. Re-submitting it must be a Duplicate.
-        let r = g.submit(msg(1, 3, 2, 3), &mut d, &tx);
+        let r = g.submit(msg(1, 3, 2, 3), &mut d, &mut released);
         assert!(matches!(r, SubmitOutcome::Duplicate));
-        assert!(collect(&mut rx).is_empty());
+        assert!(collect(&mut released).is_empty());
     }
 
     #[test]
@@ -636,7 +632,7 @@ mod tests {
         // and CLI run B with the same profile). Each feed has its own
         // independent chain rooted at prev=0. Neither should buffer or be
         // marked late just because the other anchor is set.
-        let (tx, mut rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(1000);
         let feed_a = [0xA1; 32];
@@ -644,11 +640,11 @@ mod tests {
 
         // Feed A chain: anchor + one more
         assert!(matches!(
-            g.submit(msg_on_feed(1, feed_a, 1, 0, 1), &mut d, &tx),
+            g.submit(msg_on_feed(1, feed_a, 1, 0, 1), &mut d, &mut released),
             SubmitOutcome::Released
         ));
         assert!(matches!(
-            g.submit(msg_on_feed(1, feed_a, 2, 1, 2), &mut d, &tx),
+            g.submit(msg_on_feed(1, feed_a, 2, 1, 2), &mut d, &mut released),
             SubmitOutcome::Released
         ));
 
@@ -657,40 +653,40 @@ mod tests {
         // would already be set to feed_a's tail. New behavior anchors per
         // (id, feed_b) independently.
         assert!(matches!(
-            g.submit(msg_on_feed(1, feed_b, 10, 0, 1), &mut d, &tx),
+            g.submit(msg_on_feed(1, feed_b, 10, 0, 1), &mut d, &mut released),
             SubmitOutcome::Released
         ));
         assert!(matches!(
-            g.submit(msg_on_feed(1, feed_b, 11, 10, 2), &mut d, &tx),
+            g.submit(msg_on_feed(1, feed_b, 11, 10, 2), &mut d, &mut released),
             SubmitOutcome::Released
         ));
 
-        let got = collect(&mut rx);
+        let got = collect(&mut released);
         assert_eq!(got, vec!["msg-1", "msg-2", "msg-10", "msg-11"]);
     }
 
     #[test]
     fn pending_count_reflects_buffered_messages() {
-        let (tx, mut rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(1000);
         assert_eq!(g.pending_count(), 0);
 
         // anchor + immediate release → no buffer growth
-        let _ = g.submit(msg(1, 1, 0, 1), &mut d, &tx);
+        let _ = g.submit(msg(1, 1, 0, 1), &mut d, &mut released);
         assert_eq!(g.pending_count(), 0);
 
         // submit out-of-order msg → buffers
-        let _ = g.submit(msg(1, 3, 2, 3), &mut d, &tx);
+        let _ = g.submit(msg(1, 3, 2, 3), &mut d, &mut released);
         assert_eq!(g.pending_count(), 1);
-        let _ = g.submit(msg(1, 4, 3, 4), &mut d, &tx);
+        let _ = g.submit(msg(1, 4, 3, 4), &mut d, &mut released);
         assert_eq!(g.pending_count(), 2);
 
         // submit the missing predecessor → drains both
-        let _ = g.submit(msg(1, 2, 1, 2), &mut d, &tx);
+        let _ = g.submit(msg(1, 2, 1, 2), &mut d, &mut released);
         assert_eq!(g.pending_count(), 0);
         // sanity: order is correct
-        let got = collect(&mut rx);
+        let got = collect(&mut released);
         assert_eq!(got, vec!["msg-1", "msg-2", "msg-3", "msg-4"]);
     }
 
@@ -703,18 +699,18 @@ mod tests {
             hash
         }
 
-        let (tx, _rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(MAX_PENDING_MESSAGES + 2);
         let active_feed = [0xA1; 32];
         let stale_feed = [0xB2; 32];
 
         assert!(matches!(
-            g.submit(msg_on_feed(1, active_feed, 1, 0, 1), &mut d, &tx),
+            g.submit(msg_on_feed(1, active_feed, 1, 0, 1), &mut d, &mut released),
             SubmitOutcome::Released
         ));
         assert!(matches!(
-            g.submit(msg_on_feed(2, stale_feed, 2, 0, 2), &mut d, &tx),
+            g.submit(msg_on_feed(2, stale_feed, 2, 0, 2), &mut d, &mut released),
             SubmitOutcome::Released
         ));
 
@@ -723,7 +719,7 @@ mod tests {
             pending.msg_hash = unique_hash((i as u64) * 2 + 10);
             pending.prev_msg_hash = unique_hash((i as u64) * 2 + 11);
             assert!(matches!(
-                g.submit(pending, &mut d, &tx),
+                g.submit(pending, &mut d, &mut released),
                 SubmitOutcome::Buffered { .. }
             ));
         }
@@ -733,7 +729,7 @@ mod tests {
         overflow.msg_hash = unique_hash(u64::MAX - 1);
         overflow.prev_msg_hash = unique_hash(u64::MAX);
         assert!(matches!(
-            g.submit(overflow, &mut d, &tx),
+            g.submit(overflow, &mut d, &mut released),
             SubmitOutcome::Capacity
         ));
 
@@ -748,27 +744,27 @@ mod tests {
         // Feed A has a gap (msg 2 missing). Feed B from the same id is
         // entirely intact. The gap on feed A must not cause feed B's
         // messages to buffer or be marked late.
-        let (tx, mut rx) = unbounded_channel();
+        let mut released = Vec::new();
         let mut g = ChainGate::new();
         let mut d = DedupRing::new(1000);
         let feed_a = [0xA1; 32];
         let feed_b = [0xB2; 32];
 
         // Feed A: anchor msg 1, then msg 3 (gap on msg 2)
-        let _ = g.submit(msg_on_feed(1, feed_a, 1, 0, 1), &mut d, &tx);
-        let _ = g.submit(msg_on_feed(1, feed_a, 3, 2, 3), &mut d, &tx);
+        let _ = g.submit(msg_on_feed(1, feed_a, 1, 0, 1), &mut d, &mut released);
+        let _ = g.submit(msg_on_feed(1, feed_a, 3, 2, 3), &mut d, &mut released);
 
         // Feed B: complete chain, must not be impacted by feed A's gap.
         assert!(matches!(
-            g.submit(msg_on_feed(1, feed_b, 10, 0, 1), &mut d, &tx),
+            g.submit(msg_on_feed(1, feed_b, 10, 0, 1), &mut d, &mut released),
             SubmitOutcome::Released
         ));
         assert!(matches!(
-            g.submit(msg_on_feed(1, feed_b, 11, 10, 2), &mut d, &tx),
+            g.submit(msg_on_feed(1, feed_b, 11, 10, 2), &mut d, &mut released),
             SubmitOutcome::Released
         ));
 
-        let got = collect_with_late(&mut rx);
+        let got = collect_with_late(&mut released);
         // msg-1 from feed_a anchors (no late), msg-3 buffered (not in output
         // yet), msg-10 + msg-11 from feed_b release cleanly without late tag.
         assert_eq!(
@@ -783,9 +779,9 @@ mod tests {
         // Now expire — feed_a's msg-3 should release as late on its own
         // chain only, leaving feed_b untouched.
         let later = Instant::now() + Duration::from_secs(10);
-        let abandoned = g.expire(later, Duration::from_secs(5), &mut d, &tx);
+        let abandoned = g.expire(later, Duration::from_secs(5), &mut d, &mut released);
         assert_eq!(abandoned, vec![h(2)]);
-        let got = collect_with_late(&mut rx);
+        let got = collect_with_late(&mut released);
         assert_eq!(got, vec![("msg-3".to_string(), true)]);
     }
 }

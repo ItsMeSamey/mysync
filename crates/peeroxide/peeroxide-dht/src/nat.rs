@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 
 pub(crate) const NAT_MIN_SAMPLES: u32 = 4;
+const MAX_NAT_OBSERVERS: usize = 256;
 
 #[derive(Debug, Clone)]
 struct Sample {
@@ -100,6 +101,9 @@ impl Nat {
         if self.visited.get(&from_ref) == Some(&2) {
             return;
         }
+        if !self.visited.contains_key(&from_ref) && self.visited.len() >= MAX_NAT_OBSERVERS {
+            return;
+        }
         self.visited.insert(from_ref, 2);
 
         add_sample(&mut self.samples_host, &addr.host, 0);
@@ -152,6 +156,9 @@ impl Nat {
     pub fn mark_visited(&mut self, host: &str, port: u16) -> bool {
         let key = format!("{host}:{port}");
         if self.visited.contains_key(&key) {
+            return false;
+        }
+        if self.visited.len() >= MAX_NAT_OBSERVERS {
             return false;
         }
         self.visited.insert(key, 1);
@@ -529,6 +536,22 @@ mod tests {
         let mut nat = Nat::new(false);
         nat.add(&peer("1.2.3.4", 5000), &peer("10.0.0.1", 1));
         assert_eq!(nat.firewall, FIREWALL_OPEN);
+    }
+
+    #[test]
+    fn remote_nat_observers_are_capacity_bounded() {
+        let mut nat = Nat::new(true);
+        for i in 0..(MAX_NAT_OBSERVERS * 4) {
+            nat.add(
+                &peer("1.2.3.4", 5000 + (i % 1000) as u16),
+                &peer(&format!("10.0.{}.{}", (i / 256) % 256, i % 256), i as u16),
+            );
+        }
+
+        assert_eq!(nat.visited.len(), MAX_NAT_OBSERVERS);
+        assert!(nat.sampled as usize <= MAX_NAT_OBSERVERS);
+        assert!(nat.samples_host.len() <= MAX_NAT_OBSERVERS);
+        assert!(nat.samples_full.len() <= MAX_NAT_OBSERVERS);
     }
 
     #[test]

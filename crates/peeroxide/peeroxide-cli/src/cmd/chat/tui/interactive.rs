@@ -88,10 +88,12 @@ struct EditorSnapshot {
 
 /// Public interactive UI handle. Owns the renderer + keyboard tasks; cleanup
 /// on `shutdown` restores the terminal.
+const UI_OP_QUEUE_CAPACITY: usize = 512;
+
 pub struct InteractiveUi {
     status: Arc<StatusState>,
     ignore: IgnoreSet,
-    ops_tx: mpsc::UnboundedSender<UiOp>,
+    ops_tx: mpsc::Sender<UiOp>,
     input_rx: Mutex<mpsc::Receiver<UiInput>>,
     renderer_handle: Option<JoinHandle<()>>,
     keyboard_handle: Option<JoinHandle<()>>,
@@ -117,7 +119,7 @@ impl InteractiveUi {
         let status = StatusState::new(opts.channel_name.clone());
         let ignore: IgnoreSet = Arc::new(RwLock::new(HashSet::new()));
 
-        let (ops_tx, ops_rx) = mpsc::unbounded_channel::<UiOp>();
+        let (ops_tx, ops_rx) = mpsc::channel::<UiOp>(UI_OP_QUEUE_CAPACITY);
         let (input_tx, input_rx) = mpsc::channel::<UiInput>(64);
 
         let editor_view = Arc::new(RwLock::new(EditorSnapshot {
@@ -204,23 +206,34 @@ impl InteractiveUi {
 }
 
 impl ChatUi for InteractiveUi {
-    fn render_message(&self, msg: &DisplayMessage) {
-        let rendered = render_message_line(msg);
-        for notice in rendered.system_notices {
-            let _ = self.ops_tx.send(UiOp::System(notice));
-        }
-        let _ = self.ops_tx.send(UiOp::Message(rendered.message_line));
+    fn render_message<'a>(&'a self, msg: &'a DisplayMessage) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let rendered = render_message_line(msg);
+            for notice in rendered.system_notices {
+                if self.ops_tx.send(UiOp::System(notice)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = self.ops_tx.send(UiOp::Message(rendered.message_line)).await;
+        })
     }
 
-    fn render_system(&self, line: &str) {
-        // System notices may already contain embedded newlines (e.g. the
-        // multi-line ignore-list dump from `dispatch_slash`). Split so each
-        // line independently scrolls into the region — otherwise the renderer
-        // would `\n` once and rely on terminal wrapping for the rest, which
-        // looks ragged.
-        for sub in line.split('\n') {
-            let _ = self.ops_tx.send(UiOp::System(sub.to_string()));
-        }
+    fn render_system<'a>(&'a self, line: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // System notices may already contain embedded newlines (e.g. the
+            // multi-line ignore-list dump from `dispatch_slash`). Split so each
+            // line independently scrolls into the region.
+            for sub in line.split('\n') {
+                if self
+                    .ops_tx
+                    .send(UiOp::System(sub.to_string()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
     }
 
     fn status(&self) -> Arc<StatusState> {
@@ -240,11 +253,15 @@ impl ChatUi for InteractiveUi {
 
     fn shutdown(mut self: Box<Self>) -> BoxFuture<'static, ()> {
         Box::pin(async move {
-            let _ = self.ops_tx.send(UiOp::Shutdown);
+            // Stop the other producer before reserving space for Shutdown.
+            // `try_send` can lose Shutdown when the bounded renderer queue is
+            // full, leaving the renderer detached while it still owns the
+            // terminal guard.
             if let Some(h) = self.keyboard_handle.take() {
                 h.abort();
                 let _ = h.await;
             }
+            let _ = self.ops_tx.send(UiOp::Shutdown).await;
             if let Some(h) = self.renderer_handle.take() {
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(200), h).await;
             }
@@ -265,7 +282,7 @@ impl ChatUi for InteractiveUi {
 /// [`InteractiveUi::new`]), the editor view, and the status state. Returns
 /// only after receiving [`UiOp::Shutdown`] or on a fatal I/O error.
 async fn render_loop(
-    mut ops_rx: mpsc::UnboundedReceiver<UiOp>,
+    mut ops_rx: mpsc::Receiver<UiOp>,
     status: Arc<StatusState>,
     editor: Arc<RwLock<EditorSnapshot>>,
     mut guard: crate::cmd::chat::tui::terminal::TerminalGuard,
@@ -809,7 +826,7 @@ fn classify_ctrl_c(
 
 async fn keyboard_loop(
     input_tx: mpsc::Sender<UiInput>,
-    ops_tx: mpsc::UnboundedSender<UiOp>,
+    ops_tx: mpsc::Sender<UiOp>,
     editor_view: Arc<RwLock<EditorSnapshot>>,
 ) {
     let mut editor = InputEditor::new();
@@ -833,13 +850,13 @@ async fn keyboard_loop(
                         // Any active force-quit arming is cancelled — user
                         // clearly didn't mean to quit.
                         if ctrl_c_armed_at.take().is_some() {
-                            let _ = ops_tx.send(UiOp::ClearTransientOverlay);
+                            let _ = ops_tx.send(UiOp::ClearTransientOverlay).await;
                         }
                         // Snapshot the cleared editor and trigger a redraw
                         // so the input area visibly empties before the
                         // server round-trip.
                         publish_view(&editor_view, &editor).await;
-                        let _ = ops_tx.send(UiOp::InputRedraw);
+                        let _ = ops_tx.send(UiOp::InputRedraw).await;
                         // Slash command? Parse, otherwise it's a chat message.
                         let trimmed = text.trim().to_string();
                         if trimmed.is_empty() {
@@ -863,10 +880,10 @@ async fn keyboard_loop(
                             CtrlCAction::ClearBuffer => {
                                 editor.clear();
                                 if ctrl_c_armed_at.take().is_some() {
-                                    let _ = ops_tx.send(UiOp::ClearTransientOverlay);
+                                    let _ = ops_tx.send(UiOp::ClearTransientOverlay).await;
                                 }
                                 publish_view(&editor_view, &editor).await;
-                                let _ = ops_tx.send(UiOp::InputRedraw);
+                                let _ = ops_tx.send(UiOp::InputRedraw).await;
                             }
                             CtrlCAction::ForceQuit => {
                                 let _ = input_tx.send(UiInput::Interrupt).await;
@@ -874,10 +891,12 @@ async fn keyboard_loop(
                             }
                             CtrlCAction::ArmAndPrompt => {
                                 ctrl_c_armed_at = Some(std::time::Instant::now());
-                                let _ = ops_tx.send(UiOp::ShowTransientOverlay {
-                                    text: CTRL_C_ARM_OVERLAY.to_string(),
-                                    duration: CTRL_C_ARM_WINDOW,
-                                });
+                                let _ = ops_tx
+                                    .send(UiOp::ShowTransientOverlay {
+                                        text: CTRL_C_ARM_OVERLAY.to_string(),
+                                        duration: CTRL_C_ARM_WINDOW,
+                                    })
+                                    .await;
                             }
                         }
                     }
@@ -885,7 +904,7 @@ async fn keyboard_loop(
                         // User chose graceful exit while armed — drop the
                         // overlay so the prompt doesn't linger past EOF.
                         if ctrl_c_armed_at.take().is_some() {
-                            let _ = ops_tx.send(UiOp::ClearTransientOverlay);
+                            let _ = ops_tx.send(UiOp::ClearTransientOverlay).await;
                         }
                         let _ = input_tx.send(UiInput::Eof).await;
                         // Don't return — user may continue if --stay-after-eof.
@@ -894,31 +913,31 @@ async fn keyboard_loop(
                         // Any active arming is invalidated — the user is
                         // editing again, so the prompt should disappear.
                         if ctrl_c_armed_at.take().is_some() {
-                            let _ = ops_tx.send(UiOp::ClearTransientOverlay);
+                            let _ = ops_tx.send(UiOp::ClearTransientOverlay).await;
                         }
                         publish_view(&editor_view, &editor).await;
-                        let _ = ops_tx.send(UiOp::InputRedraw);
+                        let _ = ops_tx.send(UiOp::InputRedraw).await;
                     }
                     EditOutcome::ForceRepaint => {
                         if ctrl_c_armed_at.take().is_some() {
-                            let _ = ops_tx.send(UiOp::ClearTransientOverlay);
+                            let _ = ops_tx.send(UiOp::ClearTransientOverlay).await;
                         }
                         publish_view(&editor_view, &editor).await;
-                        let _ = ops_tx.send(UiOp::FullRepaint);
+                        let _ = ops_tx.send(UiOp::FullRepaint).await;
                     }
                     EditOutcome::Noop => {}
                 }
             }
             Event::Paste(s) => {
                 if ctrl_c_armed_at.take().is_some() {
-                    let _ = ops_tx.send(UiOp::ClearTransientOverlay);
+                    let _ = ops_tx.send(UiOp::ClearTransientOverlay).await;
                 }
                 editor.insert_str(&s);
                 publish_view(&editor_view, &editor).await;
-                let _ = ops_tx.send(UiOp::InputRedraw);
+                let _ = ops_tx.send(UiOp::InputRedraw).await;
             }
             Event::Resize(_, _) => {
-                let _ = ops_tx.send(UiOp::FullRepaint);
+                let _ = ops_tx.send(UiOp::FullRepaint).await;
             }
             _ => {}
         }

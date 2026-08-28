@@ -65,7 +65,7 @@ pub(crate) async fn run_discovery(
     config: PeerDiscoveryConfig,
     dht: HyperDhtHandle,
     key_pair: KeyPair,
-    event_tx: mpsc::UnboundedSender<DiscoveryEvent>,
+    event_tx: mpsc::Sender<DiscoveryEvent>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<bool>,
 ) {
     let mut first_announce = config.first_announce;
@@ -137,12 +137,14 @@ async fn do_refresh(
     clear: bool,
     dht: &HyperDhtHandle,
     key_pair: &KeyPair,
-    event_tx: &mpsc::UnboundedSender<DiscoveryEvent>,
+    event_tx: &mpsc::Sender<DiscoveryEvent>,
 ) {
-    let _ = event_tx.send(DiscoveryEvent::RefreshStarted {
-        topic: config.topic,
-        generation: config.generation,
-    });
+    let _ = event_tx
+        .send(DiscoveryEvent::RefreshStarted {
+            topic: config.topic,
+            generation: config.generation,
+        })
+        .await;
 
     if config.is_server {
         // Hyperswarm advertises the HyperDHT server announcer's active
@@ -180,12 +182,14 @@ async fn do_refresh(
                             relay_count = peer.relay_addresses.len(),
                             "discovered peer"
                         );
-                        let _ = event_tx.send(DiscoveryEvent::PeerFound {
-                            public_key: peer.public_key,
-                            relay_addresses: peer.relay_addresses,
-                            topic: config.topic,
-                            generation: config.generation,
-                        });
+                        let _ = event_tx
+                            .send(DiscoveryEvent::PeerFound {
+                                public_key: peer.public_key,
+                                relay_addresses: peer.relay_addresses,
+                                topic: config.topic,
+                                generation: config.generation,
+                            })
+                            .await;
                     }
                 }
             }
@@ -193,8 +197,10 @@ async fn do_refresh(
         }
     }
 
-    let _ = event_tx.send(DiscoveryEvent::RefreshComplete {
-        topic: config.topic,
-        generation: config.generation,
-    });
+    let _ = event_tx
+        .send(DiscoveryEvent::RefreshComplete {
+            topic: config.topic,
+            generation: config.generation,
+        })
+        .await;
 }

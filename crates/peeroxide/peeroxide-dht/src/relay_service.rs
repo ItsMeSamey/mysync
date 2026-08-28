@@ -29,7 +29,6 @@
 //! [`crate::hyperdht::HyperDhtServerEngine`] so its control connections get
 //! the same direct/LAN/holepunch behavior as every other HyperDHT server.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -101,6 +100,22 @@ impl Drop for ServerRegistrationGuard {
     }
 }
 
+const DEFAULT_MAX_RELAY_SESSIONS: usize = 10_000;
+const DEFAULT_MAX_PAIRINGS_PER_SESSION: usize = 256;
+const DEFAULT_PAIRING_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_PENDING_BRIDGE_SETUPS: usize = 256;
+const MAX_CONCURRENT_BRIDGE_SETUPS: usize = 256;
+
+fn production_relay_defaults() -> BlindRelayServerConfig {
+    BlindRelayServerConfig {
+        max_sessions: DEFAULT_MAX_RELAY_SESSIONS,
+        max_pairings_per_session: DEFAULT_MAX_PAIRINGS_PER_SESSION,
+        pairing_timeout: DEFAULT_PAIRING_TIMEOUT,
+        idle_session_timeout: DEFAULT_IDLE_SESSION_TIMEOUT,
+    }
+}
+
 fn nonzero_sweep_interval(interval: Duration) -> Duration {
     if interval.is_zero() {
         Duration::from_millis(1)
@@ -127,7 +142,7 @@ pub struct RelayServiceConfig {
 impl Default for RelayServiceConfig {
     fn default() -> Self {
         Self {
-            relay: BlindRelayServerConfig::default(),
+            relay: production_relay_defaults(),
             sweep_interval: Duration::from_secs(30),
             firewall: FIREWALL_UNKNOWN,
         }
@@ -236,7 +251,7 @@ pub fn run_relay_server(
 
     let relay_for_task = relay.clone();
 
-    let (matched_tx, matched_rx) = mpsc::unbounded_channel::<MatchedPairing>();
+    let (matched_tx, matched_rx) = mpsc::channel::<MatchedPairing>(MAX_PENDING_BRIDGE_SETUPS);
 
     // Background task: wires the raw UDX data-plane streams for every
     // matched pairing and bridges them bidirectionally.
@@ -455,7 +470,7 @@ async fn handle_handshake(
     route_tx: mpsc::UnboundedSender<ServerRouteEvent>,
     configured_firewall: u64,
     relay: &BlindRelayServer,
-    matched_tx: &mpsc::UnboundedSender<MatchedPairing>,
+    matched_tx: &mpsc::Sender<MatchedPairing>,
     msg: HandshakeMessage,
     from: crate::messages::Ipv4Peer,
     peer_address: Option<crate::messages::Ipv4Peer>,
@@ -628,7 +643,7 @@ fn spawn_relay_session_from_connection(
     relay: BlindRelayServer,
     conn: crate::hyperdht::PeerConnection,
     remote_public_key: [u8; 32],
-    matched_tx: mpsc::UnboundedSender<MatchedPairing>,
+    matched_tx: mpsc::Sender<MatchedPairing>,
     runtime: UdxRuntime,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let (stream, socket) = match conn.into_direct_stream() {
@@ -702,7 +717,7 @@ async fn run_relay_session(
     relay: BlindRelayServer,
     mux: Mux,
     remote_public_key: [u8; 32],
-    matched_tx: mpsc::UnboundedSender<MatchedPairing>,
+    matched_tx: mpsc::Sender<MatchedPairing>,
 ) {
     let channel = match mux
         .create_channel(
@@ -728,12 +743,8 @@ async fn run_relay_session(
         return;
     }
 
-    session.run(&matched_tx).await;
+    session.run_bounded(&matched_tx).await;
 }
-
-/// Shared storage for bridged (active) pairings' raw stream pairs, keyed
-/// by relay token.
-type ActiveStreamMap = Arc<tokio::sync::Mutex<HashMap<[u8; 32], (UdxStream, UdxStream)>>>;
 
 /// Consume matched pairings, creating and bridging the two raw UDX
 /// data-plane streams for each (mirrors Node's `createStream()` +
@@ -750,21 +761,25 @@ async fn bridge_matched_pairings(
     runtime_handle: Arc<RuntimeHandle>,
     dht: HyperDhtHandle,
     relay: BlindRelayServer,
-    mut matched_rx: mpsc::UnboundedReceiver<MatchedPairing>,
+    mut matched_rx: mpsc::Receiver<MatchedPairing>,
 ) {
-    let active: ActiveStreamMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let mut pair_tasks = tokio::task::JoinSet::new();
 
-    while let Some(matched) = matched_rx.recv().await {
+    while let Some(matched) = {
+        while pair_tasks.len() >= MAX_CONCURRENT_BRIDGE_SETUPS {
+            if pair_tasks.join_next().await.is_none() {
+                break;
+            }
+        }
+        matched_rx.recv().await
+    } {
         while pair_tasks.try_join_next().is_some() {}
 
         let runtime_handle = Arc::clone(&runtime_handle);
         let dht = dht.clone();
         let relay = relay.clone();
-        let active = Arc::clone(&active);
         pair_tasks.spawn(async move {
             let token = matched.token;
-            let session_ids = [matched.first.session_id, matched.second.session_id];
             let mut cancel_rx = matched.cancel_rx.clone();
             let bridge = bridge_one_pairing(runtime_handle, &dht, &matched);
             tokio::pin!(bridge);
@@ -776,7 +791,7 @@ async fn bridge_matched_pairings(
             match result {
                 Ok((mut first_stream, mut second_stream, first_local_id, second_local_id)) => {
                     let (teardown_tx, mut teardown_rx) = mpsc::unbounded_channel::<()>();
-                    if !relay.attach_active(token, session_ids, teardown_tx) {
+                    if !relay.attach_matched_active(&matched, teardown_tx) {
                         return;
                     }
 
@@ -800,10 +815,11 @@ async fn bridge_matched_pairings(
                             local_stream_id: u64::from(second_local_id),
                         });
 
-                    active
-                        .lock()
-                        .await
-                        .insert(token, (first_stream, second_stream));
+                    // Keep the streams owned by this exact bridge task. The
+                    // control-plane token may be reused before an older bridge
+                    // finishes tearing down, so token-keyed shared storage would
+                    // let stale teardown remove the replacement streams.
+                    let _streams = (first_stream, second_stream);
 
                     // A natural close must release the active-token bookkeeping
                     // too. Otherwise a relayed DESTROY removes the raw stream's
@@ -825,11 +841,10 @@ async fn bridge_matched_pairings(
                             }
                         } => {},
                     }
-                    active.lock().await.remove(&token);
-                    relay.abort_active(token, session_ids);
+                    relay.abort_matched_active(&matched);
                 }
                 Err(e) => {
-                    relay.abort_active(token, session_ids);
+                    relay.abort_matched_active(&matched);
                     tracing::debug!(err = %e, "relay: failed to bridge matched pairing");
                 }
             }
@@ -883,6 +898,15 @@ async fn bridge_one_pairing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_defaults_bound_relay_state() {
+        let config = RelayServiceConfig::default();
+        assert_eq!(config.relay.max_sessions, 10_000);
+        assert_eq!(config.relay.max_pairings_per_session, 256);
+        assert_eq!(config.relay.pairing_timeout, Duration::from_secs(300));
+        assert_eq!(config.relay.idle_session_timeout, Duration::from_secs(600));
+    }
 
     #[test]
     fn zero_relay_sweep_interval_is_safe() {

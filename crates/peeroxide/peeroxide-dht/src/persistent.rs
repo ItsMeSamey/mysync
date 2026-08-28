@@ -24,6 +24,7 @@ use crate::crypto::{
     NS_ANNOUNCE, NS_MUTABLE_PUT, NS_UNANNOUNCE, ann_signable, hash, mutable_signable,
     verify_detached,
 };
+use crate::hyperdht::MAX_DHT_VALUE_SIZE;
 use crate::hyperdht_messages::{
     HyperPeer, LookupRawReply, MutableGetResponse, decode_announce_from_bytes,
     decode_mutable_get_response_from_bytes, decode_mutable_put_request_from_bytes,
@@ -53,6 +54,7 @@ const MAX_RELAY_ADDRESSES: usize = 3;
 const MAX_BUMP_DRIFT_MS: u64 = 60_000;
 const DEFAULT_LRU_MAX_AGE: Duration = Duration::from_secs(20 * 60);
 const DEFAULT_VALUE_MAX_AGE: Duration = Duration::from_secs(48 * 60 * 60);
+const ROUTER_ORDER_STALE_SLACK: usize = 1024;
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -598,6 +600,23 @@ impl Persistent {
         }
     }
 
+    fn compact_router_order_if_needed(&mut self) {
+        let max_len = self
+            .router
+            .len()
+            .saturating_mul(2)
+            .saturating_add(ROUTER_ORDER_STALE_SLACK);
+        if self.router_order.len() <= max_len {
+            return;
+        }
+
+        self.router_order = self
+            .router
+            .iter()
+            .map(|(key, entry)| Reverse((entry.inserted_at, key.clone())))
+            .collect();
+    }
+
     fn set_router(&mut self, key: String, relay: Ipv4Peer, record: Vec<u8>) {
         self.gc_router();
         if self.router_max_size == 0 {
@@ -631,6 +650,7 @@ impl Persistent {
             },
         );
         self.router_order.push(Reverse((inserted_at, key)));
+        self.compact_router_order_if_needed();
     }
 
     pub(crate) fn has_router_entry(&self, target: &[u8; 32]) -> bool {
@@ -919,6 +939,9 @@ impl Persistent {
             Ok(p) => p,
             Err(_) => return HandlerReply::Silent,
         };
+        if put.value.len() > MAX_DHT_VALUE_SIZE {
+            return HandlerReply::Silent;
+        }
 
         // Verify target == hash(publicKey).
         if hash(&put.public_key) != target {
@@ -1011,6 +1034,9 @@ impl Persistent {
             Some(v) => v.clone(),
             None => return HandlerReply::Silent,
         };
+        if value.len() > MAX_DHT_VALUE_SIZE {
+            return HandlerReply::Silent;
+        }
 
         // Verify target == hash(value).
         if hash(&value) != target {
@@ -1380,6 +1406,22 @@ mod tests {
     }
 
     #[test]
+    fn immutable_put_rejects_oversized_value() {
+        let mut p = make_persistent();
+        let data = vec![0xabu8; MAX_DHT_VALUE_SIZE + 1];
+        let req = IncomingHyperRequest {
+            command: crate::hyperdht_messages::IMMUTABLE_PUT,
+            target: Some(hash(&data)),
+            token: Some([0xbbu8; 32]),
+            value: Some(data),
+            from: dummy_peer(),
+            id: None,
+        };
+        assert!(matches!(p.on_immutable_put(&req), HandlerReply::Silent));
+        assert_eq!(p.immutables.len(), 0);
+    }
+
+    #[test]
     fn immutable_put_bad_hash_is_silent() {
         let mut p = make_persistent();
         let put_req = IncomingHyperRequest {
@@ -1451,6 +1493,35 @@ mod tests {
         } else {
             panic!("expected Value(Some(...))");
         }
+    }
+
+    #[test]
+    fn mutable_put_rejects_oversized_value() {
+        let mut p = make_persistent();
+        let (pk, sk) = make_keypair();
+        let target = hash(&pk);
+        let value = vec![0x5au8; MAX_DHT_VALUE_SIZE + 1];
+        let seq = 1;
+        let signable = mutable_signable(&NS_MUTABLE_PUT, seq, &value);
+        let signature = crate::crypto::sign_detached(&signable, &sk);
+        let put = crate::hyperdht_messages::MutablePutRequest {
+            public_key: pk,
+            seq,
+            value,
+            signature,
+        };
+        let req = IncomingHyperRequest {
+            command: crate::hyperdht_messages::MUTABLE_PUT,
+            target: Some(target),
+            token: Some([0u8; 32]),
+            value: Some(
+                crate::hyperdht_messages::encode_mutable_put_request_to_bytes(&put).unwrap(),
+            ),
+            from: dummy_peer(),
+            id: None,
+        };
+        assert!(matches!(p.on_mutable_put(&req), HandlerReply::Silent));
+        assert_eq!(p.mutables.len(), 0);
     }
 
     #[test]
@@ -1858,6 +1929,24 @@ mod tests {
         assert!(!p.router.contains_key(&to_hex([0x61; 32])));
         assert!(p.router.contains_key(&to_hex([0x62; 32])));
         assert!(p.router.contains_key(&to_hex([0x63; 32])));
+    }
+
+    #[test]
+    fn repeated_self_route_refreshes_do_not_grow_expiry_heap_without_bound() {
+        let mut cfg = PersistentConfig::default();
+        cfg.max_lru_size = 8;
+        let mut p = Persistent::new(cfg);
+        let key = to_hex([0x64; 32]);
+
+        for i in 0..(ROUTER_ORDER_STALE_SLACK * 3) {
+            p.set_router(key.clone(), dummy_peer(), i.to_le_bytes().to_vec());
+        }
+
+        assert_eq!(p.router.len(), 1);
+        assert!(
+            p.router_order.len() <= ROUTER_ORDER_STALE_SLACK + 2,
+            "stale expiry entries should be periodically compacted"
+        );
     }
 
     #[test]

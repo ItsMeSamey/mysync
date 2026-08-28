@@ -23,6 +23,7 @@ use crate::routing_table::{K, RoutingTable};
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const DOWN_HINT_CMD: u64 = Command::DownHint as u64;
+const MAX_QUERY_NODES: usize = 4096;
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -702,7 +703,12 @@ impl Query {
             Some(SeenState::Pending(_)) => {
                 if let Some(ref_node) = referrer {
                     if let Some(SeenState::Pending(refs)) = self.seen.get_mut(&addr) {
-                        refs.push(ref_node);
+                        let already_tracked = refs
+                            .iter()
+                            .any(|peer| peer.host == ref_node.host && peer.port == ref_node.port);
+                        if !already_tracked && refs.len() < self.k {
+                            refs.push(ref_node);
+                        }
                     }
                 }
                 return (!is_closer, None);
@@ -711,6 +717,9 @@ impl Query {
         }
 
         if !is_closer {
+            return (true, None);
+        }
+        if self.seen.len() >= MAX_QUERY_NODES {
             return (true, None);
         }
 
@@ -1169,6 +1178,52 @@ mod tests {
 
         let result = rx.try_recv().expect("query result");
         assert!(result.commit_ok);
+    }
+
+    #[test]
+    fn query_candidate_state_is_capacity_bounded() {
+        let (mut q, _rx) = make_query_with_k([0u8; 32], 20);
+        let nodes = (0..(MAX_QUERY_NODES + 128))
+            .map(|i| ("127.0.0.1".to_string(), 10_000 + i as u16))
+            .collect::<Vec<_>>();
+
+        q.add_nodes(&nodes);
+
+        assert_eq!(q.seen.len(), MAX_QUERY_NODES);
+        assert_eq!(q.pending.len(), MAX_QUERY_NODES);
+    }
+
+    #[test]
+    fn pending_node_referrers_are_deduplicated_and_bounded_by_k() {
+        let (mut q, _rx) = make_query_with_k([0u8; 32], 3);
+        let node = QueryNode {
+            id: peer_id("127.0.0.1", 12_345),
+            host: "127.0.0.1".to_string(),
+            port: 12_345,
+        };
+        let first_referrer = peer("10.0.0.1", 1001);
+        assert_eq!(
+            q.add_pending_returning(node.clone(), Some(first_referrer.clone())).0,
+            false
+        );
+        for i in 0..10 {
+            let referrer = if i == 0 {
+                first_referrer.clone()
+            } else {
+                peer(&format!("10.0.0.{}", i + 1), 1001 + i as u16)
+            };
+            let _ = q.add_pending_returning(node.clone(), Some(referrer));
+        }
+
+        let SeenState::Pending(refs) = q
+            .seen
+            .get("127.0.0.1:12345")
+            .expect("pending node state")
+        else {
+            panic!("expected pending node state");
+        };
+        assert_eq!(refs.len(), q.k);
+        assert_eq!(refs.iter().filter(|peer| **peer == first_referrer).count(), 1);
     }
 
     // ── DhtConfig defaults ────────────────────────────────────────────────────

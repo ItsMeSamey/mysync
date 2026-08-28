@@ -1030,7 +1030,7 @@ fn create_channel_internal(
     state.local[internal_id as usize] = Some(ch);
 
     // Check if remote already sent Open for this protocol+id
-    let info = state.infos.entry(key).or_insert_with(|| ChannelInfo {
+    let info = state.infos.entry(key.clone()).or_insert_with(|| ChannelInfo {
         outgoing: Vec::new(),
         incoming: Vec::new(),
     });
@@ -1108,6 +1108,14 @@ fn create_channel_internal(
             handshake.as_deref(),
         );
         enqueue_write(state, write_queue, frame);
+    }
+
+    if state
+        .infos
+        .get(&key)
+        .is_some_and(|info| info.outgoing.is_empty() && info.incoming.is_empty())
+    {
+        state.infos.remove(&key);
     }
 
     Ok(ChannelHandle {
@@ -1377,7 +1385,7 @@ fn handle_remote_open(
     }
 
     let key = MuxState::channel_key(protocol, id.as_deref());
-    let info = state.infos.entry(key).or_insert_with(|| ChannelInfo {
+    let info = state.infos.entry(key.clone()).or_insert_with(|| ChannelInfo {
         outgoing: Vec::new(),
         incoming: Vec::new(),
     });
@@ -1396,6 +1404,9 @@ fn handle_remote_open(
             .is_none()
         {
             state.free_ids.push(internal_id as u32);
+            if info.outgoing.is_empty() && info.incoming.is_empty() {
+                state.infos.remove(&key);
+            }
             return Ok(());
         }
 
@@ -1431,6 +1442,15 @@ fn handle_remote_open(
             protocol,
             remote_id, "protomux remote channel queued (awaiting local create)"
         );
+    }
+
+
+    if state
+        .infos
+        .get(&key)
+        .is_some_and(|info| info.outgoing.is_empty() && info.incoming.is_empty())
+    {
+        state.infos.remove(&key);
     }
 
     Ok(())
@@ -1482,15 +1502,22 @@ fn handle_remote_reject(state: &mut MuxState, remote_id: u64) -> Result<()> {
     // waiting to be paired. This mirrors Protomux's outgoing-list lookup and
     // prevents arbitrary IDs from indexing the local channel table.
     let mut found = false;
-    for info in state.infos.values_mut() {
+    let mut empty_key = None;
+    for (key, info) in state.infos.iter_mut() {
         if let Some(pos) = info.outgoing.iter().position(|&id| id == local_id_wire) {
             info.outgoing.remove(pos);
             found = true;
+            if info.outgoing.is_empty() && info.incoming.is_empty() {
+                empty_key = Some(key.clone());
+            }
             break;
         }
     }
     if !found {
         return Err(ProtomuxError::InvalidFrame("invalid reject message".into()));
+    }
+    if let Some(key) = empty_key {
+        state.infos.remove(&key);
     }
 
     let internal_id = (local_id_wire - 1) as usize;
@@ -1969,10 +1996,24 @@ mod tests {
         assert!(state.free_ids.is_empty());
 
         handle_remote_open(&mut state, &mut writes, 1, "pending", None, None).unwrap();
-        assert!(state.infos[&key].outgoing.is_empty());
+        assert!(!state.infos.contains_key(&key));
         assert_eq!(state.free_ids, vec![0]);
         assert_eq!(state.remote.len(), 1);
         assert!(state.remote[0].is_none());
+    }
+
+    #[test]
+    fn rejected_unique_channels_do_not_accumulate_pairing_keys() {
+        let mut state = MuxState::new();
+        let mut writes = VecDeque::new();
+
+        for i in 0..128u32 {
+            let protocol = format!("rejected-{i}");
+            let handle =
+                create_channel_internal(&mut state, &mut writes, &protocol, None, None).unwrap();
+            handle_remote_reject(&mut state, u64::from(handle.local_id)).unwrap();
+            assert!(state.infos.is_empty());
+        }
     }
 
     #[test]

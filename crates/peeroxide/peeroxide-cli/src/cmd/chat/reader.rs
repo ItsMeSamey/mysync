@@ -195,21 +195,23 @@ fn envelope_to_pending(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn submit_to_gate(
+async fn submit_to_gate(
     gate: &mut ChainGate,
     msg: PendingMessage,
     dedup: &mut DedupRing,
-    msg_tx: &mpsc::UnboundedSender<DisplayMessage>,
+    msg_tx: &mpsc::Sender<DisplayMessage>,
     pending_refetches: &mut HashSet<[u8; 32]>,
     refetch_tx: &mpsc::Sender<RefetchResult>,
     handle: &HyperDhtHandle,
     status: &Arc<StatusState>,
-) {
+) -> bool {
     let id = msg.display.id_pubkey;
     let feed_pubkey = msg.feed_pubkey;
+    let mut released = Vec::new();
+    let outcome = gate.submit(msg, dedup, &mut released);
     if let SubmitOutcome::Buffered {
         missing_predecessor,
-    } = gate.submit(msg, dedup, msg_tx)
+    } = outcome
     {
         if pending_refetches.insert(missing_predecessor) {
             spawn_refetch(
@@ -222,6 +224,25 @@ fn submit_to_gate(
             );
         }
     }
+
+    for message in released {
+        if msg_tx.send(message).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn flush_released(
+    msg_tx: &mpsc::Sender<DisplayMessage>,
+    released: Vec<DisplayMessage>,
+) -> bool {
+    for message in released {
+        if msg_tx.send(message).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 fn observe_feed(known_feeds: &mut HashMap<[u8; 32], KnownFeed>, public_key: [u8; 32]) {
@@ -242,7 +263,7 @@ pub async fn run_reader(
     handle: HyperDhtHandle,
     channel_key: [u8; 32],
     message_key: [u8; 32],
-    msg_tx: mpsc::UnboundedSender<DisplayMessage>,
+    msg_tx: mpsc::Sender<DisplayMessage>,
     profile_name: String,
     self_feed_pubkey: Option<[u8; 32]>,
     self_id_pubkey: [u8; 32],
@@ -378,7 +399,7 @@ pub async fn run_reader(
     }
 
     for msg in chain_sort(backlog) {
-        submit_to_gate(
+        if !submit_to_gate(
             &mut gate,
             msg,
             &mut dedup,
@@ -387,7 +408,11 @@ pub async fn run_reader(
             &refetch_tx,
             &handle,
             &status,
-        );
+        )
+        .await
+        {
+            return;
+        }
     }
 
     // Initial status snapshot now that cold-start has populated state.
@@ -395,14 +420,20 @@ pub async fn run_reader(
     // `tracked_immutable_get`/`RecvFetchGuard`; we don't touch it here.
     status.set_feed_count(known_feeds.len());
 
-    let _ = msg_tx.send(DisplayMessage {
-        id_pubkey: [0u8; 32],
-        screen_name: String::new(),
-        content: String::new(),
-        timestamp: 0,
-        is_self: false,
-        late: false,
-    });
+    if msg_tx
+        .send(DisplayMessage {
+            id_pubkey: [0u8; 32],
+            screen_name: String::new(),
+            content: String::new(),
+            timestamp: 0,
+            is_self: false,
+            late: false,
+        })
+        .await
+        .is_err()
+    {
+        return;
+    }
 
     // --- Steady-state: discovery and feed polling run independently ---
 
@@ -428,9 +459,14 @@ pub async fn run_reader(
         tokio::select! {
             _ = tokio::time::sleep_until(wake_at) => {}
             _ = expiry_tick.tick() => {
-                let abandoned = gate.expire(Instant::now(), GAP_TIMEOUT, &mut dedup, &msg_tx);
+                let mut released = Vec::new();
+                let abandoned =
+                    gate.expire(Instant::now(), GAP_TIMEOUT, &mut dedup, &mut released);
                 for hash in abandoned {
                     pending_refetches.remove(&hash);
+                }
+                if !flush_released(&msg_tx, released).await {
+                    return;
                 }
                 continue;
             }
@@ -451,7 +487,7 @@ pub async fn run_reader(
                                 result.feed_pubkey,
                                 &self_id_pubkey,
                             );
-                            submit_to_gate(
+                            if !submit_to_gate(
                                 &mut gate,
                                 pm,
                                 &mut dedup,
@@ -460,7 +496,11 @@ pub async fn run_reader(
                                 &refetch_tx,
                                 &handle,
                                 &status,
-                            );
+                            )
+                            .await
+                            {
+                                return;
+                            }
                         }
                     }
                 }
@@ -622,7 +662,7 @@ pub async fn run_reader(
                         }
 
                         for msg in msgs.into_iter().rev() {
-                            submit_to_gate(
+                            if !submit_to_gate(
                                 &mut gate,
                                 msg,
                                 &mut dedup,
@@ -631,7 +671,11 @@ pub async fn run_reader(
                                 &refetch_tx,
                                 &handle,
                                 &status,
-                            );
+                            )
+                            .await
+                            {
+                                return;
+                            }
                         }
 
                         let prior_summary_hash = known_feeds
@@ -657,7 +701,7 @@ pub async fn run_reader(
                             )
                             .await;
                             for msg in chain_sort(history) {
-                                submit_to_gate(
+                                if !submit_to_gate(
                                     &mut gate,
                                     msg,
                                     &mut dedup,
@@ -666,7 +710,11 @@ pub async fn run_reader(
                                     &refetch_tx,
                                     &handle,
                                     &status,
-                                );
+                                )
+                                .await
+                                {
+                                    return;
+                                }
                             }
                             if let Some(fi) = known_feeds.get_mut(&feed_pk) {
                                 fi.last_summary_hash_seen = record.summary_hash;

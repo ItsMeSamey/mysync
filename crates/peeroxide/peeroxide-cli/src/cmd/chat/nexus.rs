@@ -49,7 +49,13 @@ pub async fn run(args: NexusArgs, cfg: &ResolvedConfig) -> i32 {
 
     let mut setters_applied = false;
     if let Some(ref name) = args.set_name {
-        let dir = profile::profile_dir(&args.profile);
+        let dir = match profile::profile_dir(&args.profile) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        };
         if let Err(e) = std::fs::write(dir.join("name"), name.trim()) {
             eprintln!("error: failed to write name: {e}");
             return 1;
@@ -59,7 +65,13 @@ pub async fn run(args: NexusArgs, cfg: &ResolvedConfig) -> i32 {
     }
 
     if let Some(ref bio) = args.set_bio {
-        let dir = profile::profile_dir(&args.profile);
+        let dir = match profile::profile_dir(&args.profile) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        };
         if let Err(e) = std::fs::write(dir.join("bio"), bio.trim()) {
             eprintln!("error: failed to write bio: {e}");
             return 1;

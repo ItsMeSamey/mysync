@@ -298,7 +298,14 @@ fn run_friends_sync(command: FriendsCommands) -> i32 {
                     return 1;
                 }
             };
-            if let Err(e) = std::fs::create_dir_all(profile::profile_dir(&profile)) {
+            let profile_dir = match profile::profile_dir(&profile) {
+                Ok(path) => path,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            };
+            if let Err(e) = std::fs::create_dir_all(profile_dir) {
                 eprintln!("error: {e}");
                 return 1;
             }

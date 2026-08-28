@@ -62,8 +62,28 @@ pub fn profiles_dir() -> PathBuf {
 }
 
 /// Returns the directory for a specific named profile.
-pub fn profile_dir(name: &str) -> PathBuf {
-    profiles_dir().join(name)
+pub fn profile_dir(name: &str) -> io::Result<PathBuf> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "profile name must be a single path component",
+        ));
+    }
+    let mut components = std::path::Path::new(name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "profile name must be a single path component",
+        ));
+    }
+    Ok(profiles_dir().join(name))
 }
 
 /// Creates a new profile on disk.
@@ -72,7 +92,7 @@ pub fn profile_dir(name: &str) -> PathBuf {
 /// writes the seed (and optional screen name) to disk.  Fails if the profile
 /// already exists.
 pub fn create_profile(name: &str, screen_name: Option<&str>) -> io::Result<Profile> {
-    let dir = profile_dir(name);
+    let dir = profile_dir(name)?;
     if dir.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -105,7 +125,7 @@ pub fn create_profile(name: &str, screen_name: Option<&str>) -> io::Result<Profi
 
 /// Loads an existing profile from disk.
 pub fn load_profile(name: &str) -> io::Result<Profile> {
-    let dir = profile_dir(name);
+    let dir = profile_dir(name)?;
 
     let seed = read_seed(&dir.join("seed"), name)?;
 
@@ -138,7 +158,7 @@ pub fn load_or_create_profile(name: &str) -> io::Result<Profile> {
 
 /// Deletes a profile and all its files from disk.
 pub fn delete_profile(name: &str) -> io::Result<()> {
-    let dir = profile_dir(name);
+    let dir = profile_dir(name)?;
     if !dir.exists() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -173,7 +193,7 @@ pub fn list_profiles() -> io::Result<Vec<String>> {
 /// Lines starting with `#` are comments and are skipped.  When the same
 /// public key appears more than once, the **last** entry wins.
 pub fn load_friends(profile_name: &str) -> io::Result<Vec<Friend>> {
-    let path = profile_dir(profile_name).join("friends");
+    let path = profile_dir(profile_name)?.join("friends");
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -222,7 +242,7 @@ pub fn load_friends(profile_name: &str) -> io::Result<Vec<Friend>> {
 /// The entry is always appended; deduplication happens at read time (latest
 /// entry wins).
 pub fn save_friend(profile_name: &str, friend: &Friend) -> io::Result<()> {
-    let path = profile_dir(profile_name).join("friends");
+    let path = profile_dir(profile_name)?.join("friends");
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -241,7 +261,7 @@ pub fn save_friend(profile_name: &str, friend: &Friend) -> io::Result<()> {
 /// Removes a friend from the `friends` file by rewriting the file without
 /// any entries for the given public key.
 pub fn remove_friend(profile_name: &str, pubkey: &[u8; 32]) -> io::Result<()> {
-    let path = profile_dir(profile_name).join("friends");
+    let path = profile_dir(profile_name)?.join("friends");
     if !path.exists() {
         return Ok(());
     }
@@ -390,6 +410,14 @@ mod tests {
             screen_name,
             bio,
         })
+    }
+
+    #[test]
+    fn profile_directory_rejects_path_traversal() {
+        for name in ["", ".", "..", "../escape", "a/b", r"a\b"] {
+            assert_eq!(profile_dir(name).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(profile_dir("alice").is_ok());
     }
 
     #[test]

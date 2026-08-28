@@ -7723,8 +7723,8 @@ impl Handler for CenteralService {
                 key,
                 value,
             } => {
-                if key.len() > MAX_KV_KEY_BYTES {
-                    return rejected("key", "key exceeds 4096 bytes");
+                if key.is_empty() || key.len() > MAX_KV_KEY_BYTES {
+                    return rejected("key", "key must contain between 1 and 4096 bytes");
                 }
                 if value.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES {
                     return rejected("payload_too_large", "value exceeds 3 MiB application IPC limit");
@@ -7749,8 +7749,8 @@ impl Handler for CenteralService {
                 }
             }
             Request::KvGet { resource_id, key } => {
-                if key.len() > MAX_KV_KEY_BYTES {
-                    return rejected("key", "key exceeds 4096 bytes");
+                if key.is_empty() || key.len() > MAX_KV_KEY_BYTES {
+                    return rejected("key", "key must contain between 1 and 4096 bytes");
                 }
                 let resource = match self
                     .owned_resource(app_id, &resource_id, &[ResourceKind::KeyValue])
@@ -7771,8 +7771,8 @@ impl Handler for CenteralService {
                 }
             }
             Request::KvDelete { resource_id, key } => {
-                if key.len() > MAX_KV_KEY_BYTES {
-                    return rejected("key", "key exceeds 4096 bytes");
+                if key.is_empty() || key.len() > MAX_KV_KEY_BYTES {
+                    return rejected("key", "key must contain between 1 and 4096 bytes");
                 }
                 let resource = match self
                     .owned_resource(app_id, &resource_id, &[ResourceKind::KeyValue])
@@ -11952,6 +11952,26 @@ mod tests {
             .await;
         assert!(!status_rx.has_changed().unwrap());
         assert_eq!(*status_rx.borrow_and_update(), SessionStatus::Requested);
+    }
+
+    #[tokio::test]
+    async fn empty_kv_keys_are_rejected_before_revision_allocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+
+        let response = service
+            .handle(
+                "app",
+                Request::KvPut {
+                    resource_id: "settings".into(),
+                    key: String::new(),
+                    value: b"value".to_vec(),
+                },
+            )
+            .await;
+
+        assert!(matches!(response, Response::Error { code, .. } if code == "key"));
+        assert!(service.state.lock().await.kv_revision_sequences.is_empty());
     }
 
     #[tokio::test]

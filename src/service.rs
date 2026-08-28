@@ -19,13 +19,14 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify, watch};
 
 use crate::backend::{BackendWorker, FileOperation, FileResult};
 
+const MAX_SERVICE_REGISTRY_BYTES: usize = 512 * 1024 * 1024;
 const MAX_EVENTS_PER_APP: usize = 1_000;
 const MAX_EVENT_BYTES_PER_APP: usize = 32 * 1024 * 1024;
 const MAX_EVENT_POLL: u32 = 1_000;
@@ -10689,8 +10690,28 @@ fn load_state(base_path: &Path, key: Option<&[u8; 32]>) -> Result<ServiceState, 
     if !path.exists() {
         return Ok(ServiceState::default());
     }
-    let mut bytes =
-        std::fs::read(&path).map_err(|error| format!("read service registry: {error}"))?;
+    let file = std::fs::File::open(&path)
+        .map_err(|error| format!("open service registry: {error}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|error| format!("inspect service registry: {error}"))?
+        .len();
+    if file_len > MAX_SERVICE_REGISTRY_BYTES as u64 {
+        return Err(format!(
+            "service registry exceeds {} byte limit",
+            MAX_SERVICE_REGISTRY_BYTES
+        ));
+    }
+    let mut bytes = Vec::with_capacity(file_len as usize);
+    file.take(MAX_SERVICE_REGISTRY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read service registry: {error}"))?;
+    if bytes.len() > MAX_SERVICE_REGISTRY_BYTES {
+        return Err(format!(
+            "service registry exceeds {} byte limit",
+            MAX_SERVICE_REGISTRY_BYTES
+        ));
+    }
     if bytes.starts_with(b"CTRAL1") {
         let key = key.ok_or_else(|| "service registry is locked".to_string())?;
         if bytes.len() < 30 {
@@ -10723,6 +10744,12 @@ fn persist_state(
     ));
     let mut bytes =
         serde_json::to_vec(state).map_err(|error| format!("encode registry: {error}"))?;
+    if bytes.len() > MAX_SERVICE_REGISTRY_BYTES {
+        return Err(format!(
+            "service registry exceeds {} byte limit",
+            MAX_SERVICE_REGISTRY_BYTES
+        ));
+    }
     if let Some(key) = key {
         let mut nonce = [0u8; 24];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
@@ -10731,6 +10758,12 @@ fn persist_state(
             .encrypt(XNonce::from_slice(&nonce), bytes.as_ref())
             .map_err(|_| "encrypt service registry".to_string())?;
         bytes = [b"CTRAL1".as_slice(), nonce.as_slice(), encrypted.as_slice()].concat();
+    }
+    if bytes.len() > MAX_SERVICE_REGISTRY_BYTES {
+        return Err(format!(
+            "service registry exceeds {} byte limit",
+            MAX_SERVICE_REGISTRY_BYTES
+        ));
     }
     let write_result = (|| -> Result<(), String> {
         let mut options = std::fs::OpenOptions::new();
@@ -13391,6 +13424,17 @@ mod tests {
         );
         let state = load_state(temp.path(), Some(&state_key)).unwrap();
         assert_eq!(state.resources.len(), 1);
+    }
+
+    #[test]
+    fn oversized_service_registry_is_rejected_before_reading() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = state_path(temp.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_SERVICE_REGISTRY_BYTES as u64 + 1).unwrap();
+        let error = load_state(temp.path(), None).unwrap_err();
+        assert!(error.contains("service registry exceeds"));
     }
 
     #[test]

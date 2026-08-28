@@ -9024,38 +9024,37 @@ fn broadcast_event_with_rollback(
     event: Event,
 ) -> BroadcastEventRollback {
     let rollback_sequence = state.next_event_sequence;
-    let payload_bytes = event_payload_bytes(&event);
     let app_ids = state.apps.iter().map(|app| app.id.clone()).collect::<Vec<_>>();
     let mut queues = Vec::with_capacity(app_ids.len());
     for app_id in app_ids {
         let existed = state.events.contains_key(&app_id);
         let previous_bytes = state.event_bytes.get(&app_id).copied();
+        let Some(record) = next_event_record(state, event.clone()) else {
+            continue;
+        };
+        let record_bytes = event_record_bytes(&record);
         let mut projected_len = state.events.get(&app_id).map_or(1, |events| events.len() + 1);
-        let mut projected_bytes = previous_bytes.unwrap_or(0).saturating_add(payload_bytes);
+        let mut projected_bytes = previous_bytes.unwrap_or(0).saturating_add(record_bytes);
         let mut evicted = Vec::new();
         if let Some(events) = state.events.get(&app_id) {
-            for record in events {
+            for existing in events {
                 if projected_len <= MAX_EVENTS_PER_APP
                     && projected_bytes <= MAX_EVENT_BYTES_PER_APP
                 {
                     break;
                 }
                 projected_len = projected_len.saturating_sub(1);
-                projected_bytes =
-                    projected_bytes.saturating_sub(event_payload_bytes(&record.event));
-                evicted.push(record.clone());
+                projected_bytes = projected_bytes.saturating_sub(event_record_bytes(existing));
+                evicted.push(existing.clone());
             }
         }
-        let before_sequence = state.next_event_sequence;
-        push_event(state, &app_id, event.clone());
-        if state.next_event_sequence != before_sequence {
-            queues.push(BroadcastQueueRollback {
-                app_id,
-                existed,
-                evicted,
-                previous_bytes,
-            });
-        }
+        enqueue_event_record(state, &app_id, record);
+        queues.push(BroadcastQueueRollback {
+            app_id,
+            existed,
+            evicted,
+            previous_bytes,
+        });
     }
     BroadcastEventRollback {
         next_event_sequence: rollback_sequence,
@@ -9138,13 +9137,9 @@ where
     filtered.serialize(serializer)
 }
 
-fn event_payload_bytes(event: &Event) -> usize {
-    match event {
-        Event::Message { payload, .. }
-        | Event::SessionData { payload, .. }
-        | Event::SessionDatagram { payload, .. } => payload.len(),
-        _ => 0,
-    }
+fn event_record_bytes(record: &EventRecord) -> usize {
+    serde_json::to_vec(record)
+        .map_or(MAX_EVENT_BYTES_PER_APP.saturating_add(1), |bytes| bytes.len())
 }
 
 fn refresh_event_bytes_for_app(state: &mut ServiceState, app_id: &str) {
@@ -9154,7 +9149,7 @@ fn refresh_event_bytes_for_app(state: &mut ServiceState, app_id: &str) {
         .map(|events| {
             events
                 .iter()
-                .fold(0usize, |total, record| total.saturating_add(event_payload_bytes(&record.event)))
+                .fold(0usize, |total, record| total.saturating_add(event_record_bytes(record)))
         })
         .unwrap_or(0);
     if bytes == 0 {
@@ -9182,13 +9177,13 @@ fn sanitize_persisted_events(state: &mut ServiceState) -> bool {
         dirty |= events.len() != previous_len;
 
         let mut payload_bytes = events.iter().fold(0usize, |total, record| {
-            total.saturating_add(event_payload_bytes(&record.event))
+            total.saturating_add(event_record_bytes(record))
         });
         while events.len() > MAX_EVENTS_PER_APP || payload_bytes > MAX_EVENT_BYTES_PER_APP {
             let Some(removed) = events.pop_front() else {
                 break;
             };
-            payload_bytes = payload_bytes.saturating_sub(event_payload_bytes(&removed.event));
+            payload_bytes = payload_bytes.saturating_sub(event_record_bytes(&removed));
             dirty = true;
         }
         if events.is_empty() {
@@ -9209,36 +9204,46 @@ fn rebuild_event_bytes(state: &mut ServiceState) {
         .filter_map(|(app_id, events)| {
             let bytes = events
                 .iter()
-                .fold(0usize, |total, record| total.saturating_add(event_payload_bytes(&record.event)));
+                .fold(0usize, |total, record| total.saturating_add(event_record_bytes(record)));
             (bytes != 0).then_some((app_id.clone(), bytes))
         })
         .collect();
 }
 
-fn push_event(state: &mut ServiceState, app_id: &str, event: Event) {
+fn next_event_record(state: &mut ServiceState, event: Event) -> Option<EventRecord> {
     let Some(next_sequence) = state.next_event_sequence.checked_add(1) else {
-        tracing::error!(app_id, "event sequence exhausted; refusing to emit duplicate event id");
-        return;
+        tracing::error!("event sequence exhausted; refusing to emit duplicate event id");
+        return None;
     };
     state.next_event_sequence = next_sequence;
-    let payload_bytes = event_payload_bytes(&event);
-    let record = EventRecord {
-        sequence: state.next_event_sequence,
+    Some(EventRecord {
+        sequence: next_sequence,
         created_at: unix_millis(),
         event,
-    };
+    })
+}
+
+fn enqueue_event_record(state: &mut ServiceState, app_id: &str, record: EventRecord) {
+    let record_bytes = event_record_bytes(&record);
     let key = app_id.to_string();
     let events = state.events.entry(key.clone()).or_default();
     let total_bytes = state.event_bytes.entry(key.clone()).or_default();
-    *total_bytes = total_bytes.saturating_add(payload_bytes);
+    *total_bytes = total_bytes.saturating_add(record_bytes);
     events.push_back(record);
     while events.len() > MAX_EVENTS_PER_APP || *total_bytes > MAX_EVENT_BYTES_PER_APP {
         let Some(removed) = events.pop_front() else { break; };
-        *total_bytes = total_bytes.saturating_sub(event_payload_bytes(&removed.event));
+        *total_bytes = total_bytes.saturating_sub(event_record_bytes(&removed));
     }
     if *total_bytes == 0 {
         state.event_bytes.remove(&key);
     }
+}
+
+fn push_event(state: &mut ServiceState, app_id: &str, event: Event) {
+    let Some(record) = next_event_record(state, event) else {
+        return;
+    };
+    enqueue_event_record(state, app_id, record);
 }
 
 fn broadcast_event(state: &mut ServiceState, event: Event) {
@@ -11323,10 +11328,38 @@ mod tests {
         let events = state.events.get("events.app").unwrap();
         assert!(events.len() <= MAX_EVENTS_PER_APP);
         let payload_bytes = events.iter().fold(0usize, |total, record| {
-            total.saturating_add(event_payload_bytes(&record.event))
+            total.saturating_add(event_record_bytes(record))
         });
         assert!(payload_bytes <= MAX_EVENT_BYTES_PER_APP);
         assert_eq!(state.event_bytes.get("events.app").copied().unwrap_or(0), payload_bytes);
+    }
+
+    #[test]
+    fn structured_events_count_toward_queue_byte_budget() {
+        let mut state = ServiceState::default();
+        let event = Event::GroupChanged(GroupRecord {
+            id: "group".into(),
+            name: "Group".into(),
+            members: (0..1_024)
+                .map(|index| GroupMember {
+                    public_key: format!("{index:064x}"),
+                    role: GroupRole::Member,
+                })
+                .collect(),
+            resources: Vec::new(),
+            created_at: 1,
+        });
+        for _ in 0..MAX_EVENTS_PER_APP {
+            push_event(&mut state, "events.app", event.clone());
+        }
+
+        let events = state.events.get("events.app").unwrap();
+        assert!(events.len() < MAX_EVENTS_PER_APP);
+        let bytes = events.iter().fold(0usize, |total, record| {
+            total.saturating_add(event_record_bytes(record))
+        });
+        assert!(bytes <= MAX_EVENT_BYTES_PER_APP);
+        assert_eq!(state.event_bytes.get("events.app"), Some(&bytes));
     }
 
     #[test]

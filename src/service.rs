@@ -4386,11 +4386,16 @@ impl CenteralService {
                 if existing != &resource {
                     return;
                 }
-            } else if !own_device && sender_role != Some(GroupRole::Admin) {
-                // Writers may mutate an advertised resource, but only a group admin
-                // may bootstrap canonical metadata for mixed-version peers that did
-                // not receive it in GroupSync.
-                return;
+            } else {
+                if state.resources.len() >= MAX_ACCOUNT_RESOURCES {
+                    return;
+                }
+                if !own_device && sender_role != Some(GroupRole::Admin) {
+                    // Writers may mutate an advertised resource, but only a group admin
+                    // may bootstrap canonical metadata for mixed-version peers that did
+                    // not receive it in GroupSync.
+                    return;
+                }
             }
             let missing_owner = if state.resource_owners.contains_key(&resource_entity) {
                 None

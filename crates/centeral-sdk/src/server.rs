@@ -1,10 +1,11 @@
 use crate::framing::{read_json, write_json};
 use crate::protocol::{Envelope, Request, Response, validate_app_id};
 use crate::{Endpoint, Error, Result};
-use std::path::{Path, PathBuf};
 use std::future::Future;
 use std::io::Read;
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;

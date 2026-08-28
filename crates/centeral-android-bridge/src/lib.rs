@@ -46,7 +46,7 @@ impl MobileRuntime {
         let path = self.device_seed_path();
         match read_secret_seed(&path, "device transport seed") {
             Ok(_) => return Ok(()),
-            Err(_) if !path.exists() => {},
+            Err(_) if !path.exists() => {}
             Err(error) => return Err(error),
         }
 

@@ -106,7 +106,9 @@ where
                 let datagram = Datagram::decode(&frame?)?;
                 let sent = socket.send(&datagram.0).await?;
                 if sent != datagram.0.len() {
-                    return Err(Error::Protocol("UDP socket performed a partial datagram send".into()));
+                    return Err(Error::Protocol(
+                        "UDP socket performed a partial datagram send".into(),
+                    ));
                 }
             }
             result = socket.recv(&mut buffer) => {

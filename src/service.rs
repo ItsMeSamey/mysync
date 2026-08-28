@@ -407,16 +407,30 @@ impl GroupRevisionMetadata {
 
     fn restore(self, state: &mut ServiceState, group_id: &str) {
         match self.revision {
-            Some(revision) => { state.group_revisions.insert(group_id.to_string(), revision); }
-            None => { state.group_revisions.remove(group_id); }
+            Some(revision) => {
+                state.group_revisions.insert(group_id.to_string(), revision);
+            }
+            None => {
+                state.group_revisions.remove(group_id);
+            }
         }
         match self.tombstone {
-            Some(tombstone) => { state.group_tombstones.insert(group_id.to_string(), tombstone); }
-            None => { state.group_tombstones.remove(group_id); }
+            Some(tombstone) => {
+                state.group_tombstones.insert(group_id.to_string(), tombstone);
+            }
+            None => {
+                state.group_tombstones.remove(group_id);
+            }
         }
         match self.sequence {
-            Some(sequence) => { state.group_revision_sequences.insert(group_id.to_string(), sequence); }
-            None => { state.group_revision_sequences.remove(group_id); }
+            Some(sequence) => {
+                state
+                    .group_revision_sequences
+                    .insert(group_id.to_string(), sequence);
+            }
+            None => {
+                state.group_revision_sequences.remove(group_id);
+            }
         }
     }
 }
@@ -1144,7 +1158,9 @@ impl CenteralService {
                 resources,
                 resource_owners,
             } => {
-                if !self.peer_is_trusted(peer).await { return; }
+                if !self.peer_is_trusted(peer).await {
+                    return;
+                }
                 self.apply_group_sync(
                     peer,
                     group.clone(),
@@ -1156,12 +1172,16 @@ impl CenteralService {
                 return;
             }
             PeerFrame::GroupDelete { group_id, revision } => {
-                if !self.peer_is_trusted(peer).await { return; }
+                if !self.peer_is_trusted(peer).await {
+                    return;
+                }
                 self.apply_group_delete(peer, group_id, revision).await;
                 return;
             }
             PeerFrame::DeviceSync { devices } => {
-                if !self.peer_is_trusted(peer).await { return; }
+                if !self.peer_is_trusted(peer).await {
+                    return;
+                }
                 self.apply_device_sync(peer, devices.clone()).await;
                 return;
             }
@@ -1179,7 +1199,9 @@ impl CenteralService {
                 pending_disconnects,
                 tunnels,
             } => {
-                if !self.peer_is_trusted(peer).await { return; }
+                if !self.peer_is_trusted(peer).await {
+                    return;
+                }
                 self.apply_account_state_sync(
                     peer,
                     revision,
@@ -1823,7 +1845,9 @@ impl CenteralService {
                         }
                         read = tokio::io::AsyncReadExt::read(&mut socket, &mut buffer) => {
                             let length = read.map_err(|error| error.to_string())?;
-                            if length == 0 { break; }
+                            if length == 0 {
+                                break;
+                            }
                             send_network_frame(&network, peer, &PeerFrame::SessionPayload {
                                 app_id: task_app_id.clone(),
                                 session_id: task_session_id.clone(),
@@ -2095,7 +2119,9 @@ impl CenteralService {
                                 }
                                 read = tokio::io::AsyncReadExt::read(&mut socket, &mut buffer) => {
                                     let length = read.map_err(|error| error.to_string())?;
-                                    if length == 0 { break; }
+                                    if length == 0 {
+                                        break;
+                                    }
                                     send_network_frame(&network, peer, &PeerFrame::SessionPayload {
                                         app_id: app_id.clone(), session_id: session_id.clone(),
                                         payload: buffer[..length].to_vec(), datagram: false,
@@ -3548,14 +3574,22 @@ impl CenteralService {
         broadcast_event(&mut state, Event::GroupChanged(group.clone()));
         if let Err(error) = Self::ensure_group_sync_frame_encodable(&state, &group.id) {
             state = previous_state;
-            tracing::warn!(%error, group_id = %group.id, "ignored group sync that cannot be replicated");
+            tracing::warn!(
+                %error,
+                group_id = %group.id,
+                "ignored group sync that cannot be replicated"
+            );
             return;
         }
         let account_changed = match prepare_account_state_revision(&mut state) {
             Ok(changed) => changed,
             Err(error) => {
                 state = previous_state;
-                tracing::warn!(%error, group_id = %group.id, "ignored group sync that exceeds account replication limits");
+                tracing::warn!(
+                    %error,
+                    group_id = %group.id,
+                    "ignored group sync that exceeds account replication limits"
+                );
                 return;
             }
         };
@@ -4022,7 +4056,11 @@ impl CenteralService {
         }
         if let Err(error) = ensure_account_state_frame_encodable(&state) {
             state = previous_state;
-            tracing::warn!(peer = %hex::encode(peer), %error, "ignored account-state sync that cannot be re-replicated");
+            tracing::warn!(
+                peer = %hex::encode(peer),
+                %error,
+                "ignored account-state sync that cannot be re-replicated"
+            );
             return;
         }
         if !self.persist_or_restore(
@@ -4402,10 +4440,14 @@ impl CenteralService {
             pending.remove(&key)
         };
 
-        let Some(complete) = complete else { return; };
+        let Some(complete) = complete else {
+            return;
+        };
         let mut payload = Vec::with_capacity(complete.received_bytes);
         for chunk in complete.chunks {
-            let Some(chunk) = chunk else { return; };
+            let Some(chunk) = chunk else {
+                return;
+            };
             payload.extend_from_slice(&chunk);
         }
         let mutation = match complete.kind {
@@ -6368,7 +6410,10 @@ impl CenteralService {
         {
             return *response;
         }
-        if let Some(ResourceMutation::FilePut { path, .. } | ResourceMutation::FileDelete { path }) = &mutation {
+        if let Some(
+            ResourceMutation::FilePut { path, .. } | ResourceMutation::FileDelete { path },
+        ) = &mutation
+        {
             let state = self.state.lock().await;
             let storage = storage_id(&resource.key);
             if state.file_revisions.get(&storage).is_some_and(|revisions| {
@@ -8898,7 +8943,9 @@ pub async fn request_device_pairing(
                     match serde_json::from_slice::<PeerFrame>(&bytes) {
                         Ok(PeerFrame::DevicePairApproved { seed, devices }) => {
                             if !valid_device_records(&devices) {
-                                return Err("paired device list is malformed or exceeds provider limits".into());
+                                return Err(
+                                    "paired device list is malformed or exceeds provider limits".into(),
+                                );
                             }
                             let seed: [u8; 32] = seed
                                 .try_into()
@@ -9322,7 +9369,9 @@ fn enqueue_event_record(state: &mut ServiceState, app_id: &str, record: EventRec
     *total_bytes = total_bytes.saturating_add(record_bytes);
     events.push_back(record);
     while events.len() > MAX_EVENTS_PER_APP || *total_bytes > MAX_EVENT_BYTES_PER_APP {
-        let Some(removed) = events.pop_front() else { break; };
+        let Some(removed) = events.pop_front() else {
+            break;
+        };
         *total_bytes = total_bytes.saturating_sub(event_record_bytes(&removed));
     }
     if *total_bytes == 0 {
@@ -9360,7 +9409,8 @@ fn events_after(
         .filter(|event| event.sequence > after_sequence)
         .take(limit.min(MAX_EVENT_POLL) as usize)
     {
-        let event_bytes = serde_json::to_vec(event).map_or(MAX_EVENT_RESPONSE_BYTES, |bytes| bytes.len());
+        let event_bytes =
+            serde_json::to_vec(event).map_or(MAX_EVENT_RESPONSE_BYTES, |bytes| bytes.len());
         if !events.is_empty()
             && encoded_bytes.saturating_add(event_bytes) > MAX_EVENT_RESPONSE_BYTES
         {
@@ -9621,7 +9671,11 @@ fn resource_entity_id(key: &ResourceKey) -> String {
 }
 
 fn connection_request_entity_id(request: &ConnectionRequestRecord) -> String {
-    format!("{}:{}", if request.incoming { "in" } else { "out" }, request.public_key)
+    format!(
+        "{}:{}",
+        if request.incoming { "in" } else { "out" },
+        request.public_key
+    )
 }
 
 fn tunnel_entity_id(tunnel: &TunnelRecord) -> String {
@@ -10788,7 +10842,9 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
         map.len() <= max_scoped_resources
             && map
                 .keys()
-                .all(|storage_id| allowed_storage_ids.contains(storage_id) && valid_storage_id(storage_id))
+                .all(|storage_id| {
+                    allowed_storage_ids.contains(storage_id) && valid_storage_id(storage_id)
+                })
     };
     valid_clock_map(&state.resource_mutation_sequences)
         && valid_clock_map(&state.kv_revision_sequences)

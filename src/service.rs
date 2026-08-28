@@ -7899,7 +7899,7 @@ impl Handler for CenteralService {
                     || registration.display_name.trim().is_empty()
                     || registration.display_name.trim().len() > MAX_DISPLAY_NAME_BYTES
                     || registration.host.trim().is_empty()
-                    || registration.host.trim().len() > MAX_TUNNEL_HOST_BYTES
+                    || registration.host.len() > MAX_TUNNEL_HOST_BYTES
                     || registration.port == 0
                 {
                     return rejected(
@@ -7913,7 +7913,7 @@ impl Handler for CenteralService {
                     id: registration.id,
                     display_name: registration.display_name.trim().into(),
                     transport: registration.transport,
-                    host: registration.host,
+                    host: registration.host.trim().into(),
                     port: registration.port,
                     allowed: Vec::new(),
                 };
@@ -9871,7 +9871,7 @@ fn valid_session_record_shape(app_id: &str, session: &SessionRecord) -> bool {
 fn valid_app_record_shape(app: &AppRecord) -> bool {
     validate_app_id(&app.id)
         && !app.display_name.trim().is_empty()
-        && app.display_name.trim().len() <= MAX_DISPLAY_NAME_BYTES
+        && app.display_name.len() <= MAX_DISPLAY_NAME_BYTES
         && app.protocols.len() <= MAX_APP_PROTOCOLS
         && app.protocols.iter().all(|protocol| validate_protocol(protocol))
 }
@@ -9879,9 +9879,9 @@ fn valid_app_record_shape(app: &AppRecord) -> bool {
 fn valid_device_record_shape(device: &DeviceRecord) -> bool {
     validate_public_key(&device.id).is_ok()
         && !device.name.trim().is_empty()
-        && device.name.trim().len() <= MAX_DEVICE_NAME_BYTES
+        && device.name.len() <= MAX_DEVICE_NAME_BYTES
         && !device.platform.trim().is_empty()
-        && device.platform.trim().len() <= MAX_DEVICE_PLATFORM_BYTES
+        && device.platform.len() <= MAX_DEVICE_PLATFORM_BYTES
 }
 
 fn valid_device_records(devices: &[DeviceRecord]) -> bool {
@@ -9897,9 +9897,9 @@ fn valid_device_records(devices: &[DeviceRecord]) -> bool {
 fn valid_device_pairing_request(request: &StoredDevicePairingRequest) -> bool {
     validate_public_key(&request.id).is_ok()
         && !request.device_name.trim().is_empty()
-        && request.device_name.trim().len() <= MAX_DEVICE_NAME_BYTES
+        && request.device_name.len() <= MAX_DEVICE_NAME_BYTES
         && !request.platform.trim().is_empty()
-        && request.platform.trim().len() <= MAX_DEVICE_PLATFORM_BYTES
+        && request.platform.len() <= MAX_DEVICE_PLATFORM_BYTES
         && request.requested_at <= request.expires_at
         && request.code_hash.len() == 64
         && request.code_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -9935,9 +9935,9 @@ fn valid_tunnel_record_shape(tunnel: &TunnelRecord) -> bool {
     validate_app_id(&tunnel.owner_app)
         && validate_resource_id(&tunnel.id)
         && !tunnel.display_name.trim().is_empty()
-        && tunnel.display_name.trim().len() <= MAX_DISPLAY_NAME_BYTES
+        && tunnel.display_name.len() <= MAX_DISPLAY_NAME_BYTES
         && !tunnel.host.trim().is_empty()
-        && tunnel.host.trim().len() <= MAX_TUNNEL_HOST_BYTES
+        && tunnel.host.len() <= MAX_TUNNEL_HOST_BYTES
         && tunnel.port != 0
         && tunnel.allowed.len() <= MAX_TUNNEL_ACL_TARGETS
         && tunnel.allowed.iter().all(valid_target_shape)
@@ -10264,7 +10264,7 @@ fn valid_group_record_shape(group: &GroupRecord) -> bool {
     if group.id.is_empty()
         || group.id.len() > 1024
         || group.name.trim().is_empty()
-        || group.name.trim().len() > MAX_DISPLAY_NAME_BYTES
+        || group.name.len() > MAX_DISPLAY_NAME_BYTES
         || group.members.is_empty()
         || group.members.len() > MAX_GROUP_MEMBERS
         || group.resources.len() > MAX_GROUP_RESOURCES
@@ -10331,7 +10331,7 @@ fn valid_resource_record_shape(resource: &ResourceRecord) -> bool {
     validate_app_id(&resource.key.app_id)
         && validate_resource_id(&resource.key.resource_id)
         && !resource.display_name.trim().is_empty()
-        && resource.display_name.trim().len() <= MAX_DISPLAY_NAME_BYTES
+        && resource.display_name.len() <= MAX_DISPLAY_NAME_BYTES
         && validate_public_key(&resource.public_key).is_ok()
         && resource_metadata_within_limits(&resource.metadata)
 }
@@ -10898,6 +10898,54 @@ mod tests {
         device.name = "Phone".into();
         device.id = "not-a-public-key".into();
         assert!(!valid_device_record_shape(&device));
+    }
+
+    #[test]
+    fn replicated_record_shapes_bound_untrimmed_text_fields() {
+        let padding = " ".repeat(MAX_DISPLAY_NAME_BYTES + 1);
+        let app = AppRecord {
+            id: "app".into(),
+            display_name: format!("{padding}App"),
+            protocols: Vec::new(),
+        };
+        assert!(!valid_app_record_shape(&app));
+
+        let resource = ResourceRecord {
+            key: ResourceKey {
+                app_id: "app".into(),
+                resource_id: "resource".into(),
+            },
+            display_name: format!("{padding}Resource"),
+            kind: ResourceKind::Hyperdrive,
+            public_key: hex::encode([8u8; 32]),
+            metadata: BTreeMap::new(),
+        };
+        assert!(!valid_resource_record_shape(&resource));
+
+        let mut device = DeviceRecord {
+            id: hex::encode([9u8; 32]),
+            name: format!("{}Phone", " ".repeat(MAX_DEVICE_NAME_BYTES + 1)),
+            platform: "android".into(),
+            added_at: 1,
+            last_seen_at: 1,
+            current: false,
+            revoked: false,
+        };
+        assert!(!valid_device_record_shape(&device));
+        device.name = "Phone".into();
+        device.platform = format!("{}android", " ".repeat(MAX_DEVICE_PLATFORM_BYTES + 1));
+        assert!(!valid_device_record_shape(&device));
+
+        let tunnel = TunnelRecord {
+            owner_app: "app".into(),
+            id: "tunnel".into(),
+            display_name: "Tunnel".into(),
+            transport: TunnelTransport::Tcp,
+            host: format!("{}localhost", " ".repeat(MAX_TUNNEL_HOST_BYTES + 1)),
+            port: 1,
+            allowed: Vec::new(),
+        };
+        assert!(!valid_tunnel_record_shape(&tunnel));
     }
 
     #[test]

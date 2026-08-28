@@ -19,7 +19,7 @@ struct ConnectionEntry {
 }
 
 struct OutgoingFrame {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     ack: oneshot::Sender<Result<(), String>>,
 }
 
@@ -185,6 +185,14 @@ impl Swarm {
     }
 
     pub async fn send(&self, peer: [u8; 32], bytes: Vec<u8>) -> Result<(), String> {
+        self.send_shared(peer, Arc::from(bytes)).await
+    }
+
+    pub(crate) async fn send_shared(
+        &self,
+        peer: [u8; 32],
+        bytes: Arc<[u8]>,
+    ) -> Result<(), String> {
         validate_frame_size(bytes.len())?;
         let sender = self
             .connections

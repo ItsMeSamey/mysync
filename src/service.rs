@@ -82,6 +82,7 @@ const MAX_KV_KEY_BYTES: usize = 4 * 1024;
 const MAX_PENDING_RESOURCE_MUTATIONS: usize = 8;
 const MAX_PENDING_RESOURCE_MUTATION_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PENDING_RESOURCE_MUTATIONS_PER_PEER: usize = 2;
+const MAX_CONCURRENT_PEER_SENDS: usize = 16;
 const RESOURCE_MUTATION_ASSEMBLY_TTL_MS: u64 = 60_000;
 const MAX_DEVICE_INVITE_LIFETIME_MS: u64 = 24 * 60 * 60 * 1_000;
 const DEVICE_LAST_SEEN_PERSIST_INTERVAL_MS: u64 = 60_000;
@@ -4764,16 +4765,25 @@ impl CenteralService {
             .collect::<Vec<_>>();
         resolved.sort_unstable();
         resolved.dedup();
-        let bytes = encode_peer_frame(&frame)?;
+        let bytes: Arc<[u8]> = Arc::from(encode_peer_frame(&frame)?);
         if resolved.is_empty() {
             return Err("no connected transport matched the requested target".into());
         }
         let mut sent = false;
         let mut last_error = None;
-        for peer in resolved {
-            match network.send(peer, bytes.clone()).await {
-                Ok(()) => sent = true,
-                Err(error) => last_error = Some(error),
+        for peers in resolved.chunks(MAX_CONCURRENT_PEER_SENDS) {
+            let mut sends = tokio::task::JoinSet::new();
+            for &peer in peers {
+                let network = network.clone();
+                let bytes = bytes.clone();
+                sends.spawn(async move { network.send_shared(peer, bytes).await });
+            }
+            while let Some(result) = sends.join_next().await {
+                match result {
+                    Ok(Ok(())) => sent = true,
+                    Ok(Err(error)) => last_error = Some(error),
+                    Err(error) => last_error = Some(format!("peer send task failed: {error}")),
+                }
             }
         }
         if sent {

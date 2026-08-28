@@ -683,6 +683,9 @@ impl CenteralService {
         if !valid_device_records(&state.devices) {
             return Err("persisted device registry is malformed or exceeds provider limits".into());
         }
+        if !valid_persisted_state_shape(&state) {
+            return Err("persisted service registry is malformed or exceeds provider limits".into());
+        }
         if !state.current_device_id.is_empty()
             && state
                 .devices
@@ -10600,6 +10603,81 @@ fn valid_account_state_shape(
         && tunnels.iter().all(valid_tunnel_record_shape)
 }
 
+fn valid_session_route_shape(route: &SessionRoute) -> bool {
+    validate_public_key(&route.account_public_key).is_ok()
+        && route
+            .device_id
+            .as_ref()
+            .is_none_or(|device_id| validate_public_key(device_id).is_ok())
+}
+
+fn valid_persisted_state_shape(state: &ServiceState) -> bool {
+    if !valid_account_state_shape(
+        &state.apps,
+        &state.resources,
+        &state.resource_owners,
+        &state.people,
+        &state.connection_requests,
+        &state.pending_connection_decisions,
+        &state.pending_disconnects,
+        &state.tunnels,
+    ) || !valid_account_revision_shape(
+        &state.account_state_revision,
+        &state.account_state_revisions,
+        &state.account_entity_revisions,
+    ) || state.groups.len() > MAX_ACCOUNT_GROUPS
+        || state.sessions.len() > MAX_DURABLE_SESSIONS
+        || state.session_routes.len() > MAX_DURABLE_SESSIONS
+        || state.device_invites.len() > MAX_ACTIVE_DEVICE_INVITES
+        || state.device_pairing_requests.len() > MAX_PENDING_DEVICE_PAIRING_REQUESTS
+        || state.pending_pairing_commits.len() > MAX_PENDING_DEVICE_PAIRING_REQUESTS
+        || !pending_resource_deletions_within_limit(&state.pending_resource_deletions, &[])
+    {
+        return false;
+    }
+
+    let mut group_ids = HashSet::with_capacity(state.groups.len());
+    if state
+        .groups
+        .iter()
+        .any(|group| !valid_group_record_shape(group) || !group_ids.insert(group.id.as_str()))
+    {
+        return false;
+    }
+
+    let mut session_ids = HashSet::with_capacity(state.sessions.len());
+    if state.sessions.iter().any(|session| {
+        !valid_session_record_shape(&session.owner_app, session)
+            || !session_ids.insert(session.id.as_str())
+    }) {
+        return false;
+    }
+    if state.session_routes.iter().any(|(session_id, routes)| {
+        session_id.is_empty()
+            || session_id.len() > MAX_SESSION_ID_BYTES
+            || routes.len() > MAX_SESSION_ROUTES
+            || routes.iter().any(|route| !valid_session_route_shape(route))
+    }) {
+        return false;
+    }
+
+    let mut deletion_keys = HashSet::with_capacity(state.pending_resource_deletions.len());
+    if state.pending_resource_deletions.iter().any(|key| {
+        !validate_app_id(&key.app_id)
+            || !validate_resource_id(&key.resource_id)
+            || !deletion_keys.insert(key)
+    }) {
+        return false;
+    }
+
+    state.device_pairing_requests.iter().all(valid_device_pairing_request)
+        && state.pending_pairing_commits.iter().all(|(device_id, code_hash)| {
+            validate_public_key(device_id).is_ok()
+                && code_hash.len() == 64
+                && code_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
 fn valid_group_record_shape(group: &GroupRecord) -> bool {
     if group.id.is_empty()
         || group.id.len() > 1024
@@ -13515,6 +13593,25 @@ mod tests {
         persist_state(temp.path(), &state, None).unwrap();
         let error = CenteralService::open(temp.path().to_path_buf()).unwrap_err();
         assert!(error.contains("current device is revoked"));
+    }
+
+    #[test]
+    fn startup_rejects_over_limit_persisted_account_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let apps = (0..=MAX_ACCOUNT_APPS)
+            .map(|index| AppRecord {
+                id: format!("app.{index}"),
+                display_name: "App".into(),
+                protocols: Vec::new(),
+            })
+            .collect();
+        let state = ServiceState {
+            apps,
+            ..ServiceState::default()
+        };
+        persist_state(temp.path(), &state, None).unwrap();
+        let error = CenteralService::open(temp.path().to_path_buf()).unwrap_err();
+        assert!(error.contains("service registry is malformed"));
     }
 
     #[test]

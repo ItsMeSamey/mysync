@@ -11,6 +11,7 @@ const NON_ROOT_HEADER_SIZE: usize = 33;
 const ROOT_PAYLOAD_MAX: usize = MAX_PAYLOAD - ROOT_HEADER_SIZE;
 const NON_ROOT_PAYLOAD_MAX: usize = MAX_PAYLOAD - NON_ROOT_HEADER_SIZE;
 const VERSION: u8 = 0x01;
+const MAX_INPUT_BYTES: usize = ROOT_PAYLOAD_MAX + (MAX_CHUNKS - 1) * NON_ROOT_PAYLOAD_MAX;
 
 fn derive_chunk_keypair(root_seed: &[u8; 32], chunk_index: u16) -> KeyPair {
     let mut input = Vec::with_capacity(34);
@@ -55,19 +56,46 @@ pub async fn run_put(args: &PutArgs, cfg: &ResolvedConfig) -> i32 {
     let data = if args.file == "-" {
         use std::io::Read;
         let mut buf = Vec::new();
-        if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+        if let Err(e) = std::io::stdin()
+            .take(MAX_INPUT_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+        {
             eprintln!("error: failed to read stdin: {e}");
+            return 1;
+        }
+        if buf.len() > MAX_INPUT_BYTES {
+            eprintln!("error: input exceeds protocol maximum of {MAX_INPUT_BYTES} bytes");
             return 1;
         }
         buf
     } else {
-        match std::fs::read(&args.file) {
-            Ok(d) => d,
+        let file = match std::fs::File::open(&args.file) {
+            Ok(file) => file,
             Err(e) => {
                 eprintln!("error: failed to read file: {e}");
                 return 1;
             }
+        };
+        if file.metadata().map(|m| m.len()).unwrap_or(MAX_INPUT_BYTES as u64 + 1)
+            > MAX_INPUT_BYTES as u64
+        {
+            eprintln!("error: input exceeds protocol maximum of {MAX_INPUT_BYTES} bytes");
+            return 1;
         }
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Err(e) = file
+            .take(MAX_INPUT_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+        {
+            eprintln!("error: failed to read file: {e}");
+            return 1;
+        }
+        if buf.len() > MAX_INPUT_BYTES {
+            eprintln!("error: input exceeds protocol maximum of {MAX_INPUT_BYTES} bytes");
+            return 1;
+        }
+        buf
     };
 
     let total_chunks = compute_chunk_count(data.len());
@@ -488,6 +516,12 @@ pub async fn get_from_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_input_bytes_matches_protocol_chunk_limit() {
+        assert_eq!(compute_chunk_count(MAX_INPUT_BYTES), MAX_CHUNKS);
+        assert_eq!(compute_chunk_count(MAX_INPUT_BYTES + 1), MAX_CHUNKS + 1);
+    }
 
     #[test]
     fn compute_chunk_count_single() {

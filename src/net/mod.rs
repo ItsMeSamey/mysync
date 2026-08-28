@@ -394,12 +394,25 @@ fn spawn_connection(
                 result = connection.peer.stream.read() => {
                     match result {
                         Ok(Some(bytes)) => {
-                            if !connection_generation_is_current(&connections, &peer, generation)
-                                || validate_frame_size(bytes.len()).is_err()
-                            {
+                            if validate_frame_size(bytes.len()).is_err() {
                                 break;
                             }
-                            if incoming.send(NetworkEvent::Frame { peer, bytes }).await.is_err() {
+                            let permit = match incoming.reserve().await {
+                                Ok(permit) => permit,
+                                Err(_) => break,
+                            };
+                            let current = connections.lock().is_ok_and(|registry| {
+                                if registry
+                                    .get(&peer)
+                                    .is_some_and(|entry| entry.generation == generation)
+                                {
+                                    permit.send(NetworkEvent::Frame { peer, bytes });
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if !current {
                                 break;
                             }
                         }
@@ -408,18 +421,16 @@ fn spawn_connection(
                 }
             }
         }
-        let removed_current = if let Ok(mut registry) = connections.lock()
+        let Ok(disconnected_permit) = incoming.reserve().await else {
+            return;
+        };
+        if let Ok(mut registry) = connections.lock()
             && registry
                 .get(&peer)
                 .is_some_and(|entry| entry.generation == generation)
         {
             registry.remove(&peer);
-            true
-        } else {
-            false
-        };
-        if removed_current {
-            let _ = incoming.send(NetworkEvent::Disconnected { peer }).await;
+            disconnected_permit.send(NetworkEvent::Disconnected { peer });
         }
     });
 }

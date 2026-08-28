@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, watch};
 
 use crate::backend::{BackendWorker, FileOperation, FileResult};
 
@@ -31,10 +31,13 @@ const MAX_EVENTS_PER_APP: usize = 1_000;
 const MAX_EVENT_BYTES_PER_APP: usize = 32 * 1024 * 1024;
 const MAX_EVENT_POLL: u32 = 1_000;
 const MAX_EVENT_RESPONSE_BYTES: usize = 15 * 1024 * 1024;
+const MAX_LIST_RESPONSE_BYTES: usize = 15 * 1024 * 1024;
 const MAX_DATAGRAM: usize = 65_507;
 const MAX_RELIABLE_PAYLOAD_CHUNK: usize = 3 * 1024 * 1024;
+const MAX_TUNNEL_STREAM_CHUNK: usize = 64 * 1024;
 const MAX_RELIABLE_RELAY_QUEUE: usize = 8;
 const MAX_DATAGRAM_RELAY_QUEUE: usize = 64;
+const MAX_ACTIVE_TUNNEL_RELAYS: usize = 1_024;
 const MAX_CONNECTION_MESSAGE_BYTES: usize = 4 * 1024;
 const MAX_CONTROL_TOKEN_BYTES: usize = 256;
 const MAX_NOTIFICATION_TITLE_BYTES: usize = 512;
@@ -233,6 +236,72 @@ enum PeerFrame {
         payload: Vec<u8>,
         datagram: bool,
     },
+}
+
+#[derive(Serialize)]
+struct AccountStateFrameRef<'a> {
+    frame: &'static str,
+    revision: &'a str,
+    revisions: &'a AccountStateRevisions,
+    entities: &'a AccountEntityRevisions,
+    connection_policy: &'a ConnectionPolicy,
+    apps: &'a [AppRecord],
+    resources: &'a [ResourceRecord],
+    resource_owners: &'a BTreeMap<String, String>,
+    people: &'a [AccountRecord],
+    connection_requests: &'a [ConnectionRequestRecord],
+    pending_connection_decisions: &'a BTreeMap<String, bool>,
+    pending_disconnects: &'a BTreeMap<String, String>,
+    tunnels: &'a [TunnelRecord],
+}
+
+impl<'a> AccountStateFrameRef<'a> {
+    fn from_state(state: &'a ServiceState) -> Self {
+        Self {
+            frame: "account_state_sync",
+            revision: &state.account_state_revision,
+            revisions: &state.account_state_revisions,
+            entities: &state.account_entity_revisions,
+            connection_policy: &state.connection_policy,
+            apps: &state.apps,
+            resources: &state.resources,
+            resource_owners: &state.resource_owners,
+            people: &state.people,
+            connection_requests: &state.connection_requests,
+            pending_connection_decisions: &state.pending_connection_decisions,
+            pending_disconnects: &state.pending_disconnects,
+            tunnels: &state.tunnels,
+        }
+    }
+}
+
+struct SizeLimitedWriter {
+    bytes: usize,
+    limit: usize,
+}
+
+impl Write for SizeLimitedWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let projected = self
+            .bytes
+            .checked_add(buffer.len())
+            .ok_or_else(|| std::io::Error::other("serialized size overflow"))?;
+        if projected > self.limit {
+            return Err(std::io::Error::other("serialized size limit exceeded"));
+        }
+        self.bytes = projected;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_size_with_limit(value: &impl Serialize, limit: usize) -> Result<usize, String> {
+    let mut writer = SizeLimitedWriter { bytes: 0, limit };
+    serde_json::to_writer(&mut writer, value).map_err(|error| error.to_string())?;
+    Ok(writer.bytes)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -656,6 +725,7 @@ pub struct CenteralService {
     tunnel_inputs: Arc<Mutex<HashMap<String, TunnelInput>>>,
     tunnel_status: Arc<Mutex<HashMap<String, watch::Sender<SessionStatus>>>>,
     local_forwards: Arc<Mutex<HashMap<String, LocalForwardTask>>>,
+    active_tunnel_relays: Arc<Semaphore>,
     peer_accounts: Arc<std::sync::RwLock<HashMap<[u8; 32], String>>>,
     pending_resource_mutations: Arc<Mutex<HashMap<([u8; 32], String), PendingResourceMutation>>>,
     resource_mutations_in_flight: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
@@ -856,6 +926,7 @@ impl CenteralService {
             tunnel_inputs: Arc::new(Mutex::new(HashMap::new())),
             tunnel_status: Arc::new(Mutex::new(HashMap::new())),
             local_forwards: Arc::new(Mutex::new(HashMap::new())),
+            active_tunnel_relays: Arc::new(Semaphore::new(MAX_ACTIVE_TUNNEL_RELAYS)),
             peer_accounts: Arc::new(std::sync::RwLock::new(HashMap::new())),
             pending_resource_mutations: Arc::new(Mutex::new(HashMap::new())),
             resource_mutations_in_flight: Arc::new(std::sync::Mutex::new(HashSet::new())),
@@ -1279,7 +1350,7 @@ impl CenteralService {
                 <= if *datagram {
                     MAX_DATAGRAM
                 } else {
-                    MAX_RELIABLE_PAYLOAD_CHUNK
+                    MAX_TUNNEL_STREAM_CHUNK
                 }
             && self
                 .open_session_accepts_peer_for_app(session_id, peer, app_id)
@@ -1519,7 +1590,7 @@ impl CenteralService {
                 let max_payload = if datagram {
                     MAX_DATAGRAM
                 } else {
-                    MAX_RELIABLE_PAYLOAD_CHUNK
+                    MAX_TUNNEL_STREAM_CHUNK
                 };
                 if payload.len() > max_payload {
                     return;
@@ -1740,6 +1811,10 @@ impl CenteralService {
         if !validate_resource_id(&tunnel_id) {
             return rejected("tunnel", "invalid remote tunnel id");
         }
+        let relay_permit = match self.active_tunnel_relays.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return rejected("tunnel_limit", "active tunnel relay limit reached"),
+        };
         let listener = match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await
         {
             Ok(listener) => listener,
@@ -1857,6 +1932,7 @@ impl CenteralService {
         let task_app_id = app_id.to_string();
         let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
+            let _relay_permit = relay_permit;
             if start_rx.await.is_err() {
                 return;
             }
@@ -2110,6 +2186,22 @@ impl CenteralService {
                 .await;
             return;
         }
+        let relay_permit = match self.active_tunnel_relays.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let _ = self
+                    .send_transport_frame(
+                        vec![peer],
+                        PeerFrame::SessionState {
+                            app_id: session.owner_app.clone(),
+                            session_id: session.id.clone(),
+                            status: SessionStatus::Rejected,
+                        },
+                    )
+                    .await;
+                return;
+            }
+        };
 
         let route = SessionRoute {
             account_public_key: peer_account,
@@ -2154,6 +2246,7 @@ impl CenteralService {
                 let session_id = session.id.clone();
                 let app_id = session.owner_app.clone();
                 tokio::spawn(async move {
+                    let _relay_permit = relay_permit;
                     let mut socket = socket;
                     let mut buffer = vec![0; 64 * 1024];
                     let result = async {
@@ -2223,6 +2316,7 @@ impl CenteralService {
                 let session_id = session.id.clone();
                 let app_id = session.owner_app.clone();
                 tokio::spawn(async move {
+                    let _relay_permit = relay_permit;
                     let mut buffer = vec![0; MAX_DATAGRAM];
                     let result = async {
                         loop {
@@ -7107,7 +7201,7 @@ impl CenteralService {
         let chunk_size = if datagram {
             payload.len().max(1)
         } else {
-            MAX_RELIABLE_PAYLOAD_CHUNK
+            MAX_TUNNEL_STREAM_CHUNK
         };
         let ranges = if payload.is_empty() {
             vec![(0, 0)]
@@ -7363,14 +7457,16 @@ impl Handler for CenteralService {
             }
             Request::ListResources => {
                 let state = self.state.lock().await;
-                Response::Resources(
+                match bounded_list_response(
                     state
                         .resources
                         .iter()
-                        .filter(|resource| resource.key.app_id == app_id)
-                        .cloned()
-                        .collect(),
-                )
+                        .filter(|resource| resource.key.app_id == app_id),
+                    "resource list",
+                ) {
+                    Ok(resources) => Response::Resources(resources),
+                    Err(response) => response,
+                }
             }
 
             Request::GetConnectionPolicy => {
@@ -7393,9 +7489,22 @@ impl Handler for CenteralService {
                 self.broadcast_current_account_state().await;
                 Response::Applied
             }
-            Request::ListPeople => Response::People(self.state.lock().await.people.clone()),
+            Request::ListPeople => {
+                let state = self.state.lock().await;
+                match bounded_list_response(state.people.iter(), "people list") {
+                    Ok(people) => Response::People(people),
+                    Err(response) => response,
+                }
+            }
             Request::ListConnectionRequests => {
-                Response::ConnectionRequests(self.state.lock().await.connection_requests.clone())
+                let state = self.state.lock().await;
+                match bounded_list_response(
+                    state.connection_requests.iter(),
+                    "connection request list",
+                ) {
+                    Ok(requests) => Response::ConnectionRequests(requests),
+                    Err(response) => response,
+                }
             }
             Request::Connect {
                 public_key,
@@ -7653,7 +7762,13 @@ impl Handler for CenteralService {
                 Response::Applied
             }
 
-            Request::ListDevices => Response::Devices(self.state.lock().await.devices.clone()),
+            Request::ListDevices => {
+                let state = self.state.lock().await;
+                match bounded_list_response(state.devices.iter(), "device list") {
+                    Ok(devices) => Response::Devices(devices),
+                    Err(response) => response,
+                }
+            }
             Request::CreateDeviceInvite { expires_in_ms } => {
                 if expires_in_ms == 0 {
                     return rejected("invite_expiry", "invite lifetime must be greater than zero");
@@ -7920,7 +8035,13 @@ impl Handler for CenteralService {
                 Response::Applied
             }
 
-            Request::ListGroups => Response::Groups(self.state.lock().await.groups.clone()),
+            Request::ListGroups => {
+                let state = self.state.lock().await;
+                match bounded_list_response(state.groups.iter(), "group list") {
+                    Ok(groups) => Response::Groups(groups),
+                    Err(response) => response,
+                }
+            }
             Request::CreateGroup { name } => self.create_group(app_id, name).await,
             Request::DeleteGroup { group_id } => {
                 let mut state = self.state.lock().await;
@@ -8550,16 +8671,19 @@ impl Handler for CenteralService {
                 self.broadcast_current_account_state().await;
                 Response::Tunnel(tunnel)
             }
-            Request::ListTunnels => Response::Tunnels(
-                self.state
-                    .lock()
-                    .await
-                    .tunnels
-                    .iter()
-                    .filter(|tunnel| tunnel.owner_app == app_id)
-                    .cloned()
-                    .collect(),
-            ),
+            Request::ListTunnels => {
+                let state = self.state.lock().await;
+                match bounded_list_response(
+                    state
+                        .tunnels
+                        .iter()
+                        .filter(|tunnel| tunnel.owner_app == app_id),
+                    "tunnel list",
+                ) {
+                    Ok(tunnels) => Response::Tunnels(tunnels),
+                    Err(response) => response,
+                }
+            }
             Request::SetTunnelAccess {
                 tunnel_id,
                 target,
@@ -9837,6 +9961,37 @@ fn events_after(
     events
 }
 
+fn bounded_list_response<'a, T>(
+    items: impl Iterator<Item = &'a T>,
+    label: &str,
+) -> Result<Vec<T>, Response>
+where
+    T: Clone + Serialize + 'a,
+{
+    let mut result = Vec::new();
+    let mut encoded_bytes = 2usize; // JSON array brackets.
+    for item in items {
+        let separator = usize::from(!result.is_empty());
+        let remaining = MAX_LIST_RESPONSE_BYTES
+            .checked_sub(encoded_bytes.saturating_add(separator))
+            .ok_or_else(|| {
+                rejected(
+                    "response_limit",
+                    &format!("{label} response exceeds IPC list budget"),
+                )
+            })?;
+        let item_bytes = serialized_size_with_limit(item, remaining).map_err(|_| {
+            rejected(
+                "response_limit",
+                &format!("{label} response exceeds IPC list budget"),
+            )
+        })?;
+        encoded_bytes += separator + item_bytes;
+        result.push(item.clone());
+    }
+    Ok(result)
+}
+
 fn person_capacity_available(people: &[AccountRecord], public_key: &str) -> bool {
     people.iter().any(|person| person.public_key == public_key)
         || people.len() < MAX_ACCOUNT_PEOPLE
@@ -10521,9 +10676,12 @@ fn prepare_account_state_revision(state: &mut ServiceState) -> Result<bool, Stri
 }
 
 fn ensure_account_state_frame_encodable(state: &ServiceState) -> Result<(), String> {
-    encode_peer_frame(&CenteralService::account_state_frame(state))
-        .map(|_| ())
-        .map_err(|_| "account replication state exceeds the 16 MiB peer-frame limit".to_string())
+    serialized_size_with_limit(
+        &AccountStateFrameRef::from_state(state),
+        centeral_core::protocol::MAX_FRAME_SIZE,
+    )
+    .map(|_| ())
+    .map_err(|_| "account replication state exceeds the 16 MiB peer-frame limit".to_string())
 }
 
 fn next_group_revision(state: &mut ServiceState, group_id: &str) -> Result<String, String> {
@@ -11746,6 +11904,21 @@ mod tests {
     }
 
     #[test]
+    fn list_response_budget_rejects_before_cloning_unbounded_state() {
+        let small = vec!["ok".to_string(), "still-ok".to_string()];
+        assert_eq!(
+            bounded_list_response(small.iter(), "test list").unwrap(),
+            small
+        );
+
+        let oversized = vec!["x".repeat(MAX_LIST_RESPONSE_BYTES)];
+        assert!(matches!(
+            bounded_list_response(oversized.iter(), "test list"),
+            Err(Response::Error { code, .. }) if code == "response_limit"
+        ));
+    }
+
+    #[test]
     fn resource_owner_changes_advance_resource_fingerprint() {
         let mut state = ServiceState::default();
         let before = resource_state_fingerprint(&state);
@@ -11801,6 +11974,23 @@ mod tests {
         assert!(projected.event_bytes.is_empty());
         assert_eq!(projected.next_mutation_sequence, 17);
         assert_eq!(projected.current_device_id, state.current_device_id);
+    }
+
+    #[test]
+    fn borrowed_account_state_size_matches_real_peer_frame() {
+        let mut state = ServiceState::default();
+        state.account_state_revision = "01".repeat(48);
+        state.apps.push(AppRecord {
+            id: "app".into(),
+            display_name: "App".into(),
+            protocols: vec!["test".into()],
+        });
+        let encoded = encode_peer_frame(&CenteralService::account_state_frame(&state)).unwrap();
+        assert_eq!(
+            serialized_size_with_limit(&AccountStateFrameRef::from_state(&state), usize::MAX)
+                .unwrap(),
+            encoded.len()
+        );
     }
 
     #[test]
@@ -13051,6 +13241,88 @@ mod tests {
             SessionStatus::Closed
         );
         assert_eq!(state.group_tombstones.get("gone"), Some(&"1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn reliable_tunnel_payloads_are_capped_to_socket_chunk_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [7_u8; 32];
+        let peer_id = hex::encode(peer);
+        let local_account = service.state.lock().await.local_public_key.clone();
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(peer, local_account.clone());
+        {
+            let mut state = service.state.lock().await;
+            state.devices.push(DeviceRecord {
+                id: peer_id.clone(),
+                name: "Peer".into(),
+                platform: "test".into(),
+                added_at: 1,
+                last_seen_at: 1,
+                current: false,
+                revoked: false,
+            });
+            state.sessions.push(SessionRecord {
+                id: "open-tunnel".into(),
+                owner_app: "app".into(),
+                target: Target::Device {
+                    device_id: peer_id.clone(),
+                },
+                protocol: "centeral.tunnel.tcp".into(),
+                transport: SessionTransport::ReliableStream,
+                status: SessionStatus::Open,
+                metadata: BTreeMap::new(),
+                created_at: 1,
+            });
+            state.session_routes.insert(
+                "open-tunnel".into(),
+                vec![SessionRoute {
+                    account_public_key: local_account,
+                    device_id: Some(peer_id),
+                    initiated_by_local: true,
+                    status: SessionStatus::Open,
+                }],
+            );
+        }
+
+        let (input_tx, mut input_rx) = tokio::sync::mpsc::channel(2);
+        service.tunnel_inputs.lock().await.insert(
+            "open-tunnel".into(),
+            TunnelInput {
+                datagram: false,
+                sender: input_tx,
+            },
+        );
+
+        service
+            .handle_peer_frame(
+                peer,
+                PeerFrame::SessionPayload {
+                    app_id: "app".into(),
+                    session_id: "open-tunnel".into(),
+                    payload: vec![0; MAX_TUNNEL_STREAM_CHUNK + 1],
+                    datagram: false,
+                },
+            )
+            .await;
+        assert!(input_rx.try_recv().is_err());
+
+        service
+            .handle_peer_frame(
+                peer,
+                PeerFrame::SessionPayload {
+                    app_id: "app".into(),
+                    session_id: "open-tunnel".into(),
+                    payload: vec![1; MAX_TUNNEL_STREAM_CHUNK],
+                    datagram: false,
+                },
+            )
+            .await;
+        assert_eq!(input_rx.recv().await.unwrap().len(), MAX_TUNNEL_STREAM_CHUNK);
     }
 
     #[tokio::test]

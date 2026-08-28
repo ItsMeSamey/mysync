@@ -356,10 +356,15 @@ async fn read_blocks(
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("core block {index} is missing below advertised length {core_len}"))?;
-        if !blocks.is_empty() && bytes.saturating_add(block.len()) > BACKEND_BLOCK_RESPONSE_BYTES {
+        if block.len() > BACKEND_BLOCK_RESPONSE_BYTES {
+            return Err(format!(
+                "core block {index} exceeds backend response budget of {BACKEND_BLOCK_RESPONSE_BYTES} bytes"
+            ));
+        }
+        if bytes.saturating_add(block.len()) > BACKEND_BLOCK_RESPONSE_BYTES {
             break;
         }
-        bytes = bytes.saturating_add(block.len());
+        bytes += block.len();
         blocks.push(block);
     }
     Ok(blocks)

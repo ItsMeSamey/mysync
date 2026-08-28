@@ -45,21 +45,23 @@ pub use status::{DhtActivityGuard, RecvFetchGuard, StatusState};
 ///
 /// In line mode the round-trip is byte-equivalent to the historical
 /// `eprintln!` because `LineUi::render_system` is itself an `eprintln!`.
+const NOTICE_QUEUE_CAPACITY: usize = 256;
+
 #[derive(Clone)]
 pub struct NoticeSink {
-    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    tx: tokio::sync::mpsc::Sender<String>,
 }
 
 impl NoticeSink {
-    pub fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<String>) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    pub fn new() -> (Self, tokio::sync::mpsc::Receiver<String>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(NOTICE_QUEUE_CAPACITY);
         (Self { tx }, rx)
     }
 
     /// Send a notice. Silently drops if the receiver has been closed — there
     /// is no value in panicking from a background task on a UI teardown race.
     pub fn send(&self, line: impl Into<String>) {
-        let _ = self.tx.send(line.into());
+        let _ = self.tx.try_send(line.into());
     }
 
     /// Equivalent to `send(format!(...))` but spelled to match the `eprintln!`
@@ -75,7 +77,7 @@ mod notice_global {
     //!
     //! Set once at session start by `join::run` (via [`super::install_global_notice_sink`]) and
     //! never replaced. Concurrent calls from spawned tasks are safe — the
-    //! underlying `UnboundedSender` is `Clone + Send + Sync`.
+    //! underlying bounded sender is `Clone + Send + Sync`.
 
     use std::sync::OnceLock;
 

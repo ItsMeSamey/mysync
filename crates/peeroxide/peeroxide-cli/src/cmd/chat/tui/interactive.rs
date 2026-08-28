@@ -92,7 +92,7 @@ pub struct InteractiveUi {
     status: Arc<StatusState>,
     ignore: IgnoreSet,
     ops_tx: mpsc::UnboundedSender<UiOp>,
-    input_rx: Mutex<mpsc::UnboundedReceiver<UiInput>>,
+    input_rx: Mutex<mpsc::Receiver<UiInput>>,
     renderer_handle: Option<JoinHandle<()>>,
     keyboard_handle: Option<JoinHandle<()>>,
     /// Shared editor state — written by the keyboard task, read (and only
@@ -118,7 +118,7 @@ impl InteractiveUi {
         let ignore: IgnoreSet = Arc::new(RwLock::new(HashSet::new()));
 
         let (ops_tx, ops_rx) = mpsc::unbounded_channel::<UiOp>();
-        let (input_tx, input_rx) = mpsc::unbounded_channel::<UiInput>();
+        let (input_tx, input_rx) = mpsc::channel::<UiInput>(64);
 
         let editor_view = Arc::new(RwLock::new(EditorSnapshot {
             lines: vec![String::new()],
@@ -808,7 +808,7 @@ fn classify_ctrl_c(
 }
 
 async fn keyboard_loop(
-    input_tx: mpsc::UnboundedSender<UiInput>,
+    input_tx: mpsc::Sender<UiInput>,
     ops_tx: mpsc::UnboundedSender<UiOp>,
     editor_view: Arc<RwLock<EditorSnapshot>>,
 ) {
@@ -849,7 +849,7 @@ async fn keyboard_loop(
                             Some(cmd) => UiInput::Command(cmd),
                             None => UiInput::Message(trimmed),
                         };
-                        if input_tx.send(ev).is_err() {
+                        if input_tx.send(ev).await.is_err() {
                             return;
                         }
                     }
@@ -869,7 +869,7 @@ async fn keyboard_loop(
                                 let _ = ops_tx.send(UiOp::InputRedraw);
                             }
                             CtrlCAction::ForceQuit => {
-                                let _ = input_tx.send(UiInput::Interrupt);
+                                let _ = input_tx.send(UiInput::Interrupt).await;
                                 return;
                             }
                             CtrlCAction::ArmAndPrompt => {
@@ -887,7 +887,7 @@ async fn keyboard_loop(
                         if ctrl_c_armed_at.take().is_some() {
                             let _ = ops_tx.send(UiOp::ClearTransientOverlay);
                         }
-                        let _ = input_tx.send(UiInput::Eof);
+                        let _ = input_tx.send(UiInput::Eof).await;
                         // Don't return — user may continue if --stay-after-eof.
                     }
                     EditOutcome::Redraw => {

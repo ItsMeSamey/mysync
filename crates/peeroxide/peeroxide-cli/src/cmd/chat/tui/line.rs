@@ -15,7 +15,7 @@ use crate::cmd::chat::tui::{ChatUi, IgnoreSet, StatusState, UiInput, commands};
 pub struct LineUi {
     status: Arc<StatusState>,
     ignore: IgnoreSet,
-    input_rx: Mutex<mpsc::UnboundedReceiver<UiInput>>,
+    input_rx: Mutex<mpsc::Receiver<UiInput>>,
     _stdin_task: tokio::task::JoinHandle<()>,
 }
 
@@ -23,7 +23,7 @@ impl LineUi {
     pub fn new(opts: super::UiOptions) -> Self {
         let status = StatusState::new(opts.channel_name);
         let ignore: IgnoreSet = Arc::new(RwLock::new(HashSet::new()));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(64);
         let stdin_task = tokio::spawn(stdin_task(tx));
         Self {
             status,
@@ -70,7 +70,7 @@ impl ChatUi for LineUi {
 
 /// Read stdin line-by-line, classify each line, forward `UiInput` into the
 /// channel. On EOF, emit `UiInput::Eof` and exit.
-async fn stdin_task(tx: mpsc::UnboundedSender<UiInput>) {
+async fn stdin_task(tx: mpsc::Sender<UiInput>) {
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
     loop {
@@ -84,17 +84,17 @@ async fn stdin_task(tx: mpsc::UnboundedSender<UiInput>) {
                     Some(cmd) => UiInput::Command(cmd),
                     None => UiInput::Message(trimmed.to_string()),
                 };
-                if tx.send(event).is_err() {
+                if tx.send(event).await.is_err() {
                     return;
                 }
             }
             Ok(None) => {
-                let _ = tx.send(UiInput::Eof);
+                let _ = tx.send(UiInput::Eof).await;
                 return;
             }
             Err(e) => {
                 eprintln!("error reading stdin: {e}");
-                let _ = tx.send(UiInput::Eof);
+                let _ = tx.send(UiInput::Eof).await;
                 return;
             }
         }

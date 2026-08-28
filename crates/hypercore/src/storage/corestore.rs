@@ -5468,6 +5468,9 @@ fn encode_sessions(sessions: &[SessionRecord]) -> Vec<u8> {
 fn decode_sessions(raw: &[u8]) -> Result<Vec<SessionRecord>, HypercoreError> {
     let mut r = CompactReader::new(raw);
     let count = usize::try_from(r.uint()?).map_err(|_| corrupt_value("session count"))?;
+    if count > raw.len() {
+        return Err(corrupt_value("session count exceeds encoded value"));
+    }
     let mut sessions = Vec::with_capacity(count);
     for _ in 0..count {
         let name = r.buffer()?;
@@ -5839,6 +5842,17 @@ mod tests {
         assert!(matches!(
             error,
             HypercoreError::CorruptStorage { store: Store::Header, .. }
+        ));
+    }
+
+    #[test]
+    fn oversized_session_count_is_rejected_before_allocation() {
+        let mut writer = CompactWriter::default();
+        writer.uint(u64::MAX);
+        let error = decode_sessions(&writer.finish()).unwrap_err();
+        assert!(matches!(
+            error,
+            HypercoreError::CorruptStorage { store: Store::Oplog, .. }
         ));
     }
 

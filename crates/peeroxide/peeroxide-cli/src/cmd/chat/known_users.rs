@@ -256,7 +256,11 @@ impl SharedKnownUsers {
             .open(&lock_path)?;
         lock_file.lock_exclusive()?;
 
-        let tmp_path = parent.join(".known_users.tmp");
+        let tmp_path = parent.join(format!(
+            ".known_users.tmp-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
         let mut content = String::new();
         for entry in &self.entries {
             content.push_str(&hex::encode(entry.pubkey));
@@ -264,11 +268,23 @@ impl SharedKnownUsers {
             content.push_str(&entry.screen_name);
             content.push('\n');
         }
-        fs::write(&tmp_path, content.as_bytes())?;
-        fs::rename(&tmp_path, &self.path)?;
+        let write_result = (|| -> io::Result<()> {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &self.path)
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
 
         drop(lock_file);
-        Ok(())
+        write_result
     }
 
     #[cfg(test)]

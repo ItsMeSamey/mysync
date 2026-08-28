@@ -2,7 +2,7 @@
 
 use centeral_core::AccountStore;
 use peeroxide::KeyPair;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 fn account_path() -> PathBuf {
@@ -62,6 +62,8 @@ pub fn logout() -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+
+const MAX_DEVICE_SEED_FILE_BYTES: u64 = 256;
 
 fn device_seed_path(base: &Path) -> PathBuf {
     base.join("device-seed")
@@ -135,8 +137,23 @@ pub fn ensure_device_identity(base: &Path) -> Result<(), String> {
 
 pub fn load_device_identity(base: &Path) -> Result<KeyPair, String> {
     let path = device_seed_path(base);
-    let value = std::fs::read_to_string(&path)
+    let mut file = std::fs::File::open(&path)
         .map_err(|error| format!("failed to read device identity {}: {error}", path.display()))?;
+    if file
+        .metadata()
+        .map_err(|error| format!("failed to inspect device identity {}: {error}", path.display()))?
+        .len()
+        > MAX_DEVICE_SEED_FILE_BYTES
+    {
+        return Err(format!("invalid device identity {}: file is too large", path.display()));
+    }
+    let mut value = String::new();
+    file.take(MAX_DEVICE_SEED_FILE_BYTES + 1)
+        .read_to_string(&mut value)
+        .map_err(|error| format!("failed to read device identity {}: {error}", path.display()))?;
+    if value.len() as u64 > MAX_DEVICE_SEED_FILE_BYTES {
+        return Err(format!("invalid device identity {}: file is too large", path.display()));
+    }
     let bytes = hex::decode(value.trim())
         .map_err(|error| format!("invalid device identity {}: {error}", path.display()))?;
     let seed: [u8; 32] = bytes.try_into().map_err(|_| {

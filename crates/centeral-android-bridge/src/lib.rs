@@ -5,8 +5,11 @@ use centeral_sdk::protocol::{Request, Response};
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+
+const MAX_SECRET_SEED_FILE_BYTES: u64 = 256;
 
 struct MobileRuntime {
     files_dir: PathBuf,
@@ -41,13 +44,10 @@ impl MobileRuntime {
 
     fn ensure_device_transport_identity(&self) -> Result<(), String> {
         let path = self.device_seed_path();
-        match std::fs::read_to_string(&path) {
-            Ok(value) => {
-                decode_seed(&value, "device transport seed")?;
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
+        match read_secret_seed(&path, "device transport seed") {
+            Ok(_) => return Ok(()),
+            Err(_) if !path.exists() => {},
+            Err(error) => return Err(error),
         }
 
         let seed: [u8; 32] = rand::random();
@@ -55,10 +55,8 @@ impl MobileRuntime {
     }
 
     fn transport_keypair(&self) -> Result<peeroxide::KeyPair, String> {
-        let value = std::fs::read_to_string(self.device_seed_path())
-            .map_err(|error| format!("failed to read device transport identity: {error}"))?;
-        Ok(peeroxide::KeyPair::from_seed(decode_seed(
-            &value,
+        Ok(peeroxide::KeyPair::from_seed(read_secret_seed(
+            &self.device_seed_path(),
             "device transport seed",
         )?))
     }
@@ -127,6 +125,27 @@ impl MobileRuntime {
         );
         serde_json::to_string(&snapshot).map_err(|error| error.to_string())
     }
+}
+
+fn read_secret_seed(path: &Path, label: &str) -> Result<[u8; 32], String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("failed to read {label}: {error}"))?;
+    if file
+        .metadata()
+        .map_err(|error| format!("failed to inspect {label}: {error}"))?
+        .len()
+        > MAX_SECRET_SEED_FILE_BYTES
+    {
+        return Err(format!("{label} file is too large"));
+    }
+    let mut value = String::new();
+    file.take(MAX_SECRET_SEED_FILE_BYTES + 1)
+        .read_to_string(&mut value)
+        .map_err(|error| format!("failed to read {label}: {error}"))?;
+    if value.len() as u64 > MAX_SECRET_SEED_FILE_BYTES {
+        return Err(format!("{label} file is too large"));
+    }
+    decode_seed(&value, label)
 }
 
 fn decode_seed(value: &str, label: &str) -> Result<[u8; 32], String> {
@@ -500,6 +519,17 @@ mod tests {
         assert_eq!(
             account_path(Path::new("/data/user/0/app/files")),
             Path::new("/data/user/0/app/files/account.json")
+        );
+    }
+
+    #[test]
+    fn oversized_device_seed_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("device-seed");
+        std::fs::write(&path, vec![b'0'; MAX_SECRET_SEED_FILE_BYTES as usize + 1]).unwrap();
+        assert_eq!(
+            read_secret_seed(&path, "device transport seed").unwrap_err(),
+            "device transport seed file is too large"
         );
     }
 }

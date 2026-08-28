@@ -9,10 +9,12 @@ use crate::protocol::{
 use crate::{Endpoint, Error, Result, default_endpoint_path};
 use std::collections::BTreeMap;
 use std::path::Path;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const WAIT_EVENTS_TIMEOUT_SLACK: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_ENDPOINT_FILE_BYTES: u64 = 4 * 1024;
 
 /// IPC client used by any local P2P application.
 ///
@@ -25,10 +27,18 @@ pub struct Client {
 }
 
 async fn read_endpoint(path: &Path) -> Result<Endpoint> {
-    let bytes = tokio::fs::read(path).await.map_err(|error| match error.kind() {
+    let mut file = tokio::fs::File::open(path).await.map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => Error::NotRunning,
         _ => Error::Io(error),
     })?;
+    if file.metadata().await?.len() > MAX_ENDPOINT_FILE_BYTES {
+        return Err(Error::Protocol("invalid endpoint file".into()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_ENDPOINT_FILE_BYTES + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 > MAX_ENDPOINT_FILE_BYTES {
+        return Err(Error::Protocol("invalid endpoint file".into()));
+    }
     let endpoint: Endpoint = serde_json::from_slice(&bytes)
         .map_err(|error| Error::Protocol(format!("invalid endpoint file: {error}")))?;
     if endpoint.port == 0

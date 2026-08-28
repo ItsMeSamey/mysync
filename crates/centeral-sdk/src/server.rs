@@ -3,7 +3,9 @@ use crate::protocol::{Envelope, Request, Response, validate_app_id};
 use crate::{Endpoint, Error, Result};
 use std::path::{Path, PathBuf};
 use std::future::Future;
+use std::io::Read;
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
@@ -18,6 +20,7 @@ pub trait Handler: Send + Sync + 'static {
 const MAX_CONNECTIONS: usize = 128;
 const CONNECTION_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const ENDPOINT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+const MAX_ENDPOINT_FILE_BYTES: u64 = 4 * 1024;
 const RESPONSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub struct Server<H> {
@@ -83,10 +86,7 @@ impl<H: Handler> Server<H> {
 impl<H> Drop for Server<H> {
     fn drop(&mut self) {
         let expected_port = self.listener.local_addr().ok().map(|address| address.port());
-        let owns_endpoint = std::fs::read(&self.endpoint_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Endpoint>(&bytes).ok())
-            .is_some_and(|endpoint| {
+        let owns_endpoint = read_endpoint_sync(&self.endpoint_path).is_some_and(|endpoint| {
                 Some(endpoint.port) == expected_port && endpoint.token == self.token
             });
         if owns_endpoint {
@@ -175,9 +175,30 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn read_endpoint_sync(path: &Path) -> Option<Endpoint> {
+    let mut file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_ENDPOINT_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_ENDPOINT_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_ENDPOINT_FILE_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
 async fn endpoint_is_live(path: &Path) -> bool {
     let probe = async {
-        let bytes = tokio::fs::read(path).await.ok()?;
+        let mut file = tokio::fs::File::open(path).await.ok()?;
+        if file.metadata().await.ok()?.len() > MAX_ENDPOINT_FILE_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_ENDPOINT_FILE_BYTES + 1).read_to_end(&mut bytes).await.ok()?;
+        if bytes.len() as u64 > MAX_ENDPOINT_FILE_BYTES {
+            return None;
+        }
         let endpoint = serde_json::from_slice::<Endpoint>(&bytes).ok()?;
         if endpoint.port == 0
             || endpoint.token.len() != 64

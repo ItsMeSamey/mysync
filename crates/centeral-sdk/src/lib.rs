@@ -185,4 +185,13 @@ mod tests {
         let error = Client::connect_to("com.example.app", &endpoint).await.err().unwrap();
         assert!(matches!(error, Error::Protocol(_)));
     }
+
+    #[tokio::test]
+    async fn oversized_endpoint_is_a_protocol_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("endpoint.json");
+        std::fs::write(&endpoint, vec![b'x'; 4 * 1024 + 1]).unwrap();
+        let error = Client::connect_to("com.example.app", &endpoint).await.err().unwrap();
+        assert!(matches!(error, Error::Protocol(_)));
+    }
 }

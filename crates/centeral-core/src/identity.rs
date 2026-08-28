@@ -3,13 +3,15 @@ use peeroxide::KeyPair;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct AccountFile {
     seed: String,
 }
+
+const MAX_ACCOUNT_FILE_BYTES: u64 = 4 * 1024;
 
 /// A HyperDHT identity. Its public key is the stable account identifier.
 #[derive(Clone)]
@@ -85,10 +87,21 @@ impl AccountStore {
     }
 
     pub fn load(&self) -> Result<Identity> {
-        let bytes = std::fs::read(&self.path).map_err(|error| match error.kind() {
+        let mut file = std::fs::File::open(&self.path).map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => Error::AccountMissing(self.path.clone()),
             _ => Error::Io(error),
         })?;
+        let metadata = file.metadata()?;
+        if metadata.len() > MAX_ACCOUNT_FILE_BYTES {
+            return Err(Error::InvalidAccount("account file is too large".into()));
+        }
+        let capacity = usize::try_from(metadata.len())
+            .map_err(|_| Error::InvalidAccount("account file is too large".into()))?;
+        let mut bytes = Vec::with_capacity(capacity);
+        file.take(MAX_ACCOUNT_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_ACCOUNT_FILE_BYTES {
+            return Err(Error::InvalidAccount("account file is too large".into()));
+        }
         let account: AccountFile = serde_json::from_slice(&bytes)?;
         let decoded =
             hex::decode(account.seed).map_err(|e| Error::InvalidAccount(e.to_string()))?;
@@ -215,6 +228,17 @@ mod tests {
         let result = store.create();
         let _ = std::fs::remove_file(&path);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn oversized_account_file_is_rejected_before_decode() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("account.json");
+        std::fs::write(&path, vec![b'x'; MAX_ACCOUNT_FILE_BYTES as usize + 1]).unwrap();
+        assert!(matches!(
+            AccountStore::new(path).load(),
+            Err(Error::InvalidAccount(message)) if message == "account file is too large"
+        ));
     }
 
     #[test]

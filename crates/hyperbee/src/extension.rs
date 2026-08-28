@@ -53,7 +53,7 @@ impl Hyperbee {
     }
 
     pub(crate) async fn request_extension_get(&self, key: &[u8]) -> Result<(), HyperbeeError> {
-        let version = self.version().await;
+        let version = self.version().await?;
         if version <= 1 {
             return Ok(());
         }
@@ -74,7 +74,7 @@ impl Hyperbee {
                 }
                 .encode_to_vec()
                 .to_encoded_bytes()
-                .expect("extension payload length is encodable")
+                .map_err(|error| HyperbeeError::InvalidArgument(format!("extension payload: {error}")))?
                 .into_vec(),
             )
             .await?;
@@ -88,7 +88,7 @@ impl Hyperbee {
         if config.limit == Some(0) {
             return Ok(());
         }
-        let version = self.version().await;
+        let version = self.version().await?;
         if version <= 1 {
             return Ok(());
         }
@@ -117,7 +117,7 @@ impl Hyperbee {
                 }
                 .encode_to_vec()
                 .to_encoded_bytes()
-                .expect("extension payload length is encodable")
+                .map_err(|error| HyperbeeError::InvalidArgument(format!("extension payload: {error}")))?
                 .into_vec(),
             )
             .await?;
@@ -194,10 +194,9 @@ async fn tracing_bee(
         .session(SessionOptions {
             wait: Some(false),
             onseq: Some(SessionHook::new(move |seq| {
-                hook_seen
-                    .lock()
-                    .expect("extension trace poisoned")
-                    .push(seq);
+                if let Ok(mut seen) = hook_seen.lock() {
+                    seen.push(seq);
+                }
             })),
             ..SessionOptions::default()
         })
@@ -218,7 +217,7 @@ async fn answer_get(
     get: extension::Get,
 ) {
     let Some(version) = get.version else { return };
-    let current = tree.read().await.version().await;
+    let Ok(current) = tree.read().await.version().await else { return };
     if version == 0 || version > current {
         return;
     }
@@ -243,7 +242,7 @@ async fn answer_iterator(
     let Some(version) = iterator.version else {
         return;
     };
-    let current = tree.read().await.version().await;
+    let Ok(current) = tree.read().await.version().await else { return };
     if version == 0 || version > current {
         return;
     }
@@ -297,9 +296,10 @@ async fn answer_iterator(
 }
 
 fn unique_count_after(seen: &Mutex<Vec<u64>>, skip: usize) -> usize {
-    seen.lock()
-        .expect("extension trace poisoned")
-        .iter()
+    let Ok(seen) = seen.lock() else {
+        return 0;
+    };
+    seen.iter()
         .skip(skip)
         .copied()
         .collect::<BTreeSet<_>>()
@@ -307,10 +307,11 @@ fn unique_count_after(seen: &Mutex<Vec<u64>>, skip: usize) -> usize {
 }
 
 fn take_unique(seen: &Mutex<Vec<u64>>, skip: usize) -> Vec<u64> {
+    let Ok(seen) = seen.lock() else {
+        return Vec::new();
+    };
     let mut unique = BTreeSet::new();
-    seen.lock()
-        .expect("extension trace poisoned")
-        .iter()
+    seen.iter()
         .skip(skip)
         .copied()
         .filter(|seq| unique.insert(*seq))
@@ -323,7 +324,14 @@ async fn send_blocks(outgoing: &CoreExtension, peer: PeerId, blocks: Vec<u64>) {
         let Some(start) = blocks.iter().min().copied() else {
             continue;
         };
-        let end = blocks.iter().max().copied().unwrap_or(start) + 1;
+        let Some(end) = blocks
+            .iter()
+            .max()
+            .copied()
+            .and_then(|end| end.checked_add(1))
+        else {
+            continue;
+        };
         let message = Extension {
             cache: Some(extension::Cache {
                 start,
@@ -333,12 +341,10 @@ async fn send_blocks(outgoing: &CoreExtension, peer: PeerId, blocks: Vec<u64>) {
             get: None,
             iterator: None,
         };
-        let payload = message
-            .encode_to_vec()
-            .to_encoded_bytes()
-            .expect("extension payload length is encodable")
-            .into_vec();
-        let _ = outgoing.send(payload, peer).await;
+        let Ok(payload) = message.encode_to_vec().to_encoded_bytes() else {
+            continue;
+        };
+        let _ = outgoing.send(payload.into_vec(), peer).await;
     }
 }
 
@@ -456,7 +462,7 @@ mod tests {
         let wire = tokio::spawn(run_wire(core.clone(), port, stopped));
 
         tokio::time::timeout(Duration::from_secs(15), async {
-            while bee.version().await <= 1 {
+            while bee.version().await? <= 1 {
                 bee.update().await?;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -464,7 +470,7 @@ mod tests {
         })
         .await
         .expect("JavaScript update timed out")?;
-        let initial_version = bee.version().await;
+        let initial_version = bee.version().await?;
         let range = bee
             .traverse(TraverseConfig {
                 min_value: LimitValue::Finite(b"key-090".to_vec()),
@@ -556,7 +562,7 @@ mod tests {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let wire = tokio::spawn(run_wire(core, port, stopped));
         tokio::time::timeout(Duration::from_secs(15), async {
-            while bee.version().await <= initial_version {
+            while bee.version().await? <= initial_version {
                 bee.update().await?;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -591,7 +597,7 @@ mod tests {
         bee.register_extension().await?;
         // A historical sparse read may re-register the session extension. It must
         // not make the shared handler serve only that checkout afterward.
-        bee.checkout(bee.version().await - 2)
+        bee.checkout(bee.version().await? - 2)
             .await?
             .register_extension()
             .await?;

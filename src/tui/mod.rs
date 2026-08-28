@@ -4,10 +4,9 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use centeral_sdk::{
     Client,
     protocol::{ConnectionPolicy, ConnectionStatus, Target, TunnelTransport},
@@ -90,6 +89,7 @@ impl Page {
 #[derive(Clone, Debug)]
 enum FormKind {
     Restore,
+    JoinDevice,
     Connect,
     Group,
     GroupMember,
@@ -310,34 +310,46 @@ impl Model {
     }
 }
 
+fn registry_modified(base_path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(base_path.join("service").join("registry.json"))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
 struct Provider {
     runtime: tokio::runtime::Runtime,
     service: Option<service::ServiceRuntime>,
     swarm: Option<Arc<net::Swarm>>,
+    pairing_rx: Option<std::sync::mpsc::Receiver<Result<KeyPair, String>>>,
+    registry_modified: Option<SystemTime>,
 }
 
 impl Provider {
-    fn new() -> anyhow::Result<Self> {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self {
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?,
             service: None,
             swarm: None,
+            pairing_rx: None,
+            registry_modified: None,
         })
     }
 
     fn start_or_attach(&mut self, model: &mut Model, keypair: KeyPair) -> Result<(), String> {
         model.public_key = account::public_key_hex(&keypair);
         model.base_path = data_root().join("accounts").join(&model.public_key);
+        self.registry_modified = None;
         if self.runtime.block_on(Client::connect(APP_ID)).is_ok() {
             model.provider_online = true;
             model.snapshot =
                 service::load_ui_snapshot_with_seed(&model.base_path, &account_seed(&keypair));
+            self.registry_modified = registry_modified(&model.base_path);
             return Ok(());
         }
-        ensure_device_identity(&model.base_path)?;
-        let transport = load_device_identity(&model.base_path).unwrap_or_else(|| keypair.clone());
+        account::ensure_device_identity(&model.base_path)?;
+        let transport = account::load_device_identity(&model.base_path)?;
         let account_key = keypair.public_key;
         let swarm_result = self
             .runtime
@@ -363,6 +375,7 @@ impl Provider {
         model.provider_online = true;
         model.snapshot =
             service::load_ui_snapshot_with_seed(&model.base_path, &account_seed(&keypair));
+        self.registry_modified = registry_modified(&model.base_path);
         Ok(())
     }
 
@@ -399,17 +412,58 @@ impl Provider {
         })
     }
 
-    fn refresh(&self, model: &mut Model) {
-        let Some(keypair) = account::load_keypair() else {
-            return;
-        };
-        model.snapshot =
-            service::load_ui_snapshot_with_seed(&model.base_path, &account_seed(&keypair));
+    fn start_pairing(&mut self, payload: String, device_name: String) -> Result<(), String> {
+        if self.pairing_rx.is_some() {
+            return Err("device pairing is already in progress".into());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = data_root();
+        self.runtime.spawn(async move {
+            let result = service::join_device_over_network(
+                &payload,
+                &device_name,
+                std::env::consts::OS,
+                &root,
+            )
+            .await;
+            let _ = tx.send(result);
+        });
+        self.pairing_rx = Some(rx);
+        Ok(())
+    }
+
+    fn poll_pairing(&mut self) -> Option<Result<KeyPair, String>> {
+        let result = self
+            .pairing_rx
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("device pairing task stopped unexpectedly".into()))
+                }
+            });
+        if result.is_some() {
+            self.pairing_rx = None;
+        }
+        result
+    }
+
+    fn refresh(&mut self, model: &mut Model) {
+        let modified = registry_modified(&model.base_path);
+        if modified != self.registry_modified {
+            let Ok(Some(keypair)) = account::load_keypair() else {
+                return;
+            };
+            model.snapshot =
+                service::load_ui_snapshot_with_seed(&model.base_path, &account_seed(&keypair));
+            self.registry_modified = modified;
+            model.normalize();
+        }
         if let Some(swarm) = &self.swarm {
-            model.connected_paths = swarm.connected_keys().len();
+            model.connected_paths = swarm.connection_count();
             model.dht_online = true;
         }
-        model.normalize();
     }
 }
 
@@ -430,13 +484,17 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub fn run() -> anyhow::Result<()> {
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut provider = Provider::new()?;
     let mut model = Model::new();
-    if let Some(error) = account::load_keypair()
-        .and_then(|keypair| provider.start_or_attach(&mut model, keypair).err())
-    {
-        model.notice(error, true);
+    match account::load_keypair() {
+        Ok(Some(keypair)) => {
+            if let Err(error) = provider.start_or_attach(&mut model, keypair) {
+                model.notice(error, true);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => model.notice(format!("account: {error}"), true),
     }
 
     let _guard = TerminalGuard::enter()?;
@@ -460,6 +518,15 @@ pub fn run() -> anyhow::Result<()> {
         }
         model.tick = model.tick.wrapping_add(1);
         model.transition = model.transition.saturating_add(1).min(12);
+        if let Some(result) = provider.poll_pairing() {
+            match result {
+                Ok(keypair) => match provider.start_or_attach(&mut model, keypair) {
+                    Ok(()) => model.notice("Device linked", false),
+                    Err(error) => model.notice(error, true),
+                },
+                Err(error) => model.notice(error, true),
+            }
+        }
         if model
             .toast
             .as_ref()
@@ -484,6 +551,7 @@ fn handle_key(key: KeyEvent, model: &mut Model, provider: &mut Provider) {
         match key.code {
             KeyCode::Char('c') | KeyCode::Enter => create_account(model, provider),
             KeyCode::Char('r') => open_form(model, FormKind::Restore),
+            KeyCode::Char('j') => open_form(model, FormKind::JoinDevice),
             KeyCode::Char('q') | KeyCode::Esc => model.should_quit = true,
             KeyCode::Char('?') => model.overlay = Some(Overlay::Help),
             _ => {}
@@ -636,6 +704,11 @@ fn open_form(model: &mut Model, kind: FormKind) {
             vec!["32-byte secret seed"],
             vec![String::new()],
         ),
+        FormKind::JoinDevice => (
+            "Join existing account",
+            vec!["Pairing code or invite JSON", "Device name (optional)"],
+            vec![String::new(), String::new()],
+        ),
         FormKind::Connect => (
             "Connect to account",
             vec!["Public connection ID", "Message (optional)"],
@@ -766,6 +839,21 @@ fn submit_form(model: &mut Model, provider: &mut Provider) {
     let result = match kind {
         FormKind::Restore => account::restore_from_seed_hex(values[0].trim())
             .and_then(|keypair| provider.start_or_attach(model, keypair)),
+        FormKind::JoinDevice => {
+            let payload = values[0].trim().to_string();
+            if payload.is_empty() {
+                Err("Pairing code or invite is required".into())
+            } else {
+                let name = if values[1].trim().is_empty() {
+                    std::env::var("HOSTNAME").unwrap_or_else(|_| "Terminal device".into())
+                } else {
+                    values[1].trim().to_string()
+                };
+                provider.start_pairing(payload, name).map(|()| {
+                    model.notice("Waiting for approval on the existing device", false);
+                })
+            }
+        }
         FormKind::Connect => {
             let public_key = values[0].trim().to_string();
             if public_key.is_empty() {
@@ -976,7 +1064,7 @@ fn reveal_secret(model: &mut Model) {
     }
 }
 
-fn respond_selected(model: &mut Model, provider: &Provider, accept: bool) {
+fn respond_selected(model: &mut Model, provider: &mut Provider, accept: bool) {
     let result = match model.page {
         Page::People => model
             .social_rows()
@@ -1137,6 +1225,7 @@ fn execute_delete(action: DeleteAction, model: &mut Model, provider: &mut Provid
             if is_logout {
                 provider.service = None;
                 provider.swarm = None;
+                provider.registry_modified = None;
                 model.public_key.clear();
                 model.snapshot = service::UiSnapshot::default();
                 model.provider_online = false;
@@ -1159,8 +1248,31 @@ fn copy_overlay(model: &mut Model) {
     }
 }
 
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(a >> 2) as usize] as char);
+        out.push(TABLE[(((a & 0x03) << 4) | (b >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b & 0x0f) << 2) | (c >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(c & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 fn copy_value(value: &str, model: &mut Model) {
-    print!("\x1b]52;c;{}\x07", BASE64.encode(value));
+    print!("\x1b]52;c;{}\x07", base64_encode(value.as_bytes()));
     let _ = io::stdout().flush();
     model.notice("Copied through terminal clipboard", false);
 }
@@ -1281,6 +1393,11 @@ fn draw_welcome(frame: &mut Frame<'_>, area: Rect, model: &Model, palette: Palet
         Line::from(vec![
             Span::styled(" R ", Style::new().bg(palette.elevated).fg(palette.text)),
             Span::styled("      Restore from secret", Style::new().fg(palette.soft)),
+        ]),
+        Line::default(),
+        Line::from(vec![
+            Span::styled(" J ", Style::new().bg(palette.elevated).fg(palette.text)),
+            Span::styled("      Join existing account", Style::new().fg(palette.soft)),
         ]),
         Line::default(),
         Line::styled("? help   q quit", Style::new().fg(palette.faint)),
@@ -2338,38 +2455,26 @@ fn data_root() -> PathBuf {
 }
 
 fn account_seed(keypair: &KeyPair) -> [u8; 32] {
-    keypair.secret_key[..32]
-        .try_into()
-        .expect("peeroxide account seeds are 32 bytes")
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&keypair.secret_key[..32]);
+    seed
 }
 
-fn device_seed_path(base: &Path) -> PathBuf {
-    base.join("device-seed")
-}
-
-fn ensure_device_identity(base: &Path) -> Result<(), String> {
-    if device_seed_path(base).is_file() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(base).map_err(|error| error.to_string())?;
-    std::fs::write(
-        device_seed_path(base),
-        hex::encode(rand::random::<[u8; 32]>()),
-    )
-    .map_err(|error| error.to_string())
-}
-
-fn load_device_identity(base: &Path) -> Option<KeyPair> {
-    let value = std::fs::read_to_string(device_seed_path(base)).ok()?;
-    let seed: [u8; 32] = hex::decode(value.trim()).ok()?.try_into().ok()?;
-    Some(KeyPair::from_seed(seed))
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use centeral_sdk::protocol::{AppRecord, ResourceKey, ResourceKind, ResourceRecord};
     use ratatui::{backend::TestBackend, buffer::Buffer};
+
+    #[test]
+    fn osc52_base64_encoder_matches_rfc4648_examples() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
 
     #[test]
     fn filters_apps_by_id_and_name() {

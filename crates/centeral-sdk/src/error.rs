@@ -2,6 +2,8 @@
 pub enum Error {
     #[error("Centeral is not running")]
     NotRunning,
+    #[error("Centeral is already running for this endpoint")]
+    AlreadyRunning,
     #[error("invalid app id: {0}")]
     InvalidAppId(String),
     #[error("invalid resource id: {0}")]

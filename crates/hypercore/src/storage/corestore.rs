@@ -20,7 +20,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex as StdMutex, OnceLock, Weak,
+        Arc, Mutex as StdMutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -68,6 +68,11 @@ const DATA_BITFIELD: u64 = 5;
 const DATA_USER_DATA: u64 = 6;
 const DATA_LOCAL: u64 = 7;
 const DATA_MARK: u64 = 8;
+
+fn lock_unpoison<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 
 /// RocksDB settings used by the native Corestore backend.
 #[derive(Debug, Clone)]
@@ -290,7 +295,7 @@ impl CorestoreHandle {
         let root = absolute_path(path.as_ref())?;
         std::fs::create_dir_all(&root)?;
         let registry = DB_REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()));
-        let mut registry = registry.lock().expect("corestore registry poisoned");
+        let mut registry = lock_unpoison(registry);
         registry.retain(|_, weak| weak.strong_count() != 0);
         if let Some(existing) = registry.get(&root).and_then(Weak::upgrade) {
             if existing.sync != config.sync
@@ -334,7 +339,7 @@ impl CorestoreHandle {
             .inner
             .write_lock
             .lock()
-            .expect("corestore write lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut head = self.inner.read_store_head()?.unwrap_or(StoreHead {
             version: SCHEMA_VERSION,
             ..StoreHead::default()
@@ -342,7 +347,9 @@ impl CorestoreHandle {
         if head.seed.is_none() || overwrite {
             head.seed = Some(seed);
         }
-        let result = head.seed.expect("seed is set");
+        let result = head.seed.ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "Corestore seed update produced no seed".into(),
+        })?;
         let mut batch = CorestoreBatch::default();
         batch.put_cf(self.inner.cf()?, key_store_head(), encode_store_head(&head));
         self.inner.write(&batch)?;
@@ -359,7 +366,7 @@ impl CorestoreHandle {
             .inner
             .write_lock
             .lock()
-            .expect("corestore write lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut head = self.inner.read_store_head()?.unwrap_or(StoreHead {
             version: SCHEMA_VERSION,
             ..StoreHead::default()
@@ -367,9 +374,9 @@ impl CorestoreHandle {
         if head.default_discovery_key.is_none() || overwrite {
             head.default_discovery_key = Some(discovery_key);
         }
-        let result = head
-            .default_discovery_key
-            .expect("default discovery key is set");
+        let result = head.default_discovery_key.ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "Corestore default discovery key update produced no key".into(),
+        })?;
         let mut batch = CorestoreBatch::default();
         batch.put_cf(self.inner.cf()?, key_store_head(), encode_store_head(&head));
         self.inner.write(&batch)?;
@@ -506,7 +513,7 @@ impl CorestoreHandle {
             .inner
             .write_lock
             .lock()
-            .expect("corestore write lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cf = self.inner.cf()?;
         let mut batch = CorestoreBatch::default();
         let mut pending = 0usize;
@@ -542,7 +549,7 @@ impl CorestoreHandle {
             .inner
             .write_lock
             .lock()
-            .expect("corestore write lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cf = self.inner.cf()?;
         let mut repaired = 0;
         while let Some(discovery_key) = cursor.next()? {
@@ -586,20 +593,28 @@ impl CorestoreHandle {
             .inner
             .write_lock
             .lock()
-            .expect("corestore write lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cf = self.inner.cf()?;
         let mut batch = CorestoreBatch::default();
         batch.delete_cf(cf, key_core_by_dkey(&discovery_key));
+        let core_end = record
+            .core_pointer
+            .checked_add(1)
+            .ok_or_else(|| overflow("core pointer delete range"))?;
         batch.delete_range_cf(
             cf,
             key_parts(&[TL_CORE, record.core_pointer]),
-            key_parts(&[TL_CORE, record.core_pointer.saturating_add(1)]),
+            key_parts(&[TL_CORE, core_end]),
         );
         for session in sessions {
+            let data_end = session
+                .data_pointer
+                .checked_add(1)
+                .ok_or_else(|| overflow("data pointer delete range"))?;
             batch.delete_range_cf(
                 cf,
                 key_parts(&[TL_DATA, session.data_pointer]),
-                key_parts(&[TL_DATA, session.data_pointer.saturating_add(1)]),
+                key_parts(&[TL_DATA, data_end]),
             );
         }
         self.inner.write(&batch)?;
@@ -790,7 +805,7 @@ impl Drop for CorestoreSnapshotReader {
         if let Some(worker) = self
             .worker
             .lock()
-            .expect("snapshot worker lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
         {
             let _ = worker.join();
@@ -877,19 +892,19 @@ impl CorestoreOverlayReader {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
         self.batches
             .lock()
-            .expect("corestore atom view poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(owner, (sequence, batch));
     }
 
     fn remove(&self, owner: u64) {
         self.batches
             .lock()
-            .expect("corestore atom view poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&owner);
     }
 
     fn snapshot_batches(&self) -> Vec<(u64, CorestoreBatch)> {
-        let batches = self.batches.lock().expect("corestore atom view poisoned");
+        let batches = self.batches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut ordered = batches
             .iter()
             .map(|(owner, (sequence, batch))| (*sequence, *owner, batch.clone()))
@@ -904,7 +919,7 @@ impl CorestoreOverlayReader {
 
 impl CorestoreReader for CorestoreOverlayReader {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
-        let batches = self.batches.lock().expect("corestore atom view poisoned");
+        let batches = self.batches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut ordered = batches.values().collect::<Vec<_>>();
         ordered.sort_by_key(|(sequence, _)| *sequence);
         for (_, batch) in ordered.into_iter().rev() {
@@ -936,7 +951,7 @@ impl CorestoreReader for CorestoreOverlayReader {
             .into_iter()
             .map(|(key, value)| (key.into_vec(), value.into_vec()))
             .collect::<BTreeMap<_, _>>();
-        let batches = self.batches.lock().expect("corestore atom view poisoned");
+        let batches = self.batches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut ordered = batches.values().collect::<Vec<_>>();
         ordered.sort_by_key(|(sequence, _)| *sequence);
         for (_, batch) in ordered {
@@ -1619,7 +1634,7 @@ impl DataOverlay {
             for patch in &self.patches {
                 let (patch_start, patch_end) = match patch {
                     DataPatch::Write { offset, data } => {
-                        (*offset, offset.saturating_add(data.len() as u64))
+                        (*offset, offset.checked_add(data.len() as u64).unwrap_or(u64::MAX))
                     }
                     DataPatch::Zero { start, end } => (*start, *end),
                 };
@@ -1636,14 +1651,14 @@ impl DataOverlay {
     }
 
     fn apply(&self, offset: u64, bytes: &mut [u8]) {
-        let end = offset.saturating_add(bytes.len() as u64);
+        let end = offset.checked_add(bytes.len() as u64).unwrap_or(u64::MAX);
         for patch in &self.patches {
             match patch {
                 DataPatch::Write {
                     offset: patch_start,
                     data,
                 } => {
-                    let patch_end = patch_start.saturating_add(data.len() as u64);
+                    let patch_end = patch_start.checked_add(data.len() as u64).unwrap_or(u64::MAX);
                     let start = offset.max(*patch_start);
                     let stop = end.min(patch_end);
                     if start >= stop {
@@ -1723,7 +1738,7 @@ impl CorestoreDataView {
         let overlay = self
             .overlay
             .lock()
-            .expect("corestore data overlay poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let logical_len = overlay.len;
         let base_len = overlay.base_len;
         drop(overlay);
@@ -1741,12 +1756,12 @@ impl CorestoreDataView {
         let dependencies = self
             .dependencies
             .lock()
-            .expect("corestore dependency view poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let tree_length = *self
             .tree_length
             .lock()
-            .expect("corestore tree length poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let spans = data_spans_lazy(
             self.reader.as_ref(),
             self.data_pointer,
@@ -1758,19 +1773,18 @@ impl CorestoreDataView {
         )
         .map_err(random_access_error)?;
         for (index, block_start, block_size) in spans {
-            if self
-                .overlay
-                .lock()
-                .expect("corestore data overlay poisoned")
-                .covers(block_start, block_start.saturating_add(block_size))
+            let block_end = block_start.checked_add(block_size).ok_or_else(||
+                random_access_error(overflow("data block end"))
+            )?;
+            if lock_unpoison(&self.overlay)
+                .covers(block_start, block_end)
             {
                 continue;
             }
             let data_pointer = find_block_dependency(
                 &self
                     .dependencies
-                    .lock()
-                    .expect("corestore dependency view poisoned"),
+                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
                 index,
             )
             .map_or(self.data_pointer, |dependency| dependency.data_pointer);
@@ -1795,7 +1809,7 @@ impl CorestoreDataView {
                 });
             }
             let start = offset.max(block_start);
-            let stop = base_end.min(block_start.saturating_add(block_size));
+            let stop = base_end.min(block_end);
             if start >= stop {
                 continue;
             }
@@ -1818,14 +1832,13 @@ impl RandomAccess for CorestoreDataView {
                 end: None,
                 length: self
                     .overlay
-                    .lock()
-                    .expect("corestore data overlay poisoned")
+                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                     .len,
             })?;
         let mut overlay = self
             .overlay
             .lock()
-            .expect("corestore data overlay poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         overlay.patches.push(DataPatch::Write {
             offset,
             data: data.to_vec().into_boxed_slice(),
@@ -1842,14 +1855,13 @@ impl RandomAccess for CorestoreDataView {
                 end: None,
                 length: self
                     .overlay
-                    .lock()
-                    .expect("corestore data overlay poisoned")
+                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                     .len,
             })?;
         let logical_len = self
             .overlay
             .lock()
-            .expect("corestore data overlay poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len;
         if end > logical_len {
             return Err(RandomAccessError::OutOfBounds {
@@ -1859,9 +1871,7 @@ impl RandomAccess for CorestoreDataView {
             });
         }
         let mut out = self.base_read(offset, length)?;
-        self.overlay
-            .lock()
-            .expect("corestore data overlay poisoned")
+        lock_unpoison(&self.overlay)
             .apply(offset, &mut out);
         Ok(out)
     }
@@ -1870,7 +1880,7 @@ impl RandomAccess for CorestoreDataView {
         let mut overlay = self
             .overlay
             .lock()
-            .expect("corestore data overlay poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let end = offset
             .checked_add(length)
             .ok_or(RandomAccessError::OutOfBounds {
@@ -1898,7 +1908,7 @@ impl RandomAccess for CorestoreDataView {
         let mut overlay = self
             .overlay
             .lock()
-            .expect("corestore data overlay poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let old_len = overlay.len;
         if length != old_len {
             overlay.patches.push(DataPatch::Zero {
@@ -1914,7 +1924,7 @@ impl RandomAccess for CorestoreDataView {
         Ok(self
             .overlay
             .lock()
-            .expect("corestore data overlay poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len)
     }
 
@@ -1922,7 +1932,7 @@ impl RandomAccess for CorestoreDataView {
         Ok(self
             .overlay
             .lock()
-            .expect("corestore data overlay poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len
             == 0)
     }
@@ -1947,9 +1957,7 @@ fn effective_tree_meta(
     cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
     index: u64,
 ) -> Result<Option<TreeMeta>, HypercoreError> {
-    if let Some(node) = cache
-        .lock()
-        .expect("corestore tree map poisoned")
+    if let Some(node) = lock_unpoison(cache)
         .get(&index)
         .copied()
     {
@@ -1967,9 +1975,7 @@ fn effective_tree_meta(
             context: Some("Corestore tree key/value index mismatch".into()),
         });
     }
-    cache
-        .lock()
-        .expect("corestore tree map poisoned")
+    lock_unpoison(cache)
         .insert(index, node);
     Ok(Some(node))
 }
@@ -2048,7 +2054,8 @@ fn tree_block_for_offset_lazy(
         let mid = lo + (hi - lo) / 2;
         let start = tree_prefix_byte_length_lazy(reader, data_pointer, dependencies, cache, mid)?;
         let size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, mid * 2)?;
-        if offset < start || (size != 0 && offset < start.saturating_add(size)) {
+        let block_end = start.checked_add(size).ok_or_else(|| overflow("tree block end"))?;
+        if offset < start || (size != 0 && offset < block_end) {
             hi = mid;
         } else {
             lo = mid + 1;
@@ -2059,7 +2066,8 @@ fn tree_block_for_offset_lazy(
     }
     let start = tree_prefix_byte_length_lazy(reader, data_pointer, dependencies, cache, lo)?;
     let size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, lo * 2)?;
-    Ok((size != 0 && offset >= start && offset < start.saturating_add(size)).then_some(lo))
+    let block_end = start.checked_add(size).ok_or_else(|| overflow("tree block end"))?;
+    Ok((size != 0 && offset >= start && offset < block_end).then_some(lo))
 }
 
 fn data_spans_lazy(
@@ -2093,7 +2101,10 @@ fn data_spans_lazy(
             break;
         }
         let size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, index * 2)?;
-        if size != 0 && block_start.saturating_add(size) > start {
+        let block_end = block_start
+            .checked_add(size)
+            .ok_or_else(|| overflow("data span end"))?;
+        if size != 0 && block_end > start {
             spans.push((index, block_start, size));
         }
         index = index
@@ -2641,7 +2652,7 @@ impl CorestoreRuntime {
             .db
             .write_lock
             .lock()
-            .expect("corestore write lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.db.write(&batch)
     }
 
@@ -2705,7 +2716,7 @@ impl CorestoreRuntime {
             .unwrap_or_default();
 
         let db = self.db.clone();
-        let _guard = db.write_lock.lock().expect("corestore write lock poisoned");
+        let _guard = lock_unpoison(&db.write_lock);
         let cf = db.cf()?;
         let mut batch = CorestoreBatch::default();
         let mut store_head = self.db.read_store_head()?.unwrap_or(StoreHead {
@@ -2822,7 +2833,7 @@ impl CorestoreRuntime {
             .db
             .write_lock
             .lock()
-            .expect("corestore write lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cf = self.db.cf()?;
         // JS publishes the empty CORE_SESSIONS list first, then removes each
         // session namespace. A crash between these writes is observable and
@@ -2887,7 +2898,7 @@ impl CorestoreRuntime {
             .db
             .write_lock
             .lock()
-            .expect("corestore write lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cf = self.db.cf()?;
         let mut batch = CorestoreBatch::default();
         if gc_start < length {
@@ -2911,7 +2922,7 @@ impl CorestoreRuntime {
         *self
             .dependencies
             .lock()
-            .expect("corestore dependency view poisoned") = dependencies;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = dependencies;
         Ok(())
     }
 
@@ -3000,7 +3011,7 @@ impl CorestoreRuntime {
             .db
             .write_lock
             .lock()
-            .expect("corestore write lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.db.compact_range(
             &key_parts(&[TL_CORE, binding.core_pointer]),
             &key_parts(&[TL_CORE, core_end]),
@@ -3029,7 +3040,7 @@ impl CorestoreRuntime {
         }
 
         let db = self.db.clone();
-        let _guard = db.write_lock.lock().expect("corestore write lock poisoned");
+        let _guard = lock_unpoison(&db.write_lock);
         let cf = db.cf()?;
         let session_data = self
             .db
@@ -3082,9 +3093,7 @@ impl CorestoreRuntime {
 
         self.db.write(&batch)?;
         self.binding = None;
-        self.tree
-            .lock()
-            .expect("corestore tree map poisoned")
+        lock_unpoison(&self.tree)
             .clear();
         self.data_overlay = None;
         self.user_data.clear();
@@ -3118,8 +3127,7 @@ impl CorestoreRuntime {
             pending_len: self.pending.len(),
             data_overlay_checkpoint: self.data_overlay.as_ref().map(|overlay| {
                 overlay
-                    .lock()
-                    .expect("corestore data overlay poisoned")
+                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                     .checkpoint()
             }),
             staged: None,
@@ -3147,7 +3155,7 @@ impl CorestoreRuntime {
                 .db
                 .write_lock
                 .lock()
-                .expect("corestore write lock poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.db.write(&batch)?;
         }
         self.finalize_transaction_after_external_commit()
@@ -3192,7 +3200,7 @@ impl CorestoreRuntime {
                     context: "No Corestore storage transaction is active".into(),
                 })?;
         {
-            let mut tree = self.tree.lock().expect("corestore tree map poisoned");
+            let mut tree = lock_unpoison(&self.tree);
             for (index, old) in transaction.tree_undo {
                 match old {
                     Some(node) => {
@@ -3209,7 +3217,7 @@ impl CorestoreRuntime {
         {
             overlay
                 .lock()
-                .expect("corestore data overlay poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .restore(checkpoint);
         }
         self.group_key = transaction.group_key_before;
@@ -3224,7 +3232,7 @@ impl CorestoreRuntime {
         let old = self
             .tree
             .lock()
-            .expect("corestore tree map poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&index)
             .copied();
         if let Some(transaction) = self.transaction.as_mut() {
@@ -3238,7 +3246,7 @@ impl CorestoreRuntime {
         *self
             .tree_length
             .lock()
-            .expect("corestore tree length poisoned") = staged.tree_length;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = staged.tree_length;
         self.user_data = staged.user_data;
         self.group = staged.group;
         self.pending.clear();
@@ -3246,7 +3254,7 @@ impl CorestoreRuntime {
         if let Some(overlay) = &self.data_overlay {
             overlay
                 .lock()
-                .expect("corestore data overlay poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .commit(staged.data_length);
         }
     }
@@ -3268,11 +3276,9 @@ impl CorestoreRuntime {
         &mut self,
         storage: &mut Storage,
     ) -> Result<(), HypercoreError> {
-        let binding = self
-            .binding
-            .as_ref()
-            .expect("materialize requires binding")
-            .clone();
+        let binding = self.binding.as_ref().ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "Corestore materialize requires an established binding".into(),
+        })?.clone();
         let auth = read_auth(self.reader.as_ref(), &binding)?;
         if auth.discovery_key != binding.discovery_key
             || discovery_key(&auth.key) != binding.discovery_key
@@ -3306,16 +3312,16 @@ impl CorestoreRuntime {
                 tree_rows.push((index, node));
             }
         }
-        *self.tree.lock().expect("corestore tree map poisoned") =
+        *lock_unpoison(&self.tree) =
             tree_rows.iter().copied().collect();
         *self
             .tree_length
             .lock()
-            .expect("corestore tree length poisoned") = head.length;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = head.length;
         *self
             .dependencies
             .lock()
-            .expect("corestore dependency view poisoned") = binding.dependencies.clone();
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = binding.dependencies.clone();
         // User data is keyed local metadata in HypercoreStorage. Do not scan
         // the complete namespace during open; point reads and explicit
         // enumeration use the logical Corestore reader on demand.
@@ -3416,7 +3422,7 @@ impl CorestoreRuntime {
             .collect_block_changes(storage, &self.pending, header.tree.length)
             .await?;
         let db = self.db.clone();
-        let _guard = db.write_lock.lock().expect("corestore write lock poisoned");
+        let _guard = lock_unpoison(&db.write_lock);
         let cf = db.cf()?;
         let mut batch = CorestoreBatch::default();
         let mut store_head = self.db.read_store_head()?.unwrap_or(StoreHead {
@@ -3513,9 +3519,11 @@ impl CorestoreRuntime {
             if info.store == Store::Group {
                 match info.info_type {
                     StoreInfoType::Content if !info.miss => {
-                        let Some(data) = info.data.as_deref() else {
-                            continue;
-                        };
+                        let data = info.data.as_deref().ok_or_else(|| {
+                            HypercoreError::InvalidOperation {
+                                context: "Corestore group write is missing its data".into(),
+                            }
+                        })?;
                         if info.index != 0 || data.len() != 32 {
                             return Err(HypercoreError::CorruptStorage {
                                 store: Store::Group,
@@ -3524,7 +3532,9 @@ impl CorestoreRuntime {
                                 ),
                             });
                         }
-                        self.group_key = Some(data.try_into().expect("32-byte group key"));
+                        let mut group_key = [0u8; 32];
+                        group_key.copy_from_slice(data);
+                        self.group_key = Some(group_key);
                     }
                     StoreInfoType::Content => self.group_key = None,
                     StoreInfoType::Size if info.index == 0 => self.group_key = None,
@@ -3546,9 +3556,11 @@ impl CorestoreRuntime {
             }
             match info.info_type {
                 StoreInfoType::Content if !info.miss => {
-                    let Some(data) = info.data.as_deref() else {
-                        continue;
-                    };
+                    let data = info.data.as_deref().ok_or_else(|| {
+                        HypercoreError::InvalidOperation {
+                            context: "Corestore tree write is missing its data".into(),
+                        }
+                    })?;
                     if info.index % TREE_NODE_SIZE != 0 || data.len() as u64 % TREE_NODE_SIZE != 0 {
                         return Err(HypercoreError::CorruptStorage {
                             store: Store::Tree,
@@ -3556,32 +3568,39 @@ impl CorestoreRuntime {
                         });
                     }
                     for (slot, record) in data.chunks_exact(TREE_NODE_SIZE as usize).enumerate() {
-                        let index = info.index / TREE_NODE_SIZE + slot as u64;
-                        let size = u64::from_le_bytes(record[..8].try_into().expect("tree size"));
-                        let hash = record[8..40].try_into().expect("tree hash");
+                        let slot = u64::try_from(slot).map_err(|_| overflow("tree write slot"))?;
+                        let index = (info.index / TREE_NODE_SIZE)
+                            .checked_add(slot)
+                            .ok_or_else(|| overflow("tree write index"))?;
+                        let mut size_bytes = [0u8; 8];
+                        size_bytes.copy_from_slice(&record[..8]);
+                        let size = u64::from_le_bytes(size_bytes);
+                        let mut hash = [0u8; 32];
+                        hash.copy_from_slice(&record[8..40]);
                         self.remember_tree(index);
                         self.tree
-                            .lock()
-                            .expect("corestore tree map poisoned")
+                            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                             .insert(index, TreeMeta { size, hash });
                     }
                 }
                 StoreInfoType::Content => {
                     let length = info.length.unwrap_or(0);
                     let start = info.index / TREE_NODE_SIZE;
-                    let end = info.index.saturating_add(length).div_ceil(TREE_NODE_SIZE);
+                    let end = info
+                        .index
+                        .checked_add(length)
+                        .ok_or_else(|| overflow("tree delete range"))?
+                        .div_ceil(TREE_NODE_SIZE);
                     let removed = self
                         .tree
-                        .lock()
-                        .expect("corestore tree map poisoned")
+                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                         .range(start..end)
                         .map(|(index, _)| *index)
                         .collect::<Vec<_>>();
                     for index in removed {
                         self.remember_tree(index);
                         self.tree
-                            .lock()
-                            .expect("corestore tree map poisoned")
+                            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                             .remove(&index);
                     }
                 }
@@ -3589,16 +3608,14 @@ impl CorestoreRuntime {
                     let start = info.index.div_ceil(TREE_NODE_SIZE);
                     let removed = self
                         .tree
-                        .lock()
-                        .expect("corestore tree map poisoned")
+                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                         .range(start..)
                         .map(|(index, _)| *index)
                         .collect::<Vec<_>>();
                     for index in removed {
                         self.remember_tree(index);
                         self.tree
-                            .lock()
-                            .expect("corestore tree map poisoned")
+                            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                             .remove(&index);
                     }
                 }
@@ -3729,7 +3746,7 @@ impl CorestoreRuntime {
         binding: &CoreBinding,
         infos: &[StoreInfo],
     ) -> Result<(), HypercoreError> {
-        let tree = self.tree.lock().expect("corestore tree map poisoned");
+        let tree = lock_unpoison(&self.tree);
         for info in infos.iter().filter(|info| info.store == Store::Tree) {
             match info.info_type {
                 StoreInfoType::Content if !info.miss => {
@@ -3753,7 +3770,8 @@ impl CorestoreRuntime {
                     let start = info.index / TREE_NODE_SIZE;
                     let end = info
                         .index
-                        .saturating_add(info.length.unwrap_or(0))
+                        .checked_add(info.length.unwrap_or(0))
+                        .ok_or_else(|| overflow("tree delete range"))?
                         .div_ceil(TREE_NODE_SIZE);
                     batch.delete_range_cf(
                         cf,
@@ -3837,7 +3855,8 @@ impl CorestoreRuntime {
                     let start = info.index / BITFIELD_PAGE_BYTES;
                     let end = info
                         .index
-                        .saturating_add(info.length.unwrap_or(0))
+                        .checked_add(info.length.unwrap_or(0))
+                        .ok_or_else(|| overflow("bitfield delete range"))?
                         .div_ceil(BITFIELD_PAGE_BYTES);
                     batch.delete_range_cf(cf, key(start), key(end));
                 }
@@ -3869,7 +3888,10 @@ impl CorestoreRuntime {
                     let length = info
                         .length
                         .unwrap_or_else(|| info.data.as_deref().map_or(0, |d| d.len() as u64));
-                    let end = info.index.saturating_add(length);
+                    let end = info
+                        .index
+                        .checked_add(length)
+                        .ok_or_else(|| overflow("data change range"))?;
                     if let Some(first) = self.block_for_offset(info.index)? {
                         let mut index = first;
                         while index <= JS_MAX_SAFE_UINT {
@@ -4015,7 +4037,7 @@ impl CorestoreRuntime {
         let dependencies = self
             .dependencies
             .lock()
-            .expect("corestore dependency view poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         tree_node_size_lazy(
             self.reader.as_ref(),
@@ -4034,7 +4056,7 @@ impl CorestoreRuntime {
         let dependencies = self
             .dependencies
             .lock()
-            .expect("corestore dependency view poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         tree_prefix_byte_length_lazy(
             self.reader.as_ref(),
@@ -4053,12 +4075,12 @@ impl CorestoreRuntime {
         let dependencies = self
             .dependencies
             .lock()
-            .expect("corestore dependency view poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let tree_length = *self
             .tree_length
             .lock()
-            .expect("corestore tree length poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         tree_block_for_offset_lazy(
             self.reader.as_ref(),
             data_pointer,
@@ -4087,7 +4109,7 @@ impl CorestoreRuntime {
         let dependencies = self
             .dependencies
             .lock()
-            .expect("corestore dependency view poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let node = effective_tree_meta(
             self.reader.as_ref(),
@@ -4142,7 +4164,7 @@ pub(crate) fn commit_prepared(commits: &[PreparedCorestoreCommit]) -> Result<(),
         .db
         .write_lock
         .lock()
-        .expect("corestore write lock poisoned");
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut combined = CorestoreBatch::default();
     for commit in commits {
         combined.extend(&commit.batch);
@@ -4171,7 +4193,11 @@ async fn block_available(storage: &mut Storage, index: u64) -> Result<bool, Hype
 async fn read_runtime_header(storage: &mut Storage) -> Result<Header, HypercoreError> {
     let instructions = match Oplog::open(&None, &None, &None, false, false, true, None)? {
         Either::Left(instructions) => instructions,
-        Either::Right(_) => unreachable!("oplog without infos must request storage"),
+        Either::Right(_) => {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Oplog opened without requesting runtime header storage".into(),
+            });
+        }
     };
     let infos = storage.read_infos(&instructions).await?;
     match Oplog::open(&None, &None, &None, false, false, true, Some(&infos))? {
@@ -4186,16 +4212,28 @@ async fn apply_memory_info(storage: &mut Storage, info: &StoreInfo) -> Result<()
     let target = storage.get_random_access_mut(&info.store);
     match info.info_type {
         StoreInfoType::Content if !info.miss => {
-            if let Some(data) = info.data.as_deref() {
-                target
-                    .write(info.index, data)
-                    .await
-                    .map_err(map_random_access_err)?;
-            }
+            let data = info.data.as_deref().ok_or_else(|| {
+                HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Corestore memory write for {} at index {} is missing its data",
+                        info.store, info.index
+                    ),
+                }
+            })?;
+            target
+                .write(info.index, data)
+                .await
+                .map_err(map_random_access_err)?;
         }
         StoreInfoType::Content => {
+            let length = info.length.ok_or_else(|| HypercoreError::InvalidOperation {
+                context: format!(
+                    "Corestore memory delete for {} at index {} is missing its length",
+                    info.store, info.index
+                ),
+            })?;
             target
-                .del(info.index, info.length.unwrap_or(0))
+                .del(info.index, length)
                 .await
                 .map_err(map_random_access_err)?;
         }
@@ -4352,7 +4390,10 @@ fn read_legacy_tree_meta(path: &Path, index: u64) -> Result<Option<TreeMeta>, Hy
     let offset = index
         .checked_mul(TREE_NODE_SIZE)
         .ok_or_else(|| overflow("legacy tree offset"))?;
-    if file.metadata()?.len() < offset.saturating_add(TREE_NODE_SIZE) {
+    let end = offset
+        .checked_add(TREE_NODE_SIZE)
+        .ok_or_else(|| overflow("legacy tree record end"))?;
+    if file.metadata()?.len() < end {
         return Ok(None);
     }
     file.seek(SeekFrom::Start(offset))?;
@@ -4361,9 +4402,13 @@ fn read_legacy_tree_meta(path: &Path, index: u64) -> Result<Option<TreeMeta>, Hy
     if raw.iter().all(|byte| *byte == 0) {
         return Ok(None);
     }
+    let mut size_bytes = [0u8; 8];
+    size_bytes.copy_from_slice(&raw[..8]);
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&raw[8..]);
     Ok(Some(TreeMeta {
-        size: u64::from_le_bytes(raw[..8].try_into().expect("8-byte tree size")),
-        hash: raw[8..].try_into().expect("32-byte tree hash"),
+        size: u64::from_le_bytes(size_bytes),
+        hash,
     }))
 }
 
@@ -4387,7 +4432,9 @@ fn migrate_legacy_core_v0(
         gc_legacy_core_path(&db.root, &directory);
         return Ok(());
     }
-    let head = head.expect("checked non-empty head");
+    let Some(head) = head else {
+        return Ok(());
+    };
 
     let Some((_oplog_header, entries)) = read_legacy_oplog(&directory)? else {
         if auth.key_pair.is_some() {
@@ -4535,9 +4582,13 @@ fn migrate_legacy_tree_file(
             }
         }
         if raw.iter().any(|byte| *byte != 0) {
+            let mut size_bytes = [0u8; 8];
+            size_bytes.copy_from_slice(&raw[..8]);
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&raw[8..]);
             let meta = TreeMeta {
-                size: u64::from_le_bytes(raw[..8].try_into().expect("8-byte tree size")),
-                hash: raw[8..].try_into().expect("32-byte tree hash"),
+                size: u64::from_le_bytes(size_bytes),
+                hash,
             };
             let mut batch = CorestoreBatch::default();
             batch.put_cf(
@@ -4791,7 +4842,9 @@ fn find_block_dependency(
 fn find_tree_dependency(dependencies: &[DependencyRecord], index: u64) -> Option<DependencyRecord> {
     dependencies.iter().copied().find(|dependency| {
         dependency.length != 0
-            && flat_tree::right_span(index) <= (dependency.length - 1).saturating_mul(2)
+            && (dependency.length - 1)
+                .checked_mul(2)
+                .is_some_and(|limit| flat_tree::right_span(index) <= limit)
     })
 }
 
@@ -5075,7 +5128,9 @@ fn take_key<const N: usize>(key: &[u8], i: &mut usize) -> Result<[u8; N], Hyperc
         .get(*i..end)
         .ok_or_else(|| corrupt_key("short integer"))?;
     *i = end;
-    Ok(bytes.try_into().expect("fixed key slice"))
+    let mut out = [0u8; N];
+    out.copy_from_slice(bytes);
+    Ok(out)
 }
 
 fn corrupt_key(context: &str) -> HypercoreError {
@@ -5308,7 +5363,9 @@ impl<'a> CompactReader<'a> {
             .get(self.pos..end)
             .ok_or_else(|| corrupt_value("unexpected end"))?;
         self.pos = end;
-        Ok(bytes.try_into().expect("fixed compact slice"))
+        let mut out = [0u8; N];
+        out.copy_from_slice(bytes);
+        Ok(out)
     }
     fn slice(&mut self, len: usize) -> Result<&'a [u8], HypercoreError> {
         let end = self

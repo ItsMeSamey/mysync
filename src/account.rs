@@ -2,7 +2,8 @@
 
 use centeral_core::AccountStore;
 use peeroxide::KeyPair;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 fn account_path() -> PathBuf {
     directories::BaseDirs::new()
@@ -21,8 +22,15 @@ pub fn create_account() -> Result<KeyPair, String> {
         .map_err(|e| e.to_string())
 }
 
-pub fn load_keypair() -> Option<KeyPair> {
-    store().load().ok().map(|identity| identity.keypair())
+pub fn load_keypair() -> Result<Option<KeyPair>, String> {
+    let store = store();
+    if !store.exists() {
+        return Ok(None);
+    }
+    store()
+        .load()
+        .map(|identity| Some(identity.keypair()))
+        .map_err(|error| error.to_string())
 }
 
 pub fn restore_from_seed_hex(value: &str) -> Result<KeyPair, String> {
@@ -52,4 +60,87 @@ pub fn logout() -> Result<(), String> {
         .delete()
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+
+fn device_seed_path(base: &Path) -> PathBuf {
+    base.join("device-seed")
+}
+
+
+pub fn store_device_identity(base: &Path, seed: [u8; 32]) -> Result<(), String> {
+    std::fs::create_dir_all(base).map_err(|error| format!("create device data: {error}"))?;
+    let path = device_seed_path(base);
+    if path.exists() {
+        return Err(format!("device identity already exists: {}", path.display()));
+    }
+    let temporary = base.join(format!(
+        ".device-seed-{}-{:032x}.tmp",
+        std::process::id(),
+        rand::random::<u128>()
+    ));
+    let write_result = (|| -> Result<(), String> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temporary)
+            .map_err(|error| format!("create device identity: {error}"))?;
+        file.write_all(hex::encode(seed).as_bytes())
+            .map_err(|error| format!("write device identity: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("sync device identity: {error}"))?;
+        drop(file);
+        // hard_link gives us an atomic no-clobber commit. rename() would
+        // replace an existing secret on Unix.
+        std::fs::hard_link(&temporary, &path)
+            .map_err(|error| format!("commit device identity: {error}"))?;
+        std::fs::remove_file(&temporary)
+            .map_err(|error| format!("remove device identity staging file: {error}"))?;
+        #[cfg(unix)]
+        std::fs::File::open(base)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| format!("sync device data directory: {error}"))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    write_result
+}
+
+pub fn ensure_device_identity(base: &Path) -> Result<(), String> {
+    let path = device_seed_path(base);
+    if path.exists() {
+        if !path.is_file() {
+            return Err(format!("device identity path is not a file: {}", path.display()));
+        }
+        load_device_identity(base)?;
+        return Ok(());
+    }
+    let seed: [u8; 32] = rand::random();
+    match store_device_identity(base, seed) {
+        Ok(()) => Ok(()),
+        Err(error) if path.exists() => {
+            load_device_identity(base)?;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub fn load_device_identity(base: &Path) -> Result<KeyPair, String> {
+    let path = device_seed_path(base);
+    let value = std::fs::read_to_string(&path)
+        .map_err(|error| format!("failed to read device identity {}: {error}", path.display()))?;
+    let bytes = hex::decode(value.trim())
+        .map_err(|error| format!("invalid device identity {}: {error}", path.display()))?;
+    let seed: [u8; 32] = bytes.try_into().map_err(|_| {
+        format!("invalid device identity {}: seed must be exactly 32 bytes", path.display())
+    })?;
+    Ok(KeyPair::from_seed(seed))
 }

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UdpSocket};
 
+const MAX_UDP_PAYLOAD: usize = 65_507;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
@@ -97,12 +99,15 @@ where
         .connect((request.host.as_str(), request.port))
         .await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut buffer = vec![0u8; u16::MAX as usize];
+    let mut buffer = vec![0u8; MAX_UDP_PAYLOAD];
     loop {
         tokio::select! {
             frame = crate::protocol::read_frame(&mut reader) => {
                 let datagram = Datagram::decode(&frame?)?;
-                socket.send(&datagram.0).await?;
+                let sent = socket.send(&datagram.0).await?;
+                if sent != datagram.0.len() {
+                    return Err(Error::Protocol("UDP socket performed a partial datagram send".into()));
+                }
             }
             result = socket.recv(&mut buffer) => {
                 let length = result?;
@@ -120,9 +125,9 @@ pub struct Datagram(pub Vec<u8>);
 
 impl Datagram {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.0.len() > u16::MAX as usize {
+        if self.0.len() > MAX_UDP_PAYLOAD {
             return Err(Error::InvalidInput(
-                "UDP datagram exceeds 65535 bytes".into(),
+                "UDP datagram exceeds 65507 bytes".into(),
             ));
         }
         let mut bytes = Vec::with_capacity(self.0.len() + 2);

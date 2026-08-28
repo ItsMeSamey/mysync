@@ -22,11 +22,8 @@ impl Changes {
     /// Add a node that's changed. Returns the's stored node's reference
     #[tracing::instrument(skip(self, node))]
     pub fn add_node(&mut self, node: SharedNode) -> Child {
-        let offset: u64 = self
-            .nodes
-            .len()
-            .try_into()
-            .expect("this would happen when sizeof(usize) < sizeof(u64), lkey on 32bit. And when the offset (which is on the order of the height of the tree) is greater than usize::MAX. Well that would be crazy. We should Probably have a check for usize >= u64 on startup... or something... TODO");
+        // `usize` is never wider than `u64` on Rust's supported targets.
+        let offset = self.nodes.len() as u64;
         self.nodes.push(node.clone());
         Child::new(self.seq, offset)
     }

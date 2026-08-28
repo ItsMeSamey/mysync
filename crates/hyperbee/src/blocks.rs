@@ -75,11 +75,8 @@ impl Blocks {
         }
     }
 
-    pub async fn info(&self) -> hypercore::Info {
-        self.core
-            .info()
-            .await
-            .expect("an open Hyperbee always has readable Hypercore info")
+    pub async fn info(&self) -> Result<hypercore::Info, HyperbeeError> {
+        Ok(self.core.info().await?)
     }
 
     pub async fn append(&self, value: &[u8]) -> Result<AppendOutcome, HyperbeeError> {
@@ -97,7 +94,7 @@ impl Blocks {
             ..
         } = changes;
         trace!("Adding changes with # nodes [{}]", nodes.len());
-        let reordered_nodes = reorder_nodes(seq, &nodes).await;
+        let reordered_nodes = reorder_nodes(seq, &nodes).await?;
 
         let mut levels = vec![];
         for node in reordered_nodes {
@@ -145,8 +142,13 @@ async fn take_children_with_seq(node: &SharedNode, seq: u64) -> Vec<(SharedNode,
 /// To get the same on-disk binary data as JavaScript Hyperbee, we reorder the nodes.
 /// via a depth-first search.
 /// https://github.com/holepunchto/hyperbee/blob/e1b398f5afef707b73e62f575f2b166bcef1fa34/index.js#L237-L249
-async fn reorder_nodes(seq: u64, nodes: &[SharedNode]) -> Vec<SharedNode> {
-    let root = &nodes[nodes.len() - 1];
+async fn reorder_nodes(
+    seq: u64,
+    nodes: &[SharedNode],
+) -> Result<Vec<SharedNode>, HyperbeeError> {
+    let root = nodes.last().ok_or_else(|| {
+        HyperbeeError::CorruptTree("cannot serialize an empty node change set".into())
+    })?;
     let mut child_stack = vec![];
     let mut out = vec![root.clone()];
 
@@ -156,33 +158,68 @@ async fn reorder_nodes(seq: u64, nodes: &[SharedNode]) -> Vec<SharedNode> {
         // Get the next child, update it's offset
 
         // The get the childs old offset, so we can get the node it points to
-        let old_offset = node.read().await.children.children.read().await[child_index].offset;
-        // The child's node is pushed into `out` so it's offset will be `out.len()`
-        wchildren!(node)[child_index].offset = out.len() as u64;
+        let old_offset = {
+            let node_guard = node.read().await;
+            let children = node_guard.children.children.read().await;
+            children
+                .get(child_index)
+                .ok_or_else(|| HyperbeeError::CorruptTree("staged child index disappeared".into()))?
+                .offset
+        };
+        // The child's node is pushed into `out` so its offset will be `out.len()`.
+        let mut children = wchildren!(node);
+        let child = children
+            .get_mut(child_index)
+            .ok_or_else(|| HyperbeeError::CorruptTree("staged child index disappeared".into()))?;
+        child.offset = u64::try_from(out.len()).map_err(|_| {
+            HyperbeeError::CorruptTree("too many staged nodes to encode".into())
+        })?;
+        drop(children);
 
-        let childs_node = nodes[old_offset as usize].clone();
+        let old_offset = usize::try_from(old_offset)
+            .map_err(|e| HyperbeeError::U64ToUsizeConversionError(old_offset, e))?;
+        let childs_node = nodes.get(old_offset).ok_or_else(|| {
+            HyperbeeError::CorruptTree(format!(
+                "staged child offset {old_offset} is outside {} nodes",
+                nodes.len()
+            ))
+        })?.clone();
         // Push the child's node into the output
         out.push(childs_node.clone());
         // stage the child's nodes children to be reordered
         child_stack.append(&mut take_children_with_seq(&childs_node, seq).await);
     }
-    out
+    Ok(out)
 }
 
 /// Deserialize bytes from a Hypercore block into [`Node`]s.
-fn make_node_vec<B: Buf>(buf: B, blocks: Shared<Blocks>) -> Result<Vec<SharedNode>, DecodeError> {
-    Ok(YoloIndex::decode(buf)?
-        .levels
-        .iter()
-        .map(|level| {
-            let keys = level.keys.iter().map(|k| KeyValue::new(*k)).collect();
-            let mut children = vec![];
-            for i in (0..(level.children.len())).step_by(2) {
-                children.push(Child::new(level.children[i], level.children[i + 1]));
-            }
-            Arc::new(RwLock::new(Node::new(keys, children, blocks.clone())))
-        })
-        .collect())
+fn make_node_vec<B: Buf>(buf: B, blocks: Shared<Blocks>) -> Result<Vec<SharedNode>, HyperbeeError> {
+    let index = YoloIndex::decode(buf)?;
+    if index.levels.is_empty() {
+        return Err(HyperbeeError::CorruptTree(
+            "mutation block contains no tree levels".into(),
+        ));
+    }
+    let mut nodes = Vec::with_capacity(index.levels.len());
+    for level in &index.levels {
+        if level.children.len() % 2 != 0 {
+            return Err(HyperbeeError::CorruptTree(
+                "tree level contains an incomplete child reference".into(),
+            ));
+        }
+        let keys = level.keys.iter().map(|k| KeyValue::new(*k)).collect();
+        let children = level
+            .children
+            .chunks_exact(2)
+            .map(|child| Child::new(child[0], child[1]))
+            .collect();
+        nodes.push(Arc::new(RwLock::new(Node::new(
+            keys,
+            children,
+            blocks.clone(),
+        ))));
+    }
+    Ok(nodes)
 }
 
 /// A "block" from a [`Hypercore`](hypercore::Hypercore) deserialized into the form used in
@@ -208,14 +245,14 @@ impl BlockEntry {
     /// Get a [`Node`] from this [`BlockEntry`] at the provided `offset`.
     /// offset is the offset of the node within the hypercore block
     pub fn get_tree_node(&self, offset: u64) -> Result<SharedNode, HyperbeeError> {
-        Ok(self
-            .nodes
-            .get(
-                usize::try_from(offset)
-                    .map_err(|e| HyperbeeError::U64ToUsizeConversionError(offset, e))?,
-            )
-            .expect("offset *should* always point to a real node")
-            .clone())
+        let index = usize::try_from(offset)
+            .map_err(|e| HyperbeeError::U64ToUsizeConversionError(offset, e))?;
+        self.nodes.get(index).cloned().ok_or_else(|| {
+            HyperbeeError::CorruptTree(format!(
+                "node offset {offset} is outside block with {} nodes",
+                self.nodes.len()
+            ))
+        })
     }
 
     pub async fn is_deletion(&self, seq: u64) -> bool {
@@ -236,7 +273,9 @@ impl Debug for BlockEntry {
         write!(f, "BlockEntry {{ ")?;
         let mut nodes = vec![];
         for node in self.nodes.iter() {
-            nodes.push(node.try_read().unwrap());
+            if let Ok(node) = node.try_read() {
+                nodes.push(node);
+            }
         }
         f.debug_list().entries(nodes).finish()?;
         write!(f, "}}")

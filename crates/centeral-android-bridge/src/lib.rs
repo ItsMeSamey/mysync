@@ -5,7 +5,6 @@ use centeral_sdk::protocol::{Request, Response};
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -15,24 +14,6 @@ struct MobileRuntime {
     runtime: tokio::runtime::Runtime,
     provider: Option<centeral::service::ServiceRuntime>,
     swarm: Option<Arc<centeral::net::Swarm>>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "frame", rename_all = "snake_case")]
-enum PairFrame {
-    #[serde(rename = "device_pair_request")]
-    Request {
-        code: String,
-        device_name: String,
-        platform: String,
-    },
-    #[serde(rename = "device_pair_approved")]
-    Approved {
-        seed: Vec<u8>,
-        devices: Vec<centeral_sdk::protocol::DeviceRecord>,
-    },
-    #[serde(rename = "device_pair_denied")]
-    Denied { reason: String },
 }
 
 impl MobileRuntime {
@@ -59,21 +40,27 @@ impl MobileRuntime {
     }
 
     fn ensure_device_transport_identity(&self) -> Result<(), String> {
-        if self.device_seed_path().is_file() {
-            return Ok(());
+        let path = self.device_seed_path();
+        match std::fs::read_to_string(&path) {
+            Ok(value) => {
+                decode_seed(&value, "device transport seed")?;
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
         }
+
         let seed: [u8; 32] = rand::random();
-        std::fs::write(self.device_seed_path(), hex::encode(seed))
-            .map_err(|error| error.to_string())
+        write_secret_seed(&path, seed)
     }
 
-    fn transport_keypair(&self, account_seed: [u8; 32]) -> peeroxide::KeyPair {
-        std::fs::read_to_string(self.device_seed_path())
-            .ok()
-            .and_then(|value| hex::decode(value.trim()).ok())
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            .map(peeroxide::KeyPair::from_seed)
-            .unwrap_or_else(|| peeroxide::KeyPair::from_seed(account_seed))
+    fn transport_keypair(&self) -> Result<peeroxide::KeyPair, String> {
+        let value = std::fs::read_to_string(self.device_seed_path())
+            .map_err(|error| format!("failed to read device transport identity: {error}"))?;
+        Ok(peeroxide::KeyPair::from_seed(decode_seed(
+            &value,
+            "device transport seed",
+        )?))
     }
 
     fn start_provider(&mut self, keypair: peeroxide::KeyPair) -> Result<(), String> {
@@ -84,7 +71,7 @@ impl MobileRuntime {
             .try_into()
             .map_err(|_| "account seed is invalid".to_string())?;
         let account_public_key = keypair.public_key;
-        let transport_keypair = self.transport_keypair(seed);
+        let transport_keypair = self.transport_keypair()?;
         let swarm = self.runtime.block_on(centeral::net::start_for_account(
             transport_keypair,
             account_public_key,
@@ -140,6 +127,49 @@ impl MobileRuntime {
         );
         serde_json::to_string(&snapshot).map_err(|error| error.to_string())
     }
+}
+
+fn decode_seed(value: &str, label: &str) -> Result<[u8; 32], String> {
+    hex::decode(value.trim())
+        .map_err(|error| format!("{label} is invalid: {error}"))?
+        .try_into()
+        .map_err(|_| format!("{label} must contain exactly 32 bytes"))
+}
+
+fn write_secret_seed(path: &Path, seed: [u8; 32]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "device seed path has no parent directory".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temporary = path.with_extension(format!("tmp-{:016x}", rand::random::<u64>()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|error| error.to_string())?;
+        if let Err(error) = file
+            .write_all(hex::encode(seed).as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.to_string());
+        }
+    }
+    #[cfg(not(unix))]
+    if let Err(error) = std::fs::write(&temporary, hex::encode(seed)) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 static MOBILE: OnceLock<Mutex<Option<MobileRuntime>>> = OnceLock::new();
@@ -293,8 +323,10 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRestoreAcc
                 .import_seed(seed)
                 .map_err(|error| error.to_string())?;
             // A recovery key restores the account, not the old machine's
-            // transport identity. Give this installation its own device key;
-            // the signed account hello enrolls it in the linked-device list.
+            // transport identity. Give this installation its own device key.
+            // Existing devices do not auto-enroll unknown transports from an
+            // account signature alone; joining their linked-device mesh still
+            // requires an explicit pairing flow.
             runtime.ensure_device_transport_identity()?;
             runtime.start_provider(identity.keypair())?;
             runtime.identity_json()
@@ -312,145 +344,56 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
     platform: JString<'_>,
 ) -> jstring {
     let result = rust_string(&mut env, &payload).and_then(|payload| {
-        let payload = payload.trim();
-        let parsed = serde_json::from_str::<serde_json::Value>(payload).ok();
-        let (account_key, device_key, code, endpoints) = if let Some(payload) = parsed {
-            let invite_type = payload.get("type").and_then(|value| value.as_str());
-            if invite_type.is_some() && invite_type != Some("centeral_device_invite") {
-                return Err("this QR code is not a Centeral device invite".to_string());
-            }
-            let account_key: [u8; 32] = hex::decode(
-                payload
-                    .get("account_public_key")
-                    .and_then(|value| value.as_str())
-                    .ok_or_else(|| "invite is missing its account public key".to_string())?,
-            )
-            .map_err(|error| error.to_string())?
-            .try_into()
-            .map_err(|_| "invite account public key is invalid".to_string())?;
-            let code = payload
-                .get("code")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| "invite is missing its code".to_string())?
-                .to_string();
-            let device_key = payload
-                .get("device_public_key")
-                .and_then(|value| value.as_str())
-                .map(|value| {
-                    hex::decode(value)
-                        .map_err(|error| error.to_string())?
-                        .try_into()
-                        .map_err(|_| "invite device public key is invalid".to_string())
-                })
-                .transpose()?
-                .unwrap_or(account_key);
-            let endpoints = payload
-                .get("endpoints")
-                .and_then(|value| value.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|value| value.as_str().map(str::to_owned))
-                .collect();
-            (Some(account_key), Some(device_key), code, endpoints)
-        } else {
-            let code = payload
-                .strip_prefix("centeral://device/")
-                .unwrap_or(payload)
-                .trim()
-                .to_ascii_uppercase();
-            if !code.starts_with("CNT-") {
-                return Err("enter a Centeral pairing code or scan its QR code".to_string());
-            }
-            (None, None, code, Vec::new())
-        };
         let device_name = rust_string(&mut env, &device_name)?;
         let platform = rust_string(&mut env, &platform)?;
-        with_mobile(|mobile| {
-            let temporary_seed: [u8; 32] = rand::random();
-            let temporary = peeroxide::KeyPair::from_seed(temporary_seed);
-            let temporary_public_key = hex::encode(temporary.public_key);
-            let swarm = mobile.runtime.block_on(centeral::net::start(temporary))?;
-            let (seed, devices) = mobile.runtime.block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(10 * 60), async {
-                    // Pair on the single-use invite rendezvous, not the account
-                    // topic. Existing devices normally use device-specific
-                    // transport keys, so their encrypted peer key is not the
-                    // account public key carried in a QR payload.
-                    if let Some(device_key) = device_key {
-                        // Explicit endpoint hints are tied to the inviting
-                        // device's transport identity, which is distinct from
-                        // the account identity on every installation.
-                        if endpoints.is_empty() {
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(4),
-                                swarm.connect_peer(device_key),
-                            )
-                            .await;
-                        } else {
-                            // A broken or filtered LAN route must never
-                            // prevent the pairing-code rendezvous fallback.
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(4),
-                                swarm.connect_peer_at(device_key, &endpoints),
-                            )
-                            .await;
-                        }
-                    }
-                    swarm.connect_pairing_code(&code).await?;
-                    let mut pairing_peer = None;
-                    loop {
-                        match swarm.receive().await {
-                            Some(centeral::net::NetworkEvent::Connected { peer }) => {
-                                pairing_peer = Some(peer);
-                                let request = PairFrame::Request {
-                                    code: code.clone(),
-                                    device_name: device_name.clone(),
-                                    platform: platform.clone(),
-                                };
-                                let bytes = serde_json::to_vec(&request)
-                                    .map_err(|error| error.to_string())?;
-                                swarm.send(peer, bytes).await?;
-                            }
-                            Some(centeral::net::NetworkEvent::Frame { peer, bytes })
-                                if pairing_peer == Some(peer) =>
-                            {
-                                if let Ok(PairFrame::Approved { seed, devices }) =
-                                    serde_json::from_slice(&bytes)
-                                {
-                                    let seed: [u8; 32] = seed.try_into().map_err(|_| {
-                                        "received account seed is invalid".to_string()
-                                    })?;
-                                    if let Some(expected) = account_key
-                                        && peeroxide::KeyPair::from_seed(seed).public_key
-                                            != expected
-                                    {
-                                        return Err(
-                                            "paired device returned the wrong account identity"
-                                                .to_string(),
-                                        );
-                                    }
-                                    return Ok((seed, devices));
-                                }
-                                if let Ok(PairFrame::Denied { reason }) =
-                                    serde_json::from_slice(&bytes)
-                                {
-                                    return Err(reason);
-                                }
-                            }
-                            Some(_) => {}
-                            None => return Err("pairing connection closed".to_string()),
-                        }
-                    }
-                })
-                .await
-                .map_err(|_| "device approval timed out".to_string())?
-            })?;
+        let (runtime, files_dir) = {
+            let guard = mobile()
+                .lock()
+                .map_err(|_| "mobile provider lock is unavailable".to_string())?;
+            let mobile = guard
+                .as_ref()
+                .ok_or_else(|| "Centeral has not been bootstrapped".to_string())?;
+            match mobile.account_store().load() {
+                Ok(_) => {
+                    return Err(
+                        "this installation is already authenticated; log out before pairing"
+                            .to_string(),
+                    );
+                }
+                Err(centeral_core::Error::AccountMissing(_)) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            (mobile.runtime.handle().clone(), mobile.files_dir.clone())
+        };
+        let pairing = runtime.block_on(centeral::service::request_device_pairing(
+            &payload,
+            &device_name,
+            &platform,
+        ))?;
+        let seed = pairing.account_seed();
+        let temporary_seed = pairing.device_seed();
+        let temporary_public_key = pairing.device_id();
+        // The global mobile lock is deliberately not held while waiting for
+        // remote approval. Re-check state before committing because another
+        // foreground action may have created an account in the meantime.
+        let commit = with_mobile(|mobile| {
+            if mobile.files_dir != files_dir {
+                return Err("mobile runtime changed while pairing; retry pairing".to_string());
+            }
+            match mobile.account_store().load() {
+                Ok(_) => {
+                    return Err(
+                        "account state changed while pairing; retry after logging out".to_string(),
+                    );
+                }
+                Err(centeral_core::Error::AccountMissing(_)) => {}
+                Err(error) => return Err(error.to_string()),
+            }
             let identity = mobile
                 .account_store()
                 .import_seed(seed)
                 .map_err(|error| error.to_string())?;
-            std::fs::write(mobile.device_seed_path(), hex::encode(temporary_seed))
-                .map_err(|error| error.to_string())?;
+            write_secret_seed(&mobile.device_seed_path(), temporary_seed)?;
             let public_key = identity.public_key_hex();
             centeral::service::import_paired_devices(
                 &mobile
@@ -462,11 +405,17 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                 temporary_public_key,
                 device_name,
                 platform,
-                devices,
+                pairing.devices().to_vec(),
             )?;
             mobile.start_provider(identity.keypair())?;
             mobile.identity_json()
-        })
+        });
+        if commit.is_ok() {
+            // Finalize the single-use invite only after the account credential,
+            // transport identity, registry import, and provider startup are durable.
+            let _ = runtime.block_on(pairing.commit());
+        }
+        commit
     });
     java_string(&mut env, result)
 }

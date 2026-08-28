@@ -58,4 +58,6 @@ pub enum HyperbeeError {
     BatchClosed,
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),
+    #[error("Corrupt Hyperbee tree: {0}")]
+    CorruptTree(String),
 }

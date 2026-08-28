@@ -117,31 +117,38 @@ impl Children {
     }
 
     #[tracing::instrument(skip(self, new_children))]
-    async fn insert(&self, index: usize, new_children: Vec<Child>) {
+    async fn insert(&self, index: usize, new_children: Vec<Child>) -> Result<(), HyperbeeError> {
         if new_children.is_empty() {
             trace!("no children to insert, do nothing");
-            return;
+            return Ok(());
         }
 
-        let replace_split_child = match new_children.is_empty() {
-            true => 0,
-            false => 1,
-        };
+        let mut children = self.children.write().await;
+        if index >= children.len() {
+            return Err(HyperbeeError::CorruptTree(format!(
+                "cannot replace child {index} in node with {} children",
+                children.len()
+            )));
+        }
         trace!(
             "replacing child @ [{}] with [{}] children.",
             index,
             new_children.len()
         );
-        self.children
-            .write()
-            .await
-            .splice(index..(index + replace_split_child), new_children);
+        children.splice(index..index + 1, new_children);
+        Ok(())
     }
 
     #[tracing::instrument(skip(self))]
     async fn get_child(&self, index: usize) -> Result<Shared<Node>, HyperbeeError> {
         let (seq, offset) = {
-            let child_ref = &self.children.read().await[index].clone();
+            let children = self.children.read().await;
+            let child_ref = children.get(index).ok_or_else(|| {
+                HyperbeeError::CorruptTree(format!(
+                    "child index {index} is out of bounds for {} children",
+                    children.len()
+                ))
+            })?;
             (child_ref.seq, child_ref.offset)
         };
         let block = self
@@ -239,7 +246,12 @@ impl Node {
 
     #[tracing::instrument(skip(self))]
     async fn get_key_value(&self, index: usize) -> Result<KeyValueData, HyperbeeError> {
-        let KeyValue { seq, .. } = self.keys[index];
+        let KeyValue { seq, .. } = *self.keys.get(index).ok_or_else(|| {
+            HyperbeeError::CorruptTree(format!(
+                "key index {index} is out of bounds for {} keys",
+                self.keys.len()
+            ))
+        })?;
         let key = self
             .blocks
             .read()
@@ -270,10 +282,25 @@ impl Node {
 
     /// Insert a key and it's children into [`self`].
     #[tracing::instrument(skip(self, key_ref, children, range))]
-    async fn insert(&mut self, key_ref: KeyValue, children: Vec<Child>, range: Range<usize>) {
+    async fn insert(
+        &mut self,
+        key_ref: KeyValue,
+        children: Vec<Child>,
+        range: Range<usize>,
+    ) -> Result<(), HyperbeeError> {
+        if range.start > range.end || range.end > self.keys.len() {
+            return Err(HyperbeeError::CorruptTree(format!(
+                "invalid key insertion range {}..{} for {} keys",
+                range.start,
+                range.end,
+                self.keys.len()
+            )));
+        }
         trace!("inserting [{}] children", children.len());
-        self.keys.splice(range.clone(), vec![key_ref]);
-        self.children.insert(range.start, children).await;
+        let child_index = range.start;
+        self.keys.splice(range, vec![key_ref]);
+        self.children.insert(child_index, children).await?;
+        Ok(())
     }
 }
 

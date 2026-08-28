@@ -16,12 +16,13 @@ pub enum Resource {
 
 /// Independent capabilities. Write implies read; Admin implies all data access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[repr(u8)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
-    Read,
-    Write,
-    Admin,
-    OpenTunnel,
+    Read = 0,
+    Write = 1,
+    Admin = 2,
+    OpenTunnel = 3,
 }
 
 /// A signed, portable capability grant.
@@ -68,10 +69,11 @@ impl Grant {
             ));
         }
         use ed25519_dalek::{Signer, SigningKey};
-        let seed: [u8; 32] = issuer.secret_key()[..32].try_into().unwrap();
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&issuer.secret_key()[..32]);
         grant.signature = hex::encode(
             SigningKey::from_bytes(&seed)
-                .sign(&grant.signable())
+                .sign(&grant.signable()?)
                 .to_bytes(),
         );
         Ok(grant)
@@ -85,7 +87,7 @@ impl Grant {
             .map_err(|_| Error::Protocol("signature must be 64 bytes".into()))?;
         let key =
             VerifyingKey::from_bytes(&self.issuer).map_err(|e| Error::Protocol(e.to_string()))?;
-        key.verify(&self.signable(), &Signature::from_bytes(&signature_array))
+        key.verify(&self.signable()?, &Signature::from_bytes(&signature_array))
             .map_err(|_| Error::PermissionDenied("invalid grant signature".into()))
     }
 
@@ -104,13 +106,13 @@ impl Grant {
                     && self.capabilities.contains(&Capability::Write)))
     }
 
-    fn signable(&self) -> Vec<u8> {
+    fn signable(&self) -> Result<Vec<u8>> {
         // Fixed field order and length-prefixed variable fields make this stable
         // for implementations in other languages.
         let mut out = b"centeral/grant\0".to_vec();
         out.extend_from_slice(&self.issuer);
         out.extend_from_slice(&self.subject);
-        let resource = serde_json::to_vec(&self.resource).expect("serializable resource");
+        let resource = serde_json::to_vec(&self.resource)?;
         out.extend_from_slice(&(resource.len() as u32).to_be_bytes());
         out.extend_from_slice(&resource);
         out.extend_from_slice(&(self.capabilities.len() as u16).to_be_bytes());
@@ -120,7 +122,7 @@ impl Grant {
         out.extend_from_slice(&self.not_before_ms.to_be_bytes());
         out.extend_from_slice(&self.expires_at_ms.unwrap_or(u64::MAX).to_be_bytes());
         out.extend_from_slice(&self.nonce);
-        out
+        Ok(out)
     }
 }
 
@@ -133,9 +135,10 @@ pub struct AccessControl {
 
 impl AccessControl {
     pub fn register(&mut self, resource: Resource, owner: [u8; 32]) -> Result<()> {
-        if self.owners.insert(resource, owner).is_some() {
+        if self.owners.contains_key(&resource) {
             return Err(Error::InvalidInput("resource is already registered".into()));
         }
+        self.owners.insert(resource, owner);
         Ok(())
     }
 
@@ -238,6 +241,18 @@ mod tests {
         assert!(!grant.active_at(9));
         assert!(grant.active_at(10));
         assert!(!grant.active_at(20));
+    }
+
+    #[test]
+    fn duplicate_registration_does_not_replace_owner() {
+        let first = Identity::from_seed([1; 32]);
+        let second = Identity::from_seed([2; 32]);
+        let resource = Resource::Kv("settings".into());
+        let mut acl = AccessControl::default();
+        acl.register(resource.clone(), first.public_key()).unwrap();
+        assert!(acl.register(resource.clone(), second.public_key()).is_err());
+        assert!(acl.check(&first.public_key(), &resource, Capability::Admin, 0));
+        assert!(!acl.check(&second.public_key(), &resource, Capability::Admin, 0));
     }
 
     #[test]

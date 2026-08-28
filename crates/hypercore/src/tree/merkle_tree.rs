@@ -119,7 +119,14 @@ impl MerkleTree {
                                 ),
                             });
                         }
-                        let data = infos[i].data.as_ref().expect("checked missing root above");
+                        let data = infos[i].data.as_ref().ok_or_else(|| {
+                            HypercoreError::CorruptStorage {
+                                store: Store::Tree,
+                                context: Some(format!(
+                                    "stored Merkle root {index} unexpectedly has no data"
+                                )),
+                            }
+                        })?;
                         let node = node_from_bytes(&index, data)?;
                         byte_length = byte_length.checked_add(node.length).ok_or_else(|| {
                             HypercoreError::CorruptStorage {
@@ -213,13 +220,13 @@ impl MerkleTree {
     }
 
     /// Flush committed made changes to the tree
-    pub(crate) fn flush(&mut self) -> Box<[StoreInfo]> {
+    pub(crate) fn flush(&mut self) -> Result<Box<[StoreInfo]>, HypercoreError> {
         let mut infos_to_flush: Vec<StoreInfo> = Vec::new();
         if self.truncated {
             infos_to_flush.extend(self.flush_truncation());
         }
-        infos_to_flush.extend(self.flush_nodes());
-        infos_to_flush.into_boxed_slice()
+        infos_to_flush.extend(self.flush_nodes()?);
+        Ok(infos_to_flush.into_boxed_slice())
     }
 
     /// Resolve a logical byte seek using only Merkle nodes that are logically present.
@@ -489,7 +496,11 @@ impl MerkleTree {
     /// later surviving blocks still need the cleared subtree's authenticated byte
     /// length to calculate their offsets. A zero-hash node is therefore persisted as
     /// address metadata; all logical Merkle lookups continue to treat it as missing.
-    pub(crate) fn clear_node(&mut self, index: u64, node: Option<&Node>) -> StoreInfo {
+    pub(crate) fn clear_node(
+        &mut self,
+        index: u64,
+        node: Option<&Node>,
+    ) -> Result<StoreInfo, HypercoreError> {
         self.unflushed.remove(index);
         #[cfg(feature = "cache")]
         if let Some(cache) = &self.node_cache {
@@ -497,15 +508,20 @@ impl MerkleTree {
         }
 
         let Some(node) = node else {
-            return StoreInfo::new_delete(Store::Tree, index * NODE_SIZE, NODE_SIZE);
+            let offset = index.checked_mul(NODE_SIZE).ok_or_else(|| HypercoreError::BadArgument {
+                context: "Merkle tree clear offset overflow".into(),
+            })?;
+            return Ok(StoreInfo::new_delete(Store::Tree, offset, NODE_SIZE));
         };
         let blank = Node::new(index, vec![0; 32], node.length);
         let buffer = (|| {
             let hash = as_array::<32>(&blank.hash)?;
             Ok::<Box<[u8]>, EncodingError>(to_encoded_bytes!(blank.length.as_fixed_width(), hash))
-        })()
-        .expect("blank node encoding has fixed widths");
-        StoreInfo::new_content(Store::Tree, index * NODE_SIZE, &buffer)
+        })()?;
+        let offset = index.checked_mul(NODE_SIZE).ok_or_else(|| HypercoreError::BadArgument {
+            context: "Merkle tree clear offset overflow".into(),
+        })?;
+        Ok(StoreInfo::new_content(Store::Tree, offset, &buffer))
     }
 
     /// Load a raw tree node for packed-storage address calculations. Unlike normal
@@ -746,7 +762,9 @@ impl MerkleTree {
                     (
                         Some(DataHash {
                             index: block.index,
-                            nodes: p.nodes.expect("nodes need to be present"),
+                            nodes: p.nodes.ok_or_else(|| HypercoreError::InvalidOperation {
+                                context: "block proof completed without Merkle nodes".into(),
+                            })?,
                         }),
                         None,
                     )
@@ -755,7 +773,9 @@ impl MerkleTree {
                         None,
                         Some(DataHash {
                             index: hash.index,
-                            nodes: p.nodes.expect("nodes need to be set"),
+                            nodes: p.nodes.ok_or_else(|| HypercoreError::InvalidOperation {
+                                context: "hash proof completed without Merkle nodes".into(),
+                            })?,
                         }),
                     )
                 } else {
@@ -775,7 +795,9 @@ impl MerkleTree {
                 Some(DataUpgrade {
                     start: upgrade.start,
                     length: upgrade.length,
-                    nodes: p.upgrade.expect("nodes need to be set"),
+                    nodes: p.upgrade.ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "upgrade proof completed without Merkle nodes".into(),
+                    })?,
                     additional_nodes: p.additional_upgrade.unwrap_or_default(),
                     signature: signature.map(|signature| signature.to_vec()),
                 })
@@ -1221,7 +1243,7 @@ impl MerkleTree {
         vec![StoreInfo::new_truncate(Store::Tree, offset)]
     }
 
-    pub(crate) fn flush_nodes(&mut self) -> Vec<StoreInfo> {
+    pub(crate) fn flush_nodes(&mut self) -> Result<Vec<StoreInfo>, HypercoreError> {
         let mut infos_to_flush: Vec<StoreInfo> = Vec::with_capacity(self.unflushed.len());
         for (_, node) in self.unflushed.drain() {
             let buffer = (|| {
@@ -1230,15 +1252,15 @@ impl MerkleTree {
                     node.length.as_fixed_width(),
                     hash
                 ))
-            })()
-            .expect("Encoding u64 should not fail");
-            infos_to_flush.push(StoreInfo::new_content(
-                Store::Tree,
-                node.index * 40,
-                &buffer,
-            ));
+            })()?;
+            let offset = node.index.checked_mul(NODE_SIZE).ok_or_else(|| {
+                HypercoreError::BadArgument {
+                    context: "Merkle tree flush offset overflow".into(),
+                }
+            })?;
+            infos_to_flush.push(StoreInfo::new_content(Store::Tree, offset, &buffer));
         }
-        infos_to_flush
+        Ok(infos_to_flush)
     }
 
     /// Validates given hypercore index and returns tree index
@@ -1940,7 +1962,11 @@ impl MerkleTree {
                 for info in infos {
                     let index = index_from_info(info);
                     if !info.miss {
-                        let node = node_from_bytes(&index, info.data.as_ref().unwrap())?;
+                        let data = info.data.as_ref().ok_or_else(|| HypercoreError::CorruptStorage {
+                            store: Store::Tree,
+                            context: Some(format!("tree node {index} read returned no data")),
+                        })?;
+                        let node = node_from_bytes(&index, data)?;
                         #[cfg(feature = "cache")]
                         if !node.blank
                             && let Some(node_cache) = &self.node_cache

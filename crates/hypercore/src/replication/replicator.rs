@@ -77,8 +77,11 @@ impl RangeRegistry {
         linear: bool,
         blocks: Option<Vec<u64>>,
     ) -> u64 {
-        let id = self.next_id.max(1);
-        self.next_id = id.checked_add(1).unwrap_or(1).max(1);
+        let mut id = self.next_id.max(1);
+        while self.ranges.contains_key(&id) {
+            id = id.checked_add(1).unwrap_or(1);
+        }
+        self.next_id = id.checked_add(1).unwrap_or(1);
         self.ranges.insert(
             id,
             RangeEntry {
@@ -231,8 +234,13 @@ impl RequestRegistry {
         end: u64,
         force: bool,
     ) -> PendingRequest {
-        let id = self.next_seek_id.max(1);
-        self.next_seek_id = id.checked_add(1).unwrap_or(1).max(1);
+        let mut id = self.next_seek_id.max(1);
+        while self.pending.keys().any(|request| {
+            matches!(request, PendingRequest::Seek { id: existing, .. } if *existing == id)
+        }) {
+            id = id.checked_add(1).unwrap_or(1);
+        }
+        self.next_seek_id = id.checked_add(1).unwrap_or(1);
         let request = PendingRequest::Seek {
             id,
             bytes,
@@ -298,11 +306,9 @@ impl RequestLease {
         }
         let request = *self
             .request
-            .lock()
-            .expect("replicator request lease poisoned");
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.requests
-            .lock()
-            .expect("replicator request registry poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .detach(request, self.force);
     }
 
@@ -312,12 +318,10 @@ impl RequestLease {
         }
         let mut request = self
             .request
-            .lock()
-            .expect("replicator request lease poisoned");
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut requests = self
             .requests
-            .lock()
-            .expect("replicator request registry poisoned");
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(next) = requests.update_seek(*request, start, end) else {
             return false;
         };
@@ -417,8 +421,7 @@ impl RangeLease {
             return;
         }
         self.ranges
-            .lock()
-            .expect("replicator range registry poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .detach(self.id);
     }
 }
@@ -667,8 +670,7 @@ impl Replicator {
     ) -> RequestRef {
         let request = self
             .requests
-            .lock()
-            .expect("replicator request registry poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .attach_seek(bytes, padding, start, end, force);
         RequestRef::new(request, force, &self.requests)
     }
@@ -686,16 +688,14 @@ impl Replicator {
     ) -> RangeRef {
         let id = self
             .ranges
-            .lock()
-            .expect("replicator range registry poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .attach(start, end, linear, blocks);
         RangeRef::new(id, &self.ranges)
     }
 
     fn request(&self, request: PendingRequest, force: bool) -> RequestRef {
         self.requests
-            .lock()
-            .expect("replicator request registry poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .attach(request, force);
         RequestRef::new(request, force, &self.requests)
     }
@@ -706,8 +706,7 @@ impl Replicator {
     ) -> Result<Vec<PendingRequest>, HypercoreError> {
         let mut pending = self
             .requests
-            .lock()
-            .expect("replicator request registry poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .pending();
         let mut seen = pending.iter().copied().collect::<BTreeSet<_>>();
         if self.options.eager_upgrade {
@@ -737,8 +736,7 @@ impl Replicator {
             .unwrap_or(core.length());
         let mut ranges = self
             .ranges
-            .lock()
-            .expect("replicator range registry poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clamp(core)?;
         if ranges.is_empty() {
             return Ok(pending);
@@ -919,8 +917,11 @@ impl Replicator {
         is_initiator: bool,
         handshake_hash: [u8; 64],
     ) -> (PeerId, WireHandshake, Option<WireMessage>) {
-        let id = self.next_peer;
-        self.next_peer = self.next_peer.checked_add(1).unwrap_or(1).max(1);
+        let mut id = self.next_peer.max(1);
+        while self.peers.contains_key(&id) {
+            id = id.checked_add(1).unwrap_or(1);
+        }
+        self.next_peer = id.checked_add(1).unwrap_or(1);
         let mut peer = Peer::new(is_initiator, handshake_hash);
         // Replicator owns eager upgrade/reorg scheduling. Keep Peer policy
         // disabled here so Sync handling cannot allocate an untracked wire
@@ -1258,8 +1259,7 @@ impl Replicator {
     /// Mirror JS `replicator.onupgrade()` for a locally published head change.
     pub(crate) fn on_local_upgrade(&mut self, core: &Hypercore) -> Vec<(PeerId, WireMessage)> {
         self.requests
-            .lock()
-            .expect("replicator request registry poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .complete(PendingRequest::Upgrade);
         self.upgrade_sync_frames(core)
     }
@@ -1530,8 +1530,7 @@ impl Replicator {
                         }
                     }
                     self.requests
-                        .lock()
-                        .expect("replicator request registry poisoned")
+                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                         .complete(request);
                 }
 
@@ -1632,8 +1631,7 @@ impl Replicator {
         let include_latest_block = self.options.always_latest_block
             || self
                 .ranges
-                .lock()
-                .expect("replicator range registry poisoned")
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                 .wants_latest_block();
 
         for request in pending.iter().copied() {
@@ -1649,8 +1647,7 @@ impl Replicator {
                 let forced_block = matches!(request, PendingRequest::Get(_))
                     && self
                         .requests
-                        .lock()
-                        .expect("replicator request registry poisoned")
+                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                         .forced(request);
                 if !forced_block {
                     continue;
@@ -1671,8 +1668,7 @@ impl Replicator {
                 let block_priority = if matches!(request, PendingRequest::Get(_))
                     && self
                         .requests
-                        .lock()
-                        .expect("replicator request registry poisoned")
+                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                         .explicit(request)
                 {
                     1
@@ -1815,8 +1811,7 @@ impl Replicator {
 
                     let block_priority = if self
                         .requests
-                        .lock()
-                        .expect("replicator request registry poisoned")
+                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                         .explicit(*request)
                     {
                         1

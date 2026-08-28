@@ -413,15 +413,15 @@ impl Hypercore {
         let mut bitfield = if let Some(provider) = corestore_bitfield_provider {
             Bitfield::with_provider(crate::Store::Bitfield, provider)
         } else {
-            match Bitfield::open(None) {
+            match Bitfield::open(None)? {
                 Either::Right(value) => value,
                 Either::Left(instruction) => {
                     let info = storage.read_info(instruction).await?;
-                    match Bitfield::open(Some(info)) {
+                    match Bitfield::open(Some(info))? {
                         Either::Right(value) => value,
                         Either::Left(instruction) => {
                             let info = storage.read_info(instruction).await?;
-                            match Bitfield::open(Some(info)) {
+                            match Bitfield::open(Some(info))? {
                                 Either::Right(value) => value,
                                 Either::Left(_) => {
                                     return Err(HypercoreError::InvalidOperation {
@@ -448,15 +448,15 @@ impl Hypercore {
         let marks = if let Some(provider) = corestore_mark_provider {
             Bitfield::with_provider(crate::Store::Mark, provider)
         } else {
-            match Bitfield::open_for(crate::Store::Mark, None) {
+            match Bitfield::open_for(crate::Store::Mark, None)? {
                 Either::Right(value) => value,
                 Either::Left(instruction) => {
                     let info = storage.read_info(instruction).await?;
-                    match Bitfield::open_for(crate::Store::Mark, Some(info)) {
+                    match Bitfield::open_for(crate::Store::Mark, Some(info))? {
                         Either::Right(value) => value,
                         Either::Left(instruction) => {
                             let info = storage.read_info(instruction).await?;
-                            match Bitfield::open_for(crate::Store::Mark, Some(info)) {
+                            match Bitfield::open_for(crate::Store::Mark, Some(info))? {
                                 Either::Right(value) => value,
                                 Either::Left(_) => {
                                     return Err(HypercoreError::InvalidOperation {
@@ -553,7 +553,7 @@ impl Hypercore {
             // Do the same when repairing legacy hints so the corrected header is durable.
             let infos = bitfield.flush();
             storage.flush_infos(&infos).await?;
-            let infos = tree.flush();
+            let infos = tree.flush()?;
             storage.flush_infos(&infos).await?;
             let infos = oplog_open_outcome
                 .oplog
@@ -650,8 +650,7 @@ impl Hypercore {
     #[cfg(feature = "shared-core")]
     pub(crate) fn register_snapshot_reorg_limit(&self, limit: &Arc<AtomicU64>) {
         self.snapshot_reorg_limits
-            .lock()
-            .expect("snapshot reorg registry poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(Arc::downgrade(limit));
     }
 
@@ -659,8 +658,7 @@ impl Hypercore {
     fn lower_snapshot_reorg_limits(&self, length: u64) {
         let mut limits = self
             .snapshot_reorg_limits
-            .lock()
-            .expect("snapshot reorg registry poisoned");
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         limits.retain(|limit| {
             let Some(limit) = limit.upgrade() else {
                 return false;
@@ -1048,15 +1046,15 @@ impl Hypercore {
         let mut bitfield = if let Some(provider) = corestore_bitfield_provider {
             Bitfield::with_provider(crate::Store::Bitfield, provider)
         } else {
-            match Bitfield::open(None) {
+            match Bitfield::open(None)? {
                 Either::Right(value) => value,
                 Either::Left(instruction) => {
                     let info = self.storage.read_info(instruction).await?;
-                    match Bitfield::open(Some(info)) {
+                    match Bitfield::open(Some(info))? {
                         Either::Right(value) => value,
                         Either::Left(instruction) => {
                             let info = self.storage.read_info(instruction).await?;
-                            match Bitfield::open(Some(info)) {
+                            match Bitfield::open(Some(info))? {
                                 Either::Right(value) => value,
                                 Either::Left(_) => {
                                     return Err(HypercoreError::InvalidOperation {
@@ -1078,15 +1076,15 @@ impl Hypercore {
         let marks = if let Some(provider) = corestore_mark_provider {
             Bitfield::with_provider(crate::Store::Mark, provider)
         } else {
-            match Bitfield::open_for(crate::Store::Mark, None) {
+            match Bitfield::open_for(crate::Store::Mark, None)? {
                 Either::Right(value) => value,
                 Either::Left(instruction) => {
                     let info = self.storage.read_info(instruction).await?;
-                    match Bitfield::open_for(crate::Store::Mark, Some(info)) {
+                    match Bitfield::open_for(crate::Store::Mark, Some(info))? {
                         Either::Right(value) => value,
                         Either::Left(instruction) => {
                             let info = self.storage.read_info(instruction).await?;
-                            match Bitfield::open_for(crate::Store::Mark, Some(info)) {
+                            match Bitfield::open_for(crate::Store::Mark, Some(info))? {
                                 Either::Right(value) => value,
                                 Either::Left(_) => {
                                     return Err(HypercoreError::InvalidOperation {
@@ -1843,7 +1841,8 @@ impl Hypercore {
         if let Some(signature) = signature {
             changeset.verify_and_set_signature(signature, &verifier)?;
         } else {
-            changeset.hash_and_sign(&verifier, signing_key.expect("signing key checked above"))?;
+            let signing_key = signing_key.ok_or(HypercoreError::NotWritable)?;
+            changeset.hash_and_sign(&verifier, signing_key)?;
         }
 
         let bitfield_update = BitfieldUpdate {
@@ -2472,11 +2471,11 @@ impl Hypercore {
         if byte_range.length == 0 {
             return Ok(Some(Vec::new()));
         }
-        let data = match self.block_store.read(&byte_range, None) {
+        let data = match self.block_store.read(&byte_range, None)? {
             Either::Right(value) => value,
             Either::Left(instruction) => {
                 let info = self.storage.read_info(instruction).await?;
-                match self.block_store.read(&byte_range, Some(info)) {
+                match self.block_store.read(&byte_range, Some(info))? {
                     Either::Right(value) => value,
                     Either::Left(_) => {
                         return Err(HypercoreError::InvalidOperation {
@@ -2667,7 +2666,7 @@ impl Hypercore {
         let tree_deletes = tree_clear_nodes
             .iter()
             .map(|(index, node)| self.tree.clear_node(*index, node.as_ref()))
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
         self.storage.flush_infos(&tree_deletes).await?;
 
         if self.should_flush_bitfield_and_tree_and_oplog() {
@@ -3236,7 +3235,9 @@ impl Hypercore {
                 context: "Partial signature requires an authenticated tree signature".into(),
             })?;
         let raw: [u8; 64] = if signature.len() == 64 {
-            signature.try_into().expect("length checked")
+            signature.try_into().map_err(|_| HypercoreError::InvalidSignature {
+                context: "Partial signature has an invalid raw length".into(),
+            })?
         } else {
             MultiSignature::decode(signature)?
                 .proofs
@@ -3682,7 +3683,11 @@ impl Hypercore {
                 context: "Remote proof is shorter than its discovery key".into(),
             });
         }
-        let discovery_key: [u8; 32] = remote_proof[..32].try_into().expect("length checked above");
+        let discovery_key: [u8; 32] = remote_proof[..32].try_into().map_err(|_| {
+            HypercoreError::BadArgument {
+                context: "Remote proof discovery key has an invalid length".into(),
+            }
+        })?;
         if discovery_key != self.discovery_key() {
             return Ok(false);
         }
@@ -3724,7 +3729,7 @@ impl Hypercore {
         for node in &upgrade.nodes {
             self.tree.add_node(node.clone());
         }
-        let infos = self.tree.flush();
+        let infos = self.tree.flush()?;
         if let Err(error) = self.storage.flush_infos(&infos).await {
             self.tree = tree_checkpoint;
             return Err(error);
@@ -3783,7 +3788,7 @@ impl Hypercore {
             return Ok(false);
         }
 
-        let infos = self.tree.flush_nodes();
+        let infos = self.tree.flush_nodes()?;
         if let Err(error) = self.storage.flush_infos(&infos).await {
             self.tree = tree_checkpoint;
             return Err(error);
@@ -4023,10 +4028,11 @@ impl Hypercore {
             // Shared proofs are authenticated by an existing local Merkle root, but
             // JS still refuses to persist a supplied manifest whose hash is not the
             // core key. Compat manifests are not persisted on this path.
-            let manifest = proof
-                .manifest
-                .as_ref()
-                .expect("learned_manifest implies manifest");
+            let manifest = proof.manifest.as_ref().ok_or_else(|| {
+                HypercoreError::InvalidOperation {
+                    context: "Proof learned a manifest without carrying one".into(),
+                }
+            })?;
             if crate::crypto::manifest_hash(manifest)? != self.key {
                 return Err(HypercoreError::InvalidChecksum {
                     context: "Manifest hash does not match core key".into(),
@@ -4212,10 +4218,10 @@ impl Hypercore {
         let header_key_pair_checkpoint = self.header.key_pair.clone();
         let writable_checkpoint = self.writable;
 
-        self.key_pair
-            .as_mut()
-            .expect("key pair checked above")
-            .secret = None;
+        let key_pair = self.key_pair.as_mut().ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "Writable core lost its key pair during key-pair removal".into(),
+        })?;
+        key_pair.secret = None;
         // Hypercore 11 oplog headers only carry `keyPair` when the writable
         // secret is present. Keep the public-only pair in this Rust session, but
         // remove the persisted key-pair record entirely.
@@ -4445,7 +4451,7 @@ impl Hypercore {
         let result = async {
             let infos = self.bitfield.flush();
             self.storage.flush_infos(&infos).await?;
-            let infos = self.tree.flush();
+            let infos = self.tree.flush()?;
             self.storage.flush_infos(&infos).await?;
             let infos = self.oplog.flush(&self.header, clear_traces)?;
             self.storage.flush_infos(&infos).await?;

@@ -414,10 +414,9 @@ impl Oplog {
     ) -> Result<Entry, HypercoreError> {
         let tree_nodes: Vec<Node> = changeset.nodes.clone();
         let entry: Entry = if changeset.upgraded {
-            let hash = changeset
-                .hash
-                .as_ref()
-                .expect("Upgraded changeset must have a hash before appended");
+            let hash = changeset.hash.as_ref().ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "upgraded changeset has no root hash".into(),
+            })?;
             // JS permits the advanced `append(..., { writable: true })` path to
             // commit an unsigned local head. `c.buffer` represents a null signature
             // as a zero-length field, which is the empty boxed slice here.
@@ -592,7 +591,11 @@ impl Oplog {
         match oplog_slot {
             OplogSlot::FirstHeader => new_header_bits[0] = header_bit,
             OplogSlot::SecondHeader => new_header_bits[1] = header_bit,
-            OplogSlot::Entries => unreachable!("entries are never a header slot"),
+            OplogSlot::Entries => {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Oplog selected entries slot for a header write".into(),
+                });
+            }
         }
 
         let header_size = header.encoded_size()?;
@@ -661,8 +664,9 @@ impl Oplog {
         let ((stored_checksum, combined), data_buff) =
             map_decode!(buffer, [FixedWidthU32<'_>, FixedWidthU32<'_>]);
 
-        let len = usize::try_from(combined >> 2)
-            .expect("Attempted converting to a 32 bit usize on below 32 bit system");
+        let Ok(len) = usize::try_from(combined >> 2) else {
+            return Ok(None);
+        };
 
         if len == 0 || data_buff.len() < len {
             return Ok(None);

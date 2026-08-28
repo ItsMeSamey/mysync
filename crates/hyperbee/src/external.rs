@@ -5,7 +5,6 @@ use libc::size_t;
 
 use std::{
     ffi::{c_char, c_uchar, c_ulonglong, CStr, CString},
-    mem::{forget, ManuallyDrop},
     ptr, slice,
 };
 
@@ -33,14 +32,18 @@ fn to_c<T>(obj: T) -> *mut T {
     Box::into_raw(Box::new(obj))
 }
 
-/// Take a pointer from C and create a Rust thing
-fn from_c<T>(pointer: *mut T) -> ManuallyDrop<Box<T>> {
-    ManuallyDrop::new(unsafe { Box::from_raw(pointer) })
+/// Borrow an object owned by the C caller.
+///
+/// The pointer remains owned by C until the corresponding `close_*` call.
+unsafe fn from_c_ref<'a, T>(pointer: *mut T) -> Option<&'a T> {
+    pointer.as_ref()
 }
 
 #[no_mangle]
 unsafe extern "C" fn deallocate_rust_string(ptr: *mut c_char) {
-    drop(CString::from_raw(ptr));
+    if !ptr.is_null() {
+        drop(CString::from_raw(ptr));
+    }
 }
 
 /// This is intended for the C code to call for deallocating the
@@ -48,7 +51,10 @@ unsafe extern "C" fn deallocate_rust_string(ptr: *mut c_char) {
 /// https://stackoverflow.com/questions/39224904/how-to-expose-a-rust-vect-to-ffi/39270881#39270881
 #[no_mangle]
 unsafe extern "C" fn deallocate_rust_buffer(ptr: *mut u8, len: size_t) {
-    drop(Vec::from_raw_parts(ptr, len, len));
+    if !ptr.is_null() {
+        let slice = std::ptr::slice_from_raw_parts_mut(ptr, len);
+        drop(Box::from_raw(slice));
+    }
 }
 
 pub fn string_from_c_str(c_str: *const c_char) -> Option<String> {
@@ -73,34 +79,39 @@ pub extern "C" fn init_runtime() -> RuntimePointer {
 
 /// Close async runtime
 #[no_mangle]
-pub extern "C" fn close_runtime(rt: RuntimePointer) {
-    let rt = from_c(rt);
-    drop(ManuallyDrop::<Box<Runtime>>::into_inner(rt));
+pub unsafe extern "C" fn close_runtime(rt: RuntimePointer) {
+    if !rt.is_null() {
+        drop(Box::from_raw(rt));
+    }
 }
 
 #[no_mangle]
-pub extern "C" fn close_hyperbee(hb: HbDiskPointer) {
-    let hb = from_c(hb);
-    drop(ManuallyDrop::<Box<Hyperbee>>::into_inner(hb));
+pub unsafe extern "C" fn close_hyperbee(hb: HbDiskPointer) {
+    if !hb.is_null() {
+        drop(Box::from_raw(hb));
+    }
 }
 
-pub fn c_vec_from_vec<T: std::fmt::Debug>(mut vec: Vec<T>) -> (*mut T, size_t) {
-    vec.shrink_to_fit();
-    assert!(vec.len() == vec.capacity());
-    let ptr = vec.as_mut_ptr();
-    let len = vec.len();
-    forget(vec);
+pub fn c_vec_from_vec<T>(vec: Vec<T>) -> (*mut T, size_t) {
+    if vec.is_empty() {
+        return (ptr::null_mut(), 0);
+    }
+    let boxed = vec.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = Box::into_raw(boxed) as *mut T;
     (ptr, len)
 }
 
 /// Load a Hyperbee from a directory
 #[no_mangle]
 // TODO handle errors
-pub extern "C" fn hyperbee_from_storage_directory(
+pub unsafe extern "C" fn hyperbee_from_storage_directory(
     rt: RuntimePointer,
     storage_directory: *const c_char,
 ) -> HyperbeePointer {
-    let rt = from_c(rt);
+    let Some(rt) = from_c_ref(rt) else {
+        return ptr::null_mut();
+    };
     let storage_directory = match string_from_c_str(storage_directory) {
         None => {
             // TODO use tracing: println!("No `storage_directory` provided to connect to");
@@ -116,35 +127,64 @@ pub extern "C" fn hyperbee_from_storage_directory(
     }
 }
 
-fn vec_from_c_vec(bytes: *const c_uchar, bytes_length: size_t) -> Vec<u8> {
-    let bytes = unsafe { slice::from_raw_parts(bytes, bytes_length) };
-    Vec::from(bytes)
+unsafe fn vec_from_c_vec(bytes: *const c_uchar, bytes_length: size_t) -> Option<Vec<u8>> {
+    if bytes_length == 0 {
+        return Some(Vec::new());
+    }
+    if bytes.is_null() {
+        return None;
+    }
+    Some(slice::from_raw_parts(bytes, bytes_length).to_vec())
+}
+
+fn callback_message(message: &str) -> *mut c_char {
+    // Error strings should never contain interior NULs, but replace them rather
+    // than panicking across the C ABI if an upstream error does.
+    let clean = message.replace('\0', "\u{fffd}");
+    CString::new(clean)
+        .unwrap_or_else(|_| CString::default())
+        .into_raw()
 }
 
 #[no_mangle]
-pub extern "C" fn hb_get(
+pub unsafe extern "C" fn hb_get(
     rt: RuntimePointer,
     hb: HbDiskPointer,
     key_buff: *const c_uchar,
     key_size: size_t,
-    callback: HbGetResultCallback,
+    callback: Option<HbGetResultCallback>,
 ) -> i32 {
-    let rt = from_c(rt);
-    let hb = from_c(hb);
-    let rkey = vec_from_c_vec(key_buff, key_size);
+    let Some(callback) = callback else {
+        return -1;
+    };
+    let Some(rt) = from_c_ref(rt) else {
+        return -1;
+    };
+    let Some(hb) = from_c_ref(hb) else {
+        return -1;
+    };
+    let Some(rkey) = vec_from_c_vec(key_buff, key_size) else {
+        return -1;
+    };
 
+    // Clone the Rust handle before spawning. The C caller may legally close its
+    // opaque Hyperbee pointer as soon as this function returns; retaining a
+    // borrowed Box in the task would otherwise become a use-after-free.
+    let hb = hb.clone();
     rt.spawn(async move {
         match hb.get(&rkey).await {
-            Ok(Some((seq, Some(value)))) => {
-                let (vec, size) = c_vec_from_vec(value);
-                let no_error_msg = CString::new("").unwrap().into_raw();
-                unsafe {
-                    callback(0, no_error_msg, seq, vec, size);
-                }
+            Ok(Some((seq, value))) => {
+                let (value_buff, value_len) = value.map(c_vec_from_vec).unwrap_or((ptr::null_mut(), 0));
+                unsafe { callback(0, ptr::null(), seq, value_buff, value_len) };
             }
-            Ok(_) => todo!(),
-            Err(_e) => todo!(),
-        };
+            Ok(None) => {
+                unsafe { callback(0, ptr::null(), 0, ptr::null_mut(), 0) };
+            }
+            Err(error) => {
+                let message = callback_message(&error.to_string());
+                unsafe { callback(1, message, 0, ptr::null_mut(), 0) };
+            }
+        }
     });
     0
 }

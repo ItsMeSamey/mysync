@@ -131,9 +131,11 @@ pub enum Message {
     CreateAccount,
     AccountCreated(Result<peeroxide::KeyPair, String>),
     AccountRestored(Result<peeroxide::KeyPair, String>),
+    DeviceJoined(Result<peeroxide::KeyPair, String>),
     SwarmStarted(Result<Arc<net::Swarm>, String>),
     ServiceStarted(Result<service::ServiceRuntime, String>),
     Poll,
+    PeerPoll,
     SystemAppearance(SystemAppearance),
     AnimationTick,
     NavigationHovered(Option<Tab>),
@@ -183,32 +185,13 @@ pub enum Message {
     AsyncFinished(Result<String, String>),
 }
 
-fn device_seed_path(base_path: &std::path::Path) -> std::path::PathBuf {
-    base_path.join("device-seed")
-}
-
-fn ensure_device_transport_identity(base_path: &std::path::Path) -> Result<(), String> {
-    if device_seed_path(base_path).is_file() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(base_path).map_err(|error| error.to_string())?;
-    let seed: [u8; 32] = rand::random();
-    std::fs::write(device_seed_path(base_path), hex::encode(seed))
-        .map_err(|error| error.to_string())
-}
-
 async fn start_account_swarm(
     account: peeroxide::KeyPair,
     base_path: std::path::PathBuf,
 ) -> Result<Arc<net::Swarm>, String> {
-    ensure_device_transport_identity(&base_path)?;
+    account::ensure_device_identity(&base_path)?;
     let account_public_key = account.public_key;
-    let transport = std::fs::read_to_string(device_seed_path(&base_path))
-        .ok()
-        .and_then(|value| hex::decode(value.trim()).ok())
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        .map(peeroxide::KeyPair::from_seed)
-        .unwrap_or(account);
+    let transport = account::load_device_identity(&base_path)?;
     let swarm = net::start_for_account(transport, account_public_key).await?;
     if swarm.local_public_key() != account_public_key {
         swarm.connect_account(account_public_key).await?;
@@ -220,13 +203,15 @@ pub fn boot() -> (State, Task<Message>) {
     let data_root = directories::BaseDirs::new()
         .map(|dirs| dirs.data_dir().join("centeral"))
         .unwrap_or_else(|| std::path::PathBuf::from("./data"));
-    let (screen, public_key, keypair) = match account::load_keypair() {
-        Some(keypair) => (
+    let (screen, public_key, keypair, account_error) = match account::load_keypair() {
+        Ok(Some(keypair)) => (
             Screen::Dashboard,
             account::public_key_hex(&keypair),
             Some(keypair),
+            None,
         ),
-        None => (Screen::Welcome, String::new(), None),
+        Ok(None) => (Screen::Welcome, String::new(), None, None),
+        Err(error) => (Screen::Welcome, String::new(), None, Some(error)),
     };
     let base_path = account_data_path(&data_root, &public_key);
     let snapshot = service::load_ui_snapshot(&base_path);
@@ -266,7 +251,7 @@ pub fn boot() -> (State, Task<Message>) {
         theme_mode: ThemeMode::System,
         system_dark: true,
         accent: Theme::Dark.palette().primary,
-        status: None,
+        status: account_error.map(|error| (format!("Account: {error}"), false)),
         app_search: String::new(),
         account_search: String::new(),
         peer_key_input: String::new(),
@@ -327,10 +312,30 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.modal = None;
                 state.modal_error = None;
                 state.status = None;
-                if let Err(error) = ensure_device_transport_identity(&state.base_path) {
+                if let Err(error) = account::ensure_device_identity(&state.base_path) {
                     state.modal_error = Some(error);
                     return Task::none();
                 }
+                let swarm_base_path = state.base_path.clone();
+                Task::perform(
+                    start_account_swarm(keypair, swarm_base_path),
+                    Message::SwarmStarted,
+                )
+            }
+            Err(error) => {
+                state.modal_error = Some(error);
+                Task::none()
+            }
+        },
+        Message::DeviceJoined(result) => match result {
+            Ok(keypair) => {
+                state.public_key = account::public_key_hex(&keypair);
+                state.base_path = account_data_path(&state.data_root, &state.public_key);
+                state.snapshot = service::load_ui_snapshot(&state.base_path);
+                state.screen = Screen::Dashboard;
+                state.modal = None;
+                state.modal_error = None;
+                state.status = None;
                 let swarm_base_path = state.base_path.clone();
                 Task::perform(
                     start_account_swarm(keypair, swarm_base_path),
@@ -378,6 +383,16 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                     .collect();
             }
             normalize_selections(state);
+            Task::none()
+        }
+        Message::PeerPoll => {
+            if let Some(swarm) = &state.swarm {
+                state.peer_keys = swarm
+                    .connected_keys()
+                    .into_iter()
+                    .map(hex::encode)
+                    .collect();
+            }
             Task::none()
         }
         Message::SystemAppearance(appearance) => {
@@ -520,7 +535,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             if code.is_empty() {
                 return validation_error(state, "Pairing code is required");
             }
-            Task::perform(join_device(code, name), Message::AsyncFinished)
+            Task::perform(join_device(code, name, state.data_root.clone()), Message::DeviceJoined)
         }
         Message::RestoreAccount => {
             let seed = state.restore_seed_input.trim().to_string();
@@ -805,17 +820,23 @@ async fn create_device_invite() -> Result<String, String> {
     .map_err(|error| error.to_string())
 }
 
-async fn join_device(code: String, name: String) -> Result<String, String> {
-    let code = code
-        .strip_prefix("centeral://device/")
-        .unwrap_or(&code)
-        .to_string();
-    management_client()
-        .await?
-        .join_device(code, name.clone(), std::env::consts::OS)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(format!("{name} linked"))
+async fn join_device(
+    payload: String,
+    name: String,
+    data_root: std::path::PathBuf,
+) -> Result<peeroxide::KeyPair, String> {
+    let name = if name.trim().is_empty() {
+        std::env::var("HOSTNAME").unwrap_or_else(|_| "Desktop".into())
+    } else {
+        name
+    };
+    service::join_device_over_network(
+        &payload,
+        &name,
+        std::env::consts::OS,
+        &data_root,
+    )
+    .await
 }
 
 async fn set_connection_policy(policy: ConnectionPolicy) -> Result<String, String> {
@@ -3199,7 +3220,7 @@ pub fn subscription(state: &State) -> Subscription<Message> {
         Subscription::none()
     };
     let live_refresh = if matches!(state.screen, Screen::Dashboard) {
-        iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Poll)
+        iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::PeerPoll)
     } else {
         Subscription::none()
     };

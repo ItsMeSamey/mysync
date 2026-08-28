@@ -1,13 +1,12 @@
 //! Authenticated local provider used by applications through `centeral-sdk`.
 
-use async_trait::async_trait;
 use blake2::{Blake2b512, Digest};
 use centeral_sdk::protocol::{
     AccountRecord, AppRecord, ConnectionPolicy, ConnectionRequestRecord, ConnectionStatus,
     DeviceInvite, DevicePairingRequestRecord, DeviceRecord, Event, EventRecord, FileEntry,
     GroupMember, GroupRecord, GroupRole, LocalForwardRecord, NotificationRequest, Request,
     ResourceKey, ResourceKind, ResourceRecord, Response, SessionRecord, SessionStatus,
-    SessionTransport, Target, TunnelRecord, TunnelTransport, validate_protocol,
+    SessionTransport, Target, TunnelRecord, TunnelTransport, validate_app_id, validate_protocol,
     validate_resource_id,
 };
 use centeral_sdk::{Handler, Server};
@@ -17,9 +16,10 @@ use chacha20poly1305::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::Sha256;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify, watch};
@@ -27,17 +27,69 @@ use tokio::sync::{Mutex, Notify, watch};
 use crate::backend::{BackendWorker, FileOperation, FileResult};
 
 const MAX_EVENTS_PER_APP: usize = 1_000;
+const MAX_EVENT_BYTES_PER_APP: usize = 32 * 1024 * 1024;
 const MAX_EVENT_POLL: u32 = 1_000;
-const MAX_DATAGRAM: usize = u16::MAX as usize;
+const MAX_DATAGRAM: usize = 65_507;
+const MAX_RELIABLE_PAYLOAD_CHUNK: usize = 3 * 1024 * 1024;
+const MAX_RELIABLE_RELAY_QUEUE: usize = 8;
+const MAX_DATAGRAM_RELAY_QUEUE: usize = 64;
+const MAX_CONNECTION_MESSAGE_BYTES: usize = 4 * 1024;
+const MAX_NOTIFICATION_TITLE_BYTES: usize = 512;
+const MAX_NOTIFICATION_BODY_BYTES: usize = 16 * 1024;
+const MAX_NOTIFICATION_TAG_BYTES: usize = 256;
+const MAX_DISPLAY_NAME_BYTES: usize = 256;
+const MAX_APP_PROTOCOLS: usize = 64;
+const MAX_RESOURCE_METADATA_ENTRIES: usize = 128;
+const MAX_RESOURCE_METADATA_BYTES: usize = 64 * 1024;
+const MAX_RESOURCE_METADATA_KEY_BYTES: usize = 256;
+const MAX_RESOURCE_METADATA_VALUE_BYTES: usize = 4 * 1024;
+const MAX_TUNNEL_HOST_BYTES: usize = 255;
+const MAX_ACCOUNT_GROUPS: usize = 4_096;
+const MAX_GROUP_MEMBERS: usize = 4_096;
+const MAX_GROUP_RESOURCES: usize = 4_096;
+const MAX_TUNNEL_ACL_TARGETS: usize = 1_024;
+const MAX_SESSION_METADATA_ENTRIES: usize = 64;
+const MAX_SESSION_METADATA_BYTES: usize = 16 * 1024;
+const MAX_SESSION_METADATA_KEY_BYTES: usize = 256;
+const MAX_SESSION_METADATA_VALUE_BYTES: usize = 4 * 1024;
+const MAX_SESSION_ID_BYTES: usize = 256;
+const MAX_DURABLE_SESSIONS: usize = 16_384;
+const MAX_SESSION_ROUTES: usize = MAX_GROUP_MEMBERS;
+const MAX_REVISION_BYTES: usize = 256;
+const MAX_REPLICATION_TOMBSTONES: usize = 65_536;
+const MAX_DEVICE_NAME_BYTES: usize = 256;
+const MAX_DEVICE_PLATFORM_BYTES: usize = 128;
+const MAX_ACCOUNT_DEVICES: usize = 256;
+const MAX_REMOTE_ACCOUNT_TRANSPORTS: usize = MAX_ACCOUNT_DEVICES;
+const MAX_PEER_ACCOUNT_MAPPINGS: usize = 32_768;
+const MAX_PENDING_DEVICE_PAIRING_REQUESTS: usize = 64;
+const MAX_PENDING_CONNECTION_REQUESTS: usize = 1_024;
+const MAX_ACCOUNT_APPS: usize = 4_096;
+const MAX_ACCOUNT_RESOURCES: usize = 16_384;
+const MAX_ACCOUNT_PEOPLE: usize = 16_384;
+const MAX_ACCOUNT_TUNNELS: usize = 4_096;
+const MAX_RESOURCE_MUTATION_BYTES: usize = centeral_core::protocol::MAX_FRAME_SIZE;
+const MAX_RESOURCE_PATH_BYTES: usize = 4 * 1024;
+const MAX_RESOURCE_FILE_PATHS: usize = 65_536;
+const MAX_MESSAGE_PAYLOAD_BYTES: usize = 3 * 1024 * 1024;
+const MAX_LOCAL_BINARY_PAYLOAD_BYTES: usize = 3 * 1024 * 1024;
+const MAX_KV_KEY_BYTES: usize = 4 * 1024;
+const MAX_PENDING_RESOURCE_MUTATIONS: usize = 8;
+const MAX_PENDING_RESOURCE_MUTATION_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PENDING_RESOURCE_MUTATIONS_PER_PEER: usize = 2;
+const RESOURCE_MUTATION_ASSEMBLY_TTL_MS: u64 = 60_000;
 const MAX_DEVICE_INVITE_LIFETIME_MS: u64 = 24 * 60 * 60 * 1_000;
+const DEVICE_LAST_SEEN_PERSIST_INTERVAL_MS: u64 = 60_000;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredDeviceInvite {
     code_hash: String,
     expires_at: u64,
+    #[serde(default)]
+    code: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredDevicePairingRequest {
     id: String,
     device_name: String,
@@ -75,22 +127,52 @@ enum PeerFrame {
     ConnectionDecision {
         accepted: bool,
     },
-    Disconnect,
+    ConnectionDecisionAck {
+        accepted: bool,
+    },
+    Disconnect {
+        #[serde(default)]
+        id: String,
+    },
+    DisconnectAck {
+        #[serde(default)]
+        id: String,
+    },
     GroupSync {
         group: GroupRecord,
+        #[serde(default)]
+        revision: String,
+        #[serde(default)]
+        resources: Vec<ResourceRecord>,
+        #[serde(default)]
+        resource_owners: BTreeMap<String, String>,
     },
     GroupDelete {
         group_id: String,
+        #[serde(default)]
+        revision: String,
     },
     DeviceSync {
         devices: Vec<DeviceRecord>,
     },
     AccountStateSync {
+        #[serde(default)]
+        revision: String,
+        #[serde(default)]
+        revisions: AccountStateRevisions,
+        #[serde(default)]
+        entities: AccountEntityRevisions,
         connection_policy: ConnectionPolicy,
         apps: Vec<AppRecord>,
         resources: Vec<ResourceRecord>,
+        #[serde(default)]
+        resource_owners: BTreeMap<String, String>,
         people: Vec<AccountRecord>,
         connection_requests: Vec<ConnectionRequestRecord>,
+        #[serde(default)]
+        pending_connection_decisions: BTreeMap<String, bool>,
+        #[serde(default)]
+        pending_disconnects: BTreeMap<String, String>,
         tunnels: Vec<TunnelRecord>,
     },
     ResourceMutation {
@@ -98,6 +180,15 @@ enum PeerFrame {
         resource: ResourceRecord,
         mutation_id: String,
         mutation: ResourceMutation,
+    },
+    ResourceMutationChunk {
+        group_id: String,
+        resource: ResourceRecord,
+        mutation_id: String,
+        kind: ResourceMutationChunkKind,
+        index: u32,
+        total: u32,
+        bytes: Vec<u8>,
     },
     DevicePairRequest {
         code: String,
@@ -111,6 +202,7 @@ enum PeerFrame {
     DevicePairDenied {
         reason: String,
     },
+    DevicePairCommitted,
     Message {
         app_id: String,
         target: Target,
@@ -142,7 +234,198 @@ enum ResourceMutation {
     FileDelete { path: String },
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum ResourceMutationChunkKind {
+    CoreBlock,
+    FilePut { path: String },
+}
+
+struct PendingResourceMutation {
+    group_id: String,
+    resource: ResourceRecord,
+    kind: ResourceMutationChunkKind,
+    total: u32,
+    chunks: Vec<Option<Vec<u8>>>,
+    received_bytes: usize,
+    updated_at: u64,
+}
+
+struct ResourceMutationFlightGuard {
+    in_flight: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
+    key: (String, String),
+}
+
+impl ResourceMutationFlightGuard {
+    fn acquire(
+        in_flight: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
+        key: (String, String),
+    ) -> Option<Self> {
+        let mut entries = in_flight.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !entries.insert(key.clone()) {
+            return None;
+        }
+        drop(entries);
+        Some(Self { in_flight, key })
+    }
+}
+
+impl Drop for ResourceMutationFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.key);
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AccountStateRevisions {
+    #[serde(default)]
+    connection_policy: String,
+    #[serde(default)]
+    apps: String,
+    #[serde(default)]
+    resources: String,
+    #[serde(default)]
+    people: String,
+    #[serde(default)]
+    connection_requests: String,
+    #[serde(default)]
+    pending_connection_decisions: String,
+    #[serde(default)]
+    pending_disconnects: String,
+    #[serde(default)]
+    tunnels: String,
+}
+
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AccountEntityRevisions {
+    #[serde(default)] apps: BTreeMap<String, String>,
+    #[serde(default)] app_tombstones: BTreeMap<String, String>,
+    #[serde(default)] resources: BTreeMap<String, String>,
+    #[serde(default)] resource_tombstones: BTreeMap<String, String>,
+    #[serde(default)] people: BTreeMap<String, String>,
+    #[serde(default)] people_tombstones: BTreeMap<String, String>,
+    #[serde(default)] connection_requests: BTreeMap<String, String>,
+    #[serde(default)] connection_request_tombstones: BTreeMap<String, String>,
+    #[serde(default)] pending_connection_decisions: BTreeMap<String, String>,
+    #[serde(default)] pending_connection_decision_tombstones: BTreeMap<String, String>,
+    #[serde(default)] pending_disconnects: BTreeMap<String, String>,
+    #[serde(default)] pending_disconnect_tombstones: BTreeMap<String, String>,
+    #[serde(default)] tunnels: BTreeMap<String, String>,
+    #[serde(default)] tunnel_tombstones: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AccountEntityFingerprints {
+    #[serde(default)] apps: BTreeMap<String, String>,
+    #[serde(default)] resources: BTreeMap<String, String>,
+    #[serde(default)] people: BTreeMap<String, String>,
+    #[serde(default)] connection_requests: BTreeMap<String, String>,
+    #[serde(default)] pending_connection_decisions: BTreeMap<String, String>,
+    #[serde(default)] pending_disconnects: BTreeMap<String, String>,
+    #[serde(default)] tunnels: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AccountStateFingerprints {
+    #[serde(default)]
+    connection_policy: String,
+    #[serde(default)]
+    apps: String,
+    #[serde(default)]
+    resources: String,
+    #[serde(default)]
+    people: String,
+    #[serde(default)]
+    connection_requests: String,
+    #[serde(default)]
+    pending_connection_decisions: String,
+    #[serde(default)]
+    pending_disconnects: String,
+    #[serde(default)]
+    tunnels: String,
+}
+
+#[derive(Clone)]
+struct AccountRevisionMetadata {
+    account_state_revision: String,
+    next_mutation_sequence: u64,
+    state_revisions: AccountStateRevisions,
+    entity_revisions: AccountEntityRevisions,
+    state_fingerprints: AccountStateFingerprints,
+    entity_fingerprints: AccountEntityFingerprints,
+}
+
+impl AccountRevisionMetadata {
+    fn snapshot(state: &ServiceState) -> Self {
+        Self {
+            account_state_revision: state.account_state_revision.clone(),
+            next_mutation_sequence: state.next_mutation_sequence,
+            state_revisions: state.account_state_revisions.clone(),
+            entity_revisions: state.account_entity_revisions.clone(),
+            state_fingerprints: state.account_state_fingerprints.clone(),
+            entity_fingerprints: state.account_entity_fingerprints.clone(),
+        }
+    }
+
+    fn restore(self, state: &mut ServiceState) {
+        state.account_state_revision = self.account_state_revision;
+        state.next_mutation_sequence = self.next_mutation_sequence;
+        state.account_state_revisions = self.state_revisions;
+        state.account_entity_revisions = self.entity_revisions;
+        state.account_state_fingerprints = self.state_fingerprints;
+        state.account_entity_fingerprints = self.entity_fingerprints;
+    }
+}
+
+#[derive(Clone)]
+struct GroupRevisionMetadata {
+    revision: Option<String>,
+    tombstone: Option<String>,
+    sequence: Option<u64>,
+}
+
+impl GroupRevisionMetadata {
+    fn snapshot(state: &ServiceState, group_id: &str) -> Self {
+        Self {
+            revision: state.group_revisions.get(group_id).cloned(),
+            tombstone: state.group_tombstones.get(group_id).cloned(),
+            sequence: state.group_revision_sequences.get(group_id).copied(),
+        }
+    }
+
+    fn restore(self, state: &mut ServiceState, group_id: &str) {
+        match self.revision {
+            Some(revision) => { state.group_revisions.insert(group_id.to_string(), revision); }
+            None => { state.group_revisions.remove(group_id); }
+        }
+        match self.tombstone {
+            Some(tombstone) => { state.group_tombstones.insert(group_id.to_string(), tombstone); }
+            None => { state.group_tombstones.remove(group_id); }
+        }
+        match self.sequence {
+            Some(sequence) => { state.group_revision_sequences.insert(group_id.to_string(), sequence); }
+            None => { state.group_revision_sequences.remove(group_id); }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct SessionRoute {
+    account_public_key: String,
+    device_id: Option<String>,
+    initiated_by_local: bool,
+    #[serde(default = "requested_session_status")]
+    status: SessionStatus,
+}
+
+fn requested_session_status() -> SessionStatus {
+    SessionStatus::Requested
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct ServiceState {
     #[serde(default)]
     local_public_key: String,
@@ -153,9 +436,15 @@ struct ServiceState {
     #[serde(default)]
     resources: Vec<ResourceRecord>,
     #[serde(default)]
+    resource_owners: BTreeMap<String, String>,
+    #[serde(default)]
     people: Vec<AccountRecord>,
     #[serde(default)]
     connection_requests: Vec<ConnectionRequestRecord>,
+    #[serde(default)]
+    pending_connection_decisions: BTreeMap<String, bool>,
+    #[serde(default)]
+    pending_disconnects: BTreeMap<String, String>,
     #[serde(default)]
     devices: Vec<DeviceRecord>,
     #[serde(default)]
@@ -165,21 +454,51 @@ struct ServiceState {
     #[serde(default)]
     device_pairing_requests: Vec<StoredDevicePairingRequest>,
     #[serde(default)]
+    pending_pairing_commits: BTreeMap<String, String>,
+    #[serde(default)]
     groups: Vec<GroupRecord>,
+    #[serde(default)]
+    group_revisions: BTreeMap<String, String>,
+    #[serde(default)]
+    group_tombstones: BTreeMap<String, String>,
+    #[serde(default)]
+    account_state_revision: String,
+    #[serde(default)]
+    account_state_revisions: AccountStateRevisions,
+    #[serde(default)]
+    account_entity_revisions: AccountEntityRevisions,
+    #[serde(default)]
+    account_state_fingerprints: AccountStateFingerprints,
+    #[serde(default)]
+    account_entity_fingerprints: AccountEntityFingerprints,
     #[serde(default)]
     sessions: Vec<SessionRecord>,
     #[serde(default)]
-    tunnels: Vec<TunnelRecord>,
+    session_routes: BTreeMap<String, Vec<SessionRoute>>,
     #[serde(default)]
-    events: HashMap<String, Vec<EventRecord>>,
+    tunnels: Vec<TunnelRecord>,
+    #[serde(default, serialize_with = "serialize_events_without_session_payloads")]
+    events: HashMap<String, VecDeque<EventRecord>>,
+    #[serde(skip)]
+    event_bytes: HashMap<String, usize>,
     #[serde(default)]
     next_event_sequence: u64,
     #[serde(default)]
-    seen_mutations: Vec<String>,
+    next_mutation_sequence: u64,
     #[serde(default)]
-    file_tombstones: BTreeMap<String, Vec<String>>,
+    group_revision_sequences: BTreeMap<String, u64>,
+    #[serde(default)]
+    resource_mutation_sequences: BTreeMap<String, u64>,
+    #[serde(default)]
+    kv_revision_sequences: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    seen_mutations: BTreeSet<String>,
+    #[serde(default)]
+    file_tombstones: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     file_revisions: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    pending_resource_deletions: Vec<ResourceKey>,
 }
 
 fn default_connection_policy() -> ConnectionPolicy {
@@ -196,6 +515,35 @@ fn account_hello_bytes(
         "centeral-account-device-alpha\0{account_public_key}\0{device_id}\0{device_name}\0{platform}"
     )
     .into_bytes()
+}
+
+fn bind_peer_account(
+    accounts: &mut HashMap<[u8; 32], String>,
+    peer: [u8; 32],
+    account_public_key: &str,
+    same_account: bool,
+    trusted: bool,
+) -> bool {
+    if let Some(existing) = accounts.get(&peer) {
+        return existing == account_public_key;
+    }
+    if same_account && !trusted {
+        return false;
+    }
+    if accounts.len() >= MAX_PEER_ACCOUNT_MAPPINGS {
+        return false;
+    }
+    if !same_account
+        && accounts
+            .values()
+            .filter(|mapped| mapped.as_str() == account_public_key)
+            .count()
+            >= MAX_REMOTE_ACCOUNT_TRANSPORTS
+    {
+        return false;
+    }
+    accounts.insert(peer, account_public_key.to_string());
+    true
 }
 
 fn verify_account_hello(
@@ -232,12 +580,29 @@ fn verify_account_hello(
     })
 }
 
-type TunnelInput = tokio::sync::mpsc::Sender<(Vec<u8>, bool)>;
+#[derive(Clone)]
+struct TunnelInput {
+    datagram: bool,
+    sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+}
 
 struct LocalForwardTask {
     session_id: String,
     app_id: String,
     abort: tokio::task::AbortHandle,
+}
+
+#[derive(Default)]
+struct CoreMutationIndex {
+    complete: bool,
+    ids: HashSet<[u8; 32]>,
+}
+
+fn mutation_id_fingerprint(mutation_id: &str) -> [u8; 32] {
+    let digest = Sha256::digest(mutation_id.as_bytes());
+    let mut fingerprint = [0_u8; 32];
+    fingerprint.copy_from_slice(&digest);
+    fingerprint
 }
 
 #[derive(Clone)]
@@ -247,12 +612,20 @@ pub struct CenteralService {
     backends: BackendWorker,
     network: Option<Arc<crate::net::Swarm>>,
     pairing_seed: Option<[u8; 32]>,
-    session_peers: Arc<Mutex<HashMap<String, Vec<[u8; 32]>>>>,
     tunnel_inputs: Arc<Mutex<HashMap<String, TunnelInput>>>,
     tunnel_status: Arc<Mutex<HashMap<String, watch::Sender<SessionStatus>>>>,
     local_forwards: Arc<Mutex<HashMap<String, LocalForwardTask>>>,
     peer_accounts: Arc<std::sync::RwLock<HashMap<[u8; 32], String>>>,
+    pending_resource_mutations: Arc<Mutex<HashMap<([u8; 32], String), PendingResourceMutation>>>,
+    resource_mutations_in_flight: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
+    core_mutation_indexes: Arc<Mutex<HashMap<String, CoreMutationIndex>>>,
+    core_mutation_index_locks:
+        Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
+    file_mutation_locks: Arc<
+        std::sync::Mutex<HashMap<(String, String), std::sync::Weak<Mutex<()>>>>,
+    >,
     event_notify: Arc<Notify>,
+    app_event_notifies: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Notify>>>>,
     state_key: Option<[u8; 32]>,
 }
 
@@ -280,11 +653,45 @@ impl CenteralService {
         state_key: Option<[u8; 32]>,
     ) -> Result<Self, String> {
         let mut state = load_state(&base_path, state_key.as_ref())?;
+        let mut dirty = false;
+        for events in state.events.values_mut() {
+            let previous_len = events.len();
+            events.retain(|record| !is_transient_session_event(&record.event));
+            dirty |= events.len() != previous_len;
+        }
+        state.events.retain(|_, events| !events.is_empty());
+        rebuild_event_bytes(&mut state);
+        state.next_event_sequence = state.next_event_sequence.max(
+            unix_millis().saturating_mul(1_000_000),
+        );
+        let stale_forwards = state
+            .sessions
+            .iter_mut()
+            .filter(|session| {
+                session.metadata.get("centeral.local_forward").is_some_and(|value| value == "true")
+                    && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
+            })
+            .map(|session| {
+                session.status = SessionStatus::Closed;
+                (session.id.clone(), session.owner_app.clone(), session.clone())
+            })
+            .collect::<Vec<_>>();
+        dirty |= !stale_forwards.is_empty();
+        for (session_id, app_id, session) in stale_forwards {
+            if let Some(routes) = state.session_routes.get_mut(&session_id) {
+                for route in routes {
+                    route.status = SessionStatus::Closed;
+                }
+            }
+            push_event(&mut state, &app_id, Event::SessionChanged(session));
+        }
         if state.local_public_key.is_empty() {
             state.local_public_key = hex::encode(rand::random::<[u8; 32]>());
+            dirty = true;
         }
         if state.current_device_id.is_empty() {
             state.current_device_id = new_device_id();
+            dirty = true;
         }
         if !state
             .devices
@@ -292,6 +699,7 @@ impl CenteralService {
             .any(|device| device.id == state.current_device_id)
         {
             let now = unix_millis();
+            dirty = true;
             state.devices.push(DeviceRecord {
                 id: state.current_device_id.clone(),
                 name: local_device_name(),
@@ -302,22 +710,91 @@ impl CenteralService {
                 revoked: false,
             });
         }
+        let current_device_id = state.current_device_id.clone();
         for device in &mut state.devices {
-            device.current = device.id == state.current_device_id;
+            let current = device.id == current_device_id;
+            if device.current != current {
+                device.current = current;
+                dirty = true;
+            }
         }
-        persist_state(&base_path, &state, state_key.as_ref())?;
+        // Group/resource ordering clocks are scoped to the object whose remote writers are
+        // authorized to mutate it. Seed these maps when opening older registries that predate
+        // scoped clocks; afterwards the maps are persisted directly.
+        for (group_id, revision) in state
+            .group_revisions
+            .iter()
+            .chain(state.group_tombstones.iter())
+        {
+            if let Some(sequence) = mutation_sequence(revision) {
+                let clock = state
+                    .group_revision_sequences
+                    .entry(group_id.clone())
+                    .or_default();
+                if *clock < sequence {
+                    *clock = sequence;
+                    dirty = true;
+                }
+            }
+        }
+        let legacy_resource_clocks = state
+            .seen_mutations
+            .iter()
+            .filter_map(|id| {
+                Some((
+                    resource_storage_id_from_mutation_id(id)?.to_string(),
+                    mutation_sequence(id)?,
+                ))
+            })
+            .chain(state.file_revisions.iter().flat_map(|(storage_id, paths)| {
+                paths.values().filter_map(move |id| {
+                    mutation_sequence(id).map(|sequence| (storage_id.clone(), sequence))
+                })
+            }))
+            .collect::<Vec<_>>();
+        for (storage_id, sequence) in legacy_resource_clocks {
+            let clock = state
+                .resource_mutation_sequences
+                .entry(storage_id)
+                .or_default();
+            if *clock < sequence {
+                *clock = sequence;
+                dirty = true;
+            }
+        }
+        // Historical core mutation ids are recoverable from the authoritative core
+        // blocks themselves. Keep them only long enough to seed scoped clocks, then
+        // drop the unbounded registry set; exact replay dedupe is rebuilt lazily per
+        // resource after startup.
+        if !state.seen_mutations.is_empty() {
+            state.seen_mutations.clear();
+            dirty = true;
+        }
+
+        // Repair any crash window from older builds where account data reached disk before
+        // its replication revision metadata. Persist only if this or another startup repair
+        // actually changed state; clean restarts should not rewrite the registry.
+        dirty |= prepare_account_state_revision(&mut state)?;
+        if dirty {
+            persist_state(&base_path, &state, state_key.as_ref())?;
+        }
         Ok(Self {
             base_path,
             state: Arc::new(Mutex::new(state)),
             backends: BackendWorker::start()?,
             network: None,
             pairing_seed: None,
-            session_peers: Arc::new(Mutex::new(HashMap::new())),
             tunnel_inputs: Arc::new(Mutex::new(HashMap::new())),
             tunnel_status: Arc::new(Mutex::new(HashMap::new())),
             local_forwards: Arc::new(Mutex::new(HashMap::new())),
             peer_accounts: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            pending_resource_mutations: Arc::new(Mutex::new(HashMap::new())),
+            resource_mutations_in_flight: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            core_mutation_indexes: Arc::new(Mutex::new(HashMap::new())),
+            core_mutation_index_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            file_mutation_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             event_notify: Arc::new(Notify::new()),
+            app_event_notifies: Arc::new(std::sync::Mutex::new(HashMap::new())),
             state_key,
         })
     }
@@ -333,19 +810,40 @@ impl CenteralService {
     }
 
     async fn set_current_device_identity(&self, device_id: String) -> Result<(), String> {
+        validate_public_key(&device_id)?;
         let mut state = self.state.lock().await;
+        if state
+            .devices
+            .iter()
+            .any(|device| device.id == device_id && device.revoked)
+        {
+            return Err(
+                "current transport identity has been revoked; create a new device identity".into(),
+            );
+        }
         if state.current_device_id == device_id {
             return Ok(());
         }
+        let previous_devices = state.devices.clone();
+        let previous_current_device_id = state.current_device_id.clone();
         let old_id = state.current_device_id.clone();
-        if let Some(device) = state.devices.iter_mut().find(|device| device.id == old_id) {
+        if state.devices.iter().any(|device| device.id == device_id) {
+            state.devices.retain(|device| device.id != old_id);
+        } else if let Some(device) = state.devices.iter_mut().find(|device| device.id == old_id) {
             device.id = device_id.clone();
         }
         state.current_device_id = device_id.clone();
         for device in &mut state.devices {
             device.current = device.id == device_id;
         }
-        self.persist(&state)
+        match self.persist(&state) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                state.devices = previous_devices;
+                state.current_device_id = previous_current_device_id;
+                Err(error)
+            }
+        }
     }
 
     async fn run_peer_events(self) {
@@ -361,6 +859,14 @@ impl CenteralService {
                     self.handle_peer_disconnected(peer).await;
                 }
                 crate::net::NetworkEvent::Frame { peer, bytes } => {
+                    if bytes.len() > centeral_core::protocol::MAX_FRAME_SIZE {
+                        tracing::debug!(
+                            peer = %hex::encode(peer),
+                            size = bytes.len(),
+                            "ignored oversized peer frame"
+                        );
+                        continue;
+                    }
                     match serde_json::from_slice(&bytes) {
                         Ok(frame) => self.handle_peer_frame(peer, frame).await,
                         Err(error) => tracing::debug!(
@@ -375,6 +881,51 @@ impl CenteralService {
     }
 
     async fn handle_peer_frame(&self, peer: [u8; 32], frame: PeerFrame) {
+        let frame = match frame {
+            PeerFrame::ResourceMutation {
+                group_id,
+                resource,
+                mutation_id,
+                mutation,
+            } => {
+                if self.peer_is_trusted(peer).await {
+                    self.apply_resource_mutation(
+                        peer,
+                        &group_id,
+                        resource,
+                        &mutation_id,
+                        mutation,
+                    )
+                    .await;
+                }
+                return;
+            }
+            PeerFrame::ResourceMutationChunk {
+                group_id,
+                resource,
+                mutation_id,
+                kind,
+                index,
+                total,
+                bytes,
+            } => {
+                if self.peer_is_trusted(peer).await {
+                    self.handle_resource_mutation_chunk(
+                        peer,
+                        group_id,
+                        resource,
+                        mutation_id,
+                        kind,
+                        index,
+                        total,
+                        bytes,
+                    )
+                    .await;
+                }
+                return;
+            }
+            frame => frame,
+        };
         match &frame {
             PeerFrame::AccountHello {
                 account_public_key,
@@ -391,125 +942,203 @@ impl CenteralService {
                     platform,
                     signature,
                 ) {
-                    if let Ok(mut accounts) = self.peer_accounts.write() {
-                        accounts.insert(peer, account_public_key.clone());
-                    }
-                    let trusted = {
+                    let (trusted, same_account) = {
                         let mut state = self.state.lock().await;
                         let same_account = account_public_key == &state.local_public_key;
-                        let mut changed = None;
                         let own_device = if same_account {
-                            if let Some(device) = state
+                            if let Some(index) = state
                                 .devices
-                                .iter_mut()
-                                .find(|device| device.id == *device_id)
+                                .iter()
+                                .position(|device| device.id == *device_id)
                             {
-                                if !device.revoked {
-                                    device.last_seen_at = unix_millis();
-                                    if !device_name.trim().is_empty() {
-                                        device.name = device_name.trim().into();
-                                    }
-                                    if !platform.trim().is_empty() {
-                                        device.platform = platform.trim().into();
-                                    }
-                                    changed = Some(device.clone());
-                                    true
-                                } else {
+                                if state.devices[index].revoked {
                                     false
+                                } else {
+                                    // AccountHello proves identity and liveness, not metadata
+                                    // freshness. Device name/platform are replicated through
+                                    // DeviceSync; accepting them here lets a reconnecting device
+                                    // roll a newer remote rename back to stale local values.
+                                    let now = unix_millis();
+                                    if now.saturating_sub(state.devices[index].last_seen_at)
+                                        >= DEVICE_LAST_SEEN_PERSIST_INTERVAL_MS
+                                    {
+                                        let previous_device = state.devices[index].clone();
+                                        state.devices[index].last_seen_at = now;
+                                        let changed = state.devices[index].clone();
+                                        let event_rollback = broadcast_event_with_rollback(
+                                            &mut state,
+                                            Event::DeviceChanged(changed),
+                                        );
+                                        if let Err(error) = self.persist(&state) {
+                                            state.devices[index] = previous_device;
+                                            restore_broadcast_events(&mut state, event_rollback);
+                                            tracing::error!(
+                                                %error,
+                                                "failed to persist device hello liveness; rolled back in-memory mutation"
+                                            );
+                                        }
+                                    }
+                                    true
                                 }
                             } else {
-                                let now = unix_millis();
-                                let device = DeviceRecord {
-                                    id: device_id.clone(),
-                                    name: fallback_name(device_name, "Recovered device"),
-                                    platform: fallback_name(platform, "Unknown"),
-                                    added_at: now,
-                                    last_seen_at: now,
-                                    current: false,
-                                    revoked: false,
-                                };
-                                state.devices.push(device.clone());
-                                changed = Some(device);
-                                true
+                                // Account-key possession proves the stable account identity but
+                                // does not enroll an unknown transport. Every linked device also
+                                // receives the account key today, so auto-enrollment here would let
+                                // a revoked device generate a fresh transport key and bypass
+                                // revocation. Fresh transports must complete explicit pairing.
+                                false
                             }
                         } else {
                             false
                         };
-                        if let Some(device) = changed {
-                            broadcast_event(&mut state, Event::DeviceChanged(device));
-                            let _ = self.persist(&state);
-                        }
-                        own_device
-                            || state.people.iter().any(|person| {
-                                person.public_key == *account_public_key
-                                    && person.status == ConnectionStatus::Connected
-                            })
+                        (
+                            own_device
+                                || state.people.iter().any(|person| {
+                                    person.public_key == *account_public_key
+                                        && person.status == ConnectionStatus::Connected
+                                }),
+                            same_account,
+                        )
                     };
+                    let mapping_bound = {
+                        let mut accounts = self
+                            .peer_accounts
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        bind_peer_account(
+                            &mut accounts,
+                            peer,
+                            account_public_key,
+                            same_account,
+                            trusted,
+                        )
+                    };
+                    if !mapping_bound {
+                        tracing::warn!(
+                            peer = %hex::encode(peer),
+                            account = %account_public_key,
+                            "rejected account hello because transport/account binding is invalid or over limit"
+                        );
+                        return;
+                    }
+                    self.send_pending_connection_request(peer, account_public_key)
+                        .await;
+                    self.send_pending_connection_decision(peer, account_public_key)
+                        .await;
+                    self.send_pending_disconnect(peer, account_public_key).await;
+                    if trusted && same_account {
+                        self.finalize_device_pairing(peer).await;
+                    }
                     if trusted {
                         self.sync_peer(peer).await;
+                        self.replay_sessions_for_peer(peer).await;
                     }
                 }
                 return;
             }
             PeerFrame::ConnectionRequest { message } => {
+                if !self.account_control_frame_allowed(peer).await {
+                    return;
+                }
                 self.handle_connection_request(peer, message.clone()).await;
                 return;
             }
             PeerFrame::ConnectionDecision { accepted } => {
-                self.handle_connection_decision(peer, *accepted).await;
-                return;
-            }
-            PeerFrame::Disconnect => {
-                self.handle_peer_disconnected(peer).await;
-                if let Some(network) = &self.network {
-                    network.disconnect(peer);
+                if !self.account_control_frame_allowed(peer).await {
+                    return;
+                }
+                if self.handle_connection_decision(peer, *accepted).await {
+                    self.send_connection_decision_ack(peer, *accepted).await;
                 }
                 return;
             }
-            PeerFrame::GroupSync { group } => {
-                self.apply_group_sync(peer, group.clone()).await;
+            PeerFrame::ConnectionDecisionAck { accepted } => {
+                if !self.account_control_frame_allowed(peer).await {
+                    return;
+                }
+                self.handle_connection_decision_ack(peer, *accepted).await;
                 return;
             }
-            PeerFrame::GroupDelete { group_id } => {
-                self.apply_group_delete(peer, group_id).await;
+            PeerFrame::Disconnect { id } => {
+                if !self.account_control_frame_allowed(peer).await { return; }
+                let account = self.peer_account_id(peer);
+                if self.handle_account_disconnect(peer).await {
+                    let _ = self
+                        .send_direct_peer_frame(peer, &PeerFrame::DisconnectAck { id: id.clone() })
+                        .await;
+                    if self.has_pending_disconnect(&account).await {
+                        self.send_pending_disconnect(peer, &account).await;
+                    } else {
+                        self.disconnect_account_transports(&account).await;
+                        self.peer_accounts
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .retain(|_, mapped| mapped != &account);
+                    }
+                }
                 return;
             }
-            PeerFrame::DeviceSync { devices } => {
-                self.apply_device_sync(peer, devices.clone()).await;
+            PeerFrame::DisconnectAck { id } => {
+                if !self.account_control_frame_allowed(peer).await { return; }
+                self.handle_disconnect_ack(peer, id).await;
                 return;
             }
-            PeerFrame::AccountStateSync {
-                connection_policy,
-                apps,
+            PeerFrame::GroupSync {
+                group,
+                revision,
                 resources,
-                people,
-                connection_requests,
-                tunnels,
+                resource_owners,
             } => {
-                self.apply_account_state_sync(
+                if !self.peer_is_trusted(peer).await { return; }
+                self.apply_group_sync(
                     peer,
-                    *connection_policy,
-                    apps.clone(),
+                    group.clone(),
+                    revision,
                     resources.clone(),
-                    people.clone(),
-                    connection_requests.clone(),
-                    tunnels.clone(),
+                    resource_owners.clone(),
                 )
                 .await;
                 return;
             }
-            PeerFrame::ResourceMutation {
-                group_id,
-                resource,
-                mutation_id,
-                mutation,
+            PeerFrame::GroupDelete { group_id, revision } => {
+                if !self.peer_is_trusted(peer).await { return; }
+                self.apply_group_delete(peer, group_id, revision).await;
+                return;
+            }
+            PeerFrame::DeviceSync { devices } => {
+                if !self.peer_is_trusted(peer).await { return; }
+                self.apply_device_sync(peer, devices.clone()).await;
+                return;
+            }
+            PeerFrame::AccountStateSync {
+                revision,
+                revisions,
+                entities,
+                connection_policy,
+                apps,
+                resources,
+                resource_owners,
+                people,
+                connection_requests,
+                pending_connection_decisions,
+                pending_disconnects,
+                tunnels,
             } => {
-                self.apply_resource_mutation(
+                if !self.peer_is_trusted(peer).await { return; }
+                self.apply_account_state_sync(
                     peer,
-                    group_id,
-                    resource.clone(),
-                    mutation_id,
-                    mutation.clone(),
+                    revision,
+                    revisions.clone(),
+                    entities.clone(),
+                    *connection_policy,
+                    apps.clone(),
+                    resources.clone(),
+                    resource_owners.clone(),
+                    people.clone(),
+                    connection_requests.clone(),
+                    pending_connection_decisions.clone(),
+                    pending_disconnects.clone(),
+                    tunnels.clone(),
                 )
                 .await;
                 return;
@@ -533,48 +1162,107 @@ impl CenteralService {
         ) {
             return;
         }
-        if let PeerFrame::SessionRequest { session, .. } = &frame
-            && session.protocol.starts_with("centeral.tunnel.")
-        {
-            self.handle_tunnel_request(peer, session.clone()).await;
+        if matches!(frame, PeerFrame::DevicePairCommitted) {
+            self.finalize_device_pairing(peer).await;
             return;
         }
-        if let PeerFrame::SessionPayload {
+        if !self.peer_is_trusted(peer).await {
+            return;
+        }
+        if let PeerFrame::SessionRequest { app_id, session } = &frame
+            && !valid_session_record_shape(app_id, session)
+        {
+            return;
+        }
+        if let PeerFrame::SessionRequest { app_id, session } = &frame
+            && matches!(session.protocol.as_str(), "centeral.tunnel.tcp" | "centeral.tunnel.udp")
+        {
+            self.handle_tunnel_request(peer, app_id, session.clone()).await;
+            return;
+        }
+        let tunnel_input = if let PeerFrame::SessionPayload {
+            app_id,
             session_id,
             payload,
             datagram,
-            ..
         } = &frame
-            && let Some(input) = self.tunnel_inputs.lock().await.get(session_id).cloned()
+            && payload.len()
+                <= if *datagram {
+                    MAX_DATAGRAM
+                } else {
+                    MAX_RELIABLE_PAYLOAD_CHUNK
+                }
+            && self
+                .open_session_accepts_peer_for_app(session_id, peer, app_id)
+                .await
         {
-            let _ = input.send((payload.clone(), *datagram)).await;
+            self.tunnel_inputs.lock().await.get(session_id).cloned()
+        } else {
+            None
+        };
+        if let Some(input) = tunnel_input {
+            let PeerFrame::SessionPayload {
+                app_id,
+                session_id,
+                payload,
+                datagram,
+            } = frame
+            else {
+                return;
+            };
+            if input.datagram != datagram {
+                return;
+            }
+            match input.sender.try_send(payload) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) if datagram => {
+                    tracing::debug!(%session_id, "dropping congested UDP tunnel datagram");
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!(%session_id, "closing reliable tunnel because the local relay queue is full");
+                    match self
+                        .record_session_status(&app_id, &session_id, SessionStatus::Closed)
+                        .await
+                    {
+                        Ok(()) => {
+                            let _ = self
+                                .send_transport_frame(
+                                    vec![peer],
+                                    PeerFrame::SessionState {
+                                        app_id,
+                                        session_id,
+                                        status: SessionStatus::Closed,
+                                    },
+                                )
+                                .await;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, %session_id, "failed to persist reliable-tunnel congestion closure");
+                        }
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+            }
             return;
         }
-        if let PeerFrame::SessionState {
-            session_id, status, ..
-        } = &frame
-            && let Some(sender) = self.tunnel_status.lock().await.get(session_id).cloned()
-        {
-            let _ = sender.send(*status);
-        }
-        if let PeerFrame::SessionState {
-            session_id,
-            status: SessionStatus::Closed | SessionStatus::Rejected,
-            ..
-        } = &frame
-        {
-            self.tunnel_inputs.lock().await.remove(session_id);
-        }
+        let mut tunnel_status_update = None;
+        let mut close_session_runtime = None;
+        let mut transient_event_app = None;
         let mut state = self.state.lock().await;
+        let mut session_rollback = None;
+        let mut event_rollback = None;
         match frame {
             PeerFrame::Message {
                 app_id,
                 target,
                 protocol,
                 payload,
-            } if validate_protocol(&protocol)
-                && Self::app_accepts_protocol(&state, &app_id, &protocol) =>
+            } if payload.len() <= MAX_MESSAGE_PAYLOAD_BYTES
+                && validate_protocol(&protocol)
+                && Self::app_accepts_protocol(&state, &app_id, &protocol)
+                && Self::incoming_target_allowed(&state, &self.peer_account_id(peer), &target) =>
             {
+                event_rollback = Some(snapshot_app_events(&state, &app_id));
                 push_event(
                     &mut state,
                     &app_id,
@@ -587,18 +1275,60 @@ impl CenteralService {
                 )
             }
             PeerFrame::SessionRequest { app_id, session } => {
-                if Self::app_accepts_protocol(&state, &app_id, &session.protocol)
-                    && !state
+                if session.status != SessionStatus::Requested {
+                    return;
+                }
+                if session.owner_app == app_id
+                    && Self::app_accepts_protocol(&state, &app_id, &session.protocol)
+                    && Self::incoming_target_allowed(
+                        &state,
+                        &self.peer_account_id(peer),
+                        &session.target,
+                    )
+                {
+                    let existing_session = state
                         .sessions
                         .iter()
-                        .any(|existing| existing.id == session.id)
-                {
-                    state.sessions.push(session.clone());
-                    self.session_peers
-                        .lock()
-                        .await
-                        .insert(session.id.clone(), vec![peer]);
-                    push_event(&mut state, &app_id, Event::SessionRequested(session));
+                        .find(|existing| existing.id == session.id);
+                    if let Some(existing) = existing_session
+                        && !Self::same_live_session_request(existing, &session)
+                    {
+                        return;
+                    }
+                    let route = SessionRoute {
+                        account_public_key: self.peer_account_id(peer),
+                        device_id: Some(hex::encode(peer)),
+                        initiated_by_local: false,
+                        status: SessionStatus::Requested,
+                    };
+                    if !Self::session_route_capacity_available(&state, &session.id, &route) {
+                        return;
+                    }
+                    let route_exists = state
+                        .session_routes
+                        .get(&session.id)
+                        .is_some_and(|routes| routes.iter().any(|existing| {
+                            existing.account_public_key == route.account_public_key
+                                && existing.device_id == route.device_id
+                        }));
+                    if existing_session.is_none() {
+                        session_rollback = Some(snapshot_session_state(&state, &app_id));
+                        if !Self::ensure_session_capacity(&mut state) {
+                            return;
+                        }
+                        state.sessions.push(session.clone());
+                        push_event(&mut state, &app_id, Event::SessionRequested(session.clone()));
+                    }
+                    if !route_exists {
+                        if session_rollback.is_none() {
+                            session_rollback = Some(snapshot_session_state(&state, &app_id));
+                        }
+                        state
+                            .session_routes
+                            .entry(session.id.clone())
+                            .or_default()
+                            .push(route);
+                    }
                 }
             }
             PeerFrame::SessionState {
@@ -606,13 +1336,59 @@ impl CenteralService {
                 session_id,
                 status,
             } => {
-                if let Some(session) = state
+                let Some(index) = state
                     .sessions
-                    .iter_mut()
-                    .find(|session| session.id == session_id && session.owner_app == app_id)
+                    .iter()
+                    .position(|session| session.id == session_id && session.owner_app == app_id)
+                else {
+                    return;
+                };
+                let Some(existing_routes) = state.session_routes.get(&session_id) else {
+                    return;
+                };
+                if !existing_routes
+                    .iter()
+                    .any(|route| self.route_matches_peer(route, peer))
+                    || existing_routes.iter().any(|route| {
+                        self.route_matches_peer(route, peer)
+                            && !Self::valid_session_transition(route.status, status)
+                    })
                 {
-                    session.status = status;
-                    let changed = session.clone();
+                    return;
+                }
+                if existing_routes.iter().any(|route| {
+                    self.route_matches_peer(route, peer) && route.status != status
+                }) {
+                    session_rollback = Some(snapshot_session_state(&state, &app_id));
+                }
+                let Some(routes) = state.session_routes.get_mut(&session_id) else {
+                    return;
+                };
+                let mut changed_route = false;
+                let peer_device = hex::encode(peer);
+                for route in routes.iter_mut().filter(|route| self.route_matches_peer(route, peer)) {
+                    if route.status != status {
+                        route.status = status;
+                        if route.initiated_by_local
+                            && status == SessionStatus::Open
+                            && route.device_id.is_none()
+                        {
+                            // An account/group wildcard is only a discovery route. Once one
+                            // concrete transport accepts, bind the capability to that exact
+                            // device so another device on the account cannot inherit it.
+                            route.device_id = Some(peer_device.clone());
+                        }
+                        changed_route = true;
+                    }
+                }
+                let aggregate = Self::aggregate_route_status(routes);
+                tunnel_status_update = Some((session_id.clone(), aggregate));
+                if matches!(aggregate, SessionStatus::Closed | SessionStatus::Rejected) {
+                    close_session_runtime = Some(session_id.clone());
+                }
+                if changed_route && state.sessions[index].status != aggregate {
+                    state.sessions[index].status = aggregate;
+                    let changed = state.sessions[index].clone();
                     push_event(&mut state, &app_id, Event::SessionChanged(changed));
                 }
             }
@@ -622,7 +1398,21 @@ impl CenteralService {
                 payload,
                 datagram,
             } => {
-                let valid = state.sessions.iter().any(|session| {
+                let max_payload = if datagram {
+                    MAX_DATAGRAM
+                } else {
+                    MAX_RELIABLE_PAYLOAD_CHUNK
+                };
+                if payload.len() > max_payload {
+                    return;
+                }
+                let peer_open = state
+                    .session_routes
+                    .get(&session_id)
+                    .is_some_and(|routes| routes.iter().any(|route| {
+                        route.status == SessionStatus::Open && self.route_matches_peer(route, peer)
+                    }));
+                let valid = peer_open && state.sessions.iter().any(|session| {
                     session.id == session_id
                         && session.owner_app == app_id
                         && session.status == SessionStatus::Open
@@ -636,6 +1426,7 @@ impl CenteralService {
                 if !valid {
                     return;
                 }
+                transient_event_app = Some(app_id.clone());
                 let event = if datagram {
                     Event::SessionDatagram {
                         session_id,
@@ -652,20 +1443,85 @@ impl CenteralService {
             PeerFrame::Message { .. } => return,
             PeerFrame::DevicePairRequest { .. }
             | PeerFrame::DevicePairApproved { .. }
-            | PeerFrame::DevicePairDenied { .. } => return,
+            | PeerFrame::DevicePairDenied { .. }
+            | PeerFrame::DevicePairCommitted => return,
             PeerFrame::AccountHello { .. }
             | PeerFrame::ConnectionRequest { .. }
             | PeerFrame::ConnectionDecision { .. }
-            | PeerFrame::Disconnect
+            | PeerFrame::ConnectionDecisionAck { .. }
+            | PeerFrame::Disconnect { .. }
+            | PeerFrame::DisconnectAck { .. }
             | PeerFrame::GroupSync { .. }
             | PeerFrame::GroupDelete { .. }
             | PeerFrame::DeviceSync { .. }
             | PeerFrame::AccountStateSync { .. }
-            | PeerFrame::ResourceMutation { .. } => return,
+            | PeerFrame::ResourceMutation { .. }
+            | PeerFrame::ResourceMutationChunk { .. } => return,
         }
+        if (session_rollback.is_some() || event_rollback.is_some())
+            && let Err(error) = self.persist(&state)
+        {
+            if let Some(rollback) = session_rollback {
+                restore_session_state(&mut state, rollback);
+            } else if let Some(rollback) = event_rollback {
+                restore_app_events(&mut state, rollback);
+            }
+            tracing::warn!("persist incoming peer event: {error}; rolled back in-memory event");
+            return;
+        }
+        drop(state);
+        if let Some(app_id) = transient_event_app {
+            self.notify_app_event(&app_id);
+        }
+        if let Some((session_id, status)) = tunnel_status_update
+            && let Some(sender) = self.tunnel_status.lock().await.get(&session_id).cloned()
+        {
+            let _ = sender.send(status);
+        }
+        if let Some(session_id) = close_session_runtime {
+            self.tunnel_inputs.lock().await.remove(&session_id);
+            self.tunnel_status.lock().await.remove(&session_id);
+        }
+    }
+
+    async fn finalize_device_pairing(&self, peer: [u8; 32]) -> bool {
+        let device_id = hex::encode(peer);
+        let mut state = self.state.lock().await;
+        let Some(code_hash) = state.pending_pairing_commits.get(&device_id).cloned() else {
+            return false;
+        };
+        let previous_invites = state.device_invites.clone();
+        let previous_requests = state.device_pairing_requests.clone();
+        let previous_commits = state.pending_pairing_commits.clone();
+        let consumed_code = state
+            .device_invites
+            .iter()
+            .find(|invite| invite.code_hash == code_hash)
+            .map(|invite| invite.code.clone())
+            .filter(|code| !code.is_empty());
+        state.pending_pairing_commits.remove(&device_id);
+        state
+            .device_pairing_requests
+            .retain(|request| request.id != device_id);
+        state
+            .device_invites
+            .retain(|invite| invite.code_hash != code_hash);
         if let Err(error) = self.persist(&state) {
-            tracing::warn!("persist incoming peer event: {error}");
+            state.device_invites = previous_invites;
+            state.device_pairing_requests = previous_requests;
+            state.pending_pairing_commits = previous_commits;
+            tracing::warn!(%error, %device_id, "failed to finalize durable device pairing");
+            return false;
         }
+        drop(state);
+        if let (Some(network), Some(code)) = (&self.network, consumed_code) {
+            if let Err(error) = network.unannounce_pairing_code(&code).await {
+                tracing::debug!(%error, "failed to stop consumed pairing-code announcement");
+            }
+        }
+        self.event_notify.notify_waiters();
+        self.broadcast_devices().await;
+        true
     }
 
     async fn handle_device_pair_request(
@@ -675,7 +1531,10 @@ impl CenteralService {
         device_name: &str,
         platform: &str,
     ) {
-        if self.pairing_seed.is_none() {
+        if self.pairing_seed.is_none()
+            || device_name.len() > MAX_DEVICE_NAME_BYTES
+            || platform.len() > MAX_DEVICE_PLATFORM_BYTES
+        {
             return;
         }
         let now = unix_millis();
@@ -688,23 +1547,60 @@ impl CenteralService {
             return;
         };
         let id = hex::encode(peer);
+        if state
+            .devices
+            .iter()
+            .any(|device| device.id == id && device.revoked)
+        {
+            return;
+        }
         let expires_at = invite.expires_at;
         let code_hash = invite.code_hash.clone();
+        if state
+            .pending_pairing_commits
+            .iter()
+            .any(|(device_id, pending_hash)| device_id != &id && pending_hash == &code_hash)
+        {
+            return;
+        }
+        let device_name = fallback_name(device_name, "Device");
+        let platform = fallback_name(platform, "Android");
+        if state
+            .device_pairing_requests
+            .iter()
+            .any(|request| request.id == id && request.expires_at > now)
+        {
+            // Pairing requests are immutable once pending. This prevents a holder of
+            // the pairing capability from forcing registry rewrites by varying display
+            // metadata on retries.
+            return;
+        }
+        if state
+            .device_pairing_requests
+            .iter()
+            .filter(|request| request.expires_at > now)
+            .count()
+            >= MAX_PENDING_DEVICE_PAIRING_REQUESTS
+        {
+            return;
+        }
+        let previous_requests = state.device_pairing_requests.clone();
         state
             .device_pairing_requests
-            .retain(|request| request.expires_at > now && request.id != id);
+            .retain(|request| request.expires_at > now);
         state
             .device_pairing_requests
             .push(StoredDevicePairingRequest {
                 id,
-                device_name: fallback_name(device_name, "Device"),
-                platform: fallback_name(platform, "Android"),
+                device_name,
+                platform,
                 requested_at: now,
                 expires_at,
                 code_hash,
             });
         if let Err(error) = self.persist(&state) {
-            tracing::warn!(%error, "failed to persist device pairing request");
+            state.device_pairing_requests = previous_requests;
+            tracing::warn!(%error, "failed to persist device pairing request; rolled back in-memory request");
             return;
         }
         self.event_notify.notify_waiters();
@@ -735,12 +1631,20 @@ impl CenteralService {
             if let Err(response) = Self::validate_target(&state, &target) {
                 return *response;
             }
-            let peers = Self::target_peers(&state, &target);
-            if peers.len() != 1 {
+            if matches!(target, Target::Group { .. }) {
                 return rejected(
                     "target",
                     "a local TCP forward must target one account or device, not an entire group",
                 );
+            }
+            let mut peers = self.resolve_target_transports(&state, &target);
+            if peers.is_empty() {
+                return rejected("network", "no connected transport for local forward target");
+            }
+            peers.truncate(1);
+            let rollback = snapshot_session_state(&state, app_id);
+            if !Self::ensure_session_capacity(&mut state) {
+                return rejected("session_limit", "durable session limit reached");
             }
             let session = SessionRecord {
                 id: new_id(),
@@ -749,12 +1653,18 @@ impl CenteralService {
                 protocol: "centeral.tunnel.tcp".into(),
                 transport: SessionTransport::ReliableStream,
                 status: SessionStatus::Requested,
-                metadata: BTreeMap::from([("tunnel_id".into(), tunnel_id.clone())]),
+                metadata: BTreeMap::from([
+                    ("tunnel_id".into(), tunnel_id.clone()),
+                    ("centeral.local_forward".into(), "true".into()),
+                ]),
                 created_at: unix_millis(),
             };
+            let routes = Self::target_session_routes(&state, &session.target);
             state.sessions.push(session.clone());
+            state.session_routes.insert(session.id.clone(), routes);
             push_event(&mut state, app_id, Event::SessionChanged(session.clone()));
             if let Err(error) = self.persist(&state) {
+                restore_session_state(&mut state, rollback);
                 return rejected("storage", &error);
             }
             (session, peers)
@@ -762,22 +1672,19 @@ impl CenteralService {
 
         let forward_id = new_id();
         let peer = peers[0];
-        let (input, mut incoming) = tokio::sync::mpsc::channel::<(Vec<u8>, bool)>(256);
+        let (input, mut incoming) =
+            tokio::sync::mpsc::channel::<Vec<u8>>(MAX_RELIABLE_RELAY_QUEUE);
         let (status_tx, mut status_rx) = watch::channel(SessionStatus::Requested);
-        self.tunnel_inputs
-            .lock()
-            .await
-            .insert(session.id.clone(), input);
+        self.tunnel_inputs.lock().await.insert(
+            session.id.clone(),
+            TunnelInput { datagram: false, sender: input },
+        );
         self.tunnel_status
             .lock()
             .await
             .insert(session.id.clone(), status_tx);
-        self.session_peers
-            .lock()
-            .await
-            .insert(session.id.clone(), peers.clone());
         if let Err(error) = self
-            .send_peer_frame(
+            .send_transport_frame(
                 peers,
                 PeerFrame::SessionRequest {
                     app_id: app_id.into(),
@@ -788,19 +1695,35 @@ impl CenteralService {
         {
             self.tunnel_inputs.lock().await.remove(&session.id);
             self.tunnel_status.lock().await.remove(&session.id);
-            self.session_peers.lock().await.remove(&session.id);
+            let mut state = self.state.lock().await;
+            let rollback = snapshot_session_state(&state, app_id);
+            state.sessions.retain(|item| item.id != session.id);
+            state.session_routes.remove(&session.id);
+            if let Err(persist_error) = self.persist(&state) {
+                restore_session_state(&mut state, rollback);
+                return rejected(
+                    "storage",
+                    &format!(
+                        "{error}; additionally failed to persist failed-session cleanup: {persist_error}"
+                    ),
+                );
+            }
             return rejected("network", &error);
         }
 
         let inputs = self.tunnel_inputs.clone();
         let statuses = self.tunnel_status.clone();
-        let session_peers = self.session_peers.clone();
         let forwards = self.local_forwards.clone();
         let network = self.network.clone();
+        let service = self.clone();
         let task_session_id = session.id.clone();
         let task_forward_id = forward_id.clone();
         let task_app_id = app_id.to_string();
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
+            if start_rx.await.is_err() {
+                return;
+            }
             let relay = async {
                 tokio::time::timeout(std::time::Duration::from_secs(20), async {
                     loop {
@@ -827,7 +1750,7 @@ impl CenteralService {
                 loop {
                     tokio::select! {
                         input = incoming.recv() => {
-                            let Some((payload, false)) = input else { break };
+                            let Some(payload) = input else { break };
                             use tokio::io::AsyncWriteExt;
                             socket.write_all(&payload).await.map_err(|error| error.to_string())?;
                         }
@@ -853,22 +1776,34 @@ impl CenteralService {
             .await;
             inputs.lock().await.remove(&task_session_id);
             statuses.lock().await.remove(&task_session_id);
-            session_peers.lock().await.remove(&task_session_id);
             forwards.lock().await.remove(&task_forward_id);
-            let _ = send_network_frame(
-                &network,
-                peer,
-                &PeerFrame::SessionState {
-                    app_id: task_app_id,
-                    session_id: task_session_id,
-                    status: if relay.is_ok() {
-                        SessionStatus::Closed
-                    } else {
-                        SessionStatus::Rejected
-                    },
-                },
-            )
-            .await;
+            let final_status = match *status_rx.borrow() {
+                SessionStatus::Requested | SessionStatus::Rejected => SessionStatus::Rejected,
+                SessionStatus::Open | SessionStatus::Closed => SessionStatus::Closed,
+            };
+            match service
+                .record_session_status(&task_app_id, &task_session_id, final_status)
+                .await
+            {
+                Ok(()) => {
+                    let _ = send_network_frame(
+                        &network,
+                        peer,
+                        &PeerFrame::SessionState {
+                            app_id: task_app_id,
+                            session_id: task_session_id,
+                            status: final_status,
+                        },
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, session_id = %task_session_id, "failed to persist local-forward terminal state");
+                }
+            }
+            if let Err(error) = relay {
+                tracing::debug!(%error, session_id = %task_session_id, "local forward relay stopped");
+            }
         });
         self.local_forwards.lock().await.insert(
             forward_id.clone(),
@@ -878,6 +1813,10 @@ impl CenteralService {
                 abort: task.abort_handle(),
             },
         );
+        if start_tx.send(()).is_err() {
+            self.local_forwards.lock().await.remove(&forward_id);
+            return rejected("runtime", "local forward task stopped before startup");
+        }
         Response::LocalForward(LocalForwardRecord {
             id: forward_id,
             session_id: session.id,
@@ -888,46 +1827,74 @@ impl CenteralService {
         })
     }
 
-    async fn close_local_forward(&self, forward_id: &str) -> Response {
+    async fn close_local_forward(&self, app_id: &str, forward_id: &str) -> Response {
+        let (session_id, task_app_id) = {
+            let forwards = self.local_forwards.lock().await;
+            let Some(task) = forwards.get(forward_id) else {
+                return rejected("not_found", "local forward does not exist");
+            };
+            if task.app_id != app_id {
+                return rejected("permission_denied", "local forward belongs to another application");
+            }
+            (task.session_id.clone(), task.app_id.clone())
+        };
+        let peers = self.resolve_session_peers(&session_id).await;
+        if let Err(error) = self
+            .record_session_status(&task_app_id, &session_id, SessionStatus::Closed)
+            .await
+        {
+            return rejected("storage", &error);
+        }
         let Some(task) = self.local_forwards.lock().await.remove(forward_id) else {
-            return rejected("not_found", "local forward does not exist");
+            return rejected("not_found", "local forward disappeared");
         };
         task.abort.abort();
-        self.tunnel_inputs.lock().await.remove(&task.session_id);
-        self.tunnel_status.lock().await.remove(&task.session_id);
-        let peers = self
-            .session_peers
-            .lock()
-            .await
-            .remove(&task.session_id)
-            .unwrap_or_default();
-        let _ = self
-            .send_peer_frame(
+        self.tunnel_inputs.lock().await.remove(&session_id);
+        self.tunnel_status.lock().await.remove(&session_id);
+        if let Err(error) = self
+            .send_transport_frame(
                 peers,
                 PeerFrame::SessionState {
-                    app_id: task.app_id,
-                    session_id: task.session_id,
+                    app_id: task_app_id,
+                    session_id,
                     status: SessionStatus::Closed,
                 },
             )
-            .await;
+            .await
+        {
+            tracing::debug!(%error, "closed local-forward state queued for reconnect replay");
+        }
         Response::Applied
     }
 
-    async fn handle_tunnel_request(&self, peer: [u8; 32], mut session: SessionRecord) {
+    async fn handle_tunnel_request(
+        &self,
+        peer: [u8; 32],
+        frame_app_id: &str,
+        mut session: SessionRecord,
+    ) {
+        if session.owner_app != frame_app_id || session.status != SessionStatus::Requested {
+            return;
+        }
         let Some(tunnel_id) = session.metadata.get("tunnel_id").cloned() else {
             return;
         };
         let peer_account = self.peer_account_id(peer);
         let peer_device = hex::encode(peer);
-        let (tunnel, authorized) = {
+        let tunnel = {
             let state = self.state.lock().await;
-            let expected = if session.transport == SessionTransport::Datagram {
-                TunnelTransport::Udp
+            if !Self::incoming_target_allowed(&state, &peer_account, &session.target) {
+                return;
+            }
+            let (expected, expected_protocol) = if session.transport == SessionTransport::Datagram {
+                (TunnelTransport::Udp, "centeral.tunnel.udp")
             } else {
-                TunnelTransport::Tcp
+                (TunnelTransport::Tcp, "centeral.tunnel.tcp")
             };
-            let tunnel = state
+            if session.protocol != expected_protocol {
+                return;
+            }
+            state
                 .tunnels
                 .iter()
                 .find(|tunnel| {
@@ -935,28 +1902,27 @@ impl CenteralService {
                         && tunnel.id == tunnel_id
                         && tunnel.transport == expected
                 })
-                .cloned();
-            let authorized = tunnel.as_ref().is_some_and(|tunnel| {
-                tunnel.allowed.iter().any(|target| match target {
-                    Target::Account { public_key } => public_key == &peer_account,
-                    Target::Device { device_id } => device_id == &peer_device,
-                    Target::Group { group_id } => state.groups.iter().any(|group| {
-                        group.id == *group_id
-                            && group
-                                .members
-                                .iter()
-                                .any(|member| member.public_key == peer_account)
-                    }),
-                }) || state
-                    .devices
-                    .iter()
-                    .any(|device| device.id == peer_device && !device.revoked)
-            });
-            (tunnel, authorized)
+                .filter(|tunnel| {
+                    tunnel.allowed.iter().any(|target| match target {
+                        Target::Account { public_key } => public_key == &peer_account,
+                        Target::Device { device_id } => device_id == &peer_device,
+                        Target::Group { group_id } => state.groups.iter().any(|group| {
+                            group.id == *group_id
+                                && group
+                                    .members
+                                    .iter()
+                                    .any(|member| member.public_key == peer_account)
+                        }),
+                    }) || state
+                        .devices
+                        .iter()
+                        .any(|device| device.id == peer_device && !device.revoked)
+                })
+                .cloned()
         };
-        let Some(tunnel) = tunnel.filter(|_| authorized) else {
+        let Some(tunnel) = tunnel else {
             let _ = self
-                .send_peer_frame(
+                .send_transport_frame(
                     vec![peer],
                     PeerFrame::SessionState {
                         app_id: session.owner_app.clone(),
@@ -971,95 +1937,190 @@ impl CenteralService {
             TunnelTransport::Tcp => centeral_core::tunnel::Transport::Tcp,
             TunnelTransport::Udp => centeral_core::tunnel::Transport::Udp,
         };
-        let Ok(request) = centeral_core::tunnel::TunnelRequest::new(
+        let request = match centeral_core::tunnel::TunnelRequest::new(
             tunnel.id,
             transport,
             tunnel.host,
             tunnel.port,
-        ) else {
-            return;
+        ) {
+            Ok(request) => request,
+            Err(_) => {
+                let _ = self
+                    .send_transport_frame(
+                        vec![peer],
+                        PeerFrame::SessionState {
+                            app_id: session.owner_app.clone(),
+                            session_id: session.id.clone(),
+                            status: SessionStatus::Rejected,
+                        },
+                    )
+                    .await;
+                return;
+            }
         };
-        session.status = SessionStatus::Open;
-        let (input, mut incoming) = tokio::sync::mpsc::channel::<(Vec<u8>, bool)>(256);
-        self.tunnel_inputs
-            .lock()
-            .await
-            .insert(session.id.clone(), input);
-        self.session_peers
-            .lock()
-            .await
-            .insert(session.id.clone(), vec![peer]);
-        let network = self.network.clone();
-        let inputs = self.tunnel_inputs.clone();
-        let session_id = session.id.clone();
-        let app_id = session.owner_app.clone();
-        tokio::spawn(async move {
-            let result = match request.transport {
-                centeral_core::tunnel::Transport::Tcp => async {
-                    let mut socket = tokio::net::TcpStream::connect((request.host.as_str(), request.port))
-                        .await
-                        .map_err(|error| error.to_string())?;
+
+        if self.tunnel_inputs.lock().await.contains_key(&session.id) {
+            let _ = self
+                .send_transport_frame(
+                    vec![peer],
+                    PeerFrame::SessionState {
+                        app_id: session.owner_app.clone(),
+                        session_id: session.id.clone(),
+                        status: SessionStatus::Open,
+                    },
+                )
+                .await;
+            return;
+        }
+
+        let route = SessionRoute {
+            account_public_key: peer_account,
+            device_id: Some(peer_device),
+            initiated_by_local: false,
+            status: SessionStatus::Open,
+        };
+        let datagram = request.transport == centeral_core::tunnel::Transport::Udp;
+        let relay_queue = if datagram {
+            MAX_DATAGRAM_RELAY_QUEUE
+        } else {
+            MAX_RELIABLE_RELAY_QUEUE
+        };
+        let (input, mut incoming) = tokio::sync::mpsc::channel::<Vec<u8>>(relay_queue);
+
+        match request.transport {
+            centeral_core::tunnel::Transport::Tcp => {
+                let socket = match tokio::net::TcpStream::connect((request.host.as_str(), request.port)).await {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        tracing::debug!(%error, session_id = %session.id, "rejecting tunnel because local TCP service is unavailable");
+                        let _ = self.send_transport_frame(vec![peer], PeerFrame::SessionState {
+                            app_id: session.owner_app.clone(),
+                            session_id: session.id.clone(),
+                            status: SessionStatus::Rejected,
+                        }).await;
+                        return;
+                    }
+                };
+                session.status = SessionStatus::Open;
+                if let Err(error) = self.persist_incoming_tunnel_session(&session, route.clone()).await {
+                    tracing::warn!(%error, session_id = %session.id, "failed to persist accepted TCP tunnel session");
+                    return;
+                }
+                self.tunnel_inputs.lock().await.insert(
+                    session.id.clone(),
+                    TunnelInput { datagram, sender: input },
+                );
+                let service = self.clone();
+                let network = self.network.clone();
+                let inputs = self.tunnel_inputs.clone();
+                let session_id = session.id.clone();
+                let app_id = session.owner_app.clone();
+                tokio::spawn(async move {
+                    let mut socket = socket;
                     let mut buffer = vec![0; 64 * 1024];
-                    loop {
-                        tokio::select! {
-                            input = incoming.recv() => {
-                                let Some((payload, false)) = input else { break };
-                                use tokio::io::AsyncWriteExt;
-                                socket.write_all(&payload).await.map_err(|error| error.to_string())?;
-                            }
-                            read = tokio::io::AsyncReadExt::read(&mut socket, &mut buffer) => {
-                                let length = read.map_err(|error| error.to_string())?;
-                                if length == 0 { break; }
-                                send_network_frame(&network, peer, &PeerFrame::SessionPayload {
-                                    app_id: app_id.clone(), session_id: session_id.clone(),
-                                    payload: buffer[..length].to_vec(), datagram: false,
-                                }).await?;
-                            }
-                        }
-                    }
-                    Ok::<(), String>(())
-                }.await,
-                centeral_core::tunnel::Transport::Udp => async {
-                    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.map_err(|error| error.to_string())?;
-                    socket.connect((request.host.as_str(), request.port)).await.map_err(|error| error.to_string())?;
-                    let mut buffer = vec![0; u16::MAX as usize];
-                    loop {
-                        tokio::select! {
-                            input = incoming.recv() => {
-                                let Some((payload, true)) = input else { break };
-                                socket.send(&payload).await.map_err(|error| error.to_string())?;
-                            }
-                            read = socket.recv(&mut buffer) => {
-                                let length = read.map_err(|error| error.to_string())?;
-                                send_network_frame(&network, peer, &PeerFrame::SessionPayload {
-                                    app_id: app_id.clone(), session_id: session_id.clone(),
-                                    payload: buffer[..length].to_vec(), datagram: true,
-                                }).await?;
+                    let result = async {
+                        loop {
+                            tokio::select! {
+                                input = incoming.recv() => {
+                                    let Some(payload) = input else { break };
+                                    use tokio::io::AsyncWriteExt;
+                                    socket.write_all(&payload).await.map_err(|error| error.to_string())?;
+                                }
+                                read = tokio::io::AsyncReadExt::read(&mut socket, &mut buffer) => {
+                                    let length = read.map_err(|error| error.to_string())?;
+                                    if length == 0 { break; }
+                                    send_network_frame(&network, peer, &PeerFrame::SessionPayload {
+                                        app_id: app_id.clone(), session_id: session_id.clone(),
+                                        payload: buffer[..length].to_vec(), datagram: false,
+                                    }).await?;
+                                }
                             }
                         }
+                        Ok::<(), String>(())
+                    }.await;
+                    inputs.lock().await.remove(&session_id);
+                    if let Err(error) = service.record_session_status(&app_id, &session_id, SessionStatus::Closed).await {
+                        tracing::warn!(%error, %session_id, "failed to persist closed TCP tunnel session");
                     }
-                    Ok::<(), String>(())
-                }.await,
-            };
-            inputs.lock().await.remove(&session_id);
-            let status = if result.is_ok() {
-                SessionStatus::Closed
-            } else {
-                SessionStatus::Rejected
-            };
-            let _ = send_network_frame(
-                &network,
-                peer,
-                &PeerFrame::SessionState {
-                    app_id,
-                    session_id,
-                    status,
-                },
-            )
-            .await;
-        });
+                    if let Err(error) = result {
+                        tracing::debug!(%error, %session_id, "TCP tunnel relay ended with error");
+                    }
+                    let _ = send_network_frame(&network, peer, &PeerFrame::SessionState {
+                        app_id, session_id, status: SessionStatus::Closed,
+                    }).await;
+                });
+            }
+            centeral_core::tunnel::Transport::Udp => {
+                let socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        tracing::debug!(%error, session_id = %session.id, "rejecting tunnel because UDP socket could not bind");
+                        let _ = self.send_transport_frame(vec![peer], PeerFrame::SessionState {
+                            app_id: session.owner_app.clone(), session_id: session.id.clone(), status: SessionStatus::Rejected,
+                        }).await;
+                        return;
+                    }
+                };
+                if let Err(error) = socket.connect((request.host.as_str(), request.port)).await {
+                    tracing::debug!(%error, session_id = %session.id, "rejecting tunnel because UDP destination is unavailable");
+                    let _ = self.send_transport_frame(vec![peer], PeerFrame::SessionState {
+                        app_id: session.owner_app.clone(), session_id: session.id.clone(), status: SessionStatus::Rejected,
+                    }).await;
+                    return;
+                }
+                session.status = SessionStatus::Open;
+                if let Err(error) = self.persist_incoming_tunnel_session(&session, route).await {
+                    tracing::warn!(%error, session_id = %session.id, "failed to persist accepted UDP tunnel session");
+                    return;
+                }
+                self.tunnel_inputs.lock().await.insert(
+                    session.id.clone(),
+                    TunnelInput { datagram, sender: input },
+                );
+                let service = self.clone();
+                let network = self.network.clone();
+                let inputs = self.tunnel_inputs.clone();
+                let session_id = session.id.clone();
+                let app_id = session.owner_app.clone();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; MAX_DATAGRAM];
+                    let result = async {
+                        loop {
+                            tokio::select! {
+                                input = incoming.recv() => {
+                                    let Some(payload) = input else { break };
+                                    let sent = socket.send(&payload).await.map_err(|error| error.to_string())?;
+                                    if sent != payload.len() {
+                                        return Err(format!("partial UDP tunnel write: sent {sent} of {} bytes", payload.len()));
+                                    }
+                                }
+                                read = socket.recv(&mut buffer) => {
+                                    let length = read.map_err(|error| error.to_string())?;
+                                    send_network_frame(&network, peer, &PeerFrame::SessionPayload {
+                                        app_id: app_id.clone(), session_id: session_id.clone(),
+                                        payload: buffer[..length].to_vec(), datagram: true,
+                                    }).await?;
+                                }
+                            }
+                        }
+                        Ok::<(), String>(())
+                    }.await;
+                    inputs.lock().await.remove(&session_id);
+                    if let Err(error) = service.record_session_status(&app_id, &session_id, SessionStatus::Closed).await {
+                        tracing::warn!(%error, %session_id, "failed to persist closed UDP tunnel session");
+                    }
+                    if let Err(error) = result {
+                        tracing::debug!(%error, %session_id, "UDP tunnel relay ended with error");
+                    }
+                    let _ = send_network_frame(&network, peer, &PeerFrame::SessionState {
+                        app_id, session_id, status: SessionStatus::Closed,
+                    }).await;
+                });
+            }
+        }
+
         let _ = self
-            .send_peer_frame(
+            .send_transport_frame(
                 vec![peer],
                 PeerFrame::SessionState {
                     app_id: session.owner_app,
@@ -1070,19 +2131,808 @@ impl CenteralService {
             .await;
     }
 
-    fn app_accepts_protocol(state: &ServiceState, app_id: &str, protocol: &str) -> bool {
-        state
-            .apps
-            .iter()
-            .any(|app| app.id == app_id && app.protocols.iter().any(|item| item == protocol))
+    async fn persist_incoming_tunnel_session(
+        &self,
+        session: &SessionRecord,
+        route: SessionRoute,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        let existing_session = state.sessions.iter().find(|existing| existing.id == session.id);
+        if let Some(existing) = existing_session {
+            if !Self::same_session_identity(existing, session)
+                || matches!(existing.status, SessionStatus::Rejected | SessionStatus::Closed)
+            {
+                return Err("conflicting or terminal tunnel session id".into());
+            }
+            let duplicate_session = existing.status == session.status;
+            let duplicate_route = state.session_routes.get(&session.id).is_some_and(|routes| {
+                routes.iter().any(|existing| existing == &route)
+            });
+            if duplicate_session && duplicate_route {
+                return Ok(());
+            }
+        }
+        if !Self::session_route_capacity_available(&state, &session.id, &route) {
+            return Err("session route limit reached".into());
+        }
+
+        let rollback = snapshot_session_state(&state, &session.owner_app);
+        if existing_session.is_none() && !Self::ensure_session_capacity(&mut state) {
+            return Err("durable session limit reached".into());
+        }
+        match state.sessions.iter_mut().find(|existing| existing.id == session.id) {
+            Some(existing) => existing.status = session.status,
+            None => state.sessions.push(session.clone()),
+        }
+        let routes = state.session_routes.entry(session.id.clone()).or_default();
+        if let Some(existing) = routes.iter_mut().find(|existing| {
+            existing.account_public_key == route.account_public_key
+                && existing.device_id == route.device_id
+        }) {
+            *existing = route;
+        } else {
+            routes.push(route);
+        }
+        push_event(&mut state, &session.owner_app, Event::SessionChanged(session.clone()));
+        if let Err(error) = self.persist(&state) {
+            restore_session_state(&mut state, rollback);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn send_direct_peer_frame(&self, peer: [u8; 32], frame: &PeerFrame) -> Result<(), String> {
+        let network = self
+            .network
+            .as_ref()
+            .ok_or_else(|| "network is unavailable".to_string())?;
+        network.send(peer, encode_peer_frame(frame)?).await
+    }
+
+    async fn send_pending_connection_request(&self, peer: [u8; 32], account: &str) {
+        let message = {
+            let state = self.state.lock().await;
+            state
+                .connection_requests
+                .iter()
+                .find(|request| request.public_key == account && !request.incoming)
+                .map(|request| request.message.clone())
+        };
+        if let Some(message) = message {
+            let _ = self
+                .send_direct_peer_frame(peer, &PeerFrame::ConnectionRequest { message })
+                .await;
+        }
+    }
+
+    async fn send_pending_connection_decision(&self, peer: [u8; 32], account: &str) {
+        let decision = self
+            .state
+            .lock()
+            .await
+            .pending_connection_decisions
+            .get(account)
+            .copied();
+        if let Some(accepted) = decision {
+            let _ = self
+                .send_direct_peer_frame(peer, &PeerFrame::ConnectionDecision { accepted })
+                .await;
+        }
+    }
+
+    async fn send_pending_connection_decision_to_account(&self, account: &str) {
+        let decision = self
+            .state
+            .lock()
+            .await
+            .pending_connection_decisions
+            .get(account)
+            .copied();
+        let (Some(accepted), Ok(account_key)) = (decision, decode_public_key(account)) else {
+            return;
+        };
+        let _ = self
+            .send_account_frame(vec![account_key], PeerFrame::ConnectionDecision { accepted })
+            .await;
+    }
+
+    async fn send_connection_decision_ack(&self, peer: [u8; 32], accepted: bool) {
+        if let Err(error) = self
+            .send_direct_peer_frame(peer, &PeerFrame::ConnectionDecisionAck { accepted })
+            .await
+        {
+            tracing::debug!(%error, peer = %hex::encode(peer), "failed to acknowledge connection decision");
+        }
+    }
+
+    async fn has_pending_disconnect(&self, account: &str) -> bool {
+        self.state.lock().await.pending_disconnects.contains_key(account)
+    }
+
+    async fn send_pending_disconnect(&self, peer: [u8; 32], account: &str) {
+        let id = self.state.lock().await.pending_disconnects.get(account).cloned();
+        if let Some(id) = id {
+            let _ = self.send_direct_peer_frame(peer, &PeerFrame::Disconnect { id }).await;
+        }
+    }
+
+    async fn handle_disconnect_ack(&self, peer: [u8; 32], id: &str) {
+        let account = self.peer_account_id(peer);
+        let mut state = self.state.lock().await;
+        if account == state.local_public_key
+            || state.pending_disconnects.get(&account).map(String::as_str) != Some(id)
+        {
+            return;
+        }
+        let previous_disconnect = state.pending_disconnects.remove(&account);
+        let revision_rollback = AccountRevisionMetadata::snapshot(&state);
+        if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+            if let Some(previous_disconnect) = previous_disconnect {
+                state
+                    .pending_disconnects
+                    .insert(account.clone(), previous_disconnect);
+            }
+            revision_rollback.restore(&mut state);
+            tracing::error!(%error, "failed to persist disconnect acknowledgement; rolled back in-memory mutation");
+            return;
+        }
+        drop(state);
+        self.broadcast_current_account_state().await;
+        self.disconnect_account_transports(&account).await;
+        self.peer_accounts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, mapped| mapped != &account);
+    }
+
+    async fn send_pending_disconnect_to_account(&self, account: &str) {
+        let Some(id) = self.state.lock().await.pending_disconnects.get(account).cloned() else {
+            return;
+        };
+        let Ok(account_key) = decode_public_key(account) else {
+            return;
+        };
+        let _ = self
+            .send_account_frame(vec![account_key], PeerFrame::Disconnect { id })
+            .await;
     }
 
     fn peer_account_id(&self, peer: [u8; 32]) -> String {
         self.peer_accounts
             .read()
-            .ok()
-            .and_then(|accounts| accounts.get(&peer).cloned())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&peer)
+            .cloned()
             .unwrap_or_else(|| hex::encode(peer))
+    }
+
+    fn peer_has_account_proof(&self, peer: [u8; 32]) -> bool {
+        self.peer_accounts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&peer)
+    }
+
+    async fn account_control_frame_allowed(&self, peer: [u8; 32]) -> bool {
+        if self.pairing_seed.is_some() && !self.peer_has_account_proof(peer) {
+            return false;
+        }
+        let account = self.peer_account_id(peer);
+        account != self.state.lock().await.local_public_key
+    }
+
+    async fn peer_is_trusted(&self, peer: [u8; 32]) -> bool {
+        if self.pairing_seed.is_some() && !self.peer_has_account_proof(peer) {
+            return false;
+        }
+        let peer_device = hex::encode(peer);
+        let peer_account = self.peer_account_id(peer);
+        let state = self.state.lock().await;
+        state
+            .devices
+            .iter()
+            .any(|device| {
+                device.id == peer_device
+                    && !device.revoked
+                    && peer_account == state.local_public_key
+            })
+            || state.people.iter().any(|person| {
+                person.public_key == peer_account
+                    && person.status == ConnectionStatus::Connected
+            })
+    }
+
+    fn incoming_target_allowed(
+        state: &ServiceState,
+        peer_account: &str,
+        target: &Target,
+    ) -> bool {
+        match target {
+            Target::Account { public_key } => public_key == &state.local_public_key,
+            Target::Device { device_id } => device_id == &state.current_device_id,
+            Target::Group { group_id } => state.groups.iter().any(|group| {
+                group.id == *group_id
+                    && group
+                        .members
+                        .iter()
+                        .any(|member| member.public_key == state.local_public_key)
+                    && group
+                        .members
+                        .iter()
+                        .any(|member| member.public_key == peer_account)
+            }),
+        }
+    }
+
+    fn ensure_session_capacity(state: &mut ServiceState) -> bool {
+        if state.sessions.len() < MAX_DURABLE_SESSIONS {
+            return true;
+        }
+        let remove_count = state
+            .sessions
+            .len()
+            .saturating_sub(MAX_DURABLE_SESSIONS - 1);
+        let mut terminal = state
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| {
+                matches!(session.status, SessionStatus::Rejected | SessionStatus::Closed)
+            })
+            .map(|(index, session)| (session.created_at, index, session.id.clone()))
+            .collect::<Vec<_>>();
+        if terminal.len() < remove_count {
+            return false;
+        }
+        terminal.sort_by_key(|(created_at, _, _)| *created_at);
+        let mut selected = terminal
+            .into_iter()
+            .take(remove_count)
+            .map(|(_, index, session_id)| (index, session_id))
+            .collect::<Vec<_>>();
+        selected.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+        for (index, session_id) in selected {
+            state.sessions.remove(index);
+            state.session_routes.remove(&session_id);
+        }
+        true
+    }
+
+    fn session_route_capacity_available(
+        state: &ServiceState,
+        session_id: &str,
+        route: &SessionRoute,
+    ) -> bool {
+        state.session_routes.get(session_id).is_none_or(|routes| {
+            routes.iter().any(|existing| {
+                existing.account_public_key == route.account_public_key
+                    && existing.device_id == route.device_id
+            }) || routes.len() < MAX_SESSION_ROUTES
+        })
+    }
+
+    fn target_session_routes(state: &ServiceState, target: &Target) -> Vec<SessionRoute> {
+        match target {
+            Target::Account { public_key } => vec![SessionRoute {
+                account_public_key: public_key.clone(),
+                device_id: None,
+                initiated_by_local: true,
+                status: SessionStatus::Requested,
+            }],
+            Target::Device { device_id } => vec![SessionRoute {
+                account_public_key: state.local_public_key.clone(),
+                device_id: Some(device_id.clone()),
+                initiated_by_local: true,
+                status: SessionStatus::Requested,
+            }],
+            Target::Group { group_id } => state
+                .groups
+                .iter()
+                .find(|group| group.id == *group_id)
+                .into_iter()
+                .flat_map(|group| group.members.iter())
+                .filter(|member| member.public_key != state.local_public_key)
+                .map(|member| SessionRoute {
+                    account_public_key: member.public_key.clone(),
+                    device_id: None,
+                    initiated_by_local: true,
+                    status: SessionStatus::Requested,
+                })
+                .collect(),
+        }
+    }
+
+    fn route_matches_peer(&self, route: &SessionRoute, peer: [u8; 32]) -> bool {
+        let device_id = hex::encode(peer);
+        if let Some(expected_device) = route.device_id.as_deref() {
+            return expected_device == device_id;
+        }
+        self.peer_accounts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&peer)
+            .is_some_and(|account| account == &route.account_public_key)
+    }
+
+    async fn resolve_session_peers_matching(
+        &self,
+        session_id: &str,
+        open_only: bool,
+    ) -> Vec<[u8; 32]> {
+        let routes = self
+            .state
+            .lock()
+            .await
+            .session_routes
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        let Some(network) = self.network.as_ref() else {
+            return Vec::new();
+        };
+        let accounts = self
+            .peer_accounts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut peers = Vec::new();
+        for route in routes {
+            if open_only && route.status != SessionStatus::Open {
+                continue;
+            }
+            if let Some(device_id) = route.device_id {
+                if let Ok(device) = decode_public_key(&device_id)
+                    && network.is_connected(&device)
+                {
+                    peers.push(device);
+                }
+                continue;
+            }
+            peers.extend(accounts.iter().filter_map(|(device, account)| {
+                (account == &route.account_public_key && network.is_connected(device)).then_some(*device)
+            }));
+        }
+        peers.sort_unstable();
+        peers.dedup();
+        peers
+    }
+
+    async fn resolve_session_peers(&self, session_id: &str) -> Vec<[u8; 32]> {
+        self.resolve_session_peers_matching(session_id, false).await
+    }
+
+    async fn resolve_open_session_peers(&self, session_id: &str) -> Vec<[u8; 32]> {
+        self.resolve_session_peers_matching(session_id, true).await
+    }
+
+    fn tunnel_route_allowed(
+        state: &ServiceState,
+        tunnel: &TunnelRecord,
+        route: &SessionRoute,
+    ) -> bool {
+        if route.account_public_key == state.local_public_key {
+            if let Some(device_id) = route.device_id.as_deref() {
+                if state
+                    .devices
+                    .iter()
+                    .any(|device| device.id == device_id && !device.revoked)
+                {
+                    return true;
+                }
+            }
+        }
+
+        tunnel.allowed.iter().any(|target| match target {
+            Target::Account { public_key } => public_key == &route.account_public_key,
+            Target::Device { device_id } => route.device_id.as_deref() == Some(device_id.as_str()),
+            Target::Group { group_id } => state.groups.iter().any(|group| {
+                group.id == *group_id
+                    && group
+                        .members
+                        .iter()
+                        .any(|member| member.public_key == route.account_public_key)
+            }),
+        })
+    }
+
+    fn close_invalid_tunnel_sessions(
+        state: &mut ServiceState,
+        owner_app: &str,
+        tunnel_id: &str,
+        force_close: bool,
+    ) -> Vec<(String, String)> {
+        let tunnel = state
+            .tunnels
+            .iter()
+            .find(|tunnel| tunnel.owner_app == owner_app && tunnel.id == tunnel_id)
+            .cloned();
+        let tunnel_snapshot = tunnel;
+
+        let mut closed = Vec::new();
+        let session_ids = state
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.owner_app == owner_app
+                    && session.metadata.get("tunnel_id").is_some_and(|id| id == tunnel_id)
+                    && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
+                    && state
+                        .session_routes
+                        .get(&session.id)
+                        .is_some_and(|routes| routes.iter().any(|route| !route.initiated_by_local))
+            })
+            .map(|session| session.id.clone())
+            .collect::<Vec<_>>();
+
+        for session_id in session_ids {
+            let should_close = if force_close || tunnel_snapshot.is_none() {
+                true
+            } else {
+                let Some(tunnel) = tunnel_snapshot.as_ref() else {
+                    continue;
+                };
+                state
+                    .session_routes
+                    .get(&session_id)
+                    .is_none_or(|routes| {
+                        routes
+                            .iter()
+                            .filter(|route| !route.initiated_by_local)
+                            .all(|route| !Self::tunnel_route_allowed(state, tunnel, route))
+                    })
+            };
+            if !should_close {
+                continue;
+            }
+            if let Some(session) = state.sessions.iter_mut().find(|session| session.id == session_id) {
+                session.status = SessionStatus::Closed;
+                let changed = session.clone();
+                push_event(state, owner_app, Event::SessionChanged(changed));
+            }
+            if let Some(routes) = state.session_routes.get_mut(&session_id) {
+                for route in routes.iter_mut().filter(|route| !route.initiated_by_local) {
+                    route.status = SessionStatus::Closed;
+                }
+            }
+            closed.push((session_id, owner_app.to_string()));
+        }
+        closed
+    }
+
+    fn close_group_authorized_tunnel_sessions(
+        state: &mut ServiceState,
+        group_id: &str,
+    ) -> Vec<(String, String)> {
+        let target = Target::Group {
+            group_id: group_id.to_string(),
+        };
+        let tunnels = state
+            .tunnels
+            .iter()
+            .filter(|tunnel| tunnel.allowed.contains(&target))
+            .map(|tunnel| (tunnel.owner_app.clone(), tunnel.id.clone()))
+            .collect::<Vec<_>>();
+        let mut closed = Vec::new();
+        for (owner_app, tunnel_id) in tunnels {
+            closed.extend(Self::close_invalid_tunnel_sessions(
+                state,
+                &owner_app,
+                &tunnel_id,
+                false,
+            ));
+        }
+        closed.sort();
+        closed.dedup();
+        closed
+    }
+
+    fn close_sessions_for_app(
+        state: &mut ServiceState,
+        app_id: &str,
+    ) -> Vec<(String, String)> {
+        let session_ids = state
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.owner_app == app_id
+                    && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
+            })
+            .map(|session| session.id.clone())
+            .collect::<Vec<_>>();
+        let mut closed = Vec::new();
+        for session_id in session_ids {
+            if let Some(routes) = state.session_routes.get_mut(&session_id) {
+                for route in routes {
+                    route.status = SessionStatus::Closed;
+                }
+            }
+            if let Some(index) = state.sessions.iter().position(|session| session.id == session_id) {
+                state.sessions[index].status = SessionStatus::Closed;
+                closed.push((session_id, state.sessions[index].owner_app.clone()));
+            }
+        }
+        closed
+    }
+
+    fn close_account_routes(
+        state: &mut ServiceState,
+        account_public_key: &str,
+    ) -> Vec<(String, String, bool)> {
+        let session_ids = state.session_routes.keys().cloned().collect::<Vec<_>>();
+        let mut closed = Vec::new();
+        for session_id in session_ids {
+            let mut route_changed = false;
+            let mut all_terminal = false;
+            if let Some(routes) = state.session_routes.get_mut(&session_id) {
+                for route in routes.iter_mut().filter(|route| {
+                    route.account_public_key == account_public_key
+                        && matches!(route.status, SessionStatus::Requested | SessionStatus::Open)
+                }) {
+                    route.status = SessionStatus::Closed;
+                    route_changed = true;
+                }
+                all_terminal = routes.iter().all(|route| {
+                    matches!(route.status, SessionStatus::Closed | SessionStatus::Rejected)
+                });
+            }
+            if !route_changed {
+                continue;
+            }
+            let Some(index) = state.sessions.iter().position(|session| session.id == session_id) else {
+                continue;
+            };
+            let owner_app = state.sessions[index].owner_app.clone();
+            if all_terminal && state.sessions[index].status != SessionStatus::Closed {
+                state.sessions[index].status = SessionStatus::Closed;
+                let changed = state.sessions[index].clone();
+                push_event(state, &owner_app, Event::SessionChanged(changed));
+            }
+            closed.push((session_id, owner_app, all_terminal));
+        }
+        closed
+    }
+
+    fn remove_account_connection(
+        state: &mut ServiceState,
+        account_public_key: &str,
+    ) -> Vec<(String, String, bool)> {
+        state
+            .people
+            .retain(|account| account.public_key != account_public_key);
+        state
+            .connection_requests
+            .retain(|request| request.public_key != account_public_key);
+        state.pending_connection_decisions.remove(account_public_key);
+        Self::close_account_routes(state, account_public_key)
+    }
+
+    fn close_device_routes(
+        state: &mut ServiceState,
+        device_id: &str,
+    ) -> Vec<(String, String)> {
+        let session_ids = state.session_routes.keys().cloned().collect::<Vec<_>>();
+        let mut closed_sessions = Vec::new();
+        for session_id in session_ids {
+            let mut changed = false;
+            let mut all_terminal = false;
+            if let Some(routes) = state.session_routes.get_mut(&session_id) {
+                for route in routes.iter_mut().filter(|route| {
+                    route.device_id.as_deref() == Some(device_id)
+                        && matches!(route.status, SessionStatus::Requested | SessionStatus::Open)
+                }) {
+                    route.status = SessionStatus::Closed;
+                    changed = true;
+                }
+                all_terminal = routes.iter().all(|route| {
+                    matches!(route.status, SessionStatus::Closed | SessionStatus::Rejected)
+                });
+            }
+            if !changed || !all_terminal {
+                continue;
+            }
+            let Some(index) = state.sessions.iter().position(|session| session.id == session_id) else {
+                continue;
+            };
+            if state.sessions[index].status != SessionStatus::Closed {
+                state.sessions[index].status = SessionStatus::Closed;
+                let app_id = state.sessions[index].owner_app.clone();
+                let changed_session = state.sessions[index].clone();
+                push_event(state, &app_id, Event::SessionChanged(changed_session));
+                closed_sessions.push((session_id, app_id));
+            }
+        }
+        closed_sessions
+    }
+
+    fn close_group_member_routes(
+        state: &mut ServiceState,
+        group_id: &str,
+        account_public_key: &str,
+    ) -> Vec<(String, String, bool)> {
+        let target = Target::Group {
+            group_id: group_id.to_string(),
+        };
+        let session_ids = state
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.target == target
+                    && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
+            })
+            .map(|session| session.id.clone())
+            .collect::<Vec<_>>();
+        let mut closed = Vec::new();
+        for session_id in session_ids {
+            let mut route_changed = false;
+            let mut all_terminal = false;
+            if let Some(routes) = state.session_routes.get_mut(&session_id) {
+                for route in routes.iter_mut().filter(|route| {
+                    route.account_public_key == account_public_key
+                        && matches!(route.status, SessionStatus::Requested | SessionStatus::Open)
+                }) {
+                    route.status = SessionStatus::Closed;
+                    route_changed = true;
+                }
+                all_terminal = routes.iter().all(|route| {
+                    matches!(route.status, SessionStatus::Closed | SessionStatus::Rejected)
+                });
+            }
+            if !route_changed {
+                continue;
+            }
+            let Some(index) = state.sessions.iter().position(|session| session.id == session_id) else {
+                continue;
+            };
+            let owner_app = state.sessions[index].owner_app.clone();
+            if all_terminal && state.sessions[index].status != SessionStatus::Closed {
+                state.sessions[index].status = SessionStatus::Closed;
+                let changed = state.sessions[index].clone();
+                push_event(state, &owner_app, Event::SessionChanged(changed));
+            }
+            closed.push((session_id, owner_app, all_terminal));
+        }
+        closed
+    }
+
+    async fn notify_account_route_closures(
+        &self,
+        account_public_key: &str,
+        closed: Vec<(String, String, bool)>,
+    ) {
+        let peer = decode_public_key(account_public_key).ok();
+        for (session_id, app_id, all_terminal) in closed {
+            if all_terminal {
+                self.tunnel_inputs.lock().await.remove(&session_id);
+                self.tunnel_status.lock().await.remove(&session_id);
+                }
+            let Some(peer) = peer else {
+                continue;
+            };
+            if let Err(error) = self
+                .send_account_frame(
+                    vec![peer],
+                    PeerFrame::SessionState {
+                        app_id,
+                        session_id: session_id.clone(),
+                        status: SessionStatus::Closed,
+                    },
+                )
+                .await
+            {
+                tracing::debug!(%error, %session_id, "group-member session closure queued for reconnect replay");
+            }
+        }
+    }
+
+    async fn teardown_closed_tunnel_sessions(&self, closed: Vec<(String, String)>) {
+        for (session_id, app_id) in closed {
+            let peers = self.resolve_session_peers(&session_id).await;
+            self.tunnel_inputs.lock().await.remove(&session_id);
+            self.tunnel_status.lock().await.remove(&session_id);
+            if let Err(error) = self
+                .send_transport_frame(
+                    peers,
+                    PeerFrame::SessionState {
+                        app_id,
+                        session_id: session_id.clone(),
+                        status: SessionStatus::Closed,
+                    },
+                )
+                .await
+            {
+                tracing::debug!(%error, %session_id, "closed tunnel state queued for reconnect replay");
+            }
+        }
+    }
+
+    fn target_includes_local(state: &ServiceState, target: &Target) -> bool {
+        match target {
+            Target::Account { public_key } => public_key == &state.local_public_key,
+            Target::Device { device_id } => device_id == &state.current_device_id,
+            Target::Group { group_id } => state.groups.iter().any(|group| {
+                group.id == *group_id
+                    && group.members.iter().any(|member| member.public_key == state.local_public_key)
+            }),
+        }
+    }
+
+    async fn open_session_accepts_peer_for_app(
+        &self,
+        session_id: &str,
+        peer: [u8; 32],
+        app_id: &str,
+    ) -> bool {
+        let state = self.state.lock().await;
+        let session_open = state.sessions.iter().any(|session| {
+            session.id == session_id
+                && session.owner_app == app_id
+                && session.status == SessionStatus::Open
+        });
+        session_open
+            && state.session_routes.get(session_id).is_some_and(|routes| {
+                routes.iter().any(|route| {
+                    route.status == SessionStatus::Open && self.route_matches_peer(route, peer)
+                })
+            })
+    }
+
+    async fn replay_sessions_for_peer(&self, peer: [u8; 32]) {
+        let replays = {
+            let state = self.state.lock().await;
+            state
+                .sessions
+                .iter()
+                .filter_map(|session| {
+                    let route = state
+                        .session_routes
+                        .get(&session.id)?
+                        .iter()
+                        .find(|route| self.route_matches_peer(route, peer))?
+                        .clone();
+                    Some((session.clone(), route))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (session, route) in replays {
+            if route.initiated_by_local
+                && matches!(route.status, SessionStatus::Requested | SessionStatus::Open)
+            {
+                let mut request = session.clone();
+                request.status = SessionStatus::Requested;
+                let _ = self
+                    .send_transport_frame(
+                        vec![peer],
+                        PeerFrame::SessionRequest {
+                            app_id: request.owner_app.clone(),
+                            session: request,
+                        },
+                    )
+                    .await;
+                continue;
+            }
+            let tunnel_open_needs_request = !route.initiated_by_local
+                && route.status == SessionStatus::Open
+                && matches!(
+                    session.protocol.as_str(),
+                    "centeral.tunnel.tcp" | "centeral.tunnel.udp"
+                );
+            if !tunnel_open_needs_request
+                && matches!(
+                    route.status,
+                    SessionStatus::Open | SessionStatus::Rejected | SessionStatus::Closed
+                )
+            {
+                let _ = self
+                    .send_transport_frame(
+                        vec![peer],
+                        PeerFrame::SessionState {
+                            app_id: session.owner_app.clone(),
+                            session_id: session.id.clone(),
+                            status: route.status,
+                        },
+                    )
+                    .await;
+            }
+        }
     }
 
     async fn handle_peer_connected(&self, peer: [u8; 32]) {
@@ -1112,13 +2962,14 @@ impl CenteralService {
                     &platform,
                 ))
                 .to_bytes();
-            if let Ok(bytes) = serde_json::to_vec(&PeerFrame::AccountHello {
+            let frame = PeerFrame::AccountHello {
                 account_public_key,
                 device_id,
                 device_name,
                 platform,
                 signature: hex::encode(signature),
-            }) {
+            };
+            if let Ok(bytes) = encode_peer_frame(&frame) {
                 let _ = network.send(peer, bytes).await;
             }
         }
@@ -1131,18 +2982,20 @@ impl CenteralService {
                     .iter()
                     .find(|request| request.public_key == public_key && !request.incoming)
                     .map(|request| request.message.clone()),
-                state
-                    .devices
-                    .iter()
-                    .any(|device| device.id == public_key && !device.revoked)
-                    || state.people.iter().any(|person| {
-                        person.public_key == public_key
-                            && person.status == ConnectionStatus::Connected
-                    }),
+                self.pairing_seed.is_none()
+                    && (state
+                        .devices
+                        .iter()
+                        .any(|device| device.id == public_key && !device.revoked)
+                        || state.people.iter().any(|person| {
+                            person.public_key == public_key
+                                && person.status == ConnectionStatus::Connected
+                        })),
             )
         };
-        if let (Some(network), Some(message)) = (&self.network, outgoing)
-            && let Ok(bytes) = serde_json::to_vec(&PeerFrame::ConnectionRequest { message })
+        if self.pairing_seed.is_none()
+            && let (Some(network), Some(message)) = (&self.network, outgoing)
+            && let Ok(bytes) = encode_peer_frame(&PeerFrame::ConnectionRequest { message })
         {
             let _ = network.send(peer, bytes).await;
         }
@@ -1152,8 +3005,18 @@ impl CenteralService {
     }
 
     async fn handle_connection_request(&self, peer: [u8; 32], message: Option<String>) {
-        let public_key = hex::encode(peer);
+        if message
+            .as_ref()
+            .is_some_and(|message| message.len() > MAX_CONNECTION_MESSAGE_BYTES)
+        {
+            tracing::debug!(peer = %hex::encode(peer), "ignored oversized connection request message");
+            return;
+        }
+        let public_key = self.peer_account_id(peer);
         let mut state = self.state.lock().await;
+        if public_key == state.local_public_key {
+            return;
+        }
         if state.people.iter().any(|person| {
             person.public_key == public_key && person.status == ConnectionStatus::Connected
         }) {
@@ -1164,76 +3027,230 @@ impl CenteralService {
             .iter()
             .position(|request| request.public_key == public_key && !request.incoming);
         if state.connection_policy == ConnectionPolicy::Mutual && outgoing.is_some() {
+            let previous_requests = state.connection_requests.clone();
+            let previous_people = state.people.clone();
+            let previous_decisions = state.pending_connection_decisions.clone();
+            let revision_rollback = AccountRevisionMetadata::snapshot(&state);
             state
                 .connection_requests
                 .retain(|request| request.public_key != public_key);
             let account =
                 upsert_person(&mut state.people, &public_key, ConnectionStatus::Connected);
-            broadcast_event(&mut state, Event::ConnectionChanged(account));
-            let _ = self.persist(&state);
+            let event_rollback =
+                broadcast_event_with_rollback(&mut state, Event::ConnectionChanged(account));
+            state
+                .pending_connection_decisions
+                .insert(public_key.clone(), true);
+            if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+                state.connection_requests = previous_requests;
+                state.people = previous_people;
+                state.pending_connection_decisions = previous_decisions;
+                revision_rollback.restore(&mut state);
+                restore_broadcast_events(&mut state, event_rollback);
+                tracing::error!(%error, "failed to persist mutual connection acceptance; rolled back in-memory mutation");
+                return;
+            }
             drop(state);
-            let _ = self
-                .send_peer_frame(vec![peer], PeerFrame::ConnectionDecision { accepted: true })
-                .await;
+            self.broadcast_current_account_state().await;
+            self.send_pending_connection_decision(peer, &public_key).await;
             self.sync_peer(peer).await;
             return;
         }
-        if !state
+        if state
             .connection_requests
             .iter()
             .any(|request| request.public_key == public_key && request.incoming)
         {
-            let request = ConnectionRequestRecord {
-                id: new_id(),
-                public_key,
-                incoming: true,
-                message,
-                created_at: unix_millis(),
-            };
-            state.connection_requests.push(request.clone());
-            broadcast_event(&mut state, Event::ConnectionRequest(request));
+            // A pending request is immutable. Treat all retries as replay instead of
+            // allowing an untrusted account to force encrypted-registry rewrites by
+            // varying the optional message.
+            return;
         }
-        let _ = self.persist(&state);
+        if state.connection_requests.len() >= MAX_PENDING_CONNECTION_REQUESTS {
+            tracing::warn!(%public_key, "dropping connection request because the pending-request limit was reached");
+            return;
+        }
+        let previous_requests = state.connection_requests.clone();
+        let revision_rollback = AccountRevisionMetadata::snapshot(&state);
+        let request = ConnectionRequestRecord {
+            id: new_id(),
+            public_key,
+            incoming: true,
+            message,
+            created_at: unix_millis(),
+        };
+        state.connection_requests.push(request.clone());
+        let event_rollback = broadcast_event_with_rollback(
+            &mut state,
+            Event::ConnectionRequest(request),
+        );
+        if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+            state.connection_requests = previous_requests;
+            revision_rollback.restore(&mut state);
+            restore_broadcast_events(&mut state, event_rollback);
+            tracing::error!(%error, "failed to persist incoming connection request; rolled back in-memory mutation");
+            return;
+        }
+        drop(state);
+        self.broadcast_current_account_state().await;
     }
 
-    async fn handle_connection_decision(&self, peer: [u8; 32], accepted: bool) {
-        let public_key = hex::encode(peer);
+    async fn handle_connection_decision(&self, peer: [u8; 32], accepted: bool) -> bool {
+        let public_key = self.peer_account_id(peer);
         let mut state = self.state.lock().await;
+        if public_key == state.local_public_key {
+            return false;
+        }
+        let has_outgoing = state
+            .connection_requests
+            .iter()
+            .any(|request| request.public_key == public_key && !request.incoming);
+        if !has_outgoing {
+            // A decision may be replayed when its acknowledgement was lost. Only
+            // acknowledge a duplicate acceptance when the accepted state is already
+            // durable. A duplicate rejection is safe when no relationship exists.
+            return if accepted {
+                state.people.iter().any(|person| {
+                    person.public_key == public_key
+                        && person.status == ConnectionStatus::Connected
+                })
+            } else {
+                !state.people.iter().any(|person| {
+                    person.public_key == public_key
+                        && person.status == ConnectionStatus::Connected
+                })
+            };
+        }
+        let previous_requests = state.connection_requests.clone();
+        let previous_people = accepted.then(|| state.people.clone());
+        let revision_rollback = AccountRevisionMetadata::snapshot(&state);
         state
             .connection_requests
             .retain(|request| request.public_key != public_key);
-        if accepted {
+        let event_rollback = if accepted {
             let account =
                 upsert_person(&mut state.people, &public_key, ConnectionStatus::Connected);
-            broadcast_event(&mut state, Event::ConnectionChanged(account));
+            Some(broadcast_event_with_rollback(
+                &mut state,
+                Event::ConnectionChanged(account),
+            ))
+        } else {
+            None
+        };
+        if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+            state.connection_requests = previous_requests;
+            if let Some(previous_people) = previous_people {
+                state.people = previous_people;
+            }
+            revision_rollback.restore(&mut state);
+            if let Some(event_rollback) = event_rollback {
+                restore_broadcast_events(&mut state, event_rollback);
+            }
+            tracing::error!(%error, "failed to persist connection decision; rolled back in-memory mutation");
+            return false;
         }
-        let _ = self.persist(&state);
         drop(state);
+        self.broadcast_current_account_state().await;
         if accepted {
             self.sync_peer(peer).await;
+        }
+        true
+    }
+
+
+    async fn handle_connection_decision_ack(&self, peer: [u8; 32], accepted: bool) {
+        let public_key = self.peer_account_id(peer);
+        let mut state = self.state.lock().await;
+        if public_key == state.local_public_key
+            || state.pending_connection_decisions.get(&public_key) != Some(&accepted)
+        {
+            return;
+        }
+        let previous_decision = state.pending_connection_decisions.remove(&public_key);
+        let revision_rollback = AccountRevisionMetadata::snapshot(&state);
+        if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+            if let Some(previous_decision) = previous_decision {
+                state
+                    .pending_connection_decisions
+                    .insert(public_key.clone(), previous_decision);
+            }
+            revision_rollback.restore(&mut state);
+            tracing::error!(%error, "failed to persist connection-decision acknowledgement; rolled back in-memory mutation");
+            return;
+        }
+        drop(state);
+        self.broadcast_current_account_state().await;
+        if accepted {
+            self.sync_peer(peer).await;
+            self.replay_sessions_for_peer(peer).await;
         }
     }
 
     async fn handle_peer_disconnected(&self, peer: [u8; 32]) {
-        let public_key = self.peer_account_id(peer);
-        if let Ok(mut accounts) = self.peer_accounts.write() {
-            accounts.remove(&peer);
-        }
-        let mut state = self.state.lock().await;
-        if let Some(person) = state
-            .people
-            .iter_mut()
-            .find(|person| person.public_key == public_key)
-        {
-            person.status = ConnectionStatus::PendingOutgoing;
-            person.connected_at = None;
-            let changed = person.clone();
-            broadcast_event(&mut state, Event::ConnectionChanged(changed));
-            let _ = self.persist(&state);
-        }
+        self.peer_accounts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&peer);
+        self.pending_resource_mutations
+            .lock()
+            .await
+            .retain(|(pending_peer, _), _| *pending_peer != peer);
+        // Transport presence is ephemeral. Persisted account trust is changed
+        // only by an explicit disconnect action.
     }
 
-    async fn apply_group_sync(&self, peer: [u8; 32], group: GroupRecord) {
+    async fn handle_account_disconnect(&self, peer: [u8; 32]) -> bool {
+        let public_key = self.peer_account_id(peer);
+        let mut state = self.state.lock().await;
+        if public_key == state.local_public_key {
+            tracing::warn!(peer = %hex::encode(peer), "ignoring account disconnect from linked device");
+            return false;
+        }
+        let has_relationship = state
+            .people
+            .iter()
+            .any(|account| account.public_key == public_key)
+            || state
+                .connection_requests
+                .iter()
+                .any(|request| request.public_key == public_key)
+            || state.pending_connection_decisions.contains_key(&public_key)
+            || state.session_routes.values().any(|routes| {
+                routes.iter().any(|route| {
+                    route.account_public_key == public_key
+                        && matches!(route.status, SessionStatus::Requested | SessionStatus::Open)
+                })
+            });
+        if !has_relationship {
+            return true;
+        }
+        let rollback = snapshot_account_disconnect(&state, &public_key);
+        let closed = Self::remove_account_connection(&mut state, &public_key);
+        if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+            restore_account_disconnect(&mut state, rollback);
+            tracing::error!(%error, "failed to persist remote account disconnect; rolled back in-memory mutation");
+            return false;
+        }
+        drop(state);
+        self.notify_account_route_closures(&public_key, closed).await;
+        self.broadcast_current_account_state().await;
+        true
+    }
+
+    async fn apply_group_sync(
+        &self,
+        peer: [u8; 32],
+        group: GroupRecord,
+        revision: &str,
+        shared_resources: Vec<ResourceRecord>,
+        shared_resource_owners: BTreeMap<String, String>,
+    ) {
+        if !valid_group_record_shape(&group)
+            || revision.len() > MAX_REVISION_BYTES
+            || shared_resource_owners.len() > MAX_GROUP_RESOURCES
+        {
+            return;
+        }
         let sender_device = hex::encode(peer);
         let sender = self.peer_account_id(peer);
         let mut state = self.state.lock().await;
@@ -1241,39 +3258,242 @@ impl CenteralService {
             .devices
             .iter()
             .any(|device| device.id == sender_device && !device.revoked);
-        if !own_device
-            && !group
-                .members
-                .iter()
-                .any(|member| member.public_key == sender && member.role == GroupRole::Admin)
-        {
+        let existing_index = state.groups.iter().position(|item| item.id == group.id);
+        if existing_index.is_none() && state.groups.len() >= MAX_ACCOUNT_GROUPS {
             return;
         }
-        if !group
-            .members
+        if !own_device {
+            let sender_is_admin = existing_index
+                .and_then(|index| state.groups.get(index))
+                .map_or_else(
+                    || {
+                        group.members.iter().any(|member| {
+                            member.public_key == sender && member.role == GroupRole::Admin
+                        })
+                    },
+                    |existing| {
+                        existing.members.iter().any(|member| {
+                            member.public_key == sender && member.role == GroupRole::Admin
+                        })
+                    },
+                );
+            if !sender_is_admin {
+                return;
+            }
+        }
+
+        // Group membership authorizes data access, not the authority to invent a
+        // resource's storage identity.  Canonical metadata is advertised by a
+        // group admin (or one of our own linked devices) and must remain stable.
+        let group_resource_keys = group.resources.iter().collect::<HashSet<_>>();
+        let existing_resources = state
+            .resources
             .iter()
-            .any(|member| member.public_key == state.local_public_key)
-        {
-            return;
-        }
-        if let Some(existing) = state.groups.iter_mut().find(|item| item.id == group.id) {
-            if !own_device
-                && !existing
-                    .members
-                    .iter()
-                    .any(|member| member.public_key == sender && member.role == GroupRole::Admin)
+            .map(|resource| (&resource.key, resource))
+            .collect::<HashMap<_, _>>();
+        let mut advertised = BTreeMap::new();
+        for resource in shared_resources {
+            let entity_id = resource_entity_id(&resource.key);
+            if !group_resource_keys.contains(&resource.key)
+                || !valid_resource_record_shape(&resource)
+                || advertised.contains_key(&entity_id)
             {
                 return;
             }
-            *existing = group.clone();
+            let claimed_owner = shared_resource_owners
+                .get(&entity_id)
+                .cloned()
+                .unwrap_or_else(|| sender.clone());
+            if validate_public_key(&claimed_owner).is_err() {
+                return;
+            }
+            if existing_resources
+                .get(&resource.key)
+                .is_some_and(|existing| *existing != &resource)
+            {
+                return;
+            }
+            if let Some(existing_owner) = state.resource_owners.get(&entity_id) {
+                if existing_owner != &claimed_owner {
+                    return;
+                }
+            } else if !own_device && claimed_owner != sender {
+                // A remote admin may advertise resources it owns. It may forward an
+                // already-known resource owned by another account, but it cannot be
+                // the first authority to assign that other account's ownership.
+                return;
+            }
+            advertised.insert(entity_id, (resource, claimed_owner));
+        }
+        drop(existing_resources);
+        drop(group_resource_keys);
+
+        let local_is_member = group
+            .members
+            .iter()
+            .any(|member| member.public_key == state.local_public_key);
+        if let Some(tombstone) = state.group_tombstones.get(&group.id)
+            && !revision_is_newer(revision, tombstone)
+        {
+            return;
+        }
+        if let Some(current_revision) = state.group_revisions.get(&group.id)
+            && !revision_is_newer(revision, current_revision)
+        {
+            return;
+        }
+        if !local_is_member {
+            if existing_index.is_none() {
+                return;
+            }
+            if !revision.is_empty()
+                && !state.group_tombstones.contains_key(&group.id)
+                && state.group_tombstones.len() >= MAX_REPLICATION_TOMBSTONES
+            {
+                return;
+            }
+            let previous_state = state.clone();
+            let group_id = group.id.clone();
+            let target = Target::Group {
+                group_id: group_id.clone(),
+            };
+            let tunnel_acl_changed = state
+                .tunnels
+                .iter()
+                .any(|tunnel| tunnel.allowed.contains(&target));
+            state.groups.retain(|item| item.id != group_id);
+            state.group_revisions.remove(&group_id);
+            let mut closed_tunnel_sessions =
+                Self::close_group_authorized_tunnel_sessions(&mut state, &group_id);
+            if !revision.is_empty() {
+                state
+                    .group_tombstones
+                    .insert(group_id.clone(), revision.to_string());
+                advance_group_revision_clock(&mut state, &group_id, revision);
+            }
+            for tunnel in &mut state.tunnels {
+                tunnel.allowed.retain(|allowed| allowed != &target);
+            }
+            let removed_session_ids = state
+                .sessions
+                .iter()
+                .filter(|session| session.target == target)
+                .map(|session| (session.id.clone(), session.owner_app.clone()))
+                .collect::<Vec<_>>();
+            for session in state.sessions.iter_mut().filter(|session| session.target == target) {
+                session.status = SessionStatus::Closed;
+            }
+            for (session_id, _) in &removed_session_ids {
+                if let Some(routes) = state.session_routes.get_mut(session_id) {
+                    for route in routes {
+                        route.status = SessionStatus::Closed;
+                    }
+                }
+            }
+            broadcast_event(&mut state, Event::GroupRemoved { group_id });
+            if !self.persist_account_or_restore(
+                &mut state,
+                previous_state,
+                "apply group membership removal",
+            ) {
+                return;
+            }
+            closed_tunnel_sessions.extend(removed_session_ids);
+            closed_tunnel_sessions.sort();
+            closed_tunnel_sessions.dedup();
+            drop(state);
+            self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
+            if tunnel_acl_changed {
+                self.broadcast_current_account_state().await;
+            }
+            return;
+        }
+        let incoming_members = group
+            .members
+            .iter()
+            .map(|member| member.public_key.as_str())
+            .collect::<HashSet<_>>();
+        let removed_members = existing_index
+            .and_then(|index| state.groups.get(index))
+            .map(|existing| {
+                existing
+                    .members
+                    .iter()
+                    .filter(|member| !incoming_members.contains(member.public_key.as_str()))
+                    .map(|member| member.public_key.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        drop(incoming_members);
+        let previous_state = state.clone();
+        let mut revoked_routes = Vec::new();
+        for account in &removed_members {
+            revoked_routes.push((
+                account.clone(),
+                Self::close_group_member_routes(&mut state, &group.id, account),
+            ));
+        }
+        if let Some(index) = existing_index {
+            state.groups[index] = group.clone();
         } else {
             state.groups.push(group.clone());
         }
+        let closed_tunnel_sessions = if removed_members.is_empty() {
+            Vec::new()
+        } else {
+            Self::close_group_authorized_tunnel_sessions(&mut state, &group.id)
+        };
+        if !revision.is_empty() {
+            state.group_revisions.insert(group.id.clone(), revision.to_string());
+            state.group_tombstones.remove(&group.id);
+            advance_group_revision_clock(&mut state, &group.id, revision);
+        }
+        for (entity_id, (resource, owner)) in advertised {
+            if !state.resources.iter().any(|item| item.key == resource.key) {
+                state.resources.push(resource);
+            }
+            state.resource_owners.entry(entity_id).or_insert(owner);
+        }
         broadcast_event(&mut state, Event::GroupChanged(group));
-        let _ = self.persist(&state);
+        if !self.persist_or_restore(&mut state, previous_state, "apply group sync") {
+            return;
+        }
+        drop(state);
+        for (account, closed) in revoked_routes {
+            self.notify_account_route_closures(&account, closed).await;
+        }
+        self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
+    }
+
+    fn merge_device_record(existing: &mut DeviceRecord, incoming: DeviceRecord) -> bool {
+        let incoming_wins = incoming.last_seen_at > existing.last_seen_at
+            || (incoming.last_seen_at == existing.last_seen_at
+                && (incoming.name.as_str(), incoming.platform.as_str(), incoming.added_at)
+                    > (existing.name.as_str(), existing.platform.as_str(), existing.added_at));
+        if incoming_wins {
+            let current = existing.current;
+            let revoked = existing.revoked || incoming.revoked;
+            let mut merged = incoming;
+            merged.current = current;
+            merged.revoked = revoked;
+            if *existing != merged {
+                *existing = merged;
+                return true;
+            }
+        } else if incoming.revoked && !existing.revoked {
+            // Revocation is monotonic and independent of metadata LWW ordering.
+            existing.revoked = true;
+            return true;
+        }
+        false
     }
 
     async fn apply_device_sync(&self, peer: [u8; 32], devices: Vec<DeviceRecord>) {
+        if devices.len() > MAX_ACCOUNT_DEVICES
+            || devices.iter().any(|device| !valid_device_record_shape(device))
+        {
+            return;
+        }
         let sender = hex::encode(peer);
         let mut state = self.state.lock().await;
         if !state
@@ -1283,39 +3503,106 @@ impl CenteralService {
         {
             return;
         }
+
+        let previous_devices = state.devices.clone();
+        let mut next_devices = previous_devices.clone();
+        let mut indexes = next_devices
+            .iter()
+            .enumerate()
+            .map(|(index, device)| (device.id.clone(), index))
+            .collect::<HashMap<_, _>>();
         for incoming in devices {
-            if let Some(existing) = state
-                .devices
-                .iter_mut()
-                .find(|device| device.id == incoming.id)
-            {
-                if incoming.last_seen_at >= existing.last_seen_at || incoming.revoked {
-                    let current = existing.current;
-                    *existing = incoming;
-                    existing.current = current;
-                }
+            if let Some(index) = indexes.get(&incoming.id).copied() {
+                Self::merge_device_record(&mut next_devices[index], incoming);
             } else {
-                state.devices.push(incoming);
+                if next_devices.len() >= MAX_ACCOUNT_DEVICES {
+                    return;
+                }
+                let id = incoming.id.clone();
+                next_devices.push(incoming);
+                indexes.insert(id, next_devices.len() - 1);
             }
         }
         let current = state.current_device_id.clone();
-        for device in &mut state.devices {
+        for device in &mut next_devices {
             device.current = device.id == current;
         }
-        let _ = self.persist(&state);
+        if next_devices == previous_devices {
+            return;
+        }
+
+        let previously_revoked = previous_devices
+            .iter()
+            .filter(|device| device.revoked)
+            .map(|device| device.id.as_str())
+            .collect::<HashSet<_>>();
+        let newly_revoked = next_devices
+            .iter()
+            .filter(|device| device.revoked && !previously_revoked.contains(device.id.as_str()))
+            .map(|device| device.id.clone())
+            .collect::<Vec<_>>();
+
+        if newly_revoked.is_empty() {
+            state.devices = next_devices;
+            if let Err(error) = self.persist(&state) {
+                state.devices = previous_devices;
+                tracing::error!(%error, "failed to persist device sync; rolled back device metadata");
+            }
+            return;
+        }
+
+        let previous_state = state.clone();
+        state.devices = next_devices;
+        let mut closed_sessions = Vec::new();
+        for device_id in &newly_revoked {
+            closed_sessions.extend(Self::close_device_routes(&mut state, device_id));
+        }
+        if !self.persist_or_restore(&mut state, previous_state, "apply device sync") {
+            return;
+        }
+        drop(state);
+        self.teardown_closed_tunnel_sessions(closed_sessions).await;
+        if let Some(network) = &self.network {
+            for device_id in newly_revoked {
+                if let Ok(peer) = decode_public_key(&device_id) {
+                    network.disconnect(peer);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn apply_account_state_sync(
         &self,
         peer: [u8; 32],
+        legacy_revision: &str,
+        revisions: AccountStateRevisions,
+        entities: AccountEntityRevisions,
         connection_policy: ConnectionPolicy,
         apps: Vec<AppRecord>,
         resources: Vec<ResourceRecord>,
+        resource_owners: BTreeMap<String, String>,
         people: Vec<AccountRecord>,
         connection_requests: Vec<ConnectionRequestRecord>,
+        pending_connection_decisions: BTreeMap<String, bool>,
+        #[serde(default)]
+        pending_disconnects: BTreeMap<String, String>,
         tunnels: Vec<TunnelRecord>,
     ) {
+        if !valid_account_revision_shape(legacy_revision, &revisions, &entities)
+            || !valid_account_state_shape(
+            &apps,
+            &resources,
+            &resource_owners,
+            &people,
+            &connection_requests,
+            &pending_connection_decisions,
+            &pending_disconnects,
+            &tunnels,
+        ) {
+            tracing::warn!(peer = %hex::encode(peer), "ignored malformed or oversized account-state sync");
+            return;
+        }
         let sender_device = hex::encode(peer);
         let mut state = self.state.lock().await;
         if !state
@@ -1325,38 +3612,377 @@ impl CenteralService {
         {
             return;
         }
-        state.connection_policy = connection_policy;
-        state.apps = apps;
-        state.resources = resources;
-        state.people = people;
-        state.connection_requests = connection_requests;
-        state.tunnels = tunnels;
-        let _ = self.persist(&state);
+        let local_account = &state.local_public_key;
+        if people.iter().any(|account| &account.public_key == local_account)
+            || connection_requests
+                .iter()
+                .any(|request| &request.public_key == local_account)
+            || pending_connection_decisions.contains_key(local_account)
+            || pending_disconnects.contains_key(local_account)
+        {
+            tracing::warn!(peer = %hex::encode(peer), "ignored account-state sync containing a self relationship");
+            return;
+        }
+        let effective = revisions.with_legacy_fallback(legacy_revision);
+        if !account_tombstone_merge_within_limits(
+            &state,
+            &entities,
+            &effective,
+            &apps,
+            &resources,
+            &people,
+            &connection_requests,
+            &pending_connection_decisions,
+            &pending_disconnects,
+            &tunnels,
+        ) {
+            tracing::warn!(peer = %hex::encode(peer), "ignored account-state sync that exceeds tombstone limits");
+            return;
+        }
+
+        if !account_state_sync_may_change(
+            &state,
+            &effective,
+            &entities,
+            &resource_owners,
+            legacy_revision,
+        ) {
+            return;
+        }
+        let previous_state = state.clone();
+        let mut changed = false;
+
+        if revision_is_newer(
+            &effective.connection_policy,
+            &state.account_state_revisions.connection_policy,
+        ) {
+            state.connection_policy = connection_policy;
+            state.account_state_revisions.connection_policy = effective.connection_policy.clone();
+            state.account_state_fingerprints.connection_policy =
+                state_fingerprint(&state.connection_policy);
+            advance_revision_clock(&mut state, &effective.connection_policy);
+            changed = true;
+        }
+
+        let mut local_entities = std::mem::take(&mut state.account_entity_revisions);
+        changed |= merge_account_entities(
+            &mut state.apps,
+            apps,
+            &mut local_entities.apps,
+            &mut local_entities.app_tombstones,
+            &entities.apps,
+            &entities.app_tombstones,
+            &effective.apps,
+            |item| item.id.clone(),
+        );
+        changed |= merge_account_entities(
+            &mut state.resources,
+            resources,
+            &mut local_entities.resources,
+            &mut local_entities.resource_tombstones,
+            &entities.resources,
+            &entities.resource_tombstones,
+            &effective.resources,
+            |item| resource_entity_id(&item.key),
+        );
+        // Linked devices replicate ownership alongside resource metadata. Existing
+        // ownership is immutable: a conflicting frame is ignored rather than
+        // allowing a linked device race to rewrite the authority boundary.
+        let live_resource_ids = state
+            .resources
+            .iter()
+            .map(|resource| resource_entity_id(&resource.key))
+            .collect::<BTreeSet<_>>();
+        let owner_count = state.resource_owners.len();
+        state
+            .resource_owners
+            .retain(|entity_id, _| live_resource_ids.contains(entity_id));
+        changed |= state.resource_owners.len() != owner_count;
+        for (entity_id, owner) in resource_owners {
+            if !live_resource_ids.contains(&entity_id) || validate_public_key(&owner).is_err() {
+                continue;
+            }
+            match state.resource_owners.get(&entity_id) {
+                Some(existing) if existing != &owner => {
+                    tracing::warn!(%entity_id, %existing, %owner, "ignoring conflicting replicated resource ownership");
+                }
+                Some(_) => {}
+                None => {
+                    state.resource_owners.insert(entity_id, owner);
+                    changed = true;
+                }
+            }
+        }
+        changed |= merge_account_entities(
+            &mut state.people,
+            people,
+            &mut local_entities.people,
+            &mut local_entities.people_tombstones,
+            &entities.people,
+            &entities.people_tombstones,
+            &effective.people,
+            |item| item.public_key.clone(),
+        );
+        changed |= merge_account_entities(
+            &mut state.connection_requests,
+            connection_requests,
+            &mut local_entities.connection_requests,
+            &mut local_entities.connection_request_tombstones,
+            &entities.connection_requests,
+            &entities.connection_request_tombstones,
+            &effective.connection_requests,
+            connection_request_entity_id,
+        );
+        changed |= merge_account_map_entities(
+            &mut state.pending_connection_decisions,
+            pending_connection_decisions,
+            &mut local_entities.pending_connection_decisions,
+            &mut local_entities.pending_connection_decision_tombstones,
+            &entities.pending_connection_decisions,
+            &entities.pending_connection_decision_tombstones,
+            &effective.pending_connection_decisions,
+        );
+        changed |= merge_account_map_entities(
+            &mut state.pending_disconnects,
+            pending_disconnects,
+            &mut local_entities.pending_disconnects,
+            &mut local_entities.pending_disconnect_tombstones,
+            &entities.pending_disconnects,
+            &entities.pending_disconnect_tombstones,
+            &effective.pending_disconnects,
+        );
+        changed |= merge_account_entities(
+            &mut state.tunnels,
+            tunnels,
+            &mut local_entities.tunnels,
+            &mut local_entities.tunnel_tombstones,
+            &entities.tunnels,
+            &entities.tunnel_tombstones,
+            &effective.tunnels,
+            |item| tunnel_entity_id(item),
+        );
+        state.account_entity_revisions = local_entities;
+
+        // Replicated account-state changes must have the same live side effects as
+        // the originating local request. Otherwise a linked device can observe a
+        // tombstone while still retaining open sessions, transports, or storage.
+        let current_app_ids = state
+            .apps
+            .iter()
+            .map(|app| app.id.as_str())
+            .collect::<HashSet<_>>();
+        let removed_apps = previous_state
+            .apps
+            .iter()
+            .filter(|previous| !current_app_ids.contains(previous.id.as_str()))
+            .map(|app| app.id.clone())
+            .collect::<Vec<_>>();
+        let current_resource_keys = state
+            .resources
+            .iter()
+            .map(|resource| &resource.key)
+            .collect::<HashSet<_>>();
+        let removed_resources = previous_state
+            .resources
+            .iter()
+            .filter(|previous| !current_resource_keys.contains(&previous.key))
+            .map(|resource| resource.key.clone())
+            .collect::<Vec<_>>();
+        let current_people = state
+            .people
+            .iter()
+            .map(|person| person.public_key.as_str())
+            .collect::<HashSet<_>>();
+        let removed_people = previous_state
+            .people
+            .iter()
+            .filter(|previous| !current_people.contains(previous.public_key.as_str()))
+            .map(|person| person.public_key.clone())
+            .collect::<Vec<_>>();
+
+        let mut closed_app_sessions = Vec::new();
+        for removed_app in &removed_apps {
+            closed_app_sessions.extend(Self::close_sessions_for_app(&mut state, removed_app));
+        }
+        let mut closed_account_routes = Vec::new();
+        for removed_account in &removed_people {
+            closed_account_routes.push((
+                removed_account.clone(),
+                Self::close_account_routes(&mut state, removed_account),
+            ));
+        }
+        for key in &removed_resources {
+            let storage = storage_id(key);
+            state.file_tombstones.remove(&storage);
+            state.file_revisions.remove(&storage);
+            state.kv_revision_sequences.remove(&storage);
+            if !state.pending_resource_deletions.contains(key) {
+                state.pending_resource_deletions.push(key.clone());
+            }
+        }
+
+        let current_tunnels = state
+            .tunnels
+            .iter()
+            .map(|tunnel| ((tunnel.owner_app.as_str(), tunnel.id.as_str()), tunnel))
+            .collect::<HashMap<_, _>>();
+        let mut tunnel_revalidations = Vec::new();
+        for previous_tunnel in &previous_state.tunnels {
+            let current = current_tunnels
+                .get(&(previous_tunnel.owner_app.as_str(), previous_tunnel.id.as_str()))
+                .copied();
+            let force_close = current.is_none_or(|current| {
+                current.transport != previous_tunnel.transport
+                    || current.host != previous_tunnel.host
+                    || current.port != previous_tunnel.port
+            });
+            let authorization_changed =
+                current.is_some_and(|current| current.allowed != previous_tunnel.allowed);
+            if force_close || authorization_changed {
+                tunnel_revalidations.push((
+                    previous_tunnel.owner_app.clone(),
+                    previous_tunnel.id.clone(),
+                    force_close,
+                ));
+            }
+        }
+        drop(current_tunnels);
+        let mut closed_tunnel_sessions = Vec::new();
+        for (owner_app, tunnel_id, force_close) in tunnel_revalidations {
+            closed_tunnel_sessions.extend(Self::close_invalid_tunnel_sessions(
+                &mut state,
+                &owner_app,
+                &tunnel_id,
+                force_close,
+            ));
+        }
+
+        macro_rules! advance_section_revision {
+            ($field:ident) => {
+                if revision_is_newer(
+                    &effective.$field,
+                    &state.account_state_revisions.$field,
+                ) {
+                    state.account_state_revisions.$field = effective.$field.clone();
+                    changed = true;
+                }
+            };
+        }
+        advance_section_revision!(apps);
+        advance_section_revision!(resources);
+        advance_section_revision!(people);
+        advance_section_revision!(connection_requests);
+        advance_section_revision!(pending_connection_decisions);
+        advance_section_revision!(pending_disconnects);
+        advance_section_revision!(tunnels);
+
+        if changed {
+            state.account_state_fingerprints.apps = state_fingerprint(&state.apps);
+            state.account_state_fingerprints.resources = state_fingerprint(&state.resources);
+            state.account_state_fingerprints.people = state_fingerprint(&state.people);
+            state.account_state_fingerprints.connection_requests =
+                state_fingerprint(&state.connection_requests);
+            state.account_state_fingerprints.pending_connection_decisions =
+                state_fingerprint(&state.pending_connection_decisions);
+            state.account_state_fingerprints.pending_disconnects = state_fingerprint(&state.pending_disconnects);
+            state.account_state_fingerprints.tunnels = state_fingerprint(&state.tunnels);
+            refresh_account_entity_fingerprints(&mut state);
+        }
+
+        let previous_sequence = state.next_mutation_sequence;
+        for revision in entities.all_revisions().chain(effective.all_revisions()) {
+            advance_revision_clock(&mut state, revision);
+        }
+        changed |= state.next_mutation_sequence != previous_sequence;
+        if !legacy_revision.is_empty()
+            && revision_is_newer(legacy_revision, &state.account_state_revision)
+        {
+            state.account_state_revision = legacy_revision.to_string();
+            advance_revision_clock(&mut state, legacy_revision);
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        if !self.persist_or_restore(
+            &mut state,
+            previous_state,
+            "apply account-state sync",
+        ) {
+            return;
+        }
+        drop(state);
+
+        for app_id in removed_apps {
+            let forwards_to_abort = {
+                let mut forwards = self.local_forwards.lock().await;
+                let ids = forwards
+                    .iter()
+                    .filter(|(_, task)| task.app_id == app_id)
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>();
+                ids.into_iter()
+                    .filter_map(|id| forwards.remove(&id))
+                    .collect::<Vec<_>>()
+            };
+            for task in forwards_to_abort {
+                task.abort.abort();
+            }
+        }
+        self.teardown_closed_tunnel_sessions(closed_app_sessions).await;
+        self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
+        for (account, closed) in closed_account_routes {
+            self.notify_account_route_closures(&account, closed).await;
+            if self.state.lock().await.pending_disconnects.contains_key(&account) {
+                self.send_pending_disconnect_to_account(&account).await;
+            } else {
+                self.disconnect_account_transports(&account).await;
+            }
+        }
+        for key in removed_resources {
+            if let Err(error) = self.finish_resource_deletion(&key).await {
+                tracing::warn!(%error, app_id = %key.app_id, resource_id = %key.resource_id, "replicated resource deletion remains queued");
+            }
+        }
     }
 
-    async fn broadcast_account_state(&self) {
+    fn account_state_frame(state: &ServiceState) -> PeerFrame {
+        PeerFrame::AccountStateSync {
+            revision: state.account_state_revision.clone(),
+            revisions: state.account_state_revisions.clone(),
+            entities: state.account_entity_revisions.clone(),
+            connection_policy: state.connection_policy,
+            apps: state.apps.clone(),
+            resources: state.resources.clone(),
+            resource_owners: state.resource_owners.clone(),
+            people: state.people.clone(),
+            connection_requests: state.connection_requests.clone(),
+            pending_connection_decisions: state.pending_connection_decisions.clone(),
+            pending_disconnects: state.pending_disconnects.clone(),
+            tunnels: state.tunnels.clone(),
+        }
+    }
+
+    async fn send_account_state_to_peer(&self, peer: [u8; 32]) {
+        let frame = Self::account_state_frame(&self.state.lock().await);
+        let _ = self.send_transport_frame(vec![peer], frame).await;
+    }
+
+    async fn broadcast_current_account_state(&self) {
         let (peers, frame) = {
             let state = self.state.lock().await;
-            let peers = state
-                .devices
-                .iter()
-                .filter(|device| !device.current && !device.revoked)
-                .filter_map(|device| decode_public_key(&device.id).ok())
-                .collect();
-            let frame = PeerFrame::AccountStateSync {
-                connection_policy: state.connection_policy,
-                apps: state.apps.clone(),
-                resources: state.resources.clone(),
-                people: state.people.clone(),
-                connection_requests: state.connection_requests.clone(),
-                tunnels: state.tunnels.clone(),
-            };
-            (peers, frame)
+            (Self::linked_device_peers(&state), Self::account_state_frame(&state))
         };
-        let _ = self.send_peer_frame(peers, frame).await;
+        if !peers.is_empty() {
+            let _ = self.send_transport_frame(peers, frame).await;
+        }
     }
 
-    async fn apply_group_delete(&self, peer: [u8; 32], group_id: &str) {
+
+    async fn apply_group_delete(&self, peer: [u8; 32], group_id: &str, revision: &str) {
+        if group_id.is_empty() || group_id.len() > 1024 || revision.len() > 256 {
+            return;
+        }
         let sender_device = hex::encode(peer);
         let sender = self.peer_account_id(peer);
         let mut state = self.state.lock().await;
@@ -1365,6 +3991,52 @@ impl CenteralService {
             .iter()
             .any(|device| device.id == sender_device && !device.revoked);
         let Some(group) = state.groups.iter().find(|group| group.id == group_id) else {
+            let target = Target::Group {
+                group_id: group_id.to_string(),
+            };
+            let known_absent_group = state.group_revisions.contains_key(group_id)
+                || state.group_tombstones.contains_key(group_id)
+                || state.tunnels.iter().any(|tunnel| tunnel.allowed.contains(&target))
+                || state.sessions.iter().any(|session| session.target == target);
+            if !own_device
+                || !known_absent_group
+                || revision.is_empty()
+                || state
+                    .group_tombstones
+                    .get(group_id)
+                    .is_some_and(|current| !revision_is_newer(revision, current))
+                || (!state.group_tombstones.contains_key(group_id)
+                    && state.group_tombstones.len() >= MAX_REPLICATION_TOMBSTONES)
+            {
+                return;
+            }
+            let previous_state = state.clone();
+            let tunnel_acl_changed = state
+                .tunnels
+                .iter()
+                .any(|tunnel| tunnel.allowed.contains(&target));
+            let closed_tunnel_sessions =
+                Self::close_group_authorized_tunnel_sessions(&mut state, group_id);
+            for tunnel in &mut state.tunnels {
+                tunnel.allowed.retain(|allowed| allowed != &target);
+            }
+            state
+                .group_tombstones
+                .insert(group_id.to_string(), revision.to_string());
+            state.group_revisions.remove(group_id);
+            advance_group_revision_clock(&mut state, group_id, revision);
+            if !self.persist_account_or_restore(
+                &mut state,
+                previous_state,
+                "persist group tombstone for already-absent group",
+            ) {
+                return;
+            }
+            drop(state);
+            self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
+            if tunnel_acl_changed {
+                self.broadcast_current_account_state().await;
+            }
             return;
         };
         if !own_device
@@ -1375,8 +4047,256 @@ impl CenteralService {
         {
             return;
         }
+        if let Some(current) = state.group_revisions.get(group_id)
+            && !revision_is_newer(revision, current)
+        {
+            return;
+        }
+        if let Some(current) = state.group_tombstones.get(group_id)
+            && !revision_is_newer(revision, current)
+        {
+            return;
+        }
+        if !state.group_tombstones.contains_key(group_id)
+            && state.group_tombstones.len() >= MAX_REPLICATION_TOMBSTONES
+        {
+            return;
+        }
+        let previous_state = state.clone();
+        let target = Target::Group {
+            group_id: group_id.to_string(),
+        };
+        let tunnel_acl_changed = state
+            .tunnels
+            .iter()
+            .any(|tunnel| tunnel.allowed.contains(&target));
         state.groups.retain(|group| group.id != group_id);
-        let _ = self.persist(&state);
+        state.group_revisions.remove(group_id);
+        let mut closed_tunnel_sessions =
+            Self::close_group_authorized_tunnel_sessions(&mut state, group_id);
+        for tunnel in &mut state.tunnels {
+            tunnel.allowed.retain(|allowed| allowed != &target);
+        }
+        let removed_session_ids = state
+            .sessions
+            .iter()
+            .filter(|session| session.target == target)
+            .map(|session| (session.id.clone(), session.owner_app.clone()))
+            .collect::<Vec<_>>();
+        for session in state.sessions.iter_mut().filter(|session| session.target == target) {
+            session.status = SessionStatus::Closed;
+        }
+        for (session_id, _) in &removed_session_ids {
+            if let Some(routes) = state.session_routes.get_mut(session_id) {
+                for route in routes {
+                    route.status = SessionStatus::Closed;
+                }
+            }
+        }
+        if !revision.is_empty() {
+            state
+                .group_tombstones
+                .insert(group_id.to_string(), revision.to_string());
+            advance_group_revision_clock(&mut state, group_id, revision);
+        }
+        broadcast_event(
+            &mut state,
+            Event::GroupRemoved {
+                group_id: group_id.to_string(),
+            },
+        );
+        if !self.persist_account_or_restore(&mut state, previous_state, "apply group deletion") {
+            return;
+        }
+        closed_tunnel_sessions.extend(removed_session_ids);
+        closed_tunnel_sessions.sort();
+        closed_tunnel_sessions.dedup();
+        drop(state);
+        self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
+        if tunnel_acl_changed {
+            self.broadcast_current_account_state().await;
+        }
+    }
+
+    fn resource_mutation_kind_matches(
+        resource_kind: ResourceKind,
+        mutation: &ResourceMutation,
+    ) -> bool {
+        matches!(
+            (resource_kind, mutation),
+            (
+                ResourceKind::KeyValue | ResourceKind::AppendOnlyLog,
+                ResourceMutation::CoreBlock { .. }
+            ) | (
+                ResourceKind::Hyperdrive | ResourceKind::BlobStore,
+                ResourceMutation::FilePut { .. } | ResourceMutation::FileDelete { .. }
+            )
+        )
+    }
+
+    fn resource_chunk_kind_matches(
+        resource_kind: ResourceKind,
+        kind: &ResourceMutationChunkKind,
+    ) -> bool {
+        matches!(
+            (resource_kind, kind),
+            (
+                ResourceKind::KeyValue | ResourceKind::AppendOnlyLog,
+                ResourceMutationChunkKind::CoreBlock
+            ) | (
+                ResourceKind::Hyperdrive | ResourceKind::BlobStore,
+                ResourceMutationChunkKind::FilePut { .. }
+            )
+        )
+    }
+
+    async fn handle_resource_mutation_chunk(
+        &self,
+        peer: [u8; 32],
+        group_id: String,
+        resource: ResourceRecord,
+        mutation_id: String,
+        kind: ResourceMutationChunkKind,
+        index: u32,
+        total: u32,
+        bytes: Vec<u8>,
+    ) {
+        let max_chunks = MAX_RESOURCE_MUTATION_BYTES.div_ceil(MAX_RELIABLE_PAYLOAD_CHUNK) as u32;
+        if !valid_resource_record_shape(&resource)
+            || !Self::resource_chunk_kind_matches(resource.kind, &kind)
+            || !valid_resource_mutation_id(&mutation_id, &storage_id(&resource.key))
+            || total == 0
+            || total > max_chunks
+            || index >= total
+            || bytes.len() > MAX_RELIABLE_PAYLOAD_CHUNK
+            || matches!(
+                &kind,
+                ResourceMutationChunkKind::FilePut { path }
+                    if path.len() > MAX_RESOURCE_PATH_BYTES
+            )
+        {
+            return;
+        }
+
+        // Reject unauthorized or metadata-conflicting chunks before allocating an
+        // assembly buffer. The completed mutation is checked again by
+        // `apply_resource_mutation` so authorization changes while chunks are in
+        // flight cannot widen access.
+        let sender_device = hex::encode(peer);
+        let sender = self.peer_account_id(peer);
+        {
+            let state = self.state.lock().await;
+            let own_device = state
+                .devices
+                .iter()
+                .any(|device| device.id == sender_device && !device.revoked);
+            let matching_group = state.groups.iter().find(|group| {
+                group.id == group_id && group.resources.contains(&resource.key)
+            });
+            let sender_role = matching_group.and_then(|group| {
+                group
+                    .members
+                    .iter()
+                    .find(|member| member.public_key == sender)
+                    .map(|member| member.role)
+            });
+            if !own_device && !sender_role.is_some_and(GroupRole::can_write) {
+                return;
+            }
+            if let Some(existing) = state.resources.iter().find(|item| item.key == resource.key) {
+                if existing != &resource {
+                    return;
+                }
+            } else if !own_device && sender_role != Some(GroupRole::Admin) {
+                return;
+            }
+        }
+
+        let key = (peer, mutation_id.clone());
+        let complete = {
+            let mut pending = self.pending_resource_mutations.lock().await;
+            let now = unix_millis();
+            pending.retain(|_, entry| now.saturating_sub(entry.updated_at) <= RESOURCE_MUTATION_ASSEMBLY_TTL_MS);
+            if !pending.contains_key(&key) {
+                let peer_pending = pending
+                    .keys()
+                    .filter(|(pending_peer, _)| *pending_peer == peer)
+                    .count();
+                if pending.len() >= MAX_PENDING_RESOURCE_MUTATIONS
+                    || peer_pending >= MAX_PENDING_RESOURCE_MUTATIONS_PER_PEER
+                {
+                    tracing::warn!(peer = %hex::encode(peer), "dropping resource chunk because the assembly limit was reached");
+                    return;
+                }
+            }
+            let pending_bytes = pending.values().fold(0usize, |total, entry| {
+                total.saturating_add(entry.received_bytes)
+            });
+            if pending_bytes.saturating_add(bytes.len()) > MAX_PENDING_RESOURCE_MUTATION_BYTES {
+                tracing::warn!(peer = %hex::encode(peer), "dropping resource chunk because the assembly byte budget was reached");
+                return;
+            }
+            let entry = pending.entry(key.clone()).or_insert_with(|| PendingResourceMutation {
+                group_id: group_id.clone(),
+                resource: resource.clone(),
+                kind: kind.clone(),
+                total,
+                chunks: vec![None; total as usize],
+                received_bytes: 0,
+                updated_at: now,
+            });
+            if entry.group_id != group_id
+                || entry.resource != resource
+                || entry.kind != kind
+                || entry.total != total
+            {
+                pending.remove(&key);
+                return;
+            }
+            let slot = &mut entry.chunks[index as usize];
+            if let Some(existing) = slot {
+                if existing != &bytes {
+                    pending.remove(&key);
+                }
+                return;
+            }
+            let Some(received_bytes) = entry.received_bytes.checked_add(bytes.len()) else {
+                pending.remove(&key);
+                return;
+            };
+            if received_bytes > MAX_RESOURCE_MUTATION_BYTES {
+                pending.remove(&key);
+                return;
+            }
+            entry.received_bytes = received_bytes;
+            entry.updated_at = now;
+            *slot = Some(bytes);
+            if entry.chunks.iter().any(Option::is_none) {
+                return;
+            }
+            pending.remove(&key)
+        };
+
+        let Some(complete) = complete else { return; };
+        let mut payload = Vec::with_capacity(complete.received_bytes);
+        for chunk in complete.chunks {
+            let Some(chunk) = chunk else { return; };
+            payload.extend_from_slice(&chunk);
+        }
+        let mutation = match complete.kind {
+            ResourceMutationChunkKind::CoreBlock => ResourceMutation::CoreBlock { block: payload },
+            ResourceMutationChunkKind::FilePut { path } => {
+                ResourceMutation::FilePut { path, bytes: payload }
+            }
+        };
+        self.apply_resource_mutation(
+            peer,
+            &complete.group_id,
+            complete.resource,
+            &mutation_id,
+            mutation,
+        )
+        .await;
     }
 
     async fn apply_resource_mutation(
@@ -1387,65 +4307,189 @@ impl CenteralService {
         mutation_id: &str,
         mutation: ResourceMutation,
     ) {
+        if !valid_resource_record_shape(&resource)
+            || !Self::resource_mutation_kind_matches(resource.kind, &mutation)
+            || !valid_resource_mutation_id(mutation_id, &storage_id(&resource.key))
+        {
+            return;
+        }
+        match &mutation {
+            ResourceMutation::CoreBlock { block } if block.len() > MAX_RESOURCE_MUTATION_BYTES => {
+                return;
+            }
+            ResourceMutation::FilePut { path, bytes }
+                if path.len() > MAX_RESOURCE_PATH_BYTES
+                    || bytes.len() > MAX_RESOURCE_MUTATION_BYTES =>
+            {
+                return;
+            }
+            ResourceMutation::FileDelete { path } if path.len() > MAX_RESOURCE_PATH_BYTES => {
+                return;
+            }
+            _ => {}
+        }
         let sender_device = hex::encode(peer);
         let sender = self.peer_account_id(peer);
-        {
-            let state = self.state.lock().await;
+        let resource_storage_id = storage_id(&resource.key);
+        let _file_mutation_guard = match &mutation {
+            ResourceMutation::FilePut { path, .. } | ResourceMutation::FileDelete { path } => {
+                Some(
+                    self.file_mutation_lock(&resource_storage_id, path)
+                        .lock_owned()
+                        .await,
+                )
+            }
+            ResourceMutation::CoreBlock { .. } => None,
+        };
+        let (canonical_resource, missing_owner) = {
+            let mut state = self.state.lock().await;
             let own_device = state
                 .devices
                 .iter()
                 .any(|device| device.id == sender_device && !device.revoked);
-            let authorized = own_device
-                || state.groups.iter().any(|group| {
-                    group.id == group_id
-                        && group.resources.contains(&resource.key)
-                        && group
-                            .members
-                            .iter()
-                            .any(|member| member.public_key == sender && member.role.can_write())
-                });
-            if !authorized || state.seen_mutations.iter().any(|id| id == mutation_id) {
+            let matching_group = state.groups.iter().find(|group| {
+                group.id == group_id && group.resources.contains(&resource.key)
+            });
+            let sender_role = matching_group.and_then(|group| {
+                group
+                    .members
+                    .iter()
+                    .find(|member| member.public_key == sender)
+                    .map(|member| member.role)
+            });
+            let authorized = own_device || sender_role.is_some_and(GroupRole::can_write);
+            if !authorized {
                 return;
             }
+            let resource_entity = resource_entity_id(&resource.key);
+            if let Some(existing) = state.resources.iter().find(|item| item.key == resource.key) {
+                if existing != &resource {
+                    return;
+                }
+            } else if !own_device && sender_role != Some(GroupRole::Admin) {
+                // Writers may mutate an advertised resource, but only a group admin
+                // may bootstrap canonical metadata for mixed-version peers that did
+                // not receive it in GroupSync.
+                return;
+            }
+            let missing_owner = if state.resource_owners.contains_key(&resource_entity) {
+                None
+            } else {
+                let owner = if own_device {
+                    state.local_public_key.clone()
+                } else if sender_role == Some(GroupRole::Admin) {
+                    sender.clone()
+                } else {
+                    return;
+                };
+                Some((resource_entity, owner))
+            };
+            if let ResourceMutation::FilePut { path, .. }
+            | ResourceMutation::FileDelete { path } = &mutation
+            {
+                let revisions = state.file_revisions.get(&resource_storage_id);
+                if revisions.is_some_and(|revisions| {
+                    !revisions.contains_key(path) && revisions.len() >= MAX_RESOURCE_FILE_PATHS
+                }) {
+                    return;
+                }
+                if let Some(current) = revisions.and_then(|revisions| revisions.get(path))
+                    && !mutation_is_newer(mutation_id, current)
+                {
+                    self.persist_resource_mutation_marker(
+                        &mut state,
+                        &resource_storage_id,
+                        mutation_id,
+                        missing_owner,
+                        "persist stale file-mutation revision clock",
+                    );
+                    return;
+                }
+            }
+            (
+                state
+                    .resources
+                    .iter()
+                    .find(|item| item.key == resource.key)
+                    .cloned()
+                    .unwrap_or_else(|| resource.clone()),
+                missing_owner,
+            )
+        };
+
+        let Some(_flight) = ResourceMutationFlightGuard::acquire(
+            self.resource_mutations_in_flight.clone(),
+            (resource_storage_id.clone(), mutation_id.to_string()),
+        ) else {
+            return;
+        };
+
+        // Exact core dedupe is rebuilt lazily from authoritative core blocks after
+        // restart, then cached in memory. File mutations use per-path revisions below.
+        if matches!(&mutation, ResourceMutation::CoreBlock { .. }) {
+            match self.core_mutation_seen(&canonical_resource, mutation_id).await {
+                Ok(true) | Err(_) => return,
+                Ok(false) => {}
+            }
         }
-        let path = self.resource_path(&resource.key);
+
+        let path = self.resource_path(&canonical_resource.key);
         if self
             .backends
-            .create(path.clone(), resource.kind)
+            .create(path.clone(), canonical_resource.kind)
             .await
             .is_err()
         {
             return;
         }
+        let previous_file = match &mutation {
+            ResourceMutation::FilePut { path: name, .. }
+            | ResourceMutation::FileDelete { path: name } => match self
+                .backends
+                .file(path.clone(), FileOperation::Get(name.clone()))
+                .await
+            {
+                Ok(FileResult::Value(value)) => Some((name.clone(), value)),
+                Ok(FileResult::Applied) | Err(_) => return,
+            },
+            ResourceMutation::CoreBlock { .. } => None,
+        };
+        // Do not scan the complete core history for every append. The lazy core
+        // mutation index is rebuilt once from authoritative blocks after restart and
+        // the in-process flight guard serializes identical concurrent deliveries.
+
         let applied_mutation = mutation.clone();
         let applied = match mutation {
             ResourceMutation::CoreBlock { block }
                 if matches!(
-                    resource.kind,
+                    canonical_resource.kind,
                     ResourceKind::KeyValue | ResourceKind::AppendOnlyLog
                 ) =>
             {
-                self.backends.append(path, block).await.map(|_| ())
+                match encode_core_entry(mutation_id, &block) {
+                    Ok(stored) => self.backends.append(path.clone(), stored).await.map(|_| ()),
+                    Err(error) => Err(error),
+                }
             }
             ResourceMutation::FilePut { path: name, bytes }
                 if matches!(
-                    resource.kind,
+                    canonical_resource.kind,
                     ResourceKind::Hyperdrive | ResourceKind::BlobStore
                 ) =>
             {
                 self.backends
-                    .file(path, FileOperation::Put(name, bytes))
+                    .file(path.clone(), FileOperation::Put(name, bytes))
                     .await
                     .map(|_| ())
             }
             ResourceMutation::FileDelete { path: name }
                 if matches!(
-                    resource.kind,
+                    canonical_resource.kind,
                     ResourceKind::Hyperdrive | ResourceKind::BlobStore
                 ) =>
             {
                 self.backends
-                    .file(path, FileOperation::Delete(name))
+                    .file(path.clone(), FileOperation::Delete(name))
                     .await
                     .map(|_| ())
             }
@@ -1454,171 +4498,426 @@ impl CenteralService {
         if applied.is_err() {
             return;
         }
-        let mut state = self.state.lock().await;
-        if !state.resources.iter().any(|item| item.key == resource.key) {
-            state.resources.push(resource.clone());
+
+        if matches!(&applied_mutation, ResourceMutation::CoreBlock { .. }) {
+            self.remember_core_mutation(&canonical_resource.key, mutation_id)
+                .await;
         }
-        state.seen_mutations.push(mutation_id.to_string());
-        let file_path = match &applied_mutation {
-            ResourceMutation::FilePut { path, .. } | ResourceMutation::FileDelete { path } => {
-                Some(path.clone())
+        let mut state = self.state.lock().await;
+        if let ResourceMutation::FilePut { path: file_path, .. }
+        | ResourceMutation::FileDelete { path: file_path } = &applied_mutation
+            && state.file_revisions.get(&resource_storage_id).is_some_and(|revisions| {
+                !revisions.contains_key(file_path) && revisions.len() >= MAX_RESOURCE_FILE_PATHS
+            })
+        {
+            drop(state);
+            if let Some((name, previous)) = previous_file {
+                let rollback = match previous {
+                    Some(bytes) => FileOperation::Put(name, bytes),
+                    None => FileOperation::Delete(name),
+                };
+                let _ = self.backends.file(path.clone(), rollback).await;
             }
-            ResourceMutation::CoreBlock { .. } => None,
+            return;
+        }
+        let previous_clock = state
+            .resource_mutation_sequences
+            .get(&resource_storage_id)
+            .copied();
+        let previous_tombstones = state.file_tombstones.get(&resource_storage_id).cloned();
+        let previous_revisions = state.file_revisions.get(&resource_storage_id).cloned();
+        let resource_was_present = state
+            .resources
+            .iter()
+            .any(|item| item.key == canonical_resource.key);
+        let inserted_owner = if let Some((entity_id, owner)) = missing_owner {
+            if state.resource_owners.contains_key(&entity_id) {
+                None
+            } else {
+                state.resource_owners.insert(entity_id.clone(), owner);
+                Some(entity_id)
+            }
+        } else {
+            None
         };
-        let resource_storage_id = storage_id(&resource.key);
+        if !resource_was_present {
+            state.resources.push(canonical_resource.clone());
+        }
+        advance_resource_mutation_clock(&mut state, &resource_storage_id, mutation_id);
         let tombstones = state
             .file_tombstones
             .entry(resource_storage_id.clone())
             .or_default();
         match &applied_mutation {
-            ResourceMutation::FilePut { path, .. } => tombstones.retain(|item| item != path),
+            ResourceMutation::FilePut { path, .. } => {
+                tombstones.remove(path);
+            },
             ResourceMutation::FileDelete { path } => {
-                if !tombstones.contains(path) {
-                    tombstones.push(path.clone());
-                }
+                tombstones.insert(path.clone());
             }
             ResourceMutation::CoreBlock { .. } => {}
         }
-        if let Some(path) = file_path {
+        if let ResourceMutation::FilePut { path, .. }
+        | ResourceMutation::FileDelete { path } = &applied_mutation
+        {
             state
                 .file_revisions
-                .entry(resource_storage_id)
+                .entry(resource_storage_id.clone())
                 .or_default()
-                .insert(path, mutation_id.to_string());
+                .insert(path.clone(), mutation_id.to_string());
         }
-        if state.seen_mutations.len() > 10_000 {
-            state.seen_mutations.drain(..1_000);
+        let event_rollback = broadcast_event_with_rollback(
+            &mut state,
+            Event::ResourceChanged(canonical_resource.clone()),
+        );
+        if let Err(error) = self.persist(&state) {
+            if let Some(entity_id) = inserted_owner {
+                state.resource_owners.remove(&entity_id);
+            }
+            if !resource_was_present {
+                state.resources.retain(|item| item.key != canonical_resource.key);
+            }
+            match previous_clock {
+                Some(sequence) => {
+                    state
+                        .resource_mutation_sequences
+                        .insert(resource_storage_id.clone(), sequence);
+                }
+                None => {
+                    state.resource_mutation_sequences.remove(&resource_storage_id);
+                }
+            }
+            match previous_tombstones {
+                Some(tombstones) => {
+                    state
+                        .file_tombstones
+                        .insert(resource_storage_id.clone(), tombstones);
+                }
+                None => {
+                    state.file_tombstones.remove(&resource_storage_id);
+                }
+            }
+            match previous_revisions {
+                Some(revisions) => {
+                    state
+                        .file_revisions
+                        .insert(resource_storage_id.clone(), revisions);
+                }
+                None => {
+                    state.file_revisions.remove(&resource_storage_id);
+                }
+            }
+            restore_broadcast_events(&mut state, event_rollback);
+            drop(state);
+            if let Some((name, previous)) = previous_file {
+                let rollback = match previous {
+                    Some(bytes) => FileOperation::Put(name, bytes),
+                    None => FileOperation::Delete(name),
+                };
+                if let Err(rollback_error) = self.backends.file(path, rollback).await {
+                    tracing::error!(
+                        %error,
+                        %rollback_error,
+                        %mutation_id,
+                        "failed to persist replicated file mutation and failed to roll back file contents"
+                    );
+                } else {
+                    tracing::warn!(
+                        %error,
+                        %mutation_id,
+                        "failed to persist replicated file mutation; rolled back file contents and in-memory metadata"
+                    );
+                }
+            } else {
+                tracing::warn!(
+                    %error,
+                    %mutation_id,
+                    "failed to persist replicated core mutation metadata; a retry may append one physical duplicate, which logical reads deduplicate"
+                );
+            }
         }
-        broadcast_event(&mut state, Event::ResourceChanged(resource));
-        let _ = self.persist(&state);
     }
 
-    fn target_peers(state: &ServiceState, target: &Target) -> Vec<[u8; 32]> {
-        let keys: Vec<&str> = match target {
-            Target::Account { public_key } => vec![public_key],
-            Target::Group { group_id } => state
-                .groups
-                .iter()
-                .find(|group| group.id == *group_id)
-                .into_iter()
-                .flat_map(|group| &group.members)
-                .filter(|member| member.public_key != state.local_public_key)
-                .map(|member| member.public_key.as_str())
-                .collect(),
-            Target::Device { device_id } => vec![device_id],
-        };
-        keys.into_iter()
-            .filter_map(|key| hex::decode(key).ok())
-            .filter_map(|bytes| bytes.try_into().ok())
+    fn linked_device_peers(state: &ServiceState) -> Vec<[u8; 32]> {
+        state
+            .devices
+            .iter()
+            .filter(|device| !device.current && !device.revoked)
+            .filter_map(|device| decode_public_key(&device.id).ok())
             .collect()
     }
 
-    async fn send_peer_frame(&self, peers: Vec<[u8; 32]>, frame: PeerFrame) -> Result<(), String> {
-        if peers.is_empty() {
-            return Ok(());
-        }
+    fn resolve_account_transports<I>(&self, account_keys: I) -> Vec<[u8; 32]>
+    where
+        I: IntoIterator<Item = [u8; 32]>,
+    {
         let Some(network) = self.network.as_ref() else {
-            return Ok(());
+            return Vec::new();
         };
-        let connected = network.connected_keys();
         let accounts = self
             .peer_accounts
             .read()
-            .map(|accounts| accounts.clone())
-            .unwrap_or_default();
-        let mut resolved = Vec::new();
-        for requested in peers {
-            if connected.contains(&requested) {
-                resolved.push(requested);
-                continue;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut transports = Vec::new();
+        for account_key in account_keys {
+            if network.is_connected(&account_key) {
+                transports.push(account_key);
             }
-            let account_id = hex::encode(requested);
-            resolved.extend(accounts.iter().filter_map(|(device, account)| {
-                (account == &account_id && connected.contains(device)).then_some(*device)
+            let account_id = hex::encode(account_key);
+            transports.extend(accounts.iter().filter_map(|(device, account)| {
+                (account == &account_id && network.is_connected(device)).then_some(*device)
             }));
         }
-        resolved.sort_unstable();
-        resolved.dedup();
-        let bytes =
-            serde_json::to_vec(&frame).map_err(|error| format!("encode peer frame: {error}"))?;
-        let mut last_error = None;
-        for peer in resolved {
-            if let Err(error) = network.send(peer, bytes.clone()).await {
-                last_error = Some(error);
+        transports.sort_unstable();
+        transports.dedup();
+        transports
+    }
+
+    fn resolve_target_transports(&self, state: &ServiceState, target: &Target) -> Vec<[u8; 32]> {
+        match target {
+            Target::Account { public_key } => decode_public_key(public_key)
+                .ok()
+                .map(|account| self.resolve_account_transports([account]))
+                .unwrap_or_default(),
+            Target::Group { group_id } => self.resolve_account_transports(
+                state
+                    .groups
+                    .iter()
+                    .find(|group| group.id == *group_id)
+                    .into_iter()
+                    .flat_map(|group| &group.members)
+                    .filter(|member| member.public_key != state.local_public_key)
+                    .filter_map(|member| decode_public_key(&member.public_key).ok()),
+            ),
+            Target::Device { device_id } => {
+                let Some(network) = self.network.as_ref() else {
+                    return Vec::new();
+                };
+                decode_public_key(device_id)
+                    .ok()
+                    .filter(|device| network.is_connected(device))
+                    .into_iter()
+                    .collect()
             }
         }
-        if let Some(error) = last_error {
-            return Err(error);
+    }
+
+    async fn disconnect_account_transports(&self, account_public_key: &str) {
+        let Some(network) = &self.network else {
+            return;
+        };
+        let mapped = self
+            .peer_accounts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter_map(|(transport, account)| {
+                (account == account_public_key).then_some(*transport)
+            })
+            .collect::<Vec<_>>();
+        for transport in mapped {
+            network.disconnect(transport);
         }
-        Ok(())
+        if let Ok(account) = decode_public_key(account_public_key) {
+            // The first/default device may use the account key directly and may not
+            // yet have an entry in `peer_accounts`. Disconnect it explicitly too.
+            network.disconnect(account);
+            let _ = network.disconnect_account(account).await;
+        }
+    }
+
+    async fn send_transport_frame(&self, peers: Vec<[u8; 32]>, frame: PeerFrame) -> Result<(), String> {
+        if peers.is_empty() {
+            return Err("no peer target provided".into());
+        }
+        let Some(network) = self.network.as_ref() else {
+            return Err("network is unavailable".into());
+        };
+        let mut resolved = peers
+            .into_iter()
+            .filter(|peer| network.is_connected(peer))
+            .collect::<Vec<_>>();
+        resolved.sort_unstable();
+        resolved.dedup();
+        let bytes = encode_peer_frame(&frame)?;
+        if resolved.is_empty() {
+            return Err("no connected transport matched the requested target".into());
+        }
+        let mut sent = false;
+        let mut last_error = None;
+        for peer in resolved {
+            match network.send(peer, bytes.clone()).await {
+                Ok(()) => sent = true,
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if sent {
+            Ok(())
+        } else {
+            Err(last_error.unwrap_or_else(|| "peer send failed".into()))
+        }
+    }
+
+    async fn send_account_frame(
+        &self,
+        accounts: Vec<[u8; 32]>,
+        frame: PeerFrame,
+    ) -> Result<(), String> {
+        let transports = self.resolve_account_transports(accounts);
+        self.send_transport_frame(transports, frame).await
     }
 
     async fn broadcast_group(&self, group: GroupRecord) {
-        let (local, devices) = {
+        let (local, device_peers, revision, resources, resource_owners) = {
             let state = self.state.lock().await;
-            (state.local_public_key.clone(), state.devices.clone())
+            let resource_keys = group.resources.iter().collect::<HashSet<_>>();
+            let resources = state
+                .resources
+                .iter()
+                .filter(|resource| resource_keys.contains(&resource.key))
+                .cloned()
+                .collect::<Vec<_>>();
+            let resource_owners = group
+                .resources
+                .iter()
+                .filter_map(|key| {
+                    let entity_id = resource_entity_id(key);
+                    state
+                        .resource_owners
+                        .get(&entity_id)
+                        .cloned()
+                        .map(|owner| (entity_id, owner))
+                })
+                .collect();
+            (
+                state.local_public_key.clone(),
+                Self::linked_device_peers(&state),
+                state.group_revisions.get(&group.id).cloned().unwrap_or_default(),
+                resources,
+                resource_owners,
+            )
         };
-        let mut peers = group
-            .members
-            .iter()
-            .filter(|member| member.public_key != local)
-            .filter_map(|member| decode_public_key(&member.public_key).ok())
-            .collect::<Vec<_>>();
-        peers.extend(
-            devices
-                .into_iter()
-                .filter(|device| !device.current && !device.revoked)
-                .filter_map(|device| decode_public_key(&device.id).ok()),
+        let mut peers = self.resolve_account_transports(
+            group
+                .members
+                .iter()
+                .filter(|member| member.public_key != local)
+                .filter_map(|member| decode_public_key(&member.public_key).ok()),
         );
+        peers.extend(device_peers);
         peers.sort_unstable();
         peers.dedup();
         let _ = self
-            .send_peer_frame(peers, PeerFrame::GroupSync { group })
+            .send_transport_frame(
+                peers,
+                PeerFrame::GroupSync {
+                    group,
+                    revision,
+                    resources,
+                    resource_owners,
+                },
+            )
             .await;
     }
 
     async fn broadcast_devices(&self) {
-        let (devices, current) = {
+        let (devices, peers) = {
             let state = self.state.lock().await;
-            (state.devices.clone(), state.current_device_id.clone())
+            (state.devices.clone(), Self::linked_device_peers(&state))
         };
-        let peers = devices
-            .iter()
-            .filter(|device| device.id != current && !device.revoked)
-            .filter_map(|device| decode_public_key(&device.id).ok())
-            .collect();
         let _ = self
-            .send_peer_frame(peers, PeerFrame::DeviceSync { devices })
+            .send_transport_frame(peers, PeerFrame::DeviceSync { devices })
             .await;
     }
 
     async fn broadcast_group_delete(&self, group: &GroupRecord) {
-        let (local, devices) = {
+        let (local, device_peers, revision) = {
             let state = self.state.lock().await;
-            (state.local_public_key.clone(), state.devices.clone())
+            (
+                state.local_public_key.clone(),
+                Self::linked_device_peers(&state),
+                state.group_tombstones.get(&group.id).cloned().unwrap_or_default(),
+            )
         };
-        let mut peers = group
-            .members
-            .iter()
-            .filter(|member| member.public_key != local)
-            .filter_map(|member| decode_public_key(&member.public_key).ok())
-            .collect::<Vec<_>>();
-        peers.extend(
-            devices
-                .into_iter()
-                .filter(|device| !device.current && !device.revoked)
-                .filter_map(|device| decode_public_key(&device.id).ok()),
+        let mut peers = self.resolve_account_transports(
+            group
+                .members
+                .iter()
+                .filter(|member| member.public_key != local)
+                .filter_map(|member| decode_public_key(&member.public_key).ok()),
         );
+        peers.extend(device_peers);
         peers.sort_unstable();
         peers.dedup();
         let _ = self
-            .send_peer_frame(
+            .send_transport_frame(
                 peers,
                 PeerFrame::GroupDelete {
                     group_id: group.id.clone(),
+                    revision,
                 },
             )
             .await;
+    }
+
+    async fn send_resource_mutation_frame(
+        &self,
+        peers: Vec<[u8; 32]>,
+        group_id: String,
+        resource: ResourceRecord,
+        mutation_id: String,
+        mutation: ResourceMutation,
+    ) -> Result<(), String> {
+        let (kind, payload) = match &mutation {
+            ResourceMutation::CoreBlock { block } if block.len() > MAX_RELIABLE_PAYLOAD_CHUNK => {
+                (Some(ResourceMutationChunkKind::CoreBlock), Some(block.as_slice()))
+            }
+            ResourceMutation::FilePut { path, bytes }
+                if bytes.len() > MAX_RELIABLE_PAYLOAD_CHUNK =>
+            {
+                (
+                    Some(ResourceMutationChunkKind::FilePut { path: path.clone() }),
+                    Some(bytes.as_slice()),
+                )
+            }
+            _ => (None, None),
+        };
+        let (Some(kind), Some(payload)) = (kind, payload) else {
+            return self
+                .send_transport_frame(
+                    peers,
+                    PeerFrame::ResourceMutation {
+                        group_id,
+                        resource,
+                        mutation_id,
+                        mutation,
+                    },
+                )
+                .await;
+        };
+        if payload.len() > MAX_RESOURCE_MUTATION_BYTES {
+            return Err("resource mutation exceeds maximum replicated size".into());
+        }
+        let total = payload.len().div_ceil(MAX_RELIABLE_PAYLOAD_CHUNK);
+        let total = u32::try_from(total).map_err(|_| "resource mutation has too many chunks")?;
+        for index in 0..total {
+            let start = index as usize * MAX_RELIABLE_PAYLOAD_CHUNK;
+            let end = (start + MAX_RELIABLE_PAYLOAD_CHUNK).min(payload.len());
+            self.send_transport_frame(
+                peers.clone(),
+                PeerFrame::ResourceMutationChunk {
+                    group_id: group_id.clone(),
+                    resource: resource.clone(),
+                    mutation_id: mutation_id.clone(),
+                    kind: kind.clone(),
+                    index,
+                    total,
+                    bytes: payload[start..end].to_vec(),
+                },
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn broadcast_resource_mutation(
@@ -1627,7 +4926,7 @@ impl CenteralService {
         mutation_id: String,
         mutation: ResourceMutation,
     ) {
-        let (groups, local, devices) = {
+        let (groups, local, mut device_peers) = {
             let state = self.state.lock().await;
             (
                 state
@@ -1637,45 +4936,37 @@ impl CenteralService {
                     .cloned()
                     .collect::<Vec<_>>(),
                 state.local_public_key.clone(),
-                state.devices.clone(),
+                Self::linked_device_peers(&state),
             )
         };
-        let mut device_peers = devices
-            .iter()
-            .filter(|device| !device.current && !device.revoked)
-            .filter_map(|device| decode_public_key(&device.id).ok())
-            .collect::<Vec<_>>();
         device_peers.sort_unstable();
         device_peers.dedup();
         let _ = self
-            .send_peer_frame(
+            .send_resource_mutation_frame(
                 device_peers,
-                PeerFrame::ResourceMutation {
-                    group_id: String::new(),
-                    resource: resource.clone(),
-                    mutation_id: mutation_id.clone(),
-                    mutation: mutation.clone(),
-                },
+                String::new(),
+                resource.clone(),
+                mutation_id.clone(),
+                mutation.clone(),
             )
             .await;
         for group in groups {
-            let mut peers = group
-                .members
-                .iter()
-                .filter(|member| member.public_key != local)
-                .filter_map(|member| decode_public_key(&member.public_key).ok())
-                .collect::<Vec<_>>();
+            let mut peers = self.resolve_account_transports(
+                group
+                    .members
+                    .iter()
+                    .filter(|member| member.public_key != local)
+                    .filter_map(|member| decode_public_key(&member.public_key).ok()),
+            );
             peers.sort_unstable();
             peers.dedup();
             let _ = self
-                .send_peer_frame(
+                .send_resource_mutation_frame(
                     peers,
-                    PeerFrame::ResourceMutation {
-                        group_id: group.id,
-                        resource: resource.clone(),
-                        mutation_id: mutation_id.clone(),
-                        mutation: mutation.clone(),
-                    },
+                    group.id,
+                    resource.clone(),
+                    mutation_id.clone(),
+                    mutation.clone(),
                 )
                 .await;
         }
@@ -1684,7 +4975,16 @@ impl CenteralService {
     async fn sync_peer(&self, peer: [u8; 32]) {
         let peer_device = hex::encode(peer);
         let public_key = self.peer_account_id(peer);
-        let (groups, resources, own_device, devices, tombstones, file_revisions) = {
+        let (
+            groups,
+            resources,
+            own_device,
+            devices,
+            tombstones,
+            file_revisions,
+            group_revisions,
+            resource_owners,
+        ) = {
             let state = self.state.lock().await;
             let own_device = state
                 .devices
@@ -1705,10 +5005,14 @@ impl CenteralService {
             let resources = if own_device {
                 state.resources.clone()
             } else {
-                groups
+                let shared_keys = groups
                     .iter()
                     .flat_map(|group| group.resources.iter())
-                    .filter_map(|key| state.resources.iter().find(|resource| resource.key == *key))
+                    .collect::<HashSet<_>>();
+                state
+                    .resources
+                    .iter()
+                    .filter(|resource| shared_keys.contains(&resource.key))
                     .cloned()
                     .collect::<Vec<_>>()
             };
@@ -1719,20 +5023,45 @@ impl CenteralService {
                 state.devices.clone(),
                 state.file_tombstones.clone(),
                 state.file_revisions.clone(),
+                state.group_revisions.clone(),
+                state.resource_owners.clone(),
             )
         };
         if own_device {
             let _ = self
-                .send_peer_frame(vec![peer], PeerFrame::DeviceSync { devices })
+                .send_transport_frame(vec![peer], PeerFrame::DeviceSync { devices })
                 .await;
-            self.broadcast_account_state().await;
+            self.send_account_state_to_peer(peer).await;
         }
+        let resources_by_key = resources
+            .iter()
+            .map(|resource| (&resource.key, resource))
+            .collect::<HashMap<_, _>>();
         for group in &groups {
+            let revision = group_revisions.get(&group.id).cloned().unwrap_or_default();
             let _ = self
-                .send_peer_frame(
+                .send_transport_frame(
                     vec![peer],
                     PeerFrame::GroupSync {
                         group: group.clone(),
+                        revision,
+                        resources: group
+                            .resources
+                            .iter()
+                            .filter_map(|key| resources_by_key.get(key).copied())
+                            .cloned()
+                            .collect(),
+                        resource_owners: group
+                            .resources
+                            .iter()
+                            .filter_map(|key| {
+                                let entity_id = resource_entity_id(key);
+                                resource_owners
+                                    .get(&entity_id)
+                                    .cloned()
+                                    .map(|owner| (entity_id, owner))
+                            })
+                            .collect(),
                     },
                 )
                 .await;
@@ -1748,32 +5077,29 @@ impl CenteralService {
             }
             match resource.kind {
                 ResourceKind::KeyValue | ResourceKind::AppendOnlyLog => {
-                    if let Ok(blocks) = self
-                        .backends
-                        .blocks(self.resource_path(&resource.key), 0, u32::MAX)
-                        .await
-                    {
-                        for (index, block) in blocks.into_iter().enumerate() {
-                            let mutation_id =
-                                stable_mutation_id(&resource.key, index as u64, &block);
-                            let _ = self
-                                .send_peer_frame(
-                                    vec![peer],
-                                    PeerFrame::ResourceMutation {
-                                        group_id: group_id.clone(),
-                                        resource: resource.clone(),
-                                        mutation_id,
-                                        mutation: ResourceMutation::CoreBlock { block },
-                                    },
-                                )
-                                .await;
-                        }
-                    }
+                    let _ = self
+                        .sync_core_resource_to_peer(peer, &group_id, &resource)
+                        .await;
                 }
                 ResourceKind::Hyperdrive | ResourceKind::BlobStore => {
-                    if let Ok(files) = self.backends.files(self.resource_path(&resource.key)).await
+                    if let Ok(paths) = self
+                        .backends
+                        .file_paths(self.resource_path(&resource.key), MAX_RESOURCE_FILE_PATHS)
+                        .await
                     {
-                        for (path, bytes) in files {
+                        for path in paths {
+                            let bytes = match self
+                                .backends
+                                .file(
+                                    self.resource_path(&resource.key),
+                                    FileOperation::Get(path.clone()),
+                                )
+                                .await
+                            {
+                                Ok(FileResult::Value(Some(bytes))) => bytes,
+                                Ok(FileResult::Value(None)) => continue,
+                                Ok(FileResult::Applied) | Err(_) => continue,
+                            };
                             let mutation_id = file_revisions
                                 .get(&storage_id(&resource.key))
                                 .and_then(|revisions| revisions.get(&path))
@@ -1786,14 +5112,12 @@ impl CenteralService {
                                     )
                                 });
                             let _ = self
-                                .send_peer_frame(
+                                .send_resource_mutation_frame(
                                     vec![peer],
-                                    PeerFrame::ResourceMutation {
-                                        group_id: group_id.clone(),
-                                        resource: resource.clone(),
-                                        mutation_id,
-                                        mutation: ResourceMutation::FilePut { path, bytes },
-                                    },
+                                    group_id.clone(),
+                                    resource.clone(),
+                                    mutation_id,
+                                    ResourceMutation::FilePut { path, bytes },
                                 )
                                 .await;
                         }
@@ -1809,15 +5133,13 @@ impl CenteralService {
                                     stable_mutation_id(&resource.key, 0, &payload)
                                 });
                             let _ = self
-                                .send_peer_frame(
+                                .send_resource_mutation_frame(
                                     vec![peer],
-                                    PeerFrame::ResourceMutation {
-                                        group_id: group_id.clone(),
-                                        resource: resource.clone(),
-                                        mutation_id,
-                                        mutation: ResourceMutation::FileDelete {
-                                            path: path.clone(),
-                                        },
+                                    group_id.clone(),
+                                    resource.clone(),
+                                    mutation_id,
+                                    ResourceMutation::FileDelete {
+                                        path: path.clone(),
                                     },
                                 )
                                 .await;
@@ -1831,8 +5153,174 @@ impl CenteralService {
     pub async fn set_local_public_key(&self, public_key: String) -> Result<(), String> {
         validate_public_key(&public_key)?;
         let mut state = self.state.lock().await;
-        state.local_public_key = public_key;
-        self.persist(&state)
+        if state.local_public_key == public_key {
+            return Ok(());
+        }
+        let previous_public_key = std::mem::replace(&mut state.local_public_key, public_key);
+        match self.persist(&state) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                state.local_public_key = previous_public_key;
+                Err(error)
+            }
+        }
+    }
+
+    fn core_mutation_index_lock(&self, resource_storage_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .core_mutation_index_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = locks
+            .get(resource_storage_id)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(resource_storage_id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
+    async fn ensure_core_mutation_index(
+        &self,
+        resource: &ResourceRecord,
+    ) -> Result<(), String> {
+        let storage = storage_id(&resource.key);
+        if self
+            .core_mutation_indexes
+            .lock()
+            .await
+            .get(&storage)
+            .is_some_and(|index| index.complete)
+        {
+            return Ok(());
+        }
+
+        let _index_guard = self.core_mutation_index_lock(&storage).lock_owned().await;
+        if self
+            .core_mutation_indexes
+            .lock()
+            .await
+            .get(&storage)
+            .is_some_and(|index| index.complete)
+        {
+            return Ok(());
+        }
+
+        let mut start = 0_u64;
+        let mut scanned = HashSet::new();
+        let mut max_sequence = None::<u64>;
+        loop {
+            let blocks = self
+                .backends
+                .blocks(self.resource_path(&resource.key), start, 10_000)
+                .await?;
+            if blocks.is_empty() {
+                break;
+            }
+            let count = blocks.len() as u64;
+            for (offset, block) in blocks.into_iter().enumerate() {
+                let (id, _) = decode_core_entry(&resource.key, start + offset as u64, &block);
+                if let Some(sequence) = mutation_sequence(&id) {
+                    max_sequence = Some(max_sequence.map_or(sequence, |current| current.max(sequence)));
+                }
+                scanned.insert(mutation_id_fingerprint(&id));
+            }
+            start = start
+                .checked_add(count)
+                .ok_or_else(|| "core history index overflow".to_string())?;
+        }
+        {
+            let mut indexes = self.core_mutation_indexes.lock().await;
+            let index = indexes.entry(storage.clone()).or_default();
+            index.ids.extend(scanned);
+            index.complete = true;
+        }
+        if let Some(sequence) = max_sequence {
+            let mut state = self.state.lock().await;
+            let clock = state.resource_mutation_sequences.entry(storage).or_default();
+            *clock = (*clock).max(sequence);
+        }
+        Ok(())
+    }
+
+    async fn core_mutation_seen(
+        &self,
+        resource: &ResourceRecord,
+        mutation_id: &str,
+    ) -> Result<bool, String> {
+        let storage = storage_id(&resource.key);
+        {
+            let indexes = self.core_mutation_indexes.lock().await;
+            if let Some(index) = indexes.get(&storage) {
+                if index.ids.contains(&mutation_id_fingerprint(mutation_id)) {
+                    return Ok(true);
+                }
+                if index.complete {
+                    return Ok(false);
+                }
+            }
+        }
+        self.ensure_core_mutation_index(resource).await?;
+        Ok(self
+            .core_mutation_indexes
+            .lock()
+            .await
+            .get(&storage)
+            .is_some_and(|index| index.ids.contains(&mutation_id_fingerprint(mutation_id))))
+    }
+
+    async fn remember_core_mutation(&self, resource: &ResourceKey, mutation_id: &str) {
+        self.core_mutation_indexes
+            .lock()
+            .await
+            .entry(storage_id(resource))
+            .or_default()
+            .ids
+            .insert(mutation_id_fingerprint(mutation_id));
+    }
+
+    fn file_mutation_lock(&self, resource_storage_id: &str, path: &str) -> Arc<Mutex<()>> {
+        let key = (resource_storage_id.to_string(), path.to_string());
+        let mut locks = self
+            .file_mutation_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
+    fn app_event_notifier(&self, app_id: &str) -> Arc<Notify> {
+        let mut notifiers = self
+            .app_event_notifies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        notifiers.retain(|_, notifier| notifier.strong_count() != 0);
+        if let Some(notifier) = notifiers.get(app_id).and_then(std::sync::Weak::upgrade) {
+            return notifier;
+        }
+        let notifier = Arc::new(Notify::new());
+        notifiers.insert(app_id.to_string(), Arc::downgrade(&notifier));
+        notifier
+    }
+
+    fn notify_app_event(&self, app_id: &str) {
+        let notifier = self
+            .app_event_notifies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(app_id)
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(notifier) = notifier {
+            notifier.notify_waiters();
+        }
     }
 
     fn service_path(&self) -> PathBuf {
@@ -1847,6 +5335,135 @@ impl CenteralService {
         result
     }
 
+    fn persist_or_restore(
+        &self,
+        state: &mut ServiceState,
+        previous: ServiceState,
+        context: &'static str,
+    ) -> bool {
+        match self.persist(state) {
+            Ok(()) => true,
+            Err(error) => {
+                *state = previous;
+                tracing::error!(%error, context, "failed to persist service state; rolled back in-memory mutation");
+                false
+            }
+        }
+    }
+
+    fn persist_account_or_restore(
+        &self,
+        state: &mut ServiceState,
+        previous: ServiceState,
+        context: &'static str,
+    ) -> bool {
+        let result = prepare_account_state_revision(state).and_then(|_| self.persist(state));
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                *state = previous;
+                tracing::error!(%error, context, "failed to persist account state; rolled back in-memory mutation");
+                false
+            }
+        }
+    }
+
+    fn persist_resource_mutation_marker(
+        &self,
+        state: &mut ServiceState,
+        resource_storage_id: &str,
+        mutation_id: &str,
+        owner: Option<(String, String)>,
+        context: &'static str,
+    ) -> bool {
+        let previous_sequence = state
+            .resource_mutation_sequences
+            .get(resource_storage_id)
+            .copied();
+        let inserted_owner = owner.and_then(|(entity_id, new_owner)| {
+            if state.resource_owners.contains_key(&entity_id) {
+                None
+            } else {
+                state.resource_owners.insert(entity_id.clone(), new_owner);
+                Some(entity_id)
+            }
+        });
+        advance_resource_mutation_clock(state, resource_storage_id, mutation_id);
+        let sequence_changed = state
+            .resource_mutation_sequences
+            .get(resource_storage_id)
+            .copied()
+            != previous_sequence;
+        if !sequence_changed && inserted_owner.is_none() {
+            return true;
+        }
+        if let Err(error) = self.persist(state) {
+            match previous_sequence {
+                Some(sequence) => {
+                    state
+                        .resource_mutation_sequences
+                        .insert(resource_storage_id.to_string(), sequence);
+                }
+                None => {
+                    state.resource_mutation_sequences.remove(resource_storage_id);
+                }
+            }
+            if let Some(entity_id) = inserted_owner {
+                state.resource_owners.remove(&entity_id);
+            }
+            tracing::error!(%error, context, %mutation_id, "failed to persist mutation ordering metadata");
+            return false;
+        }
+        true
+    }
+
+    fn touch_group_revision(state: &mut ServiceState, group_id: &str) -> Result<String, String> {
+        let revision = next_group_revision(state, group_id)?;
+        state
+            .group_revisions
+            .insert(group_id.to_string(), revision.clone());
+        state.group_tombstones.remove(group_id);
+        Ok(revision)
+    }
+
+    fn tombstone_group(state: &mut ServiceState, group_id: &str) -> Result<String, String> {
+        if !state.group_tombstones.contains_key(group_id)
+            && state.group_tombstones.len() >= MAX_REPLICATION_TOMBSTONES
+        {
+            return Err("group tombstone limit reached".into());
+        }
+        let revision = next_group_revision(state, group_id)?;
+        state.group_revisions.remove(group_id);
+        state
+            .group_tombstones
+            .insert(group_id.to_string(), revision.clone());
+        Ok(revision)
+    }
+
+    async fn reserve_mutation_id(&self, resource: &ResourceKey) -> Result<String, String> {
+        let mut state = self.state.lock().await;
+        let resource_storage_id = storage_id(resource);
+        let previous_sequence = state
+            .resource_mutation_sequences
+            .get(&resource_storage_id)
+            .copied();
+        let id = allocate_resource_mutation_id(&mut state, resource)?;
+        if let Err(error) = self.persist(&state) {
+            match previous_sequence {
+                Some(sequence) => {
+                    state
+                        .resource_mutation_sequences
+                        .insert(resource_storage_id, sequence);
+                }
+                None => {
+                    state.resource_mutation_sequences.remove(&resource_storage_id);
+                }
+            }
+            return Err(error);
+        }
+        Ok(id)
+    }
+
     async fn register_resource(
         &self,
         app_id: &str,
@@ -1858,8 +5475,13 @@ impl CenteralService {
                 "resource id cannot be empty or exceed 1024 bytes",
             );
         }
-        if registration.display_name.trim().is_empty() {
-            return rejected("display_name", "display name cannot be empty");
+        if registration.display_name.trim().is_empty()
+            || registration.display_name.trim().len() > MAX_DISPLAY_NAME_BYTES
+        {
+            return rejected("display_name", "display name must be 1-256 bytes");
+        }
+        if !resource_metadata_within_limits(&registration.metadata) {
+            return rejected("metadata", "resource metadata exceeds provider limits");
         }
         let key = ResourceKey {
             app_id: app_id.to_string(),
@@ -1875,6 +5497,17 @@ impl CenteralService {
                     "resource_conflict",
                     "the resource is already registered with another kind",
                 );
+            }
+            if state.resources.len() >= MAX_ACCOUNT_RESOURCES {
+                return rejected("resource_limit", "resource registration limit reached");
+            }
+            if !state.pending_resource_deletions.contains(&key) {
+                drop(state);
+            } else {
+                drop(state);
+                if let Err(error) = self.finish_resource_deletion(&key).await {
+                    return rejected("storage", &error);
+                }
             }
         }
 
@@ -1892,20 +5525,308 @@ impl CenteralService {
         };
         let mut state = self.state.lock().await;
         if let Some(existing) = state.resources.iter().find(|item| item.key == resource.key) {
-            return Response::Resource(existing.clone());
+            if existing.kind == resource.kind {
+                return Response::Resource(existing.clone());
+            }
+            return rejected(
+                "resource_conflict",
+                "the resource was concurrently registered with another kind",
+            );
         }
+        let previous_resources = state.resources.clone();
+        let previous_owners = state.resource_owners.clone();
+        let event_rollback = snapshot_app_events(&state, app_id);
+        let revision_rollback = AccountRevisionMetadata::snapshot(&state);
         state.resources.push(resource.clone());
+        state.resource_owners.insert(
+            resource_entity_id(&resource.key),
+            state.local_public_key.clone(),
+        );
         push_event(&mut state, app_id, Event::ResourceChanged(resource.clone()));
-        if let Err(error) = self.persist(&state) {
+        if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+            state.resources = previous_resources;
+            state.resource_owners = previous_owners;
+            restore_app_events(&mut state, event_rollback);
+            revision_rollback.restore(&mut state);
             return rejected("storage", &error);
         }
         drop(state);
-        self.broadcast_account_state().await;
+        self.broadcast_current_account_state().await;
         Response::Resource(resource)
     }
 
     fn resource_path(&self, key: &ResourceKey) -> PathBuf {
         self.service_path().join("resources").join(storage_id(key))
+    }
+
+    async fn finish_resource_deletion(&self, key: &ResourceKey) -> Result<(), String> {
+        let path = self.resource_path(key);
+        self.backends.close(path.clone()).await?;
+        match tokio::fs::remove_dir_all(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("delete resource storage {}: {error}", path.display())),
+        }
+
+        self.core_mutation_indexes
+            .lock()
+            .await
+            .remove(&storage_id(key));
+        let mut state = self.state.lock().await;
+        if !state.pending_resource_deletions.contains(key) {
+            return Ok(());
+        }
+        let previous_pending = state.pending_resource_deletions.clone();
+        state.pending_resource_deletions.retain(|pending| pending != key);
+        if let Err(error) = self.persist(&state) {
+            state.pending_resource_deletions = previous_pending;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn cleanup_pending_resource_deletions(&self) {
+        let pending = self.state.lock().await.pending_resource_deletions.clone();
+        for key in pending {
+            if let Err(error) = self.finish_resource_deletion(&key).await {
+                tracing::warn!(%error, app_id = %key.app_id, resource_id = %key.resource_id, "resource deletion remains queued");
+            }
+        }
+    }
+
+    async fn restore_device_invites(&self) {
+        let now = unix_millis();
+        let codes = {
+            let mut state = self.state.lock().await;
+            let previous_invites = state.device_invites.clone();
+            let previous_requests = state.device_pairing_requests.clone();
+            let previous_commits = state.pending_pairing_commits.clone();
+            // Older registries stored only a hash. Such invites cannot be reannounced after a
+            // restart, so remove them instead of presenting unusable capabilities as live.
+            state
+                .device_invites
+                .retain(|invite| invite.expires_at > now && !invite.code.is_empty());
+            let active_hashes = state
+                .device_invites
+                .iter()
+                .map(|invite| invite.code_hash.clone())
+                .collect::<HashSet<_>>();
+            state.device_pairing_requests.retain(|request| {
+                request.expires_at > now && active_hashes.contains(&request.code_hash)
+            });
+            state
+                .pending_pairing_commits
+                .retain(|_, code_hash| active_hashes.contains(code_hash));
+            drop(active_hashes);
+            let changed = state.device_invites != previous_invites
+                || state.device_pairing_requests != previous_requests
+                || state.pending_pairing_commits != previous_commits;
+            if changed && let Err(error) = self.persist(&state) {
+                state.device_invites = previous_invites;
+                state.device_pairing_requests = previous_requests;
+                state.pending_pairing_commits = previous_commits;
+                tracing::warn!(%error, "failed to persist device-pairing startup cleanup");
+            }
+            state
+                .device_invites
+                .iter()
+                .filter(|invite| invite.expires_at > now && !invite.code.is_empty())
+                .map(|invite| (invite.code.clone(), invite.expires_at))
+                .collect::<Vec<_>>()
+        };
+        let Some(network) = &self.network else {
+            return;
+        };
+        for (code, expires_at) in codes {
+            if let Err(error) = network.announce_pairing_code(&code).await {
+                tracing::warn!(%error, "failed to reannounce active device invite");
+                continue;
+            }
+            self.schedule_pairing_invite_expiry(code, expires_at);
+        }
+    }
+
+    fn schedule_pairing_invite_expiry(&self, code: String, expires_at: u64) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let delay_ms = expires_at.saturating_sub(unix_millis());
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+
+            let code_hash = hash_device_invite(&code);
+            let mut state = service.state.lock().await;
+            let previous_invites = state.device_invites.clone();
+            let previous_requests = state.device_pairing_requests.clone();
+            let previous_commits = state.pending_pairing_commits.clone();
+            state.device_invites.retain(|invite| invite.code_hash != code_hash);
+            state.device_pairing_requests.retain(|request| request.code_hash != code_hash);
+            state.pending_pairing_commits.retain(|_, pending_hash| pending_hash != &code_hash);
+            let changed = state.device_invites != previous_invites
+                || state.device_pairing_requests != previous_requests
+                || state.pending_pairing_commits != previous_commits;
+            if changed && let Err(error) = service.persist(&state) {
+                state.device_invites = previous_invites;
+                state.device_pairing_requests = previous_requests;
+                state.pending_pairing_commits = previous_commits;
+                tracing::warn!(%error, "failed to persist expired pairing-invite cleanup");
+            }
+            drop(state);
+
+            if let Some(network) = &service.network
+                && let Err(error) = network.unannounce_pairing_code(&code).await
+            {
+                tracing::debug!(%error, "failed to stop expired pairing-code announcement");
+            }
+        });
+    }
+
+    async fn sync_core_resource_to_peer(
+        &self,
+        peer: [u8; 32],
+        group_id: &str,
+        resource: &ResourceRecord,
+    ) -> Result<(), String> {
+        let mut start = 0_u64;
+        loop {
+            let blocks = self
+                .backends
+                .blocks(self.resource_path(&resource.key), start, 10_000)
+                .await?;
+            if blocks.is_empty() {
+                return Ok(());
+            }
+            let count = blocks.len() as u64;
+            for (offset, block) in blocks.into_iter().enumerate() {
+                let (mutation_id, payload) =
+                    decode_core_entry(&resource.key, start + offset as u64, &block);
+                let _ = self
+                    .send_resource_mutation_frame(
+                        vec![peer],
+                        group_id.to_string(),
+                        resource.clone(),
+                        mutation_id,
+                        ResourceMutation::CoreBlock { block: payload },
+                    )
+                    .await;
+            }
+            start = start
+                .checked_add(count)
+                .ok_or_else(|| "core history index overflow".to_string())?;
+        }
+    }
+
+    async fn materialize_kv_resource(
+        &self,
+        resource: &ResourceRecord,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let mut start = 0_u64;
+        let mut store = centeral_core::kv::KvStore::default();
+        loop {
+            let blocks = self
+                .backends
+                .blocks(self.resource_path(&resource.key), start, 10_000)
+                .await?;
+            if blocks.is_empty() {
+                return Ok(store.get(key).map(ToOwned::to_owned));
+            }
+            let count = blocks.len() as u64;
+            for (offset, block) in blocks.into_iter().enumerate() {
+                let (_, payload) =
+                    decode_core_entry(&resource.key, start + offset as u64, &block);
+                store.apply(
+                    centeral_core::kv::KvOp::decode(&payload)
+                        .map_err(|error| error.to_string())?,
+                );
+            }
+            start = start
+                .checked_add(count)
+                .ok_or_else(|| "core history index overflow".to_string())?;
+        }
+    }
+
+    async fn read_log_range(
+        &self,
+        resource: &ResourceRecord,
+        start: u64,
+        limit: u32,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let mut physical_start = 0_u64;
+        let mut logical = BTreeMap::<String, u64>::new();
+        loop {
+            let blocks = self
+                .backends
+                .blocks(self.resource_path(&resource.key), physical_start, 10_000)
+                .await?;
+            if blocks.is_empty() {
+                break;
+            }
+            let count = blocks.len() as u64;
+            for (offset, block) in blocks.into_iter().enumerate() {
+                let (mutation_id, _) =
+                    decode_core_entry(&resource.key, physical_start + offset as u64, &block);
+                logical.entry(mutation_id).or_insert(physical_start + offset as u64);
+            }
+            physical_start = physical_start
+                .checked_add(count)
+                .ok_or_else(|| "core history index overflow".to_string())?;
+        }
+
+        let skip = usize::try_from(start).unwrap_or(usize::MAX);
+        let take = usize::try_from(limit.min(10_000)).unwrap_or(10_000);
+        let selected = logical
+            .into_values()
+            .skip(skip)
+            .take(take)
+            .collect::<Vec<_>>();
+        let mut result = Vec::with_capacity(selected.len());
+        let mut bytes = 0usize;
+        for index in selected {
+            let mut blocks = self
+                .backends
+                .blocks(self.resource_path(&resource.key), index, 1)
+                .await?;
+            let Some(stored) = blocks.pop() else {
+                return Err(format!("core block {index} disappeared during log read"));
+            };
+            let (_, block) = decode_core_entry(&resource.key, index, &stored);
+            if block.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES {
+                return Err("log block exceeds 3 MiB application IPC read limit".into());
+            }
+            if !result.is_empty()
+                && bytes.saturating_add(block.len()) > MAX_LOCAL_BINARY_PAYLOAD_BYTES
+            {
+                break;
+            }
+            bytes = bytes.saturating_add(block.len());
+            result.push(block);
+        }
+        Ok(result)
+    }
+
+    async fn append_local_core_mutation(
+        &self,
+        resource: &ResourceRecord,
+        block: Vec<u8>,
+    ) -> Result<String, String> {
+        if block.len() > MAX_RESOURCE_MUTATION_BYTES {
+            return Err("resource mutation exceeds maximum replicated size".into());
+        }
+        self.ensure_core_mutation_index(resource).await?;
+        let mutation_id = self.reserve_mutation_id(&resource.key).await?;
+        let stored = encode_core_entry(&mutation_id, &block)?;
+        self.backends
+            .append(self.resource_path(&resource.key), stored)
+            .await?;
+        self.remember_core_mutation(&resource.key, &mutation_id).await;
+        self.broadcast_resource_mutation(
+            resource.clone(),
+            mutation_id.clone(),
+            ResourceMutation::CoreBlock { block },
+        )
+        .await;
+        Ok(mutation_id)
     }
 
     async fn owned_resource(
@@ -1923,7 +5844,7 @@ impl CenteralService {
             .ok_or_else(|| {
                 Box::new(rejected(
                     "not_found",
-                    "application resource is not registered",
+                    "application resource is not registered or shared",
                 ))
             })?;
         if !kinds.contains(&resource.kind) {
@@ -1932,30 +5853,65 @@ impl CenteralService {
                 "operation is invalid for this resource kind",
             )));
         }
+        let entity_id = resource_entity_id(&resource.key);
+        let owner = state.resource_owners.get(&entity_id);
+        let shared_access = state.groups.iter().any(|group| {
+            group.resources.contains(&resource.key)
+                && group
+                    .members
+                    .iter()
+                    .any(|member| member.public_key == state.local_public_key)
+        });
+        let locally_owned = owner
+            .map(|owner| owner == &state.local_public_key)
+            .unwrap_or_else(|| {
+                // Legacy local resources predate explicit ownership metadata. If
+                // they are not currently shared, preserve local ownership.
+                !state
+                    .groups
+                    .iter()
+                    .any(|group| group.resources.contains(&resource.key))
+            });
+        if !locally_owned && !shared_access {
+            return Err(Box::new(rejected(
+                "permission_denied",
+                "resource is not owned by or currently shared with this account",
+            )));
+        }
         Ok(resource)
     }
 
     async fn ensure_resource_write(&self, resource: &ResourceRecord) -> Result<(), Box<Response>> {
         let state = self.state.lock().await;
+        let entity_id = resource_entity_id(&resource.key);
+        let owner = state.resource_owners.get(&entity_id);
+        let locally_owned = owner
+            .map(|owner| owner == &state.local_public_key)
+            .unwrap_or(false);
         let shared_groups = state
             .groups
             .iter()
             .filter(|group| group.resources.contains(&resource.key))
             .collect::<Vec<_>>();
-        if shared_groups.is_empty()
-            || shared_groups.iter().any(|group| {
-                group.members.iter().any(|member| {
-                    member.public_key == state.local_public_key && member.role.can_write()
-                })
-            })
-        {
-            Ok(())
-        } else {
-            Err(Box::new(rejected(
-                "permission_denied",
-                "the local account has spectator access to this resource",
-            )))
+        if locally_owned && shared_groups.is_empty() {
+            return Ok(());
         }
+        if shared_groups.iter().any(|group| {
+            group.members.iter().any(|member| {
+                member.public_key == state.local_public_key && member.role.can_write()
+            })
+        }) {
+            return Ok(());
+        }
+        if owner.is_none() && shared_groups.is_empty() {
+            // Backward compatibility for a local resource created before ownership
+            // metadata was introduced.
+            return Ok(());
+        }
+        Err(Box::new(rejected(
+            "permission_denied",
+            "the local account does not have write access to this resource",
+        )))
     }
 
     async fn file_operation(
@@ -1964,6 +5920,21 @@ impl CenteralService {
         resource_id: String,
         operation: FileOperation,
     ) -> Response {
+        match &operation {
+            FileOperation::Put(path, bytes) => {
+                if path.len() > MAX_RESOURCE_PATH_BYTES {
+                    return rejected("path", "resource path exceeds 4096 bytes");
+                }
+                if bytes.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES {
+                    return rejected("payload_too_large", "file payload exceeds 3 MiB application IPC limit");
+                }
+            }
+            FileOperation::Get(path) | FileOperation::Delete(path) => {
+                if path.len() > MAX_RESOURCE_PATH_BYTES {
+                    return rejected("path", "resource path exceeds 4096 bytes");
+                }
+            }
+        }
         let resource = match self
             .owned_resource(
                 app_id,
@@ -1986,35 +5957,105 @@ impl CenteralService {
             }
             FileOperation::Get(_) => None,
         };
+        let _file_mutation_guard = match &mutation {
+            Some(ResourceMutation::FilePut { path, .. })
+            | Some(ResourceMutation::FileDelete { path }) => Some(
+                self.file_mutation_lock(&storage_id(&resource.key), path)
+                    .lock_owned()
+                    .await,
+            ),
+            Some(ResourceMutation::CoreBlock { .. }) | None => None,
+        };
         if mutation.is_some()
             && let Err(response) = self.ensure_resource_write(&resource).await
         {
             return *response;
         }
-        match self.backends.file(drive_path, operation).await {
+        if let Some(ResourceMutation::FilePut { path, .. } | ResourceMutation::FileDelete { path }) = &mutation {
+            let state = self.state.lock().await;
+            let storage = storage_id(&resource.key);
+            if state.file_revisions.get(&storage).is_some_and(|revisions| {
+                !revisions.contains_key(path) && revisions.len() >= MAX_RESOURCE_FILE_PATHS
+            }) {
+                return rejected("file_limit", "resource file-path limit reached");
+            }
+        }
+        // File contents and the replication revision/tombstone metadata form one
+        // logical mutation. Capture the previous value before changing the
+        // Hyperdrive so a registry persistence failure can be rolled back
+        // instead of returning an error after silently committing the file.
+        let previous_file = if let Some(mutation) = &mutation {
+            let path = match mutation {
+                ResourceMutation::FilePut { path, .. }
+                | ResourceMutation::FileDelete { path } => path.clone(),
+                ResourceMutation::CoreBlock { .. } => {
+                    return rejected("internal", "invalid core mutation in file operation");
+                }
+            };
+            match self
+                .backends
+                .file(drive_path.clone(), FileOperation::Get(path.clone()))
+                .await
+            {
+                Ok(FileResult::Value(value)) => Some((path, value)),
+                Ok(FileResult::Applied) => {
+                    return rejected("internal", "file read unexpectedly reported a mutation");
+                }
+                Err(error) => return rejected("storage", &error),
+            }
+        } else {
+            None
+        };
+        let mutation_id = if mutation.is_some() {
+            let mut state = self.state.lock().await;
+            match allocate_resource_mutation_id(&mut state, &resource.key) {
+                Ok(id) => Some(id),
+                Err(error) => return rejected("state_exhausted", &error),
+            }
+        } else {
+            None
+        };
+        match self.backends.file(drive_path.clone(), operation).await {
             Ok(FileResult::Applied) => {
-                if let Some(mutation) = mutation {
-                    let mutation_id = hex::encode(rand::random::<[u8; 32]>());
+                if let (Some(mutation), Some(mutation_id)) = (mutation, mutation_id) {
                     let mutation_path = match &mutation {
                         ResourceMutation::FilePut { path, .. }
                         | ResourceMutation::FileDelete { path } => path.clone(),
-                        ResourceMutation::CoreBlock { .. } => unreachable!("file operation"),
+                        ResourceMutation::CoreBlock { .. } => {
+                            return rejected("internal", "invalid core mutation in file operation");
+                        }
                     };
                     {
                         let mut state = self.state.lock().await;
                         let resource_storage_id = storage_id(&resource.key);
+                        if state.file_revisions.get(&resource_storage_id).is_some_and(|revisions| {
+                            !revisions.contains_key(&mutation_path)
+                                && revisions.len() >= MAX_RESOURCE_FILE_PATHS
+                        }) {
+                            drop(state);
+                            if let Some((path, previous)) = previous_file {
+                                let rollback = match previous {
+                                    Some(bytes) => FileOperation::Put(path, bytes),
+                                    None => FileOperation::Delete(path),
+                                };
+                                let _ = self.backends.file(drive_path.clone(), rollback).await;
+                            }
+                            return rejected("file_limit", "resource file-path limit reached");
+                        }
+                        let previous_tombstones =
+                            state.file_tombstones.get(&resource_storage_id).cloned();
+                        let previous_revisions =
+                            state.file_revisions.get(&resource_storage_id).cloned();
                         let tombstones = state
                             .file_tombstones
                             .entry(resource_storage_id.clone())
                             .or_default();
                         match &mutation {
                             ResourceMutation::FilePut { path, .. } => {
-                                tombstones.retain(|item| item != path);
+                                tombstones.remove(path);
                             }
                             ResourceMutation::FileDelete { path } => {
-                                if !tombstones.contains(path) {
-                                    tombstones.push(path.clone());
-                                }
+                                tombstones.insert(path.clone());
                             }
                             ResourceMutation::CoreBlock { .. } => {}
                         }
@@ -2024,7 +6065,48 @@ impl CenteralService {
                             .or_default()
                             .insert(mutation_path, mutation_id.clone());
                         if let Err(error) = self.persist(&state) {
-                            return rejected("storage", &error);
+                            match previous_tombstones {
+                                Some(previous) => {
+                                    state
+                                        .file_tombstones
+                                        .insert(resource_storage_id.clone(), previous);
+                                }
+                                None => {
+                                    state.file_tombstones.remove(&resource_storage_id);
+                                }
+                            }
+                            match previous_revisions {
+                                Some(previous) => {
+                                    state
+                                        .file_revisions
+                                        .insert(resource_storage_id.clone(), previous);
+                                }
+                                None => {
+                                    state.file_revisions.remove(&resource_storage_id);
+                                }
+                            }
+                            drop(state);
+                            let rollback_error = if let Some((path, previous)) = previous_file {
+                                let rollback = match previous {
+                                    Some(bytes) => FileOperation::Put(path, bytes),
+                                    None => FileOperation::Delete(path),
+                                };
+                                self.backends
+                                    .file(drive_path.clone(), rollback)
+                                    .await
+                                    .err()
+                            } else {
+                                None
+                            };
+                            return match rollback_error {
+                                Some(rollback) => rejected(
+                                    "storage",
+                                    &format!(
+                                        "{error}; additionally failed to roll back file mutation: {rollback}"
+                                    ),
+                                ),
+                                None => rejected("storage", &error),
+                            };
                         }
                     }
                     self.broadcast_resource_mutation(resource, mutation_id, mutation)
@@ -2032,12 +6114,21 @@ impl CenteralService {
                 }
                 Response::Applied
             }
-            Ok(FileResult::Value(value)) => Response::Value(value),
+            Ok(FileResult::Value(value)) => {
+                if value.as_ref().is_some_and(|bytes| bytes.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES) {
+                    rejected("payload_too_large", "file exceeds 3 MiB application IPC read limit")
+                } else {
+                    Response::Value(value)
+                }
+            },
             Err(error) => rejected("storage", &error),
         }
     }
 
     async fn file_list(&self, app_id: &str, resource_id: String, prefix: String) -> Response {
+        if prefix.len() > MAX_RESOURCE_PATH_BYTES {
+            return rejected("path", "resource prefix exceeds 4096 bytes");
+        }
         let resource = match self
             .owned_resource(
                 app_id,
@@ -2049,27 +6140,26 @@ impl CenteralService {
             Ok(resource) => resource,
             Err(response) => return *response,
         };
-        match self.backends.files(self.resource_path(&resource.key)).await {
-            Ok(files) => Response::Files(
-                files
-                    .into_iter()
-                    .filter(|(path, _)| prefix.is_empty() || path.starts_with(&prefix))
-                    .map(|(path, bytes)| FileEntry {
-                        path,
-                        size: bytes.len() as u64,
-                        content_hash: content_digest(&bytes),
-                    })
-                    .collect(),
-            ),
+        match self
+            .backends
+            .files(self.resource_path(&resource.key), prefix, 1_024)
+            .await
+        {
+            Ok(files) => Response::Files(files),
             Err(error) => rejected("storage", &error),
         }
     }
 
     async fn create_group(&self, app_id: &str, name: String) -> Response {
-        if name.trim().is_empty() {
-            return rejected("group_name", "group name cannot be empty");
+        if name.trim().is_empty() || name.trim().len() > MAX_DISPLAY_NAME_BYTES {
+            return rejected("group_name", "group name must be 1-256 bytes");
         }
         let mut state = self.state.lock().await;
+        if state.groups.len() >= MAX_ACCOUNT_GROUPS {
+            return rejected("group_limit", "group limit reached");
+        }
+        let previous_groups = state.groups.clone();
+        let event_rollback = snapshot_app_events(&state, app_id);
         let group = GroupRecord {
             id: hex::encode(rand::random::<[u8; 32]>()),
             name: name.trim().to_string(),
@@ -2080,11 +6170,22 @@ impl CenteralService {
             resources: Vec::new(),
             created_at: unix_millis(),
         };
+        let revision_rollback = GroupRevisionMetadata::snapshot(&state, &group.id);
         state.groups.push(group.clone());
+        if let Err(error) = Self::touch_group_revision(&mut state, &group.id) {
+            state.groups = previous_groups;
+            revision_rollback.restore(&mut state, &group.id);
+            return rejected("state_exhausted", &error);
+        }
         push_event(&mut state, app_id, Event::GroupChanged(group.clone()));
         match self.persist(&state) {
             Ok(()) => Response::Group(group),
-            Err(error) => rejected("storage", &error),
+            Err(error) => {
+                state.groups = previous_groups;
+                revision_rollback.restore(&mut state, &group.id);
+                restore_app_events(&mut state, event_rollback);
+                rejected("storage", &error)
+            }
         }
     }
 
@@ -2145,23 +6246,111 @@ impl CenteralService {
         }
     }
 
+    fn same_session_identity(existing: &SessionRecord, incoming: &SessionRecord) -> bool {
+        existing.id == incoming.id
+            && existing.owner_app == incoming.owner_app
+            && existing.target == incoming.target
+            && existing.protocol == incoming.protocol
+            && existing.transport == incoming.transport
+            && existing.metadata == incoming.metadata
+            && existing.created_at == incoming.created_at
+    }
+
+    fn same_live_session_request(existing: &SessionRecord, incoming: &SessionRecord) -> bool {
+        matches!(existing.status, SessionStatus::Requested | SessionStatus::Open)
+            && incoming.status == SessionStatus::Requested
+            && Self::same_session_identity(existing, incoming)
+    }
+
+    fn valid_session_transition(current: SessionStatus, next: SessionStatus) -> bool {
+        current == next
+            || matches!(
+                (current, next),
+                (SessionStatus::Requested, SessionStatus::Open)
+                    | (SessionStatus::Requested, SessionStatus::Rejected)
+                    | (SessionStatus::Requested, SessionStatus::Closed)
+                    | (SessionStatus::Open, SessionStatus::Closed)
+            )
+    }
+
+    fn aggregate_route_status(routes: &[SessionRoute]) -> SessionStatus {
+        if routes.iter().any(|route| route.status == SessionStatus::Open) {
+            SessionStatus::Open
+        } else if routes.iter().any(|route| route.status == SessionStatus::Requested) {
+            SessionStatus::Requested
+        } else if routes.iter().any(|route| route.status == SessionStatus::Rejected) {
+            SessionStatus::Rejected
+        } else {
+            SessionStatus::Closed
+        }
+    }
+
     fn update_session(
         state: &mut ServiceState,
         app_id: &str,
         session_id: &str,
         status: SessionStatus,
-    ) -> Response {
+    ) -> Result<bool, Response> {
         let Some(index) = state
             .sessions
             .iter()
             .position(|session| session.id == session_id && session.owner_app == app_id)
         else {
-            return rejected("not_found", "session does not exist for this application");
+            return Err(rejected("not_found", "session does not exist for this application"));
         };
+        let current = state.sessions[index].status;
+        if !Self::valid_session_transition(current, status) {
+            return Err(rejected("session_state", "invalid session state transition"));
+        }
+        if current == status {
+            return Ok(false);
+        }
         state.sessions[index].status = status;
+        if let Some(routes) = state.session_routes.get_mut(session_id) {
+            for route in routes {
+                let locally_controls_route = !route.initiated_by_local || status == SessionStatus::Closed;
+                if locally_controls_route && Self::valid_session_transition(route.status, status) {
+                    route.status = status;
+                }
+            }
+        }
         let session = state.sessions[index].clone();
         push_event(state, app_id, Event::SessionChanged(session));
-        Response::Applied
+        Ok(true)
+    }
+
+    async fn record_session_status(
+        &self,
+        app_id: &str,
+        session_id: &str,
+        status: SessionStatus,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        let Some(current) = state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id && session.owner_app == app_id)
+            .map(|session| session.status)
+        else {
+            return Ok(());
+        };
+        if !Self::valid_session_transition(current, status) || current == status {
+            return Ok(());
+        }
+        let rollback = snapshot_session_state(&state, app_id);
+        let Ok(true) = Self::update_session(&mut state, app_id, session_id, status) else {
+            return Ok(());
+        };
+        if let Err(error) = self.persist(&state) {
+            restore_session_state(&mut state, rollback);
+            return Err(error);
+        }
+        drop(state);
+        if matches!(status, SessionStatus::Closed | SessionStatus::Rejected) {
+            self.tunnel_inputs.lock().await.remove(session_id);
+            self.tunnel_status.lock().await.remove(session_id);
+        }
+        Ok(())
     }
 
     async fn change_session(
@@ -2171,23 +6360,31 @@ impl CenteralService {
         status: SessionStatus,
     ) -> Response {
         let mut state = self.state.lock().await;
-        let response = Self::update_session(&mut state, app_id, session_id, status);
-        if response != Response::Applied {
-            return response;
+        let Some(current) = state
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id && session.owner_app == app_id)
+            .map(|session| session.status)
+        else {
+            return rejected("not_found", "session does not exist for this application");
+        };
+        if !Self::valid_session_transition(current, status) {
+            return rejected("session_state", "invalid session state transition");
         }
-        if let Err(error) = self.persist(&state) {
-            return rejected("storage", &error);
+        if current != status {
+            let rollback = snapshot_session_state(&state, app_id);
+            let Ok(true) = Self::update_session(&mut state, app_id, session_id, status) else {
+                return rejected("session_state", "session state changed while applying transition");
+            };
+            if let Err(error) = self.persist(&state) {
+                restore_session_state(&mut state, rollback);
+                return rejected("storage", &error);
+            }
         }
         drop(state);
-        let peers = self
-            .session_peers
-            .lock()
-            .await
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default();
-        match self
-            .send_peer_frame(
+        let peers = self.resolve_session_peers(session_id).await;
+        if let Err(error) = self
+            .send_transport_frame(
                 peers,
                 PeerFrame::SessionState {
                     app_id: app_id.into(),
@@ -2197,9 +6394,13 @@ impl CenteralService {
             )
             .await
         {
-            Ok(()) => Response::Applied,
-            Err(error) => rejected("network", &error),
+            tracing::debug!(%error, %session_id, "durable session state queued for reconnect replay");
         }
+        if matches!(status, SessionStatus::Closed | SessionStatus::Rejected) {
+            self.tunnel_inputs.lock().await.remove(session_id);
+            self.tunnel_status.lock().await.remove(session_id);
+        }
+        Response::Applied
     }
 
     async fn send_session_payload(
@@ -2209,60 +6410,85 @@ impl CenteralService {
         payload: Vec<u8>,
         datagram: bool,
     ) -> Response {
-        let mut state = self.state.lock().await;
-        let Some(session) = state
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id && session.owner_app == app_id)
-        else {
-            return rejected("not_found", "session does not exist");
-        };
-        let expected = if datagram {
-            SessionTransport::Datagram
-        } else {
-            SessionTransport::ReliableStream
-        };
-        if session.status != SessionStatus::Open || session.transport != expected {
-            return rejected("session_state", "session is not open for this transport");
-        }
-        let event = if datagram {
-            Event::SessionDatagram {
-                session_id: session_id.clone(),
-                payload: payload.clone(),
+        let local_delivery = {
+            let state = self.state.lock().await;
+            let Some(session) = state
+                .sessions
+                .iter()
+                .find(|session| session.id == session_id && session.owner_app == app_id)
+            else {
+                return rejected("not_found", "session does not exist");
+            };
+            let expected = if datagram {
+                SessionTransport::Datagram
+            } else {
+                SessionTransport::ReliableStream
+            };
+            if session.status != SessionStatus::Open || session.transport != expected {
+                return rejected("session_state", "session is not open for this transport");
             }
-        } else {
-            Event::SessionData {
-                session_id: session_id.clone(),
-                payload: payload.clone(),
-            }
+            Self::target_includes_local(&state, &session.target)
         };
-        push_event(&mut state, app_id, event);
-        if let Err(error) = self.persist(&state) {
-            return rejected("storage", &error);
+
+        let chunk_size = if datagram {
+            payload.len().max(1)
+        } else {
+            MAX_RELIABLE_PAYLOAD_CHUNK
+        };
+        let ranges = if payload.is_empty() {
+            vec![(0, 0)]
+        } else {
+            (0..payload.len())
+                .step_by(chunk_size)
+                .map(|start| (start, (start + chunk_size).min(payload.len())))
+                .collect::<Vec<_>>()
+        };
+
+        if local_delivery {
+            let mut state = self.state.lock().await;
+            for &(start, end) in &ranges {
+                let chunk = payload[start..end].to_vec();
+                let event = if datagram {
+                    Event::SessionDatagram {
+                        session_id: session_id.clone(),
+                        payload: chunk,
+                    }
+                } else {
+                    Event::SessionData {
+                        session_id: session_id.clone(),
+                        payload: chunk,
+                    }
+                };
+                push_event(&mut state, app_id, event);
+            }
+            drop(state);
+            self.notify_app_event(app_id);
         }
-        drop(state);
-        let peers = self
-            .session_peers
-            .lock()
-            .await
-            .get(&session_id)
-            .cloned()
-            .unwrap_or_default();
-        match self
-            .send_peer_frame(
-                peers,
-                PeerFrame::SessionPayload {
-                    app_id: app_id.into(),
-                    session_id,
-                    payload,
-                    datagram,
-                },
-            )
-            .await
-        {
-            Ok(()) => Response::Applied,
-            Err(error) => rejected("network", &error),
+
+        let peers = self.resolve_open_session_peers(&session_id).await;
+        if peers.is_empty() {
+            if local_delivery {
+                return Response::Applied;
+            }
+            return rejected("network", "no accepted connected peer for session");
         }
+        for (start, end) in ranges {
+            if let Err(error) = self
+                .send_transport_frame(
+                    peers.clone(),
+                    PeerFrame::SessionPayload {
+                        app_id: app_id.into(),
+                        session_id: session_id.clone(),
+                        payload: payload[start..end].to_vec(),
+                        datagram,
+                    },
+                )
+                .await
+            {
+                return rejected("network", &error);
+            }
+        }
+        Response::Applied
     }
 
     #[cfg(test)]
@@ -2286,7 +6512,6 @@ impl CenteralService {
     }
 }
 
-#[async_trait]
 impl Handler for CenteralService {
     async fn handle(&self, app_id: &str, request: Request) -> Response {
         match request {
@@ -2299,30 +6524,48 @@ impl Handler for CenteralService {
                 }
             }
             Request::RegisterApp(registration) => {
-                if registration.display_name.trim().is_empty()
+                let display_name = registration.display_name.trim();
+                if display_name.is_empty()
+                    || display_name.len() > MAX_DISPLAY_NAME_BYTES
+                    || registration.protocols.len() > MAX_APP_PROTOCOLS
                     || registration
                         .protocols
                         .iter()
                         .any(|id| !validate_protocol(id))
                 {
-                    return rejected("app_registration", "invalid app name or protocol id");
+                    return rejected("app_registration", "invalid app name or protocol list");
                 }
+                let mut protocols = registration.protocols;
+                protocols.sort();
+                protocols.dedup();
                 let mut state = self.state.lock().await;
                 let app = AppRecord {
                     id: app_id.into(),
-                    display_name: registration.display_name.trim().into(),
-                    protocols: registration.protocols,
+                    display_name: display_name.into(),
+                    protocols,
                 };
+                if state.apps.iter().any(|existing| existing == &app) {
+                    return Response::App(app);
+                }
+                if !state.apps.iter().any(|existing| existing.id == app_id)
+                    && state.apps.len() >= MAX_ACCOUNT_APPS
+                {
+                    return rejected("app_limit", "application registration limit reached");
+                }
+                let previous_apps = state.apps.clone();
+                let previous_revisions = AccountRevisionMetadata::snapshot(&state);
                 if let Some(existing) = state.apps.iter_mut().find(|item| item.id == app_id) {
                     *existing = app.clone();
                 } else {
                     state.apps.push(app.clone());
                 }
-                if let Err(error) = self.persist(&state) {
+                if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+                    state.apps = previous_apps;
+                    previous_revisions.restore(&mut state);
                     return rejected("storage", &error);
                 }
                 drop(state);
-                self.broadcast_account_state().await;
+                self.broadcast_current_account_state().await;
                 Response::App(app)
             }
             Request::UnregisterApp => {
@@ -2330,34 +6573,106 @@ impl Handler for CenteralService {
                 if !state.apps.iter().any(|app| app.id == app_id) {
                     return rejected("not_found", "application registration does not exist");
                 }
+                let previous_state = state.clone();
                 let removed_resources = state
                     .resources
                     .iter()
                     .filter(|resource| resource.key.app_id == app_id)
                     .map(|resource| resource.key.clone())
                     .collect::<Vec<_>>();
+                let removed_sessions = state
+                    .sessions
+                    .iter()
+                    .filter(|session| session.owner_app == app_id)
+                    .map(|session| session.id.clone())
+                    .collect::<Vec<_>>();
                 state.apps.retain(|app| app.id != app_id);
                 state
                     .resources
                     .retain(|resource| resource.key.app_id != app_id);
+                let mut changed_group_ids = Vec::new();
                 for group in &mut state.groups {
+                    let old_len = group.resources.len();
                     group.resources.retain(|resource| resource.app_id != app_id);
+                    if group.resources.len() != old_len {
+                        changed_group_ids.push(group.id.clone());
+                    }
                 }
+                for group_id in &changed_group_ids {
+                    if let Err(error) = Self::touch_group_revision(&mut state, group_id) {
+                        *state = previous_state;
+                        return rejected("state_exhausted", &error);
+                    }
+                }
+                let changed_group_ids = changed_group_ids.into_iter().collect::<HashSet<_>>();
+                let changed_groups = state
+                    .groups
+                    .iter()
+                    .filter(|group| changed_group_ids.contains(&group.id))
+                    .cloned()
+                    .collect::<Vec<_>>();
                 state.tunnels.retain(|tunnel| tunnel.owner_app != app_id);
-                state.sessions.retain(|session| session.owner_app != app_id);
+                for session in state
+                    .sessions
+                    .iter_mut()
+                    .filter(|session| session.owner_app == app_id)
+                {
+                    session.status = SessionStatus::Closed;
+                }
+                for session_id in &removed_sessions {
+                    if let Some(routes) = state.session_routes.get_mut(session_id) {
+                        for route in routes {
+                            route.status = SessionStatus::Closed;
+                        }
+                    }
+                }
                 state.events.remove(app_id);
-                if let Err(error) = self.persist(&state) {
+                state.event_bytes.remove(app_id);
+                for key in &removed_resources {
+                    let storage = storage_id(key);
+                    state.file_tombstones.remove(&storage);
+                    state.file_revisions.remove(&storage);
+                    state.kv_revision_sequences.remove(&storage);
+                    state.resource_owners.remove(&resource_entity_id(key));
+                    if !state.pending_resource_deletions.contains(key) {
+                        state.pending_resource_deletions.push(key.clone());
+                    }
+                }
+                if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+                    *state = previous_state;
                     return rejected("storage", &error);
                 }
                 drop(state);
+                let forwards_to_abort = {
+                    let mut forwards = self.local_forwards.lock().await;
+                    let ids = forwards
+                        .iter()
+                        .filter(|(_, task)| task.app_id == app_id)
+                        .map(|(id, _)| id.clone())
+                        .collect::<Vec<_>>();
+                    ids.into_iter()
+                        .filter_map(|id| forwards.remove(&id))
+                        .collect::<Vec<_>>()
+                };
+                for task in forwards_to_abort {
+                    task.abort.abort();
+                }
+                for group in changed_groups {
+                    self.broadcast_group(group).await;
+                }
+                self.teardown_closed_tunnel_sessions(
+                    removed_sessions
+                        .into_iter()
+                        .map(|session_id| (session_id, app_id.to_string()))
+                        .collect(),
+                )
+                .await;
                 for key in removed_resources {
-                    match tokio::fs::remove_dir_all(self.resource_path(&key)).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return rejected("storage", &error.to_string()),
+                    if let Err(error) = self.finish_resource_deletion(&key).await {
+                        tracing::warn!(%error, app_id = %key.app_id, resource_id = %key.resource_id, "resource deletion queued for retry");
                     }
                 }
-                self.broadcast_account_state().await;
+                self.broadcast_current_account_state().await;
                 Response::Applied
             }
             Request::RegisterResource(registration) => {
@@ -2380,12 +6695,19 @@ impl Handler for CenteralService {
             }
             Request::SetConnectionPolicy { policy } => {
                 let mut state = self.state.lock().await;
+                if state.connection_policy == policy {
+                    return Response::Applied;
+                }
+                let previous_policy = state.connection_policy;
+                let revision_rollback = AccountRevisionMetadata::snapshot(&state);
                 state.connection_policy = policy;
-                if let Err(error) = self.persist(&state) {
+                if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+                    state.connection_policy = previous_policy;
+                    revision_rollback.restore(&mut state);
                     return rejected("storage", &error);
                 }
                 drop(state);
-                self.broadcast_account_state().await;
+                self.broadcast_current_account_state().await;
                 Response::Applied
             }
             Request::ListPeople => Response::People(self.state.lock().await.people.clone()),
@@ -2396,10 +6718,23 @@ impl Handler for CenteralService {
                 public_key,
                 message,
             } => {
+                if message
+                    .as_ref()
+                    .is_some_and(|message| message.len() > MAX_CONNECTION_MESSAGE_BYTES)
+                {
+                    return rejected(
+                        "connection_message",
+                        "connection request message exceeds 4096 bytes",
+                    );
+                }
                 if let Err(error) = validate_public_key(&public_key) {
                     return rejected("public_key", &error);
                 }
-                let peer = decode_public_key(&public_key).expect("validated public key");
+                let peer = match decode_public_key(&public_key) {
+                    Ok(peer) => peer,
+                    Err(error) => return rejected("public_key", &error),
+                };
+                let mut request_message = message.clone();
                 let mut state = self.state.lock().await;
                 if public_key == state.local_public_key {
                     return rejected("public_key", "cannot connect the account to itself");
@@ -2409,52 +6744,101 @@ impl Handler for CenteralService {
                 }) {
                     return Response::Applied;
                 }
-                let mutual = state
+                let incoming = state
                     .connection_requests
                     .iter()
-                    .position(|item| item.public_key == public_key && item.incoming);
-                let mutually_accepted = if let Some(index) = mutual {
-                    state.connection_requests.remove(index);
+                    .any(|item| item.public_key == public_key && item.incoming);
+                let outgoing = state
+                    .connection_requests
+                    .iter()
+                    .position(|item| item.public_key == public_key && !item.incoming);
+                let mut previous_requests = None;
+                let mut previous_people = None;
+                let mut previous_decisions = None;
+                let mut event_rollback = None;
+                let mut revision_rollback = None;
+                let mutually_accepted = if incoming {
+                    previous_requests = Some(state.connection_requests.clone());
+                    previous_people = Some(state.people.clone());
+                    previous_decisions = Some(state.pending_connection_decisions.clone());
+                    event_rollback = Some(snapshot_app_events(&state, app_id));
+                    revision_rollback = Some(AccountRevisionMetadata::snapshot(&state));
+                    state
+                        .connection_requests
+                        .retain(|request| request.public_key != public_key);
                     let account =
                         upsert_person(&mut state.people, &public_key, ConnectionStatus::Connected);
                     push_event(&mut state, app_id, Event::ConnectionChanged(account));
+                    state
+                        .pending_connection_decisions
+                        .insert(public_key.clone(), true);
                     true
-                } else if !state
-                    .connection_requests
-                    .iter()
-                    .any(|item| item.public_key == public_key && !item.incoming)
-                {
+                } else if let Some(index) = outgoing {
+                    request_message = state.connection_requests[index].message.clone();
+                    false
+                } else {
+                    if state.connection_requests.len() >= MAX_PENDING_CONNECTION_REQUESTS {
+                        return rejected(
+                            "connection_requests",
+                            "pending connection request limit reached",
+                        );
+                    }
+                    previous_requests = Some(state.connection_requests.clone());
+                    revision_rollback = Some(AccountRevisionMetadata::snapshot(&state));
                     state.connection_requests.push(ConnectionRequestRecord {
                         id: new_id(),
                         public_key: public_key.clone(),
                         incoming: false,
-                        message,
+                        message: message.clone(),
                         created_at: unix_millis(),
                     });
                     false
-                } else {
-                    false
                 };
-                if let Err(error) = self.persist(&state) {
+                let state_changed = previous_requests.is_some();
+                if state_changed
+                    && let Err(error) = prepare_account_state_revision(&mut state)
+                        .and_then(|_| self.persist(&state))
+                {
+                    if let Some(previous_requests) = previous_requests {
+                        state.connection_requests = previous_requests;
+                    }
+                    if let Some(previous_people) = previous_people {
+                        state.people = previous_people;
+                    }
+                    if let Some(previous_decisions) = previous_decisions {
+                        state.pending_connection_decisions = previous_decisions;
+                    }
+                    if let Some(revision_rollback) = revision_rollback {
+                        revision_rollback.restore(&mut state);
+                    }
+                    if let Some(event_rollback) = event_rollback {
+                        restore_app_events(&mut state, event_rollback);
+                    }
                     return rejected("storage", &error);
                 }
                 drop(state);
+                if state_changed {
+                    self.broadcast_current_account_state().await;
+                }
                 if let Some(network) = &self.network {
                     if let Err(error) = network.connect_account(peer).await {
                         return rejected("network", &error);
                     }
-                    if network.connected_keys().contains(&peer) {
+                    if network.is_connected(&peer) {
                         self.handle_peer_connected(peer).await;
                     }
                 }
                 if mutually_accepted {
+                    self.send_pending_connection_decision_to_account(&public_key).await;
+                } else {
                     let _ = self
-                        .send_peer_frame(
+                        .send_account_frame(
                             vec![peer],
-                            PeerFrame::ConnectionDecision { accepted: true },
+                            PeerFrame::ConnectionRequest {
+                                message: request_message,
+                            },
                         )
                         .await;
-                    self.sync_peer(peer).await;
                 }
                 Response::Applied
             }
@@ -2467,6 +6851,11 @@ impl Handler for CenteralService {
                 else {
                     return rejected("not_found", "incoming connection request does not exist");
                 };
+                let previous_requests = state.connection_requests.clone();
+                let previous_people = accept.then(|| state.people.clone());
+                let previous_decisions = state.pending_connection_decisions.clone();
+                let revision_rollback = AccountRevisionMetadata::snapshot(&state);
+                let event_rollback = accept.then(|| snapshot_app_events(&state, app_id));
                 let request = state.connection_requests.remove(index);
                 if accept {
                     let account = upsert_person(
@@ -2476,73 +6865,83 @@ impl Handler for CenteralService {
                     );
                     push_event(&mut state, app_id, Event::ConnectionChanged(account));
                 }
-                if let Err(error) = self.persist(&state) {
+                state
+                    .pending_connection_decisions
+                    .insert(request.public_key.clone(), accept);
+                if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+                    state.connection_requests = previous_requests;
+                    if let Some(previous_people) = previous_people {
+                        state.people = previous_people;
+                    }
+                    state.pending_connection_decisions = previous_decisions;
+                    revision_rollback.restore(&mut state);
+                    if let Some(event_rollback) = event_rollback {
+                        restore_app_events(&mut state, event_rollback);
+                    }
                     return rejected("storage", &error);
                 }
-                let peer = decode_public_key(&request.public_key).expect("validated request key");
-                drop(state);
-                let response = match self
-                    .send_peer_frame(
-                        vec![peer],
-                        PeerFrame::ConnectionDecision { accepted: accept },
-                    )
-                    .await
-                {
-                    Ok(()) => Response::Applied,
-                    Err(error) => rejected("network", &error),
-                };
-                if accept && response == Response::Applied {
-                    self.sync_peer(peer).await;
-                }
-                response
-            }
-            Request::Disconnect { public_key } => {
-                let peer = match decode_public_key(&public_key) {
+                let peer = match decode_public_key(&request.public_key) {
                     Ok(peer) => peer,
-                    Err(error) => return rejected("public_key", &error),
+                    Err(error) => return rejected("storage", &format!("invalid persisted request key: {error}")),
                 };
-                let mut state = self.state.lock().await;
-                state
-                    .people
-                    .retain(|account| account.public_key != public_key);
-                state
-                    .connection_requests
-                    .retain(|request| request.public_key != public_key);
-                if let Err(error) = self.persist(&state) {
-                    return rejected("storage", &error);
-                }
                 drop(state);
-                let _ = self
-                    .send_peer_frame(vec![peer], PeerFrame::Disconnect)
+                self.broadcast_current_account_state().await;
+                self.send_pending_connection_decision_to_account(&request.public_key)
                     .await;
-                if let Some(network) = &self.network {
-                    network.disconnect(peer);
+                let pending = self
+                    .state
+                    .lock()
+                    .await
+                    .pending_connection_decisions
+                    .contains_key(&request.public_key);
+                if pending {
+                    return Response::Applied;
+                }
+                if accept {
+                    for transport in self.resolve_account_transports([peer]) {
+                        self.sync_peer(transport).await;
+                    }
                 }
                 Response::Applied
             }
-
-            Request::ListDevices => {
+            Request::Disconnect { public_key } => {
+                if let Err(error) = validate_public_key(&public_key) {
+                    return rejected("public_key", &error);
+                }
                 let mut state = self.state.lock().await;
-                let current_device_id = state.current_device_id.clone();
-                if let Some(device) = state
-                    .devices
-                    .iter_mut()
-                    .find(|device| device.id == current_device_id)
-                {
-                    device.last_seen_at = unix_millis();
+                if public_key == state.local_public_key {
+                    return rejected("public_key", "cannot disconnect the account from itself");
                 }
-                let devices = state.devices.clone();
-                match self.persist(&state) {
-                    Ok(()) => Response::Devices(devices),
-                    Err(error) => rejected("storage", &error),
+                if state.pending_disconnects.contains_key(&public_key) {
+                    drop(state);
+                    self.send_pending_disconnect_to_account(&public_key).await;
+                    return Response::Applied;
                 }
+                let rollback = snapshot_account_disconnect(&state, &public_key);
+                let closed = Self::remove_account_connection(&mut state, &public_key);
+                state.pending_disconnects.insert(public_key.clone(), new_id());
+                if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+                    restore_account_disconnect(&mut state, rollback);
+                    return rejected("storage", &error);
+                }
+                drop(state);
+                self.notify_account_route_closures(&public_key, closed).await;
+                self.broadcast_current_account_state().await;
+                self.send_pending_disconnect_to_account(&public_key).await;
+                Response::Applied
             }
+
+            Request::ListDevices => Response::Devices(self.state.lock().await.devices.clone()),
             Request::CreateDeviceInvite { expires_in_ms } => {
                 if expires_in_ms == 0 {
                     return rejected("invite_expiry", "invite lifetime must be greater than zero");
                 }
-                let mut state = self.state.lock().await;
                 let now = unix_millis();
+                let Some(expires_at) = now.checked_add(expires_in_ms.min(MAX_DEVICE_INVITE_LIFETIME_MS)) else {
+                    return rejected("invite_expiry", "invite expiry overflowed the clock range");
+                };
+                let mut state = self.state.lock().await;
+                let previous_invites = state.device_invites.clone();
                 state
                     .device_invites
                     .retain(|invite| invite.expires_at > now);
@@ -2550,155 +6949,204 @@ impl Handler for CenteralService {
                     account_public_key: state.local_public_key.clone(),
                     device_public_key: state.current_device_id.clone(),
                     code: format_device_invite_code(),
-                    expires_at: now + expires_in_ms.min(MAX_DEVICE_INVITE_LIFETIME_MS),
+                    expires_at,
                     endpoints: Vec::new(),
                 };
                 state.device_invites.push(StoredDeviceInvite {
                     code_hash: hash_device_invite(&invite.code),
                     expires_at: invite.expires_at,
+                    code: invite.code.clone(),
                 });
                 if let Err(error) = self.persist(&state) {
+                    state.device_invites = previous_invites;
                     return rejected("storage", &error);
                 }
                 drop(state);
                 if let Some(network) = &self.network
                     && let Err(error) = network.announce_pairing_code(&invite.code).await
                 {
+                    let mut state = self.state.lock().await;
+                    let rollback_invites = state.device_invites.clone();
+                    let code_hash = hash_device_invite(&invite.code);
+                    state.device_invites.retain(|stored| stored.code_hash != code_hash);
+                    if let Err(storage_error) = self.persist(&state) {
+                        state.device_invites = rollback_invites;
+                        return rejected(
+                            "storage",
+                            &format!(
+                                "pairing announcement failed ({error}) and invite rollback failed: {storage_error}"
+                            ),
+                        );
+                    }
                     return rejected("network", &error);
                 }
                 if let Some(network) = &self.network {
+                    self.schedule_pairing_invite_expiry(invite.code.clone(), invite.expires_at);
                     invite.endpoints = network.local_endpoints().await;
                 }
                 Response::DeviceInvite(invite)
             }
-            Request::JoinDeviceInvite {
-                code,
-                device_name,
-                platform,
-            } => {
-                if device_name.trim().is_empty() || platform.trim().is_empty() {
-                    return rejected("device", "device name and platform cannot be empty");
-                }
-                let mut state = self.state.lock().await;
-                let now = unix_millis();
-                let Some(index) = state.device_invites.iter().position(|invite| {
-                    invite.code_hash == hash_device_invite(&code) && invite.expires_at > now
-                }) else {
-                    return rejected(
-                        "device_invite",
-                        "invite is invalid, expired, or already used",
-                    );
-                };
-                state.device_invites.remove(index);
-                let device = DeviceRecord {
-                    id: new_device_id(),
-                    name: device_name.trim().into(),
-                    platform: platform.trim().into(),
-                    added_at: now,
-                    last_seen_at: now,
-                    current: false,
-                    revoked: false,
-                };
-                state.devices.push(device.clone());
-                broadcast_event(&mut state, Event::DeviceChanged(device.clone()));
-                match self.persist(&state) {
-                    Ok(()) => Response::Device(device),
-                    Err(error) => rejected("storage", &error),
-                }
-            }
             Request::RespondToDevicePairing { request_id, accept } => {
                 let now = unix_millis();
-                let mut state = self.state.lock().await;
-                state
-                    .device_pairing_requests
-                    .retain(|request| request.expires_at > now);
-                let Some(index) = state
-                    .device_pairing_requests
-                    .iter()
-                    .position(|request| request.id == request_id)
-                else {
-                    return rejected(
-                        "not_found",
-                        "device pairing request does not exist or expired",
-                    );
-                };
-                let request = state.device_pairing_requests.remove(index);
-                let peer = match decode_public_key(&request.id) {
-                    Ok(peer) => peer,
-                    Err(error) => return rejected("device", &error),
-                };
-                let mut approved = false;
-                if accept {
-                    let Some(invite_index) = state.device_invites.iter().position(|invite| {
-                        invite.expires_at > now && invite.code_hash == request.code_hash
-                    }) else {
-                        return rejected("device_invite", "device invite expired before approval");
+                let (request, peer, frame) = {
+                    let mut state = self.state.lock().await;
+                    let Some(index) = state
+                        .device_pairing_requests
+                        .iter()
+                        .position(|request| request.id == request_id && request.expires_at > now)
+                    else {
+                        return rejected(
+                            "not_found",
+                            "device pairing request does not exist or expired",
+                        );
                     };
-                    state.device_invites.remove(invite_index);
-                    if !state.devices.iter().any(|device| device.id == request.id) {
-                        let device = DeviceRecord {
-                            id: request.id.clone(),
-                            name: request.device_name,
-                            platform: request.platform,
-                            added_at: now,
-                            last_seen_at: now,
-                            current: false,
-                            revoked: false,
+                    let request = state.device_pairing_requests[index].clone();
+                    let peer = match decode_public_key(&request.id) {
+                        Ok(peer) => peer,
+                        Err(error) => return rejected("device", &error),
+                    };
+                    let frame = if accept {
+                        if !state.device_invites.iter().any(|invite| {
+                            invite.expires_at > now && invite.code_hash == request.code_hash
+                        }) {
+                            return rejected("device_invite", "device invite expired before approval");
+                        }
+                        if state
+                            .devices
+                            .iter()
+                            .any(|device| device.id == request.id && device.revoked)
+                        {
+                            return rejected(
+                                "device_revoked",
+                                "revoked transport identity must pair with a new device identity",
+                            );
+                        }
+                        let Some(seed) = self.pairing_seed else {
+                            return rejected("identity", "account seed is unavailable");
                         };
-                        state.devices.push(device.clone());
-                        broadcast_event(&mut state, Event::DeviceChanged(device));
-                    }
-                    approved = true;
-                }
-                let devices = state.devices.clone();
-                if let Err(error) = self.persist(&state) {
-                    return rejected("storage", &error);
-                }
-                drop(state);
+                        let adding_device = !state.devices.iter().any(|device| device.id == request.id);
+                        if adding_device && state.devices.len() >= MAX_ACCOUNT_DEVICES {
+                            return rejected("device_limit", "linked-device limit reached");
+                        }
+                        let previous_requests = state.device_pairing_requests.clone();
+                        let previous_devices = adding_device.then(|| state.devices.clone());
+                        let previous_commits = state.pending_pairing_commits.clone();
+                        let mut event_rollback = None;
+                        state
+                            .device_pairing_requests
+                            .retain(|pending| pending.expires_at > now);
+                        if adding_device {
+                            let device = DeviceRecord {
+                                id: request.id.clone(),
+                                name: request.device_name.clone(),
+                                platform: request.platform.clone(),
+                                added_at: now,
+                                last_seen_at: now,
+                                current: false,
+                                revoked: false,
+                            };
+                            state.devices.push(device.clone());
+                            event_rollback = Some(broadcast_event_with_rollback(
+                                &mut state,
+                                Event::DeviceChanged(device),
+                            ));
+                        }
+                        state
+                            .pending_pairing_commits
+                            .insert(request.id.clone(), request.code_hash.clone());
+                        // Persist enrollment before disclosing the account seed. In signed-account
+                        // mode enrollment alone is not trusted: the device must subsequently prove
+                        // possession of the account key with AccountHello. Keeping the invite and
+                        // request pending until delivery succeeds makes a transient send failure
+                        // safely retryable.
+                        if let Err(error) = self.persist(&state) {
+                            state.device_pairing_requests = previous_requests;
+                            if let Some(previous_devices) = previous_devices {
+                                state.devices = previous_devices;
+                            }
+                            state.pending_pairing_commits = previous_commits;
+                            if let Some(event_rollback) = event_rollback {
+                                restore_broadcast_events(&mut state, event_rollback);
+                            }
+                            return rejected("storage", &error);
+                        }
+                        PeerFrame::DevicePairApproved {
+                            seed: seed.to_vec(),
+                            devices: state.devices.clone(),
+                        }
+                    } else {
+                        PeerFrame::DevicePairDenied {
+                            reason: "An account device declined the request".into(),
+                        }
+                    };
+                    (request, peer, frame)
+                };
+
                 let Some(network) = &self.network else {
                     return rejected("network", "peer network is not running");
                 };
-                let frame = if approved {
-                    let Some(seed) = self.pairing_seed else {
-                        return rejected("identity", "account seed is unavailable");
-                    };
-                    PeerFrame::DevicePairApproved {
-                        seed: seed.to_vec(),
-                        devices,
-                    }
-                } else {
-                    PeerFrame::DevicePairDenied {
-                        reason: "An account device declined the request".into(),
-                    }
+                let bytes = match encode_peer_frame(&frame) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return rejected("protocol", &error),
                 };
-                let response = match serde_json::to_vec(&frame) {
-                    Ok(bytes) => match network.send(peer, bytes).await {
-                        Ok(()) => Response::Applied,
-                        Err(error) => rejected("network", &error),
-                    },
-                    Err(error) => rejected("protocol", &error.to_string()),
-                };
-                if approved && response == Response::Applied {
+                if let Err(error) = network.send(peer, bytes).await {
+                    return rejected("network", &error);
+                }
+
+                let mut state = self.state.lock().await;
+                let previous_requests = state.device_pairing_requests.clone();
+                state
+                    .device_pairing_requests
+                    .retain(|pending| pending.id != request.id);
+                if let Err(error) = self.persist(&state) {
+                    state.device_pairing_requests = previous_requests;
+                    return rejected(
+                        "storage",
+                        &format!(
+                            "pairing response was delivered but response state could not be persisted: {error}"
+                        ),
+                    );
+                }
+                drop(state);
+                if accept {
+                    // Enrollment is intentionally not finalized here. The invite remains
+                    // reserved until the joining device confirms that its account seed and
+                    // transport identity are durable. A later signed AccountHello is also
+                    // accepted as an implicit acknowledgement if this frame is lost.
                     self.broadcast_devices().await;
                 }
-                response
+                Response::Applied
             }
             Request::RenameDevice { device_id, name } => {
                 if name.trim().is_empty() {
                     return rejected("device_name", "device name cannot be empty");
                 }
+                if name.trim().len() > MAX_DEVICE_NAME_BYTES {
+                    return rejected("device_name", "device name exceeds 256 bytes");
+                }
                 let mut state = self.state.lock().await;
-                let Some(device) = state
+                let Some(index) = state
                     .devices
-                    .iter_mut()
-                    .find(|device| device.id == device_id && !device.revoked)
+                    .iter()
+                    .position(|device| device.id == device_id && !device.revoked)
                 else {
                     return rejected("not_found", "active device does not exist");
                 };
-                device.name = name.trim().into();
-                let changed = device.clone();
-                broadcast_event(&mut state, Event::DeviceChanged(changed));
+                let name = name.trim();
+                if state.devices[index].name == name {
+                    return Response::Applied;
+                }
+                let previous_devices = state.devices.clone();
+                state.devices[index].name = name.into();
+                state.devices[index].last_seen_at = unix_millis().max(
+                    state.devices[index].last_seen_at.saturating_add(1),
+                );
+                let changed = state.devices[index].clone();
+                let event_rollback =
+                    broadcast_event_with_rollback(&mut state, Event::DeviceChanged(changed));
                 if let Err(error) = self.persist(&state) {
+                    state.devices = previous_devices;
+                    restore_broadcast_events(&mut state, event_rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
@@ -2710,24 +7158,29 @@ impl Handler for CenteralService {
                 if device_id == state.current_device_id {
                     return rejected("current_device", "the current device cannot revoke itself");
                 }
-                let Some(device) = state
+                let Some(index) = state
                     .devices
-                    .iter_mut()
-                    .find(|device| device.id == device_id && !device.revoked)
+                    .iter()
+                    .position(|device| device.id == device_id && !device.revoked)
                 else {
                     return rejected("not_found", "active device does not exist");
                 };
-                device.revoked = true;
-                let changed = device.clone();
+                let previous_state = state.clone();
+                state.devices[index].revoked = true;
+                let changed = state.devices[index].clone();
+                let closed_sessions = Self::close_device_routes(&mut state, &device_id);
                 broadcast_event(&mut state, Event::DeviceChanged(changed));
                 if let Err(error) = self.persist(&state) {
+                    *state = previous_state;
                     return rejected("storage", &error);
                 }
                 drop(state);
+                self.teardown_closed_tunnel_sessions(closed_sessions).await;
                 if let Ok(peer) = decode_public_key(&device_id) {
-                    let _ = self
-                        .send_peer_frame(vec![peer], PeerFrame::Disconnect)
-                        .await;
+                    self.peer_accounts
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&peer);
                     if let Some(network) = &self.network {
                         network.disconnect(peer);
                     }
@@ -2744,19 +7197,54 @@ impl Handler for CenteralService {
                     Ok(index) => index,
                     Err(response) => return *response,
                 };
+                let previous_state = state.clone();
                 let removed = state.groups.remove(index);
+                if let Err(error) = Self::tombstone_group(&mut state, &group_id) {
+                    *state = previous_state;
+                    return rejected("state_exhausted", &error);
+                }
                 let target = Target::Group {
                     group_id: group_id.clone(),
                 };
+                let mut closed_tunnel_sessions =
+                    Self::close_group_authorized_tunnel_sessions(&mut state, &group_id);
                 for tunnel in &mut state.tunnels {
                     tunnel.allowed.retain(|allowed| allowed != &target);
                 }
-                state.sessions.retain(|session| session.target != target);
-                if let Err(error) = self.persist(&state) {
+                let removed_session_ids = state
+                    .sessions
+                    .iter()
+                    .filter(|session| session.target == target)
+                    .map(|session| (session.id.clone(), session.owner_app.clone()))
+                    .collect::<Vec<_>>();
+                for session in state.sessions.iter_mut().filter(|session| session.target == target) {
+                    session.status = SessionStatus::Closed;
+                }
+                for (session_id, _) in &removed_session_ids {
+                    if let Some(routes) = state.session_routes.get_mut(session_id) {
+                        for route in routes {
+                            route.status = SessionStatus::Closed;
+                        }
+                    }
+                }
+                closed_tunnel_sessions.extend(removed_session_ids);
+                closed_tunnel_sessions.sort();
+                closed_tunnel_sessions.dedup();
+                push_event(
+                    &mut state,
+                    app_id,
+                    Event::GroupRemoved {
+                        group_id: group_id.clone(),
+                    },
+                );
+                if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+                    *state = previous_state;
                     return rejected("storage", &error);
                 }
                 drop(state);
+                self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
                 self.broadcast_group_delete(&removed).await;
+                self.broadcast_current_account_state().await;
                 Response::Applied
             }
             Request::AddGroupMember {
@@ -2772,20 +7260,44 @@ impl Handler for CenteralService {
                     Ok(index) => index,
                     Err(response) => return *response,
                 };
-                if let Some(member) = state.groups[index]
+                if public_key == state.local_public_key && role != GroupRole::Admin {
+                    return rejected("permission_denied", "the local group admin cannot be demoted");
+                }
+                let existing_member = state.groups[index]
                     .members
-                    .iter_mut()
-                    .find(|member| member.public_key == public_key)
+                    .iter()
+                    .position(|member| member.public_key == public_key);
+                if existing_member.is_some_and(|member_index| {
+                    state.groups[index].members[member_index].role == role
+                }) {
+                    return Response::Applied;
+                }
+                if existing_member.is_none()
+                    && state.groups[index].members.len() >= MAX_GROUP_MEMBERS
                 {
-                    member.role = role;
+                    return rejected("group_limit", "group member limit reached");
+                }
+                let previous_group = state.groups[index].clone();
+                let revision_rollback = GroupRevisionMetadata::snapshot(&state, &group_id);
+                let event_rollback = snapshot_app_events(&state, app_id);
+                if let Some(member_index) = existing_member {
+                    state.groups[index].members[member_index].role = role;
                 } else {
                     state.groups[index]
                         .members
                         .push(GroupMember { public_key, role });
                 }
+                if let Err(error) = Self::touch_group_revision(&mut state, &group_id) {
+                    state.groups[index] = previous_group;
+                    revision_rollback.restore(&mut state, &group_id);
+                    return rejected("state_exhausted", &error);
+                }
                 let group = state.groups[index].clone();
                 push_event(&mut state, app_id, Event::GroupChanged(group.clone()));
                 if let Err(error) = self.persist(&state) {
+                    state.groups[index] = previous_group;
+                    revision_rollback.restore(&mut state, &group_id);
+                    restore_app_events(&mut state, event_rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
@@ -2804,15 +7316,35 @@ impl Handler for CenteralService {
                 if public_key == state.local_public_key {
                     return rejected("permission_denied", "cannot remove the local group admin");
                 }
+                let was_member = state.groups[index]
+                    .members
+                    .iter()
+                    .any(|member| member.public_key == public_key);
+                if !was_member {
+                    return rejected("not_found", "group member does not exist");
+                }
+                let previous_state = state.clone();
                 state.groups[index]
                     .members
                     .retain(|member| member.public_key != public_key);
+                let closed_routes =
+                    Self::close_group_member_routes(&mut state, &group_id, &public_key);
+                let closed_tunnel_sessions =
+                    Self::close_group_authorized_tunnel_sessions(&mut state, &group_id);
+                if let Err(error) = Self::touch_group_revision(&mut state, &group_id) {
+                    *state = previous_state;
+                    return rejected("state_exhausted", &error);
+                }
                 let group = state.groups[index].clone();
                 push_event(&mut state, app_id, Event::GroupChanged(group.clone()));
                 if let Err(error) = self.persist(&state) {
+                    *state = previous_state;
                     return rejected("storage", &error);
                 }
                 drop(state);
+                self.notify_account_route_closures(&public_key, closed_routes)
+                    .await;
+                self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
                 self.broadcast_group(group).await;
                 Response::Applied
             }
@@ -2826,17 +7358,34 @@ impl Handler for CenteralService {
                     Ok(index) => index,
                     Err(response) => return *response,
                 };
-                let Some(member) = state.groups[index]
+                if public_key == state.local_public_key && role != GroupRole::Admin {
+                    return rejected("permission_denied", "the local group admin cannot be demoted");
+                }
+                let Some(member_index) = state.groups[index]
                     .members
-                    .iter_mut()
-                    .find(|member| member.public_key == public_key)
+                    .iter()
+                    .position(|member| member.public_key == public_key)
                 else {
                     return rejected("not_found", "group member does not exist");
                 };
-                member.role = role;
+                if state.groups[index].members[member_index].role == role {
+                    return Response::Applied;
+                }
+                let previous_group = state.groups[index].clone();
+                let revision_rollback = GroupRevisionMetadata::snapshot(&state, &group_id);
+                let event_rollback = snapshot_app_events(&state, app_id);
+                state.groups[index].members[member_index].role = role;
+                if let Err(error) = Self::touch_group_revision(&mut state, &group_id) {
+                    state.groups[index] = previous_group;
+                    revision_rollback.restore(&mut state, &group_id);
+                    return rejected("state_exhausted", &error);
+                }
                 let group = state.groups[index].clone();
                 push_event(&mut state, app_id, Event::GroupChanged(group.clone()));
                 if let Err(error) = self.persist(&state) {
+                    state.groups[index] = previous_group;
+                    revision_rollback.restore(&mut state, &group_id);
+                    restore_app_events(&mut state, event_rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
@@ -2859,12 +7408,27 @@ impl Handler for CenteralService {
                     Ok(index) => index,
                     Err(response) => return *response,
                 };
-                if !state.groups[index].resources.contains(&key) {
-                    state.groups[index].resources.push(key);
+                if state.groups[index].resources.contains(&key) {
+                    return Response::Applied;
+                }
+                if state.groups[index].resources.len() >= MAX_GROUP_RESOURCES {
+                    return rejected("group_limit", "group resource limit reached");
+                }
+                let previous_group = state.groups[index].clone();
+                let revision_rollback = GroupRevisionMetadata::snapshot(&state, &group_id);
+                let event_rollback = snapshot_app_events(&state, app_id);
+                state.groups[index].resources.push(key);
+                if let Err(error) = Self::touch_group_revision(&mut state, &group_id) {
+                    state.groups[index] = previous_group;
+                    revision_rollback.restore(&mut state, &group_id);
+                    return rejected("state_exhausted", &error);
                 }
                 let group = state.groups[index].clone();
                 push_event(&mut state, app_id, Event::GroupChanged(group.clone()));
                 if let Err(error) = self.persist(&state) {
+                    state.groups[index] = previous_group;
+                    revision_rollback.restore(&mut state, &group_id);
+                    restore_app_events(&mut state, event_rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
@@ -2884,12 +7448,26 @@ impl Handler for CenteralService {
                     app_id: app_id.into(),
                     resource_id,
                 };
+                if !state.groups[index].resources.contains(&key) {
+                    return Response::Applied;
+                }
+                let previous_group = state.groups[index].clone();
+                let revision_rollback = GroupRevisionMetadata::snapshot(&state, &group_id);
+                let event_rollback = snapshot_app_events(&state, app_id);
                 state.groups[index]
                     .resources
                     .retain(|resource| resource != &key);
+                if let Err(error) = Self::touch_group_revision(&mut state, &group_id) {
+                    state.groups[index] = previous_group;
+                    revision_rollback.restore(&mut state, &group_id);
+                    return rejected("state_exhausted", &error);
+                }
                 let group = state.groups[index].clone();
                 push_event(&mut state, app_id, Event::GroupChanged(group.clone()));
                 if let Err(error) = self.persist(&state) {
+                    state.groups[index] = previous_group;
+                    revision_rollback.restore(&mut state, &group_id);
+                    restore_app_events(&mut state, event_rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
@@ -2902,38 +7480,35 @@ impl Handler for CenteralService {
                 key,
                 value,
             } => {
+                if key.len() > MAX_KV_KEY_BYTES {
+                    return rejected("key", "key exceeds 4096 bytes");
+                }
+                if value.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES {
+                    return rejected("payload_too_large", "value exceeds 3 MiB application IPC limit");
+                }
                 let resource = match self
                     .owned_resource(app_id, &resource_id, &[ResourceKind::KeyValue])
                     .await
                 {
                     Ok(resource) => resource,
                     Err(response) => return *response,
-                };
-                let block = match encode_kv_operation(&self.state, key, Some(value)).await {
-                    Ok(block) => block,
-                    Err(error) => return rejected("storage", &error),
                 };
                 if let Err(response) = self.ensure_resource_write(&resource).await {
                     return *response;
                 }
-                let length = match self
-                    .backends
-                    .append(self.resource_path(&resource.key), block.clone())
-                    .await
-                {
-                    Ok(length) => length,
+                let block = match encode_kv_operation(&self.state, &resource.key, key, Some(value)).await {
+                    Ok(block) => block,
                     Err(error) => return rejected("storage", &error),
                 };
-                let mutation_id = stable_mutation_id(&resource.key, length - 1, &block);
-                self.broadcast_resource_mutation(
-                    resource,
-                    mutation_id,
-                    ResourceMutation::CoreBlock { block },
-                )
-                .await;
-                Response::Applied
+                match self.append_local_core_mutation(&resource, block).await {
+                    Ok(_) => Response::Applied,
+                    Err(error) => rejected("storage", &error),
+                }
             }
             Request::KvGet { resource_id, key } => {
+                if key.len() > MAX_KV_KEY_BYTES {
+                    return rejected("key", "key exceeds 4096 bytes");
+                }
                 let resource = match self
                     .owned_resource(app_id, &resource_id, &[ResourceKind::KeyValue])
                     .await
@@ -2941,17 +7516,21 @@ impl Handler for CenteralService {
                     Ok(resource) => resource,
                     Err(response) => return *response,
                 };
-                match self
-                    .backends
-                    .blocks(self.resource_path(&resource.key), 0, u32::MAX)
-                    .await
-                    .and_then(|blocks| materialize_kv(&blocks, &key))
-                {
-                    Ok(value) => Response::Value(value),
+                match self.materialize_kv_resource(&resource, &key).await {
+                    Ok(value) => {
+                        if value.as_ref().is_some_and(|bytes| bytes.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES) {
+                            rejected("payload_too_large", "value exceeds 3 MiB application IPC read limit")
+                        } else {
+                            Response::Value(value)
+                        }
+                    }
                     Err(error) => rejected("storage", &error),
                 }
             }
             Request::KvDelete { resource_id, key } => {
+                if key.len() > MAX_KV_KEY_BYTES {
+                    return rejected("key", "key exceeds 4096 bytes");
+                }
                 let resource = match self
                     .owned_resource(app_id, &resource_id, &[ResourceKind::KeyValue])
                     .await
@@ -2959,31 +7538,22 @@ impl Handler for CenteralService {
                     Ok(resource) => resource,
                     Err(response) => return *response,
                 };
-                let block = match encode_kv_operation(&self.state, key, None).await {
-                    Ok(block) => block,
-                    Err(error) => return rejected("storage", &error),
-                };
                 if let Err(response) = self.ensure_resource_write(&resource).await {
                     return *response;
                 }
-                let length = match self
-                    .backends
-                    .append(self.resource_path(&resource.key), block.clone())
-                    .await
-                {
-                    Ok(length) => length,
+                let block = match encode_kv_operation(&self.state, &resource.key, key, None).await {
+                    Ok(block) => block,
                     Err(error) => return rejected("storage", &error),
                 };
-                let mutation_id = stable_mutation_id(&resource.key, length - 1, &block);
-                self.broadcast_resource_mutation(
-                    resource,
-                    mutation_id,
-                    ResourceMutation::CoreBlock { block },
-                )
-                .await;
-                Response::Applied
+                match self.append_local_core_mutation(&resource, block).await {
+                    Ok(_) => Response::Applied,
+                    Err(error) => rejected("storage", &error),
+                }
             }
             Request::LogAppend { resource_id, block } => {
+                if block.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES {
+                    return rejected("payload_too_large", "log block exceeds 3 MiB application IPC limit");
+                }
                 let resource = match self
                     .owned_resource(app_id, &resource_id, &[ResourceKind::AppendOnlyLog])
                     .await
@@ -2994,22 +7564,10 @@ impl Handler for CenteralService {
                 if let Err(response) = self.ensure_resource_write(&resource).await {
                     return *response;
                 }
-                let length = match self
-                    .backends
-                    .append(self.resource_path(&resource.key), block.clone())
-                    .await
-                {
-                    Ok(length) => length,
-                    Err(error) => return rejected("storage", &error),
-                };
-                let mutation_id = stable_mutation_id(&resource.key, length - 1, &block);
-                self.broadcast_resource_mutation(
-                    resource,
-                    mutation_id,
-                    ResourceMutation::CoreBlock { block },
-                )
-                .await;
-                Response::Applied
+                match self.append_local_core_mutation(&resource, block).await {
+                    Ok(_) => Response::Applied,
+                    Err(error) => rejected("storage", &error),
+                }
             }
             Request::LogRead {
                 resource_id,
@@ -3023,11 +7581,7 @@ impl Handler for CenteralService {
                     Ok(resource) => resource,
                     Err(response) => return *response,
                 };
-                match self
-                    .backends
-                    .blocks(self.resource_path(&resource.key), start, limit)
-                    .await
-                {
+                match self.read_log_range(&resource, start, limit).await {
                     Ok(blocks) => Response::Blocks(blocks),
                     Err(error) => rejected("storage", &error),
                 }
@@ -3058,6 +7612,9 @@ impl Handler for CenteralService {
                 protocol,
                 payload,
             } => {
+                if payload.len() > MAX_MESSAGE_PAYLOAD_BYTES {
+                    return rejected("payload_too_large", "message payload exceeds 3 MiB");
+                }
                 if !validate_protocol(&protocol) {
                     return rejected("protocol", "invalid application protocol id");
                 }
@@ -3065,24 +7622,32 @@ impl Handler for CenteralService {
                 if let Err(response) = Self::validate_target(&state, &target) {
                     return *response;
                 }
-                let peers = Self::target_peers(&state, &target);
-                let from = state.local_public_key.clone();
-                push_event(
-                    &mut state,
-                    app_id,
-                    Event::Message {
-                        from,
-                        target: target.clone(),
-                        protocol: protocol.clone(),
-                        payload: payload.clone(),
-                    },
-                );
-                if let Err(error) = self.persist(&state) {
-                    return rejected("storage", &error);
+                let peers = self.resolve_target_transports(&state, &target);
+                let local_delivery = Self::target_includes_local(&state, &target);
+                if local_delivery {
+                    let rollback = snapshot_app_events(&state, app_id);
+                    let from = state.local_public_key.clone();
+                    push_event(
+                        &mut state,
+                        app_id,
+                        Event::Message {
+                            from,
+                            target: target.clone(),
+                            protocol: protocol.clone(),
+                            payload: payload.clone(),
+                        },
+                    );
+                    if let Err(error) = self.persist(&state) {
+                        restore_app_events(&mut state, rollback);
+                        return rejected("storage", &error);
+                    }
                 }
                 drop(state);
+                if peers.is_empty() && local_delivery {
+                    return Response::Applied;
+                }
                 match self
-                    .send_peer_frame(
+                    .send_transport_frame(
                         peers,
                         PeerFrame::Message {
                             app_id: app_id.into(),
@@ -3106,11 +7671,19 @@ impl Handler for CenteralService {
                 if !validate_protocol(&protocol) {
                     return rejected("protocol", "invalid application protocol id");
                 }
+                if !session_metadata_within_limits(&metadata) {
+                    return rejected("metadata", "session metadata exceeds provider limits");
+                }
                 let mut state = self.state.lock().await;
                 if let Err(response) = Self::validate_target(&state, &target) {
                     return *response;
                 }
-                let peers = Self::target_peers(&state, &target);
+                let peers = self.resolve_target_transports(&state, &target);
+                let routes = Self::target_session_routes(&state, &target);
+                let rollback = snapshot_session_state(&state, app_id);
+                if !Self::ensure_session_capacity(&mut state) {
+                    return rejected("session_limit", "durable session limit reached");
+                }
                 let session = SessionRecord {
                     id: new_id(),
                     owner_app: app_id.into(),
@@ -3122,17 +7695,15 @@ impl Handler for CenteralService {
                     created_at: unix_millis(),
                 };
                 state.sessions.push(session.clone());
+                state.session_routes.insert(session.id.clone(), routes);
                 push_event(&mut state, app_id, Event::SessionChanged(session.clone()));
                 if let Err(error) = self.persist(&state) {
+                    restore_session_state(&mut state, rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
-                self.session_peers
-                    .lock()
-                    .await
-                    .insert(session.id.clone(), peers.clone());
                 if let Err(error) = self
-                    .send_peer_frame(
+                    .send_transport_frame(
                         peers,
                         PeerFrame::SessionRequest {
                             app_id: app_id.into(),
@@ -3141,7 +7712,7 @@ impl Handler for CenteralService {
                     )
                     .await
                 {
-                    return rejected("network", &error);
+                    tracing::debug!(%error, session_id = %session.id, "session request queued for reconnect replay");
                 }
                 Response::Session(session)
             }
@@ -3177,7 +7748,9 @@ impl Handler for CenteralService {
             Request::RegisterTunnel(registration) => {
                 if !validate_resource_id(&registration.id)
                     || registration.display_name.trim().is_empty()
+                    || registration.display_name.trim().len() > MAX_DISPLAY_NAME_BYTES
                     || registration.host.trim().is_empty()
+                    || registration.host.trim().len() > MAX_TUNNEL_HOST_BYTES
                     || registration.port == 0
                 {
                     return rejected(
@@ -3195,22 +7768,44 @@ impl Handler for CenteralService {
                     port: registration.port,
                     allowed: Vec::new(),
                 };
-                if let Some(existing) = state
+                let existing_index = state
                     .tunnels
-                    .iter_mut()
-                    .find(|item| item.owner_app == app_id && item.id == tunnel.id)
-                {
-                    tunnel.allowed.clone_from(&existing.allowed);
-                    *existing = tunnel.clone();
+                    .iter()
+                    .position(|item| item.owner_app == app_id && item.id == tunnel.id);
+                if let Some(index) = existing_index {
+                    tunnel.allowed.clone_from(&state.tunnels[index].allowed);
+                    if state.tunnels[index] == tunnel {
+                        return Response::Tunnel(tunnel);
+                    }
+                } else if state.tunnels.len() >= MAX_ACCOUNT_TUNNELS {
+                    return rejected("tunnel_limit", "tunnel registration limit reached");
+                }
+                let rollback = snapshot_tunnel_mutation(&state, app_id);
+                let force_close = existing_index.is_some_and(|index| {
+                    let existing = &state.tunnels[index];
+                    existing.transport != tunnel.transport
+                        || existing.host != tunnel.host
+                        || existing.port != tunnel.port
+                });
+                if let Some(index) = existing_index {
+                    state.tunnels[index] = tunnel.clone();
                 } else {
                     state.tunnels.push(tunnel.clone());
                 }
+                let closed = Self::close_invalid_tunnel_sessions(
+                    &mut state,
+                    app_id,
+                    &tunnel.id,
+                    force_close,
+                );
                 push_event(&mut state, app_id, Event::TunnelChanged(tunnel.clone()));
-                if let Err(error) = self.persist(&state) {
+                if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+                    restore_tunnel_mutation(&mut state, rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
-                self.broadcast_account_state().await;
+                self.teardown_closed_tunnel_sessions(closed).await;
+                self.broadcast_current_account_state().await;
                 Response::Tunnel(tunnel)
             }
             Request::ListTunnels => Response::Tunnels(
@@ -3232,9 +7827,6 @@ impl Handler for CenteralService {
                 if let Err(response) = Self::validate_target(&state, &target) {
                     return *response;
                 }
-                if !target.requires_explicit_permission() {
-                    return Response::Applied;
-                }
                 let Some(index) = state
                     .tunnels
                     .iter()
@@ -3242,34 +7834,65 @@ impl Handler for CenteralService {
                 else {
                     return rejected("not_found", "application tunnel does not exist");
                 };
-                if allowed && !state.tunnels[index].allowed.contains(&target) {
+                if !target.requires_explicit_permission() {
+                    return Response::Applied;
+                }
+                let currently_allowed = state.tunnels[index].allowed.contains(&target);
+                if currently_allowed == allowed {
+                    return Response::Applied;
+                }
+                if allowed && state.tunnels[index].allowed.len() >= MAX_TUNNEL_ACL_TARGETS {
+                    return rejected("tunnel_limit", "tunnel access-list limit reached");
+                }
+                let rollback = snapshot_tunnel_mutation(&state, app_id);
+                if allowed {
                     state.tunnels[index].allowed.push(target);
-                } else if !allowed {
+                } else {
                     state.tunnels[index].allowed.retain(|item| item != &target);
                 }
                 let tunnel = state.tunnels[index].clone();
+                let closed = Self::close_invalid_tunnel_sessions(
+                    &mut state,
+                    app_id,
+                    &tunnel_id,
+                    false,
+                );
                 push_event(&mut state, app_id, Event::TunnelChanged(tunnel));
-                if let Err(error) = self.persist(&state) {
+                if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+                    restore_tunnel_mutation(&mut state, rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
-                self.broadcast_account_state().await;
+                self.teardown_closed_tunnel_sessions(closed).await;
+                self.broadcast_current_account_state().await;
                 Response::Applied
             }
             Request::RemoveTunnel { tunnel_id } => {
                 let mut state = self.state.lock().await;
-                let old_len = state.tunnels.len();
+                if !state
+                    .tunnels
+                    .iter()
+                    .any(|item| item.owner_app == app_id && item.id == tunnel_id)
+                {
+                    return rejected("not_found", "application tunnel does not exist");
+                }
+                let rollback = snapshot_tunnel_mutation(&state, app_id);
                 state
                     .tunnels
                     .retain(|item| item.owner_app != app_id || item.id != tunnel_id);
-                if state.tunnels.len() == old_len {
-                    return rejected("not_found", "application tunnel does not exist");
-                }
-                if let Err(error) = self.persist(&state) {
+                let closed = Self::close_invalid_tunnel_sessions(
+                    &mut state,
+                    app_id,
+                    &tunnel_id,
+                    true,
+                );
+                if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
+                    restore_tunnel_mutation(&mut state, rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
-                self.broadcast_account_state().await;
+                self.teardown_closed_tunnel_sessions(closed).await;
+                self.broadcast_current_account_state().await;
                 Response::Applied
             }
             Request::OpenTunnel {
@@ -3284,7 +7907,12 @@ impl Handler for CenteralService {
                 if let Err(response) = Self::validate_target(&state, &target) {
                     return *response;
                 }
-                let peers = Self::target_peers(&state, &target);
+                let peers = self.resolve_target_transports(&state, &target);
+                let routes = Self::target_session_routes(&state, &target);
+                let rollback = snapshot_session_state(&state, app_id);
+                if !Self::ensure_session_capacity(&mut state) {
+                    return rejected("session_limit", "durable session limit reached");
+                }
                 let session = SessionRecord {
                     id: new_id(),
                     owner_app: app_id.into(),
@@ -3303,17 +7931,15 @@ impl Handler for CenteralService {
                     created_at: unix_millis(),
                 };
                 state.sessions.push(session.clone());
+                state.session_routes.insert(session.id.clone(), routes);
                 push_event(&mut state, app_id, Event::SessionChanged(session.clone()));
                 if let Err(error) = self.persist(&state) {
+                    restore_session_state(&mut state, rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
-                self.session_peers
-                    .lock()
-                    .await
-                    .insert(session.id.clone(), peers.clone());
                 if let Err(error) = self
-                    .send_peer_frame(
+                    .send_transport_frame(
                         peers,
                         PeerFrame::SessionRequest {
                             app_id: app_id.into(),
@@ -3322,7 +7948,7 @@ impl Handler for CenteralService {
                     )
                     .await
                 {
-                    return rejected("network", &error);
+                    tracing::debug!(%error, session_id = %session.id, "tunnel request queued for reconnect replay");
                 }
                 Response::Session(session)
             }
@@ -3330,7 +7956,7 @@ impl Handler for CenteralService {
                 self.open_local_tcp_forward(app_id, target, tunnel_id).await
             }
             Request::CloseLocalForward { forward_id } => {
-                self.close_local_forward(&forward_id).await
+                self.close_local_forward(app_id, &forward_id).await
             }
 
             Request::PollEvents {
@@ -3347,8 +7973,18 @@ impl Handler for CenteralService {
             } => {
                 let deadline = tokio::time::Instant::now()
                     + std::time::Duration::from_millis(timeout_ms.min(30_000));
+                let app_notify = self.app_event_notifier(app_id);
                 loop {
-                    let notified = self.event_notify.notified();
+                    // Register both waiters before checking the queue so an event that
+                    // lands between the check and await cannot be missed. Persistent
+                    // control-plane changes use the global notifier; transient session
+                    // payloads wake only their owning app.
+                    let global_notified = self.event_notify.notified();
+                    let app_notified = app_notify.notified();
+                    tokio::pin!(global_notified);
+                    tokio::pin!(app_notified);
+                    global_notified.as_mut().enable();
+                    app_notified.as_mut().enable();
                     let events = {
                         let state = self.state.lock().await;
                         events_after(&state, app_id, after_sequence, limit)
@@ -3356,27 +7992,48 @@ impl Handler for CenteralService {
                     if !events.is_empty() || tokio::time::Instant::now() >= deadline {
                         break Response::Events(events);
                     }
+                    let notified = async {
+                        tokio::select! {
+                            _ = global_notified => {},
+                            _ = app_notified => {},
+                        }
+                    };
                     if tokio::time::timeout_at(deadline, notified).await.is_err() {
                         break Response::Events(Vec::new());
                     }
                 }
             }
             Request::Notify(notification) => {
-                if notification.title.trim().is_empty() {
-                    return rejected("notification", "notification title cannot be empty");
+                if notification.title.trim().is_empty()
+                    || notification.title.len() > MAX_NOTIFICATION_TITLE_BYTES
+                    || notification.body.len() > MAX_NOTIFICATION_BODY_BYTES
+                    || notification
+                        .tag
+                        .as_ref()
+                        .is_some_and(|tag| tag.len() > MAX_NOTIFICATION_TAG_BYTES)
+                {
+                    return rejected("notification", "notification fields are invalid or too large");
                 }
                 let delivered = show_system_notification(app_id, notification.clone()).await;
-                let mut state = self.state.lock().await;
-                if delivered {
-                    push_event(
-                        &mut state,
-                        app_id,
-                        Event::NotificationDelivered {
-                            tag: notification.tag,
-                        },
-                    );
+                if !delivered {
+                    return Response::Applied;
                 }
-                applied(self.persist(&state))
+                let mut state = self.state.lock().await;
+                let rollback = snapshot_app_events(&state, app_id);
+                push_event(
+                    &mut state,
+                    app_id,
+                    Event::NotificationDelivered {
+                        tag: notification.tag,
+                    },
+                );
+                match self.persist(&state) {
+                    Ok(()) => Response::Applied,
+                    Err(error) => {
+                        restore_app_events(&mut state, rollback);
+                        rejected("storage", &error)
+                    }
+                }
             }
         }
     }
@@ -3417,9 +8074,13 @@ pub async fn start(
     base_path: PathBuf,
     network: Option<Arc<crate::net::Swarm>>,
 ) -> Result<ServiceRuntime, String> {
-    let keypair = crate::account::load_keypair();
+    let keypair = crate::account::load_keypair()?;
     let public_key = keypair.as_ref().map(crate::account::public_key_hex);
-    let seed = keypair.map(|keypair| keypair.secret_key[..32].try_into().expect("seed length"));
+    let seed = keypair.map(|keypair| {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&keypair.secret_key[..32]);
+        seed
+    });
     start_with_pairing_identity_at(
         base_path,
         network,
@@ -3472,6 +8133,8 @@ pub async fn start_with_pairing_identity_at(
         service.set_local_public_key(public_key).await?;
     }
     service = service.with_pairing_seed(pairing_seed);
+    service.restore_device_invites().await;
+    service.cleanup_pending_resource_deletions().await;
     let mut tasks = Vec::new();
     if service.network.is_some() {
         tasks.push(tokio::spawn(service.clone().run_peer_events()));
@@ -3492,8 +8155,9 @@ pub async fn start_with_pairing_identity_at(
 }
 
 pub fn load_ui_snapshot(base_path: &Path) -> UiSnapshot {
-    let state_key = crate::account::load_keypair().map(|keypair| {
-        let seed: [u8; 32] = keypair.secret_key[..32].try_into().expect("seed length");
+    let state_key = crate::account::load_keypair().ok().flatten().map(|keypair| {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&keypair.secret_key[..32]);
         derive_state_key(&seed)
     });
     snapshot_from_state(load_state(base_path, state_key.as_ref()).unwrap_or_default())
@@ -3525,6 +8189,262 @@ fn snapshot_from_state(state: ServiceState) -> UiSnapshot {
             .map(|request| request.public())
             .collect(),
     }
+}
+
+
+#[derive(Debug)]
+struct ParsedPairingInvite {
+    account_key: Option<[u8; 32]>,
+    device_key: Option<[u8; 32]>,
+    code: String,
+    endpoints: Vec<String>,
+}
+
+pub struct PendingDevicePairing {
+    account_seed: [u8; 32],
+    device_seed: [u8; 32],
+    devices: Vec<DeviceRecord>,
+    pairing_peer: [u8; 32],
+    swarm: Arc<crate::net::Swarm>,
+}
+
+impl PendingDevicePairing {
+    pub fn account_seed(&self) -> [u8; 32] {
+        self.account_seed
+    }
+
+    pub fn account_keypair(&self) -> peeroxide::KeyPair {
+        peeroxide::KeyPair::from_seed(self.account_seed)
+    }
+
+    pub fn device_seed(&self) -> [u8; 32] {
+        self.device_seed
+    }
+
+    pub fn device_id(&self) -> String {
+        hex::encode(peeroxide::KeyPair::from_seed(self.device_seed).public_key)
+    }
+
+    pub fn devices(&self) -> &[DeviceRecord] {
+        &self.devices
+    }
+
+    pub async fn commit(&self) -> Result<(), String> {
+        self.swarm
+            .send(
+                self.pairing_peer,
+                encode_peer_frame(&PeerFrame::DevicePairCommitted)?,
+            )
+            .await
+    }
+}
+
+fn parse_pairing_invite(payload: &str) -> Result<ParsedPairingInvite, String> {
+    let payload = payload.trim();
+    if payload.is_empty() {
+        return Err("pairing code or invite is required".into());
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) {
+        if value
+            .get("type")
+            .and_then(|value| value.as_str())
+            .is_some_and(|value| value != "centeral_device_invite")
+        {
+            return Err("this is not a Centeral device invite".into());
+        }
+        let decode_key = |field: &str| -> Result<Option<[u8; 32]>, String> {
+            value
+                .get(field)
+                .and_then(|value| value.as_str())
+                .map(|encoded| {
+                    hex::decode(encoded)
+                        .map_err(|error| format!("invalid {field}: {error}"))?
+                        .try_into()
+                        .map_err(|_| format!("invalid {field}: expected 32 bytes"))
+                })
+                .transpose()
+        };
+        let code = value
+            .get("code")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| "invite is missing its code".to_string())?
+            .trim()
+            .to_ascii_uppercase();
+        if !code.starts_with("CNT-") {
+            return Err("invite contains an invalid Centeral pairing code".into());
+        }
+        let endpoints = value
+            .get("endpoints")
+            .and_then(|value| value.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect();
+        return Ok(ParsedPairingInvite {
+            account_key: decode_key("account_public_key")?,
+            device_key: decode_key("device_public_key")?,
+            code,
+            endpoints,
+        });
+    }
+
+    let code = payload
+        .strip_prefix("centeral://device/")
+        .unwrap_or(payload)
+        .trim()
+        .to_ascii_uppercase();
+    if !code.starts_with("CNT-") {
+        return Err("enter a Centeral pairing code or invite JSON".into());
+    }
+    Ok(ParsedPairingInvite {
+        account_key: None,
+        device_key: None,
+        code,
+        endpoints: Vec::new(),
+    })
+}
+
+/// Joins this installation to an existing account using the encrypted network
+/// pairing rendezvous. This intentionally does not use local IPC: the invite is
+/// owned by a remote device, while the joining installation has no authenticated
+/// local account yet.
+pub async fn join_device_over_network(
+    payload: &str,
+    device_name: &str,
+    platform: &str,
+    data_root: &Path,
+) -> Result<peeroxide::KeyPair, String> {
+    if crate::account::load_keypair()?.is_some() {
+        return Err("log out before joining another account".into());
+    }
+    let pairing = request_device_pairing(payload, device_name, platform).await?;
+    let seed = pairing.account_seed();
+    let keypair = pairing.account_keypair();
+    let public_key = hex::encode(keypair.public_key);
+    let base_path = data_root.join("accounts").join(&public_key);
+    crate::account::store_device_identity(&base_path, pairing.device_seed())?;
+    // Persist the account credential before importing auxiliary registry state.
+    // If the registry import fails, the exact enrolled transport identity and
+    // account key remain durable and startup can recover instead of losing the
+    // one-time pairing secret.
+    crate::account::restore_from_seed_hex(&hex::encode(seed))?;
+    import_paired_devices(
+        &base_path,
+        &seed,
+        pairing.device_id(),
+        device_name.trim().to_string(),
+        platform.trim().to_string(),
+        pairing.devices().to_vec(),
+    )?;
+
+    // The inviter only consumes the single-use invite after this acknowledgement.
+    // If the ack is lost, the first signed AccountHello after service startup also
+    // finalizes the pending pairing, so durable local success is never stranded.
+    let _ = pairing.commit().await;
+    Ok(keypair)
+}
+
+/// Runs the remote approval half of device pairing without mutating local
+/// account storage. Embedders with their own credential store can persist the
+/// returned enrollment and call [`PendingDevicePairing::commit`] afterwards.
+pub async fn request_device_pairing(
+    payload: &str,
+    device_name: &str,
+    platform: &str,
+) -> Result<PendingDevicePairing, String> {
+    let invite = parse_pairing_invite(payload)?;
+    let device_name = device_name.trim();
+    let platform = platform.trim();
+    if device_name.is_empty() {
+        return Err("device name cannot be empty".into());
+    }
+    if device_name.len() > MAX_DEVICE_NAME_BYTES {
+        return Err("device name exceeds 256 bytes".into());
+    }
+    if platform.is_empty() {
+        return Err("device platform cannot be empty".into());
+    }
+    if platform.len() > MAX_DEVICE_PLATFORM_BYTES {
+        return Err("device platform exceeds 128 bytes".into());
+    }
+
+    let mut temporary_seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut temporary_seed);
+    let temporary = peeroxide::KeyPair::from_seed(temporary_seed);
+    let swarm = crate::net::start(temporary).await?;
+
+    if let Some(device_key) = invite.device_key {
+        let connect = async {
+            if invite.endpoints.is_empty() {
+                swarm.connect_peer(device_key).await
+            } else {
+                swarm.connect_peer_at(device_key, &invite.endpoints).await
+            }
+        };
+        // Hinted endpoints are opportunistic. Stale LAN hints must not prevent
+        // the rendezvous code from finding the inviter through the DHT.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(4), connect).await;
+    }
+    swarm.connect_pairing_code(&invite.code).await?;
+
+    let (seed, devices, pairing_peer) = tokio::time::timeout(std::time::Duration::from_secs(10 * 60), async {
+        let mut pairing_peer = None;
+        loop {
+            match swarm.receive().await {
+                Some(crate::net::NetworkEvent::Connected { peer }) => {
+                    if invite.device_key.is_some_and(|expected| peer != expected) {
+                        continue;
+                    }
+                    pairing_peer = Some(peer);
+                    let frame = PeerFrame::DevicePairRequest {
+                        code: invite.code.clone(),
+                        device_name: device_name.to_string(),
+                        platform: platform.to_string(),
+                    };
+                    swarm.send(peer, encode_peer_frame(&frame)?).await?;
+                }
+                Some(crate::net::NetworkEvent::Frame { peer, bytes })
+                    if pairing_peer == Some(peer) =>
+                {
+                    if bytes.len() > centeral_core::protocol::MAX_FRAME_SIZE {
+                        return Err("pairing peer frame exceeds maximum size".into());
+                    }
+                    match serde_json::from_slice::<PeerFrame>(&bytes) {
+                        Ok(PeerFrame::DevicePairApproved { seed, devices }) => {
+                            if devices.len() > MAX_ACCOUNT_DEVICES
+                                || devices.iter().any(|device| !valid_device_record_shape(device))
+                            {
+                                return Err("paired device list exceeds provider limits".into());
+                            }
+                            let seed: [u8; 32] = seed
+                                .try_into()
+                                .map_err(|_| "received account seed is invalid".to_string())?;
+                            if let Some(expected) = invite.account_key
+                                && peeroxide::KeyPair::from_seed(seed).public_key != expected
+                            {
+                                return Err("paired device returned the wrong account identity".into());
+                            }
+                            return Ok((seed, devices, peer));
+                        }
+                        Ok(PeerFrame::DevicePairDenied { reason }) => return Err(reason),
+                        _ => {}
+                    }
+                }
+                Some(_) => {}
+                None => return Err("pairing connection closed".into()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "device approval timed out".to_string())??;
+
+    Ok(PendingDevicePairing {
+        account_seed: seed,
+        device_seed: temporary_seed,
+        devices,
+        pairing_peer,
+        swarm,
+    })
 }
 
 pub fn import_paired_devices(
@@ -3563,17 +8483,305 @@ pub fn import_paired_devices(
     persist_state(base_path, &state, Some(&key))
 }
 
+struct TunnelMutationRollback {
+    tunnels: Vec<TunnelRecord>,
+    sessions: Vec<SessionRecord>,
+    session_routes: BTreeMap<String, Vec<SessionRoute>>,
+    events: AppEventRollback,
+    revisions: AccountRevisionMetadata,
+}
+
+fn snapshot_tunnel_mutation(state: &ServiceState, app_id: &str) -> TunnelMutationRollback {
+    TunnelMutationRollback {
+        tunnels: state.tunnels.clone(),
+        sessions: state.sessions.clone(),
+        session_routes: state.session_routes.clone(),
+        events: snapshot_app_events(state, app_id),
+        revisions: AccountRevisionMetadata::snapshot(state),
+    }
+}
+
+fn restore_tunnel_mutation(state: &mut ServiceState, rollback: TunnelMutationRollback) {
+    state.tunnels = rollback.tunnels;
+    state.sessions = rollback.sessions;
+    state.session_routes = rollback.session_routes;
+    rollback.revisions.restore(state);
+    restore_app_events(state, rollback.events);
+}
+
+struct AccountDisconnectRollback {
+    people: Vec<AccountRecord>,
+    connection_requests: Vec<ConnectionRequestRecord>,
+    pending_connection_decisions: BTreeMap<String, bool>,
+    pending_disconnects: BTreeMap<String, String>,
+    sessions: Vec<SessionRecord>,
+    session_routes: BTreeMap<String, Vec<SessionRoute>>,
+    events: Vec<AppEventRollback>,
+    revisions: AccountRevisionMetadata,
+}
+
+fn snapshot_account_disconnect(
+    state: &ServiceState,
+    account_public_key: &str,
+) -> AccountDisconnectRollback {
+    let app_ids = state
+        .session_routes
+        .iter()
+        .filter(|(_, routes)| {
+            routes.iter().any(|route| {
+                route.account_public_key == account_public_key
+                    && matches!(route.status, SessionStatus::Requested | SessionStatus::Open)
+            })
+        })
+        .filter_map(|(session_id, _)| {
+            state
+                .sessions
+                .iter()
+                .find(|session| session.id == *session_id)
+                .map(|session| session.owner_app.clone())
+        })
+        .collect::<BTreeSet<_>>();
+    AccountDisconnectRollback {
+        people: state.people.clone(),
+        connection_requests: state.connection_requests.clone(),
+        pending_connection_decisions: state.pending_connection_decisions.clone(),
+        pending_disconnects: state.pending_disconnects.clone(),
+        sessions: state.sessions.clone(),
+        session_routes: state.session_routes.clone(),
+        events: app_ids
+            .iter()
+            .map(|app_id| snapshot_app_events(state, app_id))
+            .collect(),
+        revisions: AccountRevisionMetadata::snapshot(state),
+    }
+}
+
+fn restore_account_disconnect(state: &mut ServiceState, rollback: AccountDisconnectRollback) {
+    state.people = rollback.people;
+    state.connection_requests = rollback.connection_requests;
+    state.pending_connection_decisions = rollback.pending_connection_decisions;
+    state.pending_disconnects = rollback.pending_disconnects;
+    state.sessions = rollback.sessions;
+    state.session_routes = rollback.session_routes;
+    rollback.revisions.restore(state);
+    for events in rollback.events {
+        restore_app_events(state, events);
+    }
+}
+
+struct SessionStateRollback {
+    sessions: Vec<SessionRecord>,
+    session_routes: BTreeMap<String, Vec<SessionRoute>>,
+    events: AppEventRollback,
+}
+
+fn snapshot_session_state(state: &ServiceState, app_id: &str) -> SessionStateRollback {
+    SessionStateRollback {
+        sessions: state.sessions.clone(),
+        session_routes: state.session_routes.clone(),
+        events: snapshot_app_events(state, app_id),
+    }
+}
+
+fn restore_session_state(state: &mut ServiceState, rollback: SessionStateRollback) {
+    state.sessions = rollback.sessions;
+    state.session_routes = rollback.session_routes;
+    restore_app_events(state, rollback.events);
+}
+
+struct BroadcastQueueRollback {
+    app_id: String,
+    existed: bool,
+    evicted: Vec<EventRecord>,
+    previous_bytes: Option<usize>,
+}
+
+struct BroadcastEventRollback {
+    next_event_sequence: u64,
+    queues: Vec<BroadcastQueueRollback>,
+}
+
+fn broadcast_event_with_rollback(
+    state: &mut ServiceState,
+    event: Event,
+) -> BroadcastEventRollback {
+    let rollback_sequence = state.next_event_sequence;
+    let payload_bytes = event_payload_bytes(&event);
+    let app_ids = state.apps.iter().map(|app| app.id.clone()).collect::<Vec<_>>();
+    let mut queues = Vec::with_capacity(app_ids.len());
+    for app_id in app_ids {
+        let existed = state.events.contains_key(&app_id);
+        let previous_bytes = state.event_bytes.get(&app_id).copied();
+        let mut projected_len = state.events.get(&app_id).map_or(1, |events| events.len() + 1);
+        let mut projected_bytes = previous_bytes.unwrap_or(0).saturating_add(payload_bytes);
+        let mut evicted = Vec::new();
+        if let Some(events) = state.events.get(&app_id) {
+            for record in events {
+                if projected_len <= MAX_EVENTS_PER_APP
+                    && projected_bytes <= MAX_EVENT_BYTES_PER_APP
+                {
+                    break;
+                }
+                projected_len = projected_len.saturating_sub(1);
+                projected_bytes =
+                    projected_bytes.saturating_sub(event_payload_bytes(&record.event));
+                evicted.push(record.clone());
+            }
+        }
+        let before_sequence = state.next_event_sequence;
+        push_event(state, &app_id, event.clone());
+        if state.next_event_sequence != before_sequence {
+            queues.push(BroadcastQueueRollback {
+                app_id,
+                existed,
+                evicted,
+                previous_bytes,
+            });
+        }
+    }
+    BroadcastEventRollback {
+        next_event_sequence: rollback_sequence,
+        queues,
+    }
+}
+
+fn restore_broadcast_events(state: &mut ServiceState, rollback: BroadcastEventRollback) {
+    state.next_event_sequence = rollback.next_event_sequence;
+    for queue in rollback.queues.into_iter().rev() {
+        if let Some(events) = state.events.get_mut(&queue.app_id) {
+            let _ = events.pop_back();
+            for record in queue.evicted.into_iter().rev() {
+                events.push_front(record);
+            }
+            if !queue.existed && events.is_empty() {
+                state.events.remove(&queue.app_id);
+            }
+        }
+        match queue.previous_bytes {
+            Some(bytes) if bytes != 0 => {
+                state.event_bytes.insert(queue.app_id, bytes);
+            }
+            _ => {
+                state.event_bytes.remove(&queue.app_id);
+            }
+        }
+    }
+}
+
+struct AppEventRollback {
+    app_id: String,
+    next_event_sequence: u64,
+    events: Option<VecDeque<EventRecord>>,
+}
+
+fn snapshot_app_events(state: &ServiceState, app_id: &str) -> AppEventRollback {
+    AppEventRollback {
+        app_id: app_id.to_string(),
+        next_event_sequence: state.next_event_sequence,
+        events: state.events.get(app_id).cloned(),
+    }
+}
+
+fn restore_app_events(state: &mut ServiceState, rollback: AppEventRollback) {
+    state.next_event_sequence = rollback.next_event_sequence;
+    let app_id = rollback.app_id;
+    match rollback.events {
+        Some(events) => {
+            state.events.insert(app_id.clone(), events);
+        }
+        None => {
+            state.events.remove(&app_id);
+        }
+    }
+    refresh_event_bytes_for_app(state, &app_id);
+}
+
+fn is_transient_session_event(event: &Event) -> bool {
+    matches!(event, Event::SessionData { .. } | Event::SessionDatagram { .. })
+}
+
+fn serialize_events_without_session_payloads<S>(
+    events: &HashMap<String, VecDeque<EventRecord>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let filtered = events
+        .iter()
+        .filter_map(|(app_id, records)| {
+            let durable = records
+                .iter()
+                .filter(|record| !is_transient_session_event(&record.event))
+                .collect::<Vec<_>>();
+            (!durable.is_empty()).then_some((app_id, durable))
+        })
+        .collect::<BTreeMap<_, _>>();
+    filtered.serialize(serializer)
+}
+
+fn event_payload_bytes(event: &Event) -> usize {
+    match event {
+        Event::Message { payload, .. }
+        | Event::SessionData { payload, .. }
+        | Event::SessionDatagram { payload, .. } => payload.len(),
+        _ => 0,
+    }
+}
+
+fn refresh_event_bytes_for_app(state: &mut ServiceState, app_id: &str) {
+    let bytes = state
+        .events
+        .get(app_id)
+        .map(|events| {
+            events
+                .iter()
+                .fold(0usize, |total, record| total.saturating_add(event_payload_bytes(&record.event)))
+        })
+        .unwrap_or(0);
+    if bytes == 0 {
+        state.event_bytes.remove(app_id);
+    } else {
+        state.event_bytes.insert(app_id.to_string(), bytes);
+    }
+}
+
+fn rebuild_event_bytes(state: &mut ServiceState) {
+    state.event_bytes = state
+        .events
+        .iter()
+        .filter_map(|(app_id, events)| {
+            let bytes = events
+                .iter()
+                .fold(0usize, |total, record| total.saturating_add(event_payload_bytes(&record.event)));
+            (bytes != 0).then_some((app_id.clone(), bytes))
+        })
+        .collect();
+}
+
 fn push_event(state: &mut ServiceState, app_id: &str, event: Event) {
-    state.next_event_sequence = state.next_event_sequence.saturating_add(1);
+    let Some(next_sequence) = state.next_event_sequence.checked_add(1) else {
+        tracing::error!(app_id, "event sequence exhausted; refusing to emit duplicate event id");
+        return;
+    };
+    state.next_event_sequence = next_sequence;
+    let payload_bytes = event_payload_bytes(&event);
     let record = EventRecord {
         sequence: state.next_event_sequence,
         created_at: unix_millis(),
         event,
     };
-    let events = state.events.entry(app_id.to_string()).or_default();
-    events.push(record);
-    if events.len() > MAX_EVENTS_PER_APP {
-        events.drain(..events.len() - MAX_EVENTS_PER_APP);
+    let key = app_id.to_string();
+    let events = state.events.entry(key.clone()).or_default();
+    let total_bytes = state.event_bytes.entry(key.clone()).or_default();
+    *total_bytes = total_bytes.saturating_add(payload_bytes);
+    events.push_back(record);
+    while events.len() > MAX_EVENTS_PER_APP || *total_bytes > MAX_EVENT_BYTES_PER_APP {
+        let Some(removed) = events.pop_front() else { break; };
+        *total_bytes = total_bytes.saturating_sub(event_payload_bytes(&removed.event));
+    }
+    if *total_bytes == 0 {
+        state.event_bytes.remove(&key);
     }
 }
 
@@ -3635,7 +8843,7 @@ fn validate_public_key(value: &str) -> Result<(), String> {
 fn decode_public_key(value: &str) -> Result<[u8; 32], String> {
     validate_public_key(value)?;
     hex::decode(value)
-        .expect("validated hexadecimal key")
+        .map_err(|error| format!("invalid public key: {error}"))?
         .try_into()
         .map_err(|_| "public key must contain exactly 32 bytes".to_string())
 }
@@ -3657,6 +8865,1208 @@ fn stable_mutation_id(key: &ResourceKey, index: u64, payload: &[u8]) -> String {
     hex::encode(&hash.finalize()[..32])
 }
 
+const CORE_ENTRY_MAGIC: &[u8; 6] = b"CTOP1\0";
+
+fn encode_core_entry(mutation_id: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let id = mutation_id.as_bytes();
+    let id_len = u16::try_from(id.len()).map_err(|_| "core mutation id is too long".to_string())?;
+    let mut out = Vec::with_capacity(CORE_ENTRY_MAGIC.len() + 2 + id.len() + payload.len());
+    out.extend_from_slice(CORE_ENTRY_MAGIC);
+    out.extend_from_slice(&id_len.to_be_bytes());
+    out.extend_from_slice(id);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+fn decode_core_entry(key: &ResourceKey, index: u64, stored: &[u8]) -> (String, Vec<u8>) {
+    if stored.len() >= CORE_ENTRY_MAGIC.len() + 2 && stored.starts_with(CORE_ENTRY_MAGIC) {
+        let offset = CORE_ENTRY_MAGIC.len();
+        let id_len = u16::from_be_bytes([stored[offset], stored[offset + 1]]) as usize;
+        let id_start = offset + 2;
+        let Some(id_end) = id_start.checked_add(id_len) else {
+            return (stable_mutation_id(key, index, stored), stored.to_vec());
+        };
+        if id_end <= stored.len()
+            && let Ok(id) = std::str::from_utf8(&stored[id_start..id_end])
+            && valid_resource_mutation_id(id, &storage_id(key))
+        {
+            return (id.to_string(), stored[id_end..].to_vec());
+        }
+    }
+    (stable_mutation_id(key, index, stored), stored.to_vec())
+}
+
+fn revision_map_has_newer(
+    incoming: &BTreeMap<String, String>,
+    local: &BTreeMap<String, String>,
+) -> bool {
+    incoming.iter().any(|(id, revision)| {
+        revision_is_newer(revision, local.get(id).map(String::as_str).unwrap_or(""))
+    })
+}
+
+fn account_state_sync_may_change(
+    state: &ServiceState,
+    effective: &AccountStateRevisions,
+    entities: &AccountEntityRevisions,
+    resource_owners: &BTreeMap<String, String>,
+    legacy_revision: &str,
+) -> bool {
+    let local = &state.account_state_revisions;
+    let section_newer = [
+        (&effective.connection_policy, &local.connection_policy),
+        (&effective.apps, &local.apps),
+        (&effective.resources, &local.resources),
+        (&effective.people, &local.people),
+        (&effective.connection_requests, &local.connection_requests),
+        (&effective.pending_connection_decisions, &local.pending_connection_decisions),
+        (&effective.pending_disconnects, &local.pending_disconnects),
+        (&effective.tunnels, &local.tunnels),
+    ]
+    .into_iter()
+    .any(|(incoming, current)| revision_is_newer(incoming, current));
+    if section_newer
+        || (!legacy_revision.is_empty()
+            && revision_is_newer(legacy_revision, &state.account_state_revision))
+    {
+        return true;
+    }
+    let live_resource_ids = state
+        .resources
+        .iter()
+        .map(|resource| resource_entity_id(&resource.key))
+        .collect::<BTreeSet<_>>();
+    if state
+        .resource_owners
+        .keys()
+        .any(|entity_id| !live_resource_ids.contains(entity_id))
+        || resource_owners.iter().any(|(entity_id, owner)| {
+            live_resource_ids.contains(entity_id)
+                && validate_public_key(owner).is_ok()
+                && !state.resource_owners.contains_key(entity_id)
+        })
+    {
+        return true;
+    }
+
+    let local = &state.account_entity_revisions;
+    revision_map_has_newer(&entities.apps, &local.apps)
+        || revision_map_has_newer(&entities.app_tombstones, &local.app_tombstones)
+        || revision_map_has_newer(&entities.resources, &local.resources)
+        || revision_map_has_newer(&entities.resource_tombstones, &local.resource_tombstones)
+        || revision_map_has_newer(&entities.people, &local.people)
+        || revision_map_has_newer(&entities.people_tombstones, &local.people_tombstones)
+        || revision_map_has_newer(&entities.connection_requests, &local.connection_requests)
+        || revision_map_has_newer(
+            &entities.connection_request_tombstones,
+            &local.connection_request_tombstones,
+        )
+        || revision_map_has_newer(
+            &entities.pending_connection_decisions,
+            &local.pending_connection_decisions,
+        )
+        || revision_map_has_newer(
+            &entities.pending_connection_decision_tombstones,
+            &local.pending_connection_decision_tombstones,
+        )
+        || revision_map_has_newer(&entities.pending_disconnects, &local.pending_disconnects)
+        || revision_map_has_newer(
+            &entities.pending_disconnect_tombstones,
+            &local.pending_disconnect_tombstones,
+        )
+        || revision_map_has_newer(&entities.tunnels, &local.tunnels)
+        || revision_map_has_newer(&entities.tunnel_tombstones, &local.tunnel_tombstones)
+}
+
+impl AccountStateRevisions {
+    fn all_revisions(&self) -> impl Iterator<Item = &str> {
+        [
+            self.connection_policy.as_str(),
+            self.apps.as_str(),
+            self.resources.as_str(),
+            self.people.as_str(),
+            self.connection_requests.as_str(),
+            self.pending_connection_decisions.as_str(),
+            self.pending_disconnects.as_str(),
+            self.tunnels.as_str(),
+        ]
+        .into_iter()
+        .filter(|revision| !revision.is_empty())
+    }
+
+    fn with_legacy_fallback(mut self, legacy: &str) -> Self {
+        if legacy.is_empty() {
+            return self;
+        }
+        for revision in [
+            &mut self.connection_policy,
+            &mut self.apps,
+            &mut self.resources,
+            &mut self.people,
+            &mut self.connection_requests,
+            &mut self.pending_connection_decisions,
+            &mut self.pending_disconnects,
+            &mut self.tunnels,
+        ] {
+            if revision.is_empty() {
+                *revision = legacy.to_string();
+            }
+        }
+        self
+    }
+}
+
+impl AccountEntityRevisions {
+    fn all_revisions(&self) -> impl Iterator<Item = &str> {
+        self.apps
+            .values()
+            .chain(self.app_tombstones.values())
+            .chain(self.resources.values())
+            .chain(self.resource_tombstones.values())
+            .chain(self.people.values())
+            .chain(self.people_tombstones.values())
+            .chain(self.connection_requests.values())
+            .chain(self.connection_request_tombstones.values())
+            .chain(self.pending_connection_decisions.values())
+            .chain(self.pending_connection_decision_tombstones.values())
+            .chain(self.pending_disconnects.values())
+            .chain(self.pending_disconnect_tombstones.values())
+            .chain(self.tunnels.values())
+            .chain(self.tunnel_tombstones.values())
+            .map(String::as_str)
+            .filter(|revision| !revision.is_empty())
+    }
+}
+
+fn resource_entity_id(key: &ResourceKey) -> String {
+    format!("{}:{}{}", key.app_id.len(), key.app_id, key.resource_id)
+}
+
+fn connection_request_entity_id(request: &ConnectionRequestRecord) -> String {
+    format!("{}:{}", if request.incoming { "in" } else { "out" }, request.public_key)
+}
+
+fn tunnel_entity_id(tunnel: &TunnelRecord) -> String {
+    format!("{}:{}{}", tunnel.owner_app.len(), tunnel.owner_app, tunnel.id)
+}
+
+fn merge_account_entities<T, F>(
+    local: &mut Vec<T>,
+    incoming: Vec<T>,
+    local_revisions: &mut BTreeMap<String, String>,
+    local_tombstones: &mut BTreeMap<String, String>,
+    incoming_revisions: &BTreeMap<String, String>,
+    incoming_tombstones: &BTreeMap<String, String>,
+    section_revision: &str,
+    key: F,
+) -> bool
+where
+    T: Clone + PartialEq,
+    F: Fn(&T) -> String,
+{
+    let explicit_metadata = !incoming_revisions.is_empty() || !incoming_tombstones.is_empty();
+    let mut changed = false;
+    let incoming_keys: BTreeSet<String> = incoming.iter().map(&key).collect();
+
+    for item in incoming {
+        let id = key(&item);
+        let revision = incoming_revisions
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or(section_revision);
+        if revision.is_empty() {
+            continue;
+        }
+        let current_revision = local_revisions.get(&id).map(String::as_str).unwrap_or("");
+        let tombstone_revision = local_tombstones.get(&id).map(String::as_str).unwrap_or("");
+        if !revision_is_newer(revision, current_revision)
+            || !revision_is_newer(revision, tombstone_revision)
+        {
+            continue;
+        }
+        match local.iter_mut().find(|current| key(current) == id) {
+            Some(current) if *current != item => {
+                *current = item;
+                changed = true;
+            }
+            None => {
+                local.push(item);
+                changed = true;
+            }
+            _ => {}
+        }
+        // Accepting a newer revision is itself persistent state, even when
+        // the value bytes are unchanged.
+        changed = true;
+        local_revisions.insert(id.clone(), revision.to_string());
+        local_tombstones.remove(&id);
+    }
+
+    for (id, revision) in incoming_tombstones {
+        let current_revision = local_revisions.get(id).map(String::as_str).unwrap_or("");
+        let tombstone_revision = local_tombstones.get(id).map(String::as_str).unwrap_or("");
+        if revision_is_newer(revision, current_revision)
+            && revision_is_newer(revision, tombstone_revision)
+        {
+            let before = local.len();
+            local.retain(|item| key(item) != *id);
+            changed |= local.len() != before;
+            changed = true;
+            local_revisions.remove(id);
+            local_tombstones.insert(id.clone(), revision.clone());
+        }
+    }
+
+    // Legacy peers sent whole-section LWW snapshots and no entity metadata.
+    // Preserve that behavior without allowing a new per-entity frame to imply
+    // deletion merely because it raced with another device's insertion.
+    if !explicit_metadata && !section_revision.is_empty() {
+        let stale_ids: Vec<String> = local
+            .iter()
+            .map(&key)
+            .filter(|id| !incoming_keys.contains(id))
+            .filter(|id| {
+                let current = local_revisions.get(id).map(String::as_str).unwrap_or("");
+                revision_is_newer(section_revision, current)
+            })
+            .collect();
+        for id in stale_ids {
+            local.retain(|item| key(item) != id);
+            local_revisions.remove(&id);
+            local_tombstones.insert(id, section_revision.to_string());
+            changed = true;
+        }
+    }
+
+    local.sort_by_key(|item| key(item));
+    changed
+}
+
+fn merge_account_map_entities<V>(
+    local: &mut BTreeMap<String, V>,
+    incoming: BTreeMap<String, V>,
+    local_revisions: &mut BTreeMap<String, String>,
+    local_tombstones: &mut BTreeMap<String, String>,
+    incoming_revisions: &BTreeMap<String, String>,
+    incoming_tombstones: &BTreeMap<String, String>,
+    section_revision: &str,
+) -> bool
+where
+    V: Clone + PartialEq,
+{
+    let explicit_metadata = !incoming_revisions.is_empty() || !incoming_tombstones.is_empty();
+    let incoming_keys: BTreeSet<String> = incoming.keys().cloned().collect();
+    let mut changed = false;
+    for (id, value) in incoming {
+        let revision = incoming_revisions
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or(section_revision);
+        if revision.is_empty() {
+            continue;
+        }
+        let current_revision = local_revisions.get(&id).map(String::as_str).unwrap_or("");
+        let tombstone_revision = local_tombstones.get(&id).map(String::as_str).unwrap_or("");
+        if revision_is_newer(revision, current_revision)
+            && revision_is_newer(revision, tombstone_revision)
+        {
+            changed |= local.get(&id) != Some(&value);
+            changed = true;
+            local.insert(id.clone(), value);
+            local_revisions.insert(id.clone(), revision.to_string());
+            local_tombstones.remove(&id);
+        }
+    }
+    for (id, revision) in incoming_tombstones {
+        let current_revision = local_revisions.get(id).map(String::as_str).unwrap_or("");
+        let tombstone_revision = local_tombstones.get(id).map(String::as_str).unwrap_or("");
+        if revision_is_newer(revision, current_revision)
+            && revision_is_newer(revision, tombstone_revision)
+        {
+            changed |= local.remove(id).is_some();
+            changed = true;
+            local_revisions.remove(id);
+            local_tombstones.insert(id.clone(), revision.clone());
+        }
+    }
+    if !explicit_metadata && !section_revision.is_empty() {
+        let stale_ids: Vec<String> = local
+            .keys()
+            .filter(|id| !incoming_keys.contains(*id))
+            .filter(|id| {
+                let current = local_revisions.get(*id).map(String::as_str).unwrap_or("");
+                revision_is_newer(section_revision, current)
+            })
+            .cloned()
+            .collect();
+        for id in stale_ids {
+            local.remove(&id);
+            local_revisions.remove(&id);
+            local_tombstones.insert(id, section_revision.to_string());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn state_fingerprint<T: Serialize>(value: &T) -> String {
+    let Ok(bytes) = serde_json::to_vec(value) else {
+        return String::new();
+    };
+    let mut hash = Sha256::new();
+    hash.update(bytes);
+    hex::encode(hash.finalize())
+}
+
+fn refresh_entity_revision_set(
+    state: &mut ServiceState,
+    current: BTreeMap<String, String>,
+    fingerprints: &mut BTreeMap<String, String>,
+    revisions: &mut BTreeMap<String, String>,
+    tombstones: &mut BTreeMap<String, String>,
+    section_revision: &str,
+) -> Result<(), String> {
+    let removed: Vec<String> = fingerprints
+        .keys()
+        .filter(|id| !current.contains_key(*id))
+        .cloned()
+        .collect();
+    let resurrected = current
+        .keys()
+        .filter(|id| !fingerprints.contains_key(*id) && tombstones.contains_key(*id))
+        .count();
+    let new_tombstones = removed
+        .iter()
+        .filter(|id| !tombstones.contains_key(*id))
+        .count();
+    let projected_tombstones = tombstones
+        .len()
+        .saturating_sub(resurrected)
+        .saturating_add(new_tombstones);
+    if projected_tombstones > MAX_REPLICATION_TOMBSTONES {
+        return Err("account entity tombstone limit reached".into());
+    }
+    for id in removed {
+        let revision = next_state_revision(state)?;
+        fingerprints.remove(&id);
+        revisions.remove(&id);
+        tombstones.insert(id, revision);
+    }
+
+    for (id, fingerprint) in current {
+        match fingerprints.get(&id) {
+            Some(old) if old == &fingerprint => {
+                if !revisions.contains_key(&id) {
+                    let revision = if section_revision.is_empty() {
+                        next_state_revision(state)?
+                    } else {
+                        section_revision.to_string()
+                    };
+                    revisions.insert(id.clone(), revision);
+                }
+            }
+            _ => {
+                let revision = next_state_revision(state)?;
+                revisions.insert(id.clone(), revision);
+                tombstones.remove(&id);
+            }
+        }
+        fingerprints.insert(id, fingerprint);
+    }
+    Ok(())
+}
+
+fn refresh_account_entity_fingerprints(state: &mut ServiceState) {
+    state.account_entity_fingerprints.apps = state
+        .apps
+        .iter()
+        .map(|item| (item.id.clone(), state_fingerprint(item)))
+        .collect();
+    state.account_entity_fingerprints.resources = state
+        .resources
+        .iter()
+        .map(|item| (resource_entity_id(&item.key), state_fingerprint(item)))
+        .collect();
+    state.account_entity_fingerprints.people = state
+        .people
+        .iter()
+        .map(|item| (item.public_key.clone(), state_fingerprint(item)))
+        .collect();
+    state.account_entity_fingerprints.connection_requests = state
+        .connection_requests
+        .iter()
+        .map(|item| (connection_request_entity_id(item), state_fingerprint(item)))
+        .collect();
+    state.account_entity_fingerprints.pending_connection_decisions = state
+        .pending_connection_decisions
+        .iter()
+        .map(|(id, value)| (id.clone(), state_fingerprint(value)))
+        .collect();
+    state.account_entity_fingerprints.pending_disconnects = state.pending_disconnects.iter().map(|(id, value)| (id.clone(), state_fingerprint(value))).collect();
+    state.account_entity_fingerprints.tunnels = state
+        .tunnels
+        .iter()
+        .map(|item| (tunnel_entity_id(item), state_fingerprint(item)))
+        .collect();
+}
+
+fn refresh_account_entity_revisions(state: &mut ServiceState) -> Result<(), String> {
+    let mut fingerprints = std::mem::take(&mut state.account_entity_fingerprints);
+    let mut revisions = std::mem::take(&mut state.account_entity_revisions);
+
+    let apps = state
+        .apps
+        .iter()
+        .map(|item| (item.id.clone(), state_fingerprint(item)))
+        .collect();
+    let resources = state
+        .resources
+        .iter()
+        .map(|item| (resource_entity_id(&item.key), state_fingerprint(item)))
+        .collect();
+    let people = state
+        .people
+        .iter()
+        .map(|item| (item.public_key.clone(), state_fingerprint(item)))
+        .collect();
+    let requests = state
+        .connection_requests
+        .iter()
+        .map(|item| (connection_request_entity_id(item), state_fingerprint(item)))
+        .collect();
+    let decisions = state
+        .pending_connection_decisions
+        .iter()
+        .map(|(id, value)| (id.clone(), state_fingerprint(value)))
+        .collect();
+    let disconnects = state.pending_disconnects.iter().map(|(id, value)| (id.clone(), state_fingerprint(value))).collect();
+    let tunnels = state
+        .tunnels
+        .iter()
+        .map(|item| (tunnel_entity_id(item), state_fingerprint(item)))
+        .collect();
+
+    let section = state.account_state_revisions.apps.clone();
+    refresh_entity_revision_set(
+        state, apps, &mut fingerprints.apps, &mut revisions.apps,
+        &mut revisions.app_tombstones, &section,
+    )?;
+    let section = state.account_state_revisions.resources.clone();
+    refresh_entity_revision_set(
+        state, resources, &mut fingerprints.resources, &mut revisions.resources,
+        &mut revisions.resource_tombstones, &section,
+    )?;
+    let section = state.account_state_revisions.people.clone();
+    refresh_entity_revision_set(
+        state, people, &mut fingerprints.people, &mut revisions.people,
+        &mut revisions.people_tombstones, &section,
+    )?;
+    let section = state.account_state_revisions.connection_requests.clone();
+    refresh_entity_revision_set(
+        state, requests, &mut fingerprints.connection_requests,
+        &mut revisions.connection_requests,
+        &mut revisions.connection_request_tombstones, &section,
+    )?;
+    let section = state.account_state_revisions.pending_connection_decisions.clone();
+    refresh_entity_revision_set(
+        state, decisions, &mut fingerprints.pending_connection_decisions,
+        &mut revisions.pending_connection_decisions,
+        &mut revisions.pending_connection_decision_tombstones, &section,
+    )?;
+    let section = state.account_state_revisions.pending_disconnects.clone();
+    refresh_entity_revision_set(
+        state, disconnects, &mut fingerprints.pending_disconnects,
+        &mut revisions.pending_disconnects,
+        &mut revisions.pending_disconnect_tombstones, &section,
+    )?;
+    let section = state.account_state_revisions.tunnels.clone();
+    refresh_entity_revision_set(
+        state, tunnels, &mut fingerprints.tunnels, &mut revisions.tunnels,
+        &mut revisions.tunnel_tombstones, &section,
+    )?;
+
+    state.account_entity_fingerprints = fingerprints;
+    state.account_entity_revisions = revisions;
+    Ok(())
+}
+
+fn refresh_account_state_revisions(state: &mut ServiceState) -> Result<(), String> {
+    macro_rules! refresh {
+        ($field:ident) => {{
+            let fingerprint = state_fingerprint(&state.$field);
+            if fingerprint != state.account_state_fingerprints.$field {
+                let revision = next_state_revision(state)?;
+                state.account_state_revisions.$field = revision;
+                state.account_state_fingerprints.$field = fingerprint;
+            }
+        }};
+    }
+    refresh!(connection_policy);
+    refresh!(apps);
+    refresh!(resources);
+    refresh!(people);
+    refresh!(connection_requests);
+    refresh!(pending_connection_decisions);
+    refresh!(pending_disconnects);
+    refresh!(tunnels);
+    Ok(())
+}
+
+fn prepare_account_state_revision(state: &mut ServiceState) -> Result<bool, String> {
+    let previous = AccountRevisionMetadata::snapshot(state);
+    if let Err(error) = refresh_account_state_revisions(state)
+        .and_then(|_| refresh_account_entity_revisions(state))
+    {
+        previous.restore(state);
+        return Err(error);
+    }
+    let changed = state.account_state_revisions != previous.state_revisions
+        || state.account_entity_revisions != previous.entity_revisions
+        || state.account_state_fingerprints != previous.state_fingerprints
+        || state.account_entity_fingerprints != previous.entity_fingerprints;
+    if !changed {
+        return Ok(false);
+    }
+    match next_state_revision(state) {
+        Ok(revision) => {
+            state.account_state_revision = revision;
+            Ok(true)
+        }
+        Err(error) => {
+            previous.restore(state);
+            Err(error)
+        }
+    }
+}
+
+fn next_group_revision(state: &mut ServiceState, group_id: &str) -> Result<String, String> {
+    let previous = state
+        .group_revision_sequences
+        .get(group_id)
+        .copied()
+        .unwrap_or(0);
+    let sequence = previous
+        .checked_add(1)
+        .ok_or_else(|| "group revision sequence exhausted".to_string())?;
+    state
+        .group_revision_sequences
+        .insert(group_id.to_string(), sequence);
+    let writer = if validate_public_key(&state.current_device_id).is_ok() {
+        state.current_device_id.clone()
+    } else {
+        state.local_public_key.clone()
+    };
+    Ok(format!(
+        "{:016x}{}{}",
+        sequence,
+        writer,
+        hex::encode(rand::random::<[u8; 8]>())
+    ))
+}
+
+fn advance_group_revision_clock(state: &mut ServiceState, group_id: &str, revision: &str) {
+    if let Some(sequence) = mutation_sequence(revision) {
+        let clock = state
+            .group_revision_sequences
+            .entry(group_id.to_string())
+            .or_default();
+        *clock = (*clock).max(sequence);
+    }
+}
+
+fn next_state_revision(state: &mut ServiceState) -> Result<String, String> {
+    state.next_mutation_sequence = state
+        .next_mutation_sequence
+        .checked_add(1)
+        .ok_or_else(|| "state revision sequence exhausted".to_string())?;
+    let writer = if validate_public_key(&state.current_device_id).is_ok() {
+        state.current_device_id.clone()
+    } else {
+        state.local_public_key.clone()
+    };
+    Ok(format!(
+        "{:016x}{}{}",
+        state.next_mutation_sequence,
+        writer,
+        hex::encode(rand::random::<[u8; 8]>())
+    ))
+}
+
+fn advance_revision_clock(state: &mut ServiceState, revision: &str) {
+    if let Some(sequence) = mutation_sequence(revision) {
+        state.next_mutation_sequence = state.next_mutation_sequence.max(sequence);
+    }
+}
+
+fn revision_is_newer(incoming: &str, current: &str) -> bool {
+    if incoming.is_empty() {
+        return current.is_empty();
+    }
+    if current.is_empty() {
+        return true;
+    }
+    mutation_is_newer(incoming, current)
+}
+
+fn mutation_sequence(id: &str) -> Option<u64> {
+    let bytes = id.as_bytes();
+    if !matches!(bytes.len(), 96 | 160) || !bytes.iter().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    std::str::from_utf8(&bytes[..16])
+        .ok()
+        .and_then(|prefix| u64::from_str_radix(prefix, 16).ok())
+}
+
+fn mutation_is_newer(incoming: &str, current: &str) -> bool {
+    match (mutation_sequence(incoming), mutation_sequence(current)) {
+        (Some(_), Some(_)) => incoming > current,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => incoming > current,
+    }
+}
+
+fn allocate_resource_mutation_id(
+    state: &mut ServiceState,
+    resource: &ResourceKey,
+) -> Result<String, String> {
+    let resource_storage_id = storage_id(resource);
+    let next_sequence = state
+        .resource_mutation_sequences
+        .get(&resource_storage_id)
+        .copied()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| "resource mutation sequence exhausted".to_string())?;
+    state
+        .resource_mutation_sequences
+        .insert(resource_storage_id.clone(), next_sequence);
+    let writer = if validate_public_key(&state.current_device_id).is_ok() {
+        state.current_device_id.clone()
+    } else {
+        state.local_public_key.clone()
+    };
+    Ok(format!(
+        "{:016x}{}{}{}",
+        next_sequence,
+        writer,
+        resource_storage_id,
+        hex::encode(rand::random::<[u8; 8]>())
+    ))
+}
+
+fn advance_resource_mutation_clock(
+    state: &mut ServiceState,
+    resource_storage_id: &str,
+    mutation_id: &str,
+) {
+    if let Some(sequence) = mutation_sequence(mutation_id) {
+        let clock = state
+            .resource_mutation_sequences
+            .entry(resource_storage_id.to_string())
+            .or_default();
+        *clock = (*clock).max(sequence);
+    }
+}
+
+fn remember_resource_mutation(
+    state: &mut ServiceState,
+    resource_storage_id: &str,
+    mutation_id: &str,
+) {
+    advance_resource_mutation_clock(state, resource_storage_id, mutation_id);
+}
+
+fn session_metadata_within_limits(metadata: &BTreeMap<String, String>) -> bool {
+    if metadata.len() > MAX_SESSION_METADATA_ENTRIES {
+        return false;
+    }
+    let mut total = 0usize;
+    for (key, value) in metadata {
+        if key.len() > MAX_SESSION_METADATA_KEY_BYTES
+            || value.len() > MAX_SESSION_METADATA_VALUE_BYTES
+        {
+            return false;
+        }
+        let Some(next) = total
+            .checked_add(key.len())
+            .and_then(|size| size.checked_add(value.len()))
+        else {
+            return false;
+        };
+        total = next;
+        if total > MAX_SESSION_METADATA_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_session_record_shape(app_id: &str, session: &SessionRecord) -> bool {
+    session.owner_app == app_id
+        && validate_app_id(app_id)
+        && !session.id.is_empty()
+        && session.id.len() <= MAX_SESSION_ID_BYTES
+        && validate_protocol(&session.protocol)
+        && valid_target_shape(&session.target)
+        && session_metadata_within_limits(&session.metadata)
+}
+
+fn valid_app_record_shape(app: &AppRecord) -> bool {
+    validate_app_id(&app.id)
+        && !app.display_name.trim().is_empty()
+        && app.display_name.trim().len() <= MAX_DISPLAY_NAME_BYTES
+        && app.protocols.len() <= MAX_APP_PROTOCOLS
+        && app.protocols.iter().all(|protocol| validate_protocol(protocol))
+}
+
+fn valid_device_record_shape(device: &DeviceRecord) -> bool {
+    validate_public_key(&device.id).is_ok()
+        && !device.name.trim().is_empty()
+        && device.name.trim().len() <= MAX_DEVICE_NAME_BYTES
+        && !device.platform.trim().is_empty()
+        && device.platform.trim().len() <= MAX_DEVICE_PLATFORM_BYTES
+}
+
+fn valid_account_record_shape(account: &AccountRecord) -> bool {
+    validate_public_key(&account.public_key).is_ok()
+        && account
+            .display_name
+            .as_ref()
+            .is_none_or(|name| name.len() <= MAX_DISPLAY_NAME_BYTES)
+}
+
+fn valid_connection_request_record_shape(request: &ConnectionRequestRecord) -> bool {
+    !request.id.is_empty()
+        && request.id.len() <= 256
+        && validate_public_key(&request.public_key).is_ok()
+        && request
+            .message
+            .as_ref()
+            .is_none_or(|message| message.len() <= MAX_CONNECTION_MESSAGE_BYTES)
+}
+
+fn valid_target_shape(target: &Target) -> bool {
+    match target {
+        Target::Account { public_key } => validate_public_key(public_key).is_ok(),
+        Target::Group { group_id } => !group_id.is_empty() && group_id.len() <= 1024,
+        Target::Device { device_id } => validate_public_key(device_id).is_ok(),
+    }
+}
+
+fn valid_tunnel_record_shape(tunnel: &TunnelRecord) -> bool {
+    validate_app_id(&tunnel.owner_app)
+        && validate_resource_id(&tunnel.id)
+        && !tunnel.display_name.trim().is_empty()
+        && tunnel.display_name.trim().len() <= MAX_DISPLAY_NAME_BYTES
+        && !tunnel.host.trim().is_empty()
+        && tunnel.host.trim().len() <= MAX_TUNNEL_HOST_BYTES
+        && tunnel.port != 0
+        && tunnel.allowed.len() <= MAX_TUNNEL_ACL_TARGETS
+        && tunnel.allowed.iter().all(valid_target_shape)
+}
+
+fn tombstone_union_within_limit(
+    local_tombstones: &BTreeMap<String, String>,
+    incoming_tombstones: &BTreeMap<String, String>,
+    local_active: &BTreeSet<String>,
+    incoming_active: &BTreeSet<String>,
+    local_revisions: &BTreeMap<String, String>,
+    incoming_revisions: &BTreeMap<String, String>,
+    section_revision: &str,
+) -> bool {
+    let explicit_metadata = !incoming_revisions.is_empty() || !incoming_tombstones.is_empty();
+    let mut projected = local_tombstones.keys().cloned().collect::<BTreeSet<_>>();
+
+    for id in incoming_active {
+        let revision = incoming_revisions
+            .get(id)
+            .map(String::as_str)
+            .unwrap_or(section_revision);
+        if revision.is_empty() {
+            continue;
+        }
+        let current_revision = local_revisions.get(id).map(String::as_str).unwrap_or("");
+        let tombstone_revision = local_tombstones.get(id).map(String::as_str).unwrap_or("");
+        if revision_is_newer(revision, current_revision)
+            && revision_is_newer(revision, tombstone_revision)
+        {
+            projected.remove(id);
+        }
+    }
+
+    for (id, revision) in incoming_tombstones {
+        let current_revision = local_revisions.get(id).map(String::as_str).unwrap_or("");
+        let tombstone_revision = local_tombstones.get(id).map(String::as_str).unwrap_or("");
+        if revision_is_newer(revision, current_revision)
+            && revision_is_newer(revision, tombstone_revision)
+        {
+            projected.insert(id.clone());
+        }
+    }
+
+    if !explicit_metadata && !section_revision.is_empty() {
+        for id in local_active.iter().filter(|id| !incoming_active.contains(*id)) {
+            let current_revision = local_revisions.get(id).map(String::as_str).unwrap_or("");
+            if revision_is_newer(section_revision, current_revision) {
+                projected.insert(id.clone());
+            }
+        }
+    }
+
+    projected.len() <= MAX_REPLICATION_TOMBSTONES
+}
+
+#[allow(clippy::too_many_arguments)]
+fn account_tombstone_merge_within_limits(
+    state: &ServiceState,
+    incoming: &AccountEntityRevisions,
+    effective: &AccountStateRevisions,
+    apps: &[AppRecord],
+    resources: &[ResourceRecord],
+    people: &[AccountRecord],
+    connection_requests: &[ConnectionRequestRecord],
+    pending_connection_decisions: &BTreeMap<String, bool>,
+    pending_disconnects: &BTreeMap<String, String>,
+    tunnels: &[TunnelRecord],
+) -> bool {
+    let local = &state.account_entity_revisions;
+    let app_ids = apps.iter().map(|item| item.id.clone()).collect::<BTreeSet<_>>();
+    let local_app_ids = state.apps.iter().map(|item| item.id.clone()).collect::<BTreeSet<_>>();
+    let resource_ids = resources
+        .iter()
+        .map(|item| resource_entity_id(&item.key))
+        .collect::<BTreeSet<_>>();
+    let local_resource_ids = state
+        .resources
+        .iter()
+        .map(|item| resource_entity_id(&item.key))
+        .collect::<BTreeSet<_>>();
+    let people_ids = people
+        .iter()
+        .map(|item| item.public_key.clone())
+        .collect::<BTreeSet<_>>();
+    let local_people_ids = state
+        .people
+        .iter()
+        .map(|item| item.public_key.clone())
+        .collect::<BTreeSet<_>>();
+    let request_ids = connection_requests
+        .iter()
+        .map(connection_request_entity_id)
+        .collect::<BTreeSet<_>>();
+    let local_request_ids = state
+        .connection_requests
+        .iter()
+        .map(connection_request_entity_id)
+        .collect::<BTreeSet<_>>();
+    let decision_ids = pending_connection_decisions.keys().cloned().collect::<BTreeSet<_>>();
+    let local_decision_ids = state
+        .pending_connection_decisions
+        .keys()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let disconnect_ids = pending_disconnects.keys().cloned().collect::<BTreeSet<_>>();
+    let local_disconnect_ids = state
+        .pending_disconnects
+        .keys()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let tunnel_ids = tunnels.iter().map(tunnel_entity_id).collect::<BTreeSet<_>>();
+    let local_tunnel_ids = state
+        .tunnels
+        .iter()
+        .map(tunnel_entity_id)
+        .collect::<BTreeSet<_>>();
+
+    tombstone_union_within_limit(
+        &local.app_tombstones,
+        &incoming.app_tombstones,
+        &local_app_ids,
+        &app_ids,
+        &local.apps,
+        &incoming.apps,
+        &effective.apps,
+    ) && tombstone_union_within_limit(
+        &local.resource_tombstones,
+        &incoming.resource_tombstones,
+        &local_resource_ids,
+        &resource_ids,
+        &local.resources,
+        &incoming.resources,
+        &effective.resources,
+    ) && tombstone_union_within_limit(
+        &local.people_tombstones,
+        &incoming.people_tombstones,
+        &local_people_ids,
+        &people_ids,
+        &local.people,
+        &incoming.people,
+        &effective.people,
+    ) && tombstone_union_within_limit(
+        &local.connection_request_tombstones,
+        &incoming.connection_request_tombstones,
+        &local_request_ids,
+        &request_ids,
+        &local.connection_requests,
+        &incoming.connection_requests,
+        &effective.connection_requests,
+    ) && tombstone_union_within_limit(
+        &local.pending_connection_decision_tombstones,
+        &incoming.pending_connection_decision_tombstones,
+        &local_decision_ids,
+        &decision_ids,
+        &local.pending_connection_decisions,
+        &incoming.pending_connection_decisions,
+        &effective.pending_connection_decisions,
+    ) && tombstone_union_within_limit(
+        &local.pending_disconnect_tombstones,
+        &incoming.pending_disconnect_tombstones,
+        &local_disconnect_ids,
+        &disconnect_ids,
+        &local.pending_disconnects,
+        &incoming.pending_disconnects,
+        &effective.pending_disconnects,
+    ) && tombstone_union_within_limit(
+        &local.tunnel_tombstones,
+        &incoming.tunnel_tombstones,
+        &local_tunnel_ids,
+        &tunnel_ids,
+        &local.tunnels,
+        &incoming.tunnels,
+        &effective.tunnels,
+    )
+}
+
+fn revision_map_within_limits(
+    revisions: &BTreeMap<String, String>,
+    max_entries: usize,
+) -> bool {
+    revisions.len() <= max_entries
+        && revisions.iter().all(|(entity, revision)| {
+            !entity.is_empty()
+                && entity.len() <= 4096
+                && revision.len() <= MAX_REVISION_BYTES
+        })
+}
+
+fn valid_account_revision_shape(
+    legacy_revision: &str,
+    revisions: &AccountStateRevisions,
+    entities: &AccountEntityRevisions,
+) -> bool {
+    if legacy_revision.len() > MAX_REVISION_BYTES
+        || [
+            &revisions.connection_policy,
+            &revisions.apps,
+            &revisions.resources,
+            &revisions.people,
+            &revisions.connection_requests,
+            &revisions.pending_connection_decisions,
+            &revisions.pending_disconnects,
+            &revisions.tunnels,
+        ]
+        .into_iter()
+        .any(|revision| revision.len() > MAX_REVISION_BYTES)
+    {
+        return false;
+    }
+    revision_map_within_limits(&entities.apps, MAX_ACCOUNT_APPS)
+        && revision_map_within_limits(&entities.app_tombstones, MAX_REPLICATION_TOMBSTONES)
+        && revision_map_within_limits(&entities.resources, MAX_ACCOUNT_RESOURCES)
+        && revision_map_within_limits(
+            &entities.resource_tombstones,
+            MAX_REPLICATION_TOMBSTONES,
+        )
+        && revision_map_within_limits(&entities.people, MAX_ACCOUNT_PEOPLE)
+        && revision_map_within_limits(
+            &entities.people_tombstones,
+            MAX_REPLICATION_TOMBSTONES,
+        )
+        && revision_map_within_limits(
+            &entities.connection_requests,
+            MAX_PENDING_CONNECTION_REQUESTS,
+        )
+        && revision_map_within_limits(
+            &entities.connection_request_tombstones,
+            MAX_REPLICATION_TOMBSTONES,
+        )
+        && revision_map_within_limits(
+            &entities.pending_connection_decisions,
+            MAX_PENDING_CONNECTION_REQUESTS,
+        )
+        && revision_map_within_limits(
+            &entities.pending_connection_decision_tombstones,
+            MAX_REPLICATION_TOMBSTONES,
+        )
+        && revision_map_within_limits(
+            &entities.pending_disconnects,
+            MAX_PENDING_CONNECTION_REQUESTS,
+        )
+        && revision_map_within_limits(
+            &entities.pending_disconnect_tombstones,
+            MAX_REPLICATION_TOMBSTONES,
+        )
+        && revision_map_within_limits(&entities.tunnels, MAX_ACCOUNT_TUNNELS)
+        && revision_map_within_limits(
+            &entities.tunnel_tombstones,
+            MAX_REPLICATION_TOMBSTONES,
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn valid_account_state_shape(
+    apps: &[AppRecord],
+    resources: &[ResourceRecord],
+    resource_owners: &BTreeMap<String, String>,
+    people: &[AccountRecord],
+    connection_requests: &[ConnectionRequestRecord],
+    pending_connection_decisions: &BTreeMap<String, bool>,
+    pending_disconnects: &BTreeMap<String, String>,
+    tunnels: &[TunnelRecord],
+) -> bool {
+    if apps.len() > MAX_ACCOUNT_APPS
+        || resources.len() > MAX_ACCOUNT_RESOURCES
+        || resource_owners.len() > MAX_ACCOUNT_RESOURCES
+        || people.len() > MAX_ACCOUNT_PEOPLE
+        || connection_requests.len() > MAX_PENDING_CONNECTION_REQUESTS
+        || pending_connection_decisions.len() > MAX_PENDING_CONNECTION_REQUESTS
+        || pending_disconnects.len() > MAX_PENDING_CONNECTION_REQUESTS
+        || tunnels.len() > MAX_ACCOUNT_TUNNELS
+    {
+        return false;
+    }
+    let unique_apps = apps.iter().map(|app| &app.id).collect::<HashSet<_>>().len() == apps.len();
+    let unique_resources = resources.iter().map(|resource| &resource.key).collect::<HashSet<_>>().len()
+        == resources.len();
+    let resource_entities = resources
+        .iter()
+        .map(|resource| resource_entity_id(&resource.key))
+        .collect::<HashSet<_>>();
+    let unique_people = people
+        .iter()
+        .map(|account| &account.public_key)
+        .collect::<HashSet<_>>()
+        .len()
+        == people.len();
+    let unique_requests = connection_requests
+        .iter()
+        .map(connection_request_entity_id)
+        .collect::<HashSet<_>>()
+        .len()
+        == connection_requests.len();
+    let unique_tunnels = tunnels
+        .iter()
+        .map(tunnel_entity_id)
+        .collect::<HashSet<_>>()
+        .len()
+        == tunnels.len();
+
+    unique_apps
+        && unique_resources
+        && unique_people
+        && unique_requests
+        && unique_tunnels
+        && apps.iter().all(valid_app_record_shape)
+        && resources.iter().all(valid_resource_record_shape)
+        && people.iter().all(valid_account_record_shape)
+        && connection_requests.iter().all(valid_connection_request_record_shape)
+        && pending_connection_decisions
+            .keys()
+            .all(|key| validate_public_key(key).is_ok())
+        && pending_disconnects.iter().all(|(key, token)| {
+            validate_public_key(key).is_ok() && !token.is_empty() && token.len() <= 256
+        })
+        && resource_owners.iter().all(|(entity, owner)| {
+            resource_entities.contains(entity) && validate_public_key(owner).is_ok()
+        })
+        && tunnels.iter().all(valid_tunnel_record_shape)
+}
+
+fn valid_group_record_shape(group: &GroupRecord) -> bool {
+    if group.id.is_empty()
+        || group.id.len() > 1024
+        || group.name.trim().is_empty()
+        || group.name.trim().len() > MAX_DISPLAY_NAME_BYTES
+        || group.members.is_empty()
+        || group.members.len() > MAX_GROUP_MEMBERS
+        || group.resources.len() > MAX_GROUP_RESOURCES
+    {
+        return false;
+    }
+    let mut members = HashSet::with_capacity(group.members.len());
+    if group.members.iter().any(|member| {
+        validate_public_key(&member.public_key).is_err() || !members.insert(&member.public_key)
+    }) {
+        return false;
+    }
+    let mut resources = HashSet::with_capacity(group.resources.len());
+    !group.resources.iter().any(|key| {
+        !validate_app_id(&key.app_id)
+            || !validate_resource_id(&key.resource_id)
+            || !resources.insert(key)
+    })
+}
+
+fn resource_metadata_within_limits(metadata: &BTreeMap<String, String>) -> bool {
+    if metadata.len() > MAX_RESOURCE_METADATA_ENTRIES {
+        return false;
+    }
+    let mut total = 0usize;
+    for (key, value) in metadata {
+        if key.len() > MAX_RESOURCE_METADATA_KEY_BYTES
+            || value.len() > MAX_RESOURCE_METADATA_VALUE_BYTES
+        {
+            return false;
+        }
+        let Some(next) = total
+            .checked_add(key.len())
+            .and_then(|total| total.checked_add(value.len()))
+        else {
+            return false;
+        };
+        total = next;
+        if total > MAX_RESOURCE_METADATA_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_resource_record_shape(resource: &ResourceRecord) -> bool {
+    validate_app_id(&resource.key.app_id)
+        && validate_resource_id(&resource.key.resource_id)
+        && !resource.display_name.trim().is_empty()
+        && resource.display_name.trim().len() <= MAX_DISPLAY_NAME_BYTES
+        && validate_public_key(&resource.public_key).is_ok()
+        && resource_metadata_within_limits(&resource.metadata)
+}
+
+fn valid_resource_mutation_id(id: &str, resource_storage_id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if !bytes.iter().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
+    match bytes.len() {
+        64 => true,
+        160 => resource_storage_id_from_mutation_id(id) == Some(resource_storage_id),
+        _ => false,
+    }
+}
+
+fn resource_storage_id_from_mutation_id(id: &str) -> Option<&str> {
+    // Current generated resource ids are: sequence(16) + writer(64) +
+    // storage-id(64) + nonce(16). Stable legacy ids are 64-byte hashes and do
+    // not carry a clock. Parse bytes explicitly because remotely supplied ids
+    // are UTF-8 strings and arbitrary byte offsets must never panic.
+    let bytes = id.as_bytes();
+    if bytes.len() != 160 || !bytes.iter().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    std::str::from_utf8(&bytes[80..144]).ok()
+}
+
 fn content_digest(bytes: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(bytes);
@@ -3669,11 +10079,19 @@ fn state_path(base_path: &Path) -> PathBuf {
 
 fn load_state(base_path: &Path, key: Option<&[u8; 32]>) -> Result<ServiceState, String> {
     let path = state_path(base_path);
+    #[cfg(windows)]
+    if !path.exists() {
+        let backup = path.with_extension("json.bak");
+        if backup.is_file() {
+            std::fs::rename(&backup, &path)
+                .map_err(|error| format!("recover service registry: {error}"))?;
+        }
+    }
     if !path.exists() {
         return Ok(ServiceState::default());
     }
     let mut bytes =
-        std::fs::read(path).map_err(|error| format!("read service registry: {error}"))?;
+        std::fs::read(&path).map_err(|error| format!("read service registry: {error}"))?;
     if bytes.starts_with(b"CTRAL1") {
         let key = key.ok_or_else(|| "service registry is locked".to_string())?;
         if bytes.len() < 30 {
@@ -3683,6 +10101,8 @@ fn load_state(base_path: &Path, key: Option<&[u8; 32]>) -> Result<ServiceState, 
         bytes = cipher
             .decrypt(XNonce::from_slice(&bytes[6..30]), &bytes[30..])
             .map_err(|_| "decrypt service registry: invalid account key".to_string())?;
+    } else if key.is_some() {
+        return Err("service registry is not authenticated for this account".into());
     }
     serde_json::from_slice(&bytes).map_err(|error| format!("decode service registry: {error}"))
 }
@@ -3697,9 +10117,13 @@ fn persist_state(
         .parent()
         .ok_or_else(|| "service registry has no parent".to_string())?;
     std::fs::create_dir_all(parent).map_err(|error| format!("create service data: {error}"))?;
-    let temporary = path.with_extension("json.tmp");
+    let temporary = parent.join(format!(
+        ".registry-{}-{:032x}.tmp",
+        std::process::id(),
+        rand::random::<u128>()
+    ));
     let mut bytes =
-        serde_json::to_vec_pretty(state).map_err(|error| format!("encode registry: {error}"))?;
+        serde_json::to_vec(state).map_err(|error| format!("encode registry: {error}"))?;
     if let Some(key) = key {
         let mut nonce = [0u8; 24];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
@@ -3709,36 +10133,99 @@ fn persist_state(
             .map_err(|_| "encrypt service registry".to_string())?;
         bytes = [b"CTRAL1".as_slice(), nonce.as_slice(), encrypted.as_slice()].concat();
     }
-    std::fs::write(&temporary, bytes).map_err(|error| format!("write registry: {error}"))?;
-    #[cfg(windows)]
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|error| format!("replace registry: {error}"))?;
+    let write_result = (|| -> Result<(), String> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temporary)
+            .map_err(|error| format!("create registry temporary file: {error}"))?;
+        file.write_all(&bytes)
+            .map_err(|error| format!("write registry: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("sync registry: {error}"))?;
+        drop(file);
+
+        #[cfg(windows)]
+        {
+            let backup = path.with_extension("json.bak");
+            if backup.exists() {
+                std::fs::remove_file(&backup)
+                    .map_err(|error| format!("remove stale registry backup: {error}"))?;
+            }
+            if path.exists() {
+                std::fs::rename(&path, &backup)
+                    .map_err(|error| format!("backup registry: {error}"))?;
+            }
+            if let Err(error) = std::fs::rename(&temporary, &path) {
+                if backup.exists() && !path.exists() {
+                    let _ = std::fs::rename(&backup, &path);
+                }
+                return Err(format!("commit registry: {error}"));
+            }
+            if backup.exists()
+                && let Err(error) = std::fs::remove_file(&backup)
+            {
+                // The replacement registry is already committed. Treat backup cleanup as a
+                // post-commit warning; returning Err here would make callers restore old
+                // in-memory state even though the new file is authoritative on disk.
+                tracing::warn!(%error, "failed to remove committed registry backup");
+            }
+        }
+        #[cfg(not(windows))]
+        std::fs::rename(&temporary, &path)
+            .map_err(|error| format!("commit registry: {error}"))?;
+
+        #[cfg(unix)]
+        if let Err(error) = std::fs::File::open(parent).and_then(|directory| directory.sync_all()) {
+            // rename(2) has already made the new registry authoritative. Directory fsync
+            // failure reduces crash-durability but must not be reported as an uncommitted
+            // transaction, otherwise memory and disk intentionally diverge.
+            tracing::warn!(%error, "failed to sync service data directory after registry commit");
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
     }
-    std::fs::rename(temporary, path).map_err(|error| format!("commit registry: {error}"))
+    write_result
 }
 
 fn derive_state_key(seed: &[u8; 32]) -> [u8; 32] {
     let mut hash = Blake2b512::new();
     hash.update(b"centeral/state-at-rest/v1");
     hash.update(seed);
-    hash.finalize()[..32].try_into().expect("digest length")
+    let digest = hash.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest[..32]);
+    key
 }
 
 async fn encode_kv_operation(
     state: &Arc<Mutex<ServiceState>>,
+    resource: &ResourceKey,
     key: String,
     value: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, String> {
-    let state = state.lock().await;
+    let mut state = state.lock().await;
     let writer_id = if state.current_device_id.is_empty() {
-        &state.local_public_key
+        state.local_public_key.clone()
     } else {
-        state.current_device_id.as_str()
+        state.current_device_id.clone()
     };
-    let writer = decode_public_key(writer_id)?;
-    drop(state);
+    let writer = decode_public_key(&writer_id)?;
+    let storage = storage_id(resource);
+    let legacy_floor = state.next_mutation_sequence;
+    let counter = state.kv_revision_sequences.entry(storage).or_insert(legacy_floor);
+    *counter = counter
+        .checked_add(1)
+        .ok_or_else(|| "kv mutation sequence exhausted".to_string())?;
     let revision = centeral_core::kv::Revision {
-        counter: unix_millis(),
+        counter: *counter,
         writer,
     };
     let operation = match value {
@@ -3749,12 +10236,13 @@ async fn encode_kv_operation(
     operation.encode().map_err(|error| error.to_string())
 }
 
-fn materialize_kv(blocks: &[Vec<u8>], key: &str) -> Result<Option<Vec<u8>>, String> {
-    let mut store = centeral_core::kv::KvStore::default();
-    for block in blocks {
-        store.apply(centeral_core::kv::KvOp::decode(block).map_err(|error| error.to_string())?);
+
+fn encode_peer_frame(frame: &PeerFrame) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(frame).map_err(|error| format!("encode peer frame: {error}"))?;
+    if bytes.len() > centeral_core::protocol::MAX_FRAME_SIZE {
+        return Err("peer frame exceeds maximum size".into());
     }
-    Ok(store.get(key).map(ToOwned::to_owned))
+    Ok(bytes)
 }
 
 async fn send_network_frame(
@@ -3765,8 +10253,7 @@ async fn send_network_frame(
     let network = network
         .as_ref()
         .ok_or_else(|| "network is not running".to_string())?;
-    let bytes = serde_json::to_vec(frame).map_err(|error| error.to_string())?;
-    network.send(peer, bytes).await
+    network.send(peer, encode_peer_frame(frame)?).await
 }
 
 #[cfg(not(target_os = "android"))]
@@ -3888,6 +10375,1102 @@ mod tests {
             kind,
             metadata: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn resource_mutation_clock_is_isolated_from_account_revision_clock() {
+        let mut state = ServiceState {
+            next_mutation_sequence: 7,
+            ..ServiceState::default()
+        };
+        let revision = format!(
+            "{:016x}{}{}{}",
+            0xff_u64,
+            "aa".repeat(32),
+            "bb".repeat(32),
+            "cc".repeat(8)
+        );
+        remember_resource_mutation(&mut state, "resource", &revision);
+        assert_eq!(state.next_mutation_sequence, 7);
+        assert_eq!(state.resource_mutation_sequences.get("resource"), Some(&0xff));
+    }
+
+    #[test]
+    fn startup_migrates_persisted_core_dedupe_into_resource_clock() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let key = ResourceKey {
+            app_id: "app".into(),
+            resource_id: "log".into(),
+        };
+        let storage = storage_id(&key);
+        let mutation_id = format!(
+            "{:016x}{}{}{}",
+            0x2a_u64,
+            "11".repeat(32),
+            storage,
+            "22".repeat(8)
+        );
+        {
+            let mut state = service.state.blocking_lock();
+            state.resource_mutation_sequences.clear();
+            state.seen_mutations.insert(mutation_id);
+            service.persist(&state).unwrap();
+        }
+        drop(service);
+
+        let reopened = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let state = reopened.state.blocking_lock();
+        assert!(state.seen_mutations.is_empty());
+        assert_eq!(state.resource_mutation_sequences.get(&storage), Some(&0x2a));
+    }
+
+    #[tokio::test]
+    async fn kv_revision_clock_is_scoped_per_resource() {
+        let state = Arc::new(Mutex::new(ServiceState {
+            local_public_key: hex::encode([1u8; 32]),
+            current_device_id: hex::encode([2u8; 32]),
+            next_mutation_sequence: 7,
+            ..ServiceState::default()
+        }));
+        let first = ResourceKey {
+            app_id: "app".into(),
+            resource_id: "first".into(),
+        };
+        let second = ResourceKey {
+            app_id: "app".into(),
+            resource_id: "second".into(),
+        };
+
+        let first_a = centeral_core::kv::KvOp::decode(
+            &encode_kv_operation(&state, &first, "k".into(), Some(vec![1]))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let first_b = centeral_core::kv::KvOp::decode(
+            &encode_kv_operation(&state, &first, "k".into(), Some(vec![2]))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let second_a = centeral_core::kv::KvOp::decode(
+            &encode_kv_operation(&state, &second, "k".into(), Some(vec![3]))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let state = state.lock().await;
+        assert_eq!(state.next_mutation_sequence, 7);
+        assert_eq!(first_a.revision.counter, 8);
+        assert_eq!(first_b.revision.counter, 9);
+        assert_eq!(second_a.revision.counter, 8);
+    }
+
+    #[test]
+    fn explicit_entity_metadata_does_not_reserve_tombstones_for_live_entities() {
+        let local_tombstones = (0..MAX_REPLICATION_TOMBSTONES - 1)
+            .map(|index| (format!("dead-{index}"), "1".to_string()))
+            .collect::<BTreeMap<_, _>>();
+        let local_active = ["live-a".to_string(), "live-b".to_string()]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let incoming_active = local_active.clone();
+        let local_revisions = local_active
+            .iter()
+            .map(|id| (id.clone(), "1".to_string()))
+            .collect::<BTreeMap<_, _>>();
+        let incoming_revisions = [("live-a".to_string(), "2".to_string())]
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+
+        assert!(tombstone_union_within_limit(
+            &local_tombstones,
+            &BTreeMap::new(),
+            &local_active,
+            &incoming_active,
+            &local_revisions,
+            &incoming_revisions,
+            "2",
+        ));
+    }
+
+    #[test]
+    fn legacy_snapshot_reserves_only_actual_implied_deletions() {
+        let local_tombstones = (0..MAX_REPLICATION_TOMBSTONES - 1)
+            .map(|index| (format!("dead-{index}"), "1".to_string()))
+            .collect::<BTreeMap<_, _>>();
+        let local_active = ["keep".to_string(), "delete".to_string()]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let incoming_active = ["keep".to_string()].into_iter().collect::<BTreeSet<_>>();
+        let local_revisions = local_active
+            .iter()
+            .map(|id| (id.clone(), "1".to_string()))
+            .collect::<BTreeMap<_, _>>();
+
+        assert!(tombstone_union_within_limit(
+            &local_tombstones,
+            &BTreeMap::new(),
+            &local_active,
+            &incoming_active,
+            &local_revisions,
+            &BTreeMap::new(),
+            "2",
+        ));
+
+        let mut two_missing = local_active.clone();
+        two_missing.insert("delete-2".to_string());
+        let mut revisions = local_revisions;
+        revisions.insert("delete-2".into(), "1".into());
+        assert!(!tombstone_union_within_limit(
+            &local_tombstones,
+            &BTreeMap::new(),
+            &two_missing,
+            &incoming_active,
+            &revisions,
+            &BTreeMap::new(),
+            "2",
+        ));
+    }
+
+    #[test]
+    fn account_state_shape_rejects_duplicate_entities_and_orphan_owners() {
+        let app = AppRecord {
+            id: "app".into(),
+            display_name: "App".into(),
+            protocols: Vec::new(),
+        };
+        assert!(!valid_account_state_shape(
+            &[app.clone(), app],
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        ));
+
+        let owners = [("missing-resource".to_string(), hex::encode([4u8; 32]))]
+            .into_iter()
+            .collect();
+        assert!(!valid_account_state_shape(
+            &[],
+            &[],
+            &owners,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        ));
+    }
+
+    #[test]
+    fn resource_mutation_kind_must_match_registered_backend() {
+        assert!(CenteralService::resource_mutation_kind_matches(
+            ResourceKind::AppendOnlyLog,
+            &ResourceMutation::CoreBlock { block: Vec::new() },
+        ));
+        assert!(!CenteralService::resource_mutation_kind_matches(
+            ResourceKind::Hyperdrive,
+            &ResourceMutation::CoreBlock { block: Vec::new() },
+        ));
+        assert!(CenteralService::resource_chunk_kind_matches(
+            ResourceKind::Hyperdrive,
+            &ResourceMutationChunkKind::FilePut { path: "file".into() },
+        ));
+        assert!(!CenteralService::resource_chunk_kind_matches(
+            ResourceKind::AppendOnlyLog,
+            &ResourceMutationChunkKind::FilePut { path: "file".into() },
+        ));
+    }
+
+    #[test]
+    fn device_record_shape_rejects_oversized_or_invalid_identity() {
+        let mut device = DeviceRecord {
+            id: hex::encode([7u8; 32]),
+            name: "Phone".into(),
+            platform: "android".into(),
+            added_at: 1,
+            last_seen_at: 1,
+            current: false,
+            revoked: false,
+        };
+        assert!(valid_device_record_shape(&device));
+        device.name = "x".repeat(MAX_DEVICE_NAME_BYTES + 1);
+        assert!(!valid_device_record_shape(&device));
+        device.name = "Phone".into();
+        device.id = "not-a-public-key".into();
+        assert!(!valid_device_record_shape(&device));
+    }
+
+    #[test]
+    fn tombstone_preflight_allows_resurrection_and_replacement_at_cap() {
+        let mut local_tombstones = (0..MAX_REPLICATION_TOMBSTONES)
+            .map(|index| (format!("dead-{index}"), "1".to_string()))
+            .collect::<BTreeMap<_, _>>();
+        local_tombstones.insert("resurrect".into(), "1".into());
+        local_tombstones.remove("dead-0");
+        let local_active = ["replace".to_string()].into_iter().collect::<BTreeSet<_>>();
+        let incoming_active = ["resurrect".to_string()].into_iter().collect::<BTreeSet<_>>();
+        let local_revisions = [("replace".to_string(), "1".to_string())]
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let incoming_revisions = [("resurrect".to_string(), "2".to_string())]
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let incoming_tombstones = [("replace".to_string(), "2".to_string())]
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+
+        assert!(tombstone_union_within_limit(
+            &local_tombstones,
+            &incoming_tombstones,
+            &local_active,
+            &incoming_active,
+            &local_revisions,
+            &incoming_revisions,
+            "2",
+        ));
+    }
+
+    #[test]
+    fn malformed_revision_prefix_cannot_advance_ordering_clock() {
+        assert_eq!(
+            mutation_sequence(&format!("ffffffffffffffff{}", "a".repeat(65))),
+            None
+        );
+        assert_eq!(mutation_sequence(&"f".repeat(96)), Some(u64::MAX));
+        assert_eq!(mutation_sequence(&"f".repeat(160)), Some(u64::MAX));
+    }
+
+    #[test]
+    fn resource_mutation_id_parser_rejects_non_ascii_without_panicking() {
+        let id = format!("{}é{}", "a".repeat(79), "b".repeat(79));
+        assert!(resource_storage_id_from_mutation_id(&id).is_none());
+    }
+
+    #[test]
+    fn group_revision_clock_is_isolated_from_account_revision_clock() {
+        let mut state = ServiceState {
+            next_mutation_sequence: 11,
+            ..ServiceState::default()
+        };
+        let revision = format!(
+            "{:016x}{}{}",
+            0x100_u64,
+            "bb".repeat(32),
+            "cc".repeat(8)
+        );
+        advance_group_revision_clock(&mut state, "group", &revision);
+        assert_eq!(state.next_mutation_sequence, 11);
+        assert_eq!(state.group_revision_sequences.get("group"), Some(&0x100));
+    }
+
+    #[test]
+    fn persisted_events_exclude_transient_session_payloads() {
+        let mut state = ServiceState::default();
+        push_event(
+            &mut state,
+            "app",
+            Event::SessionData {
+                session_id: "session".into(),
+                payload: vec![1, 2, 3],
+            },
+        );
+        push_event(
+            &mut state,
+            "app",
+            Event::SessionChanged(SessionRecord {
+                id: "session".into(),
+                owner_app: "app".into(),
+                target: Target::Local,
+                protocol: "app.test".into(),
+                transport: SessionTransport::ReliableStream,
+                status: SessionStatus::Open,
+                metadata: BTreeMap::new(),
+                created_at: 1,
+            }),
+        );
+        let encoded = serde_json::to_value(&state).unwrap();
+        let events = encoded["events"]["app"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"]["type"], "session_changed");
+    }
+
+    fn test_session(id: String, status: SessionStatus, created_at: u64) -> SessionRecord {
+        SessionRecord {
+            id,
+            owner_app: "app".into(),
+            target: Target::Account {
+                public_key: "11".repeat(32),
+            },
+            protocol: "app.echo".into(),
+            transport: SessionTransport::ReliableStream,
+            status,
+            metadata: BTreeMap::new(),
+            created_at,
+        }
+    }
+
+    #[test]
+    fn session_capacity_prunes_oldest_terminal_history() {
+        let mut state = ServiceState::default();
+        state.sessions = (0..MAX_DURABLE_SESSIONS)
+            .map(|index| {
+                let status = if index == 3 {
+                    SessionStatus::Closed
+                } else {
+                    SessionStatus::Open
+                };
+                test_session(format!("session-{index}"), status, index as u64)
+            })
+            .collect();
+        state.session_routes.insert("session-3".into(), Vec::new());
+
+        assert!(CenteralService::ensure_session_capacity(&mut state));
+        assert_eq!(state.sessions.len(), MAX_DURABLE_SESSIONS - 1);
+        assert!(!state.sessions.iter().any(|session| session.id == "session-3"));
+        assert!(!state.session_routes.contains_key("session-3"));
+    }
+
+    #[test]
+    fn session_route_capacity_rejects_only_new_routes() {
+        let mut state = ServiceState::default();
+        let routes = (0..MAX_SESSION_ROUTES)
+            .map(|index| SessionRoute {
+                account_public_key: format!("{index:064x}"),
+                device_id: None,
+                initiated_by_local: false,
+                status: SessionStatus::Requested,
+            })
+            .collect::<Vec<_>>();
+        let duplicate = routes[0].clone();
+        state.session_routes.insert("session".into(), routes);
+        assert!(CenteralService::session_route_capacity_available(
+            &state,
+            "session",
+            &duplicate,
+        ));
+        let new_route = SessionRoute {
+            account_public_key: "ff".repeat(32),
+            device_id: None,
+            initiated_by_local: false,
+            status: SessionStatus::Requested,
+        };
+        assert!(!CenteralService::session_route_capacity_available(
+            &state,
+            "session",
+            &new_route,
+        ));
+    }
+
+    #[test]
+    fn terminal_session_ids_cannot_be_reused() {
+        let base = SessionRecord {
+            id: "session-1".into(),
+            owner_app: "app".into(),
+            target: Target::Account {
+                public_key: "11".repeat(32),
+            },
+            protocol: "app.echo".into(),
+            transport: SessionTransport::ReliableStream,
+            status: SessionStatus::Requested,
+            metadata: BTreeMap::from([("key".into(), "value".into())]),
+            created_at: 42,
+        };
+        assert!(CenteralService::same_live_session_request(&base, &base));
+
+        let mut open = base.clone();
+        open.status = SessionStatus::Open;
+        assert!(CenteralService::same_live_session_request(&open, &base));
+
+        for terminal in [SessionStatus::Rejected, SessionStatus::Closed] {
+            let mut existing = base.clone();
+            existing.status = terminal;
+            assert!(!CenteralService::same_live_session_request(&existing, &base));
+        }
+
+        let mut changed = base.clone();
+        changed.metadata.insert("key".into(), "changed".into());
+        assert!(!CenteralService::same_live_session_request(&base, &changed));
+    }
+
+    #[tokio::test]
+    async fn connection_decision_ack_requires_durable_or_already_applied_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [6_u8; 32];
+        let account = "21".repeat(32);
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(peer, account.clone());
+
+        assert!(!service.handle_connection_decision(peer, true).await);
+        assert!(service.handle_connection_decision(peer, false).await);
+
+        {
+            let mut state = service.state.lock().await;
+            state.connection_requests.push(ConnectionRequestRecord {
+                id: "outgoing".into(),
+                public_key: account.clone(),
+                incoming: false,
+                message: None,
+                created_at: 1,
+            });
+            service.persist(&state).unwrap();
+        }
+        assert!(service.handle_connection_decision(peer, true).await);
+        assert!(service.handle_connection_decision(peer, true).await);
+        assert!(service.state.lock().await.people.iter().any(|person| {
+            person.public_key == account && person.status == ConnectionStatus::Connected
+        }));
+    }
+
+    #[tokio::test]
+    async fn linked_device_cannot_create_connection_request_for_own_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [7_u8; 32];
+        let local_account = service.state.lock().await.local_public_key.clone();
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(peer, local_account.clone());
+
+        service
+            .handle_connection_request(peer, Some("self request".into()))
+            .await;
+
+        assert!(!service.state.lock().await.connection_requests.iter().any(|request| {
+            request.public_key == local_account
+        }));
+    }
+
+    #[tokio::test]
+    async fn connection_decision_is_retained_until_matching_ack() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [7_u8; 32];
+        let account = "22".repeat(32);
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(peer, account.clone());
+        {
+            let mut state = service.state.lock().await;
+            state.pending_connection_decisions.insert(account.clone(), true);
+            service.persist(&state).unwrap();
+        }
+
+        service.handle_connection_decision_ack(peer, false).await;
+        assert_eq!(
+            service
+                .state
+                .lock()
+                .await
+                .pending_connection_decisions
+                .get(&account),
+            Some(&true)
+        );
+
+        service.handle_connection_decision_ack(peer, true).await;
+        assert!(!service
+            .state
+            .lock()
+            .await
+            .pending_connection_decisions
+            .contains_key(&account));
+        let reloaded = load_state(temp.path(), None).unwrap();
+        assert!(!reloaded.pending_connection_decisions.contains_key(&account));
+    }
+
+    #[tokio::test]
+    async fn disconnect_is_retained_until_matching_ack() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [8_u8; 32];
+        let account = "33".repeat(32);
+        service.peer_accounts.write().unwrap().insert(peer, account.clone());
+        {
+            let mut state = service.state.lock().await;
+            state.pending_disconnects.insert(account.clone(), "disconnect-1".into());
+            service.persist(&state).unwrap();
+        }
+
+        service.handle_disconnect_ack(peer, "wrong").await;
+        assert_eq!(service.state.lock().await.pending_disconnects.get(&account).map(String::as_str), Some("disconnect-1"));
+
+        service.handle_disconnect_ack(peer, "disconnect-1").await;
+        assert!(!service.state.lock().await.pending_disconnects.contains_key(&account));
+        assert!(!load_state(temp.path(), None).unwrap().pending_disconnects.contains_key(&account));
+    }
+
+    #[tokio::test]
+    async fn repeated_disconnect_keeps_the_same_durable_token_and_rejects_self() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let account = "44".repeat(32);
+
+        assert_eq!(
+            service
+                .handle(
+                    "app",
+                    Request::Disconnect {
+                        public_key: account.clone(),
+                    },
+                )
+                .await,
+            Response::Applied
+        );
+        let first = service
+            .state
+            .lock()
+            .await
+            .pending_disconnects
+            .get(&account)
+            .cloned()
+            .unwrap();
+
+        assert_eq!(
+            service
+                .handle(
+                    "app",
+                    Request::Disconnect {
+                        public_key: account.clone(),
+                    },
+                )
+                .await,
+            Response::Applied
+        );
+        assert_eq!(
+            service.state.lock().await.pending_disconnects.get(&account),
+            Some(&first)
+        );
+
+        let local = service.state.lock().await.local_public_key.clone();
+        assert!(matches!(
+            service
+                .handle("app", Request::Disconnect { public_key: local })
+                .await,
+            Response::Error { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn remote_disconnect_retains_account_mapping_until_local_disconnect_ack() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [8_u8; 32];
+        let account = "88".repeat(32);
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(peer, account.clone());
+        {
+            let mut state = service.state.lock().await;
+            upsert_person(&mut state.people, &account, ConnectionStatus::Connected);
+            state
+                .pending_disconnects
+                .insert(account.clone(), "local-disconnect".into());
+            service.persist(&state).unwrap();
+        }
+
+        assert!(service.handle_account_disconnect(peer).await);
+        assert_eq!(
+            service.peer_accounts.read().unwrap().get(&peer),
+            Some(&account)
+        );
+        assert_eq!(
+            service.state.lock().await.pending_disconnects.get(&account).map(String::as_str),
+            Some("local-disconnect")
+        );
+    }
+
+    #[tokio::test]
+    async fn linked_device_cannot_apply_account_disconnect_protocol_to_own_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [9_u8; 32];
+        let local_account = service.state.lock().await.local_public_key.clone();
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(peer, local_account.clone());
+        {
+            let mut state = service.state.lock().await;
+            state
+                .pending_connection_decisions
+                .insert(local_account.clone(), true);
+            state
+                .pending_disconnects
+                .insert(local_account.clone(), "own-disconnect".into());
+            service.persist(&state).unwrap();
+        }
+
+        service
+            .handle_peer_frame(
+                peer,
+                PeerFrame::Disconnect {
+                    id: "remote-disconnect".into(),
+                },
+            )
+            .await;
+        service
+            .handle_peer_frame(
+                peer,
+                PeerFrame::DisconnectAck {
+                    id: "own-disconnect".into(),
+                },
+            )
+            .await;
+
+        let state = service.state.lock().await;
+        assert_eq!(state.pending_connection_decisions.get(&local_account), Some(&true));
+        assert_eq!(
+            state.pending_disconnects.get(&local_account).map(String::as_str),
+            Some("own-disconnect")
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_mutual_connect_uses_durable_decision_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let account = "33".repeat(32);
+        service.inject_connection_request(&account, Some("hello".into())).await.unwrap();
+
+        assert_eq!(
+            service
+                .handle(
+                    "app",
+                    Request::Connect {
+                        public_key: account.clone(),
+                        message: Some("mutual".into()),
+                    },
+                )
+                .await,
+            Response::Applied
+        );
+
+        let state = service.state.lock().await;
+        assert!(state.connection_requests.iter().all(|request| request.public_key != account));
+        assert_eq!(state.pending_connection_decisions.get(&account), Some(&true));
+        assert!(state.people.iter().any(|person| {
+            person.public_key == account && person.status == ConnectionStatus::Connected
+        }));
+    }
+
+    #[tokio::test]
+    async fn removing_group_member_closes_group_authorized_tunnel() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let member = "44".repeat(32);
+        {
+            let mut state = service.state.lock().await;
+            let local = state.local_public_key.clone();
+            state.groups.push(GroupRecord {
+                id: "group".into(),
+                name: "Group".into(),
+                members: vec![
+                    GroupMember {
+                        public_key: local.clone(),
+                        role: GroupRole::Admin,
+                    },
+                    GroupMember {
+                        public_key: member.clone(),
+                        role: GroupRole::Member,
+                    },
+                ],
+                resources: Vec::new(),
+                created_at: 1,
+            });
+            state.tunnels.push(TunnelRecord {
+                owner_app: "tunnel.app".into(),
+                id: "ssh".into(),
+                display_name: "SSH".into(),
+                transport: TunnelTransport::Tcp,
+                host: "127.0.0.1".into(),
+                port: 22,
+                allowed: vec![Target::Group { group_id: "group".into() }],
+            });
+            state.sessions.push(SessionRecord {
+                id: "incoming-tunnel".into(),
+                owner_app: "tunnel.app".into(),
+                target: Target::Account { public_key: local },
+                protocol: "centeral.tunnel.tcp".into(),
+                transport: SessionTransport::ReliableStream,
+                status: SessionStatus::Open,
+                metadata: BTreeMap::from([("tunnel_id".into(), "ssh".into())]),
+                created_at: 1,
+            });
+            state.session_routes.insert(
+                "incoming-tunnel".into(),
+                vec![SessionRoute {
+                    account_public_key: member.clone(),
+                    device_id: Some("55".repeat(32)),
+                    initiated_by_local: false,
+                    status: SessionStatus::Open,
+                }],
+            );
+            service.persist(&state).unwrap();
+        }
+
+        assert_eq!(
+            service
+                .handle(
+                    "admin.app",
+                    Request::RemoveGroupMember {
+                        group_id: "group".into(),
+                        public_key: member,
+                    },
+                )
+                .await,
+            Response::Applied
+        );
+        let state = service.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .find(|session| session.id == "incoming-tunnel")
+                .unwrap()
+                .status,
+            SessionStatus::Closed
+        );
+    }
+
+    #[tokio::test]
+    async fn replicated_group_member_removal_closes_group_authorized_tunnel() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [9_u8; 32];
+        let sender = "66".repeat(32);
+        let removed_member = "77".repeat(32);
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(peer, sender.clone());
+        let incoming_group = {
+            let mut state = service.state.lock().await;
+            let local = state.local_public_key.clone();
+            let group = GroupRecord {
+                id: "group".into(),
+                name: "Group".into(),
+                members: vec![
+                    GroupMember {
+                        public_key: local.clone(),
+                        role: GroupRole::Admin,
+                    },
+                    GroupMember {
+                        public_key: sender.clone(),
+                        role: GroupRole::Admin,
+                    },
+                    GroupMember {
+                        public_key: removed_member.clone(),
+                        role: GroupRole::Member,
+                    },
+                ],
+                resources: Vec::new(),
+                created_at: 1,
+            };
+            state.groups.push(group.clone());
+            state.tunnels.push(TunnelRecord {
+                owner_app: "tunnel.app".into(),
+                id: "ssh".into(),
+                display_name: "SSH".into(),
+                transport: TunnelTransport::Tcp,
+                host: "127.0.0.1".into(),
+                port: 22,
+                allowed: vec![Target::Group { group_id: "group".into() }],
+            });
+            state.sessions.push(SessionRecord {
+                id: "incoming-tunnel".into(),
+                owner_app: "tunnel.app".into(),
+                target: Target::Account { public_key: local },
+                protocol: "centeral.tunnel.tcp".into(),
+                transport: SessionTransport::ReliableStream,
+                status: SessionStatus::Open,
+                metadata: BTreeMap::from([("tunnel_id".into(), "ssh".into())]),
+                created_at: 1,
+            });
+            state.session_routes.insert(
+                "incoming-tunnel".into(),
+                vec![SessionRoute {
+                    account_public_key: removed_member.clone(),
+                    device_id: Some("88".repeat(32)),
+                    initiated_by_local: false,
+                    status: SessionStatus::Open,
+                }],
+            );
+            service.persist(&state).unwrap();
+            let mut incoming = group;
+            incoming
+                .members
+                .retain(|member| member.public_key != removed_member);
+            incoming
+        };
+
+        service
+            .apply_group_sync(peer, incoming_group, "1", Vec::new(), BTreeMap::new())
+            .await;
+
+        let state = service.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .find(|session| session.id == "incoming-tunnel")
+                .unwrap()
+                .status,
+            SessionStatus::Closed
+        );
+    }
+
+    #[tokio::test]
+    async fn replicated_group_delete_closes_group_authorized_tunnel() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [10_u8; 32];
+        let sender = "99".repeat(32);
+        let member = "aa".repeat(32);
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(peer, sender.clone());
+        {
+            let mut state = service.state.lock().await;
+            let local = state.local_public_key.clone();
+            state.groups.push(GroupRecord {
+                id: "group".into(),
+                name: "Group".into(),
+                members: vec![
+                    GroupMember {
+                        public_key: local.clone(),
+                        role: GroupRole::Admin,
+                    },
+                    GroupMember {
+                        public_key: sender,
+                        role: GroupRole::Admin,
+                    },
+                    GroupMember {
+                        public_key: member.clone(),
+                        role: GroupRole::Member,
+                    },
+                ],
+                resources: Vec::new(),
+                created_at: 1,
+            });
+            state.tunnels.push(TunnelRecord {
+                owner_app: "tunnel.app".into(),
+                id: "ssh".into(),
+                display_name: "SSH".into(),
+                transport: TunnelTransport::Tcp,
+                host: "127.0.0.1".into(),
+                port: 22,
+                allowed: vec![Target::Group { group_id: "group".into() }],
+            });
+            state.sessions.push(SessionRecord {
+                id: "incoming-tunnel".into(),
+                owner_app: "tunnel.app".into(),
+                target: Target::Account { public_key: local },
+                protocol: "centeral.tunnel.tcp".into(),
+                transport: SessionTransport::ReliableStream,
+                status: SessionStatus::Open,
+                metadata: BTreeMap::from([("tunnel_id".into(), "ssh".into())]),
+                created_at: 1,
+            });
+            state.session_routes.insert(
+                "incoming-tunnel".into(),
+                vec![SessionRoute {
+                    account_public_key: member,
+                    device_id: Some("bb".repeat(32)),
+                    initiated_by_local: false,
+                    status: SessionStatus::Open,
+                }],
+            );
+            service.persist(&state).unwrap();
+        }
+
+        service.apply_group_delete(peer, "group", "1").await;
+
+        let state = service.state.lock().await;
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .find(|session| session.id == "incoming-tunnel")
+                .unwrap()
+                .status,
+            SessionStatus::Closed
+        );
+        assert!(state.tunnels[0].allowed.is_empty());
+        assert!(!state.account_state_revisions.tunnels.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replicated_absent_group_tombstone_scrubs_stale_tunnel_acl() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [11_u8; 32];
+        let peer_id = hex::encode(peer);
+        {
+            let mut state = service.state.lock().await;
+            let local = state.local_public_key.clone();
+            state.devices.push(DeviceRecord {
+                id: peer_id.clone(),
+                name: "Linked".into(),
+                platform: "test".into(),
+                added_at: 1,
+                last_seen_at: 1,
+                current: false,
+                revoked: false,
+            });
+            state.tunnels.push(TunnelRecord {
+                owner_app: "tunnel.app".into(),
+                id: "ssh".into(),
+                display_name: "SSH".into(),
+                transport: TunnelTransport::Tcp,
+                host: "127.0.0.1".into(),
+                port: 22,
+                allowed: vec![Target::Group { group_id: "gone".into() }],
+            });
+            state.sessions.push(SessionRecord {
+                id: "incoming-tunnel".into(),
+                owner_app: "tunnel.app".into(),
+                target: Target::Account { public_key: local.clone() },
+                protocol: "centeral.tunnel.tcp".into(),
+                transport: SessionTransport::ReliableStream,
+                status: SessionStatus::Open,
+                metadata: BTreeMap::from([("tunnel_id".into(), "ssh".into())]),
+                created_at: 1,
+            });
+            state.session_routes.insert(
+                "incoming-tunnel".into(),
+                vec![SessionRoute {
+                    account_public_key: "cc".repeat(32),
+                    device_id: Some("dd".repeat(32)),
+                    initiated_by_local: false,
+                    status: SessionStatus::Open,
+                }],
+            );
+            service.persist(&state).unwrap();
+        }
+        let local_account = service.state.lock().await.local_public_key.clone();
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(peer, local_account);
+
+        service.apply_group_delete(peer, "gone", "1").await;
+
+        let state = service.state.lock().await;
+        assert!(state.tunnels[0].allowed.is_empty());
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .find(|session| session.id == "incoming-tunnel")
+                .unwrap()
+                .status,
+            SessionStatus::Closed
+        );
+        assert_eq!(state.group_tombstones.get("gone"), Some(&"1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn terminal_routes_cannot_drive_live_tunnels() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [8_u8; 32];
+        let peer_id = hex::encode(peer);
+        let local_account = service.state.lock().await.local_public_key.clone();
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(peer, local_account);
+        {
+            let mut state = service.state.lock().await;
+            state.devices.push(DeviceRecord {
+                id: peer_id.clone(),
+                name: "Peer".into(),
+                platform: "test".into(),
+                added_at: 1,
+                last_seen_at: 1,
+                current: false,
+                revoked: false,
+            });
+            state.sessions.push(SessionRecord {
+                id: "closed-tunnel".into(),
+                owner_app: "app".into(),
+                target: Target::Device { device_id: peer_id.clone() },
+                protocol: "centeral.tunnel.tcp".into(),
+                transport: SessionTransport::ReliableStream,
+                status: SessionStatus::Closed,
+                metadata: BTreeMap::new(),
+                created_at: 1,
+            });
+            state.session_routes.insert(
+                "closed-tunnel".into(),
+                vec![SessionRoute {
+                    account_public_key: state.local_public_key.clone(),
+                    device_id: Some(peer_id),
+                    initiated_by_local: true,
+                    status: SessionStatus::Closed,
+                }],
+            );
+        }
+
+        let (input_tx, mut input_rx) = tokio::sync::mpsc::channel(1);
+        service.tunnel_inputs.lock().await.insert(
+            "closed-tunnel".into(),
+            TunnelInput { datagram: false, sender: input_tx },
+        );
+        let (status_tx, mut status_rx) = watch::channel(SessionStatus::Requested);
+        service
+            .tunnel_status
+            .lock()
+            .await
+            .insert("closed-tunnel".into(), status_tx);
+
+        service
+            .handle_peer_frame(
+                peer,
+                PeerFrame::SessionPayload {
+                    app_id: "app".into(),
+                    session_id: "closed-tunnel".into(),
+                    payload: b"stale".to_vec(),
+                    datagram: false,
+                },
+            )
+            .await;
+        assert!(input_rx.try_recv().is_err());
+
+        service
+            .handle_peer_frame(
+                peer,
+                PeerFrame::SessionState {
+                    app_id: "app".into(),
+                    session_id: "closed-tunnel".into(),
+                    status: SessionStatus::Open,
+                },
+            )
+            .await;
+        assert!(!status_rx.has_changed().unwrap());
+        assert_eq!(*status_rx.borrow_and_update(), SessionStatus::Requested);
     }
 
     #[tokio::test]
@@ -4221,6 +11804,32 @@ mod tests {
         assert_eq!(people[0].status, ConnectionStatus::Connected);
     }
 
+    #[test]
+    fn pairing_invite_parser_accepts_code_and_json() {
+        let code = parse_pairing_invite("CNT-AAAA-BBBB-CCCC").unwrap();
+        assert_eq!(code.code, "CNT-AAAA-BBBB-CCCC");
+        assert!(code.account_key.is_none());
+        let payload = serde_json::json!({
+            "type": "centeral_device_invite",
+            "account_public_key": hex::encode([1u8; 32]),
+            "device_public_key": hex::encode([2u8; 32]),
+            "code": "cnt-dddd-eeee-ffff",
+            "endpoints": ["127.0.0.1:1234"]
+        })
+        .to_string();
+        let parsed = parse_pairing_invite(&payload).unwrap();
+        assert_eq!(parsed.account_key, Some([1u8; 32]));
+        assert_eq!(parsed.device_key, Some([2u8; 32]));
+        assert_eq!(parsed.code, "CNT-DDDD-EEEE-FFFF");
+        assert_eq!(parsed.endpoints, vec!["127.0.0.1:1234"]);
+    }
+
+    #[test]
+    fn pairing_invite_parser_rejects_wrong_type_and_bad_keys() {
+        assert!(parse_pairing_invite(r#"{"type":"other","code":"CNT-A"}"#).is_err());
+        assert!(parse_pairing_invite(r#"{"type":"centeral_device_invite","code":"CNT-A","device_public_key":"00"}"#).is_err());
+    }
+
     #[tokio::test]
     async fn devices_are_visible_addressable_and_independently_revocable() {
         let temp = tempfile::tempdir().unwrap();
@@ -4255,19 +11864,20 @@ mod tests {
             panic!("device invitation failed");
         };
         assert!(!invite.account_public_key.is_empty());
-        let Response::Device(linked) = service
-            .handle(
-                "device-aware.app",
-                Request::JoinDeviceInvite {
-                    code: invite.code.clone(),
-                    device_name: "Travel laptop".into(),
-                    platform: "linux".into(),
-                },
-            )
-            .await
-        else {
-            panic!("device join failed");
+        let linked = DeviceRecord {
+            id: hex::encode([7u8; 32]),
+            name: "Travel laptop".into(),
+            platform: "linux".into(),
+            added_at: unix_millis(),
+            last_seen_at: unix_millis(),
+            current: false,
+            revoked: false,
         };
+        {
+            let mut state = service.state.lock().await;
+            state.devices.push(linked.clone());
+            service.persist(&state).unwrap();
+        }
         assert!(!linked.current);
         assert_eq!(
             service
@@ -4319,19 +11929,6 @@ mod tests {
             panic!("tunnel listing failed");
         };
         assert!(tunnels[0].allowed.is_empty());
-        assert!(matches!(
-            service
-                .handle(
-                    "device-aware.app",
-                    Request::JoinDeviceInvite {
-                        code: invite.code,
-                        device_name: "Replay".into(),
-                        platform: "linux".into(),
-                    },
-                )
-                .await,
-            Response::Error { .. }
-        ));
         assert_eq!(
             service
                 .handle(
@@ -4625,12 +12222,7 @@ mod tests {
             .create_device_invite(std::time::Duration::from_secs(60))
             .await
             .unwrap();
-        let tablet = client
-            .join_device(invite.code, "Tablet", "android")
-            .await
-            .unwrap();
-        assert!(!tablet.current);
-        assert_eq!(client.devices().await.unwrap().len(), 2);
+        assert!(invite.code.starts_with("CNT-"));
         let group = client.create_group("Friends").await.unwrap();
         client
             .share_resource(&group.id, "calendar/config")
@@ -4754,6 +12346,118 @@ mod tests {
         assert_eq!(state.resources.len(), 1);
     }
 
+    #[test]
+    fn keyed_registry_rejects_plaintext_downgrade() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = state_path(temp.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&ServiceState::default()).unwrap()).unwrap();
+        let error = load_state(temp.path(), Some(&derive_state_key(&[91; 32]))).unwrap_err();
+        assert!(error.contains("not authenticated"));
+    }
+
+    #[tokio::test]
+    async fn revoked_transport_cannot_become_current_device() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let revoked = hex::encode([55_u8; 32]);
+        {
+            let mut state = service.state.lock().await;
+            state.devices.push(DeviceRecord {
+                id: revoked.clone(),
+                name: "Revoked".into(),
+                platform: "linux".into(),
+                added_at: 1,
+                last_seen_at: 1,
+                current: false,
+                revoked: true,
+            });
+        }
+        assert!(service.set_current_device_identity(revoked).await.is_err());
+    }
+
+    #[test]
+    fn equal_clock_device_metadata_converges_deterministically() {
+        let id = hex::encode([7_u8; 32]);
+        let mut left = DeviceRecord {
+            id: id.clone(),
+            name: "Alpha".into(),
+            platform: "linux".into(),
+            added_at: 1,
+            last_seen_at: 100,
+            current: false,
+            revoked: false,
+        };
+        let mut right = DeviceRecord {
+            id,
+            name: "Zulu".into(),
+            platform: "linux".into(),
+            added_at: 1,
+            last_seen_at: 100,
+            current: false,
+            revoked: false,
+        };
+        let left_input = left.clone();
+        let right_input = right.clone();
+        CenteralService::merge_device_record(&mut left, right_input);
+        CenteralService::merge_device_record(&mut right, left_input);
+        assert_eq!(left.name, "Zulu");
+        assert_eq!(right.name, "Zulu");
+    }
+
+    #[tokio::test]
+    async fn stale_device_revocation_does_not_roll_back_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let sender = peeroxide::KeyPair::from_seed([40; 32]).public_key;
+        let target = peeroxide::KeyPair::from_seed([41; 32]).public_key;
+        let target_id = hex::encode(target);
+        {
+            let mut state = service.state.lock().await;
+            state.devices.push(DeviceRecord {
+                id: hex::encode(sender),
+                name: "Phone".into(),
+                platform: "android".into(),
+                added_at: 1,
+                last_seen_at: 10,
+                current: false,
+                revoked: false,
+            });
+            state.devices.push(DeviceRecord {
+                id: target_id.clone(),
+                name: "New name".into(),
+                platform: "linux".into(),
+                added_at: 2,
+                last_seen_at: 20,
+                current: false,
+                revoked: false,
+            });
+            service.persist(&state).unwrap();
+        }
+
+        service
+            .apply_device_sync(
+                sender,
+                vec![DeviceRecord {
+                    id: target_id.clone(),
+                    name: "Old name".into(),
+                    platform: "old-platform".into(),
+                    added_at: 2,
+                    last_seen_at: 5,
+                    current: false,
+                    revoked: true,
+                }],
+            )
+            .await;
+
+        let state = service.state.lock().await;
+        let target = state.devices.iter().find(|device| device.id == target_id).unwrap();
+        assert!(target.revoked);
+        assert_eq!(target.name, "New name");
+        assert_eq!(target.platform, "linux");
+        assert_eq!(target.last_seen_at, 20);
+    }
+
     #[tokio::test]
     async fn own_device_sync_includes_apps_resources_people_and_tunnels() {
         let temp = tempfile::tempdir().unwrap();
@@ -4785,11 +12489,17 @@ mod tests {
         service
             .apply_account_state_sync(
                 peer,
+                "0000000000000001test",
+                AccountStateRevisions::default(),
+                AccountEntityRevisions::default(),
                 ConnectionPolicy::Mutual,
                 vec![app],
                 Vec::new(),
+                BTreeMap::new(),
                 Vec::new(),
                 Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
                 vec![tunnel],
             )
             .await;
@@ -4797,6 +12507,264 @@ mod tests {
         assert_eq!(state.connection_policy, ConnectionPolicy::Mutual);
         assert_eq!(state.apps[0].id, "ssh.app");
         assert_eq!(state.tunnels[0].id, "dev-shell");
+    }
+
+    #[tokio::test]
+    async fn account_state_sync_merges_sections_independently() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = peeroxide::KeyPair::from_seed([43; 32]).public_key;
+        let local_app = AppRecord {
+            id: "local.app".into(),
+            display_name: "Local".into(),
+            protocols: vec!["local".into()],
+        };
+        {
+            let mut state = service.state.lock().await;
+            state.devices.push(DeviceRecord {
+                id: hex::encode(peer),
+                name: "Phone".into(),
+                platform: "android".into(),
+                added_at: 1,
+                last_seen_at: 1,
+                current: false,
+                revoked: false,
+            });
+            state.apps = vec![local_app.clone()];
+            state.account_state_revisions.apps = "0000000000000009local".into();
+            state.account_state_fingerprints.apps = state_fingerprint(&state.apps);
+        }
+        let remote_person = AccountRecord {
+            public_key: hex::encode([9_u8; 32]),
+            display_name: Some("Remote".into()),
+            status: ConnectionStatus::Connected,
+            connected_at: Some(1),
+        };
+        service
+            .apply_account_state_sync(
+                peer,
+                "",
+                AccountStateRevisions {
+                    apps: "0000000000000008remote".into(),
+                    people: "000000000000000aremote".into(),
+                    ..AccountStateRevisions::default()
+                },
+                AccountEntityRevisions::default(),
+                ConnectionPolicy::Open,
+                vec![AppRecord {
+                    id: "remote.app".into(),
+                    display_name: "Remote".into(),
+                    protocols: Vec::new(),
+                }],
+                Vec::new(),
+                BTreeMap::new(),
+                vec![remote_person.clone()],
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new(),
+            )
+            .await;
+        let state = service.state.lock().await;
+        assert_eq!(state.apps, vec![local_app]);
+        assert_eq!(state.people, vec![remote_person]);
+    }
+
+    #[tokio::test]
+    async fn account_state_sync_preserves_concurrent_entity_insertions() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = peeroxide::KeyPair::from_seed([44; 32]).public_key;
+        let local = AppRecord {
+            id: "local.app".into(),
+            display_name: "Local".into(),
+            protocols: vec!["local".into()],
+        };
+        {
+            let mut state = service.state.lock().await;
+            state.devices.push(DeviceRecord {
+                id: hex::encode(peer),
+                name: "Phone".into(),
+                platform: "android".into(),
+                added_at: 1,
+                last_seen_at: 1,
+                current: false,
+                revoked: false,
+            });
+            state.apps.push(local.clone());
+            state.account_entity_revisions.apps.insert(
+                local.id.clone(),
+                "0000000000000009local00000000000000000000000000000000000000000000000000000000".into(),
+            );
+            refresh_account_entity_fingerprints(&mut state);
+        }
+        let remote = AppRecord {
+            id: "remote.app".into(),
+            display_name: "Remote".into(),
+            protocols: vec!["remote".into()],
+        };
+        let remote_revision =
+            "000000000000000aremote0000000000000000000000000000000000000000000000000000000";
+        let mut entities = AccountEntityRevisions::default();
+        entities
+            .apps
+            .insert(remote.id.clone(), remote_revision.into());
+        service
+            .apply_account_state_sync(
+                peer,
+                "",
+                AccountStateRevisions {
+                    apps: remote_revision.into(),
+                    ..AccountStateRevisions::default()
+                },
+                entities,
+                ConnectionPolicy::Open,
+                vec![remote.clone()],
+                Vec::new(),
+                BTreeMap::new(),
+                Vec::new(),
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new(),
+            )
+            .await;
+        let state = service.state.lock().await;
+        assert!(state.apps.contains(&local));
+        assert!(state.apps.contains(&remote));
+    }
+
+    #[tokio::test]
+    async fn account_state_sync_deduplicates_same_connection_request_across_devices() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = peeroxide::KeyPair::from_seed([46; 32]).public_key;
+        let account = hex::encode([7u8; 32]);
+        let local_request = ConnectionRequestRecord {
+            id: "local-id".into(),
+            public_key: account.clone(),
+            incoming: true,
+            message: Some("old".into()),
+            created_at: 1,
+        };
+        let semantic_id = connection_request_entity_id(&local_request);
+        {
+            let mut state = service.state.lock().await;
+            state.devices.push(DeviceRecord {
+                id: hex::encode(peer),
+                name: "Phone".into(),
+                platform: "android".into(),
+                added_at: 1,
+                last_seen_at: 1,
+                current: false,
+                revoked: false,
+            });
+            state.connection_requests.push(local_request);
+            state.account_entity_revisions.connection_requests.insert(
+                semantic_id.clone(),
+                "0000000000000009local00000000000000000000000000000000000000000000000000000000".into(),
+            );
+            refresh_account_entity_fingerprints(&mut state);
+        }
+        let remote_request = ConnectionRequestRecord {
+            id: "remote-id".into(),
+            public_key: account,
+            incoming: true,
+            message: Some("new".into()),
+            created_at: 2,
+        };
+        let remote_revision =
+            "000000000000000aremote0000000000000000000000000000000000000000000000000000000";
+        let mut entities = AccountEntityRevisions::default();
+        entities
+            .connection_requests
+            .insert(semantic_id, remote_revision.into());
+        service
+            .apply_account_state_sync(
+                peer,
+                "",
+                AccountStateRevisions {
+                    connection_requests: remote_revision.into(),
+                    ..AccountStateRevisions::default()
+                },
+                entities,
+                ConnectionPolicy::Open,
+                Vec::new(),
+                Vec::new(),
+                BTreeMap::new(),
+                Vec::new(),
+                vec![remote_request.clone()],
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new(),
+            )
+            .await;
+        let state = service.state.lock().await;
+        assert_eq!(state.connection_requests, vec![remote_request]);
+    }
+
+    #[tokio::test]
+    async fn account_state_entity_tombstone_blocks_stale_resurrection() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = peeroxide::KeyPair::from_seed([45; 32]).public_key;
+        let app = AppRecord {
+            id: "deleted.app".into(),
+            display_name: "Deleted".into(),
+            protocols: Vec::new(),
+        };
+        let delete_revision =
+            "000000000000000bdelete0000000000000000000000000000000000000000000000000000000";
+        {
+            let mut state = service.state.lock().await;
+            state.devices.push(DeviceRecord {
+                id: hex::encode(peer),
+                name: "Phone".into(),
+                platform: "android".into(),
+                added_at: 1,
+                last_seen_at: 1,
+                current: false,
+                revoked: false,
+            });
+            state
+                .account_entity_revisions
+                .app_tombstones
+                .insert(app.id.clone(), delete_revision.into());
+        }
+        let stale_revision =
+            "000000000000000astale00000000000000000000000000000000000000000000000000000000";
+        let mut entities = AccountEntityRevisions::default();
+        entities.apps.insert(app.id.clone(), stale_revision.into());
+        service
+            .apply_account_state_sync(
+                peer,
+                "",
+                AccountStateRevisions {
+                    apps: stale_revision.into(),
+                    ..AccountStateRevisions::default()
+                },
+                entities,
+                ConnectionPolicy::Open,
+                vec![app.clone()],
+                Vec::new(),
+                BTreeMap::new(),
+                Vec::new(),
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new(),
+            )
+            .await;
+        let state = service.state.lock().await;
+        assert!(!state.apps.contains(&app));
+        assert_eq!(
+            state
+                .account_entity_revisions
+                .app_tombstones
+                .get(&app.id)
+                .map(String::as_str),
+            Some(delete_revision)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5156,6 +13124,48 @@ mod tests {
     }
 }
 #[test]
+fn peer_account_binding_is_immutable_and_bounded() {
+    let account = "11".repeat(32);
+    let other = "22".repeat(32);
+    let mut mappings = HashMap::new();
+    let peer = [1_u8; 32];
+
+    assert!(bind_peer_account(&mut mappings, peer, &account, false, false));
+    assert!(bind_peer_account(&mut mappings, peer, &account, false, false));
+    assert!(!bind_peer_account(&mut mappings, peer, &other, false, false));
+    assert_eq!(mappings.get(&peer), Some(&account));
+
+    for index in 2..=MAX_REMOTE_ACCOUNT_TRANSPORTS {
+        let mut transport = [0_u8; 32];
+        transport[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        assert!(bind_peer_account(
+            &mut mappings,
+            transport,
+            &account,
+            false,
+            false,
+        ));
+    }
+    assert!(!bind_peer_account(
+        &mut mappings,
+        [0xff; 32],
+        &account,
+        false,
+        false,
+    ));
+}
+
+#[test]
+fn unknown_same_account_transport_requires_enrollment() {
+    let account = "33".repeat(32);
+    let peer = [3_u8; 32];
+    let mut mappings = HashMap::new();
+    assert!(!bind_peer_account(&mut mappings, peer, &account, true, false));
+    assert!(mappings.is_empty());
+    assert!(bind_peer_account(&mut mappings, peer, &account, true, true));
+}
+
+#[test]
 fn account_device_proofs_bind_the_transport_key_to_the_account() {
     let account_seed = [41; 32];
     let account = SigningKey::from_bytes(&account_seed);
@@ -5191,7 +13201,7 @@ fn account_device_proofs_bind_the_transport_key_to_the_account() {
 }
 
 #[tokio::test]
-async fn signed_recovery_device_hello_enrolls_a_visible_linked_device() {
+async fn signed_unknown_same_account_transport_is_not_auto_enrolled() {
     let temp = tempfile::tempdir().unwrap();
     let account_seed = [51; 32];
     let account = SigningKey::from_bytes(&account_seed);
@@ -5209,7 +13219,7 @@ async fn signed_recovery_device_hello_enrolls_a_visible_linked_device() {
 
     let device = peeroxide::KeyPair::from_seed([52; 32]);
     let device_id = hex::encode(device.public_key);
-    let device_name = "Recovered laptop";
+    let device_name = "Unenrolled laptop";
     let platform = "linux";
     let signature = account.sign(&account_hello_bytes(
         &account_id,
@@ -5222,7 +13232,7 @@ async fn signed_recovery_device_hello_enrolls_a_visible_linked_device() {
         .handle_peer_frame(
             device.public_key,
             PeerFrame::AccountHello {
-                account_public_key: account_id,
+                account_public_key: account_id.clone(),
                 device_id: device_id.clone(),
                 device_name: device_name.into(),
                 platform: platform.into(),
@@ -5232,13 +13242,8 @@ async fn signed_recovery_device_hello_enrolls_a_visible_linked_device() {
         .await;
 
     let state = service.state.lock().await;
-    let linked = state
-        .devices
-        .iter()
-        .find(|entry| entry.id == device_id)
-        .expect("signed recovery device should be enrolled");
-    assert_eq!(linked.name, device_name);
-    assert_eq!(linked.platform, platform);
-    assert!(!linked.current);
-    assert!(!linked.revoked);
+    assert!(!state.devices.iter().any(|entry| entry.id == device_id));
+    drop(state);
+    assert_eq!(service.peer_account_id(device.public_key), hex::encode(device.public_key));
 }
+

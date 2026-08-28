@@ -1,16 +1,24 @@
 use crate::framing::{read_json, write_json};
 use crate::protocol::{Envelope, Request, Response, validate_app_id};
 use crate::{Endpoint, Error, Result};
-use async_trait::async_trait;
-use rand::RngCore;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
-#[async_trait]
 pub trait Handler: Send + Sync + 'static {
-    async fn handle(&self, app_id: &str, request: Request) -> Response;
+    fn handle(
+        &self,
+        app_id: &str,
+        request: Request,
+    ) -> impl Future<Output = Response> + Send;
 }
+
+const MAX_CONNECTIONS: usize = 128;
+const CONNECTION_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const ENDPOINT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+const RESPONSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub struct Server<H> {
     listener: TcpListener,
@@ -22,13 +30,20 @@ pub struct Server<H> {
 impl<H: Handler> Server<H> {
     pub async fn bind(endpoint_path: impl Into<PathBuf>, handler: H) -> Result<Self> {
         let endpoint_path = endpoint_path.into();
-        if let Some(parent) = endpoint_path.parent() {
+        if let Some(parent) = endpoint_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             tokio::fs::create_dir_all(parent).await?;
+        }
+        if endpoint_is_live(&endpoint_path).await {
+            return Err(Error::AlreadyRunning);
         }
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let mut secret = [0; 32];
-        rand::rngs::OsRng.fill_bytes(&mut secret);
-        let token = hex::encode(secret);
+        getrandom::getrandom(&mut secret)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let token = encode_hex(&secret);
         let endpoint = Endpoint {
             port: listener.local_addr()?.port(),
             token: token.clone(),
@@ -47,11 +62,18 @@ impl<H: Handler> Server<H> {
     }
 
     pub async fn run(self) -> Result<()> {
+        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {
+            let permit = permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::Protocol("IPC connection limiter closed".into()))?;
             let (stream, _) = self.listener.accept().await?;
             let token = self.token.clone();
             let handler = self.handler.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ = serve_connection(stream, &token, handler).await;
             });
         }
@@ -60,7 +82,16 @@ impl<H: Handler> Server<H> {
 
 impl<H> Drop for Server<H> {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.endpoint_path);
+        let expected_port = self.listener.local_addr().ok().map(|address| address.port());
+        let owns_endpoint = std::fs::read(&self.endpoint_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Endpoint>(&bytes).ok())
+            .is_some_and(|endpoint| {
+                Some(endpoint.port) == expected_port && endpoint.token == self.token
+            });
+        if owns_endpoint {
+            let _ = std::fs::remove_file(&self.endpoint_path);
+        }
     }
 }
 
@@ -70,9 +101,15 @@ async fn serve_connection<H: Handler>(
     handler: Arc<H>,
 ) -> Result<()> {
     loop {
-        let envelope: Envelope = match read_json(&mut stream).await {
-            Ok(envelope) => envelope,
-            Err(Error::Io(error))
+        let envelope: Envelope = match tokio::time::timeout(
+            CONNECTION_IDLE_TIMEOUT,
+            read_json(&mut stream),
+        )
+        .await
+        {
+            Ok(Ok(envelope)) => envelope,
+            Err(_) => return Err(Error::Protocol("IPC connection timed out".into())),
+            Ok(Err(Error::Io(error)))
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::UnexpectedEof
@@ -82,16 +119,20 @@ async fn serve_connection<H: Handler>(
             {
                 return Ok(());
             }
-            Err(error) => return Err(error),
+            Ok(Err(error)) => return Err(error),
         };
         let response = if envelope.token != token {
             rejected("authentication", "invalid endpoint token")
         } else if !validate_app_id(&envelope.app_id) {
             rejected("app_id", "invalid app id")
+        } else if matches!(envelope.request, Request::Ping) {
+            Response::Pong
         } else {
             handler.handle(&envelope.app_id, envelope.request).await
         };
-        write_json(&mut stream, &response).await?;
+        tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, write_json(&mut stream, &response))
+            .await
+            .map_err(|_| Error::Protocol("IPC response write timed out".into()))??;
     }
 }
 
@@ -102,18 +143,78 @@ fn rejected(code: &str, message: &str) -> Response {
     }
 }
 
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+async fn endpoint_is_live(path: &Path) -> bool {
+    let probe = async {
+        let bytes = tokio::fs::read(path).await.ok()?;
+        let endpoint = serde_json::from_slice::<Endpoint>(&bytes).ok()?;
+        if endpoint.port == 0
+            || endpoint.token.len() != 64
+            || !endpoint.token.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let mut stream = TcpStream::connect(("127.0.0.1", endpoint.port)).await.ok()?;
+        let envelope = Envelope {
+            token: endpoint.token,
+            app_id: "centeral.sdk.probe".into(),
+            request: Request::Ping,
+        };
+        write_json(&mut stream, &envelope).await.ok()?;
+        Some(matches!(
+            read_json::<_, Response>(&mut stream).await,
+            Ok(Response::Pong)
+        ))
+    };
+    matches!(
+        tokio::time::timeout(ENDPOINT_PROBE_TIMEOUT, probe).await,
+        Ok(Some(true))
+    )
+}
+
 async fn write_endpoint(path: &Path, endpoint: &Endpoint) -> Result<()> {
     let bytes = serde_json::to_vec(endpoint)?;
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+    let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!(
+        "json.tmp-{}-{nonce:016x}",
+        std::process::id()
+    ));
     #[cfg(unix)]
     {
         let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true).mode(0o600);
+        options.write(true).create_new(true).mode(0o600);
         use tokio::io::AsyncWriteExt;
-        let mut file = options.open(path).await?;
+        let mut file = options.open(&temporary).await?;
         file.write_all(&bytes).await?;
         file.flush().await?;
+        file.sync_all().await?;
     }
     #[cfg(not(unix))]
-    tokio::fs::write(path, bytes).await?;
+    tokio::fs::write(&temporary, bytes).await?;
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        #[cfg(windows)]
+        {
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                || error.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                tokio::fs::remove_file(path).await?;
+                tokio::fs::rename(&temporary, path).await?;
+                return Ok(());
+            }
+        }
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error.into());
+    }
     Ok(())
 }

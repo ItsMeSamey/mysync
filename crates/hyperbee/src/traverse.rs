@@ -151,6 +151,13 @@ async fn make_child_key_index_iter(
     n_children: usize,
 ) -> Result<Box<dyn DoubleEndedIterator<Item = usize> + Send>, HyperbeeError> {
     let is_leaf = n_children == 0;
+    if !is_leaf && n_children != n_keys.checked_add(1).ok_or_else(|| {
+        HyperbeeError::CorruptTree("key count overflows while validating child count".into())
+    })? {
+        return Err(HyperbeeError::CorruptTree(format!(
+            "internal node has {n_keys} keys but {n_children} children"
+        )));
+    }
     let step_by = if is_leaf { 2 } else { 1 };
 
     let (starting_key, inclusive) = if conf.reversed {
@@ -161,7 +168,10 @@ async fn make_child_key_index_iter(
 
     let (matched, index) = get_index_of_key(node, &starting_key).await?;
     let start = if matched.is_some() {
-        let key_index = index * 2 + 1;
+        let key_index = index
+            .checked_mul(2)
+            .and_then(|value| value.checked_add(1))
+            .ok_or_else(|| HyperbeeError::CorruptTree("traversal key index overflows usize".into()))?;
         if inclusive {
             key_index
         } else {
@@ -184,7 +194,9 @@ async fn make_child_key_index_iter(
         }
     } else {
         // not matched
-        let child_index = index * 2;
+        let child_index = index.checked_mul(2).ok_or_else(|| {
+            HyperbeeError::CorruptTree("traversal child index overflows usize".into())
+        })?;
         if !is_leaf {
             child_index
         } else {
@@ -202,12 +214,28 @@ async fn make_child_key_index_iter(
     };
 
     let (start, stop) = if !conf.reversed {
-        (start, (n_keys * 2 + 1))
+        (
+            start,
+            n_keys
+                .checked_mul(2)
+                .and_then(|value| value.checked_add(1))
+                .ok_or_else(|| HyperbeeError::CorruptTree("traversal stop overflows usize".into()))?,
+        )
     } else {
         if is_leaf {
-            (1, start + 1)
+            (
+                1,
+                start.checked_add(1).ok_or_else(|| {
+                    HyperbeeError::CorruptTree("reverse traversal stop overflows usize".into())
+                })?,
+            )
         } else {
-            (0, start + 1)
+            (
+                0,
+                start.checked_add(1).ok_or_else(|| {
+                    HyperbeeError::CorruptTree("reverse traversal stop overflows usize".into())
+                })?,
+            )
         }
     };
 
@@ -223,22 +251,13 @@ async fn make_child_key_index_iter(
 
 impl TraverseConfig {
     fn in_bounds(&self, value: &[u8]) -> bool {
-        // TODO impl Ord for LimitValue and remove the expects
-        match self
-            .min_value
-            .partial_cmp(value)
-            .expect("partial_cmp never returns none")
-        {
-            std::cmp::Ordering::Greater => false,
-            std::cmp::Ordering::Equal => self.min_inclusive,
-            std::cmp::Ordering::Less => match self
-                .max_value
-                .partial_cmp(value)
-                .expect("partial_cmp never returns none")
-            {
-                std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Equal => self.max_inclusive,
-                std::cmp::Ordering::Less => false,
+        match self.min_value.partial_cmp(value) {
+            Some(std::cmp::Ordering::Greater) | None => false,
+            Some(std::cmp::Ordering::Equal) => self.min_inclusive,
+            Some(std::cmp::Ordering::Less) => match self.max_value.partial_cmp(value) {
+                Some(std::cmp::Ordering::Greater) => true,
+                Some(std::cmp::Ordering::Equal) => self.max_inclusive,
+                Some(std::cmp::Ordering::Less) | None => false,
             },
         }
     }
@@ -450,7 +469,12 @@ impl Stream for Traverse<'_> {
                 return Poll::Ready(None);
             }
         }
-        panic!("This sholud never happen");
+        Poll::Ready(Some((
+            Err(HyperbeeError::CorruptTree(
+                "traversal state lost its initialized iterator".to_string(),
+            )),
+            self.root.clone(),
+        )))
     }
 }
 

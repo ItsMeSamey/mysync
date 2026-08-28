@@ -10,14 +10,34 @@ use crate::{Endpoint, Error, Result, default_endpoint_path};
 use std::collections::BTreeMap;
 use std::path::Path;
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
 
-/// Persistent IPC client used by any local P2P application.
+const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const WAIT_EVENTS_TIMEOUT_SLACK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// IPC client used by any local P2P application.
+///
+/// Each request uses a fresh connection. This makes requests cancellation-safe:
+/// abandoning a response can never desynchronise a later request on the same
+/// byte stream, and clients naturally recover after a daemon restart.
 pub struct Client {
     app_id: String,
-    token: String,
     endpoint_path: std::path::PathBuf,
-    stream: Mutex<TcpStream>,
+}
+
+async fn read_endpoint(path: &Path) -> Result<Endpoint> {
+    let bytes = tokio::fs::read(path).await.map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => Error::NotRunning,
+        _ => Error::Io(error),
+    })?;
+    let endpoint: Endpoint = serde_json::from_slice(&bytes)
+        .map_err(|error| Error::Protocol(format!("invalid endpoint file: {error}")))?;
+    if endpoint.port == 0
+        || endpoint.token.len() != 64
+        || !endpoint.token.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(Error::Protocol("invalid endpoint file".into()));
+    }
+    Ok(endpoint)
 }
 
 impl Client {
@@ -35,46 +55,49 @@ impl Client {
             return Err(Error::InvalidAppId(app_id));
         }
         let endpoint_path = endpoint_path.as_ref().to_path_buf();
-        let bytes = tokio::fs::read(&endpoint_path)
-            .await
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => Error::NotRunning,
-                _ => Error::Io(error),
-            })?;
-        let endpoint: Endpoint = serde_json::from_slice(&bytes)?;
-        let stream = TcpStream::connect(("127.0.0.1", endpoint.port))
-            .await
-            .map_err(|_| Error::NotRunning)?;
-        Ok(Self {
-            app_id,
-            token: endpoint.token,
-            endpoint_path,
-            stream: Mutex::new(stream),
-        })
+        let client = Self { app_id, endpoint_path };
+        match client.request(Request::Ping).await? {
+            Response::Pong => Ok(client),
+            response => unexpected(response),
+        }
     }
 
     pub fn app_id(&self) -> &str {
         &self.app_id
     }
 
-    /// Opens a second connection suitable for a blocking `wait_events` loop
-    /// while the original client remains available for writes.
+    /// Creates another client handle suitable for a blocking `wait_events` loop.
     pub async fn event_client(&self) -> Result<Self> {
         Self::connect_to(self.app_id.clone(), &self.endpoint_path).await
     }
 
     pub async fn request(&self, request: Request) -> Result<Response> {
-        let envelope = crate::protocol::Envelope {
-            token: self.token.clone(),
-            app_id: self.app_id.clone(),
-            request,
+        let request_timeout = match &request {
+            Request::WaitEvents { timeout_ms, .. } => {
+                std::time::Duration::from_millis((*timeout_ms).min(30_000))
+                    .saturating_add(WAIT_EVENTS_TIMEOUT_SLACK)
+            }
+            _ => DEFAULT_REQUEST_TIMEOUT,
         };
-        let mut stream = self.stream.lock().await;
-        write_json(&mut *stream, &envelope).await?;
-        match read_json(&mut *stream).await? {
-            Response::Error { code, message } => Err(Error::Rejected { code, message }),
-            response => Ok(response),
-        }
+        let operation = async {
+            let endpoint = read_endpoint(&self.endpoint_path).await?;
+            let envelope = crate::protocol::Envelope {
+                token: endpoint.token,
+                app_id: self.app_id.clone(),
+                request,
+            };
+            let mut stream = TcpStream::connect(("127.0.0.1", endpoint.port))
+                .await
+                .map_err(|_| Error::NotRunning)?;
+            write_json(&mut stream, &envelope).await?;
+            match read_json(&mut stream).await? {
+                Response::Error { code, message } => Err(Error::Rejected { code, message }),
+                response => Ok(response),
+            }
+        };
+        tokio::time::timeout(request_timeout, operation)
+            .await
+            .map_err(|_| Error::Protocol("IPC request timed out".into()))?
     }
 
     pub async fn register_app(
@@ -82,6 +105,9 @@ impl Client {
         display_name: impl Into<String>,
         protocols: Vec<String>,
     ) -> Result<AppRecord> {
+        for protocol in &protocols {
+            ensure_protocol(protocol)?;
+        }
         match self
             .request(Request::RegisterApp(AppRegistration {
                 display_name: display_name.into(),
@@ -215,26 +241,6 @@ impl Client {
             .await?
         {
             Response::DeviceInvite(invite) => Ok(invite),
-            response => unexpected(response),
-        }
-    }
-
-    /// Consumes an invite and links a new independently addressable device.
-    pub async fn join_device(
-        &self,
-        code: impl Into<String>,
-        device_name: impl Into<String>,
-        platform: impl Into<String>,
-    ) -> Result<DeviceRecord> {
-        match self
-            .request(Request::JoinDeviceInvite {
-                code: code.into(),
-                device_name: device_name.into(),
-                platform: platform.into(),
-            })
-            .await?
-        {
-            Response::Device(device) => Ok(device),
             response => unexpected(response),
         }
     }

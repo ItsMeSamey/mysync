@@ -10,7 +10,7 @@ use crate::{
         LimitValue::{Finite, Infinite},
         TraverseConfig,
     },
-    KeyValueData, Shared, Tree,
+    keys::InfiniteKeys::Positive, KeyValueData, Shared, Tree,
 };
 
 pub static DEFAULT_PREFIXED_SEPERATOR: &[u8; 1] = b"\0";
@@ -145,7 +145,10 @@ impl Prefixed {
 
         let (max_value, max_inclusive) = match &conf.max_value {
             // inclusive = false because we don't want to include end_of_prefix if it is a key
-            Infinite(_) => (Finite(end_of_prefix.clone()), false),
+            Infinite(_) => (
+                end_of_prefix.clone().map_or(Infinite(Positive), Finite),
+                false,
+            ),
             Finite(key) => (
                 Finite(with_key_prefix!(self, key.as_slice()).to_vec()),
                 conf.max_inclusive,
@@ -186,19 +189,22 @@ impl Prefixed {
     }
 }
 
-fn increment_bytes(pref: &[u8]) -> Vec<u8> {
-    let len = pref.len();
-    if len == 0 {
-        return vec![0];
+fn increment_bytes(pref: &[u8]) -> Option<Vec<u8>> {
+    if pref.is_empty() {
+        return Some(vec![0]);
     }
 
     let mut out = pref.to_vec();
-
-    let last_byte = &mut out[len - 1];
-
-    *last_byte = last_byte.wrapping_add(1);
-    out
+    for index in (0..out.len()).rev() {
+        if out[index] != u8::MAX {
+            out[index] += 1;
+            out.truncate(index + 1);
+            return Some(out);
+        }
+    }
+    None
 }
+
 #[cfg(test)]
 mod test {
     use super::{
@@ -222,15 +228,18 @@ mod test {
     async fn test_increment_bytes() -> Result<(), Box<dyn std::error::Error>> {
         let orig: Vec<u8> = "foo".into();
         let res = increment_bytes(&orig);
-        assert_eq!(res, vec![102, 111, 112]);
+        assert_eq!(res, Some(vec![102, 111, 112]));
 
         let orig: Vec<u8> = vec![];
         let res = increment_bytes(&orig);
-        assert_eq!(res, vec![0]);
+        assert_eq!(res, Some(vec![0]));
 
         let orig: Vec<u8> = vec![1, 2, u8::MAX];
         let res = increment_bytes(&orig);
-        assert_eq!(res, vec![1, 2, 0]);
+        assert_eq!(res, Some(vec![1, 3]));
+
+        let orig = vec![u8::MAX, u8::MAX];
+        assert_eq!(increment_bytes(&orig), None);
         Ok(())
     }
 
@@ -309,7 +318,7 @@ mod test {
         hb.put(b"d", None).await?;
         hb.put(b"e", None).await?;
         // prefix + 1
-        hb.put(&increment_bytes(prefix), None).await?;
+        hb.put(&increment_bytes(prefix).expect("test prefix has a finite successor"), None).await?;
 
         let mut expected: Vec<Vec<u8>> = vec![b"a", b"b", b"c", b"e", b"f"]
             .into_iter()

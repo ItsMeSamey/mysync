@@ -22,14 +22,26 @@ pub struct Endpoint {
 }
 
 pub fn default_endpoint_path() -> PathBuf {
-    directories::BaseDirs::new()
-        .map(|dirs| {
-            dirs.runtime_dir()
-                .unwrap_or_else(|| dirs.config_dir())
+    #[cfg(unix)]
+    {
+        if let Some(path) = std::env::var_os("XDG_RUNTIME_DIR") {
+            return PathBuf::from(path).join("centeral").join("endpoint.json");
+        }
+        if let Some(path) = std::env::var_os("XDG_CONFIG_HOME") {
+            return PathBuf::from(path).join("centeral").join("endpoint.json");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".config")
                 .join("centeral")
-        })
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("endpoint.json")
+                .join("endpoint.json");
+        }
+    }
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(path).join("centeral").join("endpoint.json");
+    }
+    std::env::temp_dir().join("centeral").join("endpoint.json")
 }
 
 #[cfg(test)]
@@ -39,7 +51,6 @@ mod tests {
 
     struct TestHandler;
 
-    #[async_trait::async_trait]
     impl Handler for TestHandler {
         async fn handle(&self, app_id: &str, request: Request) -> Response {
             match request {
@@ -59,7 +70,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_discovers_authenticates_and_reuses_connection() {
+    async fn client_discovers_authenticates_and_handles_multiple_requests() {
         let temp = tempfile::tempdir().unwrap();
         let endpoint = temp.path().join("endpoint.json");
         let server = Server::bind(&endpoint, TestHandler).await.unwrap();
@@ -81,5 +92,68 @@ mod tests {
     async fn malformed_app_ids_fail_before_connecting() {
         let error = Client::connect_to("", "missing").await.err().unwrap();
         assert!(matches!(error, Error::InvalidAppId(_)));
+    }
+
+    #[tokio::test]
+    async fn second_server_cannot_take_over_live_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("endpoint.json");
+        let first = Server::bind(&endpoint, TestHandler).await.unwrap();
+        let task = tokio::spawn(first.run());
+
+        // Give the accept loop a scheduling point before probing it.
+        tokio::task::yield_now().await;
+        let error = Server::bind(&endpoint, TestHandler).await.err().unwrap();
+        assert!(matches!(error, Error::AlreadyRunning));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_endpoint_is_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("endpoint.json");
+        std::fs::write(&endpoint, r#"{"port":1,"token":"dead"}"#).unwrap();
+        let server = Server::bind(&endpoint, TestHandler).await.unwrap();
+        assert_ne!(server.port().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn unresponsive_endpoint_is_replaced_instead_of_hanging_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("endpoint.json");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stale_port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            &endpoint,
+            serde_json::to_vec(&Endpoint {
+                port: stale_port,
+                token: "a".repeat(64),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let hang = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let server = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            Server::bind(&endpoint, TestHandler),
+        )
+        .await
+        .expect("endpoint probe must be bounded")
+        .unwrap();
+        assert_ne!(server.port().unwrap(), stale_port);
+        hang.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_endpoint_is_a_protocol_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("endpoint.json");
+        std::fs::write(&endpoint, r#"{"port":1234,"token":"short"}"#).unwrap();
+        let error = Client::connect_to("com.example.app", &endpoint).await.err().unwrap();
+        assert!(matches!(error, Error::Protocol(_)));
     }
 }

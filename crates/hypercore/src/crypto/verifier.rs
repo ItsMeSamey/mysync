@@ -27,6 +27,7 @@ impl Verifier {
         compat: bool,
         legacy: bool,
     ) -> Result<Self, HypercoreError> {
+        manifest.validate()?;
         Ok(Self {
             key,
             signing_context: key,
@@ -218,7 +219,8 @@ impl Verifier {
                     context: "Invalid fully-remote recovery multisignature prefix".into(),
                 });
             }
-            let raw: [u8; 64] = signature[2..66].try_into().expect("slice length is fixed");
+            let mut raw = [0u8; 64];
+            raw.copy_from_slice(&signature[2..66]);
             (
                 signable_tree(&self.key, &hash, batch.length, batch.fork)?,
                 raw,

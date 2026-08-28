@@ -15,7 +15,7 @@ pub async fn propagate_changes_up_tree(
     changes: &mut Changes,
     mut path: NodePath,
     new_child: Child,
-) {
+) -> Result<(), HyperbeeError> {
     let mut cur_child = new_child;
     loop {
         // this should add children to node
@@ -24,16 +24,26 @@ pub async fn propagate_changes_up_tree(
             None => break,
             Some(x) => x,
         };
-        wchildren!(node)[index] = cur_child;
+        {
+            let mut node_children = wchildren!(node);
+            let child_count = node_children.len();
+            let slot = node_children.get_mut(index).ok_or_else(|| {
+                HyperbeeError::CorruptTree(format!(
+                    "propagation child index {index} is out of bounds for {child_count} children"
+                ))
+            })?;
+            *slot = cur_child;
+        }
         cur_child = changes.add_node(node);
     }
+    Ok(())
 }
 
 impl Node {
     /// Split an overfilled node into two nodes and a a key.
     /// Returning: `(left_lower_node, middle_key, right_higher_node)`
     #[tracing::instrument(skip(self))]
-    async fn split(&mut self) -> (SharedNode, KeyValue, SharedNode) {
+    async fn split(&mut self) -> Result<(SharedNode, KeyValue, SharedNode), HyperbeeError> {
         let key_median_index = self.keys.len() >> 1;
         let children_median_index = self.children.len().await >> 1;
         trace!(
@@ -52,17 +62,23 @@ impl Node {
                 .collect(),
             self.blocks.clone(),
         );
-        let mid_key = self.keys.remove(0);
+        let mid_key = if self.keys.is_empty() {
+            return Err(HyperbeeError::CorruptTree(
+                "cannot split a node without a median key".to_string(),
+            ));
+        } else {
+            self.keys.remove(0)
+        };
         let right = Node::new(
             self.keys.drain(..).collect(),
             self.children.children.write().await.drain(..).collect(),
             self.blocks.clone(),
         );
-        (
+        Ok((
             Arc::new(RwLock::new(left)),
             mid_key,
             Arc::new(RwLock::new(right)),
-        )
+        ))
     }
 }
 
@@ -84,7 +100,7 @@ impl Tree {
         // NB: do this before we call `version` because it can add the header block
         let maybe_root = self.get_root(true).await?;
 
-        let seq = self.version().await;
+        let seq = self.version().await?;
         let mut changes: Changes = Changes::new(seq, key, value);
         let mut cur_key = KeyValue::new(seq);
         let mut children: Vec<Child> = vec![];
@@ -110,7 +126,11 @@ impl Tree {
             let (matched, mut path) = nearest_node(root, key).await?;
 
             let old_key_data = if matched.is_some() {
-                let (node, index) = &path[path.len() - 1];
+                let (node, index) = path.last().ok_or_else(|| {
+                    HyperbeeError::CorruptTree(
+                        "matched key was returned without a traversal node".to_string(),
+                    )
+                })?;
                 Some(node.read().await.get_key_value(*index).await?)
             } else {
                 None
@@ -140,12 +160,12 @@ impl Tree {
                         .write()
                         .await
                         .insert(cur_key, children, cur_index..stop)
-                        .await;
+                        .await?;
 
                     let child = changes.add_node(cur_node.clone());
                     if !path.is_empty() {
                         trace!("inserted into some child");
-                        propagate_changes_up_tree(&mut changes, path, child).await;
+                        propagate_changes_up_tree(&mut changes, path, child).await?;
                         let _ = self.blocks.read().await.add_changes(changes).await?;
                         return Ok((matched, Some(seq)));
                     };
@@ -159,9 +179,9 @@ impl Tree {
                     .write()
                     .await
                     .insert(cur_key, children, cur_index..cur_index)
-                    .await;
+                    .await?;
 
-                let (left, mid_key, right) = cur_node.write().await.split().await;
+                let (left, mid_key, right) = cur_node.write().await.split().await?;
 
                 children = vec![
                     changes.add_node(left.clone()),
@@ -207,10 +227,12 @@ impl Tree {
         let (old, new) = self
             .put_compare_and_swap(key, value, cas_always_true)
             .await?;
-        return Ok((
-            old,
-            new.expect("with cas_always_true this should never be none"),
-        ));
+        let new = new.ok_or_else(|| {
+            HyperbeeError::CorruptTree(
+                "unconditional put unexpectedly failed its compare-and-swap".to_string(),
+            )
+        })?;
+        Ok((old, new))
     }
 }
 
@@ -245,7 +267,7 @@ mod test {
         let (None, first_seq) = hb.put(b"a", None).await? else {
             panic!("should be None")
         };
-        assert_eq!(first_seq, hb.version().await - 1);
+        assert_eq!(first_seq, hb.version().await? - 1);
 
         let (Some(old_seq), _second_seq) = hb.put(b"a", None).await? else {
             panic!("should be Some")

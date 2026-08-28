@@ -42,8 +42,8 @@ impl CoreLog {
     pub fn discovery_key(&self) -> [u8; 32] {
         use blake2::digest::{KeyInit, Mac, consts::U32};
         type Blake2bMac256 = blake2::Blake2bMac<U32>;
-        let mut mac = <Blake2bMac256 as KeyInit>::new_from_slice(&self.key())
-            .expect("32-byte Hypercore keys are valid BLAKE2b keys");
+        let key = self.key();
+        let mut mac = <Blake2bMac256 as KeyInit>::new(&key.into());
         mac.update(b"hypercore");
         mac.finalize().into_bytes().into()
     }

@@ -31,7 +31,10 @@ impl ReorgBatch {
         let right = flat_tree::right_span(diff.index);
         let start = left / 2;
         let end = self.changeset.original_tree_length.min(right / 2 + 1);
-        let length = end.saturating_sub(start);
+        let Some(length) = end.checked_sub(start) else {
+            self.want = None;
+            return;
+        };
 
         self.changeset.ancestors = start;
         self.diff = Some(diff.clone());

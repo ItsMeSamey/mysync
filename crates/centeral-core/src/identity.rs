@@ -47,9 +47,9 @@ impl Identity {
     }
 
     fn seed(&self) -> [u8; 32] {
-        self.keypair.secret_key[..32]
-            .try_into()
-            .expect("a HyperDHT secret key always contains a 32-byte seed")
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&self.keypair.secret_key[..32]);
+        seed
     }
 }
 
@@ -100,36 +100,73 @@ impl AccountStore {
 
     pub fn delete(&self) -> Result<bool> {
         match std::fs::remove_file(&self.path) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                #[cfg(unix)]
+                if let Some(parent) = self
+                    .path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                {
+                    std::fs::File::open(parent)?.sync_all()?;
+                }
+                Ok(true)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
         }
     }
 
     fn save_new(&self, identity: &Identity) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let parent = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        if self.path.exists() {
+            return Err(Error::AccountExists(self.path.clone()));
         }
         let data = serde_json::to_vec_pretty(&AccountFile {
             seed: hex::encode(identity.seed()),
         })?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&self.path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                Error::AccountExists(self.path.clone())
-            } else {
-                Error::Io(error)
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("account.json");
+        let temporary = parent.join(format!(
+            ".{file_name}-{}-{:032x}.tmp",
+            std::process::id(),
+            rand::random::<u128>()
+        ));
+        let result = (|| -> Result<()> {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
             }
-        })?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-        Ok(())
+            let mut file = options.open(&temporary)?;
+            file.write_all(&data)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::hard_link(&temporary, &self.path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    Error::AccountExists(self.path.clone())
+                } else {
+                    Error::Io(error)
+                }
+            })?;
+            std::fs::remove_file(&temporary)?;
+            #[cfg(unix)]
+            std::fs::File::open(parent)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
     }
 }
 
@@ -166,6 +203,18 @@ mod tests {
         store.create().unwrap();
         assert!(store.delete().unwrap());
         assert!(!store.delete().unwrap());
+    }
+
+    #[test]
+    fn relative_account_path_is_supported() {
+        let path = PathBuf::from(format!(
+            ".centeral-account-test-{:032x}.json",
+            rand::random::<u128>()
+        ));
+        let store = AccountStore::new(path.clone());
+        let result = store.create();
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_ok());
     }
 
     #[test]

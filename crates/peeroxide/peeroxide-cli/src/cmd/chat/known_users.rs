@@ -20,8 +20,8 @@ pub struct KnownUser {
 
 /// Returns `~/.config/peeroxide/chat/known_users`.
 pub fn shared_known_users_path() -> PathBuf {
-    let home = dirs::home_dir().expect("home directory not found");
-    home.join(".config")
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
         .join("peeroxide")
         .join("chat")
         .join("known_users")

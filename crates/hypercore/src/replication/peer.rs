@@ -113,9 +113,13 @@ impl RemoteWants {
         let Some(any) = self.any.as_ref() else {
             return self.all;
         };
-        let e = start.saturating_add(length);
+        let Some(e) = start.checked_add(length) else {
+            return self.all;
+        };
         for range in any {
-            let end = range.start.saturating_add(range.length);
+            let Some(end) = range.start.checked_add(range.length) else {
+                continue;
+            };
             if range.start <= start && start < end {
                 return true;
             }
@@ -139,7 +143,9 @@ impl RemoteWants {
             return self.all;
         };
         let r = start & (smallest - 1);
-        let end = start.saturating_add(length);
+        let Some(end) = start.checked_add(length) else {
+            return self.all;
+        };
         let mut max = 3usize;
         let mut i = start - r;
         while i < end {
@@ -150,7 +156,10 @@ impl RemoteWants {
             if self.has(i) {
                 return true;
             }
-            i = i.saturating_add(smallest);
+            let Some(next) = i.checked_add(smallest) else {
+                break;
+            };
+            i = next;
         }
         self.all
     }
@@ -274,7 +283,9 @@ impl RemoteAvailability {
             return;
         }
         let mut start = start;
-        let mut end = start.saturating_add(length);
+        let Some(mut end) = start.checked_add(length) else {
+            return;
+        };
 
         if let Some((&s, &e)) = self.ranges.range(..=start).next_back()
             && e >= start
@@ -302,7 +313,9 @@ impl RemoteAvailability {
         if length == 0 {
             return;
         }
-        let end = start.saturating_add(length);
+        let Some(end) = start.checked_add(length) else {
+            return;
+        };
         let overlaps: Vec<(u64, u64)> = self
             .ranges
             .range(..end)
@@ -369,7 +382,9 @@ impl RemoteAvailability {
     /// Replace the covered range with an authoritative wire bitfield.
     pub fn insert_bitfield(&mut self, start: u64, words: &[u32]) {
         // A bitfield message is authoritative for its covered range.
-        let len = (words.len() as u64).saturating_mul(32);
+        let Some(len) = u64::try_from(words.len()).ok().and_then(|len| len.checked_mul(32)) else {
+            return;
+        };
         self.remove(start, len);
         let mut run = None;
         for (word_i, &word) in words.iter().enumerate() {
@@ -396,8 +411,9 @@ impl RemoteAvailability {
             }
         }
         if let Some(s) = run {
-            let end = start.saturating_add(len);
-            self.add(s, end.saturating_sub(s));
+            if let Some(end) = start.checked_add(len) {
+                self.add(s, end - s);
+            }
         }
     }
 }
@@ -572,7 +588,8 @@ impl Peer {
             return None;
         }
         let fully_contiguous = core.contiguous_length() == core.length();
-        if start.saturating_add(last_blocks) < core.length()
+        let start_with_tail = start.checked_add(last_blocks)?;
+        if start_with_tail < core.length()
             && !drop
             && !fully_contiguous
             && !self.remote_wants.has_range(start, length)
@@ -591,7 +608,7 @@ impl Peer {
         }
 
         if !force && !drop {
-            let end = start.saturating_add(length);
+            let end = start.checked_add(length)?;
             if self.remote_has_range(start, end) {
                 return None;
             }
@@ -625,8 +642,11 @@ impl Peer {
         if let Some(handle) = self.want_handles.get(&request) {
             return *handle;
         }
-        let handle = self.next_want_handle.max(1);
-        self.next_want_handle = handle.checked_add(1).unwrap_or(1).max(1);
+        let mut handle = self.next_want_handle.max(1);
+        while self.want_handles.values().any(|existing| *existing == handle) {
+            handle = handle.checked_add(1).unwrap_or(1);
+        }
+        self.next_want_handle = handle.checked_add(1).unwrap_or(1);
         self.want_handles.insert(request, handle);
         handle
     }
@@ -713,11 +733,11 @@ impl Peer {
         let id = if let Some(id) = self.free_requests.pop() {
             id
         } else {
-            let id = self.next_request;
-            self.next_request = self.next_request.checked_add(1).unwrap_or(1);
-            if self.next_request == 0 {
-                self.next_request = 1;
+            let mut id = self.next_request.max(1);
+            while self.pending.contains_key(&id) {
+                id = id.checked_add(1).unwrap_or(1);
             }
+            self.next_request = id.checked_add(1).unwrap_or(1);
             id
         };
         request.id = id;
@@ -747,10 +767,9 @@ impl Peer {
             .front()
             .is_some_and(|(tick, _)| *tick <= pending.roundtrip_tick)
         {
-            let (_, cancelled) = self
-                .cancelled_requests
-                .pop_front()
-                .expect("front checked above");
+            let Some((_, cancelled)) = self.cancelled_requests.pop_front() else {
+                break;
+            };
             self.free_requests.push(cancelled);
         }
     }
@@ -997,10 +1016,9 @@ impl Peer {
                     // intentionally `>` rather than `>=`, so `end` itself can
                     // be probed for some random offsets even though ByteSeeker
                     // otherwise describes an end-exclusive span.
-                    let mut candidate = offset.saturating_add(step);
-                    if candidate > end {
-                        candidate = candidate.saturating_sub(len);
-                    }
+                    let relative = ((offset - seek.start) as u128 + step as u128)
+                        % len as u128;
+                    let candidate = seek.start + relative as u64;
                     if !self.remote_has_block(candidate) {
                         continue;
                     }
@@ -1010,7 +1028,10 @@ impl Peer {
                     if block_inflight.is_some_and(|inflight| inflight.contains(&candidate)) {
                         continue;
                     }
-                    if self.remote_length < candidate.saturating_add(1) {
+                    let Some(candidate_end) = candidate.checked_add(1) else {
+                        continue;
+                    };
+                    if self.remote_length < candidate_end {
                         continue;
                     }
                     let hash_index = candidate.checked_mul(2).ok_or_else(|| {
@@ -1062,7 +1083,7 @@ impl Peer {
                     .into_iter()
                     .map(WireMessage::Unwant)
                     .collect::<Vec<_>>();
-                if seek.start.saturating_add(end - seek.start) <= self.remote_contiguous_length() {
+                if end <= self.remote_contiguous_length() {
                     return Ok(frames);
                 }
                 if let Some(want) = self
@@ -1167,7 +1188,7 @@ impl Peer {
         let upgrade = if index >= remote_length {
             Some(RequestUpgrade {
                 start: remote_length,
-                length: core.length().saturating_sub(remote_length),
+                length: core.length().checked_sub(remote_length).unwrap_or(0),
             })
         } else {
             None
@@ -1209,8 +1230,11 @@ impl Peer {
 
     /// Cancel a live locally-issued request.
     pub fn cancel(&mut self, request: u64) -> Option<WireMessage> {
+        if self.roundtrip_tick == u64::MAX {
+            return None;
+        }
         self.pending.remove(&request)?;
-        self.roundtrip_tick = self.roundtrip_tick.saturating_add(1);
+        self.roundtrip_tick += 1;
         self.cancelled_requests
             .push_back((self.roundtrip_tick, request));
         Some(WireMessage::Cancel(WireCancel { request }))
@@ -1300,10 +1324,8 @@ impl Peer {
         let offset = want.start + self.rng.gen_range(0..len);
         let mut selected = None;
         for step in 0..len {
-            let mut index = offset.saturating_add(step);
-            if index >= end {
-                index = index.saturating_sub(len);
-            }
+            let relative = ((offset - want.start) as u128 + step as u128) % len as u128;
+            let index = want.start + relative as u64;
             if self.remote_has_block(index) {
                 selected = Some(index);
                 break;
@@ -1469,7 +1491,10 @@ impl Peer {
                         err @ (HypercoreError::BadArgument { .. }
                         | HypercoreError::InvalidOperation { .. }),
                     ) => {
-                        self.invalid_requests = self.invalid_requests.saturating_add(1);
+                        self.invalid_requests = self
+                            .invalid_requests
+                            .checked_add(1)
+                            .unwrap_or(MAX_INVALID_REQUESTS);
                         if self.invalid_requests >= MAX_INVALID_REQUESTS {
                             return Err(err);
                         }
@@ -1700,12 +1725,19 @@ impl Peer {
 
                     let mut applied = false;
                     if accepted && self.reorg.as_ref().is_some_and(ReorgBatch::finished) {
-                        let batch = self.reorg.take().expect("checked above");
+                        let Some(batch) = self.reorg.take() else {
+                            return Err(HypercoreError::InvalidOperation {
+                                context: "reorg state disappeared before apply".into(),
+                            });
+                        };
                         let new_length = batch.changeset.ancestors;
                         let truncated = batch
                             .changeset
                             .original_tree_length
-                            .saturating_sub(new_length);
+                            .checked_sub(new_length)
+                            .ok_or_else(|| HypercoreError::InvalidOperation {
+                                context: "reorg ancestor exceeds original tree length".into(),
+                            })?;
                         applied = core.apply_reorg(batch).await?;
                         if applied {
                             step.reorg_truncate = Some((new_length, truncated));
@@ -1943,7 +1975,14 @@ fn local_availability(
 ) -> Result<Vec<WireMessage>, HypercoreError> {
     let contig = core.contiguous_length().min(core.length());
 
-    if want.start.saturating_add(want.length) < contig
+    let want_end = want
+        .start
+        .checked_add(want.length)
+        .ok_or_else(|| HypercoreError::BadArgument {
+            context: "Want range overflow".into(),
+        })?;
+
+    if want_end < contig
         || core.length() == contig
         || (want.any && want.start < contig)
     {
@@ -1963,7 +2002,7 @@ fn local_availability(
     if want.any {
         return Ok(core
             .next_available(want.start)?
-            .filter(|&bit| bit < want.start.saturating_add(length))
+            .filter(|&bit| want.start.checked_add(length).is_some_and(|end| bit < end))
             .map_or_else(Vec::new, |bit| {
                 vec![WireMessage::Range(WireRange {
                     drop: false,

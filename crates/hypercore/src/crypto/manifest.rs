@@ -83,6 +83,11 @@ impl Manifest {
 
     /// Canonicalize and validate a manifest before hashing or use.
     pub fn validate(&self) -> Result<(), HypercoreError> {
+        if self.version > 2 {
+            return Err(HypercoreError::BadArgument {
+                context: format!("Unsupported manifest version: {}", self.version),
+            });
+        }
         if self.quorum > self.signers.len() as u64 {
             return Err(HypercoreError::BadArgument {
                 context: "Quorum should not be higher than the number of signers".into(),

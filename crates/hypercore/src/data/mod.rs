@@ -1,4 +1,4 @@
-use crate::common::{NodeByteRange, Store, StoreInfo, StoreInfoInstruction};
+use crate::common::{HypercoreError, NodeByteRange, Store, StoreInfo, StoreInfoInstruction};
 use futures::future::Either;
 
 /// Block store
@@ -31,15 +31,19 @@ impl BlockStore {
         &self,
         byte_range: &NodeByteRange,
         info: Option<StoreInfo>,
-    ) -> Either<StoreInfoInstruction, Box<[u8]>> {
+    ) -> Result<Either<StoreInfoInstruction, Box<[u8]>>, HypercoreError> {
         if let Some(info) = info {
-            Either::Right(info.data.unwrap())
+            let data = info.data.ok_or_else(|| HypercoreError::CorruptStorage {
+                store: Store::Data,
+                context: Some("block read returned no data".into()),
+            })?;
+            Ok(Either::Right(data))
         } else {
-            Either::Left(StoreInfoInstruction::new_content(
+            Ok(Either::Left(StoreInfoInstruction::new_content(
                 Store::Data,
                 byte_range.index,
                 byte_range.length,
-            ))
+            )))
         }
     }
 

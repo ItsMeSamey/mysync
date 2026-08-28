@@ -1,16 +1,29 @@
 //! Dedicated storage actor. Non-Send Hypercore/Hyperdrive handles stay on one thread.
 
-use centeral_sdk::protocol::ResourceKind;
+use centeral_sdk::protocol::{FileEntry, ResourceKind};
 use hyperdrive_rs::{Hyperdrive, PutOptions};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use tokio::sync::{mpsc, oneshot};
+use std::sync::Arc;
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
-type Files = Vec<(String, Vec<u8>)>;
+type Files = Vec<FileEntry>;
+type FilePaths = Vec<String>;
+
+const BACKEND_QUEUE_COMMANDS: usize = 64;
+const BACKEND_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+const BACKEND_BLOCK_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct BackendWorker {
-    sender: mpsc::UnboundedSender<Command>,
+    sender: mpsc::Sender<QueuedCommand>,
+    queue_bytes: Arc<Semaphore>,
+}
+
+struct QueuedCommand {
+    command: Command,
+    _byte_permit: OwnedSemaphorePermit,
 }
 
 enum Command {
@@ -37,7 +50,18 @@ enum Command {
     },
     Files {
         path: PathBuf,
+        prefix: String,
+        max_entries: usize,
         reply: oneshot::Sender<Result<Files, String>>,
+    },
+    FilePaths {
+        path: PathBuf,
+        max_entries: usize,
+        reply: oneshot::Sender<Result<FilePaths, String>>,
+    },
+    Close {
+        path: PathBuf,
+        reply: oneshot::Sender<Result<(), String>>,
     },
 }
 
@@ -60,17 +84,30 @@ pub enum FileResult {
 
 impl BackendWorker {
     pub fn start() -> Result<Self, String> {
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (sender, mut receiver) = mpsc::channel(BACKEND_QUEUE_COMMANDS);
+        let queue_bytes = Arc::new(Semaphore::new(BACKEND_QUEUE_BYTES));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("centeral-storage".into())
             .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
+                let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .expect("storage runtime");
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(format!("build storage runtime: {error}")));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
                 runtime.block_on(async move {
                     let mut backends = HashMap::<PathBuf, Backend>::new();
-                    while let Some(command) = receiver.recv().await {
+                    while let Some(queued) = receiver.recv().await {
+                        let QueuedCommand {
+                            command,
+                            _byte_permit,
+                        } = queued;
                         match command {
                             Command::Create { path, kind, reply } => {
                                 let result = ensure_backend(&mut backends, path, kind).await.map(
@@ -114,25 +151,49 @@ impl BackendWorker {
                                 let result = file_operation(&mut backends, path, operation).await;
                                 let _ = reply.send(result);
                             }
-                            Command::Files { path, reply } => {
-                                let result = list_files(&mut backends, path).await;
+                            Command::Files {
+                                path,
+                                prefix,
+                                max_entries,
+                                reply,
+                            } => {
+                                let result = list_files(&mut backends, path, &prefix, max_entries).await;
                                 let _ = reply.send(result);
+                            }
+                            Command::FilePaths {
+                                path,
+                                max_entries,
+                                reply,
+                            } => {
+                                let result = list_file_paths(&mut backends, path, max_entries).await;
+                                let _ = reply.send(result);
+                            }
+                            Command::Close { path, reply } => {
+                                backends.remove(&path);
+                                let _ = reply.send(Ok(()));
                             }
                         }
                     }
                 });
             })
             .map_err(|error| format!("start storage worker: {error}"))?;
-        Ok(Self { sender })
+        ready_rx
+            .recv()
+            .map_err(|_| "storage worker stopped during startup".to_string())??;
+        Ok(Self {
+            sender,
+            queue_bytes,
+        })
     }
 
     pub async fn create(&self, path: PathBuf, kind: ResourceKind) -> Result<String, String> {
-        self.call(|reply| Command::Create { path, kind, reply })
+        self.call(1, |reply| Command::Create { path, kind, reply })
             .await
     }
 
     pub async fn append(&self, path: PathBuf, block: Vec<u8>) -> Result<u64, String> {
-        self.call(|reply| Command::Append { path, block, reply })
+        let weight = block.len();
+        self.call(weight, |reply| Command::Append { path, block, reply })
             .await
     }
 
@@ -142,7 +203,7 @@ impl BackendWorker {
         start: u64,
         limit: u32,
     ) -> Result<Vec<Vec<u8>>, String> {
-        self.call(|reply| Command::Blocks {
+        self.call(1, |reply| Command::Blocks {
             path,
             start,
             limit,
@@ -156,7 +217,11 @@ impl BackendWorker {
         path: PathBuf,
         operation: FileOperation,
     ) -> Result<FileResult, String> {
-        self.call(|reply| Command::File {
+        let weight = match &operation {
+            FileOperation::Put(_, bytes) => bytes.len(),
+            FileOperation::Get(_) | FileOperation::Delete(_) => 1,
+        };
+        self.call(weight, |reply| Command::File {
             path,
             operation,
             reply,
@@ -164,17 +229,61 @@ impl BackendWorker {
         .await
     }
 
-    pub async fn files(&self, path: PathBuf) -> Result<Files, String> {
-        self.call(|reply| Command::Files { path, reply }).await
+    pub async fn files(
+        &self,
+        path: PathBuf,
+        prefix: String,
+        max_entries: usize,
+    ) -> Result<Files, String> {
+        self.call(1, |reply| Command::Files {
+            path,
+            prefix,
+            max_entries,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn file_paths(
+        &self,
+        path: PathBuf,
+        max_entries: usize,
+    ) -> Result<FilePaths, String> {
+        self.call(1, |reply| Command::FilePaths {
+            path,
+            max_entries,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn close(&self, path: PathBuf) -> Result<(), String> {
+        self.call(1, |reply| Command::Close { path, reply }).await
     }
 
     async fn call<T>(
         &self,
+        queued_bytes: usize,
         command: impl FnOnce(oneshot::Sender<Result<T, String>>) -> Command,
     ) -> Result<T, String> {
+        let permits = u32::try_from(queued_bytes.max(1))
+            .map_err(|_| "storage command exceeds queue byte budget".to_string())?;
+        if permits as usize > BACKEND_QUEUE_BYTES {
+            return Err("storage command exceeds queue byte budget".into());
+        }
+        let byte_permit = self
+            .queue_bytes
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .map_err(|_| "storage worker stopped".to_string())?;
         let (reply, receive) = oneshot::channel();
         self.sender
-            .send(command(reply))
+            .send(QueuedCommand {
+                command: command(reply),
+                _byte_permit: byte_permit,
+            })
+            .await
             .map_err(|_| "storage worker stopped".to_string())?;
         receive
             .await
@@ -187,7 +296,16 @@ async fn ensure_backend(
     path: PathBuf,
     kind: ResourceKind,
 ) -> Result<&mut Backend, String> {
-    if !backends.contains_key(&path) {
+    if let Some(existing) = backends.get(&path) {
+        let compatible = matches!(
+            (existing, kind),
+            (Backend::Core(_), ResourceKind::KeyValue | ResourceKind::AppendOnlyLog)
+                | (Backend::Drive(_), ResourceKind::Hyperdrive | ResourceKind::BlobStore)
+        );
+        if !compatible {
+            return Err("resource path is already open with an incompatible storage kind".into());
+        }
+    } else {
         let backend = match kind {
             ResourceKind::Hyperdrive | ResourceKind::BlobStore => Backend::Drive(Box::new(
                 Hyperdrive::create(path.join("drive"))
@@ -217,14 +335,29 @@ async fn read_blocks(
     else {
         return Err("resource is not a core".into());
     };
-    let end = core
-        .len()
-        .min(start.saturating_add(limit.min(10_000) as u64));
-    let mut blocks = Vec::with_capacity(end.saturating_sub(start) as usize);
+    let core_len = core.len();
+    if start >= core_len {
+        return Ok(Vec::new());
+    }
+    let requested_end = start
+        .checked_add(u64::from(limit.min(10_000)))
+        .unwrap_or(core_len);
+    let end = core_len.min(requested_end);
+    let capacity = usize::try_from(end - start)
+        .map_err(|_| "block read range exceeds platform usize".to_string())?;
+    let mut blocks = Vec::with_capacity(capacity.min(256));
+    let mut bytes = 0usize;
     for index in start..end {
-        if let Some(block) = core.get(index).await.map_err(|error| error.to_string())? {
-            blocks.push(block);
+        let block = core
+            .get(index)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("core block {index} is missing below advertised length {core_len}"))?;
+        if !blocks.is_empty() && bytes.saturating_add(block.len()) > BACKEND_BLOCK_RESPONSE_BYTES {
+            break;
         }
+        bytes = bytes.saturating_add(block.len());
+        blocks.push(block);
     }
     Ok(blocks)
 }
@@ -257,9 +390,34 @@ async fn file_operation(
     }
 }
 
+async fn list_file_paths(
+    backends: &mut HashMap<PathBuf, Backend>,
+    path: PathBuf,
+    max_entries: usize,
+) -> Result<FilePaths, String> {
+    let Backend::Drive(drive) = ensure_backend(backends, path, ResourceKind::Hyperdrive).await?
+    else {
+        return Err("resource is not a drive".into());
+    };
+    let entries = match drive
+        .list("/", hyperdrive_rs::ListOptions { recursive: true })
+        .await
+    {
+        Ok(entries) => entries,
+        Err(error) if error.to_string().contains("tree has no root") => Vec::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    if entries.len() > max_entries {
+        return Err(format!("file list exceeds {max_entries} entries"));
+    }
+    Ok(entries.into_iter().map(|entry| entry.key).collect())
+}
+
 async fn list_files(
     backends: &mut HashMap<PathBuf, Backend>,
     path: PathBuf,
+    prefix: &str,
+    max_entries: usize,
 ) -> Result<Files, String> {
     let Backend::Drive(drive) = ensure_backend(backends, path, ResourceKind::Hyperdrive).await?
     else {
@@ -277,12 +435,25 @@ async fn list_files(
     };
     let mut files = Vec::new();
     for entry in entries {
+        if !prefix.is_empty() && !entry.key.starts_with(prefix) {
+            continue;
+        }
+        if files.len() >= max_entries {
+            return Err(format!("file list exceeds {max_entries} entries"));
+        }
         if let Some(bytes) = drive
             .get(&entry.key)
             .await
             .map_err(|error| error.to_string())?
         {
-            files.push((entry.key, bytes));
+            let size = bytes.len() as u64;
+            let mut hash = Sha256::new();
+            hash.update(&bytes);
+            files.push(FileEntry {
+                path: entry.key,
+                size,
+                content_hash: hex::encode(hash.finalize()),
+            });
         }
     }
     Ok(files)

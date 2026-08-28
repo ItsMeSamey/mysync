@@ -304,6 +304,7 @@ pub enum Event {
     ConnectionChanged(AccountRecord),
     DeviceChanged(DeviceRecord),
     GroupChanged(GroupRecord),
+    GroupRemoved { group_id: String },
     ResourceChanged(ResourceRecord),
     Message {
         from: String,
@@ -365,11 +366,6 @@ pub enum Request {
     ListDevices,
     CreateDeviceInvite {
         expires_in_ms: u64,
-    },
-    JoinDeviceInvite {
-        code: String,
-        device_name: String,
-        platform: String,
     },
     RespondToDevicePairing {
         request_id: String,

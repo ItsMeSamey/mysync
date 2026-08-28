@@ -233,7 +233,10 @@ impl Batch {
                 start,
             });
         }
-        Ok(state.as_ref().expect("batch state initialized").bee.clone())
+        state
+            .as_ref()
+            .map(|state| state.bee.clone())
+            .ok_or_else(|| HyperbeeError::CorruptTree("batch state failed to initialize".into()))
     }
 }
 
@@ -256,7 +259,7 @@ impl EntryWatcher {
             if !self.bee.readable().await {
                 return Ok(None);
             }
-            let version = self.bee.version().await;
+            let version = self.bee.version().await?;
             if version != self.version {
                 self.version = version;
                 let next = self.bee.get_entry(&self.key).await?;
@@ -303,7 +306,7 @@ impl Hyperbee {
         seq: u64,
         options: ReadOptions,
     ) -> Result<Option<KeyValueData>, HyperbeeError> {
-        if seq == 0 || seq >= self.version().await {
+        if seq == 0 || seq >= self.version().await? {
             return Ok(None);
         }
         let tree = self.tree.read().await;
@@ -372,7 +375,7 @@ impl Hyperbee {
     pub async fn checkout(&self, version: u64) -> Result<Self, HyperbeeError> {
         let tree = self.tree.read().await;
         let version = version.max(1);
-        if version > tree.blocks.read().await.info().await.length.max(1) {
+        if version > tree.blocks.read().await.info().await?.length.max(1) {
             return Err(HyperbeeError::NoBlockAtSeqError(version - 1));
         }
         Self::from_tree(Tree {
@@ -383,15 +386,16 @@ impl Hyperbee {
     }
 
     pub async fn snapshot(&self) -> Result<Self, HyperbeeError> {
-        self.checkout(self.version().await).await
+        self.checkout(self.version().await?).await
     }
 
     /// Clear locally stored mutation blocks that are not reachable from the current root.
     pub async fn clear_unlinked(&self, options: ClearOptions) -> Result<u64, HyperbeeError> {
         let tree = self.tree.read().await;
-        let version = tree.version().await;
-        let end = options.lt.unwrap_or(version.saturating_sub(1)).min(version);
-        let mut linked = BTreeSet::from([0, version.saturating_sub(1)]);
+        let version = tree.version().await?;
+        let previous = version.checked_sub(1).unwrap_or(0);
+        let end = options.lt.unwrap_or(previous).min(version);
+        let mut linked = BTreeSet::from([0, previous]);
         if let Some(root) = tree.get_root(false).await? {
             let mut stack = vec![root];
             while let Some(node) = stack.pop() {
@@ -408,7 +412,10 @@ impl Hyperbee {
         drop(tree);
         for seq in options.gte..end {
             if !linked.contains(&seq) {
-                core.clear(seq, seq + 1).await?;
+                let end = seq.checked_add(1).ok_or_else(|| {
+                    HyperbeeError::CorruptTree("mutation sequence overflows u64".into())
+                })?;
+                core.clear(seq, end).await?;
             }
         }
         Ok(end)
@@ -459,7 +466,7 @@ impl Hyperbee {
             ));
         }
         let bee = self.clone();
-        let version = self.version().await as i64;
+        let version = self.version().await? as i64;
         let resolve = |value: i64| if value < 0 { version + value } else { value };
         let mut next = options
             .gt
@@ -489,7 +496,7 @@ impl Hyperbee {
                     if cursor >= boundary {
                         if !options.live { break; }
                         tokio::time::sleep(Duration::from_millis(20)).await;
-                        boundary = bee.version().await;
+                        boundary = bee.version().await?;
                         continue;
                     }
                 }
@@ -539,10 +546,10 @@ impl Hyperbee {
     pub fn watch(&self) -> impl Stream<Item = Result<WatchEvent, HyperbeeError>> + use<> {
         let bee = self.clone();
         try_stream! {
-            let mut previous_version = bee.version().await;
+            let mut previous_version = bee.version().await?;
             loop {
                 if !bee.readable().await { break; }
-                let current_version = bee.version().await;
+                let current_version = bee.version().await?;
                 if current_version != previous_version {
                     yield WatchEvent { current: bee.checkout(current_version).await?, previous: bee.checkout(previous_version).await? };
                     previous_version = current_version;
@@ -559,10 +566,10 @@ impl Hyperbee {
     ) -> impl Stream<Item = Result<WatchEvent, HyperbeeError>> + use<> {
         let bee = self.clone();
         try_stream! {
-            let mut previous_version = bee.version().await;
+            let mut previous_version = bee.version().await?;
             loop {
                 if !bee.readable().await { break; }
-                let current_version = bee.version().await;
+                let current_version = bee.version().await?;
                 if current_version != previous_version {
                     let diff = bee.create_diff_stream(previous_version, range.clone()).await?;
                     futures_lite::pin!(diff);
@@ -578,7 +585,7 @@ impl Hyperbee {
         Ok(EntryWatcher {
             bee: self.clone(),
             key: key.to_vec(),
-            version: self.version().await,
+            version: self.version().await?,
             node: self.get_entry(key).await?,
             closed: false,
         })
@@ -718,7 +725,10 @@ async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, Hyp
                 } else if cursor + 1 == pending.len() {
                     pending.pop();
                 } else {
-                    pending[cursor] = pending.pop().expect("non-empty pending index");
+                    let replacement = pending.pop().ok_or_else(|| {
+                        HyperbeeError::CorruptTree("batch compaction lost a pending node".into())
+                    })?;
+                    pending[cursor] = replacement;
                 }
             }
             compacted
@@ -729,17 +739,27 @@ async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, Hyp
         orders.insert(seq, order);
     }
 
-    let mut result = Vec::with_capacity((end - active.start) as usize);
+    let capacity = usize::try_from(end - active.start)
+        .map_err(|_| HyperbeeError::CorruptTree("batch range exceeds platform usize".into()))?;
+    let mut result = Vec::with_capacity(capacity);
     for seq in active.start..end {
         if seq == 0 {
-            result.push(raw.remove(&seq).expect("header block loaded"));
+            result.push(raw.remove(&seq).ok_or_else(|| {
+                HyperbeeError::CorruptTree("batch header block disappeared".into())
+            })?);
             continue;
         }
-        let node = nodes.remove(&seq).expect("node block decoded");
+        let node = nodes.remove(&seq).ok_or_else(|| {
+            HyperbeeError::CorruptTree(format!("batch node {seq} disappeared after decoding"))
+        })?;
         let index = YoloIndex::decode(node.index.as_slice())?;
         let mut levels = Vec::new();
         for old_offset in orders.remove(&seq).unwrap_or_default() {
-            let mut level = index.levels[old_offset].clone();
+            let mut level = index.levels.get(old_offset).cloned().ok_or_else(|| {
+                HyperbeeError::CorruptTree(format!(
+                    "batch node {seq} level {old_offset} is out of bounds"
+                ))
+            })?;
             for child in level.children.chunks_exact_mut(2) {
                 if let Some(new_offset) = offsets.get(&(child[0], child[1])) {
                     child[1] = *new_offset;
@@ -773,7 +793,7 @@ mod tests {
         assert!(bee.get(b"a").await?.is_none());
         assert_eq!(batch.get(b"a").await?.unwrap().value, Some(b"one".to_vec()));
         batch.flush().await?;
-        assert_eq!(bee.version().await, 3);
+        assert_eq!(bee.version().await?, 3);
         assert_eq!(batch.get(b"a").await?.unwrap().value, Some(b"one".to_vec()));
 
         let old = bee.checkout(3).await?;
@@ -805,7 +825,7 @@ mod tests {
     #[tokio::test]
     async fn header_and_identity() -> Result<(), HyperbeeError> {
         let bee = Hyperbee::from_ram().await?;
-        assert_eq!(bee.version().await, 1);
+        assert_eq!(bee.version().await?, 1);
         bee.put(b"key", Some(b"value")).await?;
         assert_eq!(bee.get_header().await?.unwrap().protocol, "hyperbee");
         assert_eq!(bee.get_by_seq(1).await?.unwrap().key, b"key");

@@ -5,11 +5,22 @@ use peeroxide::{JoinOpts, SwarmConfig, SwarmConnection, SwarmHandle, discovery_k
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 const CONNECTION_QUEUE: usize = 256;
 const INCOMING_QUEUE: usize = 1_024;
-type ConnectionRegistry = Arc<Mutex<HashMap<[u8; 32], mpsc::Sender<Vec<u8>>>>>;
+#[derive(Clone)]
+struct ConnectionEntry {
+    generation: u64,
+    sender: mpsc::Sender<OutgoingFrame>,
+}
+
+struct OutgoingFrame {
+    bytes: Vec<u8>,
+    ack: oneshot::Sender<Result<(), String>>,
+}
+
+type ConnectionRegistry = Arc<Mutex<HashMap<[u8; 32], ConnectionEntry>>>;
 
 #[derive(Debug)]
 pub enum NetworkEvent {
@@ -32,7 +43,7 @@ impl fmt::Debug for Swarm {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Swarm")
-            .field("connections", &self.connected_keys().len())
+            .field("connections", &self.connection_count())
             .finish()
     }
 }
@@ -43,6 +54,16 @@ impl Swarm {
             .lock()
             .map(|connections| connections.keys().copied().collect())
             .unwrap_or_default()
+    }
+
+    pub fn is_connected(&self, peer: &[u8; 32]) -> bool {
+        self.connections
+            .lock()
+            .is_ok_and(|connections| connections.contains_key(peer))
+    }
+
+    pub fn connection_count(&self) -> usize {
+        self.connections.lock().map_or(0, |connections| connections.len())
     }
 
     pub fn local_public_key(&self) -> [u8; 32] {
@@ -60,6 +81,14 @@ impl Swarm {
             .map_err(|error| format!("connect account: {error}"))
     }
 
+    /// Stops discovery for an account after an explicit trust disconnect.
+    pub async fn disconnect_account(&self, public_key: [u8; 32]) -> Result<(), String> {
+        self.handle
+            .leave(account_discovery_key(&public_key))
+            .await
+            .map_err(|error| format!("disconnect account discovery: {error}"))
+    }
+
     /// Announces a short-lived device-pairing rendezvous. The code itself is
     /// the capability; the account seed is still transferred only through the
     /// retained encrypted peer stream after the provider validates it.
@@ -71,6 +100,15 @@ impl Swarm {
             .join(pairing_discovery_key(code), options)
             .await
             .map_err(|error| format!("announce pairing code: {error}"))
+    }
+
+    /// Stops advertising a device-pairing rendezvous once its capability is
+    /// consumed or expired.
+    pub async fn unannounce_pairing_code(&self, code: &str) -> Result<(), String> {
+        self.handle
+            .leave(pairing_discovery_key(code))
+            .await
+            .map_err(|error| format!("stop pairing-code announcement: {error}"))
     }
 
     /// Connects with only the human-readable pairing code. This avoids
@@ -101,16 +139,18 @@ impl Swarm {
         public_key: [u8; 32],
         endpoints: &[String],
     ) -> Result<(), String> {
-        let addresses = endpoints
-            .iter()
-            .filter_map(|endpoint| endpoint.parse::<std::net::SocketAddr>().ok())
-            .map(|address| peeroxide::Ipv4Peer {
+        if endpoints.is_empty() {
+            return Err("no invite endpoints were provided".into());
+        }
+        let mut addresses = Vec::with_capacity(endpoints.len());
+        for endpoint in endpoints {
+            let address = endpoint
+                .parse::<std::net::SocketAddr>()
+                .map_err(|error| format!("invalid invite endpoint {endpoint:?}: {error}"))?;
+            addresses.push(peeroxide::Ipv4Peer {
                 host: address.ip().to_string(),
                 port: address.port(),
-            })
-            .collect::<Vec<_>>();
-        if addresses.is_empty() {
-            return Ok(());
+            });
         }
         self.handle
             .join_peer_at(public_key, addresses)
@@ -143,12 +183,16 @@ impl Swarm {
             .lock()
             .map_err(|_| "peer connection registry is unavailable".to_string())?
             .get(&peer)
-            .cloned()
+            .map(|entry| entry.sender.clone())
             .ok_or_else(|| "peer is not connected".to_string())?;
+        let (ack_tx, ack_rx) = oneshot::channel();
         sender
-            .send(bytes)
+            .send(OutgoingFrame { bytes, ack: ack_tx })
             .await
-            .map_err(|_| "peer connection closed".to_string())
+            .map_err(|_| "peer connection closed".to_string())?;
+        ack_rx
+            .await
+            .map_err(|_| "peer connection closed before write completed".to_string())?
     }
 
     /// Closes the retained encrypted stream to a peer immediately.
@@ -192,18 +236,21 @@ pub async fn start_for_account(
     // Device invites carry direct endpoint hints for same-LAN pairing. Make
     // this transport identity resolvable through HyperDHT's explicit-peer
     // path as well as through account and pairing-code rendezvous topics.
-    handle
-        .listen()
-        .await
-        .map_err(|error| format!("listen for explicit peers: {error}"))?;
+    if let Err(error) = handle.listen().await {
+        swarm_task.abort();
+        return Err(format!("listen for explicit peers: {error}"));
+    }
 
     let mut options = JoinOpts::default();
     options.server = true;
     options.client = false;
-    handle
+    if let Err(error) = handle
         .join(account_discovery_key(&account_public_key), options)
         .await
-        .map_err(|error| format!("announce account: {error}"))?;
+    {
+        swarm_task.abort();
+        return Err(format!("announce account: {error}"));
+    }
 
     let connections = Arc::new(Mutex::new(HashMap::new()));
     let connection_registry = connections.clone();
@@ -231,19 +278,44 @@ fn spawn_connection(
 ) {
     let peer = *connection.remote_public_key();
     let (outgoing_tx, mut outgoing_rx) = mpsc::channel(CONNECTION_QUEUE);
+    let generation = rand::random::<u64>();
     if let Ok(mut registry) = connections.lock() {
-        registry.insert(peer, outgoing_tx);
+        registry.insert(
+            peer,
+            ConnectionEntry {
+                generation,
+                sender: outgoing_tx,
+            },
+        );
+    } else {
+        return;
     }
-    let _ = incoming.try_send(NetworkEvent::Connected { peer });
     tokio::spawn(async move {
+        if incoming.send(NetworkEvent::Connected { peer }).await.is_err() {
+            if let Ok(mut registry) = connections.lock()
+                && registry
+                    .get(&peer)
+                    .is_some_and(|entry| entry.generation == generation)
+            {
+                registry.remove(&peer);
+            }
+            return;
+        }
         loop {
             tokio::select! {
                 outgoing = outgoing_rx.recv() => {
-                    let Some(bytes) = outgoing else {
+                    let Some(OutgoingFrame { bytes, ack }) = outgoing else {
                         break;
                     };
-                    if connection.peer.stream.write(&bytes).await.is_err() {
-                        break;
+                    match connection.peer.stream.write(&bytes).await {
+                        Ok(()) => {
+                            let _ = ack.send(Ok(()));
+                        }
+                        Err(error) => {
+                            let message = format!("peer stream write failed: {error}");
+                            let _ = ack.send(Err(message));
+                            break;
+                        }
                     }
                 }
                 result = connection.peer.stream.read() => {
@@ -258,10 +330,19 @@ fn spawn_connection(
                 }
             }
         }
-        if let Ok(mut registry) = connections.lock() {
+        let removed_current = if let Ok(mut registry) = connections.lock()
+            && registry
+                .get(&peer)
+                .is_some_and(|entry| entry.generation == generation)
+        {
             registry.remove(&peer);
+            true
+        } else {
+            false
+        };
+        if removed_current {
+            let _ = incoming.send(NetworkEvent::Disconnected { peer }).await;
         }
-        let _ = incoming.send(NetworkEvent::Disconnected { peer }).await;
     });
 }
 

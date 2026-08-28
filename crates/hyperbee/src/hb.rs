@@ -30,7 +30,7 @@ impl Hyperbee {
     /// The first block is always the header block so:
     /// `version` would be the `seq` of the next block
     /// `version - 1` is most recent block
-    pub async fn version(&self) -> u64 {
+    pub async fn version(&self) -> Result<u64, HyperbeeError> {
         self.tree.read().await.version().await
     }
 

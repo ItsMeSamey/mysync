@@ -999,7 +999,9 @@ impl CompactEncoding for WireBitfield {
         }
         let mut bitfield = Vec::with_capacity(count);
         for chunk in rest[..byte_len].chunks_exact(4) {
-            bitfield.push(u32::from_le_bytes(chunk.try_into().expect("exact chunk")));
+            let mut bytes = [0u8; 4];
+            bytes.copy_from_slice(chunk);
+            bitfield.push(u32::from_le_bytes(bytes));
         }
         Ok((Self { start, bitfield }, &rest[byte_len..]))
     }

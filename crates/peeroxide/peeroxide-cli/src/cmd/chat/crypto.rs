@@ -10,7 +10,7 @@ use curve25519_dalek::edwards::CompressedEdwardsY;
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use peeroxide_dht::crypto::{hash, hash_batch, sign_detached, verify_detached};
 use sha2::{Digest, Sha512};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Blake2bMac256 = Blake2bMac<U32>;
 
@@ -201,7 +201,7 @@ pub fn verify_ownership_proof(
 pub fn current_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("system clock is before UNIX epoch")
+        .unwrap_or(Duration::ZERO)
         .as_secs()
         / 60
 }

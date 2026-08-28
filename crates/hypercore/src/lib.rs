@@ -183,7 +183,8 @@ pub fn parse_manifest(
 /// This is the Rust equivalent of `Hypercore.key(rawManifest)`.
 pub fn hypercore_key_from_encoded(encoded: &[u8]) -> Result<[u8; 32], HypercoreError> {
     if encoded.len() == 32 {
-        let public_key: [u8; 32] = encoded.try_into().expect("length checked");
+        let mut public_key = [0u8; 32];
+        public_key.copy_from_slice(encoded);
         return default_signer_manifest(public_key).key(false);
     }
     let manifest = parse_manifest(encoded, None)?;

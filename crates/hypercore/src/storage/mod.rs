@@ -448,9 +448,9 @@ impl Storage {
         info_instruction: StoreInfoInstruction,
     ) -> Result<StoreInfo, HypercoreError> {
         let mut infos = self.read_infos_to_vec(&[info_instruction]).await?;
-        Ok(infos
-            .pop()
-            .expect("Should have gotten one info with one instruction"))
+        infos.pop().ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "storage returned no result for a read instruction".into(),
+        })
     }
 
     /// Read infos from stores based on given instructions
@@ -582,18 +582,29 @@ impl Storage {
             match info.info_type {
                 StoreInfoType::Content => {
                     if !info.miss {
-                        if let Some(data) = &info.data {
-                            storage
-                                .write(info.index, data)
-                                .await
-                                .map_err(map_random_access_err)?;
-                        }
-                    } else {
+                        let data = info.data.as_ref().ok_or_else(|| {
+                            HypercoreError::InvalidOperation {
+                                context: format!(
+                                    "content write for {} at index {} is missing its data",
+                                    info.store, info.index
+                                ),
+                            }
+                        })?;
                         storage
-                            .del(
-                                info.index,
-                                info.length.expect("When deleting, length must be given"),
-                            )
+                            .write(info.index, data)
+                            .await
+                            .map_err(map_random_access_err)?;
+                    } else {
+                        let length = info.length.ok_or_else(|| {
+                            HypercoreError::InvalidOperation {
+                                context: format!(
+                                    "delete for {} at index {} is missing its length",
+                                    info.store, info.index
+                                ),
+                            }
+                        })?;
+                        storage
+                            .del(info.index, length)
                             .await
                             .map_err(map_random_access_err)?;
                     }
@@ -615,15 +626,17 @@ impl Storage {
             if let Some(journal) = journal.as_ref() {
                 journal
                     .lock()
-                    .expect("storage journal poisoned")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(info.clone());
             }
             #[cfg(feature = "shared-core")]
             if let Some(preimage) = transaction_preimage {
-                self.transaction_undo
-                    .as_mut()
-                    .expect("transaction disappeared while flushing")
-                    .push(preimage);
+                let undo = self.transaction_undo.as_mut().ok_or_else(|| {
+                    HypercoreError::InvalidOperation {
+                        context: "Storage transaction disappeared while flushing".into(),
+                    }
+                })?;
+                undo.push(preimage);
             }
             #[cfg(feature = "shared-core")]
             {
@@ -631,7 +644,11 @@ impl Storage {
                 // batches. A later item in the same batch may fail after earlier
                 // writes reached storage; dependency sessions must still notice
                 // that the parent image changed and rebase before their next write.
-                self.generation = self.generation.wrapping_add(1);
+                self.generation = self.generation.checked_add(1).ok_or_else(|| {
+                    HypercoreError::InvalidOperation {
+                        context: "Storage generation counter exhausted".into(),
+                    }
+                })?;
             }
         }
 
@@ -652,7 +669,7 @@ impl Storage {
     #[cfg(feature = "shared-core")]
     pub(crate) fn replace_journal(&mut self, infos: Vec<StoreInfo>) {
         let journal = self.start_journal();
-        *journal.lock().expect("storage journal poisoned") = infos;
+        *journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = infos;
     }
 
     #[cfg(feature = "shared-core")]
@@ -666,7 +683,7 @@ impl Storage {
     pub(crate) fn journal_snapshot(&self) -> Vec<StoreInfo> {
         self.journal
             .as_ref()
-            .map(|journal| journal.lock().expect("storage journal poisoned").clone())
+            .map(|journal| journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone())
             .unwrap_or_default()
     }
 
@@ -675,7 +692,7 @@ impl Storage {
         let Some(journal) = self.journal.as_ref() else {
             return;
         };
-        let mut journal = journal.lock().expect("storage journal poisoned");
+        let mut journal = journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let count = count.min(journal.len());
         journal.drain(..count);
     }
@@ -854,10 +871,17 @@ impl Storage {
                 let mut written = 0u64;
                 while written < *len {
                     let amount = usize::try_from((*len - written).min(UNDO_CHUNK as u64))
-                        .expect("undo chunk fits usize");
+                        .map_err(|_| HypercoreError::InvalidOperation {
+                            context: "transaction rollback chunk size does not fit usize".into(),
+                        })?;
                     file.read_exact(&mut buffer[..amount])?;
+                    let offset = index.checked_add(written).ok_or_else(|| {
+                        HypercoreError::InvalidOperation {
+                            context: "transaction rollback write offset overflow".into(),
+                        }
+                    })?;
                     storage
-                        .write(index + written, &buffer[..amount])
+                        .write(offset, &buffer[..amount])
                         .await
                         .map_err(map_random_access_err)?;
                     written += amount as u64;
@@ -877,9 +901,16 @@ impl Storage {
         match info.info_type {
             StoreInfoType::Content if !info.miss => {
                 let write_len = info.data.as_deref().map_or(0, |data| data.len() as u64);
-                let end = info.index.saturating_add(write_len).min(old_len);
+                let end = info
+                    .index
+                    .checked_add(write_len)
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "transaction undo write range overflow".into(),
+                    })?
+                    .min(old_len);
+                let amount = end.checked_sub(info.index).unwrap_or(0);
                 let old = self
-                    .capture_undo_data(&info.store, info.index, end.saturating_sub(info.index))
+                    .capture_undo_data(&info.store, info.index, amount)
                     .await?;
                 Ok(StorageUndoOp::Write {
                     store: info.store.clone(),
@@ -890,9 +921,16 @@ impl Storage {
             }
             StoreInfoType::Content => {
                 let delete_len = info.length.unwrap_or(0);
-                let end = info.index.saturating_add(delete_len).min(old_len);
+                let end = info
+                    .index
+                    .checked_add(delete_len)
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "transaction undo delete range overflow".into(),
+                    })?
+                    .min(old_len);
+                let amount = end.checked_sub(info.index).unwrap_or(0);
                 let old = self
-                    .capture_undo_data(&info.store, info.index, end.saturating_sub(info.index))
+                    .capture_undo_data(&info.store, info.index, amount)
                     .await?;
                 Ok(StorageUndoOp::Delete {
                     store: info.store.clone(),
@@ -903,8 +941,9 @@ impl Storage {
             }
             StoreInfoType::Size => {
                 let new_len = info.index;
+                let amount = old_len.checked_sub(new_len).unwrap_or(0);
                 let tail = self
-                    .capture_undo_data(&info.store, new_len, old_len.saturating_sub(new_len))
+                    .capture_undo_data(&info.store, new_len, amount)
                     .await?;
                 Ok(StorageUndoOp::Truncate {
                     store: info.store.clone(),
@@ -1100,9 +1139,11 @@ impl Storage {
             .read(0, 32)
             .await
             .map_err(map_random_access_err)?;
-        Ok(Some(
-            bytes[..].try_into().expect("validated group key length"),
-        ))
+        let key = bytes.as_slice().try_into().map_err(|_| HypercoreError::CorruptStorage {
+            store: Store::Group,
+            context: Some("Group key length changed during read".into()),
+        })?;
+        Ok(Some(key))
     }
 
     pub(crate) async fn write_group(&mut self, group: [u8; 32]) -> Result<(), HypercoreError> {
@@ -1299,11 +1340,7 @@ impl Storage {
     /// Destroy every persisted store while keeping the configured root directory usable.
     pub async fn purge(&mut self) -> Result<(), HypercoreError> {
         #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
-        if self.corestore.is_some() {
-            let mut runtime = self
-                .corestore
-                .take()
-                .expect("corestore runtime disappeared");
+        if let Some(mut runtime) = self.corestore.take() {
             let result = runtime.purge();
             if result.is_ok() {
                 self.replace_handles_with_memory();

@@ -11,7 +11,6 @@ class CenteralProvider : ContentProvider() {
     override fun onCreate(): Boolean {
         val app = context?.applicationContext ?: return false
         RustBridge.initialize(app)
-        RustBridge.nativeBootstrap(app.filesDir.absolutePath)
         runCatching { CenteralBackgroundService.start(app) }
         return true
     }
@@ -27,6 +26,12 @@ class CenteralProvider : ContentProvider() {
         if (caller != appId) {
             throw SecurityException("app_id must match the calling Android package")
         }
+        val app = context?.applicationContext
+            ?: throw IllegalStateException("Centeral provider has no application context")
+        // ContentProvider calls run on Binder threads. Bootstrap here if the
+        // foreground service has not finished yet, rather than doing network
+        // startup on the process main thread in onCreate().
+        RustBridge.nativeBootstrap(app.filesDir.absolutePath)
         return Bundle().apply {
             putString(KEY_RESPONSE, RustBridge.nativeRequest(appId, request))
         }

@@ -38,11 +38,11 @@ impl Tree {
     /// The first block is always the header block so:
     /// `version` would be the `seq` of the next block
     /// `version - 1` is most recent block
-    pub async fn version(&self) -> u64 {
-        match self.checkout {
+    pub async fn version(&self) -> Result<u64, HyperbeeError> {
+        Ok(match self.checkout {
             Some(version) => version.max(1),
-            None => self.blocks.read().await.info().await.length.max(1),
-        }
+            None => self.blocks.read().await.info().await?.length.max(1),
+        })
     }
     /// Gets the root of the tree.
     /// When `ensure_header == true` write the hyperbee header onto the hypercore if it does not exist.
@@ -51,7 +51,7 @@ impl Tree {
         ensure_header: bool,
     ) -> Result<Option<Shared<Node>>, HyperbeeError> {
         let blocks = self.blocks.read().await;
-        let core_length = blocks.info().await.length;
+        let core_length = blocks.info().await?.length;
         let version = self.checkout.unwrap_or(core_length).max(1);
         if version <= 1 {
             if core_length == 0 && ensure_header && self.checkout.is_none() {
@@ -91,9 +91,11 @@ impl Tree {
         };
         let (matched, path) = nearest_node(node, key).await?;
         if matched.is_some() {
-            let (node, key_index) = path
-                .last()
-                .expect("Since `matched` was true, there must be at least one node in `path`");
+            let (node, key_index) = path.last().ok_or_else(|| {
+                HyperbeeError::CorruptTree(
+                    "matched key was returned without a traversal node".to_string(),
+                )
+            })?;
             let kv = node.read().await.get_key_value(*key_index).await?;
             return Ok(Some((kv.seq, kv.value)));
         }
@@ -120,7 +122,7 @@ impl Tree {
         if self.checkout.is_some() {
             return Err(HyperbeeError::ReadOnly);
         }
-        if self.blocks.read().await.info().await.length != 0 {
+        if self.blocks.read().await.info().await?.length != 0 {
             return Err(HyperbeeError::HeaderAlreadyExists);
         }
         let header = Header {

@@ -7,8 +7,7 @@ type Blake2bMac256 = Blake2bMac<U32>;
 
 /// Hypercore discovery-key derivation used by JavaScript `hypercore-crypto`.
 pub fn discovery_key(public_key: &[u8; 32]) -> [u8; 32] {
-    let mut mac = <Blake2bMac256 as KeyInit>::new_from_slice(public_key)
-        .expect("32-byte Hypercore keys are valid BLAKE2b keys");
+    let mut mac = <Blake2bMac256 as KeyInit>::new(&(*public_key).into());
     mac.update(b"hypercore");
     mac.finalize().into_bytes().into()
 }

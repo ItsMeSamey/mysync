@@ -4,8 +4,6 @@ pub(crate) const FIXED_BITFIELD_BITS_LENGTH: usize = FIXED_BITFIELD_BYTES_LENGTH
 // u32 has 4 bytes and a byte has 8 bits
 const FIXED_BITFIELD_BITS_PER_ELEM: u32 = 4 * 8;
 
-use std::convert::TryInto;
-
 /// Fixed size bitfield
 /// see:
 /// https://github.com/holepunchto/bits-to-bytes/blob/main/index.js
@@ -68,20 +66,22 @@ impl FixedBitfield {
     }
 
     pub(crate) fn get(&self, index: u32) -> bool {
+        if index >= FIXED_BITFIELD_BITS_LENGTH as u32 {
+            return false;
+        }
         let n = FIXED_BITFIELD_BITS_PER_ELEM;
         let offset = index & (n - 1);
-        let i: usize = ((index - offset) / n)
-            .try_into()
-            .expect("Could not fit 64 bit integer to usize on this architecture");
+        let i = ((index - offset) / n) as usize;
         self.bitfield[i] & (1 << offset) != 0
     }
 
     pub(crate) fn set(&mut self, index: u32, value: bool) -> bool {
+        if index >= FIXED_BITFIELD_BITS_LENGTH as u32 {
+            return false;
+        }
         let n = FIXED_BITFIELD_BITS_PER_ELEM;
         let offset = index & (n - 1);
-        let i: usize = ((index - offset) / n)
-            .try_into()
-            .expect("Could not fit 64 bit integer to usize on this architecture");
+        let i = ((index - offset) / n) as usize;
         let mask = 1 << offset;
 
         if value {
@@ -96,20 +96,23 @@ impl FixedBitfield {
     }
 
     pub(crate) fn set_range(&mut self, start: u32, length: u32, value: bool) -> bool {
-        let end: u32 = start + length;
+        let Some(end) = start.checked_add(length) else {
+            return false;
+        };
+        if start > FIXED_BITFIELD_BITS_LENGTH as u32 || end > FIXED_BITFIELD_BITS_LENGTH as u32 {
+            return false;
+        }
         let n = FIXED_BITFIELD_BITS_PER_ELEM;
 
-        let mut remaining: i64 = end as i64 - start as i64;
+        let mut remaining = i64::from(end) - i64::from(start);
         let mut offset = start & (n - 1);
-        let mut i: usize = ((start - offset) / n).try_into().unwrap();
+        let mut i = ((start - offset) / n) as usize;
 
         let mut changed = false;
 
         while remaining > 0 {
             let base: u32 = 2;
-            let power: u32 = std::cmp::min(remaining, (n - offset).into())
-                .try_into()
-                .unwrap();
+            let power = std::cmp::min(remaining, i64::from(n - offset)) as u32;
             let mask_seed = if power == 32 {
                 // Go directly to this maximum value as the below
                 // calculation overflows as 1 is subtracted after
@@ -212,7 +215,8 @@ impl FixedBitfield {
             return 0;
         }
         let end = start
-            .saturating_add(length)
+            .checked_add(length)
+            .unwrap_or(u32::MAX)
             .min(FIXED_BITFIELD_BITS_LENGTH as u32);
         let mut word = (start / 32) as usize;
         let last_word = ((end - 1) / 32) as usize;

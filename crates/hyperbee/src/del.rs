@@ -41,25 +41,30 @@ impl Side {
 
         let left_child = node.read().await.get_child(left_child_index).await?;
         let (_, left_path) = nearest_node(left_child, &InfiniteKeys::Positive).await?;
-        let num_left_keys = left_path.last().unwrap().0.read().await.keys.len();
+        let left_leaf = left_path.last().ok_or_else(|| {
+            HyperbeeError::CorruptTree("left replacement path is empty".to_string())
+        })?.0.clone();
+        let num_left_keys = left_leaf.read().await.keys.len();
 
         let right_child = node.read().await.get_child(right_child_index).await?;
         let (_, right_path) = nearest_node(right_child, &InfiniteKeys::Negative).await?;
-        let num_right_keys = right_path.last().unwrap().0.read().await.keys.len();
+        let right_leaf = right_path.last().ok_or_else(|| {
+            HyperbeeError::CorruptTree("right replacement path is empty".to_string())
+        })?.0.clone();
+        let num_right_keys = right_leaf.read().await.keys.len();
 
         let (child_index, replacement_key, mut path_to_bottom) = if num_left_keys < num_right_keys {
-            let donor = right_path.last().unwrap().0.write().await.keys.remove(0);
+            if num_right_keys == 0 {
+                return Err(HyperbeeError::CorruptTree(
+                    "right replacement leaf contains no keys".to_string(),
+                ));
+            }
+            let donor = right_leaf.write().await.keys.remove(0);
             (right_child_index, donor, right_path)
         } else {
-            let donor = left_path
-                .last()
-                .unwrap()
-                .0
-                .write()
-                .await
-                .keys
-                .pop()
-                .unwrap();
+            let donor = left_leaf.write().await.keys.pop().ok_or_else(|| {
+                HyperbeeError::CorruptTree("left replacement leaf contains no keys".to_string())
+            })?;
             (left_child_index, donor, left_path)
         };
         node.write().await.keys.insert(key_index, replacement_key);
@@ -93,26 +98,44 @@ impl Side {
         }
     }
 
-    async fn get_donor_key(&self, donor: SharedNode) -> KeyValue {
+    async fn get_donor_key(&self, donor: SharedNode) -> Result<KeyValue, HyperbeeError> {
+        let mut donor = donor.write().await;
         match self {
-            Right => donor.write().await.keys.remove(0),
-            Left => donor
-                .write()
-                .await
-                .keys
-                .pop()
-                .expect("keys should not be empty"),
+            Right => {
+                if donor.keys.is_empty() {
+                    return Err(HyperbeeError::CorruptTree(
+                        "right rotation donor contains no keys".to_string(),
+                    ));
+                }
+                Ok(donor.keys.remove(0))
+            }
+            Left => donor.keys.pop().ok_or_else(|| {
+                HyperbeeError::CorruptTree("left rotation donor contains no keys".to_string())
+            }),
         }
     }
 
-    async fn get_donor_child(&self, donor: SharedNode) -> Option<Child> {
+    async fn get_donor_child(&self, donor: SharedNode) -> Result<Option<Child>, HyperbeeError> {
         if donor.read().await.is_leaf().await {
-            return None;
+            return Ok(None);
         }
-        Some(match self {
-            Right => wchildren!(donor).remove(0),
-            Left => wchildren!(donor).pop().expect("node is not a leaf"),
-        })
+        let child = match self {
+            Right => {
+                let mut children = wchildren!(donor);
+                if children.is_empty() {
+                    return Err(HyperbeeError::CorruptTree(
+                        "right rotation donor is internal but has no children".to_string(),
+                    ));
+                }
+                children.remove(0)
+            }
+            Left => wchildren!(donor).pop().ok_or_else(|| {
+                HyperbeeError::CorruptTree(
+                    "left rotation donor is internal but has no children".to_string(),
+                )
+            })?,
+        };
+        Ok(Some(child))
     }
 
     async fn swap_donor_key_in_father(
@@ -120,16 +143,16 @@ impl Side {
         father: SharedNode,
         deficient_index: usize,
         key: KeyValue,
-    ) -> KeyValue {
+    ) -> Result<KeyValue, HyperbeeError> {
         let key_index = self.get_key_index(deficient_index);
-        father
-            .write()
-            .await
-            .keys
-            .splice(key_index..=key_index, vec![key])
-            .collect::<Vec<KeyValue>>()
-            .pop()
-            .expect("one val removed in splice")
+        let mut father = father.write().await;
+        if key_index >= father.keys.len() {
+            return Err(HyperbeeError::CorruptTree(format!(
+                "rotation separator index {key_index} exceeds {} keys",
+                father.keys.len()
+            )));
+        }
+        Ok(std::mem::replace(&mut father.keys[key_index], key))
     }
 
     async fn insert_donations_into_deficient_child(
@@ -183,13 +206,13 @@ impl Side {
         changes: &mut Changes,
     ) -> Result<SharedNode, HyperbeeError> {
         // pull donated parts out of donor
-        let donated_key = self.get_donor_key(donor.clone()).await;
-        let donated_child = self.get_donor_child(donor.clone()).await;
+        let donated_key = self.get_donor_key(donor.clone()).await?;
+        let donated_child = self.get_donor_child(donor.clone()).await?;
 
         // swap donated_key in father to get key for deficient_child
         let donated_key_from_father = self
             .swap_donor_key_in_father(father.clone(), deficient_index, donated_key)
-            .await;
+            .await?;
 
         self.insert_donations_into_deficient_child(
             deficient_child.clone(),
@@ -198,8 +221,22 @@ impl Side {
         )
         .await;
 
-        wchildren!(father)[donor_index] = changes.add_node(donor);
-        wchildren!(father)[deficient_index] = changes.add_node(deficient_child);
+        {
+            let mut children = wchildren!(father);
+            let child_count = children.len();
+            let donor_slot = children.get_mut(donor_index).ok_or_else(|| {
+                HyperbeeError::CorruptTree(format!(
+                    "rotation donor index {donor_index} is out of bounds for {child_count} children"
+                ))
+            })?;
+            *donor_slot = changes.add_node(donor);
+            let deficient_slot = children.get_mut(deficient_index).ok_or_else(|| {
+                HyperbeeError::CorruptTree(format!(
+                    "rotation deficient index {deficient_index} is out of bounds for {child_count} children"
+                ))
+            })?;
+            *deficient_slot = changes.add_node(deficient_child);
+        }
 
         Ok(father)
     }
@@ -253,7 +290,16 @@ impl Side {
         };
 
         let key_index = self.get_key_index(deficient_index);
-        let donated_key_from_father = father.write().await.keys.remove(key_index);
+        let donated_key_from_father = {
+            let mut father = father.write().await;
+            if key_index >= father.keys.len() {
+                return Err(HyperbeeError::CorruptTree(format!(
+                    "merge separator index {key_index} exceeds {} keys",
+                    father.keys.len()
+                )));
+            }
+            father.keys.remove(key_index)
+        };
 
         // remove RHS child from father
         let right_child_index = match self {
@@ -280,7 +326,19 @@ impl Side {
         info!("add merged nodes father changes: {left:#?}");
         let left_ref = changes.add_node(left.clone());
 
-        wchildren!(father).splice((right_child_index - 1)..(right_child_index), vec![left_ref]);
+        let left_child_index = right_child_index.checked_sub(1).ok_or_else(|| {
+            HyperbeeError::CorruptTree("merge computed a child index below zero".to_string())
+        })?;
+        {
+            let children = wchildren!(father);
+            if right_child_index > children.len() {
+                return Err(HyperbeeError::CorruptTree(format!(
+                    "merge child range {left_child_index}..{right_child_index} exceeds {} children",
+                    children.len()
+                )));
+            }
+            children.splice(left_child_index..right_child_index, vec![left_ref]);
+        }
         Ok(Some(father))
     }
 }
@@ -352,7 +410,9 @@ async fn repair_one(
         info!("merged from right");
         return Ok(res);
     }
-    panic!("this should never happen");
+    Err(HyperbeeError::CorruptTree(
+        "deficient B-tree node could not be repaired".to_string(),
+    ))
 }
 /// must be given a path who's last element has a deficient child...
 #[tracing::instrument(skip(path, changes))]
@@ -361,8 +421,9 @@ async fn repair(
     order: usize,
     changes: &mut Changes,
 ) -> Result<Child, HyperbeeError> {
-    let (mut father, mut deficient_index) =
-        path.pop().expect("path.len() > 0 should be checked before");
+    let (mut father, mut deficient_index) = path.pop().ok_or_else(|| {
+        HyperbeeError::CorruptTree("repair requested with an empty path".to_string())
+    })?;
     let mut deficient_child = father.read().await.get_child(deficient_index).await?;
 
     let father_ref = loop {
@@ -380,14 +441,18 @@ async fn repair(
         {
             // get the ref of the new root, which is the ref to child 0 in the father
             info!("\nrepair removed all keys from root. Replacing root with it's child");
-            break father_with_repaired_child
+            let children = father_with_repaired_child
                 .read()
                 .await
                 .children
                 .children
                 .read()
-                .await[0]
-                .clone();
+                .await;
+            break children.first().cloned().ok_or_else(|| {
+                HyperbeeError::CorruptTree(
+                    "empty root claimed to contain one child".to_string(),
+                )
+            })?;
         }
 
         // if no more nodes, or father does not need repair, we are done
@@ -398,7 +463,9 @@ async fn repair(
 
         // continue repairs
         deficient_child = father_with_repaired_child;
-        (father, deficient_index) = path.pop().expect("path.is_empty() checked above");
+        (father, deficient_index) = path.pop().ok_or_else(|| {
+            HyperbeeError::CorruptTree("repair path unexpectedly became empty".to_string())
+        })?;
     };
 
     Ok(father_ref)
@@ -430,8 +497,11 @@ impl Tree {
 
         // run user provided `cas` function
         {
-            let len = path.len();
-            let (node, index) = &path[len - 1];
+            let (node, index) = path.last().ok_or_else(|| {
+                HyperbeeError::CorruptTree(
+                    "matched key was returned without a traversal path".to_string(),
+                )
+            })?;
             let kv = node.read().await.get_key_value(*index).await?;
             if !compare_and_swap(&kv) {
                 return Ok(Some((false, seq)));
@@ -439,11 +509,13 @@ impl Tree {
         }
         // NB: js hyperbee stores the "key" the deleted "key" in the created BlockEntry. So we are
         // doing that too
-        let mut changes: Changes = Changes::new(self.version().await, key, None);
+        let mut changes: Changes = Changes::new(self.version().await?, key, None);
 
-        let (cur_node, cur_index) = path
-            .pop()
-            .expect("nearest_node always returns at least one node");
+        let (cur_node, cur_index) = path.pop().ok_or_else(|| {
+            HyperbeeError::CorruptTree(
+                "matched key was returned without a containing node".to_string(),
+            )
+        })?;
 
         // remove the key from the node
         cur_node.write().await.keys.remove(cur_index);
@@ -458,7 +530,9 @@ impl Tree {
                 .await?;
         };
 
-        let (bottom_node, _) = path.pop().expect("if/else above ensures path is not empty");
+        let (bottom_node, _) = path.pop().ok_or_else(|| {
+            HyperbeeError::CorruptTree("delete produced an empty traversal path".to_string())
+        })?;
         // if node is not root and is deficient do repair. This repairs all deficient nodes in the
         // path
         let child_ref =
@@ -473,7 +547,7 @@ impl Tree {
         // if not root propagate changes
         if !path.is_empty() {
             info!("propagating changes");
-            propagate_changes_up_tree(&mut changes, path, child_ref).await;
+            propagate_changes_up_tree(&mut changes, path, child_ref).await?;
         };
 
         self.blocks.read().await.add_changes(changes).await?;
@@ -487,7 +561,9 @@ impl Tree {
         if deleted {
             return Ok(Some(seq));
         }
-        panic!("cas_always_true implies `deleted` always true");
+        Err(HyperbeeError::CorruptTree(
+            "unconditional delete unexpectedly failed its compare-and-swap".to_string(),
+        ))
     }
 }
 

@@ -87,7 +87,7 @@ impl AccountStore {
     }
 
     pub fn load(&self) -> Result<Identity> {
-        let mut file = std::fs::File::open(&self.path).map_err(|error| match error.kind() {
+        let file = std::fs::File::open(&self.path).map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => Error::AccountMissing(self.path.clone()),
             _ => Error::Io(error),
         })?;

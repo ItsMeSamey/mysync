@@ -137,7 +137,7 @@ pub fn ensure_device_identity(base: &Path) -> Result<(), String> {
 
 pub fn load_device_identity(base: &Path) -> Result<KeyPair, String> {
     let path = device_seed_path(base);
-    let mut file = std::fs::File::open(&path)
+    let file = std::fs::File::open(&path)
         .map_err(|error| format!("failed to read device identity {}: {error}", path.display()))?;
     if file
         .metadata()

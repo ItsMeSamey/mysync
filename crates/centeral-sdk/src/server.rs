@@ -176,7 +176,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn read_endpoint_sync(path: &Path) -> Option<Endpoint> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_ENDPOINT_FILE_BYTES {
         return None;
     }
@@ -190,7 +190,7 @@ fn read_endpoint_sync(path: &Path) -> Option<Endpoint> {
 
 async fn endpoint_is_live(path: &Path) -> bool {
     let probe = async {
-        let mut file = tokio::fs::File::open(path).await.ok()?;
+        let file = tokio::fs::File::open(path).await.ok()?;
         if file.metadata().await.ok()?.len() > MAX_ENDPOINT_FILE_BYTES {
             return None;
         }

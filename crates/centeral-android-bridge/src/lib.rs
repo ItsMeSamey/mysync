@@ -128,7 +128,7 @@ impl MobileRuntime {
 }
 
 fn read_secret_seed(path: &Path, label: &str) -> Result<[u8; 32], String> {
-    let mut file = std::fs::File::open(path)
+    let file = std::fs::File::open(path)
         .map_err(|error| format!("failed to read {label}: {error}"))?;
     if file
         .metadata()

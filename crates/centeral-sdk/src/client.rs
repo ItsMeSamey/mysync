@@ -27,7 +27,7 @@ pub struct Client {
 }
 
 async fn read_endpoint(path: &Path) -> Result<Endpoint> {
-    let mut file = tokio::fs::File::open(path).await.map_err(|error| match error.kind() {
+    let file = tokio::fs::File::open(path).await.map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => Error::NotRunning,
         _ => Error::Io(error),
     })?;

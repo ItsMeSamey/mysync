@@ -5614,18 +5614,20 @@ impl CenteralService {
             Err(error) => return Err(format!("delete resource storage {}: {error}", path.display())),
         }
 
-        self.core_mutation_indexes
-            .lock()
-            .await
-            .remove(&storage_id(key));
+        let storage = storage_id(key);
+        self.core_mutation_indexes.lock().await.remove(&storage);
         let mut state = self.state.lock().await;
         if !state.pending_resource_deletions.contains(key) {
             return Ok(());
         }
         let previous_pending = state.pending_resource_deletions.clone();
+        let previous_mutation_sequence = state.resource_mutation_sequences.remove(&storage);
         state.pending_resource_deletions.retain(|pending| pending != key);
         if let Err(error) = self.persist(&state) {
             state.pending_resource_deletions = previous_pending;
+            if let Some(sequence) = previous_mutation_sequence {
+                state.resource_mutation_sequences.insert(storage, sequence);
+            }
             return Err(error);
         }
         Ok(())

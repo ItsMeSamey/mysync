@@ -232,18 +232,16 @@ async fn write_endpoint(path: &Path, endpoint: &Endpoint) -> Result<()> {
         "json.tmp-{}-{nonce:016x}",
         std::process::id()
     ));
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true).mode(0o600);
-        use tokio::io::AsyncWriteExt;
-        let mut file = options.open(&temporary).await?;
-        file.write_all(&bytes).await?;
-        file.flush().await?;
-        file.sync_all().await?;
-    }
-    #[cfg(not(unix))]
-    tokio::fs::write(&temporary, bytes).await?;
+    options.mode(0o600);
+    use tokio::io::AsyncWriteExt;
+    let mut file = options.open(&temporary).await?;
+    file.write_all(&bytes).await?;
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
     if let Err(error) = tokio::fs::rename(&temporary, path).await {
         #[cfg(windows)]
         {

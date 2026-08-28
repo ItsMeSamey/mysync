@@ -719,34 +719,44 @@ fn rpassword_read() -> String {
         .to_string()
 }
 
-/// Read input bytes for the put operation. Uses mmap when reading from a
-/// regular file (low RAM footprint); falls back to in-memory buffering for
-/// stdin (where mmap is not applicable).
-fn read_input(path: &str) -> Result<Vec<u8>, String> {
+enum InputData {
+    Buffered(Vec<u8>),
+    Mapped(memmap2::Mmap),
+}
+
+impl std::ops::Deref for InputData {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Buffered(bytes) => bytes,
+            Self::Mapped(bytes) => bytes,
+        }
+    }
+}
+
+/// Read input bytes for the put operation. Regular files stay memory-mapped;
+/// stdin falls back to in-memory buffering.
+fn read_input(path: &str) -> Result<InputData, String> {
     if path == "-" {
         use std::io::Read;
         let mut buf = Vec::new();
         std::io::stdin()
             .read_to_end(&mut buf)
             .map_err(|e| format!("failed to read stdin: {e}"))?;
-        Ok(buf)
+        Ok(InputData::Buffered(buf))
     } else {
-        // Open + mmap. We materialize into Vec<u8> here so build_tree's
-        // chunk iterator can hold simple slices. The mmap is dropped at
-        // function end. For the strict zero-RAM path, build_tree should
-        // accept a borrowed slice (which is what `Vec` provides via deref);
-        // future iteration could pass the Mmap's Deref directly through.
         let file = std::fs::File::open(path).map_err(|e| format!("failed to open {path}: {e}"))?;
         let metadata = file
             .metadata()
             .map_err(|e| format!("failed to stat {path}: {e}"))?;
         if metadata.len() == 0 {
-            return Ok(Vec::new());
+            return Ok(InputData::Buffered(Vec::new()));
         }
         let mmap = unsafe {
             memmap2::Mmap::map(&file).map_err(|e| format!("mmap failed for {path}: {e}"))?
         };
-        Ok(mmap.to_vec())
+        Ok(InputData::Mapped(mmap))
     }
 }
 

@@ -1768,7 +1768,7 @@ impl Replicator {
             .cloned()
             .collect::<Vec<_>>();
         peer_ids.shuffle(&mut self.rng);
-        for candidate_id in peer_ids.iter().copied() {
+        'candidate: for candidate_id in peer_ids.iter().copied() {
             let Some(candidate) = self.peers.get(&candidate_id) else {
                 continue;
             };
@@ -1822,10 +1822,10 @@ impl Replicator {
                         && !self.assigned.contains_key(&PendingRequest::Upgrade)
                         && self.reorg_owner.is_none();
                     let event = request.event();
-                    let messages = self
-                        .peers
-                        .get_mut(&candidate_id)
-                        .expect("hotswap candidate disappeared")
+                    let Some(candidate) = self.peers.get_mut(&candidate_id) else {
+                        continue 'candidate;
+                    };
+                    let messages = candidate
                         .peer
                         .request_event_batch(
                             core,

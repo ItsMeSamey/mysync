@@ -25,6 +25,18 @@ struct OutgoingFrame {
 
 type ConnectionRegistry = Arc<Mutex<HashMap<[u8; 32], ConnectionEntry>>>;
 
+fn connection_generation_is_current(
+    connections: &ConnectionRegistry,
+    peer: &[u8; 32],
+    generation: u64,
+) -> bool {
+    connections.lock().is_ok_and(|registry| {
+        registry
+            .get(peer)
+            .is_some_and(|entry| entry.generation == generation)
+    })
+}
+
 #[derive(Debug)]
 pub enum NetworkEvent {
     Connected { peer: [u8; 32] },
@@ -341,22 +353,33 @@ fn spawn_connection(
         return;
     }
     tokio::spawn(async move {
-        if incoming.send(NetworkEvent::Connected { peer }).await.is_err() {
-            if let Ok(mut registry) = connections.lock()
-                && registry
-                    .get(&peer)
-                    .is_some_and(|entry| entry.generation == generation)
-            {
-                registry.remove(&peer);
+        let connected_permit = match incoming.reserve().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                if let Ok(mut registry) = connections.lock()
+                    && registry
+                        .get(&peer)
+                        .is_some_and(|entry| entry.generation == generation)
+                {
+                    registry.remove(&peer);
+                }
+                return;
             }
+        };
+        if !connection_generation_is_current(&connections, &peer, generation) {
             return;
         }
+        connected_permit.send(NetworkEvent::Connected { peer });
         loop {
             tokio::select! {
                 outgoing = outgoing_rx.recv() => {
                     let Some(OutgoingFrame { bytes, ack }) = outgoing else {
                         break;
                     };
+                    if !connection_generation_is_current(&connections, &peer, generation) {
+                        let _ = ack.send(Err("peer connection was replaced".into()));
+                        break;
+                    }
                     match connection.peer.stream.write(&bytes).await {
                         Ok(()) => {
                             let _ = ack.send(Ok(()));
@@ -371,7 +394,9 @@ fn spawn_connection(
                 result = connection.peer.stream.read() => {
                     match result {
                         Ok(Some(bytes)) => {
-                            if validate_frame_size(bytes.len()).is_err() {
+                            if !connection_generation_is_current(&connections, &peer, generation)
+                                || validate_frame_size(bytes.len()).is_err()
+                            {
                                 break;
                             }
                             if incoming.send(NetworkEvent::Frame { peer, bytes }).await.is_err() {
@@ -428,6 +453,21 @@ mod tests {
     fn peer_frame_size_limit_applies_before_transport_queueing() {
         assert!(validate_frame_size(centeral_core::protocol::MAX_FRAME_SIZE).is_ok());
         assert!(validate_frame_size(centeral_core::protocol::MAX_FRAME_SIZE + 1).is_err());
+    }
+
+    #[test]
+    fn replaced_connection_generation_is_not_current() {
+        let peer = [7_u8; 32];
+        let (sender, _receiver) = mpsc::channel(1);
+        let connections = Arc::new(Mutex::new(HashMap::from([(
+            peer,
+            ConnectionEntry {
+                generation: 2,
+                sender,
+            },
+        )])));
+        assert!(connection_generation_is_current(&connections, &peer, 2));
+        assert!(!connection_generation_is_current(&connections, &peer, 1));
     }
 
     #[test]

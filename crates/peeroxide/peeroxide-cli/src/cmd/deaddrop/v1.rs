@@ -464,15 +464,59 @@ pub async fn get_from_root(
         let dir = std::path::Path::new(output_path)
             .parent()
             .unwrap_or(std::path::Path::new("."));
-        let temp_path = dir.join(format!(".peeroxide-pickup-{}", std::process::id()));
-
-        if let Err(e) = tokio::fs::write(&temp_path, &payload_data).await {
+        let mut temp_file = None;
+        for _ in 0..16 {
+            let temp_path = dir.join(format!(
+                ".peeroxide-pickup-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            match tokio::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp_path)
+                .await
+            {
+                Ok(file) => {
+                    temp_file = Some((temp_path, file));
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    eprintln!("error: failed to create temp file: {error}");
+                    reporter.finish().await;
+                    let _ = handle.destroy().await;
+                    let _ = task_handle.await;
+                    return 1;
+                }
+            }
+        }
+        let Some((temp_path, mut file)) = temp_file else {
+            eprintln!("error: failed to create unique temp file");
+            reporter.finish().await;
+            let _ = handle.destroy().await;
+            let _ = task_handle.await;
+            return 1;
+        };
+        use tokio::io::AsyncWriteExt;
+        if let Err(e) = file.write_all(&payload_data).await {
+            let _ = tokio::fs::remove_file(&temp_path).await;
             eprintln!("error: failed to write temp file: {e}");
             reporter.finish().await;
             let _ = handle.destroy().await;
             let _ = task_handle.await;
             return 1;
         }
+        if let Err(e) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            eprintln!("error: failed to flush temp file: {e}");
+            reporter.finish().await;
+            let _ = handle.destroy().await;
+            let _ = task_handle.await;
+            return 1;
+        }
+        drop(file);
 
         if let Err(e) = tokio::fs::rename(&temp_path, output_path).await {
             let _ = tokio::fs::remove_file(&temp_path).await;

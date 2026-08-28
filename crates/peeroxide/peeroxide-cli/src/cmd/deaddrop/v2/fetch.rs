@@ -29,6 +29,41 @@ use super::wire::{
     NON_ROOT_INDEX_SLOT_CAP, decode_data_chunk, decode_non_root_index, decode_root_index,
 };
 
+const TEMP_FILE_CREATE_ATTEMPTS: usize = 16;
+
+fn create_output_temp_file(
+    dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    let mut last_error = None;
+    for _ in 0..TEMP_FILE_CREATE_ATTEMPTS {
+        let temp_path = dir.join(format!(
+            ".peeroxide-pickup-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => {
+                return Err(format!("failed to create temp file in {dir:?}: {error}"));
+            }
+        }
+    }
+    Err(format!(
+        "failed to create unique temp file in {dir:?}: {}",
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "name collision".to_string())
+    ))
+}
+
 /// Per-task fetch result variants.
 enum TaskOutcome {
     Index {
@@ -144,9 +179,6 @@ impl OutputSink {
                 temp_path,
                 final_path,
             } => {
-                // Create an empty file at temp_path, then rename.
-                std::fs::write(&temp_path, [])
-                    .map_err(|e| format!("failed to write empty temp file: {e}"))?;
                 std::fs::rename(&temp_path, &final_path)
                     .map_err(|e| format!("rename to {final_path:?} failed: {e}"))?;
                 Ok(())
@@ -189,10 +221,10 @@ fn open_output_sink(args: &GetArgs, file_size: u64) -> Result<OutputSink, String
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .to_path_buf();
-        let temp_name = format!(".peeroxide-pickup-{}", std::process::id());
-        let temp_path = dir.join(temp_name);
+        let (temp_path, file) = create_output_temp_file(&dir)?;
 
         if file_size == 0 {
+            drop(file);
             return Ok(OutputSink::EmptyFile {
                 temp_path,
                 final_path: path,
@@ -206,17 +238,19 @@ fn open_output_sink(args: &GetArgs, file_size: u64) -> Result<OutputSink, String
         let n = data_chunk_count(file_size);
         let alloc_size = (n.saturating_mul(DATA_PAYLOAD_MAX as u64)).max(file_size);
 
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(true)
-            .open(&temp_path)
-            .map_err(|e| format!("failed to open temp file {temp_path:?}: {e}"))?;
-        file.set_len(alloc_size)
-            .map_err(|e| format!("failed to size temp file: {e}"))?;
-        let mmap =
-            unsafe { memmap2::MmapMut::map_mut(&file).map_err(|e| format!("mmap failed: {e}"))? };
+        if let Err(error) = file.set_len(alloc_size) {
+            drop(file);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(format!("failed to size temp file: {error}"));
+        }
+        let mmap = match unsafe { memmap2::MmapMut::map_mut(&file) } {
+            Ok(mmap) => mmap,
+            Err(error) => {
+                drop(file);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(format!("mmap failed: {error}"));
+            }
+        };
         drop(file); // mmap holds the underlying mapping
         Ok(OutputSink::File {
             mmap,

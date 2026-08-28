@@ -281,10 +281,11 @@ fn install_compacted_file(path: &Path, tmp: &Path) -> Result<(), HypercoreError>
         // Windows cannot atomically rename over an existing file. Do not delete the
         // original before installing the compacted copy: if that rename fails, keep
         // the original recoverable and put it back in place.
-        let backup = path.with_extension("compact-backup");
-        if backup.exists() {
-            std::fs::remove_file(&backup)?;
-        }
+        let backup = path.with_extension(format!(
+            "compact-backup-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
         std::fs::rename(path, &backup)?;
         if let Err(error) = std::fs::rename(tmp, path) {
             let _ = std::fs::rename(&backup, path);

@@ -33,7 +33,7 @@ use crate::{
     bitfield::BitfieldPageProvider,
     common::{Store, StoreInfo, StoreInfoInstruction, StoreInfoType},
     crypto::{Manifest, discovery_key},
-    oplog::{Header, HeaderHints, HeaderTree, Oplog},
+    oplog::{Header, HeaderHints, HeaderTree, MAX_OPLOG_ENTRIES_BYTE_SIZE, Oplog},
 };
 use hypercore_schema::{Hash, Node};
 
@@ -46,6 +46,7 @@ const CORE_VERSION: u64 = 2;
 const TREE_NODE_SIZE: u64 = 40;
 const BITFIELD_PAGE_BYTES: u64 = 4096;
 const JS_MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
+const LEGACY_OPLOG_MAX_BYTES: u64 = 8_192 + MAX_OPLOG_ENTRIES_BYTE_SIZE;
 
 const TL_HEAD: u64 = 0;
 const TL_CORE_BY_DKEY: u64 = 1;
@@ -4305,11 +4306,24 @@ fn read_core_record(
 fn read_legacy_oplog(
     directory: &Path,
 ) -> Result<Option<(Header, Box<[crate::oplog::Entry]>)>, HypercoreError> {
-    let oplog = match std::fs::read(directory.join("oplog")) {
-        Ok(oplog) => oplog,
+    let oplog_path = directory.join("oplog");
+    let oplog_file = match File::open(&oplog_path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    if oplog_file.metadata()?.len() > LEGACY_OPLOG_MAX_BYTES {
+        return Err(HypercoreError::CorruptStorage {
+            store: Store::Oplog,
+            context: Some(format!(
+                "legacy oplog exceeds {LEGACY_OPLOG_MAX_BYTES} bytes"
+            )),
+        });
+    }
+    let mut oplog = Vec::new();
+    oplog_file
+        .take(LEGACY_OPLOG_MAX_BYTES)
+        .read_to_end(&mut oplog)?;
     let external = match std::fs::read(directory.join("header")) {
         Ok(header) => header,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -5785,6 +5799,18 @@ fn decode_group(raw: &[u8]) -> Result<GroupRecord, HypercoreError> {
 mod tests {
     use super::*;
     use crate::HypercoreBuilder;
+
+    #[test]
+    fn oversized_legacy_oplog_is_rejected_before_reading() {
+        let directory = tempfile::tempdir().unwrap();
+        let oplog = File::create(directory.path().join("oplog")).unwrap();
+        oplog.set_len(LEGACY_OPLOG_MAX_BYTES + 1).unwrap();
+        let error = read_legacy_oplog(directory.path()).unwrap_err();
+        assert!(matches!(
+            error,
+            HypercoreError::CorruptStorage { store: Store::Oplog, .. }
+        ));
+    }
 
     #[test]
     fn contiguous_page_prefix_stops_at_first_missing_bit() {

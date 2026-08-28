@@ -27,6 +27,19 @@ use super::{
 };
 use super::{peer::PeerEvent, protomux::Frame, wire::WireMessage};
 
+#[cfg(not(target_arch = "wasm32"))]
+fn read_session_u64_metadata(path: &std::path::Path) -> Option<u64> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() != 8 {
+        return None;
+    }
+    let mut bytes = [0u8; 8];
+    file.read_exact(&mut bytes).ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
 #[cfg(all(test, feature = "corestore", not(target_arch = "wasm32")))]
 static CORESTORE_ATOM_TEST_PAUSE: AtomicBool = AtomicBool::new(false);
 #[cfg(all(test, feature = "corestore", not(target_arch = "wasm32")))]
@@ -3075,13 +3088,8 @@ impl SharedCore {
         #[cfg(not(target_arch = "wasm32"))]
         let persisted_base = if existing {
             metadata_path
-                .as_ref()
-                .and_then(|path| std::fs::read(path).ok())
-                .and_then(|bytes| {
-                    <[u8; 8]>::try_from(bytes.as_slice())
-                        .ok()
-                        .map(u64::from_le_bytes)
-                })
+                .as_deref()
+                .and_then(read_session_u64_metadata)
         } else {
             None
         };
@@ -3090,13 +3098,8 @@ impl SharedCore {
         #[cfg(not(target_arch = "wasm32"))]
         let persisted_fork = if existing {
             fork_metadata_path
-                .as_ref()
-                .and_then(|path| std::fs::read(path).ok())
-                .and_then(|bytes| {
-                    <[u8; 8]>::try_from(bytes.as_slice())
-                        .ok()
-                        .map(u64::from_le_bytes)
-                })
+                .as_deref()
+                .and_then(read_session_u64_metadata)
         } else {
             None
         };

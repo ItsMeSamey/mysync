@@ -194,12 +194,12 @@ impl Swarm {
         bytes: Arc<[u8]>,
     ) -> Result<(), String> {
         validate_frame_size(bytes.len())?;
-        let sender = self
+        let (generation, sender) = self
             .connections
             .lock()
             .map_err(|_| "peer connection registry is unavailable".to_string())?
             .get(&peer)
-            .map(|entry| entry.sender.clone())
+            .map(|entry| (entry.generation, entry.sender.clone()))
             .ok_or_else(|| "peer is not connected".to_string())?;
         let (ack_tx, ack_rx) = oneshot::channel();
         match tokio::time::timeout(
@@ -211,7 +211,7 @@ impl Swarm {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return Err("peer connection closed".into()),
             Err(_) => {
-                self.disconnect(peer);
+                self.disconnect_generation(peer, generation);
                 return Err("peer send queue timed out".into());
             }
         }
@@ -219,10 +219,27 @@ impl Swarm {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("peer connection closed before write completed".into()),
             Err(_) => {
-                self.disconnect(peer);
+                self.disconnect_generation(peer, generation);
                 Err("peer stream write timed out".into())
             }
         }
+    }
+
+    fn disconnect_generation(&self, peer: [u8; 32], generation: u64) -> bool {
+        self.connections
+            .lock()
+            .map(|mut connections| {
+                if connections
+                    .get(&peer)
+                    .is_some_and(|entry| entry.generation == generation)
+                {
+                    connections.remove(&peer);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
     }
 
     /// Closes the retained encrypted stream to a peer immediately.

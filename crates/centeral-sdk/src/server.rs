@@ -130,9 +130,30 @@ async fn serve_connection<H: Handler>(
         } else {
             handler.handle(&envelope.app_id, envelope.request).await
         };
-        tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, write_json(&mut stream, &response))
-            .await
-            .map_err(|_| Error::Protocol("IPC response write timed out".into()))??;
+        let write_result = tokio::time::timeout(
+            RESPONSE_WRITE_TIMEOUT,
+            write_json(&mut stream, &response),
+        )
+        .await
+        .map_err(|_| Error::Protocol("IPC response write timed out".into()))?;
+        match write_result {
+            Ok(()) => {}
+            Err(Error::Protocol(_)) => {
+                tokio::time::timeout(
+                    RESPONSE_WRITE_TIMEOUT,
+                    write_json(
+                        &mut stream,
+                        &rejected(
+                            "response_too_large",
+                            "response exceeds the 16 MiB IPC frame limit; request a smaller range",
+                        ),
+                    ),
+                )
+                .await
+                .map_err(|_| Error::Protocol("IPC response write timed out".into()))??;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 

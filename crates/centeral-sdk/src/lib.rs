@@ -88,6 +88,35 @@ mod tests {
         task.abort();
     }
 
+    struct OversizedHandler;
+
+    impl Handler for OversizedHandler {
+        async fn handle(&self, _app_id: &str, request: Request) -> Response {
+            match request {
+                Request::ListResources => Response::Value(Some(vec![255; 5 * 1024 * 1024])),
+                _ => Response::Applied,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_responses_return_a_protocol_rejection() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("endpoint.json");
+        let server = Server::bind(&endpoint, OversizedHandler).await.unwrap();
+        let task = tokio::spawn(server.run());
+        let client = Client::connect_to("com.example.large-response", &endpoint)
+            .await
+            .unwrap();
+
+        let error = client.request(Request::ListResources).await.err().unwrap();
+        assert!(matches!(
+            error,
+            Error::Rejected { code, .. } if code == "response_too_large"
+        ));
+        task.abort();
+    }
+
     #[tokio::test]
     async fn malformed_app_ids_fail_before_connecting() {
         let error = Client::connect_to("", "missing").await.err().unwrap();

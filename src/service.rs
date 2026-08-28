@@ -29,6 +29,7 @@ use crate::backend::{BackendWorker, FileOperation, FileResult};
 const MAX_EVENTS_PER_APP: usize = 1_000;
 const MAX_EVENT_BYTES_PER_APP: usize = 32 * 1024 * 1024;
 const MAX_EVENT_POLL: u32 = 1_000;
+const MAX_EVENT_RESPONSE_BYTES: usize = 15 * 1024 * 1024;
 const MAX_DATAGRAM: usize = 65_507;
 const MAX_RELIABLE_PAYLOAD_CHUNK: usize = 3 * 1024 * 1024;
 const MAX_RELIABLE_RELAY_QUEUE: usize = 8;
@@ -9135,15 +9136,29 @@ fn events_after(
     after_sequence: u64,
     limit: u32,
 ) -> Vec<EventRecord> {
-    state
+    let mut events = Vec::new();
+    let mut encoded_bytes = 0usize;
+    for event in state
         .events
         .get(app_id)
         .into_iter()
         .flatten()
         .filter(|event| event.sequence > after_sequence)
         .take(limit.min(MAX_EVENT_POLL) as usize)
-        .cloned()
-        .collect()
+    {
+        let event_bytes = serde_json::to_vec(event).map_or(MAX_EVENT_RESPONSE_BYTES, |bytes| bytes.len());
+        if !events.is_empty()
+            && encoded_bytes.saturating_add(event_bytes) > MAX_EVENT_RESPONSE_BYTES
+        {
+            break;
+        }
+        encoded_bytes = encoded_bytes.saturating_add(event_bytes);
+        events.push(event.clone());
+        if encoded_bytes >= MAX_EVENT_RESPONSE_BYTES {
+            break;
+        }
+    }
+    events
 }
 
 fn person_capacity_available(people: &[AccountRecord], public_key: &str) -> bool {

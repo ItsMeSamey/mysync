@@ -66,6 +66,7 @@ const MAX_ACCOUNT_DEVICES: usize = 256;
 const MAX_REMOTE_ACCOUNT_TRANSPORTS: usize = MAX_ACCOUNT_DEVICES;
 const MAX_PEER_ACCOUNT_MAPPINGS: usize = 32_768;
 const MAX_PENDING_DEVICE_PAIRING_REQUESTS: usize = 64;
+const MAX_ACTIVE_DEVICE_INVITES: usize = 64;
 const MAX_PENDING_CONNECTION_REQUESTS: usize = 1_024;
 const MAX_ACCOUNT_APPS: usize = 4_096;
 const MAX_ACCOUNT_RESOURCES: usize = 16_384;
@@ -5597,17 +5598,37 @@ impl CenteralService {
             let previous_commits = state.pending_pairing_commits.clone();
             // Older registries stored only a hash. Such invites cannot be reannounced after a
             // restart, so remove them instead of presenting unusable capabilities as live.
-            state
-                .device_invites
-                .retain(|invite| invite.expires_at > now && !invite.code.is_empty());
+            // Also reject malformed/hash-mismatched records and cap legacy registries created
+            // before active invite admission was bounded.
+            state.device_invites.retain(|invite| {
+                invite.expires_at > now
+                    && normalize_pairing_code(&invite.code).is_ok()
+                    && invite.code_hash == hash_device_invite(&invite.code)
+            });
+            if state.device_invites.len() > MAX_ACTIVE_DEVICE_INVITES {
+                state
+                    .device_invites
+                    .sort_by_key(|invite| std::cmp::Reverse(invite.expires_at));
+                state.device_invites.truncate(MAX_ACTIVE_DEVICE_INVITES);
+            }
             let active_hashes = state
                 .device_invites
                 .iter()
                 .map(|invite| invite.code_hash.clone())
                 .collect::<HashSet<_>>();
             state.device_pairing_requests.retain(|request| {
-                request.expires_at > now && active_hashes.contains(&request.code_hash)
+                request.expires_at > now
+                    && active_hashes.contains(&request.code_hash)
+                    && valid_device_pairing_request(request)
             });
+            if state.device_pairing_requests.len() > MAX_PENDING_DEVICE_PAIRING_REQUESTS {
+                state
+                    .device_pairing_requests
+                    .sort_by_key(|request| std::cmp::Reverse(request.requested_at));
+                state
+                    .device_pairing_requests
+                    .truncate(MAX_PENDING_DEVICE_PAIRING_REQUESTS);
+            }
             state
                 .pending_pairing_commits
                 .retain(|_, code_hash| active_hashes.contains(code_hash));
@@ -6935,6 +6956,15 @@ impl Handler for CenteralService {
                     return rejected("invite_expiry", "invite expiry overflowed the clock range");
                 };
                 let mut state = self.state.lock().await;
+                if state
+                    .device_invites
+                    .iter()
+                    .filter(|invite| invite.expires_at > now)
+                    .count()
+                    >= MAX_ACTIVE_DEVICE_INVITES
+                {
+                    return rejected("device_invite_limit", "active device-invite limit reached");
+                }
                 let previous_invites = state.device_invites.clone();
                 state
                     .device_invites
@@ -9727,6 +9757,17 @@ fn valid_device_records(devices: &[DeviceRecord]) -> bool {
     devices.iter().all(|device| ids.insert(device.id.as_str()))
 }
 
+fn valid_device_pairing_request(request: &StoredDevicePairingRequest) -> bool {
+    validate_public_key(&request.id).is_ok()
+        && !request.device_name.trim().is_empty()
+        && request.device_name.trim().len() <= MAX_DEVICE_NAME_BYTES
+        && !request.platform.trim().is_empty()
+        && request.platform.trim().len() <= MAX_DEVICE_PLATFORM_BYTES
+        && request.requested_at <= request.expires_at
+        && request.code_hash.len() == 64
+        && request.code_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn valid_account_record_shape(account: &AccountRecord) -> bool {
     validate_public_key(&account.public_key).is_ok()
         && account
@@ -11946,6 +11987,70 @@ mod tests {
             panic!("people listing failed");
         };
         assert_eq!(people[0].status, ConnectionStatus::Connected);
+    }
+
+    #[tokio::test]
+    async fn active_device_invites_are_bounded_without_mutating_at_the_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let now = unix_millis();
+        {
+            let mut state = service.state.lock().await;
+            for index in 0..MAX_ACTIVE_DEVICE_INVITES {
+                let code = format!("CNT-{index:04X}-AAAA-BBBB-CCCC-DDDD");
+                state.device_invites.push(StoredDeviceInvite {
+                    code_hash: hash_device_invite(&code),
+                    expires_at: now + 60_000,
+                    code,
+                });
+            }
+        }
+
+        let before = service.state.lock().await.device_invites.clone();
+        let response = service
+            .handle(
+                "device.app",
+                Request::CreateDeviceInvite {
+                    expires_in_ms: 60_000,
+                },
+            )
+            .await;
+        assert!(matches!(
+            response,
+            Response::Error { ref code, .. } if code == "device_invite_limit"
+        ));
+        assert_eq!(service.state.lock().await.device_invites, before);
+    }
+
+    #[tokio::test]
+    async fn startup_pairing_cleanup_bounds_and_validates_legacy_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let now = unix_millis();
+        {
+            let mut state = service.state.lock().await;
+            for index in 0..(MAX_ACTIVE_DEVICE_INVITES + 4) {
+                let code = format!("CNT-{index:04X}-AAAA-BBBB-CCCC-DDDD");
+                state.device_invites.push(StoredDeviceInvite {
+                    code_hash: hash_device_invite(&code),
+                    expires_at: now + 60_000 + index as u64,
+                    code,
+                });
+            }
+            state.device_invites.push(StoredDeviceInvite {
+                code_hash: "00".repeat(32),
+                expires_at: now + 60_000,
+                code: "not-a-code".into(),
+            });
+        }
+
+        service.restore_device_invites().await;
+        let state = service.state.lock().await;
+        assert_eq!(state.device_invites.len(), MAX_ACTIVE_DEVICE_INVITES);
+        assert!(state.device_invites.iter().all(|invite| {
+            normalize_pairing_code(&invite.code).is_ok()
+                && invite.code_hash == hash_device_invite(&invite.code)
+        }));
     }
 
     #[test]

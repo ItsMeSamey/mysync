@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::cmd::chat::crypto;
@@ -285,14 +285,14 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
     // (a fresh mutable_put on the invite_feed_keypair + an inbox-topic
     // announce). Once-per-epoch throttling matches the original
     // dm_cmd.rs behavior; the publisher knows nothing about DM.
-    let mut nudge_tx: Option<mpsc::UnboundedSender<String>> = None;
+    let mut nudge_tx: Option<watch::Sender<Option<String>>> = None;
     let mut nudge_handle: Option<JoinHandle<()>> = None;
     if let (Some(dm_extras), Some(inv_kp), Some(real_feed_pk)) = (
         dm.as_ref(),
         invite_feed_keypair.as_ref(),
         feed_keypair.as_ref().map(|f| f.public_key),
     ) {
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = watch::channel::<Option<String>>(None);
         nudge_tx = Some(tx);
         let handle = handle.clone();
         let inv_kp = inv_kp.clone();
@@ -301,7 +301,10 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
         nudge_handle = Some(tokio::spawn(async move {
             let mut last_nudged_epoch = 0u64;
             let mut nudge_seq = 0u64;
-            while let Some(text) = rx.recv().await {
+            while rx.changed().await.is_ok() {
+                let Some(text) = rx.borrow_and_update().clone() else {
+                    continue;
+                };
                 let current = crypto::current_epoch();
                 if current == last_nudged_epoch {
                     continue;
@@ -435,12 +438,12 @@ pub async fn run(config: SessionConfig, cfg: &ResolvedConfig) -> i32 {
                     Some(UiInput::Message(text)) => {
                         if let Some(tx) = pub_tx.as_ref() {
                             status.inc_send_pending();
-                            // Forward text to the DM nudge task too (if
-                            // active). Throttling to one nudge per epoch
-                            // happens inside the task. Ignore send errors —
-                            // the task is gone, the user is mid-shutdown.
+                            // Coalesce DM nudge text to the latest message while
+                            // a slow DHT write is in flight. Only one nudge per
+                            // epoch is useful, so retaining an unbounded FIFO here
+                            // only wastes memory and can preserve stale text.
                             if let Some(ntx) = nudge_tx.as_ref() {
-                                let _ = ntx.send(text.clone());
+                                ntx.send_replace(Some(text.clone()));
                             }
                             // Bounded mpsc(64); on backpressure, watch for
                             // ctrl_c so the outer select! can react.

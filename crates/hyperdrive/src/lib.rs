@@ -17,7 +17,7 @@ pub use types::{BlobId, Entry, FileValue, ListOptions, PutOptions};
 
 use futures_lite::StreamExt;
 use hyperbee::prefixed::PrefixedConfig;
-use hyperbee::traverse::TraverseConfig;
+use hyperbee::traverse::{InfiniteKeys, LimitValue, TraverseConfig};
 use hyperbee::{Hyperbee, Metadata};
 #[cfg(feature = "corestore")]
 use hypercore::CorestoreHandle;
@@ -345,35 +345,40 @@ impl Hyperdrive {
     }
 
     pub async fn get(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        self.get_limited(name, usize::MAX).await
+    }
+
+    /// Read a file while refusing to materialize more than `max_bytes`.
+    ///
+    /// The limit is checked against ordinary blob metadata before any content
+    /// blocks are read. Block-map blobs validate their mapped logical length
+    /// before allocating the output buffer.
+    pub async fn get_limited(&self, name: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
         let Some(entry) = self.entry(name, false).await? else {
             return Ok(None);
         };
         let Some(blob) = entry.value.blob else {
             return Ok(None);
         };
-        self.get_blob(&blob).await.map(Some)
+        self.get_blob_limited(&blob, max_bytes).await.map(Some)
     }
 
     /// Reads an inclusive byte range, matching Hyperdrive's `start`/`end` API.
+    ///
+    /// Only content blocks intersecting the requested logical range are read.
     pub async fn get_range(
         &self,
         name: &str,
         start: u64,
         end_inclusive: Option<u64>,
     ) -> Result<Option<Vec<u8>>> {
-        let Some(bytes) = self.get(name).await? else {
+        let Some(entry) = self.entry(name, false).await? else {
             return Ok(None);
         };
-        let start = usize::try_from(start)
-            .unwrap_or(usize::MAX)
-            .min(bytes.len());
-        let end = end_inclusive
-            .and_then(|end| usize::try_from(end).ok())
-            .map_or(bytes.len(), |end| end.checked_add(1).unwrap_or(bytes.len()).min(bytes.len()));
-        if start >= end {
-            return Ok(Some(Vec::new()));
-        }
-        Ok(Some(bytes[start..end].to_vec()))
+        let Some(blob) = entry.value.blob else {
+            return Ok(None);
+        };
+        self.get_blob_range(&blob, start, end_inclusive).await.map(Some)
     }
 
     pub async fn entry(&self, name: &str, follow: bool) -> Result<Option<Entry>> {
@@ -420,7 +425,7 @@ impl Hyperdrive {
 
     pub async fn list(&self, folder: &str, options: ListOptions) -> Result<Vec<Entry>> {
         let folder = path::normalize(folder, true)?;
-        let entries = self.entries_under(&folder).await?;
+        let entries = self.entries_under_matching(&folder, None, None).await?;
         if options.recursive {
             return Ok(entries);
         }
@@ -435,9 +440,57 @@ impl Hyperdrive {
             .collect())
     }
 
+    /// Recursively list at most `max_entries` live paths below a folder without
+    /// decoding file metadata values.
+    pub async fn paths_recursive_limited(
+        &self,
+        folder: &str,
+        max_entries: usize,
+    ) -> Result<Vec<String>> {
+        self.paths_recursive_limited_bytes(folder, max_entries, usize::MAX)
+            .await
+    }
+
+    /// Recursively list live paths with both entry-count and cumulative UTF-8 byte budgets.
+    pub async fn paths_recursive_limited_bytes(
+        &self,
+        folder: &str,
+        max_entries: usize,
+        max_path_bytes: usize,
+    ) -> Result<Vec<String>> {
+        let folder = path::normalize(folder, true)?;
+        self.paths_under_matching(&folder, None, max_entries, max_path_bytes)
+            .await
+    }
+
+    /// Recursively list at most `max_entries` live paths matching a full-key prefix
+    /// without decoding file metadata values.
+    pub async fn paths_prefix_limited(
+        &self,
+        folder: &str,
+        key_prefix: &str,
+        max_entries: usize,
+    ) -> Result<Vec<String>> {
+        self.paths_prefix_limited_bytes(folder, key_prefix, max_entries, usize::MAX)
+            .await
+    }
+
+    /// Prefix-filtered path listing with both entry-count and cumulative byte budgets.
+    pub async fn paths_prefix_limited_bytes(
+        &self,
+        folder: &str,
+        key_prefix: &str,
+        max_entries: usize,
+        max_path_bytes: usize,
+    ) -> Result<Vec<String>> {
+        let folder = path::normalize(folder, true)?;
+        self.paths_under_matching(&folder, Some(key_prefix), max_entries, max_path_bytes)
+            .await
+    }
+
     pub async fn readdir(&self, folder: &str) -> Result<Vec<String>> {
         let folder = path::normalize(folder, true)?;
-        let entries = self.entries_under(&folder).await?;
+        let entries = self.entries_under_matching(&folder, None, None).await?;
         Ok(shallow_items(&folder, entries)?
             .into_iter()
             .map(|(name, _)| name)
@@ -525,44 +578,227 @@ impl Hyperdrive {
     }
 
     async fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>> {
+        self.get_blob_limited(id, usize::MAX).await
+    }
+
+    async fn get_blob_range(
+        &self,
+        id: &BlobId,
+        start: u64,
+        end_inclusive: Option<u64>,
+    ) -> Result<Vec<u8>> {
         validate_blob_id(id)?;
         if id.is_block_map() {
-            let map = read_block_map_optional(&self.content, id)
-                .await?
-                .ok_or(Error::BlockNotAvailable)?;
-            let mapped_length = map.iter().try_fold(0u64, |total, block| {
-                if block.byte_length > BLOB_BLOCK_SIZE as u64 {
+            if id.block_length > 64 {
+                return Err(Error::InvalidBlockMap("block map is too large".into()));
+            }
+            let requested_end = end_inclusive.map(|end| end.saturating_add(1));
+            let eager_capacity = requested_end
+                .map(|end| end.saturating_sub(start))
+                .and_then(|length| usize::try_from(length).ok())
+                .unwrap_or(BLOB_BLOCK_SIZE * 16)
+                .min(BLOB_BLOCK_SIZE * 16);
+            let mut output = Vec::with_capacity(eager_capacity);
+            let mut logical_offset = 0u64;
+            let mut entry_count = 0u64;
+            let map_end = id.block_offset.checked_add(id.block_length).ok_or_else(|| {
+                Error::InvalidBlockMap("block-map range overflows u64".into())
+            })?;
+            'map_blocks: for map_index in id.block_offset..map_end {
+                let buffer = self
+                    .content
+                    .get_with_options(map_index, nowait())
+                    .await?
+                    .ok_or(Error::BlockNotAvailable)?;
+                let mut cursor = 0usize;
+                let count = decode_block_map_header(&buffer, &mut cursor)?;
+                entry_count = entry_count.checked_add(count).ok_or_else(|| {
+                    Error::InvalidBlockMap("combined block map count overflows u64".into())
+                })?;
+                if entry_count > 0x10_0000 {
                     return Err(Error::InvalidBlockMap(
-                        "mapped block byteLength exceeds Hyperblobs block size".into(),
+                        "combined block map is too large".into(),
                     ));
                 }
-                total.checked_add(block.byte_length).ok_or_else(|| {
-                    Error::InvalidBlockMap("mapped blob byteLength overflows u64".into())
-                })
+                for _ in 0..count {
+                    if requested_end.is_some_and(|end| logical_offset >= end) {
+                        break 'map_blocks;
+                    }
+                    let mapped_index = decode_compact_uint(&buffer, &mut cursor)?;
+                    let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
+                    if byte_length > BLOB_BLOCK_SIZE as u64 {
+                        return Err(Error::InvalidBlockMap(
+                            "mapped block byteLength exceeds Hyperblobs block size".into(),
+                        ));
+                    }
+                    let block_end = logical_offset.checked_add(byte_length).ok_or_else(|| {
+                        Error::InvalidBlockMap("mapped blob byteLength overflows u64".into())
+                    })?;
+                    if block_end <= start {
+                        logical_offset = block_end;
+                        continue;
+                    }
+                    let block = self
+                        .content
+                        .get_with_options(mapped_index, nowait())
+                        .await?
+                        .ok_or(Error::BlockNotAvailable)?;
+                    let declared = usize::try_from(byte_length).map_err(|_| {
+                        Error::InvalidBlockMap("block byteLength overflows usize".into())
+                    })?;
+                    if block.len() < declared {
+                        return Err(Error::InvalidBlockMap(
+                            "mapped block is shorter than its byteLength".into(),
+                        ));
+                    }
+                    let from = usize::try_from(start.saturating_sub(logical_offset)).map_err(|_| {
+                        Error::InvalidBlockMap("range offset exceeds usize".into())
+                    })?;
+                    let effective_end = requested_end.unwrap_or(u64::MAX);
+                    let to = usize::try_from((effective_end - logical_offset).min(byte_length))
+                        .map_err(|_| Error::InvalidBlockMap("range offset exceeds usize".into()))?;
+                    output.extend_from_slice(&block[from..to]);
+                    logical_offset = block_end;
+                }
+            }
+            return Ok(output);
+        }
+
+        let logical_length = id.byte_length;
+        let end = end_inclusive
+            .map(|end| end.saturating_add(1).min(logical_length))
+            .unwrap_or(logical_length);
+        let start = start.min(logical_length);
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let capacity = usize::try_from(end - start)
+            .map_err(|_| Error::ResourceLimit("requested range exceeds usize".into()))?;
+        let mut output = Vec::with_capacity(capacity.min(BLOB_BLOCK_SIZE * 16));
+        let first_block = start / BLOB_BLOCK_SIZE as u64;
+        let last_block = (end - 1) / BLOB_BLOCK_SIZE as u64;
+        for block_number in first_block..=last_block {
+            if block_number >= id.block_length {
+                return Err(Error::InvalidBlockMap(
+                    "blob block range is shorter than declared byteLength".into(),
+                ));
+            }
+            let index = id.block_offset.checked_add(block_number).ok_or_else(|| {
+                Error::InvalidBlockMap("blob block range overflows u64".into())
             })?;
-            // For block-map blobs, `id.byte_length` describes the encoded map itself,
-            // not the logical bytes referenced by its entries. Size the returned value from
-            // the mapped entries, but do not eagerly reserve an attacker-controlled total.
+            let block = self
+                .content
+                .get_with_options(index, nowait())
+                .await?
+                .ok_or(Error::BlockNotAvailable)?;
+            let consumed = block_number
+                .checked_mul(BLOB_BLOCK_SIZE as u64)
+                .ok_or_else(|| Error::InvalidBlockMap("blob byte offset overflows u64".into()))?;
+            let remaining = id.byte_length.checked_sub(consumed).ok_or_else(|| {
+                Error::InvalidBlockMap("blob block range exceeds declared byteLength".into())
+            })?;
+            let expected_len = usize::try_from(remaining.min(BLOB_BLOCK_SIZE as u64))
+                .map_err(|_| Error::InvalidBlockMap("blob block length exceeds usize".into()))?;
+            if block.len() != expected_len {
+                return Err(Error::InvalidBlockMap(format!(
+                    "content block {index} contains {} bytes but {expected_len} were expected",
+                    block.len()
+                )));
+            }
+            let logical_offset = consumed;
+            let from = usize::try_from(start.saturating_sub(logical_offset))
+                .map_err(|_| Error::InvalidBlockMap("range offset exceeds usize".into()))?;
+            let to = usize::try_from((end - logical_offset).min(block.len() as u64))
+                .map_err(|_| Error::InvalidBlockMap("range offset exceeds usize".into()))?;
+            output.extend_from_slice(&block[from..to]);
+        }
+        Ok(output)
+    }
+
+    async fn get_blob_limited(&self, id: &BlobId, max_bytes: usize) -> Result<Vec<u8>> {
+        validate_blob_id(id)?;
+        let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        if !id.is_block_map() && id.byte_length > max_bytes_u64 {
+            return Err(Error::ResourceLimit(format!(
+                "blob byteLength {} exceeds {max_bytes} bytes",
+                id.byte_length
+            )));
+        }
+        if id.is_block_map() {
+            if id.block_length > 64 {
+                return Err(Error::InvalidBlockMap("block map is too large".into()));
+            }
+            let map_end = id.block_offset.checked_add(id.block_length).ok_or_else(|| {
+                Error::InvalidBlockMap("block-map range overflows u64".into())
+            })?;
+            let mut mapped_length = 0u64;
+            let mut entry_count = 0u64;
+            for map_index in id.block_offset..map_end {
+                let buffer = self
+                    .content
+                    .get_with_options(map_index, nowait())
+                    .await?
+                    .ok_or(Error::BlockNotAvailable)?;
+                let mut cursor = 0usize;
+                let count = decode_block_map_header(&buffer, &mut cursor)?;
+                entry_count = entry_count.checked_add(count).ok_or_else(|| {
+                    Error::InvalidBlockMap("combined block map count overflows u64".into())
+                })?;
+                if entry_count > 0x10_0000 {
+                    return Err(Error::InvalidBlockMap(
+                        "combined block map is too large".into(),
+                    ));
+                }
+                for _ in 0..count {
+                    let _index = decode_compact_uint(&buffer, &mut cursor)?;
+                    let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
+                    if byte_length > BLOB_BLOCK_SIZE as u64 {
+                        return Err(Error::InvalidBlockMap(
+                            "mapped block byteLength exceeds Hyperblobs block size".into(),
+                        ));
+                    }
+                    mapped_length = mapped_length.checked_add(byte_length).ok_or_else(|| {
+                        Error::InvalidBlockMap("mapped blob byteLength overflows u64".into())
+                    })?;
+                    if mapped_length > max_bytes_u64 {
+                        return Err(Error::ResourceLimit(format!(
+                            "mapped blob length exceeds {max_bytes} bytes"
+                        )));
+                    }
+                }
+            }
+
             let capacity = usize::try_from(mapped_length).map_err(|_| {
                 Error::InvalidBlockMap("logical blob length overflows usize".into())
             })?;
             let eager_capacity = BLOB_BLOCK_SIZE.checked_mul(16).unwrap_or(BLOB_BLOCK_SIZE);
             let mut output = Vec::with_capacity(capacity.min(eager_capacity));
-            for mapped in map {
-                let block = self
+            for map_index in id.block_offset..map_end {
+                let buffer = self
                     .content
-                    .get_with_options(mapped.index, nowait())
+                    .get_with_options(map_index, nowait())
                     .await?
                     .ok_or(Error::BlockNotAvailable)?;
-                let length = usize::try_from(mapped.byte_length).map_err(|_| {
-                    Error::InvalidBlockMap("block byteLength overflows usize".into())
-                })?;
-                if block.len() < length {
-                    return Err(Error::InvalidBlockMap(
-                        "mapped block is shorter than its byteLength".into(),
-                    ));
+                let mut cursor = 0usize;
+                let count = decode_block_map_header(&buffer, &mut cursor)?;
+                for _ in 0..count {
+                    let mapped_index = decode_compact_uint(&buffer, &mut cursor)?;
+                    let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
+                    let block = self
+                        .content
+                        .get_with_options(mapped_index, nowait())
+                        .await?
+                        .ok_or(Error::BlockNotAvailable)?;
+                    let length = usize::try_from(byte_length).map_err(|_| {
+                        Error::InvalidBlockMap("block byteLength overflows usize".into())
+                    })?;
+                    if block.len() < length {
+                        return Err(Error::InvalidBlockMap(
+                            "mapped block is shorter than its byteLength".into(),
+                        ));
+                    }
+                    output.extend_from_slice(&block[..length]);
                 }
-                output.extend_from_slice(&block[..length]);
             }
             return Ok(output);
         }
@@ -618,17 +854,99 @@ impl Hyperdrive {
         }))
     }
 
-    async fn entries_under(&self, folder: &str) -> Result<Vec<Entry>> {
-        let prefix = format!("{folder}/");
-        let mut stream = self.files().traverse(&TraverseConfig::default()).await?;
+    async fn paths_under_matching(
+        &self,
+        folder: &str,
+        key_prefix: Option<&str>,
+        max_entries: usize,
+        max_path_bytes: usize,
+    ) -> Result<Vec<String>> {
+        let folder_prefix = format!("{folder}/");
+        let traversal_prefix = key_prefix
+            .filter(|prefix| prefix.starts_with(&folder_prefix))
+            .unwrap_or(&folder_prefix);
+        let max_value = lexicographic_prefix_end(traversal_prefix.as_bytes())
+            .map(LimitValue::Finite)
+            .unwrap_or(LimitValue::Infinite(InfiniteKeys::Positive));
+        let config = TraverseConfig {
+            min_value: LimitValue::Finite(traversal_prefix.as_bytes().to_vec()),
+            min_inclusive: true,
+            max_value,
+            max_inclusive: false,
+            reversed: false,
+            limit: None,
+        };
+        let mut stream = self.files().traverse(&config).await?;
+        let mut paths = Vec::new();
+        let mut path_bytes = 0usize;
+        while let Some(item) = stream.next().await {
+            let item = item?;
+            if item.value.is_none() {
+                continue;
+            }
+            let key = String::from_utf8(item.key).map_err(|e| Error::InvalidPath(e.to_string()))?;
+            if !key.starts_with(&folder_prefix)
+                || key_prefix.is_some_and(|key_prefix| !key.starts_with(key_prefix))
+            {
+                continue;
+            }
+            if paths.len() >= max_entries {
+                return Err(Error::ResourceLimit(format!(
+                    "file list exceeds {max_entries} entries"
+                )));
+            }
+            path_bytes = path_bytes.checked_add(key.len()).ok_or_else(|| {
+                Error::ResourceLimit("file list path bytes overflow usize".into())
+            })?;
+            if path_bytes > max_path_bytes {
+                return Err(Error::ResourceLimit(format!(
+                    "file list paths exceed {max_path_bytes} bytes"
+                )));
+            }
+            paths.push(key);
+        }
+        Ok(paths)
+    }
+
+    async fn entries_under_matching(
+        &self,
+        folder: &str,
+        key_prefix: Option<&str>,
+        max_entries: Option<usize>,
+    ) -> Result<Vec<Entry>> {
+        let folder_prefix = format!("{folder}/");
+        let traversal_prefix = key_prefix
+            .filter(|prefix| prefix.starts_with(&folder_prefix))
+            .unwrap_or(&folder_prefix);
+        let max_value = lexicographic_prefix_end(traversal_prefix.as_bytes())
+            .map(LimitValue::Finite)
+            .unwrap_or(LimitValue::Infinite(InfiniteKeys::Positive));
+        let config = TraverseConfig {
+            min_value: LimitValue::Finite(traversal_prefix.as_bytes().to_vec()),
+            min_inclusive: true,
+            max_value,
+            max_inclusive: false,
+            reversed: false,
+            limit: None,
+        };
+        let mut stream = self.files().traverse(&config).await?;
         let mut entries = Vec::new();
         while let Some(item) = stream.next().await {
             let item = item?;
             let key = String::from_utf8(item.key).map_err(|e| Error::InvalidPath(e.to_string()))?;
-            if !key.starts_with(&prefix) {
+            if !key.starts_with(&folder_prefix)
+                || key_prefix.is_some_and(|key_prefix| !key.starts_with(key_prefix))
+            {
                 continue;
             }
             let Some(value) = item.value else { continue };
+            if let Some(limit) = max_entries
+                && entries.len() >= limit
+            {
+                return Err(Error::ResourceLimit(format!(
+                    "file list exceeds {limit} entries"
+                )));
+            }
             entries.push(Entry {
                 seq: item.seq,
                 key,
@@ -641,6 +959,18 @@ impl Hyperdrive {
     fn files(&self) -> hyperbee::prefixed::Prefixed {
         self.db.sub(FILES_PREFIX, PrefixedConfig::default())
     }
+}
+
+fn lexicographic_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    for index in (0..end.len()).rev() {
+        if end[index] != u8::MAX {
+            end[index] += 1;
+            end.truncate(index + 1);
+            return Some(end);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -765,6 +1095,22 @@ fn nowait() -> ReadOptions {
         wait: Some(false),
         ..ReadOptions::default()
     }
+}
+
+fn decode_block_map_header(buffer: &[u8], cursor: &mut usize) -> Result<u64> {
+    let version = decode_compact_uint(buffer, cursor)?;
+    if version != 0 {
+        return Err(Error::InvalidBlockMap(format!(
+            "unsupported block map version {version}"
+        )));
+    }
+    let count = decode_compact_uint(buffer, cursor)?;
+    if count > 0x10_0000 {
+        return Err(Error::InvalidBlockMap(
+            "block map array is too large".into(),
+        ));
+    }
+    Ok(count)
 }
 
 fn decode_compact_uint(buffer: &[u8], cursor: &mut usize) -> Result<u64> {
@@ -985,6 +1331,64 @@ mod tests {
             drive.entry("/a", true).await,
             Err(Error::SymlinkLoop)
         ));
+    }
+
+    #[tokio::test]
+    async fn bounded_get_rejects_before_materializing_oversized_blob() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive
+            .put("/large", b"12345", PutOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(
+            drive.get_limited("/large", 4).await,
+            Err(Error::ResourceLimit(_))
+        ));
+        assert_eq!(
+            drive.get_limited("/large", 5).await.unwrap(),
+            Some(b"12345".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_path_listing_avoids_unrelated_prefix_budget() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.put("/other-a", b"a", PutOptions::default()).await.unwrap();
+        drive.put("/other-b", b"b", PutOptions::default()).await.unwrap();
+        drive.put("/wanted/a", b"a", PutOptions::default()).await.unwrap();
+        assert_eq!(
+            drive.paths_prefix_limited("/", "/wanted/", 1).await.unwrap(),
+            ["/wanted/a"]
+        );
+        assert!(matches!(
+            drive.paths_recursive_limited("/", 2).await,
+            Err(Error::ResourceLimit(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn bounded_path_listing_enforces_cumulative_path_bytes() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.put("/aaaa", b"a", PutOptions::default()).await.unwrap();
+        drive.put("/bbbb", b"b", PutOptions::default()).await.unwrap();
+        assert!(matches!(
+            drive.paths_recursive_limited_bytes("/", 2, 9).await,
+            Err(Error::ResourceLimit(_))
+        ));
+        assert_eq!(
+            drive.paths_recursive_limited_bytes("/", 2, 10).await.unwrap(),
+            ["/aaaa", "/bbbb"]
+        );
+    }
+
+    #[test]
+    fn prefix_end_bounds_lexicographic_range() {
+        assert_eq!(lexicographic_prefix_end(b"/a"), Some(b"/b".to_vec()));
+        assert_eq!(
+            lexicographic_prefix_end(&[b'/', 0xfe, 0xff]),
+            Some(vec![b'/', 0xff])
+        );
+        assert_eq!(lexicographic_prefix_end(&[0xff]), None);
     }
 
     #[tokio::test]
@@ -1225,6 +1629,66 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             b"abcd"
+        );
+    }
+
+    #[tokio::test]
+    async fn range_read_does_not_fetch_nonintersecting_ordinary_blocks() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        let mut bytes = vec![b'a'; BLOB_BLOCK_SIZE];
+        bytes.extend_from_slice(b"tail");
+        drive
+            .put("/x", &bytes, PutOptions::default())
+            .await
+            .unwrap();
+        drive.content.clear(0, 1).await.unwrap();
+
+        assert_eq!(
+            drive
+                .get_range(
+                    "/x",
+                    BLOB_BLOCK_SIZE as u64,
+                    Some(BLOB_BLOCK_SIZE as u64 + 3),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            b"tail"
+        );
+    }
+
+    #[tokio::test]
+    async fn range_read_does_not_fetch_nonintersecting_block_map_blocks() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.content.append(b"hello").await.unwrap();
+        drive.content.append(b"world").await.unwrap();
+        drive.content.append(&[0, 2, 0, 5, 1, 5]).await.unwrap();
+        drive
+            .put_entry(
+                "/dedup-range",
+                FileValue::file(
+                    BlobId {
+                        block_offset: 2,
+                        block_length: 1,
+                        byte_offset: 10,
+                        byte_length: 6,
+                        block_map: Some(true),
+                    },
+                    false,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        drive.content.clear(0, 1).await.unwrap();
+
+        assert_eq!(
+            drive
+                .get_range("/dedup-range", 5, Some(9))
+                .await
+                .unwrap()
+                .unwrap(),
+            b"world"
         );
     }
 

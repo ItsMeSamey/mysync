@@ -14,6 +14,9 @@ type FilePaths = Vec<String>;
 const BACKEND_QUEUE_COMMANDS: usize = 64;
 const BACKEND_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 const BACKEND_BLOCK_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const BACKEND_FILE_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
+const BACKEND_FILE_LIST_HASH_BYTES: usize = 32 * 1024 * 1024;
+const BACKEND_FILE_PATH_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct BackendWorker {
@@ -378,7 +381,7 @@ async fn file_operation(
             .map(|_| FileResult::Applied)
             .map_err(|error| error.to_string()),
         FileOperation::Get(name) => drive
-            .get(&name)
+            .get_limited(&name, BACKEND_FILE_RESPONSE_BYTES)
             .await
             .map(FileResult::Value)
             .map_err(|error| error.to_string()),
@@ -399,18 +402,13 @@ async fn list_file_paths(
     else {
         return Err("resource is not a drive".into());
     };
-    let entries = match drive
-        .list("/", hyperdrive_rs::ListOptions { recursive: true })
-        .await
-    {
-        Ok(entries) => entries,
-        Err(error) if error.to_string().contains("tree has no root") => Vec::new(),
-        Err(error) => return Err(error.to_string()),
-    };
-    if entries.len() > max_entries {
-        return Err(format!("file list exceeds {max_entries} entries"));
+    match drive
+        .paths_recursive_limited_bytes("/", max_entries, BACKEND_FILE_PATH_BYTES)
+        .await {
+        Ok(paths) => Ok(paths),
+        Err(error) if error.to_string().contains("tree has no root") => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
     }
-    Ok(entries.into_iter().map(|entry| entry.key).collect())
 }
 
 async fn list_files(
@@ -424,7 +422,7 @@ async fn list_files(
         return Err("resource is not a drive".into());
     };
     let entries = match drive
-        .list("/", hyperdrive_rs::ListOptions { recursive: true })
+        .paths_prefix_limited_bytes("/", prefix, max_entries, BACKEND_FILE_PATH_BYTES)
         .await
     {
         Ok(entries) => entries,
@@ -434,23 +432,27 @@ async fn list_files(
         Err(error) => return Err(error.to_string()),
     };
     let mut files = Vec::new();
-    for entry in entries {
-        if !prefix.is_empty() && !entry.key.starts_with(prefix) {
-            continue;
-        }
+    let mut hashed_bytes = 0usize;
+    for path in entries {
         if files.len() >= max_entries {
             return Err(format!("file list exceeds {max_entries} entries"));
         }
         if let Some(bytes) = drive
-            .get(&entry.key)
+            .get_limited(&path, BACKEND_FILE_RESPONSE_BYTES)
             .await
             .map_err(|error| error.to_string())?
         {
+            if hashed_bytes.saturating_add(bytes.len()) > BACKEND_FILE_LIST_HASH_BYTES {
+                return Err(format!(
+                    "file list hashing exceeds {BACKEND_FILE_LIST_HASH_BYTES} bytes"
+                ));
+            }
+            hashed_bytes = hashed_bytes.saturating_add(bytes.len());
             let size = bytes.len() as u64;
             let mut hash = Sha256::new();
             hash.update(&bytes);
             files.push(FileEntry {
-                path: entry.key,
+                path,
                 size,
                 content_hash: hex::encode(hash.finalize()),
             });

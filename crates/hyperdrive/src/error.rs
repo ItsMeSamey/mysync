@@ -16,6 +16,8 @@ pub enum Error {
     Incompatible(PathBuf),
     #[error("replication error: {0}")]
     Replication(String),
+    #[error("resource limit exceeded: {0}")]
+    ResourceLimit(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Hypercore error: {0}")]

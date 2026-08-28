@@ -627,6 +627,16 @@ struct LocalForwardTask {
 struct CoreMutationIndex {
     complete: bool,
     ids: HashSet<[u8; 32]>,
+    physical_length: u64,
+    physical_ids_sorted: bool,
+    last_physical_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct KvReadIndex {
+    key_fingerprint: [u8; 32],
+    scanned_length: u64,
+    latest: Option<(centeral_core::kv::Revision, u64)>,
 }
 
 fn mutation_id_fingerprint(mutation_id: &str) -> [u8; 32] {
@@ -650,6 +660,7 @@ pub struct CenteralService {
     pending_resource_mutations: Arc<Mutex<HashMap<([u8; 32], String), PendingResourceMutation>>>,
     resource_mutations_in_flight: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
     core_mutation_indexes: Arc<Mutex<HashMap<String, CoreMutationIndex>>>,
+    kv_read_indexes: Arc<Mutex<HashMap<String, KvReadIndex>>>,
     core_mutation_index_locks:
         Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     file_mutation_locks: Arc<
@@ -849,6 +860,7 @@ impl CenteralService {
             pending_resource_mutations: Arc::new(Mutex::new(HashMap::new())),
             resource_mutations_in_flight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             core_mutation_indexes: Arc::new(Mutex::new(HashMap::new())),
+            kv_read_indexes: Arc::new(Mutex::new(HashMap::new())),
             core_mutation_index_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             file_mutation_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             resource_lifecycle_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -4809,8 +4821,12 @@ impl CenteralService {
         }
 
         if matches!(&applied_mutation, ResourceMutation::CoreBlock { .. }) {
-            self.remember_core_mutation(&canonical_resource.key, mutation_id)
-                .await;
+            self.remember_core_mutation(
+                &canonical_resource.key,
+                mutation_id,
+                !core_already_applied,
+            )
+            .await;
         }
         let mut state = self.state.lock().await;
         if state.pending_resource_deletions.contains(&canonical_resource.key) {
@@ -5601,6 +5617,8 @@ impl CenteralService {
         let mut start = 0_u64;
         let mut scanned = HashSet::new();
         let mut max_sequence = None::<u64>;
+        let mut last_physical_id = None::<String>;
+        let mut physical_ids_sorted = true;
         loop {
             let blocks = self
                 .backends
@@ -5615,7 +5633,13 @@ impl CenteralService {
                 if let Some(sequence) = mutation_sequence(&id) {
                     max_sequence = Some(max_sequence.map_or(sequence, |current| current.max(sequence)));
                 }
-                scanned.insert(mutation_id_fingerprint(&id));
+                if last_physical_id.as_ref().is_some_and(|previous| previous > &id) {
+                    physical_ids_sorted = false;
+                }
+                last_physical_id = Some(id.clone());
+                if !scanned.insert(mutation_id_fingerprint(&id)) {
+                    physical_ids_sorted = false;
+                }
             }
             start = start
                 .checked_add(count)
@@ -5624,7 +5648,10 @@ impl CenteralService {
         {
             let mut indexes = self.core_mutation_indexes.lock().await;
             let index = indexes.entry(storage.clone()).or_default();
-            index.ids.extend(scanned);
+            index.ids = scanned;
+            index.physical_length = start;
+            index.physical_ids_sorted = physical_ids_sorted;
+            index.last_physical_id = last_physical_id;
             index.complete = true;
         }
         if let Some(sequence) = max_sequence {
@@ -5661,14 +5688,27 @@ impl CenteralService {
             .is_some_and(|index| index.ids.contains(&mutation_id_fingerprint(mutation_id))))
     }
 
-    async fn remember_core_mutation(&self, resource: &ResourceKey, mutation_id: &str) {
-        self.core_mutation_indexes
-            .lock()
-            .await
-            .entry(storage_id(resource))
-            .or_default()
-            .ids
-            .insert(mutation_id_fingerprint(mutation_id));
+    async fn remember_core_mutation(
+        &self,
+        resource: &ResourceKey,
+        mutation_id: &str,
+        appended: bool,
+    ) {
+        let mut indexes = self.core_mutation_indexes.lock().await;
+        let index = indexes.entry(storage_id(resource)).or_default();
+        let inserted = index.ids.insert(mutation_id_fingerprint(mutation_id));
+        if appended && index.complete {
+            if !inserted
+                || index
+                    .last_physical_id
+                    .as_ref()
+                    .is_some_and(|previous| previous.as_str() > mutation_id)
+            {
+                index.physical_ids_sorted = false;
+            }
+            index.physical_length = index.physical_length.saturating_add(1);
+            index.last_physical_id = Some(mutation_id.to_string());
+        }
     }
 
     fn file_mutation_lock(&self, resource_storage_id: &str, path: &str) -> Arc<Mutex<()>> {
@@ -6031,6 +6071,7 @@ impl CenteralService {
 
         let storage = storage_id(key);
         self.core_mutation_indexes.lock().await.remove(&storage);
+        self.kv_read_indexes.lock().await.remove(&storage);
         let previous_pending = state.pending_resource_deletions.clone();
         let previous_mutation_sequence = state.resource_mutation_sequences.remove(&storage);
         state.pending_resource_deletions.retain(|pending| pending != key);
@@ -6200,29 +6241,74 @@ impl CenteralService {
         resource: &ResourceRecord,
         key: &str,
     ) -> Result<Option<Vec<u8>>, String> {
-        let mut start = 0_u64;
-        let mut store = centeral_core::kv::KvStore::default();
+        let storage = storage_id(&resource.key);
+        let key_fingerprint = mutation_id_fingerprint(key);
+        let (mut start, mut latest) = {
+            let indexes = self.kv_read_indexes.lock().await;
+            indexes
+                .get(&storage)
+                .filter(|index| index.key_fingerprint == key_fingerprint)
+                .map(|index| (index.scanned_length, index.latest.clone()))
+                .unwrap_or((0, None))
+        };
+
         loop {
             let blocks = self
                 .backends
                 .blocks(self.resource_path(&resource.key), start, 10_000)
                 .await?;
             if blocks.is_empty() {
-                return Ok(store.get(key).map(ToOwned::to_owned));
+                break;
             }
             let count = blocks.len() as u64;
             for (offset, block) in blocks.into_iter().enumerate() {
-                let (_, payload) =
-                    decode_core_entry(&resource.key, start + offset as u64, &block);
-                store.apply(
-                    centeral_core::kv::KvOp::decode(&payload)
-                        .map_err(|error| error.to_string())?,
-                );
+                let physical_index = start
+                    .checked_add(offset as u64)
+                    .ok_or_else(|| "key-value history index overflow".to_string())?;
+                let (_, payload) = decode_core_entry(&resource.key, physical_index, &block);
+                let operation = centeral_core::kv::KvOp::decode(&payload)
+                    .map_err(|error| error.to_string())?;
+                if operation.key != key
+                    || latest
+                        .as_ref()
+                        .is_some_and(|(revision, _)| *revision >= operation.revision)
+                {
+                    continue;
+                }
+                latest = Some((operation.revision, physical_index));
             }
             start = start
                 .checked_add(count)
-                .ok_or_else(|| "core history index overflow".to_string())?;
+                .ok_or_else(|| "key-value history index overflow".to_string())?;
         }
+
+        self.kv_read_indexes.lock().await.insert(
+            storage.clone(),
+            KvReadIndex {
+                key_fingerprint,
+                scanned_length: start,
+                latest: latest.clone(),
+            },
+        );
+
+        let Some((expected_revision, physical_index)) = latest else {
+            return Ok(None);
+        };
+        let mut blocks = self
+            .backends
+            .blocks(self.resource_path(&resource.key), physical_index, 1)
+            .await?;
+        let block = blocks
+            .pop()
+            .ok_or_else(|| format!("key-value block {physical_index} disappeared"))?;
+        let (_, payload) = decode_core_entry(&resource.key, physical_index, &block);
+        let operation = centeral_core::kv::KvOp::decode(&payload)
+            .map_err(|error| error.to_string())?;
+        if operation.key != key || operation.revision != expected_revision {
+            self.kv_read_indexes.lock().await.remove(&storage);
+            return Err("key-value read index no longer matches storage history".into());
+        }
+        Ok(operation.value)
     }
 
     async fn read_log_range(
@@ -6231,6 +6317,33 @@ impl CenteralService {
         start: u64,
         limit: u32,
     ) -> Result<Vec<Vec<u8>>, String> {
+        self.ensure_core_mutation_index(resource).await?;
+        let storage = storage_id(&resource.key);
+        let ordered_physical_length = {
+            let indexes = self.core_mutation_indexes.lock().await;
+            indexes.get(&storage).and_then(|index| {
+                (index.complete && index.physical_ids_sorted).then_some(index.physical_length)
+            })
+        };
+        if let Some(physical_length) = ordered_physical_length {
+            if start >= physical_length || limit == 0 {
+                return Ok(Vec::new());
+            }
+            let remaining = physical_length - start;
+            let snapshot_limit = limit
+                .min(10_000)
+                .min(u32::try_from(remaining).unwrap_or(u32::MAX));
+            let blocks = self
+                .backends
+                .blocks(
+                    self.resource_path(&resource.key),
+                    start,
+                    snapshot_limit,
+                )
+                .await?;
+            return Self::decode_log_read_blocks(resource, start, blocks);
+        }
+
         let mut physical_start = 0_u64;
         let mut logical = BTreeMap::<String, u64>::new();
         loop {
@@ -6284,6 +6397,32 @@ impl CenteralService {
         Ok(result)
     }
 
+    fn decode_log_read_blocks(
+        resource: &ResourceRecord,
+        physical_start: u64,
+        blocks: Vec<Vec<u8>>,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let mut result = Vec::with_capacity(blocks.len());
+        let mut bytes = 0usize;
+        for (offset, stored) in blocks.into_iter().enumerate() {
+            let index = physical_start
+                .checked_add(offset as u64)
+                .ok_or_else(|| "core history index overflow".to_string())?;
+            let (_, block) = decode_core_entry(&resource.key, index, &stored);
+            if block.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES {
+                return Err("log block exceeds 3 MiB application IPC read limit".into());
+            }
+            if !result.is_empty()
+                && bytes.saturating_add(block.len()) > MAX_LOCAL_BINARY_PAYLOAD_BYTES
+            {
+                break;
+            }
+            bytes = bytes.saturating_add(block.len());
+            result.push(block);
+        }
+        Ok(result)
+    }
+
     async fn append_local_core_mutation(
         &self,
         resource: &ResourceRecord,
@@ -6316,7 +6455,8 @@ impl CenteralService {
                 return Err("resource was deleted while the mutation was being applied".into());
             }
         }
-        self.remember_core_mutation(&resource.key, &mutation_id).await;
+        self.remember_core_mutation(&resource.key, &mutation_id, true)
+            .await;
         self.broadcast_resource_mutation(
             resource.clone(),
             mutation_id.clone(),
@@ -6440,6 +6580,7 @@ impl CenteralService {
                 }
             }
         }
+        let direct_read = matches!(&operation, FileOperation::Get(_));
         let resource = match self
             .owned_resource(
                 app_id,
@@ -6641,6 +6782,9 @@ impl CenteralService {
                     Response::Value(value)
                 }
             },
+            Err(error) if direct_read && error.contains("resource limit exceeded") => {
+                rejected("payload_too_large", "file exceeds 3 MiB application IPC read limit")
+            }
             Err(error) => rejected("storage", &error),
         }
     }
@@ -13013,6 +13157,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_kv_get_scans_only_new_history_for_the_same_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        assert!(matches!(
+            service
+                .handle(
+                    "app",
+                    Request::RegisterResource(resource("settings", ResourceKind::KeyValue)),
+                )
+                .await,
+            Response::Resource(_)
+        ));
+        assert_eq!(
+            service
+                .handle(
+                    "app",
+                    Request::KvPut {
+                        resource_id: "settings".into(),
+                        key: "theme".into(),
+                        value: b"one".to_vec(),
+                    },
+                )
+                .await,
+            Response::Applied
+        );
+        let resource = service
+            .owned_resource("app", "settings", &[ResourceKind::KeyValue])
+            .await
+            .unwrap();
+        assert_eq!(
+            service.materialize_kv_resource(&resource, "theme").await.unwrap(),
+            Some(b"one".to_vec())
+        );
+        let storage = storage_id(&resource.key);
+        {
+            let indexes = service.kv_read_indexes.lock().await;
+            let index = &indexes[&storage];
+            assert_eq!(index.scanned_length, 1);
+            assert_eq!(index.latest.as_ref().map(|(_, physical)| *physical), Some(0));
+        }
+
+        assert_eq!(
+            service
+                .handle(
+                    "app",
+                    Request::KvPut {
+                        resource_id: "settings".into(),
+                        key: "theme".into(),
+                        value: b"two".to_vec(),
+                    },
+                )
+                .await,
+            Response::Applied
+        );
+        assert_eq!(
+            service.materialize_kv_resource(&resource, "theme").await.unwrap(),
+            Some(b"two".to_vec())
+        );
+        let indexes = service.kv_read_indexes.lock().await;
+        let index = &indexes[&storage];
+        assert_eq!(index.scanned_length, 2);
+        assert_eq!(index.latest.as_ref().map(|(_, physical)| *physical), Some(1));
+    }
+
+    #[tokio::test]
     async fn arbitrary_app_ids_are_isolated_and_never_used_as_paths() {
         let temp = tempfile::tempdir().unwrap();
         let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
@@ -13649,6 +13858,116 @@ mod tests {
                 Response::Applied
             );
         }
+    }
+
+    #[tokio::test]
+    async fn log_read_preserves_logical_mutation_order_for_out_of_order_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        assert!(matches!(
+            service
+                .handle(
+                    "log.app",
+                    Request::RegisterResource(resource("history", ResourceKind::AppendOnlyLog)),
+                )
+                .await,
+            Response::Resource(_)
+        ));
+        let resource = service
+            .owned_resource("log.app", "history", &[ResourceKind::AppendOnlyLog])
+            .await
+            .unwrap();
+        for (mutation_id, payload) in [
+            ("22".repeat(32), b"second".as_slice()),
+            ("11".repeat(32), b"first".as_slice()),
+        ] {
+            service
+                .backends
+                .append(
+                    service.resource_path(&resource.key),
+                    encode_core_entry(&mutation_id, payload).unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            service.read_log_range(&resource, 0, 2).await.unwrap(),
+            vec![b"first".to_vec(), b"second".to_vec()]
+        );
+        let index = service.core_mutation_indexes.lock().await;
+        assert!(!index[&storage_id(&resource.key)].physical_ids_sorted);
+    }
+
+    #[tokio::test]
+    async fn log_read_tracks_ordered_appends_without_rebuilding_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        assert!(matches!(
+            service
+                .handle(
+                    "log.app",
+                    Request::RegisterResource(resource("ordered", ResourceKind::AppendOnlyLog)),
+                )
+                .await,
+            Response::Resource(_)
+        ));
+        let resource = service
+            .owned_resource("log.app", "ordered", &[ResourceKind::AppendOnlyLog])
+            .await
+            .unwrap();
+
+        service.ensure_core_mutation_index(&resource).await.unwrap();
+        assert_eq!(
+            service.append_core_block(&resource, b"one".to_vec()).await.unwrap().len(),
+            160
+        );
+        service.append_core_block(&resource, b"two".to_vec()).await.unwrap();
+
+        assert_eq!(
+            service.read_log_range(&resource, 1, 1).await.unwrap(),
+            vec![b"two".to_vec()]
+        );
+        let index = service.core_mutation_indexes.lock().await;
+        let index = &index[&storage_id(&resource.key)];
+        assert!(index.physical_ids_sorted);
+        assert_eq!(index.physical_length, 2);
+    }
+
+    #[tokio::test]
+    async fn log_read_fast_path_stays_within_indexed_snapshot_length() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        assert!(matches!(
+            service
+                .handle(
+                    "log.app",
+                    Request::RegisterResource(resource("snapshot", ResourceKind::AppendOnlyLog)),
+                )
+                .await,
+            Response::Resource(_)
+        ));
+        let resource = service
+            .owned_resource("log.app", "snapshot", &[ResourceKind::AppendOnlyLog])
+            .await
+            .unwrap();
+        service.append_core_block(&resource, b"one".to_vec()).await.unwrap();
+        service.ensure_core_mutation_index(&resource).await.unwrap();
+
+        let unseen_id = "22".repeat(80);
+        service
+            .backends
+            .append(
+                service.resource_path(&resource.key),
+                encode_core_entry(&unseen_id, b"two").unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            service.read_log_range(&resource, 0, 2).await.unwrap(),
+            vec![b"one".to_vec()]
+        );
     }
 
     #[tokio::test]

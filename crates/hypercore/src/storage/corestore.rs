@@ -1277,14 +1277,19 @@ impl CorestoreDb {
 
         let core_dirs = legacy_core_directories(&self.root.join("cores"))?;
 
-        let seed = match std::fs::read(self.root.join("primary-key")) {
-            Ok(seed) => Some(
-                seed.try_into()
-                    .map_err(|_| HypercoreError::CorruptStorage {
+        let seed_path = self.root.join("primary-key");
+        let seed = match File::open(&seed_path) {
+            Ok(mut file) => {
+                if file.metadata()?.len() != 32 {
+                    return Err(HypercoreError::CorruptStorage {
                         store: Store::Oplog,
                         context: Some("Legacy Corestore primary-key must be 32 bytes".into()),
-                    })?,
-            ),
+                    });
+                }
+                let mut seed = [0u8; 32];
+                file.read_exact(&mut seed)?;
+                Some(seed)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };

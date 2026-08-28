@@ -4421,6 +4421,34 @@ impl CenteralService {
             }
             _ => {}
         }
+        let incoming_kv_revision = match (&resource.kind, &mutation) {
+            (ResourceKind::KeyValue, ResourceMutation::CoreBlock { block }) => {
+                let Ok(operation) = centeral_core::kv::KvOp::decode(block) else {
+                    return;
+                };
+                if operation
+                    .value
+                    .as_ref()
+                    .is_some_and(|value| value.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES)
+                {
+                    return;
+                }
+                Some(operation.revision.counter)
+            }
+            (ResourceKind::AppendOnlyLog, ResourceMutation::CoreBlock { block })
+                if block.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES =>
+            {
+                return;
+            }
+            (
+                ResourceKind::Hyperdrive | ResourceKind::BlobStore,
+                ResourceMutation::FilePut { bytes, .. },
+            ) if bytes.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES =>
+            {
+                return;
+            }
+            _ => None,
+        };
         let sender_device = hex::encode(peer);
         let sender = self.peer_account_id(peer);
         let resource_storage_id = storage_id(&resource.key);
@@ -4549,6 +4577,32 @@ impl CenteralService {
         ) else {
             return;
         };
+
+        if let Some(incoming_counter) = incoming_kv_revision {
+            let mut state = self.state.lock().await;
+            let previous = state
+                .kv_revision_sequences
+                .get(&resource_storage_id)
+                .copied();
+            if incoming_counter > previous.unwrap_or(0) {
+                state
+                    .kv_revision_sequences
+                    .insert(resource_storage_id.clone(), incoming_counter);
+                if self.persist(&state).is_err() {
+                    match previous {
+                        Some(counter) => {
+                            state
+                                .kv_revision_sequences
+                                .insert(resource_storage_id.clone(), counter);
+                        }
+                        None => {
+                            state.kv_revision_sequences.remove(&resource_storage_id);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
 
         // Exact core dedupe is rebuilt lazily from authoritative core blocks after
         // restart, then cached in memory. File mutations use per-path revisions below.
@@ -12989,6 +13043,144 @@ mod tests {
                 .await,
             Response::Value(Some(b"from phone".to_vec()))
         );
+    }
+
+    #[tokio::test]
+    async fn replicated_kv_revision_advances_durable_local_clock() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [73; 32];
+        service.state.lock().await.devices.push(DeviceRecord {
+            id: hex::encode(peer),
+            name: "Phone".into(),
+            platform: "android".into(),
+            added_at: 1,
+            last_seen_at: 1,
+            current: false,
+            revoked: false,
+        });
+        let resource = ResourceRecord {
+            key: ResourceKey {
+                app_id: "sync.app".into(),
+                resource_id: "shared-kv".into(),
+            },
+            display_name: "Shared KV".into(),
+            kind: ResourceKind::KeyValue,
+            public_key: String::new(),
+            metadata: BTreeMap::new(),
+        };
+        let storage = storage_id(&resource.key);
+        let mutation_id = format!(
+            "{:016x}{}{}{}",
+            1_u64,
+            hex::encode(peer),
+            storage,
+            "00".repeat(8)
+        );
+        let remote_counter = 500_u64;
+        let block = centeral_core::kv::KvOp::put(
+            "key",
+            b"remote".to_vec(),
+            centeral_core::kv::Revision {
+                counter: remote_counter,
+                writer: peer,
+            },
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+
+        service
+            .apply_resource_mutation(
+                peer,
+                "",
+                resource.clone(),
+                &mutation_id,
+                ResourceMutation::CoreBlock { block },
+            )
+            .await;
+        assert_eq!(
+            service
+                .state
+                .lock()
+                .await
+                .kv_revision_sequences
+                .get(&storage),
+            Some(&remote_counter)
+        );
+        drop(service);
+
+        let reopened = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let local = encode_kv_operation(
+            &reopened.state,
+            &resource.key,
+            "key".into(),
+            Some(b"local".to_vec()),
+        )
+        .await
+        .unwrap();
+        let local = centeral_core::kv::KvOp::decode(&local).unwrap();
+        assert_eq!(local.revision.counter, remote_counter + 1);
+    }
+
+    #[tokio::test]
+    async fn replicated_resource_mutations_obey_application_payload_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [74; 32];
+        service.state.lock().await.devices.push(DeviceRecord {
+            id: hex::encode(peer),
+            name: "Phone".into(),
+            platform: "android".into(),
+            added_at: 1,
+            last_seen_at: 1,
+            current: false,
+            revoked: false,
+        });
+        let resource = ResourceRecord {
+            key: ResourceKey {
+                app_id: "sync.app".into(),
+                resource_id: "oversized-kv".into(),
+            },
+            display_name: "Oversized KV".into(),
+            kind: ResourceKind::KeyValue,
+            public_key: String::new(),
+            metadata: BTreeMap::new(),
+        };
+        let storage = storage_id(&resource.key);
+        let mutation_id = format!(
+            "{:016x}{}{}{}",
+            1_u64,
+            hex::encode(peer),
+            storage,
+            "00".repeat(8)
+        );
+        let block = centeral_core::kv::KvOp::put(
+            "key",
+            vec![0; MAX_LOCAL_BINARY_PAYLOAD_BYTES + 1],
+            centeral_core::kv::Revision {
+                counter: 1,
+                writer: peer,
+            },
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        assert!(block.len() <= MAX_RESOURCE_MUTATION_BYTES);
+
+        service
+            .apply_resource_mutation(
+                peer,
+                "",
+                resource.clone(),
+                &mutation_id,
+                ResourceMutation::CoreBlock { block },
+            )
+            .await;
+
+        let state = service.state.lock().await;
+        assert!(!state.resources.iter().any(|item| item.key == resource.key));
+        assert!(!state.kv_revision_sequences.contains_key(&storage));
     }
 
     #[tokio::test]

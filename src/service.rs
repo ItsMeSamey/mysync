@@ -630,6 +630,8 @@ pub struct CenteralService {
     file_mutation_locks: Arc<
         std::sync::Mutex<HashMap<(String, String), std::sync::Weak<Mutex<()>>>>,
     >,
+    resource_lifecycle_locks:
+        Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     event_notify: Arc<Notify>,
     app_event_notifies: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Notify>>>>,
     state_key: Option<[u8; 32]>,
@@ -792,6 +794,7 @@ impl CenteralService {
             core_mutation_indexes: Arc::new(Mutex::new(HashMap::new())),
             core_mutation_index_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             file_mutation_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            resource_lifecycle_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             event_notify: Arc::new(Notify::new()),
             app_event_notifies: Arc::new(std::sync::Mutex::new(HashMap::new())),
             state_key,
@@ -5212,6 +5215,23 @@ impl CenteralService {
         }
     }
 
+    fn resource_lifecycle_lock(&self, resource_storage_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .resource_lifecycle_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = locks
+            .get(resource_storage_id)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(resource_storage_id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
     fn core_mutation_index_lock(&self, resource_storage_id: &str) -> Arc<Mutex<()>> {
         let mut locks = self
             .core_mutation_index_locks
@@ -5533,6 +5553,8 @@ impl CenteralService {
             app_id: app_id.to_string(),
             resource_id: registration.id,
         };
+        let storage = storage_id(&key);
+        let _lifecycle_guard = self.resource_lifecycle_lock(&storage).lock_owned().await;
         {
             let state = self.state.lock().await;
             if let Some(existing) = state.resources.iter().find(|item| item.key == key) {
@@ -5547,11 +5569,9 @@ impl CenteralService {
             if state.resources.len() >= MAX_ACCOUNT_RESOURCES {
                 return rejected("resource_limit", "resource registration limit reached");
             }
-            if !state.pending_resource_deletions.contains(&key) {
+            if state.pending_resource_deletions.contains(&key) {
                 drop(state);
-            } else {
-                drop(state);
-                if let Err(error) = self.finish_resource_deletion(&key).await {
+                if let Err(error) = self.finish_resource_deletion_locked(&key).await {
                     return rejected("storage", &error);
                 }
             }
@@ -5606,6 +5626,22 @@ impl CenteralService {
     }
 
     async fn finish_resource_deletion(&self, key: &ResourceKey) -> Result<(), String> {
+        let storage = storage_id(key);
+        let _lifecycle_guard = self.resource_lifecycle_lock(&storage).lock_owned().await;
+        self.finish_resource_deletion_locked(key).await
+    }
+
+    async fn finish_resource_deletion_locked(&self, key: &ResourceKey) -> Result<(), String> {
+        // Keep the state lock across physical deletion. Resource deletion is rare, and this
+        // prevents account/group replication from resurrecting the same key between the
+        // pending-state check and removal of its backend directory.
+        let mut state = self.state.lock().await;
+        if !state.pending_resource_deletions.contains(key)
+            || state.resources.iter().any(|resource| resource.key == *key)
+        {
+            return Ok(());
+        }
+
         let path = self.resource_path(key);
         self.backends.close(path.clone()).await?;
         match tokio::fs::remove_dir_all(&path).await {
@@ -5616,10 +5652,6 @@ impl CenteralService {
 
         let storage = storage_id(key);
         self.core_mutation_indexes.lock().await.remove(&storage);
-        let mut state = self.state.lock().await;
-        if !state.pending_resource_deletions.contains(key) {
-            return Ok(());
-        }
         let previous_pending = state.pending_resource_deletions.clone();
         let previous_mutation_sequence = state.resource_mutation_sequences.remove(&storage);
         state.pending_resource_deletions.retain(|pending| pending != key);

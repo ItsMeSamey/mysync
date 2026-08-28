@@ -8,6 +8,7 @@ use crate::cmd::chat::probe;
 
 /// Default capacity for the shared receiver-side message-hash dedup ring.
 pub const DEDUP_RING_CAPACITY: usize = 1000;
+pub const MAX_PENDING_MESSAGES: usize = 4096;
 
 /// Bounded FIFO set of message hashes seen by the receiver.
 ///
@@ -115,6 +116,7 @@ type BufferedByPrev = HashMap<[u8; 32], (PendingMessage, Instant)>;
 pub struct ChainGate {
     last_released: HashMap<ChainKey, [u8; 32]>,
     pending: HashMap<ChainKey, BufferedByPrev>,
+    pending_count: usize,
 }
 
 #[derive(Debug)]
@@ -122,6 +124,7 @@ pub enum SubmitOutcome {
     Released,
     Buffered { missing_predecessor: [u8; 32] },
     Duplicate,
+    Capacity,
 }
 
 impl ChainGate {
@@ -129,6 +132,7 @@ impl ChainGate {
         Self {
             last_released: HashMap::new(),
             pending: HashMap::new(),
+            pending_count: 0,
         }
     }
 
@@ -165,10 +169,13 @@ impl ChainGate {
             return SubmitOutcome::Released;
         }
 
-        self.pending
-            .entry(key)
-            .or_default()
-            .insert(prev, (msg, Instant::now()));
+        let per_chain = self.pending.entry(key).or_default();
+        if !per_chain.contains_key(&prev) && self.pending_count >= MAX_PENDING_MESSAGES {
+            return SubmitOutcome::Capacity;
+        }
+        if per_chain.insert(prev, (msg, Instant::now())).is_none() {
+            self.pending_count += 1;
+        }
         SubmitOutcome::Buffered {
             missing_predecessor: prev,
         }
@@ -217,6 +224,7 @@ impl ChainGate {
             let Some((msg, _)) = next else {
                 return;
             };
+            self.pending_count -= 1;
             self.release(msg, dedup, tx);
         }
     }
@@ -257,6 +265,7 @@ impl ChainGate {
             if let Some(per_chain) = self.pending.get_mut(&key) {
                 for prev in &expired_prevs {
                     if let Some((mut m, _)) = per_chain.remove(prev) {
+                        self.pending_count -= 1;
                         m.display.late = true;
                         expired_msgs.push(m);
                     }
@@ -291,7 +300,26 @@ impl ChainGate {
     /// as the `Receiving... (N)` count — non-zero indicates the receiver is
     /// holding back messages until the chain completes.
     pub fn pending_count(&self) -> usize {
-        self.pending.values().map(|per_chain| per_chain.len()).sum()
+        self.pending_count
+    }
+
+    /// Drop chain state for feeds that are no longer active and return any
+    /// predecessor hashes whose refetches can be abandoned.
+    pub fn retain_feeds(&mut self, active: &HashSet<[u8; 32]>) -> Vec<[u8; 32]> {
+        self.last_released.retain(|(_, feed), _| active.contains(feed));
+        let mut removed = Vec::new();
+        let mut removed_count = 0usize;
+        self.pending.retain(|(_, feed), per_chain| {
+            if active.contains(feed) {
+                true
+            } else {
+                removed_count += per_chain.len();
+                removed.extend(per_chain.keys().copied());
+                false
+            }
+        });
+        self.pending_count -= removed_count;
+        removed
     }
 }
 
@@ -664,6 +692,39 @@ mod tests {
         // sanity: order is correct
         let got = collect(&mut rx);
         assert_eq!(got, vec!["msg-1", "msg-2", "msg-3", "msg-4"]);
+    }
+
+    #[test]
+    fn pending_messages_are_bounded_and_expired_feeds_are_pruned() {
+        let (tx, _rx) = unbounded_channel();
+        let mut g = ChainGate::new();
+        let mut d = DedupRing::new(MAX_PENDING_MESSAGES + 1);
+        let feed = [0xA1; 32];
+
+        assert!(matches!(
+            g.submit(msg_on_feed(1, feed, 1, 0, 1), &mut d, &tx),
+            SubmitOutcome::Released
+        ));
+        for i in 0..MAX_PENDING_MESSAGES {
+            let own = ((i % 250) + 2) as u8;
+            let prev = ((i % 250) + 3) as u8;
+            let id = ((i / 250) % 250 + 2) as u8;
+            let feed = [((i / (250 * 250)) % 250 + 1) as u8; 32];
+            let _ = g.submit(msg_on_feed(id, feed, own, prev, i as u64 + 2), &mut d, &tx);
+        }
+        assert_eq!(g.pending_count(), MAX_PENDING_MESSAGES);
+
+        let outcome = g.submit(
+            msg_on_feed(251, [0xEE; 32], 252, 253, 9999),
+            &mut d,
+            &tx,
+        );
+        assert!(matches!(outcome, SubmitOutcome::Capacity));
+
+        let mut active = HashSet::new();
+        active.insert(feed);
+        g.retain_feeds(&active);
+        assert_eq!(g.pending_count(), 0);
     }
 
     #[test]

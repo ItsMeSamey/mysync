@@ -104,6 +104,11 @@ impl KnownFeed {
 }
 
 const MAX_SUMMARY_DEPTH: usize = 100;
+const MAX_KNOWN_FEEDS: usize = 4096;
+const MAX_COLD_START_MESSAGES: usize = 8192;
+const DISCOVERY_QUEUE: usize = 1024;
+const REFETCH_QUEUE: usize = 256;
+const FEED_FETCH_CONCURRENCY: usize = 64;
 const FEED_EXPIRY_SECS: u64 = 20 * 60;
 const DISCOVERY_INTERVAL_SECS: u64 = 8;
 const GAP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -121,7 +126,7 @@ fn spawn_refetch(
     hash: [u8; 32],
     owner: [u8; 32],
     feed_pubkey: [u8; 32],
-    tx: mpsc::UnboundedSender<RefetchResult>,
+    tx: mpsc::Sender<RefetchResult>,
     status: Arc<StatusState>,
 ) {
     tokio::spawn(async move {
@@ -130,21 +135,25 @@ fn spawn_refetch(
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             if let Ok(Some(data)) = tracked_immutable_get(&handle, hash, &status).await {
-                let _ = tx.send(RefetchResult {
-                    hash,
-                    owner,
-                    feed_pubkey,
-                    data: Some(data),
-                });
+                let _ = tx
+                    .send(RefetchResult {
+                        hash,
+                        owner,
+                        feed_pubkey,
+                        data: Some(data),
+                    })
+                    .await;
                 return;
             }
         }
-        let _ = tx.send(RefetchResult {
-            hash,
-            owner,
-            feed_pubkey,
-            data: None,
-        });
+        let _ = tx
+            .send(RefetchResult {
+                hash,
+                owner,
+                feed_pubkey,
+                data: None,
+            })
+            .await;
     });
 }
 
@@ -192,7 +201,7 @@ fn submit_to_gate(
     dedup: &mut DedupRing,
     msg_tx: &mpsc::UnboundedSender<DisplayMessage>,
     pending_refetches: &mut HashSet<[u8; 32]>,
-    refetch_tx: &mpsc::UnboundedSender<RefetchResult>,
+    refetch_tx: &mpsc::Sender<RefetchResult>,
     handle: &HyperDhtHandle,
     status: &Arc<StatusState>,
 ) {
@@ -215,6 +224,19 @@ fn submit_to_gate(
     }
 }
 
+fn observe_feed(known_feeds: &mut HashMap<[u8; 32], KnownFeed>, public_key: [u8; 32]) {
+    if let Some(feed) = known_feeds.get_mut(&public_key) {
+        feed.last_active = Instant::now();
+    } else if known_feeds.len() < MAX_KNOWN_FEEDS {
+        known_feeds.insert(public_key, KnownFeed::new());
+    }
+}
+
+fn extend_backlog(backlog: &mut Vec<PendingMessage>, messages: Vec<PendingMessage>) {
+    let remaining = MAX_COLD_START_MESSAGES.saturating_sub(backlog.len());
+    backlog.extend(messages.into_iter().take(remaining));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_reader(
     handle: HyperDhtHandle,
@@ -231,7 +253,7 @@ pub async fn run_reader(
     let mut backlog: Vec<PendingMessage> = Vec::new();
     let mut gate = ChainGate::new();
     let mut pending_refetches: HashSet<[u8; 32]> = HashSet::new();
-    let (refetch_tx, mut refetch_rx) = mpsc::unbounded_channel::<RefetchResult>();
+    let (refetch_tx, mut refetch_rx) = mpsc::channel::<RefetchResult>(REFETCH_QUEUE);
 
     if let Some(pk) = self_feed_pubkey {
         known_feeds.insert(pk, KnownFeed::new());
@@ -263,9 +285,7 @@ pub async fn run_reader(
             }
             for result in &results {
                 for peer in &result.peers {
-                    known_feeds
-                        .entry(peer.public_key)
-                        .or_insert_with(KnownFeed::new);
+                    observe_feed(&mut known_feeds, peer.public_key);
                 }
             }
         }
@@ -273,81 +293,85 @@ pub async fn run_reader(
 
     // --- Cold-start: fetch all feed records concurrently ---
     let feed_pks: Vec<[u8; 32]> = known_feeds.keys().copied().collect();
-    let mget_futures: Vec<_> = feed_pks
-        .iter()
-        .map(|pk| {
-            let h = handle.clone();
-            let pk = *pk;
-            let status = status.clone();
-            async move { (pk, tracked_mutable_get(&h, &pk, 0, &status).await) }
-        })
-        .collect();
+    for feed_batch in feed_pks.chunks(FEED_FETCH_CONCURRENCY) {
+        let mget_futures: Vec<_> = feed_batch
+            .iter()
+            .map(|pk| {
+                let h = handle.clone();
+                let pk = *pk;
+                let status = status.clone();
+                async move { (pk, tracked_mutable_get(&h, &pk, 0, &status).await) }
+            })
+            .collect();
 
-    for (feed_pk, result) in join_all(mget_futures).await {
-        if let Ok(Some(mget)) = result {
-            if let Ok(record) = FeedRecord::deserialize(&mget.value) {
-                if !crypto::verify_ownership_proof(
-                    &record.id_pubkey,
-                    &feed_pk,
-                    &channel_key,
-                    &record.ownership_proof,
-                ) {
-                    continue;
-                }
-
-                debug::log_event(
-                    "Feed record discovered",
-                    "mutable_get",
-                    &format!(
-                        "feed_pubkey={}, id_pubkey={}, msg_count={}, next_feed={}",
-                        debug::short_key(&feed_pk),
-                        debug::short_key(&record.id_pubkey),
-                        record.msg_count,
-                        debug::short_key(&record.next_feed_pubkey),
-                    ),
-                );
-
-                if let Some(feed_info) = known_feeds.get_mut(&feed_pk) {
-                    feed_info.id_pubkey = record.id_pubkey;
-                    feed_info.last_seq = mget.seq;
-                }
-
-                let msgs = fetch_and_validate_messages(
-                    &handle,
-                    &message_key,
-                    &record.msg_hashes,
-                    &record.id_pubkey,
-                    feed_pk,
-                    &mut dedup,
-                    &profile_name,
-                    &self_id_pubkey,
-                    &status,
-                )
-                .await;
-
-                if let Some(newest_hash) = record.msg_hashes.first() {
-                    if let Some(feed_info) = known_feeds.get_mut(&feed_pk) {
-                        feed_info.last_msg_hash = *newest_hash;
+        for (feed_pk, result) in join_all(mget_futures).await {
+            if let Ok(Some(mget)) = result {
+                if let Ok(record) = FeedRecord::deserialize(&mget.value) {
+                    if !crypto::verify_ownership_proof(
+                        &record.id_pubkey,
+                        &feed_pk,
+                        &channel_key,
+                        &record.ownership_proof,
+                    ) {
+                        continue;
                     }
-                }
 
-                backlog.extend(msgs);
+                    debug::log_event(
+                        "Feed record discovered",
+                        "mutable_get",
+                        &format!(
+                            "feed_pubkey={}, id_pubkey={}, msg_count={}, next_feed={}",
+                            debug::short_key(&feed_pk),
+                            debug::short_key(&record.id_pubkey),
+                            record.msg_count,
+                            debug::short_key(&record.next_feed_pubkey),
+                        ),
+                    );
 
-                fetch_summary_history(
-                    &handle,
-                    &message_key,
-                    record.summary_hash,
-                    &record.id_pubkey,
-                    feed_pk,
-                    &mut dedup,
-                    &mut backlog,
-                    &profile_name,
-                    &self_id_pubkey,
-                    &status,
-                )
-                .await;
-                if let Some(feed_info) = known_feeds.get_mut(&feed_pk) {
-                    feed_info.last_summary_hash_seen = record.summary_hash;
+                    if let Some(feed_info) = known_feeds.get_mut(&feed_pk) {
+                        feed_info.id_pubkey = record.id_pubkey;
+                        feed_info.last_seq = mget.seq;
+                    }
+
+                    let msgs = fetch_and_validate_messages(
+                        &handle,
+                        &message_key,
+                        &record.msg_hashes,
+                        &record.id_pubkey,
+                        feed_pk,
+                        &mut dedup,
+                        &profile_name,
+                        &self_id_pubkey,
+                        &status,
+                    )
+                    .await;
+
+                    if let Some(newest_hash) = record.msg_hashes.first() {
+                        if let Some(feed_info) = known_feeds.get_mut(&feed_pk) {
+                            feed_info.last_msg_hash = *newest_hash;
+                        }
+                    }
+
+                    extend_backlog(&mut backlog, msgs);
+
+                    if backlog.len() < MAX_COLD_START_MESSAGES {
+                        fetch_summary_history(
+                            &handle,
+                            &message_key,
+                            record.summary_hash,
+                            &record.id_pubkey,
+                            feed_pk,
+                            &mut dedup,
+                            &mut backlog,
+                            &profile_name,
+                            &self_id_pubkey,
+                            &status,
+                        )
+                        .await;
+                    }
+                    if let Some(feed_info) = known_feeds.get_mut(&feed_pk) {
+                        feed_info.last_summary_hash_seen = record.summary_hash;
+                    }
                 }
             }
         }
@@ -383,7 +407,7 @@ pub async fn run_reader(
     // --- Steady-state: discovery and feed polling run independently ---
 
     // Discovery task: runs on its own timer, sends newly-found feed pubkeys
-    let (disc_tx, mut disc_rx) = mpsc::unbounded_channel::<[u8; 32]>();
+    let (disc_tx, mut disc_rx) = mpsc::channel::<[u8; 32]>(DISCOVERY_QUEUE);
     {
         let handle = handle.clone();
         let status = status.clone();
@@ -444,17 +468,11 @@ pub async fn run_reader(
             }
             pk = disc_rx.recv() => {
                 if let Some(pk) = pk {
-                    known_feeds
-                        .entry(pk)
-                        .and_modify(|f| f.last_active = Instant::now())
-                        .or_insert_with(KnownFeed::new);
+                    observe_feed(&mut known_feeds, pk);
                 }
                 // Drain any additional queued discoveries without blocking
                 while let Ok(pk) = disc_rx.try_recv() {
-                    known_feeds
-                        .entry(pk)
-                        .and_modify(|f| f.last_active = Instant::now())
-                        .or_insert_with(KnownFeed::new);
+                    observe_feed(&mut known_feeds, pk);
                 }
                 status.set_feed_count(known_feeds.len());
                 continue;
@@ -463,15 +481,16 @@ pub async fn run_reader(
 
         // Drain any discoveries that arrived while we were sleeping
         while let Ok(pk) = disc_rx.try_recv() {
-            known_feeds
-                .entry(pk)
-                .and_modify(|f| f.last_active = Instant::now())
-                .or_insert_with(KnownFeed::new);
+            observe_feed(&mut known_feeds, pk);
         }
 
         // Expire feeds inactive for longer than DHT TTL
         let now = Instant::now();
         known_feeds.retain(|_pk, f| now.duration_since(f.last_active).as_secs() < FEED_EXPIRY_SECS);
+        let active_feeds: HashSet<[u8; 32]> = known_feeds.keys().copied().collect();
+        for predecessor in gate.retain_feeds(&active_feeds) {
+            pending_refetches.remove(&predecessor);
+        }
 
         // --- Feed polling: fetch all due feeds concurrently ---
         let due_feeds: Vec<([u8; 32], u64)> = known_feeds
@@ -497,18 +516,20 @@ pub async fn run_reader(
         }
 
         let poll_start = Instant::now();
-        let poll_futures: Vec<_> = due_feeds
-            .iter()
-            .map(|(pk, cached_seq)| {
-                let h = handle.clone();
-                let pk = *pk;
-                let seq = *cached_seq;
-                let status = status.clone();
-                async move { (pk, tracked_mutable_get(&h, &pk, seq, &status).await) }
-            })
-            .collect();
-
-        let poll_results = join_all(poll_futures).await;
+        let mut poll_results = Vec::with_capacity(due_feeds.len());
+        for feed_batch in due_feeds.chunks(FEED_FETCH_CONCURRENCY) {
+            let poll_futures: Vec<_> = feed_batch
+                .iter()
+                .map(|(pk, cached_seq)| {
+                    let h = handle.clone();
+                    let pk = *pk;
+                    let seq = *cached_seq;
+                    let status = status.clone();
+                    async move { (pk, tracked_mutable_get(&h, &pk, seq, &status).await) }
+                })
+                .collect();
+            poll_results.extend(join_all(poll_futures).await);
+        }
 
         if debug::is_enabled() {
             let elapsed_ms = poll_start.elapsed().as_millis();
@@ -671,7 +692,7 @@ pub async fn run_reader(
 async fn run_discovery(
     handle: HyperDhtHandle,
     channel_key: [u8; 32],
-    disc_tx: mpsc::UnboundedSender<[u8; 32]>,
+    disc_tx: mpsc::Sender<[u8; 32]>,
     status: Arc<StatusState>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(DISCOVERY_INTERVAL_SECS));
@@ -707,7 +728,7 @@ async fn run_discovery(
                 }
                 for result in &results {
                     for peer in &result.peers {
-                        if disc_tx.send(peer.public_key).is_err() {
+                        if disc_tx.send(peer.public_key).await.is_err() {
                             return; // polling loop dropped, shut down
                         }
                         new_feeds += 1;
@@ -878,7 +899,10 @@ async fn fetch_summary_history(
     status: &Arc<StatusState>,
 ) {
     let mut depth = 0;
-    while summary_hash != [0u8; 32] && depth < MAX_SUMMARY_DEPTH {
+    while summary_hash != [0u8; 32]
+        && depth < MAX_SUMMARY_DEPTH
+        && backlog.len() < MAX_COLD_START_MESSAGES
+    {
         depth += 1;
         let data = match tracked_immutable_get(handle, summary_hash, status).await {
             Ok(Some(d)) => d,
@@ -905,7 +929,7 @@ async fn fetch_summary_history(
             status,
         )
         .await;
-        backlog.extend(msgs);
+        extend_backlog(backlog, msgs);
 
         summary_hash = block.prev_summary_hash;
     }

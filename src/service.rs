@@ -3026,6 +3026,14 @@ impl CenteralService {
             .iter()
             .position(|request| request.public_key == public_key && !request.incoming);
         if state.connection_policy == ConnectionPolicy::Mutual && outgoing.is_some() {
+            if !person_capacity_available(&state.people, &public_key)
+                || !connection_decision_capacity_available(
+                    &state.pending_connection_decisions,
+                    &public_key,
+                )
+            {
+                return;
+            }
             let previous_requests = state.connection_requests.clone();
             let previous_people = state.people.clone();
             let previous_decisions = state.pending_connection_decisions.clone();
@@ -3119,6 +3127,9 @@ impl CenteralService {
                         && person.status == ConnectionStatus::Connected
                 })
             };
+        }
+        if accepted && !person_capacity_available(&state.people, &public_key) {
+            return false;
         }
         let previous_requests = state.connection_requests.clone();
         let previous_people = accepted.then(|| state.people.clone());
@@ -6822,6 +6833,18 @@ impl Handler for CenteralService {
                 let mut event_rollback = None;
                 let mut revision_rollback = None;
                 let mutually_accepted = if incoming {
+                    if !person_capacity_available(&state.people, &public_key) {
+                        return rejected("people_limit", "connected-account limit reached");
+                    }
+                    if !connection_decision_capacity_available(
+                        &state.pending_connection_decisions,
+                        &public_key,
+                    ) {
+                        return rejected(
+                            "connection_decisions",
+                            "pending connection-decision limit reached",
+                        );
+                    }
                     previous_requests = Some(state.connection_requests.clone());
                     previous_people = Some(state.people.clone());
                     previous_decisions = Some(state.pending_connection_decisions.clone());
@@ -6915,6 +6938,19 @@ impl Handler for CenteralService {
                 else {
                     return rejected("not_found", "incoming connection request does not exist");
                 };
+                let request_public_key = state.connection_requests[index].public_key.clone();
+                if accept && !person_capacity_available(&state.people, &request_public_key) {
+                    return rejected("people_limit", "connected-account limit reached");
+                }
+                if !connection_decision_capacity_available(
+                    &state.pending_connection_decisions,
+                    &request_public_key,
+                ) {
+                    return rejected(
+                        "connection_decisions",
+                        "pending connection-decision limit reached",
+                    );
+                }
                 let previous_requests = state.connection_requests.clone();
                 let previous_people = accept.then(|| state.people.clone());
                 let previous_decisions = state.pending_connection_decisions.clone();
@@ -6980,6 +7016,12 @@ impl Handler for CenteralService {
                     drop(state);
                     self.send_pending_disconnect_to_account(&public_key).await;
                     return Response::Applied;
+                }
+                if state.pending_disconnects.len() >= MAX_PENDING_CONNECTION_REQUESTS {
+                    return rejected(
+                        "disconnect_limit",
+                        "pending account-disconnect limit reached",
+                    );
                 }
                 let rollback = snapshot_account_disconnect(&state, &public_key);
                 let closed = Self::remove_account_connection(&mut state, &public_key);
@@ -8974,6 +9016,18 @@ fn events_after(
         .take(limit.min(MAX_EVENT_POLL) as usize)
         .cloned()
         .collect()
+}
+
+fn person_capacity_available(people: &[AccountRecord], public_key: &str) -> bool {
+    people.iter().any(|person| person.public_key == public_key)
+        || people.len() < MAX_ACCOUNT_PEOPLE
+}
+
+fn connection_decision_capacity_available(
+    decisions: &BTreeMap<String, bool>,
+    public_key: &str,
+) -> bool {
+    decisions.contains_key(public_key) || decisions.len() < MAX_PENDING_CONNECTION_REQUESTS
 }
 
 fn upsert_person(

@@ -104,6 +104,180 @@ fn run_man_pages(base_path: &Path) -> i32 {
 
 // ── Mode 1: Config initialization ───────────────────────────────────────────
 
+fn write_config_new(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let leaf = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+    let mut temporary_file = None;
+    for _ in 0..16 {
+        let temporary = parent.join(format!(
+            ".{leaf}.tmp-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => {
+                temporary_file = Some((temporary, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((temporary, mut file)) = temporary_file else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique config staging file",
+        ));
+    };
+    let write_result = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::hard_link(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    let _ = std::fs::remove_file(&temporary);
+    #[cfg(unix)]
+    if let Err(error) = std::fs::File::open(parent).and_then(|directory| directory.sync_all()) {
+        eprintln!(
+            "warning: config was committed but its parent directory could not be synced: {error}"
+        );
+    }
+    Ok(())
+}
+
+fn write_config_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let leaf = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+    let mut temporary_file = None;
+    for _ in 0..16 {
+        let temporary = parent.join(format!(
+            ".{leaf}.tmp-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => {
+                temporary_file = Some((temporary, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((temporary, mut file)) = temporary_file else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique config staging file",
+        ));
+    };
+    let write_result = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+
+    #[cfg(not(windows))]
+    let commit = std::fs::rename(&temporary, path);
+
+    #[cfg(windows)]
+    let commit = {
+        if !path.exists() {
+            std::fs::rename(&temporary, path)
+        } else {
+            let mut backup_dir = None;
+            for _ in 0..16 {
+                let candidate = parent.join(format!(
+                    ".config-backup-{}-{:016x}",
+                    std::process::id(),
+                    rand::random::<u64>()
+                ));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => {
+                        backup_dir = Some(candidate);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&temporary);
+                        return Err(error);
+                    }
+                }
+            }
+            let Some(backup_dir) = backup_dir else {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "failed to create unique config backup directory",
+                ));
+            };
+            let backup = backup_dir.join("previous");
+            if let Err(error) = std::fs::rename(path, &backup) {
+                let _ = std::fs::remove_dir(&backup_dir);
+                Err(error)
+            } else if let Err(error) = std::fs::rename(&temporary, path) {
+                if let Err(restore_error) = std::fs::rename(&backup, path) {
+                    eprintln!(
+                        "warning: config update failed ({error}) and previous config could not be restored ({restore_error}); backup remains at {}",
+                        backup.display()
+                    );
+                }
+                let _ = std::fs::remove_dir(&backup_dir);
+                Err(error)
+            } else {
+                if std::fs::remove_file(&backup).is_ok() {
+                    let _ = std::fs::remove_dir(&backup_dir);
+                }
+                Ok(())
+            }
+        }
+    };
+
+    if let Err(error) = commit {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    if let Err(error) = std::fs::File::open(parent).and_then(|directory| directory.sync_all()) {
+        eprintln!(
+            "warning: config was committed but its parent directory could not be synced: {error}"
+        );
+    }
+    Ok(())
+}
+
 fn run_config(args: InitArgs, ctx: InitContext) -> i32 {
     let config_path = resolve_config_path(&ctx.config_path);
 
@@ -142,7 +316,16 @@ fn run_config(args: InitArgs, ctx: InitContext) -> i32 {
         eprintln!("error: generated config is invalid: {e}");
         return 1;
     }
-    if let Err(e) = std::fs::write(&config_path, &content) {
+    let write_result = if args.force {
+        write_config_atomic(&config_path, &content)
+    } else {
+        write_config_new(&config_path, &content)
+    };
+    if let Err(e) = write_result {
+        if e.kind() == std::io::ErrorKind::AlreadyExists && !args.force {
+            println!("config already exists at {}", config_path.display());
+            return 0;
+        }
         eprintln!("error: failed to write config: {e}");
         return 1;
     }
@@ -250,7 +433,7 @@ fn run_update(config_path: &Path, args: &InitArgs) -> i32 {
         eprintln!("error: updated config is invalid: {e}");
         return 1;
     }
-    if let Err(e) = std::fs::write(config_path, content) {
+    if let Err(e) = write_config_atomic(config_path, &content) {
         eprintln!("error: failed to write config: {e}");
         return 1;
     }
@@ -375,6 +558,31 @@ mod tests {
     fn resolve_config_path_uses_cli_override() {
         let path = resolve_config_path(&Some("/tmp/custom.toml".to_string()));
         assert_eq!(path, PathBuf::from("/tmp/custom.toml"));
+    }
+
+    #[test]
+    fn atomic_config_write_replaces_complete_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "old").unwrap();
+        write_config_atomic(&path, "[network]\npublic = true\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[network]\npublic = true\n"
+        );
+        assert!(std::fs::read_dir(temp.path())
+            .unwrap()
+            .all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".tmp-")));
+    }
+
+    #[test]
+    fn new_config_write_never_clobbers_existing_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "existing").unwrap();
+        let error = write_config_new(&path, "replacement").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing");
     }
 
     #[test]

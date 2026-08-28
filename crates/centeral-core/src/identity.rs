@@ -120,7 +120,11 @@ impl AccountStore {
                     .parent()
                     .filter(|parent| !parent.as_os_str().is_empty())
                 {
-                    std::fs::File::open(parent)?.sync_all()?;
+                    // remove_file() is the commit point. A directory fsync
+                    // failure can reduce crash durability, but returning an
+                    // error here would tell callers the credential still
+                    // exists after it has already been removed.
+                    let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
                 }
                 Ok(true)
             }
@@ -152,6 +156,7 @@ impl AccountStore {
             std::process::id(),
             rand::random::<u128>()
         ));
+        let mut temporary_created = false;
         let result = (|| -> Result<()> {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -161,6 +166,7 @@ impl AccountStore {
                 options.mode(0o600);
             }
             let mut file = options.open(&temporary)?;
+            temporary_created = true;
             file.write_all(&data)?;
             file.sync_all()?;
             drop(file);
@@ -171,12 +177,14 @@ impl AccountStore {
                     Error::Io(error)
                 }
             })?;
-            std::fs::remove_file(&temporary)?;
+            // hard_link committed the identity. Staging cleanup and directory
+            // fsync are post-commit durability work, not transaction failure.
+            let _ = std::fs::remove_file(&temporary);
             #[cfg(unix)]
-            std::fs::File::open(parent)?.sync_all()?;
+            let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
             Ok(())
         })();
-        if result.is_err() {
+        if result.is_err() && temporary_created {
             let _ = std::fs::remove_file(&temporary);
         }
         result

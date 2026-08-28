@@ -3252,19 +3252,21 @@ impl SharedCore {
                     std::process::id(),
                     rand::random::<u64>()
                 ));
+                let mut temporary_created = false;
                 let write_result = (|| -> Result<(), HypercoreError> {
                     use std::io::Write;
                     let mut file = std::fs::OpenOptions::new()
                         .create_new(true)
                         .write(true)
                         .open(&temporary)?;
+                    temporary_created = true;
                     file.write_all(name.as_bytes())?;
                     file.sync_all()?;
                     drop(file);
                     std::fs::rename(&temporary, &name_path)?;
                     Ok(())
                 })();
-                if write_result.is_err() {
+                if write_result.is_err() && temporary_created {
                     let _ = std::fs::remove_file(&temporary);
                 }
                 write_result?;

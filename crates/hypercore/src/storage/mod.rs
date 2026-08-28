@@ -191,6 +191,137 @@ pub(crate) fn map_random_access_err(err: RandomAccessError) -> HypercoreError {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+struct RemoveFileOnDrop(PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RemoveDirOnDrop(Option<PathBuf>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RemoveDirOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf, HypercoreError> {
+    std::fs::create_dir_all(parent)?;
+    for _ in 0..16 {
+        let candidate = parent.join(format!(
+            ".{prefix}-{}-{:032x}",
+            std::process::id(),
+            rand::random::<u128>()
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique storage directory",
+    )
+    .into())
+}
+
+#[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
+struct CloneDiskRollback {
+    destination: PathBuf,
+    backup_container: Option<PathBuf>,
+    backup: Option<PathBuf>,
+    published: bool,
+    armed: bool,
+}
+
+#[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
+impl CloneDiskRollback {
+    fn new(destination: PathBuf) -> Self {
+        Self {
+            destination,
+            backup_container: None,
+            backup: None,
+            published: false,
+            armed: true,
+        }
+    }
+
+    fn set_backup(&mut self, container: PathBuf, backup: PathBuf) {
+        self.backup_container = Some(container);
+        self.backup = Some(backup);
+    }
+
+    fn mark_published(&mut self) {
+        self.published = true;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
+impl Drop for CloneDiskRollback {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+
+        if self.published && self.destination.exists() {
+            if let Err(error) = std::fs::remove_dir_all(&self.destination) {
+                tracing::warn!(
+                    destination = ?self.destination,
+                    %error,
+                    "failed to remove unpublished named-session clone"
+                );
+            }
+        }
+
+        if let Some(backup) = self.backup.as_ref()
+            && backup.exists()
+            && !self.destination.exists()
+            && let Err(error) = std::fs::rename(backup, &self.destination)
+        {
+            tracing::warn!(
+                backup = ?backup,
+                destination = ?self.destination,
+                %error,
+                "failed to restore named-session destination"
+            );
+        }
+
+        if let Some(container) = self.backup_container.as_ref()
+            && container.exists()
+            && std::fs::read_dir(container)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false)
+        {
+            let _ = std::fs::remove_dir(container);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn compact_sparse_file(path: &Path) -> Result<(), HypercoreError> {
     if !path.exists() {
         return Ok(());
@@ -216,13 +347,17 @@ fn compact_sparse_file(path: &Path) -> Result<(), HypercoreError> {
             Err(error) => return Err(error.into()),
         }
     }
-    let Some((tmp, mut target)) = tmp else {
+    let Some((tmp, target)) = tmp else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "failed to create unique compaction file",
         )
         .into());
     };
+    let _cleanup_tmp = RemoveFileOnDrop(tmp.clone());
+    // Keep the open handle newer than the cleanup guard so it closes first on
+    // every error path. Windows cannot unlink an open staging file.
+    let mut target = target;
 
     #[cfg(target_os = "linux")]
     {
@@ -278,20 +413,40 @@ fn install_compacted_file(path: &Path, tmp: &Path) -> Result<(), HypercoreError>
     std::fs::rename(tmp, path)?;
     #[cfg(windows)]
     {
-        // Windows cannot atomically rename over an existing file. Do not delete the
-        // original before installing the compacted copy: if that rename fails, keep
-        // the original recoverable and put it back in place.
-        let backup = path.with_extension(format!(
-            "compact-backup-{}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        std::fs::rename(path, &backup)?;
-        if let Err(error) = std::fs::rename(tmp, path) {
-            let _ = std::fs::rename(&backup, path);
+        // Windows cannot atomically rename over an existing file. Reserve a private
+        // backup directory first so a name collision can never overwrite or adopt a
+        // backup owned by another compaction attempt.
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let leaf = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("store");
+        let backup_container =
+            create_unique_directory(parent, &format!("{leaf}.compact-backup"))?;
+        let backup = backup_container.join("original");
+        if let Err(error) = std::fs::rename(path, &backup) {
+            let _ = std::fs::remove_dir(&backup_container);
             return Err(error.into());
         }
-        std::fs::remove_file(&backup)?;
+        if let Err(error) = std::fs::rename(tmp, path) {
+            if let Err(restore_error) = std::fs::rename(&backup, path) {
+                return Err(HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Compaction install failed ({error}) and restoring the original also failed ({restore_error}); original remains at {}",
+                        backup.display()
+                    ),
+                });
+            }
+            let _ = std::fs::remove_dir(&backup_container);
+            return Err(error.into());
+        }
+        if let Err(error) = std::fs::remove_file(&backup) {
+            // The compacted file is already authoritative at `path`. A cleanup
+            // failure must not make callers treat a committed compaction as failed.
+            tracing::warn!(?backup, %error, "failed to remove obsolete compaction backup");
+        } else if let Err(error) = std::fs::remove_dir(&backup_container) {
+            tracing::warn!(?backup_container, %error, "failed to remove compaction backup directory");
+        }
     }
     Ok(())
 }
@@ -1209,8 +1364,6 @@ impl Storage {
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(source_dir) = self.disk_dir.as_ref() {
-            use std::time::{SystemTime, UNIX_EPOCH};
-
             let parent = source_dir
                 .parent()
                 .ok_or_else(|| HypercoreError::InvalidOperation {
@@ -1223,30 +1376,19 @@ impl Storage {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("core");
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
             let snapshot_root = parent.join(".hypercore-snapshots");
-            let snapshot_dir =
-                snapshot_root.join(format!("{source_name}-{}-{nonce}", std::process::id()));
-            std::fs::create_dir_all(&snapshot_dir)?;
+            let snapshot_dir = create_unique_directory(&snapshot_root, source_name)?;
+            let mut cleanup_snapshot = RemoveDirOnDrop::new(snapshot_dir.clone());
 
-            let result = (|| -> Result<(), HypercoreError> {
-                for name in [
-                    "tree", "data", "bitfield", "oplog", "header", "mark", "group",
-                ] {
-                    copy_sparse_file(&source_dir.join(name), &snapshot_dir.join(name))?;
-                }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                let _ = std::fs::remove_dir_all(&snapshot_dir);
-                return Err(error);
+            for name in [
+                "tree", "data", "bitfield", "oplog", "header", "mark", "group",
+            ] {
+                copy_sparse_file(&source_dir.join(name), &snapshot_dir.join(name))?;
             }
 
             let mut snapshot = Self::new_disk(&snapshot_dir, false).await?;
             snapshot.ephemeral_disk_dir = true;
+            cleanup_snapshot.disarm();
             return Ok(snapshot);
         }
 
@@ -1256,74 +1398,72 @@ impl Storage {
     /// Clone the complete storage image to an independent disk directory.
     #[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
     pub(crate) async fn clone_disk(&mut self, dir: &PathBuf) -> Result<Self, HypercoreError> {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
         let parent = dir
             .parent()
             .ok_or_else(|| HypercoreError::InvalidOperation {
                 context: format!("Named-session path has no parent: {}", dir.display()),
             })?;
-        std::fs::create_dir_all(parent)?;
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
         let leaf = dir
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("session");
-        let staging = parent.join(format!(".{leaf}.tmp-{}-{nonce}", std::process::id()));
-        let backup = parent.join(format!(".{leaf}.old-{}-{nonce}", std::process::id()));
-        if staging.exists() {
-            std::fs::remove_dir_all(&staging)?;
+        let staging = create_unique_directory(parent, &format!("{leaf}.tmp"))?;
+        let mut cleanup_staging = RemoveDirOnDrop::new(staging.clone());
+
+        if let Some(source_dir) = self.disk_dir.as_ref() {
+            // Both sides are files. Prefer reflink/extent-aware copies over
+            // reading every logical byte through RandomAccess, especially
+            // for sparse Data/Tree files.
+            for name in [
+                "tree", "data", "bitfield", "oplog", "header", "mark", "group",
+            ] {
+                copy_sparse_file(&source_dir.join(name), &staging.join(name))?;
+            }
+        } else {
+            // Keep the target newer than the cleanup guard so every file handle
+            // closes before staging cleanup on errors or cancellation.
+            let mut target = Self::new_disk(&staging, true).await?;
+            self.copy_into(&mut target).await?;
+            // Close file handles before publishing the directory. This is
+            // required on Windows and makes the rename the sole visible commit
+            // point on Unix.
+            target.release_disk_handles();
         }
 
-        let result = async {
-            if let Some(source_dir) = self.disk_dir.as_ref() {
-                // Both sides are files. Prefer reflink/extent-aware copies over
-                // reading every logical byte through RandomAccess, especially
-                // for sparse Data/Tree files.
-                std::fs::create_dir_all(&staging)?;
-                for name in [
-                    "tree", "data", "bitfield", "oplog", "header", "mark", "group",
-                ] {
-                    copy_sparse_file(&source_dir.join(name), &staging.join(name))?;
-                }
-            } else {
-                let mut target = Self::new_disk(&staging, true).await?;
-                self.copy_into(&mut target).await?;
-                // Close file handles before publishing the directory. This is
-                // required on Windows and also makes the rename the sole visible
-                // commit point on Unix.
-                target.release_disk_handles();
+        let mut rollback = CloneDiskRollback::new(dir.clone());
+        if dir.exists() {
+            let backup_container = create_unique_directory(parent, &format!("{leaf}.old"))?;
+            let backup = backup_container.join("previous");
+            if let Err(error) = std::fs::rename(dir, &backup) {
+                let _ = std::fs::remove_dir(&backup_container);
+                return Err(error.into());
             }
+            rollback.set_backup(backup_container, backup);
+        }
 
-            if dir.exists() {
-                if backup.exists() {
-                    std::fs::remove_dir_all(&backup)?;
-                }
-                std::fs::rename(dir, &backup)?;
-            }
-            if let Err(error) = std::fs::rename(&staging, dir) {
-                if backup.exists() {
-                    let _ = std::fs::rename(&backup, dir);
-                }
-                return Err(HypercoreError::from(error));
-            }
-            if backup.exists() {
-                std::fs::remove_dir_all(&backup)?;
-            }
-            Self::new_disk(dir, false).await
-        }
-        .await;
+        std::fs::rename(&staging, dir)?;
+        cleanup_staging.disarm();
+        rollback.mark_published();
 
-        if staging.exists() {
-            let _ = std::fs::remove_dir_all(&staging);
+        // Reopen before committing the filesystem transaction. If reopening
+        // fails or this future is cancelled, the rollback guard removes the
+        // published clone and restores the previous destination.
+        let opened = Self::new_disk(dir, false).await?;
+        rollback.disarm();
+
+        // The new destination is authoritative once it has reopened. Failure to
+        // delete an obsolete backup must not turn a committed clone into Err.
+        if let Some(container) = rollback.backup_container.as_ref()
+            && let Err(error) = std::fs::remove_dir_all(container)
+        {
+            tracing::warn!(
+                backup = ?container,
+                %error,
+                "failed to remove obsolete named-session backup"
+            );
         }
-        if result.is_err() && backup.exists() && !dir.exists() {
-            let _ = std::fs::rename(&backup, dir);
-        }
-        result
+
+        Ok(opened)
     }
 
     /// Backing disk directory, when this storage was opened with `new_disk`.
@@ -1822,6 +1962,40 @@ impl Storage {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "shared-core")]
+    #[test]
+    fn clone_disk_rollback_restores_previous_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("session");
+        let backup_container = directory.path().join("backup");
+        let backup = backup_container.join("previous");
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(destination.join("marker"), b"new").unwrap();
+        std::fs::create_dir_all(&backup_container).unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("marker"), b"old").unwrap();
+
+        {
+            let mut rollback = CloneDiskRollback::new(destination.clone());
+            rollback.set_backup(backup_container.clone(), backup);
+            rollback.mark_published();
+        }
+
+        assert_eq!(std::fs::read(destination.join("marker")).unwrap(), b"old");
+        assert!(!backup_container.exists());
+    }
+
+    #[test]
+    fn temporary_storage_directory_is_removed_unless_disarmed() {
+        let directory = tempfile::tempdir().unwrap();
+        let staging = create_unique_directory(directory.path(), "test").unwrap();
+        std::fs::write(staging.join("marker"), b"partial").unwrap();
+        {
+            let _cleanup = RemoveDirOnDrop::new(staging.clone());
+        }
+        assert!(!staging.exists());
+    }
 
     #[tokio::test]
     async fn oversized_external_header_store_is_rejected_before_reading() {

@@ -500,6 +500,8 @@ pub async fn get_from_root(
         };
         use tokio::io::AsyncWriteExt;
         if let Err(e) = file.write_all(&payload_data).await {
+            // Close before unlinking so cleanup also works on Windows.
+            drop(file);
             let _ = tokio::fs::remove_file(&temp_path).await;
             eprintln!("error: failed to write temp file: {e}");
             reporter.finish().await;

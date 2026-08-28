@@ -81,6 +81,7 @@ pub fn store_device_identity(base: &Path, seed: [u8; 32]) -> Result<(), String> 
         std::process::id(),
         rand::random::<u128>()
     ));
+    let mut temporary_created = false;
     let write_result = (|| -> Result<(), String> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -92,6 +93,7 @@ pub fn store_device_identity(base: &Path, seed: [u8; 32]) -> Result<(), String> 
         let mut file = options
             .open(&temporary)
             .map_err(|error| format!("create device identity: {error}"))?;
+        temporary_created = true;
         file.write_all(hex::encode(seed).as_bytes())
             .map_err(|error| format!("write device identity: {error}"))?;
         file.sync_all()
@@ -101,15 +103,14 @@ pub fn store_device_identity(base: &Path, seed: [u8; 32]) -> Result<(), String> 
         // replace an existing secret on Unix.
         std::fs::hard_link(&temporary, &path)
             .map_err(|error| format!("commit device identity: {error}"))?;
-        std::fs::remove_file(&temporary)
-            .map_err(|error| format!("remove device identity staging file: {error}"))?;
+        // The hard link is the commit point. Cleanup/fsync failures after this
+        // must not make callers treat a committed identity as absent.
+        let _ = std::fs::remove_file(&temporary);
         #[cfg(unix)]
-        std::fs::File::open(base)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| format!("sync device data directory: {error}"))?;
+        let _ = std::fs::File::open(base).and_then(|directory| directory.sync_all());
         Ok(())
     })();
-    if write_result.is_err() {
+    if write_result.is_err() && temporary_created {
         let _ = std::fs::remove_file(&temporary);
     }
     write_result

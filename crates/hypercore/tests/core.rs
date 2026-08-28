@@ -824,6 +824,12 @@ async fn failed_compaction_reopen_closes_detached_core() -> Result<()> {
         core.get(0).await,
         Err(hypercore::HypercoreError::SessionClosed { .. })
     ));
+    assert!(std::fs::read_dir(&path)?.all(|entry| {
+        entry
+            .ok()
+            .and_then(|entry| entry.file_name().into_string().ok())
+            .is_none_or(|name| !name.contains(".compact-tmp-"))
+    }));
     core.purge().await?;
     Ok(())
 }

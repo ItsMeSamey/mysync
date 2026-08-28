@@ -5,7 +5,6 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -24,9 +23,30 @@ const ENDPOINT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 const MAX_ENDPOINT_FILE_BYTES: u64 = 4 * 1024;
 const RESPONSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+struct RemoveFileOnDrop(Option<PathBuf>);
+
+impl RemoveFileOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub struct Server<H> {
     listener: TcpListener,
     endpoint_path: PathBuf,
+    _endpoint_lock: std::fs::File,
     token: String,
     handler: Arc<H>,
 }
@@ -40,6 +60,7 @@ impl<H: Handler> Server<H> {
         {
             tokio::fs::create_dir_all(parent).await?;
         }
+        let endpoint_lock = acquire_endpoint_lock(&endpoint_path)?;
         if endpoint_is_live(&endpoint_path).await {
             return Err(Error::AlreadyRunning);
         }
@@ -56,6 +77,7 @@ impl<H: Handler> Server<H> {
         Ok(Self {
             listener,
             endpoint_path,
+            _endpoint_lock: endpoint_lock,
             token,
             handler: Arc::new(handler),
         })
@@ -81,6 +103,21 @@ impl<H: Handler> Server<H> {
                 let _ = serve_connection(stream, &token, handler).await;
             });
         }
+    }
+}
+
+fn acquire_endpoint_lock(endpoint_path: &Path) -> Result<std::fs::File> {
+    let mut lock_path = endpoint_path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(std::path::PathBuf::from(lock_path))?;
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(file),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err(Error::AlreadyRunning),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -227,18 +264,41 @@ async fn endpoint_is_live(path: &Path) -> bool {
 
 async fn write_endpoint(path: &Path, endpoint: &Endpoint) -> Result<()> {
     let bytes = serde_json::to_vec(endpoint)?;
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
-    let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-    let temporary = path.with_extension(format!(
-        "json.tmp-{}-{nonce:016x}",
-        std::process::id()
-    ));
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
+    let mut temporary_file = None;
+    for _ in 0..16 {
+        let mut nonce = [0; 8];
+        getrandom::getrandom(&mut nonce)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let temporary = path.with_extension(format!(
+            "json.tmp-{}-{:016x}",
+            std::process::id(),
+            u64::from_le_bytes(nonce)
+        ));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&temporary).await {
+            Ok(file) => {
+                temporary_file = Some((temporary, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let Some((temporary, file)) = temporary_file else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique endpoint staging file",
+        )
+        .into());
+    };
     use tokio::io::AsyncWriteExt;
-    let mut file = options.open(&temporary).await?;
+    let mut cleanup = RemoveFileOnDrop::new(temporary.clone());
+    // Keep the file newer than its cleanup guard so cancellation/error closes the
+    // handle before unlinking the staging path on Windows.
+    let mut file = file;
     file.write_all(&bytes).await?;
     file.flush().await?;
     file.sync_all().await?;
@@ -251,11 +311,12 @@ async fn write_endpoint(path: &Path, endpoint: &Endpoint) -> Result<()> {
             {
                 tokio::fs::remove_file(path).await?;
                 tokio::fs::rename(&temporary, path).await?;
+                cleanup.disarm();
                 return Ok(());
             }
         }
-        let _ = tokio::fs::remove_file(&temporary).await;
         return Err(error.into());
     }
+    cleanup.disarm();
     Ok(())
 }

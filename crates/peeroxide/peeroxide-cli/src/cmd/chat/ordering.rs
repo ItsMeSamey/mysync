@@ -696,33 +696,49 @@ mod tests {
 
     #[test]
     fn pending_messages_are_bounded_and_expired_feeds_are_pruned() {
+        fn unique_hash(value: u64) -> [u8; 32] {
+            let mut hash = [0u8; 32];
+            hash[..8].copy_from_slice(&value.to_le_bytes());
+            hash[8..16].copy_from_slice(&value.wrapping_mul(0x9E37_79B9).to_le_bytes());
+            hash
+        }
+
         let (tx, _rx) = unbounded_channel();
         let mut g = ChainGate::new();
-        let mut d = DedupRing::new(MAX_PENDING_MESSAGES + 1);
-        let feed = [0xA1; 32];
+        let mut d = DedupRing::new(MAX_PENDING_MESSAGES + 2);
+        let active_feed = [0xA1; 32];
+        let stale_feed = [0xB2; 32];
 
         assert!(matches!(
-            g.submit(msg_on_feed(1, feed, 1, 0, 1), &mut d, &tx),
+            g.submit(msg_on_feed(1, active_feed, 1, 0, 1), &mut d, &tx),
             SubmitOutcome::Released
         ));
+        assert!(matches!(
+            g.submit(msg_on_feed(2, stale_feed, 2, 0, 2), &mut d, &tx),
+            SubmitOutcome::Released
+        ));
+
         for i in 0..MAX_PENDING_MESSAGES {
-            let own = ((i % 250) + 2) as u8;
-            let prev = ((i % 250) + 3) as u8;
-            let id = ((i / 250) % 250 + 2) as u8;
-            let feed = [((i / (250 * 250)) % 250 + 1) as u8; 32];
-            let _ = g.submit(msg_on_feed(id, feed, own, prev, i as u64 + 2), &mut d, &tx);
+            let mut pending = msg_on_feed(2, stale_feed, 3, 4, i as u64 + 3);
+            pending.msg_hash = unique_hash((i as u64) * 2 + 10);
+            pending.prev_msg_hash = unique_hash((i as u64) * 2 + 11);
+            assert!(matches!(
+                g.submit(pending, &mut d, &tx),
+                SubmitOutcome::Buffered { .. }
+            ));
         }
         assert_eq!(g.pending_count(), MAX_PENDING_MESSAGES);
 
-        let outcome = g.submit(
-            msg_on_feed(251, [0xEE; 32], 252, 253, 9999),
-            &mut d,
-            &tx,
-        );
-        assert!(matches!(outcome, SubmitOutcome::Capacity));
+        let mut overflow = msg_on_feed(2, stale_feed, 5, 6, 9999);
+        overflow.msg_hash = unique_hash(u64::MAX - 1);
+        overflow.prev_msg_hash = unique_hash(u64::MAX);
+        assert!(matches!(
+            g.submit(overflow, &mut d, &tx),
+            SubmitOutcome::Capacity
+        ));
 
         let mut active = HashSet::new();
-        active.insert(feed);
+        active.insert(active_feed);
         g.retain_feeds(&active);
         assert_eq!(g.pending_count(), 0);
     }

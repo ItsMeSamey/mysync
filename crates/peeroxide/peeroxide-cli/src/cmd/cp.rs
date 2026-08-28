@@ -11,6 +11,26 @@ use crate::config::ResolvedConfig;
 
 const CHUNK_SIZE: usize = 65536;
 
+struct RemoveFileOnDrop(Option<PathBuf>);
+
+impl RemoveFileOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum CpCommands {
     /// Send a file to a peer
@@ -665,7 +685,7 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
             rand_suffix()
         ));
 
-        let mut temp_file = match tokio::fs::OpenOptions::new()
+        let temp_file = match tokio::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temp_path)
@@ -679,6 +699,10 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
                 return 1;
             }
         };
+        // Arm cleanup only after exclusive creation succeeds. Shadow the file after
+        // the guard so Rust drops the open handle before the guard unlinks the path.
+        let mut temp_cleanup = RemoveFileOnDrop::new(temp_path.clone());
+        let mut temp_file = temp_file;
 
         use indicatif::{ProgressBar, ProgressStyle};
         let pb = if args.progress {
@@ -718,7 +742,6 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
                         Ok(Ok(None)) => break,
                         Ok(Err(e)) => {
                             if let Some(ref pb) = pb { pb.abandon(); }
-                            let _ = tokio::fs::remove_file(&temp_path).await;
                             eprintln!("error: read error during transfer: {e}");
                             let _ = handle.destroy().await;
                             let _ = task.await;
@@ -726,7 +749,6 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
                         }
                         Err(_) => {
                             if let Some(ref pb) = pb { pb.abandon(); }
-                            let _ = tokio::fs::remove_file(&temp_path).await;
                             eprintln!("error: transfer stalled (no data for {}s)", args.timeout);
                             let _ = handle.destroy().await;
                             let _ = task.await;
@@ -736,7 +758,6 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
                 }
                 _ = signal::ctrl_c() => {
                     if let Some(ref pb) = pb { pb.abandon(); }
-                    let _ = tokio::fs::remove_file(&temp_path).await;
                     let _ = handle.destroy().await;
                     let _ = task.await;
                     return 130;
@@ -749,7 +770,6 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
                     if let Some(ref pb) = pb {
                         pb.abandon();
                     }
-                    let _ = tokio::fs::remove_file(&temp_path).await;
                     eprintln!("error: received more data than expected size");
                     let _ = handle.destroy().await;
                     let _ = task.await;
@@ -764,7 +784,6 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
                 if let Some(ref pb) = pb {
                     pb.abandon();
                 }
-                let _ = tokio::fs::remove_file(&temp_path).await;
                 eprintln!("error: failed to write chunk: {e}");
                 let _ = handle.destroy().await;
                 let _ = task.await;
@@ -776,7 +795,6 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
             if let Some(ref pb) = pb {
                 pb.abandon();
             }
-            let _ = tokio::fs::remove_file(&temp_path).await;
             eprintln!("error: failed to flush file: {e}");
             let _ = handle.destroy().await;
             let _ = task.await;
@@ -789,7 +807,6 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
                 if let Some(ref pb) = pb {
                     pb.abandon();
                 }
-                let _ = tokio::fs::remove_file(&temp_path).await;
                 eprintln!("error: size mismatch (expected {expected}, got {total_received})");
                 let _ = handle.destroy().await;
                 let _ = task.await;
@@ -801,12 +818,12 @@ async fn run_recv(args: RecvArgs, cfg: &ResolvedConfig) -> i32 {
         }
 
         if let Err(e) = tokio::fs::rename(&temp_path, &dest).await {
-            let _ = tokio::fs::remove_file(&temp_path).await;
             eprintln!("error: failed to rename temp file: {e}");
             let _ = handle.destroy().await;
             let _ = task.await;
             return 1;
         }
+        temp_cleanup.disarm();
 
         let elapsed = start.elapsed();
         let size_display = format_size(total_received);
@@ -879,5 +896,22 @@ fn format_size(bytes: u64) -> String {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     } else {
         format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_temp_cleanup_removes_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staging");
+        std::fs::write(&path, b"partial").unwrap();
+        {
+            let _cleanup = RemoveFileOnDrop::new(path.clone());
+            assert!(path.exists());
+        }
+        assert!(!path.exists());
     }
 }

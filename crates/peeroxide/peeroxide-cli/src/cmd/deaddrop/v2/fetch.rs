@@ -160,27 +160,60 @@ impl OutputSink {
         }
     }
 
-    /// Finalize the output (flush mmap + atomic rename, or no-op for stdout).
-    fn finalize(self) -> Result<(), String> {
+    /// Finalize the output (flush/truncate/sync + atomic rename, or no-op for stdout).
+    fn finalize(self, file_size: u64) -> Result<(), String> {
         match self {
             OutputSink::File {
                 mmap,
                 temp_path,
                 final_path,
             } => {
-                mmap.flush()
-                    .map_err(|e| format!("mmap flush failed: {e}"))?;
+                if let Err(error) = mmap.flush() {
+                    drop(mmap);
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(format!("mmap flush failed: {error}"));
+                }
                 drop(mmap);
-                std::fs::rename(&temp_path, &final_path)
-                    .map_err(|e| format!("rename to {final_path:?} failed: {e}"))?;
+                let commit = (|| -> Result<(), String> {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&temp_path)
+                        .map_err(|error| format!("open temp file for finalization failed: {error}"))?;
+                    file.set_len(file_size)
+                        .map_err(|error| format!("truncate temp file failed: {error}"))?;
+                    file.sync_all()
+                        .map_err(|error| format!("sync temp file failed: {error}"))?;
+                    drop(file);
+                    std::fs::rename(&temp_path, &final_path)
+                        .map_err(|error| format!("rename to {final_path:?} failed: {error}"))?;
+                    Ok(())
+                })();
+                if commit.is_err() {
+                    let _ = std::fs::remove_file(&temp_path);
+                }
+                commit?;
                 Ok(())
             }
             OutputSink::EmptyFile {
                 temp_path,
                 final_path,
             } => {
-                std::fs::rename(&temp_path, &final_path)
-                    .map_err(|e| format!("rename to {final_path:?} failed: {e}"))?;
+                let commit = (|| -> Result<(), String> {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&temp_path)
+                        .map_err(|error| format!("open empty temp file for finalization failed: {error}"))?;
+                    file.sync_all()
+                        .map_err(|error| format!("sync empty temp file failed: {error}"))?;
+                    drop(file);
+                    std::fs::rename(&temp_path, &final_path)
+                        .map_err(|error| format!("rename to {final_path:?} failed: {error}"))?;
+                    Ok(())
+                })();
+                if commit.is_err() {
+                    let _ = std::fs::remove_file(&temp_path);
+                }
+                commit?;
                 Ok(())
             }
             OutputSink::Stdout(sink) => {
@@ -698,14 +731,7 @@ pub async fn get_from_root(
         return cleanup(handle, task_handle, reporter, Some(need_kp), 1).await;
     }
 
-    if let OutputSink::File { temp_path, .. } = &output {
-        // Truncate the temp file to file_size before rename.
-        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(temp_path) {
-            let _ = file.set_len(root.file_size);
-        }
-    }
-
-    if let Err(e) = output.finalize() {
+    if let Err(e) = output.finalize(root.file_size) {
         eprintln!("error: {e}");
         return cleanup(handle, task_handle, reporter, Some(need_kp), 1).await;
     }
@@ -849,6 +875,52 @@ mod tests {
     fn receiver_rejects_tree_deeper_than_supported_sender_cap() {
         assert!(validate_receiver_layout(SOFT_DEPTH_CAP).is_ok());
         assert!(validate_receiver_layout(SOFT_DEPTH_CAP + 1).is_err());
+    }
+
+    #[test]
+    fn file_finalize_truncates_to_declared_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp_path = temp.path().join("output.tmp");
+        let final_path = temp.path().join("output.bin");
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&temp_path)
+            .unwrap();
+        file.set_len(32).unwrap();
+        let mut mmap = unsafe { memmap2::MmapMut::map_mut(&file).unwrap() };
+        mmap[..3].copy_from_slice(b"abc");
+        drop(file);
+
+        OutputSink::File {
+            mmap,
+            temp_path,
+            final_path: final_path.clone(),
+        }
+        .finalize(3)
+        .unwrap();
+
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"abc");
+        assert_eq!(std::fs::metadata(final_path).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn finalize_failure_removes_temp_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp_path = temp.path().join("output.tmp");
+        let final_path = temp.path().join("already-a-directory");
+        std::fs::write(&temp_path, b"").unwrap();
+        std::fs::create_dir(&final_path).unwrap();
+
+        let result = OutputSink::EmptyFile {
+            temp_path: temp_path.clone(),
+            final_path,
+        }
+        .finalize(0);
+
+        assert!(result.is_err());
+        assert!(!temp_path.exists());
     }
 
     // Most remaining fetch.rs logic requires a running DHT; integration

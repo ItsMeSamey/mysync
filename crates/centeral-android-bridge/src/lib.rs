@@ -156,39 +156,100 @@ fn decode_seed(value: &str, label: &str) -> Result<[u8; 32], String> {
 }
 
 fn write_secret_seed(path: &Path, seed: [u8; 32]) -> Result<(), String> {
+    use std::io::Write;
+
     let parent = path
         .parent()
         .ok_or_else(|| "device seed path has no parent directory".to_string())?;
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension(format!("tmp-{:016x}", rand::random::<u64>()));
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(|error| error.to_string())?;
-        if let Err(error) = file
-            .write_all(hex::encode(seed).as_bytes())
-            .and_then(|_| file.sync_all())
+    let mut temporary_file = None;
+    for _ in 0..16 {
+        let temporary = path.with_extension(format!(
+            "tmp-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error.to_string());
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temporary) {
+            Ok(file) => {
+                temporary_file = Some((temporary, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
         }
     }
-    #[cfg(not(unix))]
-    if let Err(error) = std::fs::write(&temporary, hex::encode(seed)) {
+    let Some((temporary, mut file)) = temporary_file else {
+        return Err("failed to create unique device-seed staging file".into());
+    };
+    let result = (|| -> Result<(), String> {
+        file.write_all(hex::encode(seed).as_bytes())
+            .map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        drop(file);
+        std::fs::rename(&temporary, path).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            // The rename already committed the new seed. Do not report a false
+            // transactional failure after the destination became authoritative.
+            tracing::warn!(%error, "failed to sync device-seed directory after commit");
+        }
+        Ok(())
+    })();
+    if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
-        return Err(error.to_string());
     }
-    if let Err(error) = std::fs::rename(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error.to_string());
+    result
+}
+
+fn restore_pairing_credentials(
+    runtime: &MobileRuntime,
+    previous_device_seed: Option<[u8; 32]>,
+) -> Result<(), String> {
+    let mut failures = Vec::new();
+    if let Err(error) = runtime.account_store().delete() {
+        failures.push(format!("remove paired account credential: {error}"));
     }
-    Ok(())
+    let device_seed_path = runtime.device_seed_path();
+    let restore_seed = match previous_device_seed {
+        Some(seed) => write_secret_seed(&device_seed_path, seed),
+        None => match std::fs::remove_file(&device_seed_path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                if let Some(parent) = device_seed_path.parent() {
+                    let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        },
+    };
+    if let Err(error) = restore_seed {
+        failures.push(format!("restore previous device credential: {error}"));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn pairing_persist_error(
+    runtime: &MobileRuntime,
+    previous_device_seed: Option<[u8; 32]>,
+    error: String,
+) -> String {
+    match restore_pairing_credentials(runtime, previous_device_seed) {
+        Ok(()) => error,
+        Err(rollback) => format!("{error}; pairing rollback also failed: {rollback}"),
+    }
 }
 
 static MOBILE: OnceLock<Mutex<Option<MobileRuntime>>> = OnceLock::new();
@@ -284,10 +345,19 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeBootstrap(
         let mut guard = mobile()
             .lock()
             .map_err(|_| "mobile provider lock is unavailable".to_string())?;
-        if let Some(runtime) = guard.as_ref() {
-            return match runtime.identity_json() {
-                Ok(identity) => Ok(identity),
-                Err(_) => Ok(serde_json::json!({ "authenticated": false }).to_string()),
+        if let Some(runtime) = guard.as_mut() {
+            return match runtime.account_store().load() {
+                Ok(identity) => {
+                    if runtime.provider.is_none() {
+                        runtime.ensure_device_transport_identity()?;
+                        runtime.start_provider(identity.keypair())?;
+                    }
+                    runtime.identity_json()
+                }
+                Err(centeral_core::Error::AccountMissing(_)) => {
+                    Ok(serde_json::json!({ "authenticated": false }).to_string())
+                }
+                Err(error) => Err(error.to_string()),
             };
         }
         let mut runtime = MobileRuntime::new(PathBuf::from(path))?;
@@ -408,13 +478,21 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                 Err(centeral_core::Error::AccountMissing(_)) => {}
                 Err(error) => return Err(error.to_string()),
             }
+            let device_seed_path = mobile.device_seed_path();
+            let previous_device_seed = if device_seed_path.exists() {
+                Some(read_secret_seed(&device_seed_path, "device transport seed")?)
+            } else {
+                None
+            };
             let identity = mobile
                 .account_store()
                 .import_seed(seed)
                 .map_err(|error| error.to_string())?;
-            write_secret_seed(&mobile.device_seed_path(), temporary_seed)?;
+            if let Err(error) = write_secret_seed(&device_seed_path, temporary_seed) {
+                return Err(pairing_persist_error(mobile, previous_device_seed, error));
+            }
             let public_key = identity.public_key_hex();
-            centeral::service::import_paired_devices(
+            if let Err(error) = centeral::service::import_paired_devices(
                 &mobile
                     .files_dir
                     .join("data")
@@ -425,7 +503,13 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                 device_name,
                 platform,
                 pairing.devices().to_vec(),
-            )?;
+            ) {
+                return Err(pairing_persist_error(mobile, previous_device_seed, error));
+            }
+            // Account, transport identity, and linked-device registry are now
+            // a durable enrollment. If provider startup fails, keep them so a
+            // later bootstrap can retry instead of destroying the one-time
+            // pairing result.
             mobile.start_provider(identity.keypair())?;
             mobile.identity_json()
         });
@@ -514,6 +598,30 @@ pub fn account_path(files_dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "centeral-android-bridge-test-{}-{:032x}",
+                std::process::id(),
+                rand::random::<u128>()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn android_account_path_is_app_private() {
         assert_eq!(
@@ -524,12 +632,49 @@ mod tests {
 
     #[test]
     fn oversized_device_seed_is_rejected() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = TestDir::new();
         let path = temp.path().join("device-seed");
         std::fs::write(&path, vec![b'0'; MAX_SECRET_SEED_FILE_BYTES as usize + 1]).unwrap();
         assert_eq!(
             read_secret_seed(&path, "device transport seed").unwrap_err(),
             "device transport seed file is too large"
         );
+    }
+
+    #[test]
+    fn pairing_credential_rollback_restores_previous_local_state() {
+        let temp = TestDir::new();
+        let runtime = MobileRuntime::new(temp.path().to_path_buf()).unwrap();
+        let previous_seed = [7; 32];
+        write_secret_seed(&runtime.device_seed_path(), previous_seed).unwrap();
+        runtime.account_store().import_seed([9; 32]).unwrap();
+        write_secret_seed(&runtime.device_seed_path(), [11; 32]).unwrap();
+
+        restore_pairing_credentials(&runtime, Some(previous_seed)).unwrap();
+
+        assert!(matches!(
+            runtime.account_store().load(),
+            Err(centeral_core::Error::AccountMissing(_))
+        ));
+        assert_eq!(
+            read_secret_seed(&runtime.device_seed_path(), "device transport seed").unwrap(),
+            previous_seed
+        );
+    }
+
+    #[test]
+    fn pairing_credential_rollback_removes_new_device_seed() {
+        let temp = TestDir::new();
+        let runtime = MobileRuntime::new(temp.path().to_path_buf()).unwrap();
+        runtime.account_store().import_seed([9; 32]).unwrap();
+        write_secret_seed(&runtime.device_seed_path(), [11; 32]).unwrap();
+
+        restore_pairing_credentials(&runtime, None).unwrap();
+
+        assert!(matches!(
+            runtime.account_store().load(),
+            Err(centeral_core::Error::AccountMissing(_))
+        ));
+        assert!(!runtime.device_seed_path().exists());
     }
 }

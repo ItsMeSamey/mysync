@@ -138,6 +138,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn second_server_cannot_take_over_bound_endpoint_before_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let endpoint = temp.path().join("endpoint.json");
+        let first = Server::bind(&endpoint, TestHandler).await.unwrap();
+
+        let error = Server::bind(&endpoint, TestHandler).await.err().unwrap();
+        assert!(matches!(error, Error::AlreadyRunning));
+        drop(first);
+
+        Server::bind(&endpoint, TestHandler).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn stale_endpoint_is_replaced() {
         let temp = tempfile::tempdir().unwrap();
         let endpoint = temp.path().join("endpoint.json");

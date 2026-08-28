@@ -34,6 +34,143 @@ pub(super) fn validate_profile_text(value: &str) -> io::Result<()> {
         Ok(())
     }
 }
+
+fn create_unique_staging_file(path: &std::path::Path) -> io::Result<(PathBuf, fs::File)> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "profile file has no parent directory")
+    })?;
+    let leaf = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("profile");
+    for _ in 0..16 {
+        let temporary = parent.join(format!(
+            ".{leaf}.tmp-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique profile staging file",
+    ))
+}
+
+fn atomic_replace_file(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "profile file has no parent directory")
+    })?;
+    if !parent.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "profile directory does not exist",
+        ));
+    }
+    let (temporary, mut file) = create_unique_staging_file(path)?;
+    let write_result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+
+    #[cfg(not(windows))]
+    let commit = fs::rename(&temporary, path);
+
+    #[cfg(windows)]
+    let commit = {
+        if !path.exists() {
+            fs::rename(&temporary, path)
+        } else {
+            let mut backup_dir = None;
+            for _ in 0..16 {
+                let candidate = parent.join(format!(
+                    ".profile-backup-{}-{:016x}",
+                    std::process::id(),
+                    rand::random::<u64>()
+                ));
+                match fs::create_dir(&candidate) {
+                    Ok(()) => {
+                        backup_dir = Some(candidate);
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        let _ = fs::remove_file(&temporary);
+                        return Err(error);
+                    }
+                }
+            }
+            let Some(backup_dir) = backup_dir else {
+                let _ = fs::remove_file(&temporary);
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "failed to create unique profile backup directory",
+                ));
+            };
+            let backup = backup_dir.join("previous");
+            if let Err(error) = fs::rename(path, &backup) {
+                let _ = fs::remove_dir(&backup_dir);
+                Err(error)
+            } else if let Err(error) = fs::rename(&temporary, path) {
+                if let Err(restore_error) = fs::rename(&backup, path) {
+                    tracing::error!(
+                        %error,
+                        %restore_error,
+                        backup = ?backup,
+                        destination = ?path,
+                        "profile update failed and previous value could not be restored"
+                    );
+                }
+                let _ = fs::remove_dir(&backup_dir);
+                Err(error)
+            } else {
+                if let Err(error) = fs::remove_file(&backup) {
+                    tracing::warn!(?backup, %error, "failed to remove committed profile backup");
+                } else if let Err(error) = fs::remove_dir(&backup_dir) {
+                    tracing::warn!(?backup_dir, %error, "failed to remove profile backup directory");
+                }
+                Ok(())
+            }
+        }
+    };
+
+    if let Err(error) = commit {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    if let Err(error) = fs::File::open(parent).and_then(|directory| directory.sync_all()) {
+        // Replacement already committed. Reporting failure now would make callers
+        // believe the previous value is still authoritative.
+        tracing::warn!(?path, %error, "failed to sync profile directory after commit");
+    }
+    Ok(())
+}
+
+pub(super) fn write_profile_text(
+    profile_name: &str,
+    field: &str,
+    value: &str,
+) -> io::Result<()> {
+    validate_profile_text(value)?;
+    if !matches!(field, "name" | "bio") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid profile text field",
+        ));
+    }
+    atomic_replace_file(&profile_dir(profile_name)?.join(field), value.as_bytes())
+}
 const MAX_FRIENDS_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn read_text_limited(path: &std::path::Path, max_bytes: u64) -> io::Result<String> {
@@ -117,28 +254,77 @@ pub fn profile_dir(name: &str) -> io::Result<PathBuf> {
 /// already exists.
 pub fn create_profile(name: &str, screen_name: Option<&str>) -> io::Result<Profile> {
     let dir = profile_dir(name)?;
-    if dir.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("profile '{}' already exists at {}", name, dir.display()),
-        ));
-    }
-    fs::create_dir_all(&dir)?;
+    create_profile_at(name, &dir, screen_name)
+}
 
+fn create_profile_at(
+    name: &str,
+    dir: &std::path::Path,
+    screen_name: Option<&str>,
+) -> io::Result<Profile> {
     let mut seed = [0u8; 32];
     {
         use rand::RngCore;
         rand::rng().fill_bytes(&mut seed);
     }
-
-    fs::write(dir.join("seed"), seed)?;
-
     let effective_screen_name = match screen_name {
         Some(sn) => sn.to_owned(),
         None => names::generate_name_from_seed(&KeyPair::from_seed(seed).public_key),
     };
+    // Validate every caller-controlled field before creating persistent state.
     validate_profile_text(&effective_screen_name)?;
-    fs::write(dir.join("name"), &effective_screen_name)?;
+
+    let parent = dir.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "profile path has no parent directory")
+    })?;
+    fs::create_dir_all(parent)?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("profile '{}' already exists at {}", name, dir.display()),
+            )
+        } else {
+            error
+        }
+    })?;
+
+    let result = (|| -> io::Result<()> {
+        let seed_path = dir.join("seed");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut seed_file = options.open(&seed_path)?;
+        seed_file.write_all(&seed)?;
+        seed_file.sync_all()?;
+
+        let name_path = dir.join("name");
+        let mut name_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&name_path)?;
+        name_file.write_all(effective_screen_name.as_bytes())?;
+        name_file.sync_all()?;
+        #[cfg(unix)]
+        if let Err(error) = fs::File::open(dir).and_then(|directory| directory.sync_all()) {
+            tracing::warn!(%error, profile = name, "failed to sync new profile directory");
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(dir);
+        return Err(error);
+    }
 
     Ok(Profile {
         name: name.to_owned(),
@@ -312,7 +498,7 @@ pub fn remove_friend(profile_name: &str, pubkey: &[u8; 32]) -> io::Result<()> {
         .map(|l| format!("{}\n", l))
         .collect();
 
-    fs::write(&path, filtered)
+    atomic_replace_file(&path, filtered.as_bytes())
 }
 
 #[cfg(test)]
@@ -387,34 +573,7 @@ mod tests {
         name: &str,
         screen_name: Option<&str>,
     ) -> io::Result<Profile> {
-        let dir = profiles_root.join(name);
-        if dir.exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "already exists",
-            ));
-        }
-        fs::create_dir_all(&dir)?;
-
-        let mut seed = [0u8; 32];
-        {
-            use rand::RngCore;
-            rand::rng().fill_bytes(&mut seed);
-        }
-        fs::write(dir.join("seed"), seed)?;
-        let effective_screen_name = match screen_name {
-            Some(sn) => sn.to_owned(),
-            None => crate::cmd::chat::names::generate_name_from_seed(
-                &KeyPair::from_seed(seed).public_key,
-            ),
-        };
-        fs::write(dir.join("name"), &effective_screen_name)?;
-        Ok(Profile {
-            name: name.to_owned(),
-            seed,
-            screen_name: Some(effective_screen_name),
-            bio: None,
-        })
+        create_profile_at(name, &profiles_root.join(name), screen_name)
     }
 
     fn do_load_profile(profiles_root: &std::path::Path, name: &str) -> io::Result<Profile> {
@@ -496,6 +655,42 @@ mod tests {
         let raw = fs::read(tmp.path().join("carol").join("seed")).unwrap();
         assert_eq!(raw.len(), 32);
         assert_eq!(raw.as_slice(), created.seed.as_slice());
+    }
+
+    #[test]
+    fn invalid_profile_text_leaves_no_profile_directory() {
+        let tmp = TempDir::new().unwrap();
+        let invalid = "x".repeat(MAX_PROFILE_TEXT_BYTES as usize + 1);
+        let error = do_create_profile(tmp.path(), "invalid", Some(&invalid)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!tmp.path().join("invalid").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_seed_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        do_create_profile(tmp.path(), "private", None).unwrap();
+        let mode = fs::metadata(tmp.path().join("private").join("seed"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn atomic_profile_replace_preserves_complete_values() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("name");
+        fs::write(&path, b"old").unwrap();
+        atomic_replace_file(&path, b"new value").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new value");
+        assert!(fs::read_dir(tmp.path())
+            .unwrap()
+            .all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".tmp-")));
     }
 
     fn write_friends_file(dir: &std::path::Path, content: &str) -> io::Result<()> {

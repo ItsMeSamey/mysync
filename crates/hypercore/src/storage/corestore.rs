@@ -1056,10 +1056,22 @@ impl CorestoreDeviceFile {
                     .open(&path)
                 {
                     Ok(file) => {
-                        Self::lock(&file, config.wait)?;
-                        let mut device = Self { file };
-                        device.write_new(config)?;
-                        return Ok(Some(device));
+                        let initialized = (move || -> Result<Self, HypercoreError> {
+                            Self::lock(&file, config.wait)?;
+                            let mut device = Self { file };
+                            device.write_new(config)?;
+                            Ok(device)
+                        })();
+                        match initialized {
+                            Ok(device) => return Ok(Some(device)),
+                            Err(error) => {
+                                // We exclusively created this DeviceFile. Do not leave an
+                                // empty/partial file that a later open could mistake for a
+                                // valid legacy DeviceFile with optional fields omitted.
+                                let _ = std::fs::remove_file(&path);
+                                return Err(error);
+                            }
+                        }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                         OpenOptions::new().read(true).write(true).open(&path)?
@@ -5856,6 +5868,18 @@ mod tests {
             error,
             HypercoreError::CorruptStorage { store: Store::Header, .. }
         ));
+    }
+
+    #[test]
+    fn failed_device_file_initialization_removes_created_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("CORESTORE");
+        let mut config = CorestoreConfig::default();
+        config.id = Some("x".repeat(MAX_DEVICE_FILE_BYTES as usize));
+
+        let error = CorestoreDeviceFile::open(directory.path(), &config).unwrap_err();
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
+        assert!(!path.exists());
     }
 
     #[test]

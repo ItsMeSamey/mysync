@@ -1326,7 +1326,8 @@ impl CenteralService {
         let mut close_session_runtime = None;
         let mut transient_event_app = None;
         let mut state = self.state.lock().await;
-        let mut session_rollback = None;
+        let mut new_session_rollback = None;
+        let mut existing_session_rollback = None;
         let mut event_rollback = None;
         match frame {
             PeerFrame::Message {
@@ -1339,8 +1340,7 @@ impl CenteralService {
                 && Self::app_accepts_protocol(&state, &app_id, &protocol)
                 && Self::incoming_target_allowed(&state, &self.peer_account_id(peer), &target) =>
             {
-                event_rollback = Some(snapshot_app_events(&state, &app_id));
-                push_event(
+                event_rollback = Some(push_event_with_rollback(
                     &mut state,
                     &app_id,
                     Event::Message {
@@ -1349,7 +1349,7 @@ impl CenteralService {
                         protocol,
                         payload,
                     },
-                )
+                ));
             }
             PeerFrame::SessionRequest { app_id, session } => {
                 if session.status != SessionStatus::Requested {
@@ -1389,16 +1389,28 @@ impl CenteralService {
                                 && existing.device_id == route.device_id
                         }));
                     if existing_session.is_none() {
-                        session_rollback = Some(snapshot_session_state(&state, &app_id));
-                        if !Self::ensure_session_capacity(&mut state) {
+                        let Some(capacity_rollback) = Self::ensure_session_capacity(&mut state)
+                        else {
                             return;
-                        }
+                        };
+                        let previous_routes = state.session_routes.get(&session.id).cloned();
                         state.sessions.push(session.clone());
-                        push_event(&mut state, &app_id, Event::SessionRequested(session.clone()));
+                        let event_rollback = push_event_with_rollback(
+                            &mut state,
+                            &app_id,
+                            Event::SessionRequested(session.clone()),
+                        );
+                        new_session_rollback = Some(NewSessionRollback {
+                            session_id: session.id.clone(),
+                            previous_routes,
+                            capacity: capacity_rollback,
+                            event: event_rollback,
+                        });
                     }
                     if !route_exists {
-                        if session_rollback.is_none() {
-                            session_rollback = Some(snapshot_session_state(&state, &app_id));
+                        if new_session_rollback.is_none() {
+                            existing_session_rollback =
+                                snapshot_existing_session_state(&state, &app_id, &session.id);
                         }
                         state
                             .session_routes
@@ -1442,7 +1454,8 @@ impl CenteralService {
                 if existing_routes.iter().any(|route| {
                     self.route_matches_peer(route, peer) && route.status != status
                 }) {
-                    session_rollback = Some(snapshot_session_state(&state, &app_id));
+                    existing_session_rollback =
+                        snapshot_existing_session_state(&state, &app_id, &session_id);
                 }
                 let Some(routes) = state.session_routes.get_mut(&session_id) else {
                     return;
@@ -1472,7 +1485,11 @@ impl CenteralService {
                 if changed_route && state.sessions[index].status != aggregate {
                     state.sessions[index].status = aggregate;
                     let changed = state.sessions[index].clone();
-                    push_event(&mut state, &app_id, Event::SessionChanged(changed));
+                    event_rollback = Some(push_event_with_rollback(
+                        &mut state,
+                        &app_id,
+                        Event::SessionChanged(changed),
+                    ));
                 }
             }
             PeerFrame::SessionPayload {
@@ -1547,13 +1564,20 @@ impl CenteralService {
             | PeerFrame::ResourceMutation { .. }
             | PeerFrame::ResourceMutationChunk { .. } => return,
         }
-        if (session_rollback.is_some() || event_rollback.is_some())
+        if (new_session_rollback.is_some()
+            || existing_session_rollback.is_some()
+            || event_rollback.is_some())
             && let Err(error) = self.persist(&state)
         {
-            if let Some(rollback) = session_rollback {
-                restore_session_state(&mut state, rollback);
-            } else if let Some(rollback) = event_rollback {
-                restore_app_events(&mut state, rollback);
+            if let Some(rollback) = new_session_rollback {
+                restore_new_session(&mut state, rollback);
+            } else {
+                if let Some(rollback) = existing_session_rollback {
+                    restore_existing_session_state(&mut state, rollback);
+                }
+                if let Some(rollback) = event_rollback {
+                    restore_app_event_push(&mut state, rollback);
+                }
             }
             tracing::warn!("persist incoming peer event: {error}; rolled back in-memory event");
             return;
@@ -1731,10 +1755,9 @@ impl CenteralService {
                 return rejected("network", "no connected transport for local forward target");
             }
             peers.truncate(1);
-            let rollback = snapshot_session_state(&state, app_id);
-            if !Self::ensure_session_capacity(&mut state) {
+            let Some(capacity_rollback) = Self::ensure_session_capacity(&mut state) else {
                 return rejected("session_limit", "durable session limit reached");
-            }
+            };
             let session = SessionRecord {
                 id: new_id(),
                 owner_app: app_id.into(),
@@ -1749,11 +1772,21 @@ impl CenteralService {
                 created_at: unix_millis(),
             };
             let routes = Self::target_session_routes(&state, &session.target);
+            let previous_routes = state.session_routes.get(&session.id).cloned();
             state.sessions.push(session.clone());
             state.session_routes.insert(session.id.clone(), routes);
-            push_event(&mut state, app_id, Event::SessionChanged(session.clone()));
+            let event_rollback =
+                push_event_with_rollback(&mut state, app_id, Event::SessionChanged(session.clone()));
             if let Err(error) = self.persist(&state) {
-                restore_session_state(&mut state, rollback);
+                restore_new_session(
+                    &mut state,
+                    NewSessionRollback {
+                        session_id: session.id.clone(),
+                        previous_routes,
+                        capacity: capacity_rollback,
+                        event: event_rollback,
+                    },
+                );
                 return rejected("storage", &error);
             }
             (session, peers)
@@ -1785,11 +1818,13 @@ impl CenteralService {
             self.tunnel_inputs.lock().await.remove(&session.id);
             self.tunnel_status.lock().await.remove(&session.id);
             let mut state = self.state.lock().await;
-            let rollback = snapshot_session_state(&state, app_id);
+            let rollback = snapshot_existing_session_state(&state, app_id, &session.id);
             state.sessions.retain(|item| item.id != session.id);
             state.session_routes.remove(&session.id);
             if let Err(persist_error) = self.persist(&state) {
-                restore_session_state(&mut state, rollback);
+                if let Some(rollback) = rollback {
+                    restore_existing_session_state(&mut state, rollback);
+                }
                 return rejected(
                     "storage",
                     &format!(
@@ -2249,10 +2284,23 @@ impl CenteralService {
             return Err("session route limit reached".into());
         }
 
-        let rollback = snapshot_session_state(&state, &session.owner_app);
-        if existing_session.is_none() && !Self::ensure_session_capacity(&mut state) {
-            return Err("durable session limit reached".into());
-        }
+        let existing_rollback = if existing_session.is_some() {
+            snapshot_existing_session_state(&state, &session.owner_app, &session.id)
+        } else {
+            None
+        };
+        let capacity_rollback = if existing_session.is_none() {
+            Some(
+                Self::ensure_session_capacity(&mut state)
+                    .ok_or_else(|| "durable session limit reached".to_string())?,
+            )
+        } else {
+            None
+        };
+        let previous_routes = existing_session
+            .is_none()
+            .then(|| state.session_routes.get(&session.id).cloned())
+            .flatten();
         match state.sessions.iter_mut().find(|existing| existing.id == session.id) {
             Some(existing) => existing.status = session.status,
             None => state.sessions.push(session.clone()),
@@ -2266,9 +2314,26 @@ impl CenteralService {
         } else {
             routes.push(route);
         }
-        push_event(&mut state, &session.owner_app, Event::SessionChanged(session.clone()));
+        let event_rollback = push_event_with_rollback(
+            &mut state,
+            &session.owner_app,
+            Event::SessionChanged(session.clone()),
+        );
         if let Err(error) = self.persist(&state) {
-            restore_session_state(&mut state, rollback);
+            if let Some(rollback) = existing_rollback {
+                restore_existing_session_state(&mut state, rollback);
+                restore_app_event_push(&mut state, event_rollback);
+            } else if let Some(capacity) = capacity_rollback {
+                restore_new_session(
+                    &mut state,
+                    NewSessionRollback {
+                        session_id: session.id.clone(),
+                        previous_routes,
+                        capacity,
+                        event: event_rollback,
+                    },
+                );
+            }
             return Err(error);
         }
         Ok(())
@@ -2457,9 +2522,9 @@ impl CenteralService {
         }
     }
 
-    fn ensure_session_capacity(state: &mut ServiceState) -> bool {
+    fn ensure_session_capacity(state: &mut ServiceState) -> Option<SessionCapacityRollback> {
         if state.sessions.len() < MAX_DURABLE_SESSIONS {
-            return true;
+            return Some(SessionCapacityRollback::default());
         }
         let remove_count = state
             .sessions
@@ -2475,7 +2540,7 @@ impl CenteralService {
             .map(|(index, session)| (session.created_at, index, session.id.clone()))
             .collect::<Vec<_>>();
         if terminal.len() < remove_count {
-            return false;
+            return None;
         }
         terminal.sort_by_key(|(created_at, _, _)| *created_at);
         let mut selected = terminal
@@ -2484,11 +2549,17 @@ impl CenteralService {
             .map(|(_, index, session_id)| (index, session_id))
             .collect::<Vec<_>>();
         selected.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+        let mut removed = Vec::with_capacity(selected.len());
         for (index, session_id) in selected {
-            state.sessions.remove(index);
-            state.session_routes.remove(&session_id);
+            let session = state.sessions.remove(index);
+            let routes = state.session_routes.remove(&session_id);
+            removed.push(RemovedSessionRollback {
+                index,
+                session,
+                routes,
+            });
         }
-        true
+        Some(SessionCapacityRollback { removed })
     }
 
     fn session_route_capacity_available(
@@ -4594,7 +4665,7 @@ impl CenteralService {
                 .iter()
                 .any(|item| item.key == resource.key);
             if !resource_present || missing_owner.is_some() {
-                let mut projected = state.clone();
+                let mut projected = account_state_projection(&state);
                 if !resource_present {
                     projected.resources.push(resource.clone());
                 }
@@ -5909,18 +5980,18 @@ impl CenteralService {
         }
         let previous_resources = state.resources.clone();
         let previous_owners = state.resource_owners.clone();
-        let event_rollback = snapshot_app_events(&state, app_id);
         let revision_rollback = AccountRevisionMetadata::snapshot(&state);
         state.resources.push(resource.clone());
         state.resource_owners.insert(
             resource_entity_id(&resource.key),
             state.local_public_key.clone(),
         );
-        push_event(&mut state, app_id, Event::ResourceChanged(resource.clone()));
+        let event_rollback =
+            push_event_with_rollback(&mut state, app_id, Event::ResourceChanged(resource.clone()));
         if let Err(error) = prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state)) {
             state.resources = previous_resources;
             state.resource_owners = previous_owners;
-            restore_app_events(&mut state, event_rollback);
+            restore_app_event_push(&mut state, event_rollback);
             revision_rollback.restore(&mut state);
             return rejected("storage", &error);
         }
@@ -6608,7 +6679,6 @@ impl CenteralService {
             return rejected("group_limit", "group limit reached");
         }
         let previous_groups = state.groups.clone();
-        let event_rollback = snapshot_app_events(&state, app_id);
         let group = GroupRecord {
             id: hex::encode(rand::random::<[u8; 32]>()),
             name: name.trim().to_string(),
@@ -6626,13 +6696,14 @@ impl CenteralService {
             revision_rollback.restore(&mut state, &group.id);
             return rejected("state_exhausted", &error);
         }
-        push_event(&mut state, app_id, Event::GroupChanged(group.clone()));
+        let event_rollback =
+            push_event_with_rollback(&mut state, app_id, Event::GroupChanged(group.clone()));
         match self.persist(&state) {
             Ok(()) => Response::Group(group),
             Err(error) => {
                 state.groups = previous_groups;
                 revision_rollback.restore(&mut state, &group.id);
-                restore_app_events(&mut state, event_rollback);
+                restore_app_event_push(&mut state, event_rollback);
                 rejected("storage", &error)
             }
         }
@@ -6739,7 +6810,7 @@ impl CenteralService {
         app_id: &str,
         session_id: &str,
         status: SessionStatus,
-    ) -> Result<bool, Response> {
+    ) -> Result<(bool, Option<AppEventPushRollback>), Response> {
         let Some(index) = state
             .sessions
             .iter()
@@ -6752,7 +6823,7 @@ impl CenteralService {
             return Err(rejected("session_state", "invalid session state transition"));
         }
         if current == status {
-            return Ok(false);
+            return Ok((false, None));
         }
         state.sessions[index].status = status;
         if let Some(routes) = state.session_routes.get_mut(session_id) {
@@ -6764,8 +6835,8 @@ impl CenteralService {
             }
         }
         let session = state.sessions[index].clone();
-        push_event(state, app_id, Event::SessionChanged(session));
-        Ok(true)
+        let event_rollback = push_event_with_rollback(state, app_id, Event::SessionChanged(session));
+        Ok((true, Some(event_rollback)))
     }
 
     async fn record_session_status(
@@ -6786,12 +6857,17 @@ impl CenteralService {
         if !Self::valid_session_transition(current, status) || current == status {
             return Ok(());
         }
-        let rollback = snapshot_session_state(&state, app_id);
-        let Ok(true) = Self::update_session(&mut state, app_id, session_id, status) else {
+        let Some(rollback) = snapshot_existing_session_state(&state, app_id, session_id) else {
+            return Ok(());
+        };
+        let Ok((true, event_rollback)) = Self::update_session(&mut state, app_id, session_id, status) else {
             return Ok(());
         };
         if let Err(error) = self.persist(&state) {
-            restore_session_state(&mut state, rollback);
+            restore_existing_session_state(&mut state, rollback);
+            if let Some(event_rollback) = event_rollback {
+                restore_app_event_push(&mut state, event_rollback);
+            }
             return Err(error);
         }
         drop(state);
@@ -6821,12 +6897,17 @@ impl CenteralService {
             return rejected("session_state", "invalid session state transition");
         }
         if current != status {
-            let rollback = snapshot_session_state(&state, app_id);
-            let Ok(true) = Self::update_session(&mut state, app_id, session_id, status) else {
+            let Some(rollback) = snapshot_existing_session_state(&state, app_id, session_id) else {
+                return rejected("not_found", "session does not exist for this application");
+            };
+            let Ok((true, event_rollback)) = Self::update_session(&mut state, app_id, session_id, status) else {
                 return rejected("session_state", "session state changed while applying transition");
             };
             if let Err(error) = self.persist(&state) {
-                restore_session_state(&mut state, rollback);
+                restore_existing_session_state(&mut state, rollback);
+                if let Some(event_rollback) = event_rollback {
+                    restore_app_event_push(&mut state, event_rollback);
+                }
                 return rejected("storage", &error);
             }
         }
@@ -7231,14 +7312,17 @@ impl Handler for CenteralService {
                     previous_requests = Some(state.connection_requests.clone());
                     previous_people = Some(state.people.clone());
                     previous_decisions = Some(state.pending_connection_decisions.clone());
-                    event_rollback = Some(snapshot_app_events(&state, app_id));
                     revision_rollback = Some(AccountRevisionMetadata::snapshot(&state));
                     state
                         .connection_requests
                         .retain(|request| request.public_key != public_key);
                     let account =
                         upsert_person(&mut state.people, &public_key, ConnectionStatus::Connected);
-                    push_event(&mut state, app_id, Event::ConnectionChanged(account));
+                    event_rollback = Some(push_event_with_rollback(
+                        &mut state,
+                        app_id,
+                        Event::ConnectionChanged(account),
+                    ));
                     state
                         .pending_connection_decisions
                         .insert(public_key.clone(), true);
@@ -7282,7 +7366,7 @@ impl Handler for CenteralService {
                         revision_rollback.restore(&mut state);
                     }
                     if let Some(event_rollback) = event_rollback {
-                        restore_app_events(&mut state, event_rollback);
+                        restore_app_event_push(&mut state, event_rollback);
                     }
                     return rejected("storage", &error);
                 }
@@ -7338,16 +7422,21 @@ impl Handler for CenteralService {
                 let previous_people = accept.then(|| state.people.clone());
                 let previous_decisions = state.pending_connection_decisions.clone();
                 let revision_rollback = AccountRevisionMetadata::snapshot(&state);
-                let event_rollback = accept.then(|| snapshot_app_events(&state, app_id));
                 let request = state.connection_requests.remove(index);
-                if accept {
+                let event_rollback = if accept {
                     let account = upsert_person(
                         &mut state.people,
                         &request.public_key,
                         ConnectionStatus::Connected,
                     );
-                    push_event(&mut state, app_id, Event::ConnectionChanged(account));
-                }
+                    Some(push_event_with_rollback(
+                        &mut state,
+                        app_id,
+                        Event::ConnectionChanged(account),
+                    ))
+                } else {
+                    None
+                };
                 state
                     .pending_connection_decisions
                     .insert(request.public_key.clone(), accept);
@@ -7359,7 +7448,7 @@ impl Handler for CenteralService {
                     state.pending_connection_decisions = previous_decisions;
                     revision_rollback.restore(&mut state);
                     if let Some(event_rollback) = event_rollback {
-                        restore_app_events(&mut state, event_rollback);
+                        restore_app_event_push(&mut state, event_rollback);
                     }
                     return rejected("storage", &error);
                 }
@@ -7777,7 +7866,6 @@ impl Handler for CenteralService {
                 }
                 let previous_group = state.groups[index].clone();
                 let revision_rollback = GroupRevisionMetadata::snapshot(&state, &group_id);
-                let event_rollback = snapshot_app_events(&state, app_id);
                 if let Some(member_index) = existing_member {
                     state.groups[index].members[member_index].role = role;
                 } else {
@@ -7791,11 +7879,12 @@ impl Handler for CenteralService {
                     return rejected("state_exhausted", &error);
                 }
                 let group = state.groups[index].clone();
-                push_event(&mut state, app_id, Event::GroupChanged(group.clone()));
+                let event_rollback =
+                    push_event_with_rollback(&mut state, app_id, Event::GroupChanged(group.clone()));
                 if let Err(error) = self.persist(&state) {
                     state.groups[index] = previous_group;
                     revision_rollback.restore(&mut state, &group_id);
-                    restore_app_events(&mut state, event_rollback);
+                    restore_app_event_push(&mut state, event_rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
@@ -7871,7 +7960,6 @@ impl Handler for CenteralService {
                 }
                 let previous_group = state.groups[index].clone();
                 let revision_rollback = GroupRevisionMetadata::snapshot(&state, &group_id);
-                let event_rollback = snapshot_app_events(&state, app_id);
                 state.groups[index].members[member_index].role = role;
                 if let Err(error) = Self::touch_group_revision(&mut state, &group_id) {
                     state.groups[index] = previous_group;
@@ -7879,11 +7967,12 @@ impl Handler for CenteralService {
                     return rejected("state_exhausted", &error);
                 }
                 let group = state.groups[index].clone();
-                push_event(&mut state, app_id, Event::GroupChanged(group.clone()));
+                let event_rollback =
+                    push_event_with_rollback(&mut state, app_id, Event::GroupChanged(group.clone()));
                 if let Err(error) = self.persist(&state) {
                     state.groups[index] = previous_group;
                     revision_rollback.restore(&mut state, &group_id);
-                    restore_app_events(&mut state, event_rollback);
+                    restore_app_event_push(&mut state, event_rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
@@ -7914,7 +8003,6 @@ impl Handler for CenteralService {
                 }
                 let previous_group = state.groups[index].clone();
                 let revision_rollback = GroupRevisionMetadata::snapshot(&state, &group_id);
-                let event_rollback = snapshot_app_events(&state, app_id);
                 state.groups[index].resources.push(key);
                 if let Err(error) = Self::touch_group_revision(&mut state, &group_id) {
                     state.groups[index] = previous_group;
@@ -7922,11 +8010,12 @@ impl Handler for CenteralService {
                     return rejected("state_exhausted", &error);
                 }
                 let group = state.groups[index].clone();
-                push_event(&mut state, app_id, Event::GroupChanged(group.clone()));
+                let event_rollback =
+                    push_event_with_rollback(&mut state, app_id, Event::GroupChanged(group.clone()));
                 if let Err(error) = self.persist(&state) {
                     state.groups[index] = previous_group;
                     revision_rollback.restore(&mut state, &group_id);
-                    restore_app_events(&mut state, event_rollback);
+                    restore_app_event_push(&mut state, event_rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
@@ -7951,7 +8040,6 @@ impl Handler for CenteralService {
                 }
                 let previous_group = state.groups[index].clone();
                 let revision_rollback = GroupRevisionMetadata::snapshot(&state, &group_id);
-                let event_rollback = snapshot_app_events(&state, app_id);
                 state.groups[index]
                     .resources
                     .retain(|resource| resource != &key);
@@ -7961,11 +8049,12 @@ impl Handler for CenteralService {
                     return rejected("state_exhausted", &error);
                 }
                 let group = state.groups[index].clone();
-                push_event(&mut state, app_id, Event::GroupChanged(group.clone()));
+                let event_rollback =
+                    push_event_with_rollback(&mut state, app_id, Event::GroupChanged(group.clone()));
                 if let Err(error) = self.persist(&state) {
                     state.groups[index] = previous_group;
                     revision_rollback.restore(&mut state, &group_id);
-                    restore_app_events(&mut state, event_rollback);
+                    restore_app_event_push(&mut state, event_rollback);
                     return rejected("storage", &error);
                 }
                 drop(state);
@@ -8123,9 +8212,8 @@ impl Handler for CenteralService {
                 let peers = self.resolve_target_transports(&state, &target);
                 let local_delivery = Self::target_includes_local(&state, &target);
                 if local_delivery {
-                    let rollback = snapshot_app_events(&state, app_id);
                     let from = state.local_public_key.clone();
-                    push_event(
+                    let rollback = push_event_with_rollback(
                         &mut state,
                         app_id,
                         Event::Message {
@@ -8136,7 +8224,7 @@ impl Handler for CenteralService {
                         },
                     );
                     if let Err(error) = self.persist(&state) {
-                        restore_app_events(&mut state, rollback);
+                        restore_app_event_push(&mut state, rollback);
                         return rejected("storage", &error);
                     }
                 }
@@ -8178,10 +8266,9 @@ impl Handler for CenteralService {
                 }
                 let peers = self.resolve_target_transports(&state, &target);
                 let routes = Self::target_session_routes(&state, &target);
-                let rollback = snapshot_session_state(&state, app_id);
-                if !Self::ensure_session_capacity(&mut state) {
+                let Some(capacity_rollback) = Self::ensure_session_capacity(&mut state) else {
                     return rejected("session_limit", "durable session limit reached");
-                }
+                };
                 let session = SessionRecord {
                     id: new_id(),
                     owner_app: app_id.into(),
@@ -8192,11 +8279,24 @@ impl Handler for CenteralService {
                     metadata,
                     created_at: unix_millis(),
                 };
+                let previous_routes = state.session_routes.get(&session.id).cloned();
                 state.sessions.push(session.clone());
                 state.session_routes.insert(session.id.clone(), routes);
-                push_event(&mut state, app_id, Event::SessionChanged(session.clone()));
+                let event_rollback = push_event_with_rollback(
+                    &mut state,
+                    app_id,
+                    Event::SessionChanged(session.clone()),
+                );
                 if let Err(error) = self.persist(&state) {
-                    restore_session_state(&mut state, rollback);
+                    restore_new_session(
+                        &mut state,
+                        NewSessionRollback {
+                            session_id: session.id.clone(),
+                            previous_routes,
+                            capacity: capacity_rollback,
+                            event: event_rollback,
+                        },
+                    );
                     return rejected("storage", &error);
                 }
                 drop(state);
@@ -8407,10 +8507,9 @@ impl Handler for CenteralService {
                 }
                 let peers = self.resolve_target_transports(&state, &target);
                 let routes = Self::target_session_routes(&state, &target);
-                let rollback = snapshot_session_state(&state, app_id);
-                if !Self::ensure_session_capacity(&mut state) {
+                let Some(capacity_rollback) = Self::ensure_session_capacity(&mut state) else {
                     return rejected("session_limit", "durable session limit reached");
-                }
+                };
                 let session = SessionRecord {
                     id: new_id(),
                     owner_app: app_id.into(),
@@ -8428,11 +8527,24 @@ impl Handler for CenteralService {
                     metadata: BTreeMap::from([("tunnel_id".into(), tunnel_id)]),
                     created_at: unix_millis(),
                 };
+                let previous_routes = state.session_routes.get(&session.id).cloned();
                 state.sessions.push(session.clone());
                 state.session_routes.insert(session.id.clone(), routes);
-                push_event(&mut state, app_id, Event::SessionChanged(session.clone()));
+                let event_rollback = push_event_with_rollback(
+                    &mut state,
+                    app_id,
+                    Event::SessionChanged(session.clone()),
+                );
                 if let Err(error) = self.persist(&state) {
-                    restore_session_state(&mut state, rollback);
+                    restore_new_session(
+                        &mut state,
+                        NewSessionRollback {
+                            session_id: session.id.clone(),
+                            previous_routes,
+                            capacity: capacity_rollback,
+                            event: event_rollback,
+                        },
+                    );
                     return rejected("storage", &error);
                 }
                 drop(state);
@@ -8517,8 +8629,7 @@ impl Handler for CenteralService {
                     return Response::Applied;
                 }
                 let mut state = self.state.lock().await;
-                let rollback = snapshot_app_events(&state, app_id);
-                push_event(
+                let rollback = push_event_with_rollback(
                     &mut state,
                     app_id,
                     Event::NotificationDelivered {
@@ -8528,7 +8639,7 @@ impl Handler for CenteralService {
                 match self.persist(&state) {
                     Ok(()) => Response::Applied,
                     Err(error) => {
-                        restore_app_events(&mut state, rollback);
+                        restore_app_event_push(&mut state, rollback);
                         rejected("storage", &error)
                     }
                 }
@@ -9125,24 +9236,99 @@ fn restore_account_disconnect(state: &mut ServiceState, rollback: AccountDisconn
     }
 }
 
-struct SessionStateRollback {
-    sessions: Vec<SessionRecord>,
-    session_routes: BTreeMap<String, Vec<SessionRoute>>,
-    events: AppEventRollback,
+#[derive(Default)]
+struct SessionCapacityRollback {
+    removed: Vec<RemovedSessionRollback>,
 }
 
-fn snapshot_session_state(state: &ServiceState, app_id: &str) -> SessionStateRollback {
-    SessionStateRollback {
-        sessions: state.sessions.clone(),
-        session_routes: state.session_routes.clone(),
-        events: snapshot_app_events(state, app_id),
+struct RemovedSessionRollback {
+    index: usize,
+    session: SessionRecord,
+    routes: Option<Vec<SessionRoute>>,
+}
+
+struct NewSessionRollback {
+    session_id: String,
+    previous_routes: Option<Vec<SessionRoute>>,
+    capacity: SessionCapacityRollback,
+    event: AppEventPushRollback,
+}
+
+struct ExistingSessionRollback {
+    session: SessionRecord,
+    routes: Option<Vec<SessionRoute>>,
+}
+
+fn snapshot_existing_session_state(
+    state: &ServiceState,
+    app_id: &str,
+    session_id: &str,
+) -> Option<ExistingSessionRollback> {
+    let session = state
+        .sessions
+        .iter()
+        .find(|session| session.id == session_id && session.owner_app == app_id)?
+        .clone();
+    Some(ExistingSessionRollback {
+        session,
+        routes: state.session_routes.get(session_id).cloned(),
+    })
+}
+
+fn restore_existing_session_state(state: &mut ServiceState, rollback: ExistingSessionRollback) {
+    let session_id = rollback.session.id.clone();
+    if let Some(existing) = state
+        .sessions
+        .iter_mut()
+        .find(|session| session.id == session_id)
+    {
+        *existing = rollback.session;
+    } else {
+        state.sessions.push(rollback.session);
+    }
+    match rollback.routes {
+        Some(routes) => {
+            state.session_routes.insert(session_id, routes);
+        }
+        None => {
+            state.session_routes.remove(&session_id);
+        }
     }
 }
 
-fn restore_session_state(state: &mut ServiceState, rollback: SessionStateRollback) {
-    state.sessions = rollback.sessions;
-    state.session_routes = rollback.session_routes;
-    restore_app_events(state, rollback.events);
+fn restore_session_capacity(state: &mut ServiceState, rollback: SessionCapacityRollback) {
+    for removed in rollback.removed.into_iter().rev() {
+        let session_id = removed.session.id.clone();
+        state.sessions.insert(removed.index, removed.session);
+        match removed.routes {
+            Some(routes) => {
+                state.session_routes.insert(session_id, routes);
+            }
+            None => {
+                state.session_routes.remove(&session_id);
+            }
+        }
+    }
+}
+
+fn restore_new_session(state: &mut ServiceState, rollback: NewSessionRollback) {
+    if let Some(index) = state
+        .sessions
+        .iter()
+        .position(|session| session.id == rollback.session_id)
+    {
+        state.sessions.remove(index);
+    }
+    match rollback.previous_routes {
+        Some(routes) => {
+            state.session_routes.insert(rollback.session_id, routes);
+        }
+        None => {
+            state.session_routes.remove(&rollback.session_id);
+        }
+    }
+    restore_session_capacity(state, rollback.capacity);
+    restore_app_event_push(state, rollback.event);
 }
 
 struct BroadcastQueueRollback {
@@ -9150,6 +9336,88 @@ struct BroadcastQueueRollback {
     existed: bool,
     evicted: Vec<EventRecord>,
     previous_bytes: Option<usize>,
+}
+
+struct AppEventPushRollback {
+    app_id: String,
+    next_event_sequence: u64,
+    existed: bool,
+    added: bool,
+    evicted: Vec<EventRecord>,
+    previous_bytes: Option<usize>,
+}
+
+fn push_event_with_rollback(
+    state: &mut ServiceState,
+    app_id: &str,
+    event: Event,
+) -> AppEventPushRollback {
+    let next_event_sequence = state.next_event_sequence;
+    let existed = state.events.contains_key(app_id);
+    let previous_bytes = state.event_bytes.get(app_id).copied();
+    let Some(record) = next_event_record(state, event) else {
+        return AppEventPushRollback {
+            app_id: app_id.to_string(),
+            next_event_sequence,
+            existed,
+            added: false,
+            evicted: Vec::new(),
+            previous_bytes,
+        };
+    };
+    let record_bytes = event_record_bytes(&record);
+    let mut projected_len = state.events.get(app_id).map_or(1, |events| events.len() + 1);
+    let mut projected_bytes = previous_bytes.unwrap_or(0).saturating_add(record_bytes);
+    let mut evicted = Vec::new();
+    if let Some(events) = state.events.get(app_id) {
+        for existing in events {
+            if projected_len <= MAX_EVENTS_PER_APP
+                && projected_bytes <= MAX_EVENT_BYTES_PER_APP
+            {
+                break;
+            }
+            projected_len = projected_len.saturating_sub(1);
+            projected_bytes = projected_bytes.saturating_sub(event_record_bytes(existing));
+            evicted.push(existing.clone());
+        }
+    }
+    enqueue_event_record(state, app_id, record);
+    AppEventPushRollback {
+        app_id: app_id.to_string(),
+        next_event_sequence,
+        existed,
+        added: true,
+        evicted,
+        previous_bytes,
+    }
+}
+
+fn restore_app_event_push(state: &mut ServiceState, rollback: AppEventPushRollback) {
+    state.next_event_sequence = rollback.next_event_sequence;
+    let remove_empty_queue = if rollback.added {
+        if let Some(events) = state.events.get_mut(&rollback.app_id) {
+            let _ = events.pop_back();
+            for record in rollback.evicted.into_iter().rev() {
+                events.push_front(record);
+            }
+            !rollback.existed && events.is_empty()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if remove_empty_queue {
+        state.events.remove(&rollback.app_id);
+    }
+    match rollback.previous_bytes {
+        Some(bytes) if bytes != 0 => {
+            state.event_bytes.insert(rollback.app_id, bytes);
+        }
+        _ => {
+            state.event_bytes.remove(&rollback.app_id);
+        }
+    }
 }
 
 struct BroadcastEventRollback {
@@ -9843,6 +10111,29 @@ where
 
 fn resource_state_fingerprint(state: &ServiceState) -> String {
     state_fingerprint(&(&state.resources, &state.resource_owners))
+}
+
+fn account_state_projection(state: &ServiceState) -> ServiceState {
+    ServiceState {
+        local_public_key: state.local_public_key.clone(),
+        connection_policy: state.connection_policy,
+        apps: state.apps.clone(),
+        resources: state.resources.clone(),
+        resource_owners: state.resource_owners.clone(),
+        people: state.people.clone(),
+        connection_requests: state.connection_requests.clone(),
+        pending_connection_decisions: state.pending_connection_decisions.clone(),
+        pending_disconnects: state.pending_disconnects.clone(),
+        current_device_id: state.current_device_id.clone(),
+        account_state_revision: state.account_state_revision.clone(),
+        account_state_revisions: state.account_state_revisions.clone(),
+        account_entity_revisions: state.account_entity_revisions.clone(),
+        account_state_fingerprints: state.account_state_fingerprints.clone(),
+        account_entity_fingerprints: state.account_entity_fingerprints.clone(),
+        tunnels: state.tunnels.clone(),
+        next_mutation_sequence: state.next_mutation_sequence,
+        ..ServiceState::default()
+    }
 }
 
 fn state_fingerprint<T: Serialize>(value: &T) -> String {
@@ -11053,6 +11344,7 @@ fn persist_state(
             MAX_SERVICE_REGISTRY_BYTES
         ));
     }
+    let mut temporary_created = false;
     let write_result = (|| -> Result<(), String> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -11064,6 +11356,7 @@ fn persist_state(
         let mut file = options
             .open(&temporary)
             .map_err(|error| format!("create registry temporary file: {error}"))?;
+        temporary_created = true;
         file.write_all(&bytes)
             .map_err(|error| format!("write registry: {error}"))?;
         file.sync_all()
@@ -11074,8 +11367,19 @@ fn persist_state(
         {
             let backup = path.with_extension("json.bak");
             if backup.exists() {
-                std::fs::remove_file(&backup)
-                    .map_err(|error| format!("remove stale registry backup: {error}"))?;
+                if path.exists() {
+                    // Both files can only remain after the new registry was
+                    // committed and backup cleanup failed. The live registry
+                    // is authoritative in that case.
+                    std::fs::remove_file(&backup)
+                        .map_err(|error| format!("remove stale registry backup: {error}"))?;
+                } else {
+                    // Preserve the previous committed registry across a crash
+                    // between backup and replacement. Never delete the only
+                    // recoverable copy merely to make room for this write.
+                    std::fs::rename(&backup, &path)
+                        .map_err(|error| format!("recover registry backup: {error}"))?;
+                }
             }
             if path.exists() {
                 std::fs::rename(&path, &backup)
@@ -11109,7 +11413,7 @@ fn persist_state(
         }
         Ok(())
     })();
-    if write_result.is_err() {
+    if write_result.is_err() && temporary_created {
         let _ = std::fs::remove_file(&temporary);
     }
     write_result
@@ -11305,6 +11609,54 @@ mod tests {
             .resource_owners
             .insert("resource".into(), "aa".repeat(32));
         assert_ne!(resource_state_fingerprint(&state), before);
+    }
+
+    #[test]
+    fn account_state_projection_preserves_replication_frame() {
+        let mut state = ServiceState {
+            local_public_key: "11".repeat(32),
+            current_device_id: "22".repeat(32),
+            next_mutation_sequence: 17,
+            ..ServiceState::default()
+        };
+        state.apps.push(AppRecord {
+            id: "app".into(),
+            display_name: "App".into(),
+            protocols: vec!["test".into()],
+        });
+        state.resources.push(ResourceRecord {
+            key: ResourceKey {
+                app_id: "app".into(),
+                resource_id: "resource".into(),
+            },
+            display_name: "Resource".into(),
+            kind: ResourceKind::KeyValue,
+            public_key: "44".repeat(32),
+            metadata: BTreeMap::new(),
+        });
+        state
+            .resource_owners
+            .insert(resource_entity_id(&state.resources[0].key), "33".repeat(32));
+        state.groups.push(GroupRecord {
+            id: "unrelated-group".into(),
+            name: "Unrelated".into(),
+            members: Vec::new(),
+            resources: Vec::new(),
+            created_at: 1,
+        });
+        state.seen_mutations.insert("unrelated-mutation".into());
+        state.event_bytes.insert("app".into(), 4096);
+
+        let projected = account_state_projection(&state);
+        assert_eq!(
+            encode_peer_frame(&CenteralService::account_state_frame(&projected)).unwrap(),
+            encode_peer_frame(&CenteralService::account_state_frame(&state)).unwrap()
+        );
+        assert!(projected.groups.is_empty());
+        assert!(projected.seen_mutations.is_empty());
+        assert!(projected.event_bytes.is_empty());
+        assert_eq!(projected.next_mutation_sequence, 17);
+        assert_eq!(projected.current_device_id, state.current_device_id);
     }
 
     #[test]
@@ -11738,6 +12090,38 @@ mod tests {
     }
 
     #[test]
+    fn single_event_rollback_restores_evicted_queue_prefix() {
+        let mut state = ServiceState::default();
+        for index in 0..MAX_EVENTS_PER_APP {
+            push_event(
+                &mut state,
+                "events.app",
+                Event::NotificationDelivered {
+                    tag: Some(index.to_string()),
+                },
+            );
+        }
+        let previous_sequence = state.next_event_sequence;
+        let previous_events = state.events.get("events.app").cloned().unwrap();
+        let previous_bytes = state.event_bytes.get("events.app").copied();
+
+        let rollback = push_event_with_rollback(
+            &mut state,
+            "events.app",
+            Event::NotificationDelivered {
+                tag: Some("new".into()),
+            },
+        );
+        assert_eq!(state.events["events.app"].len(), MAX_EVENTS_PER_APP);
+        assert_ne!(state.events["events.app"], previous_events);
+
+        restore_app_event_push(&mut state, rollback);
+        assert_eq!(state.next_event_sequence, previous_sequence);
+        assert_eq!(state.events["events.app"], previous_events);
+        assert_eq!(state.event_bytes.get("events.app").copied(), previous_bytes);
+    }
+
+    #[test]
     fn persisted_events_exclude_transient_session_payloads() {
         let mut state = ServiceState::default();
         push_event(
@@ -11798,10 +12182,78 @@ mod tests {
             .collect();
         state.session_routes.insert("session-3".into(), Vec::new());
 
-        assert!(CenteralService::ensure_session_capacity(&mut state));
+        assert!(CenteralService::ensure_session_capacity(&mut state).is_some());
         assert_eq!(state.sessions.len(), MAX_DURABLE_SESSIONS - 1);
         assert!(!state.sessions.iter().any(|session| session.id == "session-3"));
         assert!(!state.session_routes.contains_key("session-3"));
+    }
+
+    #[test]
+    fn new_session_rollback_restores_capacity_eviction_and_event_queue() {
+        let mut state = ServiceState::default();
+        state.sessions = (0..MAX_DURABLE_SESSIONS)
+            .map(|index| {
+                let status = if index == 3 {
+                    SessionStatus::Closed
+                } else {
+                    SessionStatus::Open
+                };
+                test_session(format!("session-{index}"), status, index as u64)
+            })
+            .collect();
+        let removed_routes = vec![SessionRoute {
+            account_public_key: "22".repeat(32),
+            device_id: None,
+            initiated_by_local: false,
+            status: SessionStatus::Closed,
+        }];
+        state
+            .session_routes
+            .insert("session-3".into(), removed_routes.clone());
+        push_event(
+            &mut state,
+            "test.app",
+            Event::NotificationDelivered { tag: Some("old".into()) },
+        );
+        let previous_sequence = state.next_event_sequence;
+        let previous_events = state.events.get("test.app").cloned();
+        let previous_new_routes = vec![SessionRoute {
+            account_public_key: "33".repeat(32),
+            device_id: None,
+            initiated_by_local: true,
+            status: SessionStatus::Requested,
+        }];
+        state
+            .session_routes
+            .insert("new-session".into(), previous_new_routes.clone());
+
+        let capacity = CenteralService::ensure_session_capacity(&mut state).unwrap();
+        let session = test_session("new-session".into(), SessionStatus::Requested, u64::MAX);
+        let previous_routes = state.session_routes.get(&session.id).cloned();
+        state.sessions.push(session.clone());
+        state.session_routes.insert(session.id.clone(), Vec::new());
+        let event = push_event_with_rollback(
+            &mut state,
+            "test.app",
+            Event::SessionChanged(session.clone()),
+        );
+
+        restore_new_session(
+            &mut state,
+            NewSessionRollback {
+                session_id: session.id,
+                previous_routes,
+                capacity,
+                event,
+            },
+        );
+
+        assert_eq!(state.sessions.len(), MAX_DURABLE_SESSIONS);
+        assert_eq!(state.sessions[3].id, "session-3");
+        assert_eq!(state.session_routes["session-3"], removed_routes);
+        assert_eq!(state.session_routes["new-session"], previous_new_routes);
+        assert_eq!(state.next_event_sequence, previous_sequence);
+        assert_eq!(state.events.get("test.app").cloned(), previous_events);
     }
 
     #[test]

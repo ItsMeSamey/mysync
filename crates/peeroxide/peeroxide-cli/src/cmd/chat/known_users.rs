@@ -268,18 +268,77 @@ impl SharedKnownUsers {
             content.push_str(&entry.screen_name);
             content.push('\n');
         }
+        let mut temporary_created = false;
         let write_result = (|| -> io::Result<()> {
             use std::io::Write;
             let mut file = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .open(&tmp_path)?;
+            temporary_created = true;
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&tmp_path, &self.path)
+            #[cfg(not(windows))]
+            fs::rename(&tmp_path, &self.path)?;
+            #[cfg(windows)]
+            {
+                if self.path.exists() {
+                    let mut backup_dir = None;
+                    for _ in 0..16 {
+                        let candidate = parent.join(format!(
+                            ".known_users.backup-{}-{:016x}",
+                            std::process::id(),
+                            rand::random::<u64>()
+                        ));
+                        match fs::create_dir(&candidate) {
+                            Ok(()) => {
+                                backup_dir = Some(candidate);
+                                break;
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    let backup_dir = backup_dir.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "failed to create unique known-users backup directory",
+                        )
+                    })?;
+                    let backup = backup_dir.join("previous");
+                    if let Err(error) = fs::rename(&self.path, &backup) {
+                        let _ = fs::remove_dir(&backup_dir);
+                        return Err(error);
+                    }
+                    if let Err(error) = fs::rename(&tmp_path, &self.path) {
+                        if let Err(restore_error) = fs::rename(&backup, &self.path) {
+                            tracing::error!(
+                                %error,
+                                %restore_error,
+                                backup = ?backup,
+                                "known-users update failed and previous cache could not be restored"
+                            );
+                        }
+                        let _ = fs::remove_dir(&backup_dir);
+                        return Err(error);
+                    }
+                    if let Err(error) = fs::remove_file(&backup) {
+                        tracing::warn!(?backup, %error, "failed to remove committed known-users backup");
+                    } else if let Err(error) = fs::remove_dir(&backup_dir) {
+                        tracing::warn!(?backup_dir, %error, "failed to remove known-users backup directory");
+                    }
+                } else {
+                    fs::rename(&tmp_path, &self.path)?;
+                }
+            }
+            #[cfg(unix)]
+            if let Err(error) = fs::File::open(parent).and_then(|directory| directory.sync_all()) {
+                tracing::warn!(%error, "failed to sync known-users directory after commit");
+            }
+            Ok(())
         })();
-        if write_result.is_err() {
+        if write_result.is_err() && temporary_created {
             let _ = fs::remove_file(&tmp_path);
         }
 

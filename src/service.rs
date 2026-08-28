@@ -34,6 +34,7 @@ const MAX_RELIABLE_PAYLOAD_CHUNK: usize = 3 * 1024 * 1024;
 const MAX_RELIABLE_RELAY_QUEUE: usize = 8;
 const MAX_DATAGRAM_RELAY_QUEUE: usize = 64;
 const MAX_CONNECTION_MESSAGE_BYTES: usize = 4 * 1024;
+const MAX_CONTROL_TOKEN_BYTES: usize = 256;
 const MAX_NOTIFICATION_TITLE_BYTES: usize = 512;
 const MAX_NOTIFICATION_BODY_BYTES: usize = 16 * 1024;
 const MAX_NOTIFICATION_TAG_BYTES: usize = 256;
@@ -560,7 +561,15 @@ fn verify_account_hello(
     platform: &str,
     signature: &str,
 ) -> bool {
-    if device_id != hex::encode(peer) {
+    if account_public_key.len() != 64
+        || device_id.len() != 64
+        || device_id != hex::encode(peer)
+        || device_name.is_empty()
+        || device_name.len() > MAX_DEVICE_NAME_BYTES
+        || platform.is_empty()
+        || platform.len() > MAX_DEVICE_PLATFORM_BYTES
+        || signature.len() != 128
+    {
         return false;
     }
     let Ok(public): Result<[u8; 32], _> = hex::decode(account_public_key).and_then(|bytes| {
@@ -1062,7 +1071,12 @@ impl CenteralService {
                 return;
             }
             PeerFrame::Disconnect { id } => {
-                if !self.account_control_frame_allowed(peer).await { return; }
+                if id.is_empty()
+                    || id.len() > MAX_CONTROL_TOKEN_BYTES
+                    || !self.account_control_frame_allowed(peer).await
+                {
+                    return;
+                }
                 let account = self.peer_account_id(peer);
                 if self.handle_account_disconnect(peer).await {
                     let _ = self
@@ -1081,7 +1095,12 @@ impl CenteralService {
                 return;
             }
             PeerFrame::DisconnectAck { id } => {
-                if !self.account_control_frame_allowed(peer).await { return; }
+                if id.is_empty()
+                    || id.len() > MAX_CONTROL_TOKEN_BYTES
+                    || !self.account_control_frame_allowed(peer).await
+                {
+                    return;
+                }
                 self.handle_disconnect_ack(peer, id).await;
                 return;
             }
@@ -1338,6 +1357,12 @@ impl CenteralService {
                 session_id,
                 status,
             } => {
+                if !validate_app_id(&app_id)
+                    || session_id.is_empty()
+                    || session_id.len() > MAX_SESSION_ID_BYTES
+                {
+                    return;
+                }
                 let Some(index) = state
                     .sessions
                     .iter()
@@ -1400,6 +1425,12 @@ impl CenteralService {
                 payload,
                 datagram,
             } => {
+                if !validate_app_id(&app_id)
+                    || session_id.is_empty()
+                    || session_id.len() > MAX_SESSION_ID_BYTES
+                {
+                    return;
+                }
                 let max_payload = if datagram {
                     MAX_DATAGRAM
                 } else {
@@ -13813,6 +13844,22 @@ fn account_device_proofs_bind_the_transport_key_to_the_account() {
         "Workstation",
         "linux",
         &hex::encode(signature.to_bytes())
+    ));
+
+    let oversized_name = "x".repeat(MAX_DEVICE_NAME_BYTES + 1);
+    let oversized_signature = account.sign(&account_hello_bytes(
+        &account_id,
+        &device_id,
+        &oversized_name,
+        "linux",
+    ));
+    assert!(!verify_account_hello(
+        device,
+        &account_id,
+        &device_id,
+        &oversized_name,
+        "linux",
+        &hex::encode(oversized_signature.to_bytes())
     ));
 }
 

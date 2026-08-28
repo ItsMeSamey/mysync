@@ -3512,11 +3512,27 @@ impl CenteralService {
             }
             state.resource_owners.entry(entity_id).or_insert(owner);
         }
-        broadcast_event(&mut state, Event::GroupChanged(group));
+        broadcast_event(&mut state, Event::GroupChanged(group.clone()));
+        if let Err(error) = Self::ensure_group_sync_frame_encodable(&state, &group.id) {
+            state = previous_state;
+            tracing::warn!(%error, group_id = %group.id, "ignored group sync that cannot be replicated");
+            return;
+        }
+        let account_changed = match prepare_account_state_revision(&mut state) {
+            Ok(changed) => changed,
+            Err(error) => {
+                state = previous_state;
+                tracing::warn!(%error, group_id = %group.id, "ignored group sync that exceeds account replication limits");
+                return;
+            }
+        };
         if !self.persist_or_restore(&mut state, previous_state, "apply group sync") {
             return;
         }
         drop(state);
+        if account_changed {
+            self.broadcast_current_account_state().await;
+        }
         for (account, closed) in revoked_routes {
             self.notify_account_route_closures(&account, closed).await;
         }
@@ -3945,7 +3961,7 @@ impl CenteralService {
 
         if changed {
             state.account_state_fingerprints.apps = state_fingerprint(&state.apps);
-            state.account_state_fingerprints.resources = state_fingerprint(&state.resources);
+            state.account_state_fingerprints.resources = resource_state_fingerprint(&state);
             state.account_state_fingerprints.people = state_fingerprint(&state.people);
             state.account_state_fingerprints.connection_requests =
                 state_fingerprint(&state.connection_requests);
@@ -3969,6 +3985,11 @@ impl CenteralService {
             changed = true;
         }
         if !changed {
+            return;
+        }
+        if let Err(error) = ensure_account_state_frame_encodable(&state) {
+            state = previous_state;
+            tracing::warn!(peer = %hex::encode(peer), %error, "ignored account-state sync that cannot be re-replicated");
             return;
         }
         if !self.persist_or_restore(
@@ -4465,6 +4486,25 @@ impl CenteralService {
                 };
                 Some((resource_entity, owner))
             };
+            let resource_present = state
+                .resources
+                .iter()
+                .any(|item| item.key == resource.key);
+            if !resource_present || missing_owner.is_some() {
+                let mut projected = state.clone();
+                if !resource_present {
+                    projected.resources.push(resource.clone());
+                }
+                if let Some((entity_id, owner)) = &missing_owner {
+                    projected
+                        .resource_owners
+                        .entry(entity_id.clone())
+                        .or_insert_with(|| owner.clone());
+                }
+                if prepare_account_state_revision(&mut projected).is_err() {
+                    return;
+                }
+            }
             if let ResourceMutation::FilePut { path, .. }
             | ResourceMutation::FileDelete { path } = &mutation
             {
@@ -4477,13 +4517,18 @@ impl CenteralService {
                 if let Some(current) = revisions.and_then(|revisions| revisions.get(path))
                     && !mutation_is_newer(mutation_id, current)
                 {
-                    self.persist_resource_mutation_marker(
+                    let owner_was_missing = missing_owner.is_some();
+                    let persisted = self.persist_resource_mutation_marker(
                         &mut state,
                         &resource_storage_id,
                         mutation_id,
                         missing_owner,
                         "persist stale file-mutation revision clock",
                     );
+                    drop(state);
+                    if persisted && owner_was_missing {
+                        self.broadcast_current_account_state().await;
+                    }
                     return;
                 }
             }
@@ -4614,6 +4659,7 @@ impl CenteralService {
             .resources
             .iter()
             .any(|item| item.key == canonical_resource.key);
+        let account_revision_rollback = AccountRevisionMetadata::snapshot(&state);
         let inserted_owner = if let Some((entity_id, owner)) = missing_owner {
             if state.resource_owners.contains_key(&entity_id) {
                 None
@@ -4654,9 +4700,15 @@ impl CenteralService {
             &mut state,
             Event::ResourceChanged(canonical_resource.clone()),
         );
-        if let Err(error) = self.persist(&state) {
-            if let Some(entity_id) = inserted_owner {
-                state.resource_owners.remove(&entity_id);
+        let account_changed = !resource_was_present || inserted_owner.is_some();
+        let persist_result = if account_changed {
+            prepare_account_state_revision(&mut state).and_then(|_| self.persist(&state))
+        } else {
+            self.persist(&state)
+        };
+        if let Err(error) = persist_result {
+            if let Some(entity_id) = inserted_owner.as_ref() {
+                state.resource_owners.remove(entity_id);
             }
             if !resource_was_present {
                 state.resources.retain(|item| item.key != canonical_resource.key);
@@ -4691,6 +4743,9 @@ impl CenteralService {
                     state.file_revisions.remove(&resource_storage_id);
                 }
             }
+            if account_changed {
+                account_revision_rollback.restore(&mut state);
+            }
             restore_broadcast_events(&mut state, event_rollback);
             drop(state);
             if let Some((name, previous)) = previous_file {
@@ -4719,6 +4774,11 @@ impl CenteralService {
                     "failed to persist replicated core mutation metadata; a retry may append one physical duplicate, which logical reads deduplicate"
                 );
             }
+            return;
+        }
+        drop(state);
+        if account_changed {
+            self.broadcast_current_account_state().await;
         }
     }
 
@@ -4860,34 +4920,59 @@ impl CenteralService {
         self.send_transport_frame(transports, frame).await
     }
 
-    async fn broadcast_group(&self, group: GroupRecord) {
-        let (local, device_peers, revision, resources, resource_owners) = {
-            let state = self.state.lock().await;
-            let resource_keys = group.resources.iter().collect::<HashSet<_>>();
-            let resources = state
-                .resources
-                .iter()
-                .filter(|resource| resource_keys.contains(&resource.key))
+    fn group_sync_frame(state: &ServiceState, group: &GroupRecord) -> PeerFrame {
+        let resource_keys = group.resources.iter().collect::<HashSet<_>>();
+        let resources = state
+            .resources
+            .iter()
+            .filter(|resource| resource_keys.contains(&resource.key))
+            .cloned()
+            .collect::<Vec<_>>();
+        let resource_owners = group
+            .resources
+            .iter()
+            .filter_map(|key| {
+                let entity_id = resource_entity_id(key);
+                state
+                    .resource_owners
+                    .get(&entity_id)
+                    .cloned()
+                    .map(|owner| (entity_id, owner))
+            })
+            .collect();
+        PeerFrame::GroupSync {
+            group: group.clone(),
+            revision: state
+                .group_revisions
+                .get(&group.id)
                 .cloned()
-                .collect::<Vec<_>>();
-            let resource_owners = group
-                .resources
-                .iter()
-                .filter_map(|key| {
-                    let entity_id = resource_entity_id(key);
-                    state
-                        .resource_owners
-                        .get(&entity_id)
-                        .cloned()
-                        .map(|owner| (entity_id, owner))
-                })
-                .collect();
+                .unwrap_or_default(),
+            resources,
+            resource_owners,
+        }
+    }
+
+    fn ensure_group_sync_frame_encodable(
+        state: &ServiceState,
+        group_id: &str,
+    ) -> Result<(), String> {
+        let group = state
+            .groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .ok_or_else(|| "group not found".to_string())?;
+        encode_peer_frame(&Self::group_sync_frame(state, group))
+            .map(|_| ())
+            .map_err(|_| "group replication state exceeds the 16 MiB peer-frame limit".to_string())
+    }
+
+    async fn broadcast_group(&self, group: GroupRecord) {
+        let (local, device_peers, frame) = {
+            let state = self.state.lock().await;
             (
                 state.local_public_key.clone(),
                 Self::linked_device_peers(&state),
-                state.group_revisions.get(&group.id).cloned().unwrap_or_default(),
-                resources,
-                resource_owners,
+                Self::group_sync_frame(&state, &group),
             )
         };
         let mut peers = self.resolve_account_transports(
@@ -4900,17 +4985,7 @@ impl CenteralService {
         peers.extend(device_peers);
         peers.sort_unstable();
         peers.dedup();
-        let _ = self
-            .send_transport_frame(
-                peers,
-                PeerFrame::GroupSync {
-                    group,
-                    revision,
-                    resources,
-                    resource_owners,
-                },
-            )
-            .await;
+        let _ = self.send_transport_frame(peers, frame).await;
     }
 
     async fn broadcast_devices(&self) {
@@ -5498,6 +5573,9 @@ impl CenteralService {
                 Some(entity_id)
             }
         });
+        let account_revision_rollback = inserted_owner
+            .as_ref()
+            .map(|_| AccountRevisionMetadata::snapshot(state));
         advance_resource_mutation_clock(state, resource_storage_id, mutation_id);
         let sequence_changed = state
             .resource_mutation_sequences
@@ -5507,7 +5585,12 @@ impl CenteralService {
         if !sequence_changed && inserted_owner.is_none() {
             return true;
         }
-        if let Err(error) = self.persist(state) {
+        let persist_result = if inserted_owner.is_some() {
+            prepare_account_state_revision(state).and_then(|_| self.persist(state))
+        } else {
+            self.persist(state)
+        };
+        if let Err(error) = persist_result {
             match previous_sequence {
                 Some(sequence) => {
                     state
@@ -5521,6 +5604,9 @@ impl CenteralService {
             if let Some(entity_id) = inserted_owner {
                 state.resource_owners.remove(&entity_id);
             }
+            if let Some(metadata) = account_revision_rollback {
+                metadata.restore(state);
+            }
             tracing::error!(%error, context, %mutation_id, "failed to persist mutation ordering metadata");
             return false;
         }
@@ -5528,11 +5614,43 @@ impl CenteralService {
     }
 
     fn touch_group_revision(state: &mut ServiceState, group_id: &str) -> Result<String, String> {
+        let previous_sequence = state.group_revision_sequences.get(group_id).copied();
+        let previous_revision = state.group_revisions.get(group_id).cloned();
+        let previous_tombstone = state.group_tombstones.get(group_id).cloned();
         let revision = next_group_revision(state, group_id)?;
         state
             .group_revisions
             .insert(group_id.to_string(), revision.clone());
         state.group_tombstones.remove(group_id);
+        if let Err(error) = Self::ensure_group_sync_frame_encodable(state, group_id) {
+            match previous_sequence {
+                Some(sequence) => {
+                    state
+                        .group_revision_sequences
+                        .insert(group_id.to_string(), sequence);
+                }
+                None => {
+                    state.group_revision_sequences.remove(group_id);
+                }
+            }
+            match previous_revision {
+                Some(previous) => {
+                    state.group_revisions.insert(group_id.to_string(), previous);
+                }
+                None => {
+                    state.group_revisions.remove(group_id);
+                }
+            }
+            match previous_tombstone {
+                Some(previous) => {
+                    state.group_tombstones.insert(group_id.to_string(), previous);
+                }
+                None => {
+                    state.group_tombstones.remove(group_id);
+                }
+            }
+            return Err(error);
+        }
         Ok(revision)
     }
 
@@ -9573,6 +9691,10 @@ where
     changed
 }
 
+fn resource_state_fingerprint(state: &ServiceState) -> String {
+    state_fingerprint(&(&state.resources, &state.resource_owners))
+}
+
 fn state_fingerprint<T: Serialize>(value: &T) -> String {
     let Ok(bytes) = serde_json::to_vec(value) else {
         return String::new();
@@ -9767,7 +9889,12 @@ fn refresh_account_state_revisions(state: &mut ServiceState) -> Result<(), Strin
     }
     refresh!(connection_policy);
     refresh!(apps);
-    refresh!(resources);
+    let resources_fingerprint = resource_state_fingerprint(state);
+    if resources_fingerprint != state.account_state_fingerprints.resources {
+        let revision = next_state_revision(state)?;
+        state.account_state_revisions.resources = revision;
+        state.account_state_fingerprints.resources = resources_fingerprint;
+    }
     refresh!(people);
     refresh!(connection_requests);
     refresh!(pending_connection_decisions);
@@ -9789,11 +9916,16 @@ fn prepare_account_state_revision(state: &mut ServiceState) -> Result<bool, Stri
         || state.account_state_fingerprints != previous.state_fingerprints
         || state.account_entity_fingerprints != previous.entity_fingerprints;
     if !changed {
+        ensure_account_state_frame_encodable(state)?;
         return Ok(false);
     }
     match next_state_revision(state) {
         Ok(revision) => {
             state.account_state_revision = revision;
+            if let Err(error) = ensure_account_state_frame_encodable(state) {
+                previous.restore(state);
+                return Err(error);
+            }
             Ok(true)
         }
         Err(error) => {
@@ -9801,6 +9933,12 @@ fn prepare_account_state_revision(state: &mut ServiceState) -> Result<bool, Stri
             Err(error)
         }
     }
+}
+
+fn ensure_account_state_frame_encodable(state: &ServiceState) -> Result<(), String> {
+    encode_peer_frame(&CenteralService::account_state_frame(state))
+        .map(|_| ())
+        .map_err(|_| "account replication state exceeds the 16 MiB peer-frame limit".to_string())
 }
 
 fn next_group_revision(state: &mut ServiceState, group_id: &str) -> Result<String, String> {
@@ -10777,6 +10915,31 @@ mod tests {
             kind,
             metadata: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn resource_owner_changes_advance_resource_fingerprint() {
+        let mut state = ServiceState::default();
+        let before = resource_state_fingerprint(&state);
+        state
+            .resource_owners
+            .insert("resource".into(), "aa".repeat(32));
+        assert_ne!(resource_state_fingerprint(&state), before);
+    }
+
+    #[test]
+    fn account_revision_rejects_state_that_cannot_fit_peer_frame() {
+        let mut state = ServiceState::default();
+        state.apps.push(AppRecord {
+            id: "app".into(),
+            display_name: "x".repeat(centeral_core::protocol::MAX_FRAME_SIZE + 1),
+            protocols: Vec::new(),
+        });
+        let before = AccountRevisionMetadata::snapshot(&state);
+        assert!(prepare_account_state_revision(&mut state).is_err());
+        assert_eq!(state.account_state_revision, before.account_state_revision);
+        assert_eq!(state.next_mutation_sequence, before.next_mutation_sequence);
+        assert_eq!(state.account_state_revisions, before.state_revisions);
     }
 
     #[test]

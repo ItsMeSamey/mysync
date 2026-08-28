@@ -4197,7 +4197,8 @@ impl CenteralService {
         bytes: Vec<u8>,
     ) {
         let max_chunks = MAX_RESOURCE_MUTATION_BYTES.div_ceil(MAX_RELIABLE_PAYLOAD_CHUNK) as u32;
-        if !valid_resource_record_shape(&resource)
+        if group_id.len() > 1024
+            || !valid_resource_record_shape(&resource)
             || !Self::resource_chunk_kind_matches(resource.kind, &kind)
             || !valid_resource_mutation_id(&mutation_id, &storage_id(&resource.key))
             || total == 0
@@ -4342,7 +4343,8 @@ impl CenteralService {
         mutation_id: &str,
         mutation: ResourceMutation,
     ) {
-        if !valid_resource_record_shape(&resource)
+        if group_id.len() > 1024
+            || !valid_resource_record_shape(&resource)
             || !Self::resource_mutation_kind_matches(resource.kind, &mutation)
             || !valid_resource_mutation_id(mutation_id, &storage_id(&resource.key))
         {

@@ -33,7 +33,10 @@ use crate::{
     bitfield::BitfieldPageProvider,
     common::{Store, StoreInfo, StoreInfoInstruction, StoreInfoType},
     crypto::{Manifest, discovery_key},
-    oplog::{Header, HeaderHints, HeaderTree, MAX_OPLOG_ENTRIES_BYTE_SIZE, Oplog},
+    oplog::{
+        Header, HeaderHints, HeaderTree, MAX_EXTERNAL_HEADER_BYTES, MAX_OPLOG_ENTRIES_BYTE_SIZE,
+        Oplog,
+    },
 };
 use hypercore_schema::{Hash, Node};
 
@@ -47,7 +50,7 @@ const TREE_NODE_SIZE: u64 = 40;
 const BITFIELD_PAGE_BYTES: u64 = 4096;
 const JS_MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
 const LEGACY_OPLOG_MAX_BYTES: u64 = 8_192 + MAX_OPLOG_ENTRIES_BYTE_SIZE;
-const LEGACY_EXTERNAL_HEADER_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 
 const TL_HEAD: u64 = 0;
 const TL_CORE_BY_DKEY: u64 = 1;
@@ -4328,16 +4331,16 @@ fn read_legacy_oplog(
     let header_path = directory.join("header");
     let external = match File::open(&header_path) {
         Ok(file) => {
-            if file.metadata()?.len() > LEGACY_EXTERNAL_HEADER_MAX_BYTES {
+            if file.metadata()?.len() > MAX_EXTERNAL_HEADER_BYTES {
                 return Err(HypercoreError::CorruptStorage {
                     store: Store::Header,
                     context: Some(format!(
-                        "legacy external header exceeds {LEGACY_EXTERNAL_HEADER_MAX_BYTES} bytes"
+                        "legacy external header exceeds {MAX_EXTERNAL_HEADER_BYTES} bytes"
                     )),
                 });
             }
             let mut header = Vec::new();
-            file.take(LEGACY_EXTERNAL_HEADER_MAX_BYTES)
+            file.take(MAX_EXTERNAL_HEADER_BYTES)
                 .read_to_end(&mut header)?;
             header
         }
@@ -5836,7 +5839,7 @@ mod tests {
         File::create(directory.path().join("oplog")).unwrap();
         let header = File::create(directory.path().join("header")).unwrap();
         header
-            .set_len(LEGACY_EXTERNAL_HEADER_MAX_BYTES + 1)
+            .set_len(MAX_EXTERNAL_HEADER_BYTES + 1)
             .unwrap();
         let error = read_legacy_oplog(directory.path()).unwrap_err();
         assert!(matches!(

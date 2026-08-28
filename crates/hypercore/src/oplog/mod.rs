@@ -21,6 +21,7 @@ pub(crate) use header::HeaderHints;
 pub(crate) use header::{ExternalHeader, Header, HeaderDescriptor, HeaderTree};
 
 pub(crate) const MAX_OPLOG_ENTRIES_BYTE_SIZE: u64 = 65536;
+pub(crate) const MAX_EXTERNAL_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 const HEADER_SIZE: usize = 4096;
 
 // NB: we use the word "leader" to describe the 8 byte part put before a chunk of data that

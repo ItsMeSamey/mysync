@@ -38,6 +38,7 @@ use tracing::instrument;
 
 use crate::{
     HypercoreError,
+    oplog::MAX_EXTERNAL_HEADER_BYTES,
     common::{Store, StoreInfo, StoreInfoInstruction, StoreInfoType},
 };
 
@@ -487,6 +488,14 @@ impl Storage {
                         Some(length) => length,
                         None => storage.len().await.map_err(map_random_access_err)?,
                     };
+                    if current_store == Store::Header && read_length > MAX_EXTERNAL_HEADER_BYTES {
+                        return Err(HypercoreError::CorruptStorage {
+                            store: Store::Header,
+                            context: Some(format!(
+                                "external header store exceeds {MAX_EXTERNAL_HEADER_BYTES} bytes"
+                            )),
+                        });
+                    }
                     let read_result = storage.read(instruction.index, read_length).await;
                     let info: StoreInfo = match read_result {
                         Ok(buf) => Ok(StoreInfo::new_content(
@@ -1778,5 +1787,30 @@ impl Storage {
     #[cfg(target_arch = "wasm32")]
     pub(crate) const fn disk_usage(&self) -> Option<(u64, u64, u64, u64)> {
         None
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_external_header_store_is_rejected_before_reading() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let mut storage = Storage::new_disk(&root, false).await.unwrap();
+        let header = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("header"))
+            .unwrap();
+        header.set_len(MAX_EXTERNAL_HEADER_BYTES + 1).unwrap();
+        let error = storage
+            .read_info(StoreInfoInstruction::new_all_content(Store::Header))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            HypercoreError::CorruptStorage { store: Store::Header, .. }
+        ));
     }
 }

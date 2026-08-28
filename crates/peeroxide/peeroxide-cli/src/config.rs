@@ -1,6 +1,22 @@
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn read_config(path: &Path) -> io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_CONFIG_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "config file is too large"));
+    }
+    let mut contents = String::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut contents)?;
+    if contents.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "config file is too large"));
+    }
+    Ok(contents)
+}
 
 #[derive(Debug, Clone)]
 pub struct GlobalFlags {
@@ -56,7 +72,7 @@ pub struct ResolvedConfig {
 
 pub fn load_config(flags: &GlobalFlags) -> Result<ResolvedConfig, String> {
     let file_config = if let Some(ref path) = flags.config_path {
-        let contents = std::fs::read_to_string(path)
+        let contents = read_config(Path::new(path))
             .map_err(|e| format!("cannot read config file {path}: {e}"))?;
         tracing::info!(path, "config loaded");
         Some(
@@ -64,7 +80,7 @@ pub fn load_config(flags: &GlobalFlags) -> Result<ResolvedConfig, String> {
                 .map_err(|e| format!("invalid config file {path}: {e}"))?,
         )
     } else if let Some(path) = env_config_path() {
-        let contents = std::fs::read_to_string(&path)
+        let contents = read_config(&path)
             .map_err(|e| format!("cannot read config file {}: {e}", path.display()))?;
         tracing::info!(path = %path.display(), "config loaded via $PEEROXIDE_CONFIG");
         Some(
@@ -74,7 +90,7 @@ pub fn load_config(flags: &GlobalFlags) -> Result<ResolvedConfig, String> {
     } else if !flags.no_default_config {
         match default_config_path() {
             Some(p) => {
-                let contents = std::fs::read_to_string(&p).ok();
+                let contents = read_config(&p).ok();
                 if let Some(ref contents) = contents {
                     tracing::info!(path = %p.display(), "config loaded");
                     Some(

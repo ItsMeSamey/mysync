@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use crate::config::read_config;
+
 use clap::Args;
 
 use crate::manpage;
@@ -162,7 +164,7 @@ fn run_update(config_path: &Path, args: &InitArgs) -> i32 {
         return 1;
     }
 
-    let content = match std::fs::read_to_string(config_path) {
+    let content = match read_config(config_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!(

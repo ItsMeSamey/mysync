@@ -1,3 +1,5 @@
+use std::io::Read;
+
 use clap::Parser;
 
 use crate::cmd::chat::crypto;
@@ -99,13 +101,30 @@ pub async fn run(args: JoinArgs, cfg: &ResolvedConfig, line_mode: bool) -> i32 {
     let salt = if let Some(ref group) = args.group {
         Some(group.as_bytes().to_vec())
     } else if let Some(ref keyfile_path) = args.keyfile {
-        match std::fs::read(keyfile_path) {
-            Ok(data) => Some(data),
+        const MAX_KEYFILE_BYTES: u64 = 16 * 1024 * 1024;
+        let file = match std::fs::File::open(keyfile_path) {
+            Ok(file) => file,
             Err(e) => {
                 eprintln!("error: failed to read keyfile '{keyfile_path}': {e}");
                 return 1;
             }
+        };
+        if file.metadata().map(|metadata| metadata.len()).unwrap_or(MAX_KEYFILE_BYTES + 1)
+            > MAX_KEYFILE_BYTES
+        {
+            eprintln!("error: keyfile '{keyfile_path}' exceeds {MAX_KEYFILE_BYTES} bytes");
+            return 1;
         }
+        let mut data = Vec::new();
+        if let Err(e) = file.take(MAX_KEYFILE_BYTES + 1).read_to_end(&mut data) {
+            eprintln!("error: failed to read keyfile '{keyfile_path}': {e}");
+            return 1;
+        }
+        if data.len() as u64 > MAX_KEYFILE_BYTES {
+            eprintln!("error: keyfile '{keyfile_path}' exceeds {MAX_KEYFILE_BYTES} bytes");
+            return 1;
+        }
+        Some(data)
     } else {
         None
     };

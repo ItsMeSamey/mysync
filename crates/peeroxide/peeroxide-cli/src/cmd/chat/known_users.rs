@@ -5,11 +5,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use fs2::FileExt;
+
+const MAX_KNOWN_USERS_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// A single entry in the known-users file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,8 +72,22 @@ impl SharedKnownUsers {
         self.index.clear();
         self.last_mtime = None;
 
-        let content = match fs::read_to_string(&self.path) {
-            Ok(c) => c,
+        let content = match fs::File::open(&self.path) {
+            Ok(file) => {
+                if file.metadata().map(|m| m.len() > MAX_KNOWN_USERS_FILE_BYTES).unwrap_or(true) {
+                    return;
+                }
+                let mut content = String::new();
+                if file
+                    .take(MAX_KNOWN_USERS_FILE_BYTES + 1)
+                    .read_to_string(&mut content)
+                    .is_err()
+                    || content.len() as u64 > MAX_KNOWN_USERS_FILE_BYTES
+                {
+                    return;
+                }
+                content
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return,
             Err(_) => return,
         };

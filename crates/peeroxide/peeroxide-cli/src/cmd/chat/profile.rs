@@ -25,6 +25,22 @@ use peeroxide_dht::hyperdht::KeyPair;
 
 use super::names;
 
+const MAX_PROFILE_TEXT_BYTES: u64 = 64 * 1024;
+const MAX_FRIENDS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_text_limited(path: &std::path::Path, max_bytes: u64) -> io::Result<String> {
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() > max_bytes {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file is too large"));
+    }
+    let mut value = String::new();
+    file.take(max_bytes + 1).read_to_string(&mut value)?;
+    if value.len() as u64 > max_bytes {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file is too large"));
+    }
+    Ok(value)
+}
+
 /// A local chat identity stored on disk.
 #[derive(Debug, Clone)]
 pub struct Profile {
@@ -197,7 +213,7 @@ pub fn load_friends(profile_name: &str) -> io::Result<Vec<Friend>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let content = fs::read_to_string(&path)?;
+    let content = read_text_limited(&path, MAX_FRIENDS_FILE_BYTES)?;
 
     let mut map: HashMap<[u8; 32], (usize, Friend)> = HashMap::new();
     let mut order: Vec<[u8; 32]> = Vec::new();
@@ -243,6 +259,9 @@ pub fn load_friends(profile_name: &str) -> io::Result<Vec<Friend>> {
 /// entry wins).
 pub fn save_friend(profile_name: &str, friend: &Friend) -> io::Result<()> {
     let path = profile_dir(profile_name)?.join("friends");
+    if fs::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0) > MAX_FRIENDS_FILE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "friends file is too large"));
+    }
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -255,6 +274,9 @@ pub fn save_friend(profile_name: &str, friend: &Friend) -> io::Result<()> {
         friend.cached_name.as_deref().unwrap_or(""),
         friend.cached_bio_line.as_deref().unwrap_or(""),
     );
+    if file.metadata()?.len().saturating_add(line.len() as u64) > MAX_FRIENDS_FILE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "friends file is too large"));
+    }
     file.write_all(line.as_bytes())
 }
 
@@ -265,7 +287,7 @@ pub fn remove_friend(profile_name: &str, pubkey: &[u8; 32]) -> io::Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    let content = fs::read_to_string(&path)?;
+    let content = read_text_limited(&path, MAX_FRIENDS_FILE_BYTES)?;
     let target_hex = hex::encode(pubkey);
 
     let filtered: String = content
@@ -314,7 +336,7 @@ fn read_seed(path: &std::path::Path, profile_name: &str) -> io::Result<[u8; 32]>
 }
 
 fn read_optional_text(path: &std::path::Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(path) {
+    match read_text_limited(path, MAX_PROFILE_TEXT_BYTES) {
         Ok(s) => {
             let trimmed = s.trim().to_owned();
             if trimmed.is_empty() {

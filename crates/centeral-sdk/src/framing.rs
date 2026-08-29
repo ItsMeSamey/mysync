@@ -30,7 +30,7 @@ impl std::io::Write for BoundedJsonBuffer {
             return Err(std::io::Error::other("message exceeds 16 MiB"));
         }
         self.bytes
-            .try_reserve(buf.len())
+            .try_reserve_exact(buf.len())
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         self.bytes.extend_from_slice(buf);
         Ok(buf.len())

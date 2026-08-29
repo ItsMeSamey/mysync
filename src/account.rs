@@ -69,9 +69,43 @@ fn device_seed_path(base: &Path) -> PathBuf {
     base.join("device-seed")
 }
 
+#[cfg(unix)]
+fn missing_directory_chain(path: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    while !current.exists() {
+        missing.push(current.to_path_buf());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        current = parent;
+    }
+    missing
+}
+
+#[cfg(unix)]
+fn sync_created_directory_entries(missing: &[PathBuf]) -> Result<(), String> {
+    for directory in missing.iter().rev() {
+        let parent = directory
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)
+            .and_then(|parent| parent.sync_all())
+            .map_err(|error| format!("sync device data parent directory: {error}"))?;
+    }
+    Ok(())
+}
 
 pub fn store_device_identity(base: &Path, seed: [u8; 32]) -> Result<(), String> {
+    #[cfg(unix)]
+    let missing_directories = missing_directory_chain(base);
     std::fs::create_dir_all(base).map_err(|error| format!("create device data: {error}"))?;
+    #[cfg(unix)]
+    sync_created_directory_entries(&missing_directories)?;
     let path = device_seed_path(base);
     if path.exists() {
         return Err(format!("device identity already exists: {}", path.display()));

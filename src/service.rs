@@ -18,7 +18,11 @@ use chacha20poly1305::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::{DeserializeSeed, SeqAccess, Visitor}};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{DeserializeSeed, SeqAccess, Visitor},
+    ser::{SerializeMap, SerializeSeq},
+};
 use sha2::Sha256;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -283,6 +287,69 @@ impl<'a> AccountStateFrameRef<'a> {
     }
 }
 
+#[derive(Serialize)]
+struct GroupSyncFrameRef<'a> {
+    frame: &'static str,
+    group: &'a GroupRecord,
+    revision: &'a str,
+    resources: Vec<&'a ResourceRecord>,
+    resource_owners: BTreeMap<String, &'a String>,
+}
+
+#[derive(Serialize)]
+struct ResourceMutationChunkFrameRef<'a> {
+    frame: &'static str,
+    group_id: &'a str,
+    resource: &'a ResourceRecord,
+    mutation_id: &'a str,
+    kind: &'a ResourceMutationChunkKind,
+    index: u32,
+    total: u32,
+    bytes: &'a [u8],
+}
+
+#[derive(Serialize)]
+struct SessionPayloadFrameRef<'a> {
+    frame: &'static str,
+    app_id: &'a str,
+    session_id: &'a str,
+    payload: &'a [u8],
+    datagram: bool,
+}
+
+impl<'a> GroupSyncFrameRef<'a> {
+    fn from_state(state: &'a ServiceState, group: &'a GroupRecord) -> Self {
+        let resource_keys = group.resources.iter().collect::<HashSet<_>>();
+        let resources = state
+            .resources
+            .iter()
+            .filter(|resource| resource_keys.contains(&resource.key))
+            .collect();
+        let resource_owners = group
+            .resources
+            .iter()
+            .filter_map(|key| {
+                let entity_id = resource_entity_id(key);
+                state
+                    .resource_owners
+                    .get(&entity_id)
+                    .map(|owner| (entity_id, owner))
+            })
+            .collect();
+        Self {
+            frame: "group_sync",
+            group,
+            revision: state
+                .group_revisions
+                .get(&group.id)
+                .map(String::as_str)
+                .unwrap_or_default(),
+            resources,
+            resource_owners,
+        }
+    }
+}
+
 struct SizeLimitedWriter {
     bytes: usize,
     limit: usize,
@@ -307,7 +374,7 @@ impl SizeLimitedVecWriter {
         }
         let mut bytes = Vec::new();
         bytes
-            .try_reserve(prefix.len())
+            .try_reserve_exact(prefix.len())
             .map_err(|error| error.to_string())?;
         bytes.extend_from_slice(prefix);
         Ok(Self { bytes, limit })
@@ -329,7 +396,7 @@ impl Write for SizeLimitedVecWriter {
             return Err(std::io::Error::other("serialized size limit exceeded"));
         }
         self.bytes
-            .try_reserve(buffer.len())
+            .try_reserve_exact(buffer.len())
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         self.bytes.extend_from_slice(buffer);
         Ok(buffer.len())
@@ -1392,6 +1459,58 @@ impl CenteralService {
                 }
                 return;
             }
+            PeerFrame::GroupSync {
+                group,
+                revision,
+                resources,
+                resource_owners,
+            } => {
+                if self.peer_is_trusted(peer).await {
+                    self.apply_group_sync(peer, group, &revision, resources, resource_owners)
+                        .await;
+                }
+                return;
+            }
+            PeerFrame::DeviceSync { devices } => {
+                if self.peer_is_trusted(peer).await {
+                    self.apply_device_sync(peer, devices).await;
+                }
+                return;
+            }
+            PeerFrame::AccountStateSync {
+                revision,
+                revisions,
+                entities,
+                connection_policy,
+                apps,
+                resources,
+                resource_owners,
+                people,
+                connection_requests,
+                pending_connection_decisions,
+                pending_disconnects,
+                tunnels,
+            } => {
+                if self.peer_is_trusted(peer).await {
+                    self.apply_account_state_sync(
+                        peer,
+                        &revision,
+                        revisions,
+                        entities,
+                        connection_policy,
+                        apps,
+                        resources,
+                        resource_owners,
+                        people,
+                        connection_requests,
+                        pending_connection_decisions,
+                        pending_disconnects,
+                        tunnels,
+                    )
+                    .await;
+                }
+                return;
+            }
             frame => frame,
         };
         match &frame {
@@ -1561,72 +1680,11 @@ impl CenteralService {
                 self.handle_disconnect_ack(peer, id).await;
                 return;
             }
-            PeerFrame::GroupSync {
-                group,
-                revision,
-                resources,
-                resource_owners,
-            } => {
-                if !self.peer_is_trusted(peer).await {
-                    return;
-                }
-                self.apply_group_sync(
-                    peer,
-                    group.clone(),
-                    revision,
-                    resources.clone(),
-                    resource_owners.clone(),
-                )
-                .await;
-                return;
-            }
             PeerFrame::GroupDelete { group_id, revision } => {
                 if !self.peer_is_trusted(peer).await {
                     return;
                 }
                 self.apply_group_delete(peer, group_id, revision).await;
-                return;
-            }
-            PeerFrame::DeviceSync { devices } => {
-                if !self.peer_is_trusted(peer).await {
-                    return;
-                }
-                self.apply_device_sync(peer, devices.clone()).await;
-                return;
-            }
-            PeerFrame::AccountStateSync {
-                revision,
-                revisions,
-                entities,
-                connection_policy,
-                apps,
-                resources,
-                resource_owners,
-                people,
-                connection_requests,
-                pending_connection_decisions,
-                pending_disconnects,
-                tunnels,
-            } => {
-                if !self.peer_is_trusted(peer).await {
-                    return;
-                }
-                self.apply_account_state_sync(
-                    peer,
-                    revision,
-                    revisions.clone(),
-                    entities.clone(),
-                    *connection_policy,
-                    apps.clone(),
-                    resources.clone(),
-                    resource_owners.clone(),
-                    people.clone(),
-                    connection_requests.clone(),
-                    pending_connection_decisions.clone(),
-                    pending_disconnects.clone(),
-                    tunnels.clone(),
-                )
-                .await;
                 return;
             }
             _ => {}
@@ -5927,36 +5985,15 @@ impl CenteralService {
         self.send_transport_frame(transports, frame).await
     }
 
-    fn group_sync_frame(state: &ServiceState, group: &GroupRecord) -> PeerFrame {
-        let resource_keys = group.resources.iter().collect::<HashSet<_>>();
-        let resources = state
-            .resources
-            .iter()
-            .filter(|resource| resource_keys.contains(&resource.key))
-            .cloned()
-            .collect::<Vec<_>>();
-        let resource_owners = group
-            .resources
-            .iter()
-            .filter_map(|key| {
-                let entity_id = resource_entity_id(key);
-                state
-                    .resource_owners
-                    .get(&entity_id)
-                    .cloned()
-                    .map(|owner| (entity_id, owner))
-            })
-            .collect();
-        PeerFrame::GroupSync {
-            group: group.clone(),
-            revision: state
-                .group_revisions
-                .get(&group.id)
-                .cloned()
-                .unwrap_or_default(),
-            resources,
-            resource_owners,
-        }
+    fn encode_group_sync_frame(
+        state: &ServiceState,
+        group: &GroupRecord,
+    ) -> Result<Vec<u8>, String> {
+        serialize_with_limit(
+            &GroupSyncFrameRef::from_state(state, group),
+            centeral_core::protocol::MAX_FRAME_SIZE,
+        )
+        .map_err(|_| "group replication state exceeds the 16 MiB peer-frame limit".to_string())
     }
 
     fn ensure_group_sync_frame_encodable(
@@ -5968,19 +6005,20 @@ impl CenteralService {
             .iter()
             .find(|group| group.id == group_id)
             .ok_or_else(|| "group not found".to_string())?;
-        encode_peer_frame(&Self::group_sync_frame(state, group))
-            .map(|_| ())
-            .map_err(|_| "group replication state exceeds the 16 MiB peer-frame limit".to_string())
+        Self::encode_group_sync_frame(state, group).map(|_| ())
     }
 
     async fn broadcast_group(&self, group: GroupRecord) {
-        let (local, device_peers, frame) = {
+        let encoded = {
             let state = self.state.lock().await;
-            (
-                state.local_public_key.clone(),
-                Self::linked_device_peers(&state),
-                Self::group_sync_frame(&state, &group),
-            )
+            let local = state.local_public_key.clone();
+            let device_peers = Self::linked_device_peers(&state);
+            Self::encode_group_sync_frame(&state, &group).map(|bytes| {
+                (local, device_peers, Arc::<[u8]>::from(bytes))
+            })
+        };
+        let Ok((local, device_peers, bytes)) = encoded else {
+            return;
         };
         let mut peers = self.resolve_account_transports(
             group
@@ -5992,7 +6030,7 @@ impl CenteralService {
         peers.extend(device_peers);
         peers.sort_unstable();
         peers.dedup();
-        let _ = self.send_transport_frame(peers, frame).await;
+        let _ = self.send_transport_bytes(peers, bytes).await;
     }
 
     async fn broadcast_devices(&self) {
@@ -6078,19 +6116,22 @@ impl CenteralService {
         for index in 0..total {
             let start = index as usize * MAX_RELIABLE_PAYLOAD_CHUNK;
             let end = (start + MAX_RELIABLE_PAYLOAD_CHUNK).min(payload.len());
-            self.send_transport_frame(
-                peers.clone(),
-                PeerFrame::ResourceMutationChunk {
-                    group_id: group_id.clone(),
-                    resource: resource.clone(),
-                    mutation_id: mutation_id.clone(),
-                    kind: kind.clone(),
+            let bytes = serialize_with_limit(
+                &ResourceMutationChunkFrameRef {
+                    frame: "resource_mutation_chunk",
+                    group_id: &group_id,
+                    resource: &resource,
+                    mutation_id: &mutation_id,
+                    kind: &kind,
                     index,
                     total,
-                    bytes: payload[start..end].to_vec(),
+                    bytes: &payload[start..end],
                 },
+                centeral_core::protocol::MAX_FRAME_SIZE,
             )
-            .await?;
+            .map_err(|_| "resource mutation chunk exceeds the peer-frame limit".to_string())?;
+            self.send_transport_bytes(peers.clone(), Arc::<[u8]>::from(bytes))
+                .await?;
         }
         Ok(())
     }
@@ -6197,7 +6238,7 @@ impl CenteralService {
         // snapshot of group/resource ownership state. Authorization may have changed
         // while earlier frames were in flight, so re-check it under the state lock.
         for group_id in group_ids {
-            let frame = {
+            let bytes = {
                 let state = self.state.lock().await;
                 let own_device_now = state
                     .devices
@@ -6217,9 +6258,11 @@ impl CenteralService {
                 {
                     continue;
                 }
-                Self::group_sync_frame(&state, group)
+                Self::encode_group_sync_frame(&state, group).map(Arc::<[u8]>::from)
             };
-            let _ = self.send_transport_frame(vec![peer], frame).await;
+            if let Ok(bytes) = bytes {
+                let _ = self.send_transport_bytes(vec![peer], bytes).await;
+            }
         }
 
         for resource_key in resource_keys {
@@ -7086,8 +7129,13 @@ impl CenteralService {
     }
 
     async fn recover_file_mutation_intents(&self) -> Result<(), String> {
-        let intents = load_file_mutation_intents(&self.base_path, self.state_key.as_ref())?;
-        for (handle, intent) in intents {
+        let intent_paths = list_file_mutation_intent_paths(&self.base_path)?;
+        // A stale bootstrap intent must not immediately delete its whole backend:
+        // another intent for a different path may still validly resurrect the same
+        // resource. Defer orphan cleanup until every intent has been reconciled.
+        let mut orphan_cleanup_candidates = BTreeMap::<String, ResourceKey>::new();
+        for path in intent_paths {
+            let (handle, intent) = load_file_mutation_intent(path, self.state_key.as_ref())?;
             let storage = storage_id(&intent.resource.key);
             let _lifecycle_guard = self.resource_lifecycle_lock(&storage).lock_owned().await;
             let _file_guard = self
@@ -7142,10 +7190,9 @@ impl CenteralService {
                     tracing::warn!(%error, path = %intent.path, "failed to clear stale file-mutation intent");
                 }
                 if cleanup_orphan_backend {
-                    self.cleanup_uncommitted_resource_backend(
-                        self.resource_path(&intent.resource.key),
-                    )
-                    .await;
+                    orphan_cleanup_candidates
+                        .entry(storage.clone())
+                        .or_insert_with(|| intent.resource.key.clone());
                 }
                 continue;
             }
@@ -7187,19 +7234,9 @@ impl CenteralService {
                     tracing::warn!(%error, path = %intent.path, "failed to clear unapplied file-mutation intent");
                 }
                 if !intent.resource_was_present {
-                    let resource_present = self
-                        .state
-                        .lock()
-                        .await
-                        .resources
-                        .iter()
-                        .any(|resource| resource.key == intent.resource.key);
-                    if !resource_present {
-                        self.cleanup_uncommitted_resource_backend(
-                            self.resource_path(&intent.resource.key),
-                        )
-                        .await;
-                    }
+                    orphan_cleanup_candidates
+                        .entry(storage.clone())
+                        .or_insert_with(|| intent.resource.key.clone());
                 }
                 continue;
             }
@@ -7287,6 +7324,30 @@ impl CenteralService {
             drop(state);
             if let Err(error) = clear_file_mutation_intent(&handle) {
                 tracing::warn!(%error, path = %intent.path, "recovered file mutation but failed to clear intent");
+            }
+        }
+        for (_, key) in orphan_cleanup_candidates {
+            let resource_present = self
+                .state
+                .lock()
+                .await
+                .resources
+                .iter()
+                .any(|resource| resource.key == key);
+            if !resource_present {
+                let storage = storage_id(&key);
+                let _lifecycle_guard = self.resource_lifecycle_lock(&storage).lock_owned().await;
+                let resource_present = self
+                    .state
+                    .lock()
+                    .await
+                    .resources
+                    .iter()
+                    .any(|resource| resource.key == key);
+                if !resource_present {
+                    self.cleanup_uncommitted_resource_backend(self.resource_path(&key))
+                        .await;
+                }
             }
         }
         Ok(())
@@ -8382,18 +8443,20 @@ impl CenteralService {
             return rejected("network", "no accepted connected peer for session");
         }
         for (start, end) in ranges {
-            if let Err(error) = self
-                .send_transport_frame(
-                    peers.clone(),
-                    PeerFrame::SessionPayload {
-                        app_id: app_id.into(),
-                        session_id: session_id.clone(),
-                        payload: payload[start..end].to_vec(),
-                        datagram,
-                    },
-                )
-                .await
-            {
+            let bytes = match serialize_with_limit(
+                &SessionPayloadFrameRef {
+                    frame: "session_payload",
+                    app_id,
+                    session_id: &session_id,
+                    payload: &payload[start..end],
+                    datagram,
+                },
+                centeral_core::protocol::MAX_FRAME_SIZE,
+            ) {
+                Ok(bytes) => Arc::<[u8]>::from(bytes),
+                Err(error) => return rejected("network", &error),
+            };
+            if let Err(error) = self.send_transport_bytes(peers.clone(), bytes).await {
                 return rejected("network", &error);
             }
         }
@@ -11149,6 +11212,30 @@ fn is_transient_session_event(event: &Event) -> bool {
     matches!(event, Event::SessionData { .. } | Event::SessionDatagram { .. })
 }
 
+struct DurableEventQueue<'a>(&'a VecDeque<EventRecord>);
+
+impl Serialize for DurableEventQueue<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let durable_count = self
+            .0
+            .iter()
+            .filter(|record| !is_transient_session_event(&record.event))
+            .count();
+        let mut sequence = serializer.serialize_seq(Some(durable_count))?;
+        for record in self
+            .0
+            .iter()
+            .filter(|record| !is_transient_session_event(&record.event))
+        {
+            sequence.serialize_element(record)?;
+        }
+        sequence.end()
+    }
+}
+
 fn serialize_events_without_session_payloads<S>(
     events: &HashMap<String, VecDeque<EventRecord>>,
     serializer: S,
@@ -11156,17 +11243,29 @@ fn serialize_events_without_session_payloads<S>(
 where
     S: Serializer,
 {
-    let filtered = events
+    // Stream the durable subset directly into serde. Building a BTreeMap of
+    // Vec<&EventRecord> here used to duplicate one pointer per retained event
+    // during every registry write, which is unnecessary for queues that can
+    // collectively approach the registry byte ceiling.
+    // Keep the old deterministic app-id ordering with only one pointer per
+    // non-empty app queue. The expensive part was the per-event pointer vectors.
+    let mut app_ids = events
         .iter()
-        .filter_map(|(app_id, records)| {
-            let durable = records
+        .filter(|(_, records)| {
+            records
                 .iter()
-                .filter(|record| !is_transient_session_event(&record.event))
-                .collect::<Vec<_>>();
-            (!durable.is_empty()).then_some((app_id, durable))
+                .any(|record| !is_transient_session_event(&record.event))
         })
-        .collect::<BTreeMap<_, _>>();
-    filtered.serialize(serializer)
+        .map(|(app_id, _)| app_id)
+        .collect::<Vec<_>>();
+    app_ids.sort_unstable();
+    let mut map = serializer.serialize_map(Some(app_ids.len()))?;
+    for app_id in app_ids {
+        if let Some(records) = events.get(app_id) {
+            map.serialize_entry(app_id, &DurableEventQueue(records))?;
+        }
+    }
+    map.end()
 }
 
 fn event_record_bytes(record: &EventRecord) -> usize {
@@ -13152,7 +13251,7 @@ fn encode_file_mutation_intent(
             MAX_FILE_MUTATION_INTENT_BYTES.saturating_sub(TAG_BYTES),
         )?;
         bytes
-            .try_reserve(TAG_BYTES)
+            .try_reserve_exact(TAG_BYTES)
             .map_err(|error| format!("reserve file-mutation intent tag: {error}"))?;
         let cipher = XChaCha20Poly1305::new(key.into());
         let tag = cipher
@@ -13215,6 +13314,38 @@ fn sync_directory(path: &Path, context: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn missing_directory_chain(path: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    while !current.exists() {
+        missing.push(current.to_path_buf());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        current = parent;
+    }
+    missing
+}
+
+#[cfg(unix)]
+fn sync_created_directory_entries(
+    missing: &[PathBuf],
+    context: &str,
+) -> Result<(), String> {
+    for directory in missing.iter().rev() {
+        let parent = directory
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        sync_directory(parent, context)?;
+    }
+    Ok(())
+}
+
 fn sync_file_mutation_intent_directory(path: &Path) -> Result<(), String> {
     sync_directory(path, "file-mutation intent directory")
 }
@@ -13228,12 +13359,15 @@ fn persist_file_mutation_intent(
         return Err("file-mutation intent is malformed".into());
     }
     let directory = file_mutation_intent_dir(base_path);
-    let directory_existed = directory.exists();
+    #[cfg(unix)]
+    let missing_directories = missing_directory_chain(&directory);
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("create file-mutation intent directory: {error}"))?;
-    if !directory_existed {
-        sync_service_state_directory(base_path)?;
-    }
+    #[cfg(unix)]
+    sync_created_directory_entries(
+        &missing_directories,
+        "file-mutation intent parent directory",
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -13333,89 +13467,28 @@ fn clear_file_mutation_intent(handle: &FileMutationIntentHandle) -> Result<(), S
     Ok(())
 }
 
-fn load_file_mutation_intent_for_path(
-    base_path: &Path,
-    key: Option<&[u8; 32]>,
-    resource: &ResourceKey,
-    target_path: &str,
-) -> Result<Option<(FileMutationIntentHandle, FileMutationIntent)>, String> {
-    let directory = file_mutation_intent_dir(base_path);
-    if !directory.exists() {
-        return Ok(None);
-    }
-    let path_key = file_mutation_intent_path_key(resource, target_path);
-    let prefix = format!("{path_key}-");
-    let mut intent_count = 0usize;
-    let mut candidate = None;
-    for entry in std::fs::read_dir(&directory)
-        .map_err(|error| format!("read file-mutation intent directory: {error}"))?
+fn file_mutation_intent_filename_path_key(file_name: &str) -> Option<&str> {
+    let stem = file_name.strip_suffix(".intent")?;
+    let (path_key, mutation_fingerprint) = stem.split_once('-')?;
+    if path_key.len() != 64
+        || mutation_fingerprint.len() != 16
+        || !path_key.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !mutation_fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
     {
-        let entry = entry.map_err(|error| format!("read file-mutation intent entry: {error}"))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|error| format!("inspect file-mutation intent entry: {error}"))?;
-        if !file_type.is_file() {
-            return Err("file-mutation intent directory contains a non-file entry".into());
-        }
-        let file_name = entry.file_name();
-        let Some(file_name) = file_name.to_str() else {
-            return Err("file-mutation intent directory contains a non-UTF-8 entry".into());
-        };
-        if file_name.starts_with('.') && file_name.ends_with(".tmp") {
-            continue;
-        }
-        if !file_name.ends_with(".intent") {
-            return Err("file-mutation intent directory contains an unknown entry".into());
-        }
-        intent_count = intent_count.saturating_add(1);
-        if intent_count > MAX_FILE_MUTATION_INTENTS {
-            return Err("file-mutation intent directory exceeds provider limit".into());
-        }
-        if file_name.starts_with(&prefix) {
-            if candidate.replace(entry.path()).is_some() {
-                return Err("duplicate file-mutation intent for one resource path".into());
-            }
-        }
+        return None;
     }
-    let Some(path) = candidate else {
-        return Ok(None);
-    };
-    let file = std::fs::File::open(&path)
-        .map_err(|error| format!("open file-mutation intent: {error}"))?;
-    let file_len = file
-        .metadata()
-        .map_err(|error| format!("inspect file-mutation intent: {error}"))?
-        .len();
-    if file_len > MAX_FILE_MUTATION_INTENT_BYTES as u64 {
-        return Err("file-mutation intent exceeds size limit".into());
-    }
-    let mut bytes = Vec::with_capacity(file_len as usize);
-    file.take(MAX_FILE_MUTATION_INTENT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("read file-mutation intent: {error}"))?;
-    if bytes.len() > MAX_FILE_MUTATION_INTENT_BYTES {
-        return Err("file-mutation intent exceeds size limit".into());
-    }
-    let intent = decode_file_mutation_intent(bytes, key)?;
-    if !valid_file_mutation_intent(&intent)
-        || intent.resource.key != *resource
-        || intent.path != target_path
-    {
-        return Err("file-mutation intent does not match its resource path".into());
-    }
-    Ok(Some((FileMutationIntentHandle { path }, intent)))
+    Some(path_key)
 }
 
-fn load_file_mutation_intents(
-    base_path: &Path,
-    key: Option<&[u8; 32]>,
-) -> Result<Vec<(FileMutationIntentHandle, FileMutationIntent)>, String> {
+fn list_file_mutation_intent_paths(base_path: &Path) -> Result<Vec<PathBuf>, String> {
     let directory = file_mutation_intent_dir(base_path);
     if !directory.exists() {
         return Ok(Vec::new());
     }
-    let mut intents = Vec::new();
-    let mut seen_paths = HashSet::new();
+    let mut paths = Vec::new();
+    let mut seen_path_keys = HashSet::new();
     let mut removed_temporary = false;
     for entry in std::fs::read_dir(&directory)
         .map_err(|error| format!("read file-mutation intent directory: {error}"))?
@@ -13437,49 +13510,96 @@ fn load_file_mutation_intents(
             removed_temporary = true;
             continue;
         }
-        if !file_name.ends_with(".intent") {
+        let Some(path_key) = file_mutation_intent_filename_path_key(file_name) else {
             return Err("file-mutation intent directory contains an unknown entry".into());
-        }
-        if intents.len() >= MAX_FILE_MUTATION_INTENTS {
+        };
+        if paths.len() >= MAX_FILE_MUTATION_INTENTS {
             return Err("file-mutation intent directory exceeds provider limit".into());
         }
-        let path = entry.path();
-        let file = std::fs::File::open(&path)
-            .map_err(|error| format!("open file-mutation intent: {error}"))?;
-        let file_len = file
-            .metadata()
-            .map_err(|error| format!("inspect file-mutation intent: {error}"))?
-            .len();
-        if file_len > MAX_FILE_MUTATION_INTENT_BYTES as u64 {
-            return Err("file-mutation intent exceeds size limit".into());
-        }
-        let mut bytes = Vec::with_capacity(file_len as usize);
-        file.take(MAX_FILE_MUTATION_INTENT_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("read file-mutation intent: {error}"))?;
-        if bytes.len() > MAX_FILE_MUTATION_INTENT_BYTES {
-            return Err("file-mutation intent exceeds size limit".into());
-        }
-        let intent = decode_file_mutation_intent(bytes, key)?;
-        if !valid_file_mutation_intent(&intent) {
-            return Err("file-mutation intent is malformed".into());
-        }
-        let path_key = file_mutation_intent_path_key(&intent.resource.key, &intent.path);
-        if !file_name.starts_with(&path_key) {
-            return Err("file-mutation intent filename does not match its resource path".into());
-        }
-        let logical_key = (storage_id(&intent.resource.key), intent.path.clone());
-        if !seen_paths.insert(logical_key) {
+        if !seen_path_keys.insert(path_key.to_string()) {
             return Err("duplicate file-mutation intent for one resource path".into());
         }
-        intents.push((FileMutationIntentHandle { path }, intent));
+        paths.push(entry.path());
     }
-    if removed_temporary {
-        if let Err(error) = sync_file_mutation_intent_directory(&directory) {
-            tracing::warn!(%error, "failed to sync cleanup of abandoned file-mutation temporaries");
-        }
+    if removed_temporary
+        && let Err(error) = sync_file_mutation_intent_directory(&directory)
+    {
+        tracing::warn!(%error, "failed to sync cleanup of abandoned file-mutation temporaries");
     }
-    Ok(intents)
+    paths.sort_unstable();
+    Ok(paths)
+}
+
+fn load_file_mutation_intent(
+    path: PathBuf,
+    key: Option<&[u8; 32]>,
+) -> Result<(FileMutationIntentHandle, FileMutationIntent), String> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "file-mutation intent path has an invalid filename".to_string())?;
+    let filename_path_key = file_mutation_intent_filename_path_key(file_name)
+        .ok_or_else(|| "file-mutation intent path has an invalid filename".to_string())?;
+    let file = std::fs::File::open(&path)
+        .map_err(|error| format!("open file-mutation intent: {error}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|error| format!("inspect file-mutation intent: {error}"))?
+        .len();
+    if file_len > MAX_FILE_MUTATION_INTENT_BYTES as u64 {
+        return Err("file-mutation intent exceeds size limit".into());
+    }
+    let mut bytes = Vec::with_capacity(file_len as usize);
+    file.take(MAX_FILE_MUTATION_INTENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read file-mutation intent: {error}"))?;
+    if bytes.len() > MAX_FILE_MUTATION_INTENT_BYTES {
+        return Err("file-mutation intent exceeds size limit".into());
+    }
+    let intent = decode_file_mutation_intent(bytes, key)?;
+    if !valid_file_mutation_intent(&intent) {
+        return Err("file-mutation intent is malformed".into());
+    }
+    let path_key = file_mutation_intent_path_key(&intent.resource.key, &intent.path);
+    if filename_path_key != path_key {
+        return Err("file-mutation intent filename does not match its resource path".into());
+    }
+    Ok((FileMutationIntentHandle { path }, intent))
+}
+
+fn load_file_mutation_intent_for_path(
+    base_path: &Path,
+    key: Option<&[u8; 32]>,
+    resource: &ResourceKey,
+    target_path: &str,
+) -> Result<Option<(FileMutationIntentHandle, FileMutationIntent)>, String> {
+    let target_path_key = file_mutation_intent_path_key(resource, target_path);
+    let candidate = list_file_mutation_intent_paths(base_path)?
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(file_mutation_intent_filename_path_key)
+                .is_some_and(|path_key| path_key == target_path_key)
+        });
+    let Some(path) = candidate else {
+        return Ok(None);
+    };
+    let (handle, intent) = load_file_mutation_intent(path, key)?;
+    if intent.resource.key != *resource || intent.path != target_path {
+        return Err("file-mutation intent does not match its resource path".into());
+    }
+    Ok(Some((handle, intent)))
+}
+
+fn load_file_mutation_intents(
+    base_path: &Path,
+    key: Option<&[u8; 32]>,
+) -> Result<Vec<(FileMutationIntentHandle, FileMutationIntent)>, String> {
+    list_file_mutation_intent_paths(base_path)?
+        .into_iter()
+        .map(|path| load_file_mutation_intent(path, key))
+        .collect()
 }
 
 fn state_path(base_path: &Path) -> PathBuf {
@@ -13564,18 +13684,11 @@ fn persist_state(
     let parent = path
         .parent()
         .ok_or_else(|| "service registry has no parent".to_string())?;
-    let base_existed = base_path.exists();
-    let parent_existed = parent.exists();
+    #[cfg(unix)]
+    let missing_directories = missing_directory_chain(parent);
     std::fs::create_dir_all(parent).map_err(|error| format!("create service data: {error}"))?;
-    if !base_existed
-        && let Some(base_parent) = base_path.parent()
-        && base_parent.exists()
-    {
-        sync_directory(base_parent, "service base parent directory")?;
-    }
-    if !parent_existed {
-        sync_directory(base_path, "service base directory")?;
-    }
+    #[cfg(unix)]
+    sync_created_directory_entries(&missing_directories, "service data parent directory")?;
     let temporary = parent.join(format!(
         ".registry-{}-{:032x}.tmp",
         std::process::id(),
@@ -13601,7 +13714,7 @@ fn persist_state(
             )
         })?;
         bytes
-            .try_reserve(ENCRYPTED_REGISTRY_TAG_BYTES)
+            .try_reserve_exact(ENCRYPTED_REGISTRY_TAG_BYTES)
             .map_err(|error| format!("reserve encrypted registry tag: {error}"))?;
         let cipher = XChaCha20Poly1305::new(key.into());
         let tag = cipher
@@ -14005,6 +14118,108 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_group_sync_matches_real_peer_frame() {
+        let key = ResourceKey {
+            app_id: "app".into(),
+            resource_id: "resource".into(),
+        };
+        let resource = ResourceRecord {
+            key: key.clone(),
+            display_name: "Resource".into(),
+            kind: ResourceKind::KeyValue,
+            public_key: "44".repeat(32),
+            metadata: BTreeMap::from([("large".into(), "value".repeat(64))]),
+        };
+        let group = GroupRecord {
+            id: "group".into(),
+            name: "Group".into(),
+            members: vec![GroupMember {
+                public_key: "11".repeat(32),
+                role: GroupRole::Admin,
+            }],
+            resources: vec![key.clone()],
+            created_at: 1,
+        };
+        let owner_key = resource_entity_id(&key);
+        let owner = "22".repeat(32);
+        let mut state = ServiceState::default();
+        state.resources.push(resource.clone());
+        state.groups.push(group.clone());
+        state.resource_owners.insert(owner_key.clone(), owner.clone());
+        state.group_revisions.insert(group.id.clone(), "revision".into());
+
+        let owned = PeerFrame::GroupSync {
+            group: group.clone(),
+            revision: "revision".into(),
+            resources: vec![resource],
+            resource_owners: BTreeMap::from([(owner_key, owner)]),
+        };
+        assert_eq!(
+            CenteralService::encode_group_sync_frame(&state, &group).unwrap(),
+            encode_peer_frame(&owned).unwrap()
+        );
+    }
+
+    #[test]
+    fn borrowed_payload_frames_match_owned_peer_frames() {
+        let resource = ResourceRecord {
+            key: ResourceKey {
+                app_id: "app".into(),
+                resource_id: "resource".into(),
+            },
+            display_name: "Resource".into(),
+            kind: ResourceKind::Hyperdrive,
+            public_key: "44".repeat(32),
+            metadata: BTreeMap::new(),
+        };
+        let kind = ResourceMutationChunkKind::FilePut {
+            path: "folder/file".into(),
+        };
+        let payload = b"borrowed payload".to_vec();
+        let owned_chunk = PeerFrame::ResourceMutationChunk {
+            group_id: "group".into(),
+            resource: resource.clone(),
+            mutation_id: "mutation".into(),
+            kind: kind.clone(),
+            index: 2,
+            total: 5,
+            bytes: payload.clone(),
+        };
+        let borrowed_chunk = ResourceMutationChunkFrameRef {
+            frame: "resource_mutation_chunk",
+            group_id: "group",
+            resource: &resource,
+            mutation_id: "mutation",
+            kind: &kind,
+            index: 2,
+            total: 5,
+            bytes: &payload,
+        };
+        assert_eq!(
+            serialize_with_limit(&borrowed_chunk, centeral_core::protocol::MAX_FRAME_SIZE).unwrap(),
+            encode_peer_frame(&owned_chunk).unwrap()
+        );
+
+        let owned_session = PeerFrame::SessionPayload {
+            app_id: "app".into(),
+            session_id: "session".into(),
+            payload: payload.clone(),
+            datagram: false,
+        };
+        let borrowed_session = SessionPayloadFrameRef {
+            frame: "session_payload",
+            app_id: "app",
+            session_id: "session",
+            payload: &payload,
+            datagram: false,
+        };
+        assert_eq!(
+            serialize_with_limit(&borrowed_session, centeral_core::protocol::MAX_FRAME_SIZE).unwrap(),
+            encode_peer_frame(&owned_session).unwrap()
+        );
+    }
+
+    #[test]
     fn account_revision_rejects_state_that_cannot_fit_peer_frame() {
         let mut state = ServiceState::default();
         state.apps.push(AppRecord {
@@ -14247,6 +14462,82 @@ mod tests {
             .resources
             .iter()
             .any(|item| item.key == resource.key));
+    }
+
+    #[tokio::test]
+    async fn stale_bootstrap_intent_cannot_delete_backend_needed_by_valid_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let key = ResourceKey {
+            app_id: "app".into(),
+            resource_id: "multi-intent".into(),
+        };
+        let backend_path = service.resource_path(&key);
+        let public_key = service
+            .backends
+            .create(backend_path.clone(), ResourceKind::Hyperdrive)
+            .await
+            .unwrap();
+        let resource = ResourceRecord {
+            key,
+            display_name: "Drive".into(),
+            kind: ResourceKind::Hyperdrive,
+            public_key,
+            metadata: BTreeMap::new(),
+        };
+
+        let first_path = "first.txt".to_string();
+        let second_path = "second.txt".to_string();
+        let (stale_path, valid_path) = if file_mutation_intent_path_key(&resource.key, &first_path)
+            < file_mutation_intent_path_key(&resource.key, &second_path)
+        {
+            (first_path, second_path)
+        } else {
+            (second_path, first_path)
+        };
+        service
+            .backends
+            .file(
+                backend_path.clone(),
+                FileOperation::Put(valid_path.clone(), b"hello".to_vec()),
+            )
+            .await
+            .unwrap();
+
+        let mut stale = test_file_intent(resource.clone(), 3);
+        stale.path = stale_path;
+        stale.resource_was_present = false;
+        stale.bootstrap_guard = Some(FileMutationBootstrapGuard::Account {
+            resource_tombstone_revision: "stale".into(),
+        });
+        let mut valid = test_file_intent(resource.clone(), 4);
+        valid.path = valid_path.clone();
+        valid.resource_was_present = false;
+        valid.bootstrap_guard = Some(FileMutationBootstrapGuard::Account {
+            resource_tombstone_revision: String::new(),
+        });
+        persist_file_mutation_intent(temp.path(), None, &stale).unwrap();
+        persist_file_mutation_intent(temp.path(), None, &valid).unwrap();
+
+        service.recover_file_mutation_intents().await.unwrap();
+        assert!(service
+            .state
+            .lock()
+            .await
+            .resources
+            .iter()
+            .any(|item| item.key == resource.key));
+        assert!(backend_path.exists());
+        match service
+            .backends
+            .file(backend_path, FileOperation::Get(valid_path))
+            .await
+            .unwrap()
+        {
+            FileResult::Value(Some(bytes)) => assert_eq!(bytes, b"hello"),
+            _ => panic!("valid sibling intent lost its backend"),
+        }
+        assert!(load_file_mutation_intents(temp.path(), None).unwrap().is_empty());
     }
 
     #[test]

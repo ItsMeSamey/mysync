@@ -61,6 +61,35 @@ pub struct AccountStore {
     path: PathBuf,
 }
 
+#[cfg(unix)]
+fn missing_directory_chain(path: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    while !current.exists() {
+        missing.push(current.to_path_buf());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        current = parent;
+    }
+    missing
+}
+
+#[cfg(unix)]
+fn sync_created_directory_entries(missing: &[PathBuf]) -> std::io::Result<()> {
+    for directory in missing.iter().rev() {
+        let parent = directory
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
 impl AccountStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -139,7 +168,11 @@ impl AccountStore {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        #[cfg(unix)]
+        let missing_directories = missing_directory_chain(parent);
         std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        sync_created_directory_entries(&missing_directories)?;
         if self.path.exists() {
             return Err(Error::AccountExists(self.path.clone()));
         }

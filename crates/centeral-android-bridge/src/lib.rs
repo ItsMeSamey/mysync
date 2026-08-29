@@ -155,13 +155,48 @@ fn decode_seed(value: &str, label: &str) -> Result<[u8; 32], String> {
         .map_err(|_| format!("{label} must contain exactly 32 bytes"))
 }
 
+#[cfg(unix)]
+fn missing_directory_chain(path: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    while !current.exists() {
+        missing.push(current.to_path_buf());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        current = parent;
+    }
+    missing
+}
+
+#[cfg(unix)]
+fn sync_created_directory_entries(missing: &[PathBuf]) -> Result<(), String> {
+    for directory in missing.iter().rev() {
+        let parent = directory
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)
+            .and_then(|parent| parent.sync_all())
+            .map_err(|error| format!("sync device-seed parent directory: {error}"))?;
+    }
+    Ok(())
+}
+
 fn write_secret_seed(path: &Path, seed: [u8; 32]) -> Result<(), String> {
     use std::io::Write;
 
     let parent = path
         .parent()
         .ok_or_else(|| "device seed path has no parent directory".to_string())?;
+    #[cfg(unix)]
+    let missing_directories = missing_directory_chain(parent);
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    sync_created_directory_entries(&missing_directories)?;
     let mut temporary_file = None;
     for _ in 0..16 {
         let temporary = path.with_extension(format!(

@@ -2135,14 +2135,17 @@ struct StoredEventRecord {
     sequence: u64,
     created_at: u64,
     event: Arc<Event>,
+    event_encoded_bytes: usize,
 }
 
 impl From<EventRecord> for StoredEventRecord {
     fn from(record: EventRecord) -> Self {
+        let event_encoded_bytes = serialized_event_size(&record.event);
         Self {
             sequence: record.sequence,
             created_at: record.created_at,
             event: Arc::new(record.event),
+            event_encoded_bytes,
         }
     }
 }
@@ -13234,7 +13237,8 @@ fn push_event_with_rollback(
     let previous_total_bytes = state.event_total_bytes;
     let existed = state.events.contains_key(app_id);
     let previous_bytes = state.event_bytes.get(app_id).copied();
-    let Some(record) = next_event_record(state, Arc::new(event)) else {
+    let event_encoded_bytes = serialized_event_size(&event);
+    let Some(record) = next_event_record(state, Arc::new(event), event_encoded_bytes) else {
         return AppEventPushRollback {
             app_id: app_id.to_string(),
             next_event_sequence,
@@ -13300,12 +13304,13 @@ fn broadcast_event_with_rollback(
     let rollback_sequence = state.next_event_sequence;
     let previous_total_bytes = state.event_total_bytes;
     let mut queues = Vec::with_capacity(state.apps.len());
+    let event_encoded_bytes = serialized_event_size(&event);
     let event = Arc::new(event);
     for index in 0..state.apps.len() {
         let app_id = state.apps[index].id.clone();
         let existed = state.events.contains_key(&app_id);
         let previous_bytes = state.event_bytes.get(&app_id).copied();
-        let Some(record) = next_event_record(state, Arc::clone(&event)) else {
+        let Some(record) = next_event_record(state, Arc::clone(&event), event_encoded_bytes) else {
             continue;
         };
         let mut evicted = Vec::new();
@@ -13410,9 +13415,28 @@ where
     map.end()
 }
 
-fn event_record_bytes(record: &StoredEventRecord) -> usize {
-    serialized_size_with_limit(record, MAX_EVENT_BYTES_PER_APP.saturating_add(1))
+fn serialized_event_size(event: &Event) -> usize {
+    serialized_size_with_limit(event, MAX_EVENT_BYTES_PER_APP.saturating_add(1))
         .unwrap_or(MAX_EVENT_BYTES_PER_APP.saturating_add(1))
+}
+
+fn decimal_u64_bytes(mut value: u64) -> usize {
+    let mut digits = 1usize;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn event_record_bytes(record: &StoredEventRecord) -> usize {
+    // serde_json emits EventRecord exactly as
+    // {"sequence":N,"created_at":N,"event":<event>}. Cache the potentially
+    // large event traversal once and account for only the changing integer fields here.
+    36usize
+        .saturating_add(decimal_u64_bytes(record.sequence))
+        .saturating_add(decimal_u64_bytes(record.created_at))
+        .saturating_add(record.event_encoded_bytes)
 }
 
 fn sanitize_persisted_events(state: &mut ServiceState) -> bool {
@@ -13472,7 +13496,11 @@ fn rebuild_event_bytes(state: &mut ServiceState) {
     state.event_total_bytes = event_total_bytes;
 }
 
-fn next_event_record(state: &mut ServiceState, event: Arc<Event>) -> Option<StoredEventRecord> {
+fn next_event_record(
+    state: &mut ServiceState,
+    event: Arc<Event>,
+    event_encoded_bytes: usize,
+) -> Option<StoredEventRecord> {
     let Some(next_sequence) = state.next_event_sequence.checked_add(1) else {
         tracing::error!("event sequence exhausted; refusing to emit duplicate event id");
         return None;
@@ -13482,6 +13510,7 @@ fn next_event_record(state: &mut ServiceState, event: Arc<Event>) -> Option<Stor
         sequence: next_sequence,
         created_at: unix_millis(),
         event,
+        event_encoded_bytes,
     })
 }
 
@@ -13559,17 +13588,19 @@ fn enqueue_event_record(state: &mut ServiceState, app_id: &str, record: StoredEv
 }
 
 fn push_event(state: &mut ServiceState, app_id: &str, event: Event) {
-    let Some(record) = next_event_record(state, Arc::new(event)) else {
+    let event_encoded_bytes = serialized_event_size(&event);
+    let Some(record) = next_event_record(state, Arc::new(event), event_encoded_bytes) else {
         return;
     };
     let _ = enqueue_event_record(state, app_id, record);
 }
 
 fn broadcast_event(state: &mut ServiceState, event: Event) {
+    let event_encoded_bytes = serialized_event_size(&event);
     let event = Arc::new(event);
     for index in 0..state.apps.len() {
         let app_id = state.apps[index].id.clone();
-        let Some(record) = next_event_record(state, Arc::clone(&event)) else {
+        let Some(record) = next_event_record(state, Arc::clone(&event), event_encoded_bytes) else {
             return;
         };
         let _ = enqueue_event_record(state, &app_id, record);
@@ -18317,19 +18348,28 @@ mod tests {
     }
 
     #[test]
-    fn stored_event_record_preserves_sdk_wire_shape() {
-        let sdk = EventRecord {
-            sequence: 7,
-            created_at: 11,
-            event: Event::NotificationDelivered {
-                tag: Some("wire".into()),
-            },
-        };
-        let stored = StoredEventRecord::from(sdk.clone());
-        let encoded = serde_json::to_vec(&stored).unwrap();
-        assert_eq!(encoded, serde_json::to_vec(&sdk).unwrap());
-        let decoded: StoredEventRecord = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded.to_event_record(), sdk);
+    fn stored_event_record_preserves_sdk_wire_shape_and_cached_size() {
+        for (sequence, created_at) in [
+            (0, 0),
+            (9, 99),
+            (10, 100),
+            (u64::MAX, u64::MAX),
+        ] {
+            let sdk = EventRecord {
+                sequence,
+                created_at,
+                event: Event::NotificationDelivered {
+                    tag: Some("wire/\"escaped\"/🗓".into()),
+                },
+            };
+            let stored = StoredEventRecord::from(sdk.clone());
+            let encoded = serde_json::to_vec(&stored).unwrap();
+            assert_eq!(encoded, serde_json::to_vec(&sdk).unwrap());
+            assert_eq!(event_record_bytes(&stored), encoded.len());
+            let decoded: StoredEventRecord = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded.to_event_record(), sdk);
+            assert_eq!(event_record_bytes(&decoded), encoded.len());
+        }
     }
 
     #[test]

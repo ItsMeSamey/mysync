@@ -4477,37 +4477,39 @@ impl CenteralService {
         session_id: &str,
         open_only: bool,
     ) -> Vec<[u8; 32]> {
-        let routes = self
-            .state
-            .lock()
-            .await
-            .session_routes
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default();
-        let Some(network) = self.network.as_ref() else {
-            return Vec::new();
-        };
-        let accounts = self
-            .peer_accounts
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut peers = Vec::new();
-        for route in routes {
-            if open_only && route.status != SessionStatus::Open {
-                continue;
-            }
-            if let Some(device_id) = route.device_id {
-                if let Ok(device) = decode_public_key(&device_id)
-                    && network.is_connected(&device)
-                {
-                    peers.push(device);
+        let (account_keys, direct_devices) = {
+            let state = self.state.lock().await;
+            let Some(routes) = state.session_routes.get(session_id) else {
+                return Vec::new();
+            };
+            let mut account_keys = Vec::with_capacity(routes.len());
+            let mut direct_devices = Vec::new();
+            for route in routes {
+                if open_only && route.status != SessionStatus::Open {
+                    continue;
                 }
-                continue;
+                if let Some(device_id) = route.device_id.as_deref() {
+                    if let Ok(device) = decode_public_key(device_id) {
+                        direct_devices.push(device);
+                    }
+                } else if let Ok(account) = decode_public_key(&route.account_public_key) {
+                    account_keys.push(account);
+                }
             }
-            peers.extend(accounts.iter().filter_map(|(device, account)| {
-                (account == &route.account_public_key && network.is_connected(device)).then_some(*device)
-            }));
+            (account_keys, direct_devices)
+        };
+
+        // Session routes historically resolve account targets through the bound
+        // transport map rather than implicitly treating the account key itself as
+        // a transport. Preserve that behavior while avoiding one full map scan per
+        // route.
+        let mut peers = self.resolve_account_transports_matching(account_keys, false);
+        if let Some(network) = self.network.as_ref() {
+            peers.extend(
+                direct_devices
+                    .into_iter()
+                    .filter(|device| network.is_connected(device)),
+            );
         }
         peers.sort_unstable();
         peers.dedup();
@@ -7597,30 +7599,50 @@ impl CenteralService {
             .collect()
     }
 
-    fn resolve_account_transports<I>(&self, account_keys: I) -> Vec<[u8; 32]>
+    fn resolve_account_transports_matching<I>(
+        &self,
+        account_keys: I,
+        include_direct_accounts: bool,
+    ) -> Vec<[u8; 32]>
     where
         I: IntoIterator<Item = [u8; 32]>,
     {
         let Some(network) = self.network.as_ref() else {
             return Vec::new();
         };
+        let targets = account_keys.into_iter().collect::<HashSet<_>>();
+        if targets.is_empty() {
+            return Vec::new();
+        }
         let accounts = self
             .peer_accounts
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut transports = Vec::new();
-        for account_key in account_keys {
-            if network.is_connected(&account_key) {
-                transports.push(account_key);
-            }
-            let account_id = hex::encode(account_key);
-            transports.extend(accounts.iter().filter_map(|(device, account)| {
-                (account == &account_id && network.is_connected(device)).then_some(*device)
-            }));
+        let mut transports = Vec::with_capacity(targets.len());
+        if include_direct_accounts {
+            transports.extend(
+                targets
+                    .iter()
+                    .copied()
+                    .filter(|account| network.is_connected(account)),
+            );
         }
+        transports.extend(accounts.iter().filter_map(|(device, account)| {
+            (network.is_connected(device)
+                && decode_public_key(account)
+                    .is_ok_and(|account_key| targets.contains(&account_key)))
+            .then_some(*device)
+        }));
         transports.sort_unstable();
         transports.dedup();
         transports
+    }
+
+    fn resolve_account_transports<I>(&self, account_keys: I) -> Vec<[u8; 32]>
+    where
+        I: IntoIterator<Item = [u8; 32]>,
+    {
+        self.resolve_account_transports_matching(account_keys, true)
     }
 
     fn resolve_target_transports(&self, state: &ServiceState, target: &Target) -> Vec<[u8; 32]> {
@@ -13775,19 +13797,22 @@ fn upsert_person(
 }
 
 fn validate_public_key(value: &str) -> Result<(), String> {
-    let bytes = hex::decode(value).map_err(|error| format!("public key must be hex: {error}"))?;
-    if bytes.len() != 32 {
+    if value.len() != 64 {
         return Err("public key must contain exactly 32 bytes".into());
     }
-    Ok(())
+    let mut bytes = [0_u8; 32];
+    hex::decode_to_slice(value, &mut bytes)
+        .map_err(|error| format!("public key must be hex: {error}"))
 }
 
 fn decode_public_key(value: &str) -> Result<[u8; 32], String> {
-    validate_public_key(value)?;
-    hex::decode(value)
-        .map_err(|error| format!("invalid public key: {error}"))?
-        .try_into()
-        .map_err(|_| "public key must contain exactly 32 bytes".to_string())
+    if value.len() != 64 {
+        return Err("public key must contain exactly 32 bytes".into());
+    }
+    let mut bytes = [0_u8; 32];
+    hex::decode_to_slice(value, &mut bytes)
+        .map_err(|error| format!("invalid public key: {error}"))?;
+    Ok(bytes)
 }
 
 fn storage_id_bytes(key: &ResourceKey) -> [u8; 32] {

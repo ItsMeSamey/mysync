@@ -16214,13 +16214,16 @@ fn file_mutation_intent_filename_path_key(file_name: &str) -> Option<&str> {
     Some(path_key)
 }
 
-fn list_file_mutation_intent_paths(base_path: &Path) -> Result<Vec<PathBuf>, String> {
+fn visit_file_mutation_intent_paths(
+    base_path: &Path,
+    mut visit: impl FnMut(PathBuf, &str),
+) -> Result<(), String> {
     let directory = file_mutation_intent_dir(base_path);
     if !directory.exists() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let mut paths = Vec::new();
-    let mut seen_path_keys = HashSet::new();
+    let mut intent_count = 0usize;
+    let mut seen_path_keys = HashSet::<[u8; 32]>::new();
     let mut removed_temporary = false;
     for entry in std::fs::read_dir(&directory)
         .map_err(|error| format!("read file-mutation intent directory: {error}"))?
@@ -16245,19 +16248,30 @@ fn list_file_mutation_intent_paths(base_path: &Path) -> Result<Vec<PathBuf>, Str
         let Some(path_key) = file_mutation_intent_filename_path_key(file_name) else {
             return Err("file-mutation intent directory contains an unknown entry".into());
         };
-        if paths.len() >= MAX_FILE_MUTATION_INTENTS {
+        if intent_count >= MAX_FILE_MUTATION_INTENTS {
             return Err("file-mutation intent directory exceeds provider limit".into());
         }
-        if !seen_path_keys.insert(path_key.to_string()) {
+        intent_count += 1;
+        let mut decoded_path_key = [0_u8; 32];
+        // filename validation above already guarantees 64 ASCII hex digits.
+        hex::decode_to_slice(path_key, &mut decoded_path_key)
+            .map_err(|_| "file-mutation intent path key is malformed".to_string())?;
+        if !seen_path_keys.insert(decoded_path_key) {
             return Err("duplicate file-mutation intent for one resource path".into());
         }
-        paths.push(entry.path());
+        visit(entry.path(), path_key);
     }
     if removed_temporary
         && let Err(error) = sync_file_mutation_intent_directory(&directory)
     {
         tracing::warn!(%error, "failed to sync cleanup of abandoned file-mutation temporaries");
     }
+    Ok(())
+}
+
+fn list_file_mutation_intent_paths(base_path: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    visit_file_mutation_intent_paths(base_path, |path, _| paths.push(path))?;
     paths.sort_unstable();
     Ok(paths)
 }
@@ -16299,31 +16313,7 @@ fn load_file_mutation_intent(
     Ok((FileMutationIntentHandle { path }, intent))
 }
 
-fn load_file_mutation_intent_for_path(
-    base_path: &Path,
-    key: Option<&[u8; 32]>,
-    resource: &ResourceKey,
-    target_path: &str,
-) -> Result<Option<(FileMutationIntentHandle, FileMutationIntent)>, String> {
-    let target_path_key = file_mutation_intent_path_key(resource, target_path);
-    let candidate = list_file_mutation_intent_paths(base_path)?
-        .into_iter()
-        .find(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(file_mutation_intent_filename_path_key)
-                .is_some_and(|path_key| path_key == target_path_key)
-        });
-    let Some(path) = candidate else {
-        return Ok(None);
-    };
-    let (handle, intent) = load_file_mutation_intent(path, key)?;
-    if intent.resource.key != *resource || intent.path != target_path {
-        return Err("file-mutation intent does not match its resource path".into());
-    }
-    Ok(Some((handle, intent)))
-}
-
+#[cfg(test)]
 fn load_file_mutation_intents(
     base_path: &Path,
     key: Option<&[u8; 32]>,
@@ -16332,6 +16322,29 @@ fn load_file_mutation_intents(
         .into_iter()
         .map(|path| load_file_mutation_intent(path, key))
         .collect()
+}
+
+fn load_file_mutation_intent_for_path(
+    base_path: &Path,
+    key: Option<&[u8; 32]>,
+    resource: &ResourceKey,
+    target_path: &str,
+) -> Result<Option<(FileMutationIntentHandle, FileMutationIntent)>, String> {
+    let target_path_key = file_mutation_intent_path_key(resource, target_path);
+    let mut candidate = None;
+    visit_file_mutation_intent_paths(base_path, |path, path_key| {
+        if path_key == target_path_key {
+            candidate = Some(path);
+        }
+    })?;
+    let Some(path) = candidate else {
+        return Ok(None);
+    };
+    let (handle, intent) = load_file_mutation_intent(path, key)?;
+    if intent.resource.key != *resource || intent.path != target_path {
+        return Err("file-mutation intent does not match its resource path".into());
+    }
+    Ok(Some((handle, intent)))
 }
 
 fn state_path(base_path: &Path) -> PathBuf {

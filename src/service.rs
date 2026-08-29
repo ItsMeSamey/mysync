@@ -5021,7 +5021,7 @@ impl CenteralService {
         group: GroupRecord,
         revision: &str,
         shared_resources: Vec<ResourceRecord>,
-        shared_resource_owners: BTreeMap<String, String>,
+        mut shared_resource_owners: BTreeMap<String, String>,
     ) {
         if !valid_group_record_shape(&group)
             || revision.len() > MAX_REVISION_BYTES
@@ -5079,16 +5079,13 @@ impl CenteralService {
                 return;
             }
             let claimed_owner = shared_resource_owners
-                .get(&entity_id)
-                .cloned()
+                .remove(&entity_id)
                 .unwrap_or_else(|| sender.clone());
             if validate_public_key(&claimed_owner).is_err() {
                 return;
             }
-            if existing_resources
-                .get(&resource.key)
-                .is_some_and(|existing| *existing != &resource)
-            {
+            let existing_resource = existing_resources.get(&resource.key).copied();
+            if existing_resource.is_some_and(|existing| existing != &resource) {
                 return;
             }
             if let Some(existing_owner) = state.resource_owners.get(&entity_id) {
@@ -5101,7 +5098,10 @@ impl CenteralService {
                 // the first authority to assign that other account's ownership.
                 return;
             }
-            advertised.insert(entity_id, (resource, claimed_owner));
+            advertised.insert(
+                entity_id,
+                (resource, claimed_owner, existing_resource.is_none()),
+            );
         }
         drop(existing_resources);
         drop(group_resource_keys);
@@ -5213,7 +5213,7 @@ impl CenteralService {
         drop(incoming_members);
         let new_resource_count = advertised
             .values()
-            .filter(|(resource, _)| !state.resources.iter().any(|item| item.key == resource.key))
+            .filter(|(_, _, is_new)| *is_new)
             .count();
         if state
             .resources
@@ -5230,9 +5230,7 @@ impl CenteralService {
             let previous_resource_len = state.resources.len();
             let group_revision_rollback = GroupRevisionMetadata::snapshot(&state, &group.id);
             let account_revision_mask = AccountStateSyncChangeMask {
-                resources: advertised.values().any(|(resource, _)| {
-                    !state.resources.iter().any(|item| item.key == resource.key)
-                }),
+                resources: advertised.values().any(|(_, _, is_new)| *is_new),
                 resource_owners: advertised
                     .keys()
                     .any(|entity_id| !state.resource_owners.contains_key(entity_id)),
@@ -5253,8 +5251,8 @@ impl CenteralService {
                 state.group_tombstones.remove(&group.id);
                 advance_group_revision_clock(&mut state, &group.id, revision);
             }
-            for (entity_id, (resource, owner)) in advertised {
-                if !state.resources.iter().any(|item| item.key == resource.key) {
+            for (entity_id, (resource, owner, is_new)) in advertised {
+                if is_new {
                     state.resources.push(resource);
                 }
                 if !state.resource_owners.contains_key(&entity_id) {
@@ -5343,9 +5341,7 @@ impl CenteralService {
         let previous_resource_len = state.resources.len();
         let group_revision_rollback = GroupRevisionMetadata::snapshot(&state, &group.id);
         let account_revision_mask = AccountStateSyncChangeMask {
-                resources: advertised.values().any(|(resource, _)| {
-                    !state.resources.iter().any(|item| item.key == resource.key)
-                }),
+                resources: advertised.values().any(|(_, _, is_new)| *is_new),
                 resource_owners: advertised
                     .keys()
                     .any(|entity_id| !state.resource_owners.contains_key(entity_id)),
@@ -5383,8 +5379,8 @@ impl CenteralService {
             state.group_tombstones.remove(&group.id);
             advance_group_revision_clock(&mut state, &group.id, revision);
         }
-        for (entity_id, (resource, owner)) in advertised {
-            if !state.resources.iter().any(|item| item.key == resource.key) {
+        for (entity_id, (resource, owner, is_new)) in advertised {
+            if is_new {
                 state.resources.push(resource);
             }
             if !state.resource_owners.contains_key(&entity_id) {
@@ -7410,7 +7406,12 @@ impl CenteralService {
                 .iter()
                 .any(|device| device.id == peer_device && !device.revoked);
             let mut group_ids = Vec::new();
-            let mut resource_keys = BTreeSet::new();
+            // Deduplicate borrowed group resource keys while the state lock is held.
+            // A resource shared through many groups should be cloned once for reconnect
+            // replay, not once per group before the set discards the duplicates. Own
+            // devices already receive every local resource, so they do not need the
+            // group-resource union at all.
+            let mut shared_resource_keys = BTreeSet::new();
             for group in &state.groups {
                 if own_device
                     || group
@@ -7419,17 +7420,25 @@ impl CenteralService {
                         .any(|member| member.public_key == public_key)
                 {
                     group_ids.push(group.id.clone());
-                    resource_keys.extend(group.resources.iter().cloned());
+                    if !own_device {
+                        shared_resource_keys.extend(group.resources.iter());
+                    }
                 }
             }
-            if own_device {
-                resource_keys.extend(state.resources.iter().map(|resource| resource.key.clone()));
-            }
+            let resource_keys: Vec<ResourceKey> = if own_device {
+                state
+                    .resources
+                    .iter()
+                    .map(|resource| resource.key.clone())
+                    .collect()
+            } else {
+                shared_resource_keys.into_iter().cloned().collect()
+            };
             (
                 own_device,
                 state.local_public_key == public_key,
                 group_ids,
-                resource_keys.into_iter().collect::<Vec<_>>(),
+                resource_keys,
                 own_device.then(|| state.devices.clone()),
             )
         };
@@ -8317,11 +8326,34 @@ impl CenteralService {
     }
 
     async fn cleanup_pending_resource_deletions(&self) {
-        let pending = self.state.lock().await.pending_resource_deletions.clone();
-        for key in pending {
+        // Process the startup queue in place instead of cloning every ResourceKey.
+        // Successful deletion removes the current slot, while a failed/no-op entry
+        // remains and advances the cursor. Cap the scan at the initial queue length
+        // so deletions appended concurrently are left for their normal caller.
+        let mut remaining = self.state.lock().await.pending_resource_deletions.len();
+        let mut index = 0_usize;
+        while remaining != 0 {
+            let key = {
+                let state = self.state.lock().await;
+                state.pending_resource_deletions.get(index).cloned()
+            };
+            let Some(key) = key else {
+                break;
+            };
             if let Err(error) = self.finish_resource_deletion(&key).await {
                 tracing::warn!(%error, app_id = %key.app_id, resource_id = %key.resource_id, "resource deletion remains queued");
             }
+            let key_still_at_index = self
+                .state
+                .lock()
+                .await
+                .pending_resource_deletions
+                .get(index)
+                == Some(&key);
+            if key_still_at_index {
+                index += 1;
+            }
+            remaining -= 1;
         }
     }
 

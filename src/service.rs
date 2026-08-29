@@ -414,9 +414,22 @@ impl Write for SizeLimitedVecWriter {
         if projected > self.limit {
             return Err(std::io::Error::other("serialized size limit exceeded"));
         }
-        self.bytes
-            .try_reserve_exact(buffer.len())
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        if projected > self.bytes.capacity() {
+            // serde_json commonly emits many small writes. Reserving exactly each
+            // fragment can turn a large registry/frame serialization into repeated
+            // realloc-and-copy growth. Grow geometrically, but cap the requested
+            // capacity at the same hard serialized-size limit.
+            let target_capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(4 * 1024)
+                .max(projected)
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(target_capacity.saturating_sub(self.bytes.len()))
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+        }
         self.bytes.extend_from_slice(buffer);
         Ok(buffer.len())
     }
@@ -872,6 +885,16 @@ impl<T: Clone> AccountVecSectionRollback<T> {
         }
     }
 
+    fn previous_count(&self) -> usize {
+        match self {
+            Self::Full(previous) => previous.len(),
+            Self::Delta { entries } => entries
+                .iter()
+                .filter(|(_, previous)| previous.is_some())
+                .count(),
+        }
+    }
+
     fn restore<F>(self, local: &mut Vec<T>, key: F)
     where
         F: for<'a> Fn(&'a T) -> Cow<'a, str>,
@@ -879,12 +902,15 @@ impl<T: Clone> AccountVecSectionRollback<T> {
         match self {
             Self::Full(previous) => *local = previous,
             Self::Delta { entries } => {
-                let touched = entries
-                    .iter()
-                    .map(|(id, _)| id.as_str())
-                    .collect::<HashSet<_>>();
-                local.retain(|item| !touched.contains(key(item).as_ref()));
-                drop(touched);
+                // Delta entries originate from a BTreeMap and are already sorted by
+                // entity id. Use that ordering directly instead of allocating a second
+                // HashSet solely to remove touched records before restoration.
+                local.retain(|item| {
+                    let id = key(item);
+                    entries
+                        .binary_search_by(|(candidate, _)| candidate.as_str().cmp(id.as_ref()))
+                        .is_err()
+                });
 
                 let mut previous = entries
                     .into_iter()
@@ -5861,32 +5887,50 @@ impl CenteralService {
         // Replicated account-state changes must have the same live side effects as
         // the originating local request. Otherwise a linked device can observe a
         // tombstone while still retaining open sessions, transports, or storage.
+        const LINEAR_SIDE_EFFECT_LOOKUP_THRESHOLD: usize = 8;
+
         let mut removed_apps = Vec::new();
         if let Some(previous_apps) = account_rollback.apps.as_ref() {
-            let current_app_ids = state
-                .apps
-                .iter()
-                .map(|app| app.id.as_str())
-                .collect::<HashSet<_>>();
-            previous_apps.for_each_previous(|previous| {
-                if !current_app_ids.contains(previous.id.as_str()) {
-                    removed_apps.push(previous.id.clone());
-                }
-            });
+            if previous_apps.previous_count() <= LINEAR_SIDE_EFFECT_LOOKUP_THRESHOLD {
+                previous_apps.for_each_previous(|previous| {
+                    if !state.apps.iter().any(|current| current.id == previous.id) {
+                        removed_apps.push(previous.id.clone());
+                    }
+                });
+            } else {
+                let current_app_ids = state
+                    .apps
+                    .iter()
+                    .map(|app| app.id.as_str())
+                    .collect::<HashSet<_>>();
+                previous_apps.for_each_previous(|previous| {
+                    if !current_app_ids.contains(previous.id.as_str()) {
+                        removed_apps.push(previous.id.clone());
+                    }
+                });
+            }
         }
 
         let mut removed_resources = Vec::new();
         if let Some(previous_resources) = account_rollback.resources.as_ref() {
-            let current_resource_keys = state
-                .resources
-                .iter()
-                .map(|resource| &resource.key)
-                .collect::<HashSet<_>>();
-            previous_resources.for_each_previous(|previous| {
-                if !current_resource_keys.contains(&previous.key) {
-                    removed_resources.push(previous.key.clone());
-                }
-            });
+            if previous_resources.previous_count() <= LINEAR_SIDE_EFFECT_LOOKUP_THRESHOLD {
+                previous_resources.for_each_previous(|previous| {
+                    if !state.resources.iter().any(|current| current.key == previous.key) {
+                        removed_resources.push(previous.key.clone());
+                    }
+                });
+            } else {
+                let current_resource_keys = state
+                    .resources
+                    .iter()
+                    .map(|resource| &resource.key)
+                    .collect::<HashSet<_>>();
+                previous_resources.for_each_previous(|previous| {
+                    if !current_resource_keys.contains(&previous.key) {
+                        removed_resources.push(previous.key.clone());
+                    }
+                });
+            }
         }
         if !pending_resource_deletions_within_limit(
             &state.pending_resource_deletions,
@@ -5902,29 +5946,33 @@ impl CenteralService {
 
         let mut removed_people = Vec::new();
         if let Some(previous_people) = account_rollback.people.as_ref() {
-            let current_people = state
-                .people
-                .iter()
-                .map(|person| person.public_key.as_str())
-                .collect::<HashSet<_>>();
-            previous_people.for_each_previous(|previous| {
-                if !current_people.contains(previous.public_key.as_str()) {
-                    removed_people.push(previous.public_key.clone());
-                }
-            });
+            if previous_people.previous_count() <= LINEAR_SIDE_EFFECT_LOOKUP_THRESHOLD {
+                previous_people.for_each_previous(|previous| {
+                    if !state
+                        .people
+                        .iter()
+                        .any(|current| current.public_key == previous.public_key)
+                    {
+                        removed_people.push(previous.public_key.clone());
+                    }
+                });
+            } else {
+                let current_people = state
+                    .people
+                    .iter()
+                    .map(|person| person.public_key.as_str())
+                    .collect::<HashSet<_>>();
+                previous_people.for_each_previous(|previous| {
+                    if !current_people.contains(previous.public_key.as_str()) {
+                        removed_people.push(previous.public_key.clone());
+                    }
+                });
+            }
         }
 
         let mut tunnel_revalidations = Vec::new();
         if let Some(previous_tunnels) = account_rollback.tunnels.as_ref() {
-            let current_tunnels = state
-                .tunnels
-                .iter()
-                .map(|tunnel| ((tunnel.owner_app.as_str(), tunnel.id.as_str()), tunnel))
-                .collect::<HashMap<_, _>>();
-            previous_tunnels.for_each_previous(|previous_tunnel| {
-                let current = current_tunnels
-                    .get(&(previous_tunnel.owner_app.as_str(), previous_tunnel.id.as_str()))
-                    .copied();
+            let mut record_revalidation = |previous_tunnel: &TunnelRecord, current: Option<&TunnelRecord>| {
                 let force_close = current.is_none_or(|current| {
                     current.transport != previous_tunnel.transport
                         || current.host != previous_tunnel.host
@@ -5939,7 +5987,28 @@ impl CenteralService {
                         force_close,
                     ));
                 }
-            });
+            };
+            if previous_tunnels.previous_count() <= LINEAR_SIDE_EFFECT_LOOKUP_THRESHOLD {
+                previous_tunnels.for_each_previous(|previous_tunnel| {
+                    let current = state.tunnels.iter().find(|current| {
+                        current.owner_app == previous_tunnel.owner_app
+                            && current.id == previous_tunnel.id
+                    });
+                    record_revalidation(previous_tunnel, current);
+                });
+            } else {
+                let current_tunnels = state
+                    .tunnels
+                    .iter()
+                    .map(|tunnel| ((tunnel.owner_app.as_str(), tunnel.id.as_str()), tunnel))
+                    .collect::<HashMap<_, _>>();
+                previous_tunnels.for_each_previous(|previous_tunnel| {
+                    let current = current_tunnels
+                        .get(&(previous_tunnel.owner_app.as_str(), previous_tunnel.id.as_str()))
+                        .copied();
+                    record_revalidation(previous_tunnel, current);
+                });
+            }
         }
 
         // Roll back only session/route records and event deltas actually touched
@@ -5979,10 +6048,11 @@ impl CenteralService {
                     kv_sequence: state.kv_revision_sequences.remove(&storage),
                     storage,
                 });
-            if !state.pending_resource_deletions.contains(key) {
-                state.pending_resource_deletions.push(key.clone());
-            }
         }
+        extend_pending_resource_deletions(
+            &mut state.pending_resource_deletions,
+            &removed_resources,
+        );
 
         let mut closed_tunnel_sessions = Vec::new();
         for (owner_app, tunnel_id, force_close) in &tunnel_revalidations {
@@ -9944,10 +10014,11 @@ impl Handler for CenteralService {
                             kv_sequence: state.kv_revision_sequences.remove(&storage),
                             storage,
                         });
-                    if !state.pending_resource_deletions.contains(key) {
-                        state.pending_resource_deletions.push(key.clone());
-                    }
                 }
+                extend_pending_resource_deletions(
+                    &mut state.pending_resource_deletions,
+                    &removed_resource_keys,
+                );
 
                 if let Err(error) = prepare_account_state_revision_scoped(
                     &mut state,
@@ -13774,12 +13845,14 @@ where
         })
         .collect::<Vec<_>>();
     if !accepted_tombstones.is_empty() {
-        let removed_ids = accepted_tombstones
-            .iter()
-            .map(|(id, _)| id.as_str())
-            .collect::<HashSet<_>>();
-        local.retain(|item| !removed_ids.contains(key(item).as_ref()));
-        drop(removed_ids);
+        // incoming_tombstones is a BTreeMap, so accepted entries stay sorted.
+        // Binary-search that borrowed list rather than allocating another removal set.
+        local.retain(|item| {
+            let id = key(item);
+            accepted_tombstones
+                .binary_search_by(|(candidate, _)| candidate.as_str().cmp(id.as_ref()))
+                .is_err()
+        });
         for (id, revision) in accepted_tombstones {
             local_revisions.remove(id);
             local_tombstones.insert(id.clone(), revision.clone());
@@ -13808,9 +13881,14 @@ where
             .map(Cow::into_owned)
             .collect::<Vec<_>>();
         if !stale_ids.is_empty() {
-            let removed_ids = stale_ids.iter().map(String::as_str).collect::<HashSet<_>>();
-            local.retain(|item| !removed_ids.contains(key(item).as_ref()));
-            drop(removed_ids);
+            let mut stale_ids = stale_ids;
+            stale_ids.sort_unstable();
+            local.retain(|item| {
+                let id = key(item);
+                stale_ids
+                    .binary_search_by(|candidate| candidate.as_str().cmp(id.as_ref()))
+                    .is_err()
+            });
             for id in stale_ids {
                 local_revisions.remove(&id);
                 local_tombstones.insert(id, section_revision.to_string());
@@ -15397,6 +15475,30 @@ fn valid_group_record_shape(group: &GroupRecord) -> bool {
             || !validate_resource_id(&key.resource_id)
             || !resources.insert(key)
     })
+}
+
+fn extend_pending_resource_deletions(existing: &mut Vec<ResourceKey>, additions: &[ResourceKey]) {
+    const LINEAR_APPEND_THRESHOLD: usize = 8;
+    if additions.len() <= LINEAR_APPEND_THRESHOLD {
+        for key in additions {
+            if !existing.contains(key) {
+                existing.push(key.clone());
+            }
+        }
+        return;
+    }
+
+    // Large cascades used to call Vec::contains for every removed resource,
+    // producing O(existing × additions) scans. Borrow the existing/addition keys
+    // while selecting the genuinely new entries, then clone only those entries.
+    let to_add = {
+        let mut seen = existing.iter().collect::<HashSet<_>>();
+        additions
+            .iter()
+            .filter_map(|key| seen.insert(key).then(|| key.clone()))
+            .collect::<Vec<_>>()
+    };
+    existing.extend(to_add);
 }
 
 fn pending_resource_deletions_within_limit(

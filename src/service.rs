@@ -306,6 +306,15 @@ struct ResourceMutationFrameRef<'a> {
 }
 
 #[derive(Serialize)]
+struct MessageFrameRef<'a> {
+    frame: &'static str,
+    app_id: &'a str,
+    target: &'a Target,
+    protocol: &'a str,
+    payload: &'a [u8],
+}
+
+#[derive(Serialize)]
 struct ResourceMutationChunkFrameRef<'a> {
     frame: &'static str,
     group_id: &'a str,
@@ -10622,38 +10631,67 @@ impl Handler for CenteralService {
                 let peers = self.resolve_target_transports(&state, &target);
                 let local_delivery = Self::target_includes_local(&state, &target);
                 if local_delivery {
+                    // Encode the remote copy before moving the only payload buffer into the
+                    // durable local event. Keep the result, including an encoding failure,
+                    // until after local persistence so local-first delivery semantics stay
+                    // unchanged without cloning a multi-MiB payload.
+                    let encoded = (!peers.is_empty()).then(|| {
+                        serialize_with_limit(
+                            &MessageFrameRef {
+                                frame: "message",
+                                app_id,
+                                target: &target,
+                                protocol: &protocol,
+                                payload: &payload,
+                            },
+                            centeral_core::protocol::MAX_FRAME_SIZE,
+                        )
+                        .map(Arc::<[u8]>::from)
+                        .map_err(|_| "peer frame exceeds maximum size".to_string())
+                    });
                     let from = state.local_public_key.clone();
                     let rollback = push_event_with_rollback(
                         &mut state,
                         app_id,
                         Event::Message {
                             from,
-                            target: target.clone(),
-                            protocol: protocol.clone(),
-                            payload: payload.clone(),
+                            target,
+                            protocol,
+                            payload,
                         },
                     );
                     if let Err(error) = self.persist(&state) {
                         restore_app_event_push(&mut state, rollback);
                         return rejected("storage", &error);
                     }
+                    drop(state);
+                    let Some(encoded) = encoded else {
+                        return Response::Applied;
+                    };
+                    let bytes = match encoded {
+                        Ok(bytes) => bytes,
+                        Err(error) => return rejected("network", &error),
+                    };
+                    return match self.send_transport_bytes(peers, bytes).await {
+                        Ok(()) => Response::Applied,
+                        Err(error) => rejected("network", &error),
+                    };
                 }
                 drop(state);
-                if peers.is_empty() && local_delivery {
-                    return Response::Applied;
-                }
-                match self
-                    .send_transport_frame(
-                        peers,
-                        PeerFrame::Message {
-                            app_id: app_id.into(),
-                            target,
-                            protocol,
-                            payload,
-                        },
-                    )
-                    .await
-                {
+                let bytes = match serialize_with_limit(
+                    &MessageFrameRef {
+                        frame: "message",
+                        app_id,
+                        target: &target,
+                        protocol: &protocol,
+                        payload: &payload,
+                    },
+                    centeral_core::protocol::MAX_FRAME_SIZE,
+                ) {
+                    Ok(bytes) => Arc::<[u8]>::from(bytes),
+                    Err(_) => return rejected("network", "peer frame exceeds maximum size"),
+                };
+                match self.send_transport_bytes(peers, bytes).await {
                     Ok(()) => Response::Applied,
                     Err(error) => rejected("network", &error),
                 }
@@ -15116,6 +15154,30 @@ mod tests {
             path: "folder/file".into(),
             bytes: payload.clone(),
         };
+        let owned_message = PeerFrame::Message {
+            app_id: "app".into(),
+            target: Target::Account {
+                public_key: "33".repeat(32),
+            },
+            protocol: "chat".into(),
+            payload: payload.clone(),
+        };
+        let message_target = Target::Account {
+            public_key: "33".repeat(32),
+        };
+        let borrowed_message = MessageFrameRef {
+            frame: "message",
+            app_id: "app",
+            target: &message_target,
+            protocol: "chat",
+            payload: &payload,
+        };
+        assert_eq!(
+            serialize_with_limit(&borrowed_message, centeral_core::protocol::MAX_FRAME_SIZE)
+                .unwrap(),
+            encode_peer_frame(&owned_message).unwrap()
+        );
+
         let owned_mutation = PeerFrame::ResourceMutation {
             group_id: "group".into(),
             resource: resource.clone(),

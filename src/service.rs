@@ -686,15 +686,6 @@ impl AccountRevisionMetadata {
         }
     }
 
-    fn restore(self, state: &mut ServiceState) {
-        state.account_state_revision = self.account_state_revision;
-        state.next_mutation_sequence = self.next_mutation_sequence;
-        state.account_state_revisions = self.state_revisions;
-        state.account_entity_revisions = self.entity_revisions;
-        state.account_state_fingerprints = self.state_fingerprints;
-        state.account_entity_fingerprints = self.entity_fingerprints;
-    }
-
     fn restore_from(&self, state: &mut ServiceState) {
         state.account_state_revision = self.account_state_revision.clone();
         state.next_mutation_sequence = self.next_mutation_sequence;
@@ -730,9 +721,13 @@ impl AccountStateSyncChangeMask {
             || self.pending_disconnects
             || self.tunnels
     }
+
+    fn resource_revision_changed(self) -> bool {
+        self.resources || self.resource_owners
+    }
 }
 
-struct AccountStateSyncRevisionRollback {
+struct AccountRevisionRollback {
     account_state_revision: String,
     next_mutation_sequence: u64,
     state_revisions: AccountStateRevisions,
@@ -760,7 +755,7 @@ struct AccountStateSyncRevisionRollback {
     tunnel_fingerprints: Option<BTreeMap<String, String>>,
 }
 
-impl AccountStateSyncRevisionRollback {
+impl AccountRevisionRollback {
     fn snapshot(state: &ServiceState, mask: AccountStateSyncChangeMask) -> Self {
         Self {
             account_state_revision: state.account_state_revision.clone(),
@@ -911,6 +906,71 @@ impl AccountStateSyncRevisionRollback {
             self.tunnel_fingerprints
         );
     }
+
+    fn restore_from(&self, state: &mut ServiceState) {
+        state.account_state_revision = self.account_state_revision.clone();
+        state.next_mutation_sequence = self.next_mutation_sequence;
+        state.account_state_revisions = self.state_revisions.clone();
+        state.account_state_fingerprints = self.state_fingerprints.clone();
+
+        macro_rules! restore_section {
+            ($field:ident, $tombstone:ident, $fingerprint:ident, $revisions:expr, $tombstones:expr, $fingerprints:expr) => {
+                if let Some(value) = $revisions.as_ref() {
+                    state.account_entity_revisions.$field = value.clone();
+                }
+                if let Some(value) = $tombstones.as_ref() {
+                    state.account_entity_revisions.$tombstone = value.clone();
+                }
+                if let Some(value) = $fingerprints.as_ref() {
+                    state.account_entity_fingerprints.$fingerprint = value.clone();
+                }
+            };
+        }
+
+        restore_section!(apps, app_tombstones, apps, self.app_revisions, self.app_tombstones, self.app_fingerprints);
+        restore_section!(resources, resource_tombstones, resources, self.resource_revisions, self.resource_tombstones, self.resource_fingerprints);
+        restore_section!(people, people_tombstones, people, self.people_revisions, self.people_tombstones, self.people_fingerprints);
+        restore_section!(connection_requests, connection_request_tombstones, connection_requests, self.connection_request_revisions, self.connection_request_tombstones, self.connection_request_fingerprints);
+        restore_section!(pending_connection_decisions, pending_connection_decision_tombstones, pending_connection_decisions, self.pending_connection_decision_revisions, self.pending_connection_decision_tombstones, self.pending_connection_decision_fingerprints);
+        restore_section!(pending_disconnects, pending_disconnect_tombstones, pending_disconnects, self.pending_disconnect_revisions, self.pending_disconnect_tombstones, self.pending_disconnect_fingerprints);
+        restore_section!(tunnels, tunnel_tombstones, tunnels, self.tunnel_revisions, self.tunnel_tombstones, self.tunnel_fingerprints);
+    }
+
+    fn changed(&self, state: &ServiceState) -> bool {
+        if state.account_state_revisions != self.state_revisions
+            || state.account_state_fingerprints != self.state_fingerprints
+        {
+            return true;
+        }
+
+        macro_rules! section_changed {
+            ($previous:expr, $current:expr) => {
+                $previous.as_ref().is_some_and(|value| value != $current)
+            };
+        }
+
+        section_changed!(self.app_revisions, &state.account_entity_revisions.apps)
+            || section_changed!(self.app_tombstones, &state.account_entity_revisions.app_tombstones)
+            || section_changed!(self.app_fingerprints, &state.account_entity_fingerprints.apps)
+            || section_changed!(self.resource_revisions, &state.account_entity_revisions.resources)
+            || section_changed!(self.resource_tombstones, &state.account_entity_revisions.resource_tombstones)
+            || section_changed!(self.resource_fingerprints, &state.account_entity_fingerprints.resources)
+            || section_changed!(self.people_revisions, &state.account_entity_revisions.people)
+            || section_changed!(self.people_tombstones, &state.account_entity_revisions.people_tombstones)
+            || section_changed!(self.people_fingerprints, &state.account_entity_fingerprints.people)
+            || section_changed!(self.connection_request_revisions, &state.account_entity_revisions.connection_requests)
+            || section_changed!(self.connection_request_tombstones, &state.account_entity_revisions.connection_request_tombstones)
+            || section_changed!(self.connection_request_fingerprints, &state.account_entity_fingerprints.connection_requests)
+            || section_changed!(self.pending_connection_decision_revisions, &state.account_entity_revisions.pending_connection_decisions)
+            || section_changed!(self.pending_connection_decision_tombstones, &state.account_entity_revisions.pending_connection_decision_tombstones)
+            || section_changed!(self.pending_connection_decision_fingerprints, &state.account_entity_fingerprints.pending_connection_decisions)
+            || section_changed!(self.pending_disconnect_revisions, &state.account_entity_revisions.pending_disconnects)
+            || section_changed!(self.pending_disconnect_tombstones, &state.account_entity_revisions.pending_disconnect_tombstones)
+            || section_changed!(self.pending_disconnect_fingerprints, &state.account_entity_fingerprints.pending_disconnects)
+            || section_changed!(self.tunnel_revisions, &state.account_entity_revisions.tunnels)
+            || section_changed!(self.tunnel_tombstones, &state.account_entity_revisions.tunnel_tombstones)
+            || section_changed!(self.tunnel_fingerprints, &state.account_entity_fingerprints.tunnels)
+    }
 }
 
 struct AccountStateSyncRollback {
@@ -923,7 +983,7 @@ struct AccountStateSyncRollback {
     pending_connection_decisions: Option<BTreeMap<String, bool>>,
     pending_disconnects: Option<BTreeMap<String, String>>,
     tunnels: Option<Vec<TunnelRecord>>,
-    revisions: AccountStateSyncRevisionRollback,
+    revisions: AccountRevisionRollback,
 }
 
 impl AccountStateSyncRollback {
@@ -944,7 +1004,7 @@ impl AccountStateSyncRollback {
                 .pending_disconnects
                 .then(|| state.pending_disconnects.clone()),
             tunnels: mask.tunnels.then(|| state.tunnels.clone()),
-            revisions: AccountStateSyncRevisionRollback::snapshot(state, mask),
+            revisions: AccountRevisionRollback::snapshot(state, mask),
         }
     }
 
@@ -1038,7 +1098,7 @@ struct UnregisterAppRollback {
     events: Option<VecDeque<EventRecord>>,
     event_bytes: Option<usize>,
     side_effects: AccountStateSideEffectsRollback,
-    revisions: AccountRevisionMetadata,
+    revisions: AccountRevisionRollback,
 }
 
 impl UnregisterAppRollback {
@@ -1218,7 +1278,7 @@ impl TunnelTargetRollback {
 
 struct GroupRemovalRollback {
     revisions: GroupRevisionMetadata,
-    account_revisions: Option<AccountRevisionMetadata>,
+    account_revisions: Option<AccountRevisionRollback>,
     tunnels: TunnelTargetRollback,
     sessions: SessionMutationRollback,
 }
@@ -1226,8 +1286,15 @@ struct GroupRemovalRollback {
 impl GroupRemovalRollback {
     fn snapshot(state: &ServiceState, group_id: &str, target: &Target) -> Self {
         let tunnels = TunnelTargetRollback::snapshot(state, target);
-        let account_revisions =
-            tunnels.changed().then(|| AccountRevisionMetadata::snapshot(state));
+        let account_revisions = tunnels.changed().then(|| {
+            AccountRevisionRollback::snapshot(
+                state,
+                AccountStateSyncChangeMask {
+                    tunnels: true,
+                    ..Default::default()
+                },
+            )
+        });
         Self {
             revisions: GroupRevisionMetadata::snapshot(state, group_id),
             account_revisions,
@@ -1238,7 +1305,15 @@ impl GroupRemovalRollback {
 
     fn prepare_account_revision(&self, state: &mut ServiceState) -> Result<(), String> {
         match self.account_revisions.as_ref() {
-            Some(previous) => prepare_account_state_revision_against(state, previous).map(|_| ()),
+            Some(previous) => prepare_account_state_revision_scoped(
+                state,
+                previous,
+                AccountStateSyncChangeMask {
+                    tunnels: true,
+                    ..Default::default()
+                },
+            )
+            .map(|_| ()),
             None => Ok(()),
         }
     }
@@ -3441,9 +3516,17 @@ impl CenteralService {
             return;
         }
         let previous_disconnect = state.pending_disconnects.remove(&account);
-        let revision_rollback = AccountRevisionMetadata::snapshot(&state);
-        if let Err(error) = prepare_account_state_revision_against(&mut state, &revision_rollback)
-            .and_then(|_| self.persist(&state))
+        let revision_mask = AccountStateSyncChangeMask {
+            pending_disconnects: true,
+            ..Default::default()
+        };
+        let revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
+        if let Err(error) = prepare_account_state_revision_scoped(
+            &mut state,
+            &revision_rollback,
+            revision_mask,
+        )
+        .and_then(|_| self.persist(&state))
         {
             if let Some(previous_disconnect) = previous_disconnect {
                 state
@@ -4396,7 +4479,13 @@ impl CenteralService {
             let previous_people_len = state.people.len();
             let previous_person = snapshot_person(&state.people, &public_key);
             let previous_decision = state.pending_connection_decisions.get(&public_key).copied();
-            let revision_rollback = AccountRevisionMetadata::snapshot(&state);
+            let revision_mask = AccountStateSyncChangeMask {
+                people: true,
+                connection_requests: true,
+                pending_connection_decisions: true,
+                ..Default::default()
+            };
+            let revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
             state
                 .connection_requests
                 .retain(|request| request.public_key != public_key);
@@ -4408,8 +4497,12 @@ impl CenteralService {
                 .pending_connection_decisions
                 .insert(public_key.clone(), true);
             if let Err(error) =
-                prepare_account_state_revision_against(&mut state, &revision_rollback)
-                    .and_then(|_| self.persist(&state))
+                prepare_account_state_revision_scoped(
+                    &mut state,
+                    &revision_rollback,
+                    revision_mask,
+                )
+                .and_then(|_| self.persist(&state))
             {
                 restore_connection_requests(&mut state.connection_requests, previous_requests);
                 restore_person(&mut state.people, previous_people_len, previous_person);
@@ -4448,7 +4541,11 @@ impl CenteralService {
             return;
         }
         let previous_request_len = state.connection_requests.len();
-        let revision_rollback = AccountRevisionMetadata::snapshot(&state);
+        let revision_mask = AccountStateSyncChangeMask {
+            connection_requests: true,
+            ..Default::default()
+        };
+        let revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
         let request = ConnectionRequestRecord {
             id: new_id(),
             public_key,
@@ -4461,8 +4558,12 @@ impl CenteralService {
             &mut state,
             Event::ConnectionRequest(request),
         );
-        if let Err(error) = prepare_account_state_revision_against(&mut state, &revision_rollback)
-            .and_then(|_| self.persist(&state))
+        if let Err(error) = prepare_account_state_revision_scoped(
+            &mut state,
+            &revision_rollback,
+            revision_mask,
+        )
+        .and_then(|_| self.persist(&state))
         {
             state.connection_requests.truncate(previous_request_len);
             revision_rollback.restore(&mut state);
@@ -4509,7 +4610,12 @@ impl CenteralService {
             snapshot_connection_requests_for(&state.connection_requests, &public_key);
         let previous_people_len = state.people.len();
         let previous_person = accepted.then(|| snapshot_person(&state.people, &public_key)).flatten();
-        let revision_rollback = AccountRevisionMetadata::snapshot(&state);
+        let revision_mask = AccountStateSyncChangeMask {
+            people: accepted,
+            connection_requests: true,
+            ..Default::default()
+        };
+        let revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
         state
             .connection_requests
             .retain(|request| request.public_key != public_key);
@@ -4523,8 +4629,12 @@ impl CenteralService {
         } else {
             None
         };
-        if let Err(error) = prepare_account_state_revision_against(&mut state, &revision_rollback)
-            .and_then(|_| self.persist(&state))
+        if let Err(error) = prepare_account_state_revision_scoped(
+            &mut state,
+            &revision_rollback,
+            revision_mask,
+        )
+        .and_then(|_| self.persist(&state))
         {
             restore_connection_requests(&mut state.connection_requests, previous_requests);
             if accepted {
@@ -4559,9 +4669,17 @@ impl CenteralService {
             return;
         }
         let previous_decision = state.pending_connection_decisions.remove(&public_key);
-        let revision_rollback = AccountRevisionMetadata::snapshot(&state);
-        if let Err(error) = prepare_account_state_revision_against(&mut state, &revision_rollback)
-            .and_then(|_| self.persist(&state))
+        let revision_mask = AccountStateSyncChangeMask {
+            pending_connection_decisions: true,
+            ..Default::default()
+        };
+        let revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
+        if let Err(error) = prepare_account_state_revision_scoped(
+            &mut state,
+            &revision_rollback,
+            revision_mask,
+        )
+        .and_then(|_| self.persist(&state))
         {
             if let Some(previous_decision) = previous_decision {
                 state
@@ -4619,14 +4737,18 @@ impl CenteralService {
         if !has_relationship {
             return true;
         }
-        let mut rollback = snapshot_account_disconnect(&state, &public_key);
+        let mut rollback = snapshot_account_disconnect(&state, &public_key, false);
         let closed = Self::remove_account_connection(
             &mut state,
             &public_key,
             Some(&mut rollback.sessions),
         );
-        if let Err(error) = prepare_account_state_revision_against(&mut state, &rollback.revisions)
-            .and_then(|_| self.persist(&state))
+        if let Err(error) = prepare_account_state_revision_scoped(
+            &mut state,
+            &rollback.revisions,
+            rollback.revision_mask,
+        )
+        .and_then(|_| self.persist(&state))
         {
             restore_account_disconnect(&mut state, &public_key, rollback);
             tracing::error!(%error, "failed to persist remote account disconnect; rolled back in-memory mutation");
@@ -4853,12 +4975,18 @@ impl CenteralService {
             let previous_group_len = state.groups.len();
             let previous_resource_len = state.resources.len();
             let group_revision_rollback = GroupRevisionMetadata::snapshot(&state, &group.id);
-            let account_may_change = advertised.iter().any(|(entity_id, (resource, _))| {
-                !state.resources.iter().any(|item| item.key == resource.key)
-                    || !state.resource_owners.contains_key(entity_id)
-            });
-            let account_revision_rollback =
-                account_may_change.then(|| AccountRevisionMetadata::snapshot(&state));
+            let account_revision_mask = AccountStateSyncChangeMask {
+                resources: advertised.values().any(|(resource, _)| {
+                    !state.resources.iter().any(|item| item.key == resource.key)
+                }),
+                resource_owners: advertised
+                    .keys()
+                    .any(|entity_id| !state.resource_owners.contains_key(entity_id)),
+                ..Default::default()
+            };
+            let account_revision_rollback = account_revision_mask
+                .any()
+                .then(|| AccountRevisionRollback::snapshot(&state, account_revision_mask));
             let mut inserted_owner_ids = Vec::new();
 
             if let Some(index) = existing_index {
@@ -4888,7 +5016,11 @@ impl CenteralService {
             let account_changed = match Self::ensure_group_sync_frame_encodable(&state, &group.id)
                 .and_then(|_| {
                     if let Some(previous) = account_revision_rollback.as_ref() {
-                        prepare_account_state_revision_against(&mut state, previous)
+                        prepare_account_state_revision_scoped(
+                            &mut state,
+                            previous,
+                            account_revision_mask,
+                        )
                     } else {
                         Ok(false)
                     }
@@ -4956,12 +5088,18 @@ impl CenteralService {
         let previous_group_len = state.groups.len();
         let previous_resource_len = state.resources.len();
         let group_revision_rollback = GroupRevisionMetadata::snapshot(&state, &group.id);
-        let account_may_change = advertised.iter().any(|(entity_id, (resource, _))| {
-            !state.resources.iter().any(|item| item.key == resource.key)
-                || !state.resource_owners.contains_key(entity_id)
-        });
-        let account_revision_rollback =
-            account_may_change.then(|| AccountRevisionMetadata::snapshot(&state));
+        let account_revision_mask = AccountStateSyncChangeMask {
+                resources: advertised.values().any(|(resource, _)| {
+                    !state.resources.iter().any(|item| item.key == resource.key)
+                }),
+                resource_owners: advertised
+                    .keys()
+                    .any(|entity_id| !state.resource_owners.contains_key(entity_id)),
+                ..Default::default()
+            };
+            let account_revision_rollback = account_revision_mask
+                .any()
+                .then(|| AccountRevisionRollback::snapshot(&state, account_revision_mask));
         let mut inserted_owner_ids = Vec::new();
         let mut session_rollback = SessionMutationRollback::default();
         let mut revoked_routes = Vec::new();
@@ -5007,7 +5145,11 @@ impl CenteralService {
         let account_changed = match Self::ensure_group_sync_frame_encodable(&state, &group.id)
             .and_then(|_| {
                 if let Some(previous) = account_revision_rollback.as_ref() {
-                    prepare_account_state_revision_against(&mut state, previous)
+                    prepare_account_state_revision_scoped(
+                            &mut state,
+                            previous,
+                            account_revision_mask,
+                        )
                 } else {
                     Ok(false)
                 }
@@ -6153,6 +6295,11 @@ impl CenteralService {
                 .any(|item| item.key == resource.key);
             if !resource_present || missing_owner.is_some() {
                 let mut projected = account_state_projection(&state);
+                let revision_mask = AccountStateSyncChangeMask {
+                    resources: !resource_present,
+                    resource_owners: missing_owner.is_some(),
+                    ..Default::default()
+                };
                 if !resource_present {
                     projected.resources.push(resource.clone());
                 }
@@ -6162,7 +6309,15 @@ impl CenteralService {
                         .entry(entity_id.clone())
                         .or_insert_with(|| owner.clone());
                 }
-                if prepare_account_state_revision(&mut projected).is_err() {
+                let revision_rollback =
+                    AccountRevisionRollback::snapshot(&projected, revision_mask);
+                if prepare_account_state_revision_scoped(
+                    &mut projected,
+                    &revision_rollback,
+                    revision_mask,
+                )
+                .is_err()
+                {
                     return;
                 }
             }
@@ -6426,12 +6581,16 @@ impl CenteralService {
             .resources
             .iter()
             .any(|item| item.key == canonical_resource.key);
-        let account_may_change = !resource_was_present
-            || missing_owner
+        let account_revision_mask = AccountStateSyncChangeMask {
+            resources: !resource_was_present,
+            resource_owners: missing_owner
                 .as_ref()
-                .is_some_and(|(entity_id, _)| !state.resource_owners.contains_key(entity_id));
-        let account_revision_rollback = (!is_file_mutation && account_may_change)
-            .then(|| AccountRevisionMetadata::snapshot(&state));
+                .is_some_and(|(entity_id, _)| !state.resource_owners.contains_key(entity_id)),
+            ..Default::default()
+        };
+        let account_may_change = account_revision_mask.any();
+        let account_revision_rollback = account_may_change
+            .then(|| AccountRevisionRollback::snapshot(&state, account_revision_mask));
         let inserted_owner = if let Some((entity_id, owner)) = missing_owner {
             if state.resource_owners.contains_key(&entity_id) {
                 None
@@ -6477,13 +6636,14 @@ impl CenteralService {
         debug_assert_eq!(account_changed, account_may_change);
 
         let account_revision_ready = if account_changed {
-            if is_file_mutation {
-                prepare_account_state_revision(&mut state).is_ok()
-            } else if let Some(previous) = account_revision_rollback.as_ref() {
-                prepare_account_state_revision_against(&mut state, previous).is_ok()
-            } else {
-                true
-            }
+            account_revision_rollback.as_ref().is_none_or(|previous| {
+                prepare_account_state_revision_scoped(
+                    &mut state,
+                    previous,
+                    account_revision_mask,
+                )
+                .is_ok()
+            })
         } else {
             true
         };
@@ -7527,9 +7687,13 @@ impl CenteralService {
                 Some(entity_id)
             }
         });
+        let account_revision_mask = AccountStateSyncChangeMask {
+            resource_owners: inserted_owner.is_some(),
+            ..Default::default()
+        };
         let account_revision_rollback = inserted_owner
             .as_ref()
-            .map(|_| AccountRevisionMetadata::snapshot(state));
+            .map(|_| AccountRevisionRollback::snapshot(state, account_revision_mask));
         advance_resource_mutation_clock(state, resource_storage_id, mutation_id);
         let sequence_changed = state
             .resource_mutation_sequences
@@ -7540,7 +7704,8 @@ impl CenteralService {
             return true;
         }
         let persist_result = if let Some(previous) = account_revision_rollback.as_ref() {
-            prepare_account_state_revision_against(state, previous).and_then(|_| self.persist(state))
+            prepare_account_state_revision_scoped(state, previous, account_revision_mask)
+                .and_then(|_| self.persist(state))
         } else {
             self.persist(state)
         };
@@ -7746,7 +7911,12 @@ impl CenteralService {
         }
         let previous_resource_len = state.resources.len();
         let owner_id = resource_entity_id(&resource.key);
-        let revision_rollback = AccountRevisionMetadata::snapshot(&state);
+        let revision_mask = AccountStateSyncChangeMask {
+            resources: true,
+            resource_owners: true,
+            ..Default::default()
+        };
+        let revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
         state.resources.push(resource.clone());
         let local_public_key = state.local_public_key.clone();
         state
@@ -7754,8 +7924,12 @@ impl CenteralService {
             .insert(owner_id.clone(), local_public_key);
         let event_rollback =
             push_event_with_rollback(&mut state, app_id, Event::ResourceChanged(resource.clone()));
-        if let Err(error) = prepare_account_state_revision_against(&mut state, &revision_rollback)
-            .and_then(|_| self.persist(&state))
+        if let Err(error) = prepare_account_state_revision_scoped(
+            &mut state,
+            &revision_rollback,
+            revision_mask,
+        )
+        .and_then(|_| self.persist(&state))
         {
             state.resources.truncate(previous_resource_len);
             state.resource_owners.remove(&owner_id);
@@ -7986,7 +8160,7 @@ impl CenteralService {
                 return Err("cannot recover file mutation: resource file-path limit reached".into());
             }
 
-            let mut account_changed = false;
+            let mut account_revision_mask = AccountStateSyncChangeMask::default();
             if let Some(existing) = state
                 .resources
                 .iter()
@@ -8000,7 +8174,7 @@ impl CenteralService {
                     return Err("cannot recover file mutation: resource no longer exists".into());
                 }
                 state.resources.push(intent.resource.clone());
-                account_changed = true;
+                account_revision_mask.resources = true;
             }
             if let Some(owner) = &intent.owner_to_insert {
                 let owner_id = resource_entity_id(&intent.resource.key);
@@ -8011,7 +8185,7 @@ impl CenteralService {
                     Some(_) => {}
                     None => {
                         state.resource_owners.insert(owner_id, owner.clone());
-                        account_changed = true;
+                        account_revision_mask.resource_owners = true;
                     }
                 }
             }
@@ -8034,8 +8208,14 @@ impl CenteralService {
             if intent.emit_resource_event {
                 broadcast_event(&mut state, Event::ResourceChanged(intent.resource.clone()));
             }
-            if account_changed {
-                prepare_account_state_revision(&mut state)?;
+            if account_revision_mask.any() {
+                let revision_rollback =
+                    AccountRevisionRollback::snapshot(&state, account_revision_mask);
+                prepare_account_state_revision_scoped(
+                    &mut state,
+                    &revision_rollback,
+                    account_revision_mask,
+                )?;
             }
             self.persist(&state)
                 .and_then(|_| sync_service_state_directory(&self.base_path))
@@ -9237,15 +9417,22 @@ impl Handler for CenteralService {
                 let existing_index = state.apps.iter().position(|item| item.id == app_id);
                 let previous_app = existing_index.map(|index| state.apps[index].clone());
                 let previous_app_len = state.apps.len();
-                let previous_revisions = AccountRevisionMetadata::snapshot(&state);
+                let revision_mask = AccountStateSyncChangeMask {
+                    apps: true,
+                    ..Default::default()
+                };
+                let previous_revisions = AccountRevisionRollback::snapshot(&state, revision_mask);
                 if let Some(index) = existing_index {
                     state.apps[index] = app.clone();
                 } else {
                     state.apps.push(app.clone());
                 }
-                if let Err(error) =
-                    prepare_account_state_revision_against(&mut state, &previous_revisions)
-                        .and_then(|_| self.persist(&state))
+                if let Err(error) = prepare_account_state_revision_scoped(
+                    &mut state,
+                    &previous_revisions,
+                    revision_mask,
+                )
+                .and_then(|_| self.persist(&state))
                 {
                     if let (Some(index), Some(previous)) = (existing_index, previous_app) {
                         state.apps[index] = previous;
@@ -9320,7 +9507,19 @@ impl Handler for CenteralService {
                     group_rollbacks.push(rollback);
                 }
 
-                let account_revisions = AccountRevisionMetadata::snapshot(&state);
+                let removes_resources = state
+                    .resources
+                    .iter()
+                    .any(|resource| resource.key.app_id == app_id);
+                let account_revision_mask = AccountStateSyncChangeMask {
+                    apps: true,
+                    resources: removes_resources,
+                    resource_owners: removes_resources,
+                    tunnels: state.tunnels.iter().any(|tunnel| tunnel.owner_app == app_id),
+                    ..Default::default()
+                };
+                let account_revisions =
+                    AccountRevisionRollback::snapshot(&state, account_revision_mask);
                 let removed_app = state.apps.remove(app_index);
                 let resource_indices = state
                     .resources
@@ -9384,9 +9583,10 @@ impl Handler for CenteralService {
                     }
                 }
 
-                if let Err(error) = prepare_account_state_revision_against(
+                if let Err(error) = prepare_account_state_revision_scoped(
                     &mut state,
                     &account_revisions,
+                    account_revision_mask,
                 )
                 .and_then(|_| self.persist(&state))
                 {
@@ -9473,11 +9673,18 @@ impl Handler for CenteralService {
                     return Response::Applied;
                 }
                 let previous_policy = state.connection_policy;
-                let revision_rollback = AccountRevisionMetadata::snapshot(&state);
+                let revision_mask = AccountStateSyncChangeMask {
+                    connection_policy: true,
+                    ..Default::default()
+                };
+                let revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
                 state.connection_policy = policy;
-                if let Err(error) =
-                    prepare_account_state_revision_against(&mut state, &revision_rollback)
-                        .and_then(|_| self.persist(&state))
+                if let Err(error) = prepare_account_state_revision_scoped(
+                    &mut state,
+                    &revision_rollback,
+                    revision_mask,
+                )
+                .and_then(|_| self.persist(&state))
                 {
                     state.connection_policy = previous_policy;
                     revision_rollback.restore(&mut state);
@@ -9550,6 +9757,7 @@ impl Handler for CenteralService {
                 let mut previous_decision = None;
                 let mut event_rollback = None;
                 let mut revision_rollback = None;
+                let mut revision_mask = AccountStateSyncChangeMask::default();
                 let mutually_accepted = if incoming {
                     if !person_capacity_available(&state.people, &public_key) {
                         return rejected("people_limit", "connected-account limit reached");
@@ -9569,7 +9777,13 @@ impl Handler for CenteralService {
                     ));
                     previous_person = snapshot_person(&state.people, &public_key);
                     previous_decision = state.pending_connection_decisions.get(&public_key).copied();
-                    revision_rollback = Some(AccountRevisionMetadata::snapshot(&state));
+                    revision_mask = AccountStateSyncChangeMask {
+                        people: true,
+                        connection_requests: true,
+                        pending_connection_decisions: true,
+                        ..Default::default()
+                    };
+                    revision_rollback = Some(AccountRevisionRollback::snapshot(&state, revision_mask));
                     state
                         .connection_requests
                         .retain(|request| request.public_key != public_key);
@@ -9595,7 +9809,11 @@ impl Handler for CenteralService {
                         );
                     }
                     appended_request_len = Some(state.connection_requests.len());
-                    revision_rollback = Some(AccountRevisionMetadata::snapshot(&state));
+                    revision_mask = AccountStateSyncChangeMask {
+                        connection_requests: true,
+                        ..Default::default()
+                    };
+                    revision_rollback = Some(AccountRevisionRollback::snapshot(&state, revision_mask));
                     state.connection_requests.push(ConnectionRequestRecord {
                         id: new_id(),
                         public_key: public_key.clone(),
@@ -9608,8 +9826,12 @@ impl Handler for CenteralService {
                 let state_changed = removed_requests.is_some() || appended_request_len.is_some();
                 if state_changed
                     && let Some(previous) = revision_rollback.as_ref()
-                    && let Err(error) = prepare_account_state_revision_against(&mut state, previous)
-                        .and_then(|_| self.persist(&state))
+                    && let Err(error) = prepare_account_state_revision_scoped(
+                        &mut state,
+                        previous,
+                        revision_mask,
+                    )
+                    .and_then(|_| self.persist(&state))
                 {
                     if let Some(removed_requests) = removed_requests {
                         restore_connection_requests(
@@ -9696,7 +9918,13 @@ impl Handler for CenteralService {
                     .pending_connection_decisions
                     .get(&request_public_key)
                     .copied();
-                let revision_rollback = AccountRevisionMetadata::snapshot(&state);
+                let revision_mask = AccountStateSyncChangeMask {
+                    people: accept,
+                    connection_requests: true,
+                    pending_connection_decisions: true,
+                    ..Default::default()
+                };
+                let revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
                 let request = state.connection_requests.remove(index);
                 let event_rollback = if accept {
                     let account = upsert_person(
@@ -9715,9 +9943,12 @@ impl Handler for CenteralService {
                 state
                     .pending_connection_decisions
                     .insert(request.public_key.clone(), accept);
-                if let Err(error) =
-                    prepare_account_state_revision_against(&mut state, &revision_rollback)
-                        .and_then(|_| self.persist(&state))
+                if let Err(error) = prepare_account_state_revision_scoped(
+                    &mut state,
+                    &revision_rollback,
+                    revision_mask,
+                )
+                .and_then(|_| self.persist(&state))
                 {
                     let restore_index = index.min(state.connection_requests.len());
                     state.connection_requests.insert(restore_index, request);
@@ -9781,16 +10012,19 @@ impl Handler for CenteralService {
                         "pending account-disconnect limit reached",
                     );
                 }
-                let mut rollback = snapshot_account_disconnect(&state, &public_key);
+                let mut rollback = snapshot_account_disconnect(&state, &public_key, true);
                 let closed = Self::remove_account_connection(
                     &mut state,
                     &public_key,
                     Some(&mut rollback.sessions),
                 );
                 state.pending_disconnects.insert(public_key.clone(), new_id());
-                if let Err(error) =
-                    prepare_account_state_revision_against(&mut state, &rollback.revisions)
-                        .and_then(|_| self.persist(&state))
+                if let Err(error) = prepare_account_state_revision_scoped(
+                    &mut state,
+                    &rollback.revisions,
+                    rollback.revision_mask,
+                )
+                .and_then(|_| self.persist(&state))
                 {
                     restore_account_disconnect(&mut state, &public_key, rollback);
                     return rejected("storage", &error);
@@ -10853,9 +11087,12 @@ impl Handler for CenteralService {
                     app_id,
                     Event::TunnelChanged(tunnel.clone()),
                 ));
-                if let Err(error) =
-                    prepare_account_state_revision_against(&mut state, &rollback.revisions)
-                        .and_then(|_| self.persist(&state))
+                if let Err(error) = prepare_account_state_revision_scoped(
+                    &mut state,
+                    &rollback.revisions,
+                    TunnelMutationRollback::revision_mask(),
+                )
+                .and_then(|_| self.persist(&state))
                 {
                     rollback.restore(&mut state);
                     return rejected("storage", &error);
@@ -10924,9 +11161,12 @@ impl Handler for CenteralService {
                     app_id,
                     Event::TunnelChanged(tunnel),
                 ));
-                if let Err(error) =
-                    prepare_account_state_revision_against(&mut state, &rollback.revisions)
-                        .and_then(|_| self.persist(&state))
+                if let Err(error) = prepare_account_state_revision_scoped(
+                    &mut state,
+                    &rollback.revisions,
+                    TunnelMutationRollback::revision_mask(),
+                )
+                .and_then(|_| self.persist(&state))
                 {
                     rollback.restore(&mut state);
                     return rejected("storage", &error);
@@ -10955,9 +11195,12 @@ impl Handler for CenteralService {
                     true,
                     Some(&mut rollback.sessions),
                 );
-                if let Err(error) =
-                    prepare_account_state_revision_against(&mut state, &rollback.revisions)
-                        .and_then(|_| self.persist(&state))
+                if let Err(error) = prepare_account_state_revision_scoped(
+                    &mut state,
+                    &rollback.revisions,
+                    TunnelMutationRollback::revision_mask(),
+                )
+                .and_then(|_| self.persist(&state))
                 {
                     rollback.restore(&mut state);
                     return rejected("storage", &error);
@@ -11638,10 +11881,17 @@ enum TunnelEntryRollback {
 struct TunnelMutationRollback {
     entry: TunnelEntryRollback,
     sessions: SessionMutationRollback,
-    revisions: AccountRevisionMetadata,
+    revisions: AccountRevisionRollback,
 }
 
 impl TunnelMutationRollback {
+    fn revision_mask() -> AccountStateSyncChangeMask {
+        AccountStateSyncChangeMask {
+            tunnels: true,
+            ..Default::default()
+        }
+    }
+
     fn upsert(state: &ServiceState, existing_index: Option<usize>) -> Self {
         let entry = match existing_index {
             Some(index) => TunnelEntryRollback::Replaced {
@@ -11655,7 +11905,7 @@ impl TunnelMutationRollback {
         Self {
             entry,
             sessions: SessionMutationRollback::default(),
-            revisions: AccountRevisionMetadata::snapshot(state),
+            revisions: AccountRevisionRollback::snapshot(state, Self::revision_mask()),
         }
     }
 
@@ -11666,7 +11916,7 @@ impl TunnelMutationRollback {
                 previous: state.tunnels[index].clone(),
             },
             sessions: SessionMutationRollback::default(),
-            revisions: AccountRevisionMetadata::snapshot(state),
+            revisions: AccountRevisionRollback::snapshot(state, Self::revision_mask()),
         }
     }
 
@@ -11699,13 +11949,22 @@ struct AccountDisconnectRollback {
     pending_connection_decision: Option<bool>,
     pending_disconnect: Option<String>,
     sessions: SessionMutationRollback,
-    revisions: AccountRevisionMetadata,
+    revisions: AccountRevisionRollback,
+    revision_mask: AccountStateSyncChangeMask,
 }
 
 fn snapshot_account_disconnect(
     state: &ServiceState,
     account_public_key: &str,
+    include_pending_disconnect: bool,
 ) -> AccountDisconnectRollback {
+    let revision_mask = AccountStateSyncChangeMask {
+        people: true,
+        connection_requests: true,
+        pending_connection_decisions: true,
+        pending_disconnects: include_pending_disconnect,
+        ..Default::default()
+    };
     AccountDisconnectRollback {
         people: state
             .people
@@ -11727,7 +11986,8 @@ fn snapshot_account_disconnect(
             .copied(),
         pending_disconnect: state.pending_disconnects.get(account_public_key).cloned(),
         sessions: SessionMutationRollback::default(),
-        revisions: AccountRevisionMetadata::snapshot(state),
+        revisions: AccountRevisionRollback::snapshot(state, revision_mask),
+        revision_mask,
     }
 }
 
@@ -13172,6 +13432,193 @@ fn refresh_account_state_revisions(state: &mut ServiceState) -> Result<(), Strin
     refresh!(pending_disconnects);
     refresh!(tunnels);
     Ok(())
+}
+
+fn refresh_account_state_revisions_scoped(
+    state: &mut ServiceState,
+    mask: AccountStateSyncChangeMask,
+) -> Result<(), String> {
+    macro_rules! refresh {
+        ($enabled:expr, $field:ident) => {
+            if $enabled {
+                let fingerprint = state_fingerprint(&state.$field);
+                if fingerprint != state.account_state_fingerprints.$field {
+                    let revision = next_state_revision(state)?;
+                    state.account_state_revisions.$field = revision;
+                    state.account_state_fingerprints.$field = fingerprint;
+                }
+            }
+        };
+    }
+
+    refresh!(mask.connection_policy, connection_policy);
+    refresh!(mask.apps, apps);
+    if mask.resource_revision_changed() {
+        let fingerprint = resource_state_fingerprint(state);
+        if fingerprint != state.account_state_fingerprints.resources {
+            let revision = next_state_revision(state)?;
+            state.account_state_revisions.resources = revision;
+            state.account_state_fingerprints.resources = fingerprint;
+        }
+    }
+    refresh!(mask.people, people);
+    refresh!(mask.connection_requests, connection_requests);
+    refresh!(mask.pending_connection_decisions, pending_connection_decisions);
+    refresh!(mask.pending_disconnects, pending_disconnects);
+    refresh!(mask.tunnels, tunnels);
+    Ok(())
+}
+
+fn refresh_account_entity_revisions_scoped(
+    state: &mut ServiceState,
+    mask: AccountStateSyncChangeMask,
+) -> Result<(), String> {
+    macro_rules! refresh_section {
+        ($enabled:expr, $current:expr, $fingerprints:ident, $revisions:ident, $tombstones:ident, $section:ident) => {
+            if $enabled {
+                let current = $current;
+                let mut fingerprints =
+                    std::mem::take(&mut state.account_entity_fingerprints.$fingerprints);
+                let mut revisions =
+                    std::mem::take(&mut state.account_entity_revisions.$revisions);
+                let mut tombstones =
+                    std::mem::take(&mut state.account_entity_revisions.$tombstones);
+                let section = state.account_state_revisions.$section.clone();
+                let result = refresh_entity_revision_set(
+                    state,
+                    current,
+                    &mut fingerprints,
+                    &mut revisions,
+                    &mut tombstones,
+                    &section,
+                );
+                state.account_entity_fingerprints.$fingerprints = fingerprints;
+                state.account_entity_revisions.$revisions = revisions;
+                state.account_entity_revisions.$tombstones = tombstones;
+                result?;
+            }
+        };
+    }
+
+    refresh_section!(
+        mask.apps,
+        state
+            .apps
+            .iter()
+            .map(|item| (item.id.clone(), state_fingerprint(item)))
+            .collect(),
+        apps,
+        apps,
+        app_tombstones,
+        apps
+    );
+    refresh_section!(
+        mask.resources,
+        state
+            .resources
+            .iter()
+            .map(|item| (resource_entity_id(&item.key), state_fingerprint(item)))
+            .collect(),
+        resources,
+        resources,
+        resource_tombstones,
+        resources
+    );
+    refresh_section!(
+        mask.people,
+        state
+            .people
+            .iter()
+            .map(|item| (item.public_key.clone(), state_fingerprint(item)))
+            .collect(),
+        people,
+        people,
+        people_tombstones,
+        people
+    );
+    refresh_section!(
+        mask.connection_requests,
+        state
+            .connection_requests
+            .iter()
+            .map(|item| (connection_request_entity_id(item), state_fingerprint(item)))
+            .collect(),
+        connection_requests,
+        connection_requests,
+        connection_request_tombstones,
+        connection_requests
+    );
+    refresh_section!(
+        mask.pending_connection_decisions,
+        state
+            .pending_connection_decisions
+            .iter()
+            .map(|(id, value)| (id.clone(), state_fingerprint(value)))
+            .collect(),
+        pending_connection_decisions,
+        pending_connection_decisions,
+        pending_connection_decision_tombstones,
+        pending_connection_decisions
+    );
+    refresh_section!(
+        mask.pending_disconnects,
+        state
+            .pending_disconnects
+            .iter()
+            .map(|(id, value)| (id.clone(), state_fingerprint(value)))
+            .collect(),
+        pending_disconnects,
+        pending_disconnects,
+        pending_disconnect_tombstones,
+        pending_disconnects
+    );
+    refresh_section!(
+        mask.tunnels,
+        state
+            .tunnels
+            .iter()
+            .map(|item| (tunnel_entity_id(item), state_fingerprint(item)))
+            .collect(),
+        tunnels,
+        tunnels,
+        tunnel_tombstones,
+        tunnels
+    );
+    Ok(())
+}
+
+fn prepare_account_state_revision_scoped(
+    state: &mut ServiceState,
+    previous: &AccountRevisionRollback,
+    mask: AccountStateSyncChangeMask,
+) -> Result<bool, String> {
+    if let Err(error) = refresh_account_state_revisions_scoped(state, mask)
+        .and_then(|_| refresh_account_entity_revisions_scoped(state, mask))
+    {
+        previous.restore_from(state);
+        return Err(error);
+    }
+    if !previous.changed(state) {
+        if let Err(error) = ensure_account_state_frame_encodable(state) {
+            previous.restore_from(state);
+            return Err(error);
+        }
+        return Ok(false);
+    }
+    match next_state_revision(state) {
+        Ok(revision) => {
+            state.account_state_revision = revision;
+            if let Err(error) = ensure_account_state_frame_encodable(state) {
+                previous.restore_from(state);
+                return Err(error);
+            }
+            Ok(true)
+        }
+        Err(error) => {
+            previous.restore_from(state);
+            Err(error)
+        }
+    }
 }
 
 fn prepare_account_state_revision_against(
@@ -19657,7 +20104,7 @@ mod tests {
             .resources
             .insert("resource".into(), "resource-fingerprint-before".into());
 
-        let rollback = AccountStateSyncRevisionRollback::snapshot(
+        let rollback = AccountRevisionRollback::snapshot(
             &state,
             AccountStateSyncChangeMask {
                 apps: true,

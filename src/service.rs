@@ -103,6 +103,7 @@ const MAX_PENDING_RESOURCE_MUTATIONS_PER_PEER: usize = 2;
 const MAX_CONCURRENT_PEER_SENDS: usize = 16;
 const MAX_PEER_FRAME_SERIALIZATION_BYTES: usize = 64 * 1024 * 1024;
 const RECONNECT_TOMBSTONE_BATCH: usize = 256;
+const RECONNECT_FILE_PATH_BATCH: usize = 256;
 const MAX_LEGACY_MUTATION_CLOCKS: usize = MAX_ACCOUNT_RESOURCES + MAX_PENDING_RESOURCE_DELETIONS;
 const RESOURCE_MUTATION_ASSEMBLY_TTL_MS: u64 = 60_000;
 const MAX_DEVICE_INVITE_LIFETIME_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -8165,49 +8166,72 @@ impl CenteralService {
                 }
                 ResourceKind::Hyperdrive | ResourceKind::BlobStore => {
                     let resource_storage_id = storage_id(&resource.key);
-                    if let Ok(paths) = self
+                    let backend_path = self.resource_path(&resource.key);
+                    if let Ok(path_count) = self
                         .backends
-                        .file_paths(self.resource_path(&resource.key), MAX_RESOURCE_FILE_PATHS)
+                        .validate_file_paths(backend_path.clone(), MAX_RESOURCE_FILE_PATHS)
                         .await
                     {
-                        for path in paths {
-                            let bytes = match self
+                        let mut cursor: Option<String> = None;
+                        let mut replayed = 0usize;
+                        while replayed < path_count {
+                            let page_limit = RECONNECT_FILE_PATH_BATCH.min(path_count - replayed);
+                            let paths = match self
                                 .backends
-                                .file(
-                                    self.resource_path(&resource.key),
-                                    FileOperation::Get(path.clone()),
-                                )
+                                .file_paths_page(backend_path.clone(), cursor.clone(), page_limit)
                                 .await
                             {
-                                Ok(FileResult::Value(Some(bytes))) => bytes,
-                                Ok(FileResult::Value(None)) => continue,
-                                Ok(FileResult::Applied) | Err(_) => continue,
+                                Ok(paths) => paths,
+                                Err(_) => break,
                             };
-                            let mutation_id = self
-                                .state
-                                .lock()
-                                .await
-                                .file_revisions
-                                .get(&resource_storage_id)
-                                .and_then(|revisions| revisions.get(&path))
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    stable_mutation_id_parts(
-                                        &resource.key,
-                                        0,
-                                        &[path.as_bytes(), &bytes],
+                            if paths.is_empty() {
+                                break;
+                            }
+                            let page_len = paths.len();
+                            cursor = paths.last().cloned();
+                            for path in paths {
+                                let bytes = match self
+                                    .backends
+                                    .file(
+                                        backend_path.clone(),
+                                        FileOperation::Get(path.clone()),
                                     )
-                                });
-                            let mutation = ResourceMutation::FilePut { path, bytes };
-                            let _ = self
-                                .send_resource_mutation_frame(
-                                    vec![peer],
-                                    &group_id,
-                                    &resource,
-                                    &mutation_id,
-                                    ResourceMutationRef::from(&mutation),
-                                )
-                                .await;
+                                    .await
+                                {
+                                    Ok(FileResult::Value(Some(bytes))) => bytes,
+                                    Ok(FileResult::Value(None)) => continue,
+                                    Ok(FileResult::Applied) | Err(_) => continue,
+                                };
+                                let mutation_id = self
+                                    .state
+                                    .lock()
+                                    .await
+                                    .file_revisions
+                                    .get(&resource_storage_id)
+                                    .and_then(|revisions| revisions.get(&path))
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        stable_mutation_id_parts(
+                                            &resource.key,
+                                            0,
+                                            &[path.as_bytes(), &bytes],
+                                        )
+                                    });
+                                let mutation = ResourceMutation::FilePut { path, bytes };
+                                let _ = self
+                                    .send_resource_mutation_frame(
+                                        vec![peer],
+                                        &group_id,
+                                        &resource,
+                                        &mutation_id,
+                                        ResourceMutationRef::from(&mutation),
+                                    )
+                                    .await;
+                            }
+                            replayed = replayed.saturating_add(page_len);
+                            if page_len < page_limit {
+                                break;
+                            }
                         }
                     }
 

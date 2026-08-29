@@ -463,6 +463,32 @@ impl Hyperdrive {
             .await
     }
 
+    /// Validate recursive path count/bytes without retaining the path set.
+    pub async fn validate_paths_recursive_limits(
+        &self,
+        folder: &str,
+        max_entries: usize,
+        max_path_bytes: usize,
+    ) -> Result<usize> {
+        let folder = path::normalize(folder, true)?;
+        self.validate_paths_under_limits(&folder, max_entries, max_path_bytes)
+            .await
+    }
+
+    /// Return one lexicographically ordered page of live recursive paths after
+    /// `after`, retaining at most `max_entries` and `max_path_bytes`.
+    pub async fn paths_recursive_page_limited_bytes(
+        &self,
+        folder: &str,
+        after: Option<&str>,
+        max_entries: usize,
+        max_path_bytes: usize,
+    ) -> Result<Vec<String>> {
+        let folder = path::normalize(folder, true)?;
+        self.paths_under_page(&folder, after, max_entries, max_path_bytes)
+            .await
+    }
+
     /// Recursively list at most `max_entries` live paths matching a full-key prefix
     /// without decoding file metadata values.
     pub async fn paths_prefix_limited(
@@ -852,6 +878,117 @@ impl Hyperdrive {
             key: name.to_string(),
             value: serde_json::from_slice(&value)?,
         }))
+    }
+
+    async fn validate_paths_under_limits(
+        &self,
+        folder: &str,
+        max_entries: usize,
+        max_path_bytes: usize,
+    ) -> Result<usize> {
+        let folder_prefix = format!("{folder}/");
+        let max_value = lexicographic_prefix_end(folder_prefix.as_bytes())
+            .map(LimitValue::Finite)
+            .unwrap_or(LimitValue::Infinite(InfiniteKeys::Positive));
+        let config = TraverseConfig {
+            min_value: LimitValue::Finite(folder_prefix.as_bytes().to_vec()),
+            min_inclusive: true,
+            max_value,
+            max_inclusive: false,
+            reversed: false,
+            limit: None,
+        };
+        let mut stream = self.files().traverse(&config).await?;
+        let mut count = 0usize;
+        let mut path_bytes = 0usize;
+        while let Some(item) = stream.next().await {
+            let item = item?;
+            if item.value.is_none() {
+                continue;
+            }
+            let key = std::str::from_utf8(&item.key)
+                .map_err(|error| Error::InvalidPath(error.to_string()))?;
+            if !key.starts_with(&folder_prefix) {
+                continue;
+            }
+            if count >= max_entries {
+                return Err(Error::ResourceLimit(format!(
+                    "file list exceeds {max_entries} entries"
+                )));
+            }
+            path_bytes = path_bytes.checked_add(key.len()).ok_or_else(|| {
+                Error::ResourceLimit("file list path bytes overflow usize".into())
+            })?;
+            if path_bytes > max_path_bytes {
+                return Err(Error::ResourceLimit(format!(
+                    "file list paths exceed {max_path_bytes} bytes"
+                )));
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    async fn paths_under_page(
+        &self,
+        folder: &str,
+        after: Option<&str>,
+        max_entries: usize,
+        max_path_bytes: usize,
+    ) -> Result<Vec<String>> {
+        if max_entries == 0 {
+            return Ok(Vec::new());
+        }
+        let folder_prefix = format!("{folder}/");
+        if let Some(after) = after
+            && !after.starts_with(&folder_prefix)
+        {
+            return Err(Error::InvalidPath(
+                "path cursor is outside the requested folder".into(),
+            ));
+        }
+        let start = after.unwrap_or(&folder_prefix);
+        let max_value = lexicographic_prefix_end(folder_prefix.as_bytes())
+            .map(LimitValue::Finite)
+            .unwrap_or(LimitValue::Infinite(InfiniteKeys::Positive));
+        let config = TraverseConfig {
+            min_value: LimitValue::Finite(start.as_bytes().to_vec()),
+            min_inclusive: after.is_none(),
+            max_value,
+            max_inclusive: false,
+            reversed: false,
+            limit: None,
+        };
+        let mut stream = self.files().traverse(&config).await?;
+        let mut paths = Vec::with_capacity(max_entries.min(256));
+        let mut path_bytes = 0usize;
+        while let Some(item) = stream.next().await {
+            let item = item?;
+            if item.value.is_none() {
+                continue;
+            }
+            let key = String::from_utf8(item.key).map_err(|e| Error::InvalidPath(e.to_string()))?;
+            if !key.starts_with(&folder_prefix) {
+                continue;
+            }
+            if paths.len() >= max_entries {
+                break;
+            }
+            let next_bytes = path_bytes.checked_add(key.len()).ok_or_else(|| {
+                Error::ResourceLimit("file list path bytes overflow usize".into())
+            })?;
+            if next_bytes > max_path_bytes {
+                if paths.is_empty() {
+                    return Err(Error::ResourceLimit(format!(
+                        "file list paths exceed {max_path_bytes} bytes"
+                    )));
+                }
+                break;
+            }
+            path_bytes = next_bytes;
+            paths.push(key);
+        }
+        Ok(paths)
     }
 
     async fn paths_under_matching(
@@ -1379,6 +1516,46 @@ mod tests {
             drive.paths_recursive_limited_bytes("/", 2, 10).await.unwrap(),
             ["/aaaa", "/bbbb"]
         );
+    }
+
+    #[tokio::test]
+    async fn recursive_path_pages_preserve_limits_and_cursor_order() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        for path in ["/a", "/b", "/c", "/d", "/e"] {
+            drive.put(path, path.as_bytes(), PutOptions::default()).await.unwrap();
+        }
+        assert_eq!(
+            drive.validate_paths_recursive_limits("/", 5, 10).await.unwrap(),
+            5
+        );
+        assert!(matches!(
+            drive.validate_paths_recursive_limits("/", 4, usize::MAX).await,
+            Err(Error::ResourceLimit(_))
+        ));
+        assert!(matches!(
+            drive.validate_paths_recursive_limits("/", 5, 9).await,
+            Err(Error::ResourceLimit(_))
+        ));
+
+        let first = drive
+            .paths_recursive_page_limited_bytes("/", None, 2, 4)
+            .await
+            .unwrap();
+        assert_eq!(first, ["/a", "/b"]);
+        let second = drive
+            .paths_recursive_page_limited_bytes("/", first.last().map(String::as_str), 2, 4)
+            .await
+            .unwrap();
+        assert_eq!(second, ["/c", "/d"]);
+        let third = drive
+            .paths_recursive_page_limited_bytes("/", second.last().map(String::as_str), 2, 4)
+            .await
+            .unwrap();
+        assert_eq!(third, ["/e"]);
+        assert!(drive
+            .paths_recursive_page_limited_bytes("/dir", Some("/other"), 2, 16)
+            .await
+            .is_err());
     }
 
     #[test]

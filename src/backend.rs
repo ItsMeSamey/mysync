@@ -63,6 +63,17 @@ enum Command {
         max_entries: usize,
         reply: oneshot::Sender<Result<FilePaths, String>>,
     },
+    ValidateFilePaths {
+        path: PathBuf,
+        max_entries: usize,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
+    FilePathsPage {
+        path: PathBuf,
+        after: Option<String>,
+        max_entries: usize,
+        reply: oneshot::Sender<Result<FilePaths, String>>,
+    },
     Close {
         path: PathBuf,
         reply: oneshot::Sender<Result<(), String>>,
@@ -250,6 +261,29 @@ impl BackendWorker {
                                 let result = list_file_paths(&mut backends, path, max_entries).await;
                                 let _ = reply.send(result);
                             }
+                            Command::ValidateFilePaths {
+                                path,
+                                max_entries,
+                                reply,
+                            } => {
+                                let result = validate_file_paths(&mut backends, path, max_entries).await;
+                                let _ = reply.send(result);
+                            }
+                            Command::FilePathsPage {
+                                path,
+                                after,
+                                max_entries,
+                                reply,
+                            } => {
+                                let result = list_file_paths_page(
+                                    &mut backends,
+                                    path,
+                                    after.as_deref(),
+                                    max_entries,
+                                )
+                                .await;
+                                let _ = reply.send(result);
+                            }
                             Command::Close { path, reply } => {
                                 backends.close(&path);
                                 let _ = reply.send(Ok(()));
@@ -335,6 +369,34 @@ impl BackendWorker {
     ) -> Result<FilePaths, String> {
         self.call(BACKEND_QUEUE_BYTES, |reply| Command::FilePaths {
             path,
+            max_entries,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn validate_file_paths(
+        &self,
+        path: PathBuf,
+        max_entries: usize,
+    ) -> Result<usize, String> {
+        self.call(1, |reply| Command::ValidateFilePaths {
+            path,
+            max_entries,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn file_paths_page(
+        &self,
+        path: PathBuf,
+        after: Option<String>,
+        max_entries: usize,
+    ) -> Result<FilePaths, String> {
+        self.call(BACKEND_FILE_PATH_BYTES, |reply| Command::FilePathsPage {
+            path,
+            after,
             max_entries,
             reply,
         })
@@ -471,6 +533,50 @@ async fn list_file_paths(
     match drive
         .paths_recursive_limited_bytes("/", max_entries, BACKEND_FILE_PATH_BYTES)
         .await {
+        Ok(paths) => Ok(paths),
+        Err(error) if error.to_string().contains("tree has no root") => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn validate_file_paths(
+    backends: &mut BackendPool,
+    path: PathBuf,
+    max_entries: usize,
+) -> Result<usize, String> {
+    let Backend::Drive(drive) = ensure_backend(backends, path, ResourceKind::Hyperdrive).await?
+    else {
+        return Err("resource is not a drive".into());
+    };
+    match drive
+        .validate_paths_recursive_limits("/", max_entries, BACKEND_FILE_PATH_BYTES)
+        .await
+    {
+        Ok(count) => Ok(count),
+        Err(error) if error.to_string().contains("tree has no root") => Ok(0),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn list_file_paths_page(
+    backends: &mut BackendPool,
+    path: PathBuf,
+    after: Option<&str>,
+    max_entries: usize,
+) -> Result<FilePaths, String> {
+    let Backend::Drive(drive) = ensure_backend(backends, path, ResourceKind::Hyperdrive).await?
+    else {
+        return Err("resource is not a drive".into());
+    };
+    match drive
+        .paths_recursive_page_limited_bytes(
+            "/",
+            after,
+            max_entries,
+            BACKEND_FILE_PATH_BYTES,
+        )
+        .await
+    {
         Ok(paths) => Ok(paths),
         Err(error) if error.to_string().contains("tree has no root") => Ok(Vec::new()),
         Err(error) => Err(error.to_string()),

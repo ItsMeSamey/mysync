@@ -13442,38 +13442,65 @@ fn enqueue_event_record_inner(
     mut evicted: Option<&mut Vec<EventRecord>>,
 ) -> bool {
     let record_bytes = event_record_bytes(&record);
-    // A single event that cannot ever fit must not evict the entire existing
-    // queue before being evicted itself. Drop only that event.
+    // A single event that cannot ever fit must not evict the existing queue.
     if record_bytes > MAX_EVENT_BYTES_PER_APP {
         tracing::warn!(app_id, record_bytes, "dropping event that exceeds the per-app queue byte budget");
         return false;
     }
+
+    let previous_bytes = state.event_bytes.get(app_id).copied().unwrap_or(0);
+    let previous_len = state.events.get(app_id).map_or(0, VecDeque::len);
+    let projected_app_bytes = previous_bytes.saturating_add(record_bytes);
+    let projected_total_bytes = state.event_total_bytes.saturating_add(record_bytes);
+    let required_eviction_bytes = projected_app_bytes
+        .saturating_sub(MAX_EVENT_BYTES_PER_APP)
+        .max(projected_total_bytes.saturating_sub(MAX_EVENT_BYTES_TOTAL));
+    let required_eviction_count = previous_len
+        .saturating_add(1)
+        .saturating_sub(MAX_EVENTS_PER_APP);
+
+    // Decide the complete eviction prefix before mutating anything. In particular,
+    // if the service-wide budget is dominated by other apps and even dropping this
+    // app's whole previous queue cannot make room, reject the new event atomically.
+    // The old loop would empty the queue and finally evict the just-added record too.
+    let mut eviction_count = 0usize;
+    let mut eviction_bytes = 0usize;
+    if required_eviction_count != 0 || required_eviction_bytes != 0 {
+        for existing in state.events.get(app_id).into_iter().flatten() {
+            if eviction_count >= required_eviction_count
+                && eviction_bytes >= required_eviction_bytes
+            {
+                break;
+            }
+            eviction_count += 1;
+            eviction_bytes = eviction_bytes.saturating_add(event_record_bytes(existing));
+        }
+        if eviction_count < required_eviction_count || eviction_bytes < required_eviction_bytes {
+            return false;
+        }
+    }
+
     let key = app_id.to_string();
     let events = state.events.entry(key.clone()).or_default();
-    let total_bytes = state.event_bytes.entry(key.clone()).or_default();
-    *total_bytes = total_bytes.saturating_add(record_bytes);
-    state.event_total_bytes = state.event_total_bytes.saturating_add(record_bytes);
     events.push_back(record);
-    while events.len() > MAX_EVENTS_PER_APP
-        || *total_bytes > MAX_EVENT_BYTES_PER_APP
-        || state.event_total_bytes > MAX_EVENT_BYTES_TOTAL
-    {
+    for _ in 0..eviction_count {
         let Some(removed) = events.pop_front() else {
             break;
         };
-        let removed_bytes = event_record_bytes(&removed);
-        *total_bytes = total_bytes.saturating_sub(removed_bytes);
-        state.event_total_bytes = state.event_total_bytes.saturating_sub(removed_bytes);
         if let Some(evicted) = evicted.as_deref_mut() {
-            // Rollback callers take ownership of the record that just left the
-            // queue. The old path cloned the eviction prefix before popping it,
-            // temporarily duplicating potentially tens of MiB of event payloads.
+            // Rollback callers take ownership of records that genuinely left the
+            // previous queue, avoiding a second payload copy.
             evicted.push(removed);
         }
     }
-    if *total_bytes == 0 {
+
+    let current_bytes = projected_app_bytes.saturating_sub(eviction_bytes);
+    if current_bytes == 0 {
         state.event_bytes.remove(&key);
+    } else {
+        state.event_bytes.insert(key, current_bytes);
     }
+    state.event_total_bytes = projected_total_bytes.saturating_sub(eviction_bytes);
     true
 }
 
@@ -18291,7 +18318,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_event_budget_drops_from_the_producing_queue() {
+    fn aggregate_event_budget_rejects_new_queue_atomically() {
         let mut state = ServiceState {
             event_total_bytes: MAX_EVENT_BYTES_TOTAL,
             ..ServiceState::default()
@@ -18304,7 +18331,45 @@ mod tests {
 
         assert_eq!(state.event_total_bytes, MAX_EVENT_BYTES_TOTAL);
         assert_eq!(state.event_bytes.get("events.app"), None);
-        assert!(state.events.get("events.app").is_some_and(VecDeque::is_empty));
+        assert!(!state.events.contains_key("events.app"));
+    }
+
+    #[test]
+    fn aggregate_event_rejection_preserves_existing_queue_and_rollback_state() {
+        let mut state = ServiceState::default();
+        push_event(
+            &mut state,
+            "producer.app",
+            Event::NotificationDelivered { tag: Some("old".into()) },
+        );
+        let previous_events = state.events.get("producer.app").cloned().unwrap();
+        let previous_bytes = state.event_bytes.get("producer.app").copied().unwrap();
+        let previous_sequence = state.next_event_sequence;
+
+        // Model the rest of the service consuming the aggregate budget. The
+        // producer's own old queue is too small to create enough room for a new
+        // record, so enqueue must leave it untouched rather than draining it.
+        state.event_total_bytes = MAX_EVENT_BYTES_TOTAL;
+        let rollback = push_event_with_rollback(
+            &mut state,
+            "producer.app",
+            Event::Message {
+                from: hex::encode([1u8; 32]),
+                target: Target::device(hex::encode([2u8; 32])),
+                protocol: "events.test".into(),
+                payload: vec![0; 4 * 1024],
+            },
+        );
+        assert!(!rollback.added);
+        assert!(rollback.evicted.is_empty());
+        assert_eq!(state.events.get("producer.app").unwrap(), &previous_events);
+        assert_eq!(state.event_bytes.get("producer.app"), Some(&previous_bytes));
+        assert_eq!(state.event_total_bytes, MAX_EVENT_BYTES_TOTAL);
+
+        restore_app_event_push(&mut state, rollback);
+        assert_eq!(state.events.get("producer.app").unwrap(), &previous_events);
+        assert_eq!(state.event_bytes.get("producer.app"), Some(&previous_bytes));
+        assert_eq!(state.next_event_sequence, previous_sequence);
     }
 
     #[test]

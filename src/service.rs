@@ -6651,30 +6651,14 @@ impl CenteralService {
                 .resources
                 .iter()
                 .any(|item| item.key == resource.key);
-            if !resource_present || missing_owner.is_some() {
-                let mut projected = account_state_projection(&state);
-                let revision_mask = AccountStateSyncChangeMask {
-                    resources: !resource_present,
-                    resource_owners: missing_owner.is_some(),
-                    ..Default::default()
-                };
-                if !resource_present {
-                    projected.resources.push(resource.clone());
-                }
-                if let Some((entity_id, owner)) = &missing_owner {
-                    projected
-                        .resource_owners
-                        .entry(entity_id.clone())
-                        .or_insert_with(|| owner.clone());
-                }
-                if prepare_account_state_revision_scoped_in_place(
-                    &mut projected,
-                    revision_mask,
-                )
-                .is_err()
-                {
-                    return;
-                }
+            if preflight_resource_account_state(
+                &mut state,
+                (!resource_present).then_some(&resource),
+                missing_owner.as_ref(),
+            )
+            .is_err()
+            {
+                return;
             }
             if let ResourceMutation::FilePut { path, .. }
             | ResourceMutation::FileDelete { path } = &mutation
@@ -13788,27 +13772,45 @@ fn resource_state_fingerprint(state: &ServiceState) -> String {
     state_fingerprint(&(&state.resources, &state.resource_owners))
 }
 
-fn account_state_projection(state: &ServiceState) -> ServiceState {
-    ServiceState {
-        local_public_key: state.local_public_key.clone(),
-        connection_policy: state.connection_policy,
-        apps: state.apps.clone(),
-        resources: state.resources.clone(),
-        resource_owners: state.resource_owners.clone(),
-        people: state.people.clone(),
-        connection_requests: state.connection_requests.clone(),
-        pending_connection_decisions: state.pending_connection_decisions.clone(),
-        pending_disconnects: state.pending_disconnects.clone(),
-        current_device_id: state.current_device_id.clone(),
-        account_state_revision: state.account_state_revision.clone(),
-        account_state_revisions: state.account_state_revisions.clone(),
-        account_entity_revisions: state.account_entity_revisions.clone(),
-        account_state_fingerprints: state.account_state_fingerprints.clone(),
-        account_entity_fingerprints: state.account_entity_fingerprints.clone(),
-        tunnels: state.tunnels.clone(),
-        next_mutation_sequence: state.next_mutation_sequence,
-        ..ServiceState::default()
+fn preflight_resource_account_state(
+    state: &mut ServiceState,
+    resource: Option<&ResourceRecord>,
+    missing_owner: Option<&(String, String)>,
+) -> Result<(), String> {
+    let revision_mask = AccountStateSyncChangeMask {
+        resources: resource.is_some(),
+        resource_owners: missing_owner.is_some(),
+        ..Default::default()
+    };
+    if !revision_mask.any() {
+        return Ok(());
     }
+
+    // Preflight against the actual account state so unrelated account sections
+    // remain borrowed rather than cloned into a projection. Only resource
+    // revision metadata is copied for rollback, and the temporary data changes
+    // are removed before returning.
+    let revision_rollback = AccountRevisionRollback::snapshot(state, revision_mask);
+    if let Some(resource) = resource {
+        debug_assert!(state.resources.iter().all(|item| item.key != resource.key));
+        state.resources.push(resource.clone());
+    }
+    if let Some((entity_id, owner)) = missing_owner {
+        debug_assert!(!state.resource_owners.contains_key(entity_id));
+        state.resource_owners.insert(entity_id.clone(), owner.clone());
+    }
+
+    let result = prepare_account_state_revision_scoped_in_place(state, revision_mask).map(|_| ());
+
+    if let Some((entity_id, _)) = missing_owner {
+        state.resource_owners.remove(entity_id);
+    }
+    if let Some(resource) = resource {
+        let removed = state.resources.pop();
+        debug_assert!(removed.as_ref().is_some_and(|item| item.key == resource.key));
+    }
+    revision_rollback.restore(state);
+    result
 }
 
 struct Sha256Writer(Sha256);
@@ -16217,7 +16219,7 @@ mod tests {
     }
 
     #[test]
-    fn account_state_projection_preserves_replication_frame() {
+    fn resource_account_preflight_restores_exact_state() {
         let mut state = ServiceState {
             local_public_key: "11".repeat(32),
             current_device_id: "22".repeat(32),
@@ -16229,19 +16231,14 @@ mod tests {
             display_name: "App".into(),
             protocols: vec!["test".into()],
         });
-        state.resources.push(ResourceRecord {
-            key: ResourceKey {
-                app_id: "app".into(),
-                resource_id: "resource".into(),
-            },
-            display_name: "Resource".into(),
-            kind: ResourceKind::KeyValue,
-            public_key: "44".repeat(32),
-            metadata: BTreeMap::new(),
-        });
         state
-            .resource_owners
-            .insert(resource_entity_id(&state.resources[0].key), "33".repeat(32));
+            .account_entity_revisions
+            .apps
+            .insert("app".into(), test_account_revision(15, 1));
+        state
+            .account_entity_fingerprints
+            .apps
+            .insert("app".into(), "aa".repeat(32));
         state.groups.push(GroupRecord {
             id: "unrelated-group".into(),
             name: "Unrelated".into(),
@@ -16251,17 +16248,27 @@ mod tests {
         });
         state.legacy_mutation_clocks.insert_id("unrelated-mutation").unwrap();
         state.event_bytes.insert("app".into(), 4096);
-
-        let projected = account_state_projection(&state);
-        assert_eq!(
-            CenteralService::encode_account_state_frame(&projected).unwrap(),
-            CenteralService::encode_account_state_frame(&state).unwrap()
+        let resource = ResourceRecord {
+            key: ResourceKey {
+                app_id: "app".into(),
+                resource_id: "resource".into(),
+            },
+            display_name: "Resource".into(),
+            kind: ResourceKind::KeyValue,
+            public_key: "44".repeat(32),
+            metadata: BTreeMap::new(),
+        };
+        let owner = (
+            resource_entity_id(&resource.key),
+            state.local_public_key.clone(),
         );
-        assert!(projected.groups.is_empty());
-        assert!(projected.legacy_mutation_clocks.is_empty());
-        assert!(projected.event_bytes.is_empty());
-        assert_eq!(projected.next_mutation_sequence, 17);
-        assert_eq!(projected.current_device_id, state.current_device_id);
+        let before = serde_json::to_value(&state).unwrap();
+        let before_event_bytes = state.event_bytes.clone();
+
+        preflight_resource_account_state(&mut state, Some(&resource), Some(&owner)).unwrap();
+
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
+        assert_eq!(state.event_bytes, before_event_bytes);
     }
 
     #[test]

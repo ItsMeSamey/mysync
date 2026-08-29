@@ -12579,26 +12579,8 @@ fn push_event_with_rollback(
             previous_bytes,
         };
     };
-    let record_bytes = event_record_bytes(&record);
-    let mut projected_len = state.events.get(app_id).map_or(1, |events| events.len() + 1);
-    let mut projected_bytes = previous_bytes.unwrap_or(0).saturating_add(record_bytes);
     let mut evicted = Vec::new();
-    if let Some(events) = state.events.get(app_id) {
-        for existing in events {
-            if projected_len <= MAX_EVENTS_PER_APP
-                && projected_bytes <= MAX_EVENT_BYTES_PER_APP
-            {
-                break;
-            }
-            projected_len = projected_len.saturating_sub(1);
-            projected_bytes = projected_bytes.saturating_sub(event_record_bytes(existing));
-            evicted.push(existing.clone());
-        }
-    }
-    let added = enqueue_event_record(state, app_id, record);
-    if !added {
-        evicted.clear();
-    }
+    let added = enqueue_event_record_inner(state, app_id, record, Some(&mut evicted));
     AppEventPushRollback {
         app_id: app_id.to_string(),
         next_event_sequence,
@@ -12655,23 +12637,8 @@ fn broadcast_event_with_rollback(
         let Some(record) = next_event_record(state, event.clone()) else {
             continue;
         };
-        let record_bytes = event_record_bytes(&record);
-        let mut projected_len = state.events.get(&app_id).map_or(1, |events| events.len() + 1);
-        let mut projected_bytes = previous_bytes.unwrap_or(0).saturating_add(record_bytes);
         let mut evicted = Vec::new();
-        if let Some(events) = state.events.get(&app_id) {
-            for existing in events {
-                if projected_len <= MAX_EVENTS_PER_APP
-                    && projected_bytes <= MAX_EVENT_BYTES_PER_APP
-                {
-                    break;
-                }
-                projected_len = projected_len.saturating_sub(1);
-                projected_bytes = projected_bytes.saturating_sub(event_record_bytes(existing));
-                evicted.push(existing.clone());
-            }
-        }
-        if !enqueue_event_record(state, &app_id, record) {
+        if !enqueue_event_record_inner(state, &app_id, record, Some(&mut evicted)) {
             continue;
         }
         queues.push(BroadcastQueueRollback {
@@ -12842,7 +12809,12 @@ fn next_event_record(state: &mut ServiceState, event: Event) -> Option<EventReco
     })
 }
 
-fn enqueue_event_record(state: &mut ServiceState, app_id: &str, record: EventRecord) -> bool {
+fn enqueue_event_record_inner(
+    state: &mut ServiceState,
+    app_id: &str,
+    record: EventRecord,
+    mut evicted: Option<&mut Vec<EventRecord>>,
+) -> bool {
     let record_bytes = event_record_bytes(&record);
     // A single event that cannot ever fit must not evict the entire existing
     // queue before being evicted itself. Drop only that event.
@@ -12860,11 +12832,21 @@ fn enqueue_event_record(state: &mut ServiceState, app_id: &str, record: EventRec
             break;
         };
         *total_bytes = total_bytes.saturating_sub(event_record_bytes(&removed));
+        if let Some(evicted) = evicted.as_deref_mut() {
+            // Rollback callers take ownership of the record that just left the
+            // queue. The old path cloned the eviction prefix before popping it,
+            // temporarily duplicating potentially tens of MiB of event payloads.
+            evicted.push(removed);
+        }
     }
     if *total_bytes == 0 {
         state.event_bytes.remove(&key);
     }
     true
+}
+
+fn enqueue_event_record(state: &mut ServiceState, app_id: &str, record: EventRecord) -> bool {
+    enqueue_event_record_inner(state, app_id, record, None)
 }
 
 fn push_event(state: &mut ServiceState, app_id: &str, event: Event) {

@@ -2251,6 +2251,28 @@ fn mutation_id_fingerprint(mutation_id: &str) -> [u8; 32] {
     fingerprint
 }
 
+fn retain_legacy_log_candidate(
+    candidates: &mut BTreeMap<String, u64>,
+    max_entries: usize,
+    mutation_id: Cow<'_, str>,
+    physical_index: u64,
+) {
+    if max_entries == 0 || candidates.contains_key(mutation_id.as_ref()) {
+        return;
+    }
+    let should_keep = candidates.len() < max_entries
+        || candidates
+            .last_key_value()
+            .is_some_and(|(largest, _)| mutation_id.as_ref() < largest.as_str());
+    if !should_keep {
+        return;
+    }
+    candidates.insert(mutation_id.into_owned(), physical_index);
+    if candidates.len() > max_entries {
+        candidates.pop_last();
+    }
+}
+
 #[derive(Clone)]
 pub struct CenteralService {
     base_path: PathBuf,
@@ -9204,6 +9226,55 @@ impl CenteralService {
         Ok(operation.value)
     }
 
+    async fn legacy_log_candidates(
+        &self,
+        resource: &ResourceRecord,
+        physical_length: u64,
+        after: Option<&str>,
+        max_entries: usize,
+    ) -> Result<BTreeMap<String, u64>, String> {
+        let mut candidates = BTreeMap::<String, u64>::new();
+        if max_entries == 0 || physical_length == 0 {
+            return Ok(candidates);
+        }
+        let path = self.resource_path(&resource.key);
+        let mut physical_start = 0_u64;
+        while physical_start < physical_length {
+            let remaining = physical_length - physical_start;
+            let request_limit = u32::try_from(remaining.min(10_000)).unwrap_or(10_000);
+            let blocks = self
+                .backends
+                .blocks(path.clone(), physical_start, request_limit)
+                .await?;
+            if blocks.is_empty() {
+                return Err(format!(
+                    "core history ended at {physical_start} below indexed length {physical_length}"
+                ));
+            }
+            let count = blocks.len() as u64;
+            for (offset, block) in blocks.into_iter().enumerate() {
+                let physical_index = physical_start
+                    .checked_add(offset as u64)
+                    .ok_or_else(|| "core history index overflow".to_string())?;
+                let (mutation_id, _) =
+                    decode_core_entry_ref(&resource.key, physical_index, &block);
+                if after.is_some_and(|lower| mutation_id.as_ref() <= lower) {
+                    continue;
+                }
+                retain_legacy_log_candidate(
+                    &mut candidates,
+                    max_entries,
+                    mutation_id,
+                    physical_index,
+                );
+            }
+            physical_start = physical_start
+                .checked_add(count)
+                .ok_or_else(|| "core history index overflow".to_string())?;
+        }
+        Ok(candidates)
+    }
+
     async fn read_log_range(
         &self,
         resource: &ResourceRecord,
@@ -9212,13 +9283,14 @@ impl CenteralService {
     ) -> Result<Vec<Vec<u8>>, String> {
         self.ensure_core_mutation_index(resource).await?;
         let storage = storage_id(&resource.key);
-        let ordered_physical_length = {
+        let (physical_length, physical_ids_sorted) = {
             let indexes = self.core_mutation_indexes.lock().await;
-            indexes.get(&storage).and_then(|index| {
-                (index.complete && index.physical_ids_sorted).then_some(index.physical_length)
-            })
+            let index = indexes
+                .get(&storage)
+                .ok_or_else(|| "core mutation index disappeared".to_string())?;
+            (index.physical_length, index.physical_ids_sorted)
         };
-        if let Some(physical_length) = ordered_physical_length {
+        if physical_ids_sorted {
             if start >= physical_length || limit == 0 {
                 return Ok(Vec::new());
             }
@@ -9237,36 +9309,55 @@ impl CenteralService {
             return Self::decode_log_read_blocks(resource, start, blocks);
         }
 
-        let mut physical_start = 0_u64;
-        let mut logical = BTreeMap::<String, u64>::new();
-        loop {
-            let blocks = self
-                .backends
-                .blocks(self.resource_path(&resource.key), physical_start, 10_000)
-                .await?;
-            if blocks.is_empty() {
-                break;
-            }
-            let count = blocks.len() as u64;
-            for (offset, block) in blocks.into_iter().enumerate() {
-                let (mutation_id, _) =
-                    decode_core_entry_ref(&resource.key, physical_start + offset as u64, &block);
-                logical
-                    .entry(mutation_id.into_owned())
-                    .or_insert(physical_start + offset as u64);
-            }
-            physical_start = physical_start
-                .checked_add(count)
-                .ok_or_else(|| "core history index overflow".to_string())?;
+        let take = usize::try_from(limit.min(10_000)).unwrap_or(10_000);
+        if take == 0 || physical_length == 0 {
+            return Ok(Vec::new());
         }
 
-        let skip = usize::try_from(start).unwrap_or(usize::MAX);
-        let take = usize::try_from(limit.min(10_000)).unwrap_or(10_000);
-        let selected = logical
-            .into_values()
-            .skip(skip)
-            .take(take)
-            .collect::<Vec<_>>();
+        // Legacy/out-of-order histories must preserve logical mutation-id ordering and
+        // first-occurrence de-duplication. Keep at most one bounded logical window instead
+        // of materializing an index for the entire history. Large offsets may require
+        // additional passes, which is deliberately confined to legacy histories.
+        const LEGACY_LOG_WINDOW: usize = 10_000;
+        let mut remaining_skip = start;
+        let mut after = None::<String>;
+        let selected = loop {
+            let desired = if remaining_skip >= LEGACY_LOG_WINDOW as u64 {
+                LEGACY_LOG_WINDOW
+            } else {
+                usize::try_from(remaining_skip)
+                    .unwrap_or(LEGACY_LOG_WINDOW)
+                    .saturating_add(take)
+            };
+            let candidates = self
+                .legacy_log_candidates(
+                    resource,
+                    physical_length,
+                    after.as_deref(),
+                    desired,
+                )
+                .await?;
+            if candidates.is_empty() {
+                return Ok(Vec::new());
+            }
+            let candidate_count = candidates.len() as u64;
+            if remaining_skip >= candidate_count {
+                remaining_skip -= candidate_count;
+                let exhausted = candidates.len() < desired;
+                after = candidates.last_key_value().map(|(id, _)| id.clone());
+                if exhausted {
+                    return Ok(Vec::new());
+                }
+                continue;
+            }
+            let skip = usize::try_from(remaining_skip).unwrap_or(usize::MAX);
+            break candidates
+                .into_values()
+                .skip(skip)
+                .take(take)
+                .collect::<Vec<_>>();
+        };
+
         let mut result = Vec::with_capacity(selected.len());
         let mut bytes = 0usize;
         for index in selected {
@@ -20557,6 +20648,34 @@ mod tests {
         assert!(service.core_mutation_seen(&resource, &repeated).await.unwrap());
         let indexes = service.core_mutation_indexes.lock().await;
         assert!(!indexes[&storage_id(&resource.key)].physical_ids_sorted);
+    }
+
+    #[test]
+    fn legacy_log_candidate_window_is_bounded_and_keeps_first_occurrence() {
+        let mut candidates = BTreeMap::new();
+        for (index, mutation_id) in [
+            "09", "03", "01", "07", "03", "02", "00", "05",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            retain_legacy_log_candidate(
+                &mut candidates,
+                4,
+                Cow::Borrowed(mutation_id),
+                index as u64,
+            );
+            assert!(candidates.len() <= 4);
+        }
+        assert_eq!(
+            candidates.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("00".to_string(), 6),
+                ("01".to_string(), 2),
+                ("02".to_string(), 5),
+                ("03".to_string(), 1),
+            ]
+        );
     }
 
     #[tokio::test]

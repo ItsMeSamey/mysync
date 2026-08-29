@@ -4069,61 +4069,54 @@ impl CenteralService {
         let tunnel = state
             .tunnels
             .iter()
-            .find(|tunnel| tunnel.owner_app == owner_app && tunnel.id == tunnel_id)
-            .cloned();
-        let tunnel_snapshot = tunnel;
-
-        let mut closed = Vec::new();
-        let session_ids = state
+            .find(|tunnel| tunnel.owner_app == owner_app && tunnel.id == tunnel_id);
+        // Decide which sessions need closing before mutating state. This keeps the
+        // tunnel borrowed instead of cloning a potentially large ACL, and stores
+        // only compact vector indices rather than cloning every matching session ID.
+        let session_indices = state
             .sessions
             .iter()
-            .filter(|session| {
-                session.owner_app == owner_app
+            .enumerate()
+            .filter_map(|(index, session)| {
+                (session.owner_app == owner_app
                     && session.metadata.get("tunnel_id").is_some_and(|id| id == tunnel_id)
                     && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
                     && state
                         .session_routes
                         .get(&session.id)
                         .is_some_and(|routes| routes.iter().any(|route| !route.initiated_by_local))
+                    && (force_close
+                        || tunnel.is_none()
+                        || state.session_routes.get(&session.id).is_none_or(|routes| {
+                            routes
+                                .iter()
+                                .filter(|route| !route.initiated_by_local)
+                                .all(|route| {
+                                    tunnel.is_none_or(|tunnel| {
+                                        !Self::tunnel_route_allowed(state, tunnel, route)
+                                    })
+                                })
+                        })))
+                    .then_some(index)
             })
-            .map(|session| session.id.clone())
             .collect::<Vec<_>>();
 
-        for session_id in session_ids {
-            let should_close = if force_close || tunnel_snapshot.is_none() {
-                true
-            } else {
-                let Some(tunnel) = tunnel_snapshot.as_ref() else {
-                    continue;
-                };
-                state
-                    .session_routes
-                    .get(&session_id)
-                    .is_none_or(|routes| {
-                        routes
-                            .iter()
-                            .filter(|route| !route.initiated_by_local)
-                            .all(|route| !Self::tunnel_route_allowed(state, tunnel, route))
-                    })
-            };
-            if !should_close {
-                continue;
-            }
+        let mut closed = Vec::with_capacity(session_indices.len());
+        for index in session_indices {
             if let Some(rollback) = rollback.as_deref_mut() {
-                rollback.snapshot(state, &session_id);
+                rollback.snapshot_index(state, index);
             }
-            if let Some(session) = state.sessions.iter_mut().find(|session| session.id == session_id) {
-                session.status = SessionStatus::Closed;
-                let changed = session.clone();
-                if let Some(rollback) = rollback.as_deref_mut() {
-                    rollback.events.push(push_event_with_rollback(
-                        state,
-                        owner_app,
-                        Event::SessionChanged(changed),
-                    ));
-                } else {
-                    push_event(state, owner_app, Event::SessionChanged(changed));
-                }
+            let session_id = state.sessions[index].id.clone();
+            state.sessions[index].status = SessionStatus::Closed;
+            let changed = state.sessions[index].clone();
+            if let Some(rollback) = rollback.as_deref_mut() {
+                rollback.events.push(push_event_with_rollback(
+                    state,
+                    owner_app,
+                    Event::SessionChanged(changed),
+                ));
+            } else {
+                push_event(state, owner_app, Event::SessionChanged(changed));
             }
             if let Some(routes) = state.session_routes.get_mut(&session_id) {
                 for route in routes.iter_mut().filter(|route| !route.initiated_by_local) {
@@ -4169,14 +4162,18 @@ impl CenteralService {
         let target = Target::Group {
             group_id: group_id.to_string(),
         };
-        let tunnels = state
+        let tunnel_indices = state
             .tunnels
             .iter()
-            .filter(|tunnel| tunnel.allowed.contains(&target))
-            .map(|tunnel| (tunnel.owner_app.clone(), tunnel.id.clone()))
+            .enumerate()
+            .filter_map(|(index, tunnel)| tunnel.allowed.contains(&target).then_some(index))
             .collect::<Vec<_>>();
         let mut closed = Vec::new();
-        for (owner_app, tunnel_id) in tunnels {
+        for index in tunnel_indices {
+            // Clone one identity at a time. Retaining every matching tunnel's
+            // strings used to multiply temporary memory for group-wide ACL edits.
+            let owner_app = state.tunnels[index].owner_app.clone();
+            let tunnel_id = state.tunnels[index].id.clone();
             closed.extend(Self::close_invalid_tunnel_sessions(
                 state,
                 &owner_app,
@@ -4218,31 +4215,58 @@ impl CenteralService {
         app_id: &str,
         mut rollback: Option<&mut SessionMutationRollback>,
     ) -> Vec<(String, String)> {
-        let session_ids = state
+        let session_indices = state
             .sessions
             .iter()
-            .filter(|session| {
-                session.owner_app == app_id
+            .enumerate()
+            .filter_map(|(index, session)| {
+                (session.owner_app == app_id
                     && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
+                )
+                .then_some(index)
             })
-            .map(|session| session.id.clone())
             .collect::<Vec<_>>();
-        let mut closed = Vec::new();
-        for session_id in session_ids {
+        let mut closed = Vec::with_capacity(session_indices.len());
+        for index in session_indices {
             if let Some(rollback) = rollback.as_deref_mut() {
-                rollback.snapshot(state, &session_id);
+                rollback.snapshot_index(state, index);
             }
+            let session_id = state.sessions[index].id.clone();
             if let Some(routes) = state.session_routes.get_mut(&session_id) {
                 for route in routes {
                     route.status = SessionStatus::Closed;
                 }
             }
-            if let Some(index) = state.sessions.iter().position(|session| session.id == session_id) {
-                state.sessions[index].status = SessionStatus::Closed;
-                closed.push((session_id, state.sessions[index].owner_app.clone()));
-            }
+            state.sessions[index].status = SessionStatus::Closed;
+            closed.push((session_id, state.sessions[index].owner_app.clone()));
         }
         closed
+    }
+
+    fn matching_route_targets<F>(state: &ServiceState, predicate: F) -> Vec<SessionRouteTarget>
+    where
+        F: Fn(&SessionRoute) -> bool,
+    {
+        // Build one borrowed session-id index instead of performing a linear
+        // session lookup for every matching route. Orphan route entries retain
+        // their old behavior and are the only case that clones an ID here.
+        let session_indices = state
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| (session.id.as_str(), index))
+            .collect::<HashMap<_, _>>();
+        state
+            .session_routes
+            .iter()
+            .filter(|(_, routes)| routes.iter().any(&predicate))
+            .map(|(session_id, _)| {
+                session_indices.get(session_id.as_str()).copied().map_or_else(
+                    || SessionRouteTarget::Orphan(session_id.clone()),
+                    SessionRouteTarget::Session,
+                )
+            })
+            .collect()
     }
 
     fn close_account_routes(
@@ -4250,27 +4274,26 @@ impl CenteralService {
         account_public_key: &str,
         mut rollback: Option<&mut SessionMutationRollback>,
     ) -> Vec<(String, String, bool)> {
-        let session_ids = state
-            .session_routes
-            .iter()
-            .filter_map(|(session_id, routes)| {
-                routes
-                    .iter()
-                    .any(|route| {
-                        route.account_public_key == account_public_key
-                            && matches!(
-                                route.status,
-                                SessionStatus::Requested | SessionStatus::Open
-                            )
-                    })
-                    .then(|| session_id.clone())
-            })
-            .collect::<Vec<_>>();
-        let mut closed = Vec::new();
-        for session_id in session_ids {
-            if let Some(rollback) = rollback.as_deref_mut() {
-                rollback.snapshot(state, &session_id);
-            }
+        let targets = Self::matching_route_targets(state, |route| {
+            route.account_public_key == account_public_key
+                && matches!(route.status, SessionStatus::Requested | SessionStatus::Open)
+        });
+        let mut closed = Vec::with_capacity(targets.len());
+        for target in targets {
+            let (session_id, index) = match target {
+                SessionRouteTarget::Session(index) => {
+                    if let Some(rollback) = rollback.as_deref_mut() {
+                        rollback.snapshot_index(state, index);
+                    }
+                    (state.sessions[index].id.clone(), Some(index))
+                }
+                SessionRouteTarget::Orphan(session_id) => {
+                    if let Some(rollback) = rollback.as_deref_mut() {
+                        rollback.snapshot(state, &session_id);
+                    }
+                    (session_id, None)
+                }
+            };
             let mut route_changed = false;
             let mut all_terminal = false;
             if let Some(routes) = state.session_routes.get_mut(&session_id) {
@@ -4288,7 +4311,7 @@ impl CenteralService {
             if !route_changed {
                 continue;
             }
-            let Some(index) = state.sessions.iter().position(|session| session.id == session_id) else {
+            let Some(index) = index else {
                 continue;
             };
             let owner_app = state.sessions[index].owner_app.clone();
@@ -4330,27 +4353,26 @@ impl CenteralService {
         device_id: &str,
         mut rollback: Option<&mut SessionMutationRollback>,
     ) -> Vec<(String, String)> {
-        let session_ids = state
-            .session_routes
-            .iter()
-            .filter_map(|(session_id, routes)| {
-                routes
-                    .iter()
-                    .any(|route| {
-                        route.device_id.as_deref() == Some(device_id)
-                            && matches!(
-                                route.status,
-                                SessionStatus::Requested | SessionStatus::Open
-                            )
-                    })
-                    .then(|| session_id.clone())
-            })
-            .collect::<Vec<_>>();
-        let mut closed_sessions = Vec::new();
-        for session_id in session_ids {
-            if let Some(rollback) = rollback.as_deref_mut() {
-                rollback.snapshot(state, &session_id);
-            }
+        let targets = Self::matching_route_targets(state, |route| {
+            route.device_id.as_deref() == Some(device_id)
+                && matches!(route.status, SessionStatus::Requested | SessionStatus::Open)
+        });
+        let mut closed_sessions = Vec::with_capacity(targets.len());
+        for target in targets {
+            let (session_id, index) = match target {
+                SessionRouteTarget::Session(index) => {
+                    if let Some(rollback) = rollback.as_deref_mut() {
+                        rollback.snapshot_index(state, index);
+                    }
+                    (state.sessions[index].id.clone(), Some(index))
+                }
+                SessionRouteTarget::Orphan(session_id) => {
+                    if let Some(rollback) = rollback.as_deref_mut() {
+                        rollback.snapshot(state, &session_id);
+                    }
+                    (session_id, None)
+                }
+            };
             let mut changed = false;
             let mut all_terminal = false;
             if let Some(routes) = state.session_routes.get_mut(&session_id) {
@@ -4368,7 +4390,7 @@ impl CenteralService {
             if !changed || !all_terminal {
                 continue;
             }
-            let Some(index) = state.sessions.iter().position(|session| session.id == session_id) else {
+            let Some(index) = index else {
                 continue;
             };
             if state.sessions[index].status != SessionStatus::Closed {
@@ -4399,29 +4421,31 @@ impl CenteralService {
         let target = Target::Group {
             group_id: group_id.to_string(),
         };
-        let session_ids = state
+        let session_indices = state
             .sessions
             .iter()
-            .filter(|session| {
-                session.target == target
+            .enumerate()
+            .filter_map(|(index, session)| {
+                (session.target == target
                     && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
+                    && state.session_routes.get(&session.id).is_some_and(|routes| {
+                        routes.iter().any(|route| {
+                            route.account_public_key == account_public_key
+                                && matches!(
+                                    route.status,
+                                    SessionStatus::Requested | SessionStatus::Open
+                                )
+                        })
+                    }))
+                .then_some(index)
             })
-            .map(|session| session.id.clone())
             .collect::<Vec<_>>();
-        let mut closed = Vec::new();
-        for session_id in session_ids {
-            let route_will_change = state.session_routes.get(&session_id).is_some_and(|routes| {
-                routes.iter().any(|route| {
-                    route.account_public_key == account_public_key
-                        && matches!(route.status, SessionStatus::Requested | SessionStatus::Open)
-                })
-            });
-            if !route_will_change {
-                continue;
-            }
+        let mut closed = Vec::with_capacity(session_indices.len());
+        for index in session_indices {
             if let Some(rollback) = rollback.as_deref_mut() {
-                rollback.snapshot(state, &session_id);
+                rollback.snapshot_index(state, index);
             }
+            let session_id = state.sessions[index].id.clone();
             let mut route_changed = false;
             let mut all_terminal = false;
             if let Some(routes) = state.session_routes.get_mut(&session_id) {
@@ -4439,9 +4463,6 @@ impl CenteralService {
             if !route_changed {
                 continue;
             }
-            let Some(index) = state.sessions.iter().position(|session| session.id == session_id) else {
-                continue;
-            };
             let owner_app = state.sessions[index].owner_app.clone();
             if all_terminal && state.sessions[index].status != SessionStatus::Closed {
                 state.sessions[index].status = SessionStatus::Closed;
@@ -12367,6 +12388,11 @@ struct RouteOnlyRollback {
     routes: Option<Vec<SessionRoute>>,
 }
 
+enum SessionRouteTarget {
+    Session(usize),
+    Orphan(String),
+}
+
 #[derive(Default)]
 struct SessionMutationRollback {
     snapshotted: HashSet<String>,
@@ -17800,6 +17826,56 @@ mod tests {
         assert_eq!(state.events.get("app").cloned(), original_events);
         assert_eq!(state.event_bytes.get("app").copied(), original_event_bytes);
         assert_eq!(state.next_event_sequence, original_sequence);
+    }
+
+    #[test]
+    fn account_route_closure_keeps_orphan_route_rollback_semantics() {
+        let account = "55".repeat(32);
+        let mut state = ServiceState::default();
+        state.sessions.push(SessionRecord {
+            id: "live-route".into(),
+            owner_app: "app".into(),
+            target: Target::Account {
+                public_key: account.clone(),
+            },
+            protocol: "test".into(),
+            transport: SessionTransport::ReliableStream,
+            status: SessionStatus::Open,
+            metadata: BTreeMap::new(),
+            created_at: 1,
+        });
+        state.session_routes.insert(
+            "live-route".into(),
+            vec![SessionRoute {
+                account_public_key: account.clone(),
+                device_id: None,
+                initiated_by_local: true,
+                status: SessionStatus::Open,
+            }],
+        );
+        state.session_routes.insert(
+            "orphan-route".into(),
+            vec![SessionRoute {
+                account_public_key: account,
+                device_id: None,
+                initiated_by_local: true,
+                status: SessionStatus::Open,
+            }],
+        );
+        let before = serde_json::to_value(&state).unwrap();
+        let before_event_bytes = state.event_bytes.clone();
+
+        let mut rollback = SessionMutationRollback::default();
+        let closed = CenteralService::close_account_routes(&mut state, &"55".repeat(32), Some(&mut rollback));
+
+        assert_eq!(closed.len(), 1);
+        assert_eq!(state.sessions[0].status, SessionStatus::Closed);
+        assert_eq!(state.session_routes["live-route"][0].status, SessionStatus::Closed);
+        assert_eq!(state.session_routes["orphan-route"][0].status, SessionStatus::Closed);
+
+        rollback.restore(&mut state);
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
+        assert_eq!(state.event_bytes, before_event_bytes);
     }
 
     #[test]

@@ -7123,6 +7123,14 @@ impl CenteralService {
         peers: Vec<[u8; 32]>,
         bytes: Arc<[u8]>,
     ) -> Result<(), String> {
+        self.send_transport_bytes_to(&peers, bytes).await
+    }
+
+    async fn send_transport_bytes_to(
+        &self,
+        peers: &[[u8; 32]],
+        bytes: Arc<[u8]>,
+    ) -> Result<(), String> {
         if peers.is_empty() {
             return Err("no peer target provided".into());
         }
@@ -7130,7 +7138,8 @@ impl CenteralService {
             return Err("network is unavailable".into());
         };
         let mut resolved = peers
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|peer| network.is_connected(peer))
             .collect::<Vec<_>>();
         resolved.sort_unstable();
@@ -7323,7 +7332,7 @@ impl CenteralService {
                 centeral_core::protocol::MAX_FRAME_SIZE,
             )
             .map_err(|_| "resource mutation chunk exceeds the peer-frame limit".to_string())?;
-            self.send_transport_bytes(peers.clone(), Arc::<[u8]>::from(bytes))
+            self.send_transport_bytes_to(&peers, Arc::<[u8]>::from(bytes))
                 .await?;
         }
         Ok(())
@@ -9639,7 +9648,7 @@ impl CenteralService {
                 Ok(bytes) => Arc::<[u8]>::from(bytes),
                 Err(error) => return rejected("network", &error),
             };
-            if let Err(error) = self.send_transport_bytes(peers.clone(), bytes).await {
+            if let Err(error) = self.send_transport_bytes_to(&peers, bytes).await {
                 return rejected("network", &error);
             }
         }
@@ -15070,6 +15079,7 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
     {
         return false;
     }
+    drop(group_ids);
 
     let mut session_ids = HashSet::with_capacity(state.sessions.len());
     if state.sessions.iter().any(|session| {
@@ -15087,6 +15097,7 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
     }) {
         return false;
     }
+    drop(session_ids);
 
     let mut deletion_keys = HashSet::with_capacity(state.pending_resource_deletions.len());
     if state.pending_resource_deletions.iter().any(|key| {
@@ -15096,6 +15107,7 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
     }) {
         return false;
     }
+    drop(deletion_keys);
 
     if !state.device_pairing_requests.iter().all(valid_device_pairing_request)
         || !state.pending_pairing_commits.iter().all(|(device_id, code_hash)| {
@@ -15205,6 +15217,7 @@ fn valid_group_record_shape(group: &GroupRecord) -> bool {
     }) {
         return false;
     }
+    drop(members);
     let mut resources = HashSet::with_capacity(group.resources.len());
     !group.resources.iter().any(|key| {
         !validate_app_id(&key.app_id)

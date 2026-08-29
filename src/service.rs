@@ -646,45 +646,96 @@ impl AccountRevisionMetadata {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct AccountStateSyncChangeMask {
+    connection_policy: bool,
+    apps: bool,
+    resources: bool,
+    resource_owners: bool,
+    people: bool,
+    connection_requests: bool,
+    pending_connection_decisions: bool,
+    pending_disconnects: bool,
+    tunnels: bool,
+}
+
+impl AccountStateSyncChangeMask {
+    fn any(self) -> bool {
+        self.connection_policy
+            || self.apps
+            || self.resources
+            || self.resource_owners
+            || self.people
+            || self.connection_requests
+            || self.pending_connection_decisions
+            || self.pending_disconnects
+            || self.tunnels
+    }
+}
+
 struct AccountStateSyncRollback {
-    connection_policy: ConnectionPolicy,
-    apps: Vec<AppRecord>,
-    resources: Vec<ResourceRecord>,
-    resource_owners: BTreeMap<String, String>,
-    people: Vec<AccountRecord>,
-    connection_requests: Vec<ConnectionRequestRecord>,
-    pending_connection_decisions: BTreeMap<String, bool>,
-    pending_disconnects: BTreeMap<String, String>,
-    tunnels: Vec<TunnelRecord>,
+    connection_policy: Option<ConnectionPolicy>,
+    apps: Option<Vec<AppRecord>>,
+    resources: Option<Vec<ResourceRecord>>,
+    resource_owners: Option<BTreeMap<String, String>>,
+    people: Option<Vec<AccountRecord>>,
+    connection_requests: Option<Vec<ConnectionRequestRecord>>,
+    pending_connection_decisions: Option<BTreeMap<String, bool>>,
+    pending_disconnects: Option<BTreeMap<String, String>>,
+    tunnels: Option<Vec<TunnelRecord>>,
     revisions: AccountRevisionMetadata,
 }
 
 impl AccountStateSyncRollback {
-    fn snapshot(state: &ServiceState) -> Self {
+    fn snapshot(state: &ServiceState, mask: AccountStateSyncChangeMask) -> Self {
         Self {
-            connection_policy: state.connection_policy,
-            apps: state.apps.clone(),
-            resources: state.resources.clone(),
-            resource_owners: state.resource_owners.clone(),
-            people: state.people.clone(),
-            connection_requests: state.connection_requests.clone(),
-            pending_connection_decisions: state.pending_connection_decisions.clone(),
-            pending_disconnects: state.pending_disconnects.clone(),
-            tunnels: state.tunnels.clone(),
+            connection_policy: mask.connection_policy.then_some(state.connection_policy),
+            apps: mask.apps.then(|| state.apps.clone()),
+            resources: mask.resources.then(|| state.resources.clone()),
+            resource_owners: mask.resource_owners.then(|| state.resource_owners.clone()),
+            people: mask.people.then(|| state.people.clone()),
+            connection_requests: mask
+                .connection_requests
+                .then(|| state.connection_requests.clone()),
+            pending_connection_decisions: mask
+                .pending_connection_decisions
+                .then(|| state.pending_connection_decisions.clone()),
+            pending_disconnects: mask
+                .pending_disconnects
+                .then(|| state.pending_disconnects.clone()),
+            tunnels: mask.tunnels.then(|| state.tunnels.clone()),
             revisions: AccountRevisionMetadata::snapshot(state),
         }
     }
 
     fn restore(self, state: &mut ServiceState) {
-        state.connection_policy = self.connection_policy;
-        state.apps = self.apps;
-        state.resources = self.resources;
-        state.resource_owners = self.resource_owners;
-        state.people = self.people;
-        state.connection_requests = self.connection_requests;
-        state.pending_connection_decisions = self.pending_connection_decisions;
-        state.pending_disconnects = self.pending_disconnects;
-        state.tunnels = self.tunnels;
+        if let Some(connection_policy) = self.connection_policy {
+            state.connection_policy = connection_policy;
+        }
+        if let Some(apps) = self.apps {
+            state.apps = apps;
+        }
+        if let Some(resources) = self.resources {
+            state.resources = resources;
+        }
+        if let Some(resource_owners) = self.resource_owners {
+            state.resource_owners = resource_owners;
+        }
+        if let Some(people) = self.people {
+            state.people = people;
+        }
+        if let Some(connection_requests) = self.connection_requests {
+            state.connection_requests = connection_requests;
+        }
+        if let Some(pending_connection_decisions) = self.pending_connection_decisions {
+            state.pending_connection_decisions = pending_connection_decisions;
+        }
+        if let Some(pending_disconnects) = self.pending_disconnects {
+            state.pending_disconnects = pending_disconnects;
+        }
+        if let Some(tunnels) = self.tunnels {
+            state.tunnels = tunnels;
+        }
         self.revisions.restore(state);
     }
 }
@@ -3163,6 +3214,7 @@ impl CenteralService {
             tracing::error!(%error, "failed to persist disconnect acknowledgement; rolled back in-memory mutation");
             return;
         }
+        drop(revision_rollback);
         drop(state);
         self.broadcast_current_account_state().await;
         self.disconnect_account_transports(&account).await;
@@ -4131,6 +4183,10 @@ impl CenteralService {
                 tracing::error!(%error, "failed to persist mutual connection acceptance; rolled back in-memory mutation");
                 return;
             }
+            drop(revision_rollback);
+            drop(event_rollback);
+            drop(previous_requests);
+            drop(previous_person);
             drop(state);
             self.broadcast_current_account_state().await;
             self.send_pending_connection_decision(peer, &public_key).await;
@@ -4174,6 +4230,8 @@ impl CenteralService {
             tracing::error!(%error, "failed to persist incoming connection request; rolled back in-memory mutation");
             return;
         }
+        drop(revision_rollback);
+        drop(event_rollback);
         drop(state);
         self.broadcast_current_account_state().await;
     }
@@ -4239,6 +4297,10 @@ impl CenteralService {
             tracing::error!(%error, "failed to persist connection decision; rolled back in-memory mutation");
             return false;
         }
+        drop(revision_rollback);
+        drop(event_rollback);
+        drop(previous_requests);
+        drop(previous_person);
         drop(state);
         self.broadcast_current_account_state().await;
         if accepted {
@@ -4270,6 +4332,7 @@ impl CenteralService {
             tracing::error!(%error, "failed to persist connection-decision acknowledgement; rolled back in-memory mutation");
             return;
         }
+        drop(revision_rollback);
         drop(state);
         self.broadcast_current_account_state().await;
         if accepted {
@@ -4329,6 +4392,7 @@ impl CenteralService {
             tracing::error!(%error, "failed to persist remote account disconnect; rolled back in-memory mutation");
             return false;
         }
+        drop(rollback);
         drop(state);
         self.notify_account_route_closures(&public_key, closed).await;
         self.broadcast_current_account_state().await;
@@ -4506,6 +4570,7 @@ impl CenteralService {
             closed_tunnel_sessions.sort();
             closed_tunnel_sessions.dedup();
             drop(rollback);
+            drop(event_rollback);
             drop(state);
             self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
             if tunnel_acl_changed {
@@ -4951,25 +5016,37 @@ impl CenteralService {
             return;
         }
 
-        if !account_state_sync_may_change(
+        let change_mask = account_state_sync_change_mask(
             &state,
             &effective,
             &entities,
+            &apps,
+            &resources,
             &resource_owners,
-            legacy_revision,
-        ) {
+            &people,
+            &connection_requests,
+            &pending_connection_decisions,
+            &pending_disconnects,
+            &tunnels,
+        );
+        if !change_mask.any()
+            && (legacy_revision.is_empty()
+                || !revision_is_newer(legacy_revision, &state.account_state_revision))
+        {
             return;
         }
-        // Only account-replication state is copied here. File histories, pairing
-        // state, event queues, and unrelated session state can dwarf the 16 MiB
-        // account frame and must not be cloned for every linked-device update.
-        let account_rollback = AccountStateSyncRollback::snapshot(&state);
+        // Only account sections whose incoming revision can win are copied for
+        // rollback. File histories, event queues, and unrelated account sections
+        // must not be duplicated for a sparse linked-device update.
+        let account_rollback = AccountStateSyncRollback::snapshot(&state, change_mask);
         let mut changed = false;
 
-        if revision_is_newer(
-            &effective.connection_policy,
-            &state.account_state_revisions.connection_policy,
-        ) {
+        if !effective.connection_policy.is_empty()
+            && revision_is_newer(
+                &effective.connection_policy,
+                &state.account_state_revisions.connection_policy,
+            )
+        {
             state.connection_policy = connection_policy;
             state.account_state_revisions.connection_policy = effective.connection_policy.clone();
             state.account_state_fingerprints.connection_policy =
@@ -5095,6 +5172,8 @@ impl CenteralService {
             .collect::<HashSet<_>>();
         let removed_apps = account_rollback
             .apps
+            .as_deref()
+            .unwrap_or(&[])
             .iter()
             .filter(|previous| !current_app_ids.contains(previous.id.as_str()))
             .map(|app| app.id.clone())
@@ -5106,6 +5185,8 @@ impl CenteralService {
             .collect::<HashSet<_>>();
         let removed_resources = account_rollback
             .resources
+            .as_deref()
+            .unwrap_or(&[])
             .iter()
             .filter(|previous| !current_resource_keys.contains(&previous.key))
             .map(|resource| resource.key.clone())
@@ -5128,6 +5209,8 @@ impl CenteralService {
             .collect::<HashSet<_>>();
         let removed_people = account_rollback
             .people
+            .as_deref()
+            .unwrap_or(&[])
             .iter()
             .filter(|previous| !current_people.contains(previous.public_key.as_str()))
             .map(|person| person.public_key.clone())
@@ -5139,7 +5222,7 @@ impl CenteralService {
             .map(|tunnel| ((tunnel.owner_app.as_str(), tunnel.id.as_str()), tunnel))
             .collect::<HashMap<_, _>>();
         let mut tunnel_revalidations = Vec::new();
-        for previous_tunnel in &account_rollback.tunnels {
+        for previous_tunnel in account_rollback.tunnels.as_deref().unwrap_or(&[]) {
             let current = current_tunnels
                 .get(&(previous_tunnel.owner_app.as_str(), previous_tunnel.id.as_str()))
                 .copied();
@@ -5215,10 +5298,12 @@ impl CenteralService {
 
         macro_rules! advance_section_revision {
             ($field:ident) => {
-                if revision_is_newer(
-                    &effective.$field,
-                    &state.account_state_revisions.$field,
-                ) {
+                if !effective.$field.is_empty()
+                    && revision_is_newer(
+                        &effective.$field,
+                        &state.account_state_revisions.$field,
+                    )
+                {
                     state.account_state_revisions.$field = effective.$field.clone();
                     changed = true;
                 }
@@ -5280,6 +5365,10 @@ impl CenteralService {
             );
             return;
         }
+        // Rollback payloads can contain large account revision maps. Release them
+        // before any network teardown or storage cleanup await.
+        drop(side_effect_rollback);
+        drop(account_rollback);
         drop(state);
 
         for app_id in removed_apps {
@@ -5498,6 +5587,7 @@ impl CenteralService {
         closed_tunnel_sessions.sort();
         closed_tunnel_sessions.dedup();
         drop(rollback);
+        drop(event_rollback);
         drop(state);
         self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
         if tunnel_acl_changed {
@@ -6176,6 +6266,8 @@ impl CenteralService {
                     %mutation_id,
                     "registry persistence failed after durable replicated file mutation; keeping intent for recovery"
                 );
+                drop(event_rollback);
+                drop(account_revision_rollback);
                 drop(state);
                 if account_changed && account_revision_ready {
                     self.broadcast_current_account_state().await;
@@ -6225,6 +6317,8 @@ impl CenteralService {
             );
             return;
         }
+        drop(account_revision_rollback);
+        drop(event_rollback);
         drop(state);
         if let Some(handle) = file_intent_handle.as_ref()
             && let Err(error) = clear_file_mutation_intent(handle)
@@ -7419,6 +7513,8 @@ impl CenteralService {
             }
             return rejected("storage", &error);
         }
+        drop(revision_rollback);
+        drop(event_rollback);
         drop(state);
         self.broadcast_current_account_state().await;
         Response::Resource(resource)
@@ -8913,6 +9009,8 @@ impl Handler for CenteralService {
                     previous_revisions.restore(&mut state);
                     return rejected("storage", &error);
                 }
+                drop(previous_revisions);
+                drop(previous_app);
                 drop(state);
                 self.broadcast_current_account_state().await;
                 Response::App(app)
@@ -8938,7 +9036,7 @@ impl Handler for CenteralService {
                     );
                 }
 
-                let mut group_rollbacks = Vec::new();
+                let mut group_rollbacks: Vec<GroupResourceRemovalRollback> = Vec::new();
                 let mut changed_group_ids = Vec::new();
                 for group_index in 0..state.groups.len() {
                     let positions = state.groups[group_index]
@@ -9067,7 +9165,6 @@ impl Handler for CenteralService {
                 drop(group_rollbacks);
                 drop(tunnel_rollbacks);
                 drop(events);
-                drop(event_bytes);
                 drop(side_effects);
                 drop(account_revisions);
                 drop(state);
@@ -9140,6 +9237,7 @@ impl Handler for CenteralService {
                     revision_rollback.restore(&mut state);
                     return rejected("storage", &error);
                 }
+                drop(revision_rollback);
                 drop(state);
                 self.broadcast_current_account_state().await;
                 Response::Applied
@@ -9292,6 +9390,10 @@ impl Handler for CenteralService {
                     }
                     return rejected("storage", &error);
                 }
+                drop(revision_rollback);
+                drop(event_rollback);
+                drop(removed_requests);
+                drop(previous_person);
                 drop(state);
                 if state_changed {
                     self.broadcast_current_account_state().await;
@@ -9391,6 +9493,9 @@ impl Handler for CenteralService {
                     Ok(peer) => peer,
                     Err(error) => return rejected("storage", &format!("invalid persisted request key: {error}")),
                 };
+                drop(revision_rollback);
+                drop(event_rollback);
+                drop(previous_person);
                 drop(state);
                 self.broadcast_current_account_state().await;
                 self.send_pending_connection_decision_to_account(&request.public_key)
@@ -9444,6 +9549,7 @@ impl Handler for CenteralService {
                     restore_account_disconnect(&mut state, &public_key, rollback);
                     return rejected("storage", &error);
                 }
+                drop(rollback);
                 drop(state);
                 self.notify_account_route_closures(&public_key, closed).await;
                 self.broadcast_current_account_state().await;
@@ -9845,6 +9951,7 @@ impl Handler for CenteralService {
                     return rejected("storage", &error);
                 }
                 drop(rollback);
+                drop(event_rollback);
                 drop(state);
                 self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
                 self.broadcast_group_delete(&removed).await;
@@ -10365,6 +10472,9 @@ impl Handler for CenteralService {
                     );
                     return rejected("storage", &error);
                 }
+                drop(previous_routes);
+                drop(capacity_rollback);
+                drop(event_rollback);
                 drop(state);
                 if let Err(error) = self
                     .send_transport_frame(
@@ -10475,6 +10585,7 @@ impl Handler for CenteralService {
                     rollback.restore(&mut state);
                     return rejected("storage", &error);
                 }
+                drop(rollback);
                 drop(state);
                 self.teardown_closed_tunnel_sessions(closed).await;
                 self.broadcast_current_account_state().await;
@@ -10545,6 +10656,7 @@ impl Handler for CenteralService {
                     rollback.restore(&mut state);
                     return rejected("storage", &error);
                 }
+                drop(rollback);
                 drop(state);
                 self.teardown_closed_tunnel_sessions(closed).await;
                 self.broadcast_current_account_state().await;
@@ -10575,6 +10687,7 @@ impl Handler for CenteralService {
                     rollback.restore(&mut state);
                     return rejected("storage", &error);
                 }
+                drop(rollback);
                 drop(state);
                 self.teardown_closed_tunnel_sessions(closed).await;
                 self.broadcast_current_account_state().await;
@@ -10634,6 +10747,9 @@ impl Handler for CenteralService {
                     );
                     return rejected("storage", &error);
                 }
+                drop(previous_routes);
+                drop(capacity_rollback);
+                drop(event_rollback);
                 drop(state);
                 if let Err(error) = self
                     .send_transport_frame(
@@ -12135,86 +12251,167 @@ fn decode_core_entry_owned(
     (stable_mutation_id(key, index, &stored), stored)
 }
 
-fn revision_map_has_newer(
-    incoming: &BTreeMap<String, String>,
-    local: &BTreeMap<String, String>,
-) -> bool {
-    incoming.iter().any(|(id, revision)| {
-        revision_is_newer(revision, local.get(id).map(String::as_str).unwrap_or(""))
-    })
-}
-
-fn account_state_sync_may_change(
-    state: &ServiceState,
-    effective: &AccountStateRevisions,
-    entities: &AccountEntityRevisions,
-    resource_owners: &BTreeMap<String, String>,
-    legacy_revision: &str,
-) -> bool {
-    let local = &state.account_state_revisions;
-    let section_newer = [
-        (&effective.connection_policy, &local.connection_policy),
-        (&effective.apps, &local.apps),
-        (&effective.resources, &local.resources),
-        (&effective.people, &local.people),
-        (&effective.connection_requests, &local.connection_requests),
-        (&effective.pending_connection_decisions, &local.pending_connection_decisions),
-        (&effective.pending_disconnects, &local.pending_disconnects),
-        (&effective.tunnels, &local.tunnels),
-    ]
-    .into_iter()
-    .any(|(incoming, current)| revision_is_newer(incoming, current));
-    if section_newer
-        || (!legacy_revision.is_empty()
-            && revision_is_newer(legacy_revision, &state.account_state_revision))
+fn account_entity_section_may_change<I>(
+    section_revision: &str,
+    current_section_revision: &str,
+    incoming_revisions: &BTreeMap<String, String>,
+    incoming_tombstones: &BTreeMap<String, String>,
+    local_revisions: &BTreeMap<String, String>,
+    local_tombstones: &BTreeMap<String, String>,
+    incoming_ids: I,
+) -> bool
+where
+    I: IntoIterator<Item = String>,
+{
+    if (!section_revision.is_empty()
+        && revision_is_newer(section_revision, current_section_revision))
+        || incoming_revisions.iter().any(|(id, revision)| {
+            revision_is_newer(
+                revision,
+                local_revisions.get(id).map(String::as_str).unwrap_or(""),
+            ) && revision_is_newer(
+                revision,
+                local_tombstones.get(id).map(String::as_str).unwrap_or(""),
+            )
+        })
+        || incoming_tombstones.iter().any(|(id, revision)| {
+            revision_is_newer(
+                revision,
+                local_revisions.get(id).map(String::as_str).unwrap_or(""),
+            ) && revision_is_newer(
+                revision,
+                local_tombstones.get(id).map(String::as_str).unwrap_or(""),
+            )
+        })
     {
         return true;
     }
+    if section_revision.is_empty() {
+        return false;
+    }
+    incoming_ids.into_iter().any(|id| {
+        !incoming_revisions.contains_key(&id)
+            && revision_is_newer(
+                section_revision,
+                local_revisions.get(&id).map(String::as_str).unwrap_or(""),
+            )
+            && revision_is_newer(
+                section_revision,
+                local_tombstones.get(&id).map(String::as_str).unwrap_or(""),
+            )
+    })
+}
+
+fn account_state_sync_change_mask(
+    state: &ServiceState,
+    effective: &AccountStateRevisions,
+    entities: &AccountEntityRevisions,
+    apps: &[AppRecord],
+    resources: &[ResourceRecord],
+    resource_owners: &BTreeMap<String, String>,
+    people: &[AccountRecord],
+    connection_requests: &[ConnectionRequestRecord],
+    pending_connection_decisions: &BTreeMap<String, bool>,
+    pending_disconnects: &BTreeMap<String, String>,
+    tunnels: &[TunnelRecord],
+) -> AccountStateSyncChangeMask {
+    let local_sections = &state.account_state_revisions;
+    let local_entities = &state.account_entity_revisions;
+    let apps = account_entity_section_may_change(
+        &effective.apps,
+        &local_sections.apps,
+        &entities.apps,
+        &entities.app_tombstones,
+        &local_entities.apps,
+        &local_entities.app_tombstones,
+        apps.iter().map(|item| item.id.clone()),
+    );
+    let resources = account_entity_section_may_change(
+        &effective.resources,
+        &local_sections.resources,
+        &entities.resources,
+        &entities.resource_tombstones,
+        &local_entities.resources,
+        &local_entities.resource_tombstones,
+        resources.iter().map(|item| resource_entity_id(&item.key)),
+    );
+    let people = account_entity_section_may_change(
+        &effective.people,
+        &local_sections.people,
+        &entities.people,
+        &entities.people_tombstones,
+        &local_entities.people,
+        &local_entities.people_tombstones,
+        people.iter().map(|item| item.public_key.clone()),
+    );
+    let connection_requests = account_entity_section_may_change(
+        &effective.connection_requests,
+        &local_sections.connection_requests,
+        &entities.connection_requests,
+        &entities.connection_request_tombstones,
+        &local_entities.connection_requests,
+        &local_entities.connection_request_tombstones,
+        connection_requests.iter().map(connection_request_entity_id),
+    );
+    let pending_connection_decisions = account_entity_section_may_change(
+        &effective.pending_connection_decisions,
+        &local_sections.pending_connection_decisions,
+        &entities.pending_connection_decisions,
+        &entities.pending_connection_decision_tombstones,
+        &local_entities.pending_connection_decisions,
+        &local_entities.pending_connection_decision_tombstones,
+        pending_connection_decisions.keys().cloned(),
+    );
+    let pending_disconnects = account_entity_section_may_change(
+        &effective.pending_disconnects,
+        &local_sections.pending_disconnects,
+        &entities.pending_disconnects,
+        &entities.pending_disconnect_tombstones,
+        &local_entities.pending_disconnects,
+        &local_entities.pending_disconnect_tombstones,
+        pending_disconnects.keys().cloned(),
+    );
+    let tunnels = account_entity_section_may_change(
+        &effective.tunnels,
+        &local_sections.tunnels,
+        &entities.tunnels,
+        &entities.tunnel_tombstones,
+        &local_entities.tunnels,
+        &local_entities.tunnel_tombstones,
+        tunnels.iter().map(tunnel_entity_id),
+    );
+
     let live_resource_ids = state
         .resources
         .iter()
         .map(|resource| resource_entity_id(&resource.key))
         .collect::<BTreeSet<_>>();
-    if state
-        .resource_owners
-        .keys()
-        .any(|entity_id| !live_resource_ids.contains(entity_id))
+    let resource_owners_may_change = resources
+        || state
+            .resource_owners
+            .keys()
+            .any(|entity_id| !live_resource_ids.contains(entity_id))
         || resource_owners.iter().any(|(entity_id, owner)| {
             live_resource_ids.contains(entity_id)
                 && validate_public_key(owner).is_ok()
                 && !state.resource_owners.contains_key(entity_id)
-        })
-    {
-        return true;
-    }
+        });
 
-    let local = &state.account_entity_revisions;
-    revision_map_has_newer(&entities.apps, &local.apps)
-        || revision_map_has_newer(&entities.app_tombstones, &local.app_tombstones)
-        || revision_map_has_newer(&entities.resources, &local.resources)
-        || revision_map_has_newer(&entities.resource_tombstones, &local.resource_tombstones)
-        || revision_map_has_newer(&entities.people, &local.people)
-        || revision_map_has_newer(&entities.people_tombstones, &local.people_tombstones)
-        || revision_map_has_newer(&entities.connection_requests, &local.connection_requests)
-        || revision_map_has_newer(
-            &entities.connection_request_tombstones,
-            &local.connection_request_tombstones,
-        )
-        || revision_map_has_newer(
-            &entities.pending_connection_decisions,
-            &local.pending_connection_decisions,
-        )
-        || revision_map_has_newer(
-            &entities.pending_connection_decision_tombstones,
-            &local.pending_connection_decision_tombstones,
-        )
-        || revision_map_has_newer(&entities.pending_disconnects, &local.pending_disconnects)
-        || revision_map_has_newer(
-            &entities.pending_disconnect_tombstones,
-            &local.pending_disconnect_tombstones,
-        )
-        || revision_map_has_newer(&entities.tunnels, &local.tunnels)
-        || revision_map_has_newer(&entities.tunnel_tombstones, &local.tunnel_tombstones)
+    AccountStateSyncChangeMask {
+        connection_policy: !effective.connection_policy.is_empty()
+            && revision_is_newer(
+                &effective.connection_policy,
+                &local_sections.connection_policy,
+            ),
+        apps,
+        resources,
+        resource_owners: resource_owners_may_change,
+        people,
+        connection_requests,
+        pending_connection_decisions,
+        pending_disconnects,
+        tunnels,
+    }
 }
 
 impl AccountStateRevisions {
@@ -19056,6 +19253,108 @@ mod tests {
         assert_eq!(target.name, "New name");
         assert_eq!(target.platform, "linux");
         assert_eq!(target.last_seen_at, 20);
+    }
+
+    #[test]
+    fn account_state_sync_change_mask_is_section_scoped() {
+        let app = AppRecord {
+            id: "same.app".into(),
+            display_name: "Same".into(),
+            protocols: Vec::new(),
+        };
+        let person = AccountRecord {
+            public_key: hex::encode([9_u8; 32]),
+            display_name: Some("Remote".into()),
+            status: ConnectionStatus::Connected,
+            connected_at: Some(1),
+        };
+        let apps_revision = test_account_revision(10, 1);
+        let people_revision = test_account_revision(10, 2);
+        let people_update = test_account_revision(11, 3);
+        let mut state = ServiceState::default();
+        state.account_state_revisions.apps = apps_revision.clone();
+        state.account_state_revisions.people = people_revision.clone();
+        state
+            .account_entity_revisions
+            .apps
+            .insert(app.id.clone(), apps_revision.clone());
+        state
+            .account_entity_revisions
+            .people
+            .insert(person.public_key.clone(), people_revision.clone());
+
+        let mut entities = AccountEntityRevisions::default();
+        entities.apps.insert(app.id.clone(), apps_revision.clone());
+        entities
+            .people
+            .insert(person.public_key.clone(), people_update);
+        let mask = account_state_sync_change_mask(
+            &state,
+            &AccountStateRevisions {
+                apps: apps_revision,
+                people: people_revision,
+                ..AccountStateRevisions::default()
+            },
+            &entities,
+            &[app],
+            &[],
+            &BTreeMap::new(),
+            &[person],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+
+        assert!(!mask.apps);
+        assert!(mask.people);
+        assert!(!mask.resources);
+        assert!(!mask.resource_owners);
+        assert!(!mask.tunnels);
+    }
+
+    #[test]
+    fn account_state_sync_change_mask_covers_section_revision_fallback() {
+        let app = AppRecord {
+            id: "fallback.app".into(),
+            display_name: "Fallback".into(),
+            protocols: Vec::new(),
+        };
+        let local_entity_revision = test_account_revision(5, 1);
+        let section_revision = test_account_revision(10, 2);
+        let mut state = ServiceState::default();
+        state.account_state_revisions.apps = section_revision.clone();
+        state
+            .account_entity_revisions
+            .apps
+            .insert(app.id.clone(), local_entity_revision);
+        let mut entities = AccountEntityRevisions::default();
+        // Explicit metadata for another entity keeps this out of legacy whole-section
+        // mode. The app still falls back to the section revision because it has no
+        // per-entity revision in the incoming frame.
+        entities.app_tombstones.insert(
+            "other.app".into(),
+            test_account_revision(1, 3),
+        );
+
+        let mask = account_state_sync_change_mask(
+            &state,
+            &AccountStateRevisions {
+                apps: section_revision,
+                ..AccountStateRevisions::default()
+            },
+            &entities,
+            &[app],
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+
+        assert!(mask.apps);
     }
 
     #[tokio::test]

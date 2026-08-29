@@ -12997,13 +12997,20 @@ fn decode_public_key(value: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "public key must contain exactly 32 bytes".to_string())
 }
 
-fn storage_id(key: &ResourceKey) -> String {
+fn storage_id_bytes(key: &ResourceKey) -> [u8; 32] {
     let mut hash = Blake2b512::new();
     hash.update((key.app_id.len() as u64).to_be_bytes());
     hash.update(key.app_id.as_bytes());
     hash.update((key.resource_id.len() as u64).to_be_bytes());
     hash.update(key.resource_id.as_bytes());
-    hex::encode(&hash.finalize()[..32])
+    let digest = hash.finalize();
+    let mut storage_id = [0_u8; 32];
+    storage_id.copy_from_slice(&digest[..32]);
+    storage_id
+}
+
+fn storage_id(key: &ResourceKey) -> String {
+    hex::encode(storage_id_bytes(key))
 }
 
 fn stable_mutation_id_parts(
@@ -15009,30 +15016,32 @@ fn valid_fingerprint_map(map: &BTreeMap<String, String>, max_entries: usize) -> 
         })
 }
 
-fn valid_storage_id(storage_id: &str) -> bool {
-    storage_id.len() == 64 && storage_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+fn allowed_storage_id(storage_id: &str, allowed_storage_ids: &HashSet<[u8; 32]>) -> bool {
+    if storage_id.len() != 64 {
+        return false;
+    }
+    let mut decoded = [0_u8; 32];
+    hex::decode_to_slice(storage_id, &mut decoded).is_ok() && allowed_storage_ids.contains(&decoded)
 }
 
 fn valid_file_revision_state(
     revisions: &BTreeMap<String, BTreeMap<String, String>>,
     tombstones: &BTreeMap<String, BTreeSet<String>>,
-    allowed_storage_ids: &HashSet<String>,
+    allowed_storage_ids: &HashSet<[u8; 32]>,
 ) -> bool {
     let max_scoped_resources = MAX_ACCOUNT_RESOURCES + MAX_PENDING_RESOURCE_DELETIONS;
     if revisions.len() > max_scoped_resources || tombstones.len() > max_scoped_resources {
         return false;
     }
     revisions.iter().all(|(storage_id, paths)| {
-        allowed_storage_ids.contains(storage_id)
-            && valid_storage_id(storage_id)
+        allowed_storage_id(storage_id, allowed_storage_ids)
             && paths.len() <= MAX_RESOURCE_FILE_PATHS
             && paths.iter().all(|(path, revision)| {
                 path.len() <= MAX_RESOURCE_PATH_BYTES
                     && valid_resource_mutation_id(revision, storage_id)
             })
     }) && tombstones.iter().all(|(storage_id, paths)| {
-        allowed_storage_ids.contains(storage_id)
-            && valid_storage_id(storage_id)
+        allowed_storage_id(storage_id, allowed_storage_ids)
             && paths.len() <= MAX_RESOURCE_FILE_PATHS
             && paths.iter().all(|path| path.len() <= MAX_RESOURCE_PATH_BYTES)
     })
@@ -15179,17 +15188,15 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
     let allowed_storage_ids = state
         .resources
         .iter()
-        .map(|resource| storage_id(&resource.key))
-        .chain(state.pending_resource_deletions.iter().map(storage_id))
+        .map(|resource| storage_id_bytes(&resource.key))
+        .chain(state.pending_resource_deletions.iter().map(storage_id_bytes))
         .collect::<HashSet<_>>();
     let max_scoped_resources = MAX_ACCOUNT_RESOURCES + MAX_PENDING_RESOURCE_DELETIONS;
     let valid_clock_map = |map: &BTreeMap<String, u64>| {
         map.len() <= max_scoped_resources
             && map
                 .keys()
-                .all(|storage_id| {
-                    allowed_storage_ids.contains(storage_id) && valid_storage_id(storage_id)
-                })
+                .all(|storage_id| allowed_storage_id(storage_id, &allowed_storage_ids))
     };
     valid_clock_map(&state.resource_mutation_sequences)
         && valid_clock_map(&state.kv_revision_sequences)

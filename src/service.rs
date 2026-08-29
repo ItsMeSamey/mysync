@@ -36,6 +36,7 @@ use crate::backend::{BackendWorker, FileOperation, FileResult};
 const MAX_SERVICE_REGISTRY_BYTES: usize = 512 * 1024 * 1024;
 const MAX_EVENTS_PER_APP: usize = 1_000;
 const MAX_EVENT_BYTES_PER_APP: usize = 32 * 1024 * 1024;
+const MAX_EVENT_BYTES_TOTAL: usize = MAX_SERVICE_REGISTRY_BYTES;
 const MAX_EVENT_POLL: u32 = 1_000;
 const MAX_EVENT_RESPONSE_BYTES: usize = 15 * 1024 * 1024;
 const MAX_LIST_RESPONSE_BYTES: usize = 15 * 1024 * 1024;
@@ -1326,6 +1327,7 @@ struct UnregisterAppRollback {
     tunnels: Vec<RemovedTunnelRollback>,
     events: Option<VecDeque<EventRecord>>,
     event_bytes: Option<usize>,
+    event_total_bytes: usize,
     side_effects: AccountStateSideEffectsRollback,
     revisions: AccountRevisionRollback,
 }
@@ -1349,6 +1351,7 @@ impl UnregisterAppRollback {
                 state.event_bytes.remove(&self.app.id);
             }
         }
+        state.event_total_bytes = self.event_total_bytes;
         for removed in self.tunnels {
             state
                 .tunnels
@@ -1783,6 +1786,8 @@ struct ServiceState {
     events: HashMap<String, VecDeque<EventRecord>>,
     #[serde(skip)]
     event_bytes: HashMap<String, usize>,
+    #[serde(skip)]
+    event_total_bytes: usize,
     #[serde(default)]
     next_event_sequence: u64,
     #[serde(default)]
@@ -9924,7 +9929,11 @@ impl Handler for CenteralService {
                     &mut side_effects.sessions,
                 );
                 let events = state.events.remove(app_id);
+                let event_total_bytes = state.event_total_bytes;
                 let event_bytes = state.event_bytes.remove(app_id);
+                if let Some(bytes) = event_bytes {
+                    state.event_total_bytes = state.event_total_bytes.saturating_sub(bytes);
+                }
                 for key in &removed_resource_keys {
                     let storage = storage_id(key);
                     side_effects
@@ -9955,6 +9964,7 @@ impl Handler for CenteralService {
                         tunnels: tunnel_rollbacks,
                         events,
                         event_bytes,
+                        event_total_bytes,
                         side_effects,
                         revisions: account_revisions,
                     }
@@ -12555,6 +12565,7 @@ struct BroadcastQueueRollback {
 struct AppEventPushRollback {
     app_id: String,
     next_event_sequence: u64,
+    previous_total_bytes: usize,
     existed: bool,
     added: bool,
     evicted: Vec<EventRecord>,
@@ -12567,12 +12578,14 @@ fn push_event_with_rollback(
     event: Event,
 ) -> AppEventPushRollback {
     let next_event_sequence = state.next_event_sequence;
+    let previous_total_bytes = state.event_total_bytes;
     let existed = state.events.contains_key(app_id);
     let previous_bytes = state.event_bytes.get(app_id).copied();
     let Some(record) = next_event_record(state, event) else {
         return AppEventPushRollback {
             app_id: app_id.to_string(),
             next_event_sequence,
+            previous_total_bytes,
             existed,
             added: false,
             evicted: Vec::new(),
@@ -12584,6 +12597,7 @@ fn push_event_with_rollback(
     AppEventPushRollback {
         app_id: app_id.to_string(),
         next_event_sequence,
+        previous_total_bytes,
         existed,
         added,
         evicted,
@@ -12593,6 +12607,7 @@ fn push_event_with_rollback(
 
 fn restore_app_event_push(state: &mut ServiceState, rollback: AppEventPushRollback) {
     state.next_event_sequence = rollback.next_event_sequence;
+    state.event_total_bytes = rollback.previous_total_bytes;
     let remove_empty_queue = if rollback.added {
         if let Some(events) = state.events.get_mut(&rollback.app_id) {
             let _ = events.pop_back();
@@ -12621,6 +12636,7 @@ fn restore_app_event_push(state: &mut ServiceState, rollback: AppEventPushRollba
 
 struct BroadcastEventRollback {
     next_event_sequence: u64,
+    previous_total_bytes: usize,
     queues: Vec<BroadcastQueueRollback>,
 }
 
@@ -12629,6 +12645,7 @@ fn broadcast_event_with_rollback(
     event: Event,
 ) -> BroadcastEventRollback {
     let rollback_sequence = state.next_event_sequence;
+    let previous_total_bytes = state.event_total_bytes;
     let mut queues = Vec::with_capacity(state.apps.len());
     for index in 0..state.apps.len() {
         let app_id = state.apps[index].id.clone();
@@ -12650,12 +12667,14 @@ fn broadcast_event_with_rollback(
     }
     BroadcastEventRollback {
         next_event_sequence: rollback_sequence,
+        previous_total_bytes,
         queues,
     }
 }
 
 fn restore_broadcast_events(state: &mut ServiceState, rollback: BroadcastEventRollback) {
     state.next_event_sequence = rollback.next_event_sequence;
+    state.event_total_bytes = rollback.previous_total_bytes;
     for queue in rollback.queues.into_iter().rev() {
         if let Some(events) = state.events.get_mut(&queue.app_id) {
             let _ = events.pop_back();
@@ -12784,16 +12803,19 @@ fn sanitize_persisted_events(state: &mut ServiceState) -> bool {
 }
 
 fn rebuild_event_bytes(state: &mut ServiceState) {
-    state.event_bytes = state
-        .events
-        .iter()
-        .filter_map(|(app_id, events)| {
-            let bytes = events
-                .iter()
-                .fold(0usize, |total, record| total.saturating_add(event_record_bytes(record)));
-            (bytes != 0).then_some((app_id.clone(), bytes))
-        })
-        .collect();
+    let mut event_bytes = HashMap::with_capacity(state.events.len());
+    let mut event_total_bytes = 0usize;
+    for (app_id, events) in &state.events {
+        let bytes = events
+            .iter()
+            .fold(0usize, |total, record| total.saturating_add(event_record_bytes(record)));
+        if bytes != 0 {
+            event_total_bytes = event_total_bytes.saturating_add(bytes);
+            event_bytes.insert(app_id.clone(), bytes);
+        }
+    }
+    state.event_bytes = event_bytes;
+    state.event_total_bytes = event_total_bytes;
 }
 
 fn next_event_record(state: &mut ServiceState, event: Event) -> Option<EventRecord> {
@@ -12826,12 +12848,18 @@ fn enqueue_event_record_inner(
     let events = state.events.entry(key.clone()).or_default();
     let total_bytes = state.event_bytes.entry(key.clone()).or_default();
     *total_bytes = total_bytes.saturating_add(record_bytes);
+    state.event_total_bytes = state.event_total_bytes.saturating_add(record_bytes);
     events.push_back(record);
-    while events.len() > MAX_EVENTS_PER_APP || *total_bytes > MAX_EVENT_BYTES_PER_APP {
+    while events.len() > MAX_EVENTS_PER_APP
+        || *total_bytes > MAX_EVENT_BYTES_PER_APP
+        || state.event_total_bytes > MAX_EVENT_BYTES_TOTAL
+    {
         let Some(removed) = events.pop_front() else {
             break;
         };
-        *total_bytes = total_bytes.saturating_sub(event_record_bytes(&removed));
+        let removed_bytes = event_record_bytes(&removed);
+        *total_bytes = total_bytes.saturating_sub(removed_bytes);
+        state.event_total_bytes = state.event_total_bytes.saturating_sub(removed_bytes);
         if let Some(evicted) = evicted.as_deref_mut() {
             // Rollback callers take ownership of the record that just left the
             // queue. The old path cloned the eviction prefix before popping it,
@@ -17541,6 +17569,7 @@ mod tests {
         });
         assert!(payload_bytes <= MAX_EVENT_BYTES_PER_APP);
         assert_eq!(state.event_bytes.get("events.app").copied().unwrap_or(0), payload_bytes);
+        assert_eq!(state.event_total_bytes, payload_bytes);
     }
 
     #[test]
@@ -17553,6 +17582,7 @@ mod tests {
         );
         let before = state.events.get("events.app").cloned().unwrap();
         let before_bytes = state.event_bytes.get("events.app").copied();
+        let before_total_bytes = state.event_total_bytes;
         push_event(
             &mut state,
             "events.app",
@@ -17565,6 +17595,7 @@ mod tests {
         );
         assert_eq!(state.events.get("events.app"), Some(&before));
         assert_eq!(state.event_bytes.get("events.app").copied(), before_bytes);
+        assert_eq!(state.event_total_bytes, before_total_bytes);
     }
 
     #[test]
@@ -17593,6 +17624,24 @@ mod tests {
         });
         assert!(bytes <= MAX_EVENT_BYTES_PER_APP);
         assert_eq!(state.event_bytes.get("events.app"), Some(&bytes));
+        assert_eq!(state.event_total_bytes, bytes);
+    }
+
+    #[test]
+    fn aggregate_event_budget_drops_from_the_producing_queue() {
+        let mut state = ServiceState {
+            event_total_bytes: MAX_EVENT_BYTES_TOTAL,
+            ..ServiceState::default()
+        };
+        push_event(
+            &mut state,
+            "events.app",
+            Event::NotificationDelivered { tag: Some("new".into()) },
+        );
+
+        assert_eq!(state.event_total_bytes, MAX_EVENT_BYTES_TOTAL);
+        assert_eq!(state.event_bytes.get("events.app"), None);
+        assert!(state.events.get("events.app").is_some_and(VecDeque::is_empty));
     }
 
     #[test]
@@ -17610,6 +17659,7 @@ mod tests {
         let previous_sequence = state.next_event_sequence;
         let previous_events = state.events.get("events.app").cloned().unwrap();
         let previous_bytes = state.event_bytes.get("events.app").copied();
+        let previous_total_bytes = state.event_total_bytes;
 
         let rollback = push_event_with_rollback(
             &mut state,
@@ -17625,6 +17675,7 @@ mod tests {
         assert_eq!(state.next_event_sequence, previous_sequence);
         assert_eq!(state.events["events.app"], previous_events);
         assert_eq!(state.event_bytes.get("events.app").copied(), previous_bytes);
+        assert_eq!(state.event_total_bytes, previous_total_bytes);
     }
 
     #[test]

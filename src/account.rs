@@ -27,7 +27,7 @@ pub fn load_keypair() -> Result<Option<KeyPair>, String> {
     if !store.exists() {
         return Ok(None);
     }
-    store()
+    store
         .load()
         .map(|identity| Some(identity.keypair()))
         .map_err(|error| error.to_string())
@@ -128,7 +128,7 @@ pub fn ensure_device_identity(base: &Path) -> Result<(), String> {
     let seed: [u8; 32] = rand::random();
     match store_device_identity(base, seed) {
         Ok(()) => Ok(()),
-        Err(error) if path.exists() => {
+        Err(_error) if path.exists() => {
             load_device_identity(base)?;
             Ok(())
         }

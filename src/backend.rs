@@ -26,7 +26,7 @@ pub struct BackendWorker {
 
 struct QueuedCommand {
     command: Command,
-    _byte_permit: OwnedSemaphorePermit,
+    _byte_permit: Arc<OwnedSemaphorePermit>,
 }
 
 enum Command {
@@ -109,7 +109,7 @@ impl BackendWorker {
                     while let Some(queued) = receiver.recv().await {
                         let QueuedCommand {
                             command,
-                            _byte_permit,
+                            _byte_permit: byte_permit,
                         } = queued;
                         match command {
                             Command::Create { path, kind, reply } => {
@@ -176,6 +176,7 @@ impl BackendWorker {
                                 let _ = reply.send(Ok(()));
                             }
                         }
+                        drop(byte_permit);
                     }
                 });
             })
@@ -206,7 +207,7 @@ impl BackendWorker {
         start: u64,
         limit: u32,
     ) -> Result<Vec<Vec<u8>>, String> {
-        self.call(1, |reply| Command::Blocks {
+        self.call(BACKEND_BLOCK_RESPONSE_BYTES, |reply| Command::Blocks {
             path,
             start,
             limit,
@@ -222,7 +223,8 @@ impl BackendWorker {
     ) -> Result<FileResult, String> {
         let weight = match &operation {
             FileOperation::Put(_, bytes) => bytes.len(),
-            FileOperation::Get(_) | FileOperation::Delete(_) => 1,
+            FileOperation::Get(_) => BACKEND_FILE_RESPONSE_BYTES,
+            FileOperation::Delete(_) => 1,
         };
         self.call(weight, |reply| Command::File {
             path,
@@ -238,7 +240,7 @@ impl BackendWorker {
         prefix: String,
         max_entries: usize,
     ) -> Result<Files, String> {
-        self.call(1, |reply| Command::Files {
+        self.call(BACKEND_QUEUE_BYTES, |reply| Command::Files {
             path,
             prefix,
             max_entries,
@@ -252,7 +254,7 @@ impl BackendWorker {
         path: PathBuf,
         max_entries: usize,
     ) -> Result<FilePaths, String> {
-        self.call(1, |reply| Command::FilePaths {
+        self.call(BACKEND_QUEUE_BYTES, |reply| Command::FilePaths {
             path,
             max_entries,
             reply,
@@ -274,23 +276,29 @@ impl BackendWorker {
         if permits as usize > BACKEND_QUEUE_BYTES {
             return Err("storage command exceeds queue byte budget".into());
         }
-        let byte_permit = self
-            .queue_bytes
-            .clone()
-            .acquire_many_owned(permits)
-            .await
-            .map_err(|_| "storage worker stopped".to_string())?;
+        let byte_permit = Arc::new(
+            self.queue_bytes
+                .clone()
+                .acquire_many_owned(permits)
+                .await
+                .map_err(|_| "storage worker stopped".to_string())?,
+        );
         let (reply, receive) = oneshot::channel();
         self.sender
             .send(QueuedCommand {
                 command: command(reply),
-                _byte_permit: byte_permit,
+                _byte_permit: byte_permit.clone(),
             })
             .await
             .map_err(|_| "storage worker stopped".to_string())?;
-        receive
+        let result = receive
             .await
-            .map_err(|_| "storage worker dropped its reply".to_string())?
+            .map_err(|_| "storage worker dropped its reply".to_string())?;
+        // Keep the byte reservation until the reply has been delivered. Large read
+        // responses therefore cannot bypass the queue budget simply because their
+        // command payload itself is tiny.
+        drop(byte_permit);
+        result
     }
 }
 

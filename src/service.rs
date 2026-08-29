@@ -3666,10 +3666,11 @@ impl CenteralService {
                             if length == 0 {
                                 break;
                             }
-                            send_network_frame(&network, peer, &PeerFrame::SessionPayload {
-                                app_id: task_app_id.clone(),
-                                session_id: task_session_id.clone(),
-                                payload: buffer[..length].to_vec(),
+                            send_network_value(&network, peer, &SessionPayloadFrameRef {
+                                frame: "session_payload",
+                                app_id: &task_app_id,
+                                session_id: &task_session_id,
+                                payload: &buffer[..length],
                                 datagram: false,
                             }).await?;
                         }
@@ -3957,9 +3958,12 @@ impl CenteralService {
                                     if length == 0 {
                                         break;
                                     }
-                                    send_network_frame(&network, peer, &PeerFrame::SessionPayload {
-                                        app_id: app_id.clone(), session_id: session_id.clone(),
-                                        payload: buffer[..length].to_vec(), datagram: false,
+                                    send_network_value(&network, peer, &SessionPayloadFrameRef {
+                                        frame: "session_payload",
+                                        app_id: &app_id,
+                                        session_id: &session_id,
+                                        payload: &buffer[..length],
+                                        datagram: false,
                                     }).await?;
                                 }
                             }
@@ -4025,9 +4029,12 @@ impl CenteralService {
                                 }
                                 read = socket.recv(&mut buffer) => {
                                     let length = read.map_err(|error| error.to_string())?;
-                                    send_network_frame(&network, peer, &PeerFrame::SessionPayload {
-                                        app_id: app_id.clone(), session_id: session_id.clone(),
-                                        payload: buffer[..length].to_vec(), datagram: true,
+                                    send_network_value(&network, peer, &SessionPayloadFrameRef {
+                                        frame: "session_payload",
+                                        app_id: &app_id,
+                                        session_id: &session_id,
+                                        payload: &buffer[..length],
+                                        datagram: true,
                                     }).await?;
                                 }
                             }
@@ -16971,15 +16978,25 @@ fn encode_peer_frame(frame: &PeerFrame) -> Result<Vec<u8>, String> {
         .map_err(|_| "peer frame exceeds maximum size".to_string())
 }
 
+async fn send_network_value(
+    network: &Option<Arc<crate::net::Swarm>>,
+    peer: [u8; 32],
+    frame: &impl Serialize,
+) -> Result<(), String> {
+    let network = network
+        .as_ref()
+        .ok_or_else(|| "network is not running".to_string())?;
+    let bytes = serialize_with_limit(frame, centeral_core::protocol::MAX_FRAME_SIZE)
+        .map_err(|_| "peer frame exceeds maximum size".to_string())?;
+    network.send(peer, bytes).await
+}
+
 async fn send_network_frame(
     network: &Option<Arc<crate::net::Swarm>>,
     peer: [u8; 32],
     frame: &PeerFrame,
 ) -> Result<(), String> {
-    let network = network
-        .as_ref()
-        .ok_or_else(|| "network is not running".to_string())?;
-    network.send(peer, encode_peer_frame(frame)?).await
+    send_network_value(network, peer, frame).await
 }
 
 #[cfg(not(target_os = "android"))]

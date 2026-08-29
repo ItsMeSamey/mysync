@@ -34,6 +34,10 @@ use tokio::sync::{Mutex, Notify, Semaphore, watch};
 use crate::backend::{BackendWorker, FileOperation, FileResult};
 
 const MAX_SERVICE_REGISTRY_BYTES: usize = 512 * 1024 * 1024;
+const ENCRYPTED_REGISTRY_V2_MAGIC: &[u8; 6] = b"CTRAL2";
+const ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES: usize = 16;
+const ENCRYPTED_REGISTRY_V2_CHUNK_BYTES: usize = 1024 * 1024;
+const ENCRYPTED_REGISTRY_V2_TAG_BYTES: usize = 16;
 const MAX_EVENTS_PER_APP: usize = 1_000;
 const MAX_EVENT_BYTES_PER_APP: usize = 32 * 1024 * 1024;
 const MAX_EVENT_BYTES_TOTAL: usize = MAX_SERVICE_REGISTRY_BYTES;
@@ -391,6 +395,260 @@ impl<W> SizeLimitedIoWriter<W> {
             inner,
             bytes: 0,
             limit,
+        }
+    }
+}
+
+fn encrypted_registry_v2_nonce(prefix: &[u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES], index: u64) -> [u8; 24] {
+    let mut nonce = [0_u8; 24];
+    nonce[..ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES].copy_from_slice(prefix);
+    nonce[ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES..].copy_from_slice(&index.to_be_bytes());
+    nonce
+}
+
+fn encrypted_registry_v2_data_aad(index: u64, len: u32) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(32);
+    aad.extend_from_slice(b"centeral-registry-v2-data");
+    aad.extend_from_slice(&index.to_be_bytes());
+    aad.extend_from_slice(&len.to_be_bytes());
+    aad
+}
+
+fn encrypted_registry_v2_final_aad(chunk_count: u64, plaintext_bytes: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(40);
+    aad.extend_from_slice(b"centeral-registry-v2-final");
+    aad.extend_from_slice(&chunk_count.to_be_bytes());
+    aad.extend_from_slice(&plaintext_bytes.to_be_bytes());
+    aad
+}
+
+struct EncryptedRegistryV2Writer<W> {
+    inner: W,
+    cipher: XChaCha20Poly1305,
+    nonce_prefix: [u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES],
+    chunk: Vec<u8>,
+    chunk_index: u64,
+    plaintext_bytes: u64,
+    output_bytes: usize,
+    limit: usize,
+}
+
+impl<W: Write> EncryptedRegistryV2Writer<W> {
+    fn new(mut inner: W, key: &[u8; 32], limit: usize) -> std::io::Result<Self> {
+        let nonce_prefix = rand::random::<[u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES]>();
+        let header_bytes = ENCRYPTED_REGISTRY_V2_MAGIC.len() + nonce_prefix.len();
+        if header_bytes > limit {
+            return Err(std::io::Error::other("encrypted registry size limit exceeded"));
+        }
+        inner.write_all(ENCRYPTED_REGISTRY_V2_MAGIC)?;
+        inner.write_all(&nonce_prefix)?;
+        Ok(Self {
+            inner,
+            cipher: XChaCha20Poly1305::new(key.into()),
+            nonce_prefix,
+            chunk: Vec::with_capacity(ENCRYPTED_REGISTRY_V2_CHUNK_BYTES),
+            chunk_index: 0,
+            plaintext_bytes: 0,
+            output_bytes: header_bytes,
+            limit,
+        })
+    }
+
+    fn write_output(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let projected = self
+            .output_bytes
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("encrypted registry size overflow"))?;
+        if projected > self.limit {
+            return Err(std::io::Error::other("encrypted registry size limit exceeded"));
+        }
+        self.inner.write_all(bytes)?;
+        self.output_bytes = projected;
+        Ok(())
+    }
+
+    fn flush_chunk(&mut self) -> std::io::Result<()> {
+        if self.chunk.is_empty() {
+            return Ok(());
+        }
+        let len = u32::try_from(self.chunk.len())
+            .map_err(|_| std::io::Error::other("encrypted registry chunk is too large"))?;
+        let nonce = encrypted_registry_v2_nonce(&self.nonce_prefix, self.chunk_index);
+        let aad = encrypted_registry_v2_data_aad(self.chunk_index, len);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(XNonce::from_slice(&nonce), &aad, &mut self.chunk)
+            .map_err(|_| std::io::Error::other("encrypt service registry chunk"))?;
+        let frame_bytes = 4usize
+            .checked_add(ENCRYPTED_REGISTRY_V2_TAG_BYTES)
+            .and_then(|bytes| bytes.checked_add(self.chunk.len()))
+            .ok_or_else(|| std::io::Error::other("encrypted registry size overflow"))?;
+        if self.output_bytes.saturating_add(frame_bytes) > self.limit {
+            return Err(std::io::Error::other("encrypted registry size limit exceeded"));
+        }
+        self.write_output(&len.to_be_bytes())?;
+        self.write_output(tag.as_slice())?;
+        let encrypted = std::mem::take(&mut self.chunk);
+        self.write_output(&encrypted)?;
+        self.chunk = encrypted;
+        self.chunk.clear();
+        self.chunk_index = self
+            .chunk_index
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("encrypted registry chunk counter overflow"))?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::io::Result<W> {
+        self.flush_chunk()?;
+        let nonce = encrypted_registry_v2_nonce(&self.nonce_prefix, self.chunk_index);
+        let aad = encrypted_registry_v2_final_aad(self.chunk_index, self.plaintext_bytes);
+        let mut empty = [];
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(XNonce::from_slice(&nonce), &aad, &mut empty)
+            .map_err(|_| std::io::Error::other("encrypt service registry final marker"))?;
+        self.write_output(&0_u32.to_be_bytes())?;
+        self.write_output(tag.as_slice())?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for EncryptedRegistryV2Writer<W> {
+    fn write(&mut self, mut buffer: &[u8]) -> std::io::Result<usize> {
+        let original_len = buffer.len();
+        self.plaintext_bytes = self
+            .plaintext_bytes
+            .checked_add(original_len as u64)
+            .ok_or_else(|| std::io::Error::other("registry plaintext size overflow"))?;
+        while !buffer.is_empty() {
+            let available = ENCRYPTED_REGISTRY_V2_CHUNK_BYTES - self.chunk.len();
+            let take = available.min(buffer.len());
+            self.chunk.extend_from_slice(&buffer[..take]);
+            buffer = &buffer[take..];
+            if self.chunk.len() == ENCRYPTED_REGISTRY_V2_CHUNK_BYTES {
+                self.flush_chunk()?;
+            }
+        }
+        Ok(original_len)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct EncryptedRegistryV2Reader<R> {
+    inner: R,
+    cipher: XChaCha20Poly1305,
+    nonce_prefix: [u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES],
+    chunk: Vec<u8>,
+    offset: usize,
+    chunk_index: u64,
+    plaintext_bytes: u64,
+    finished: bool,
+}
+
+impl<R: Read> EncryptedRegistryV2Reader<R> {
+    fn new(
+        inner: R,
+        key: &[u8; 32],
+        nonce_prefix: [u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES],
+    ) -> Self {
+        Self {
+            inner,
+            cipher: XChaCha20Poly1305::new(key.into()),
+            nonce_prefix,
+            chunk: Vec::new(),
+            offset: 0,
+            chunk_index: 0,
+            plaintext_bytes: 0,
+            finished: false,
+        }
+    }
+
+    fn read_exact_or_truncated(inner: &mut R, bytes: &mut [u8]) -> std::io::Result<()> {
+        inner.read_exact(bytes).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "encrypted service registry is truncated")
+            } else {
+                error
+            }
+        })
+    }
+
+    fn load_next_chunk(&mut self) -> std::io::Result<()> {
+        let mut len_bytes = [0_u8; 4];
+        Self::read_exact_or_truncated(&mut self.inner, &mut len_bytes)?;
+        let len = u32::from_be_bytes(len_bytes);
+        let mut tag = [0_u8; ENCRYPTED_REGISTRY_V2_TAG_BYTES];
+        Self::read_exact_or_truncated(&mut self.inner, &mut tag)?;
+        let nonce = encrypted_registry_v2_nonce(&self.nonce_prefix, self.chunk_index);
+        if len == 0 {
+            let aad = encrypted_registry_v2_final_aad(self.chunk_index, self.plaintext_bytes);
+            let mut empty = [];
+            self.cipher
+                .decrypt_in_place_detached(
+                    XNonce::from_slice(&nonce),
+                    &aad,
+                    &mut empty,
+                    chacha20poly1305::Tag::from_slice(&tag),
+                )
+                .map_err(|_| std::io::Error::other("decrypt service registry: invalid account key or corrupted final marker"))?;
+            let mut trailing = [0_u8; 1];
+            if self.inner.read(&mut trailing)? != 0 {
+                return Err(std::io::Error::other("encrypted service registry has trailing data"));
+            }
+            self.finished = true;
+            self.chunk.clear();
+            self.offset = 0;
+            return Ok(());
+        }
+        let len = len as usize;
+        if len > ENCRYPTED_REGISTRY_V2_CHUNK_BYTES {
+            return Err(std::io::Error::other("encrypted service registry chunk exceeds limit"));
+        }
+        self.chunk.resize(len, 0);
+        Self::read_exact_or_truncated(&mut self.inner, &mut self.chunk)?;
+        let aad = encrypted_registry_v2_data_aad(self.chunk_index, len as u32);
+        self.cipher
+            .decrypt_in_place_detached(
+                XNonce::from_slice(&nonce),
+                &aad,
+                &mut self.chunk,
+                chacha20poly1305::Tag::from_slice(&tag),
+            )
+            .map_err(|_| std::io::Error::other("decrypt service registry: invalid account key or corrupted chunk"))?;
+        self.plaintext_bytes = self
+            .plaintext_bytes
+            .checked_add(len as u64)
+            .ok_or_else(|| std::io::Error::other("registry plaintext size overflow"))?;
+        self.chunk_index = self
+            .chunk_index
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("encrypted registry chunk counter overflow"))?;
+        self.offset = 0;
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for EncryptedRegistryV2Reader<R> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.offset < self.chunk.len() {
+                let count = (self.chunk.len() - self.offset).min(output.len());
+                output[..count].copy_from_slice(&self.chunk[self.offset..self.offset + count]);
+                self.offset += count;
+                return Ok(count);
+            }
+            if self.finished {
+                return Ok(0);
+            }
+            self.load_next_chunk()?;
         }
     }
 }
@@ -16121,6 +16379,21 @@ fn load_state(base_path: &Path, key: Option<&[u8; 32]>) -> Result<ServiceState, 
         }
         prefix_len += read;
     }
+    if prefix_len == prefix.len() && &prefix == ENCRYPTED_REGISTRY_V2_MAGIC {
+        let key = key.ok_or_else(|| "service registry is locked".to_string())?;
+        let mut nonce_prefix = [0_u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES];
+        file.read_exact(&mut nonce_prefix)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    "encrypted service registry is truncated".to_string()
+                } else {
+                    format!("read service registry header: {error}")
+                }
+            })?;
+        let reader = EncryptedRegistryV2Reader::new(file, key, nonce_prefix);
+        return serde_json::from_reader(reader)
+            .map_err(|error| format!("decode service registry: {error}"));
+    }
     if prefix_len == prefix.len() && &prefix == b"CTRAL1" {
         let key = key.ok_or_else(|| "service registry is locked".to_string())?;
         const HEADER_BYTES: usize = 6 + 24;
@@ -16188,47 +16461,6 @@ fn persist_state(
         std::process::id(),
         rand::random::<u128>()
     ));
-    const ENCRYPTED_REGISTRY_HEADER_BYTES: usize = 6 + 24;
-    const ENCRYPTED_REGISTRY_TAG_BYTES: usize = 16;
-    let encrypted_bytes = if let Some(key) = key {
-        let mut nonce = [0u8; 24];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let mut prefix = [0u8; ENCRYPTED_REGISTRY_HEADER_BYTES];
-        prefix[..6].copy_from_slice(b"CTRAL1");
-        prefix[6..].copy_from_slice(&nonce);
-        let mut bytes = serialize_with_prefix_limit(
-            state,
-            &prefix,
-            MAX_SERVICE_REGISTRY_BYTES.saturating_sub(ENCRYPTED_REGISTRY_TAG_BYTES),
-        )
-        .map_err(|error| {
-            format!(
-                "encode registry within {} byte limit: {error}",
-                MAX_SERVICE_REGISTRY_BYTES
-            )
-        })?;
-        bytes
-            .try_reserve_exact(ENCRYPTED_REGISTRY_TAG_BYTES)
-            .map_err(|error| format!("reserve encrypted registry tag: {error}"))?;
-        let cipher = XChaCha20Poly1305::new(key.into());
-        let tag = cipher
-            .encrypt_in_place_detached(
-                XNonce::from_slice(&nonce),
-                b"",
-                &mut bytes[ENCRYPTED_REGISTRY_HEADER_BYTES..],
-            )
-            .map_err(|_| "encrypt service registry".to_string())?;
-        bytes.extend_from_slice(tag.as_slice());
-        if bytes.len() > MAX_SERVICE_REGISTRY_BYTES {
-            return Err(format!(
-                "service registry exceeds {} byte limit",
-                MAX_SERVICE_REGISTRY_BYTES
-            ));
-        }
-        Some(bytes)
-    } else {
-        None
-    };
     let mut temporary_created = false;
     let write_result = (|| -> Result<(), String> {
         let mut options = std::fs::OpenOptions::new();
@@ -16242,9 +16474,22 @@ fn persist_state(
             .open(&temporary)
             .map_err(|error| format!("create registry temporary file: {error}"))?;
         temporary_created = true;
-        if let Some(bytes) = encrypted_bytes.as_deref() {
-            file.write_all(bytes)
-                .map_err(|error| format!("write registry: {error}"))?;
+        if let Some(key) = key {
+            let mut writer = EncryptedRegistryV2Writer::new(
+                &mut file,
+                key,
+                MAX_SERVICE_REGISTRY_BYTES,
+            )
+            .map_err(|error| format!("initialize encrypted registry: {error}"))?;
+            serde_json::to_writer(&mut writer, state).map_err(|error| {
+                format!(
+                    "encode encrypted registry within {} byte limit: {error}",
+                    MAX_SERVICE_REGISTRY_BYTES
+                )
+            })?;
+            writer
+                .finish()
+                .map_err(|error| format!("finalize encrypted registry: {error}"))?;
         } else {
             let mut writer = SizeLimitedIoWriter::new(&mut file, MAX_SERVICE_REGISTRY_BYTES);
             serde_json::to_writer(&mut writer, state).map_err(|error| {
@@ -21068,7 +21313,7 @@ mod tests {
             )
             .await;
         let registry = std::fs::read(state_path(temp.path())).unwrap();
-        assert!(registry.starts_with(b"CTRAL1"));
+        assert!(registry.starts_with(ENCRYPTED_REGISTRY_V2_MAGIC));
         assert!(!registry.windows(11).any(|window| window == b"private.app"));
         assert!(
             !registry
@@ -21077,6 +21322,88 @@ mod tests {
         );
         let state = load_state(temp.path(), Some(&state_key)).unwrap();
         assert_eq!(state.resources.len(), 1);
+    }
+
+    #[test]
+    fn legacy_ctral1_registry_remains_readable() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_key = derive_state_key(&[88; 32]);
+        let state = ServiceState {
+            local_public_key: hex::encode([89_u8; 32]),
+            ..ServiceState::default()
+        };
+        const HEADER_BYTES: usize = 6 + 24;
+        const TAG_BYTES: usize = 16;
+        let nonce = [7_u8; 24];
+        let mut prefix = [0_u8; HEADER_BYTES];
+        prefix[..6].copy_from_slice(b"CTRAL1");
+        prefix[6..].copy_from_slice(&nonce);
+        let mut bytes = serialize_with_prefix_limit(
+            &state,
+            &prefix,
+            MAX_SERVICE_REGISTRY_BYTES - TAG_BYTES,
+        )
+        .unwrap();
+        let cipher = XChaCha20Poly1305::new((&state_key).into());
+        let tag = cipher
+            .encrypt_in_place_detached(
+                XNonce::from_slice(&nonce),
+                b"",
+                &mut bytes[HEADER_BYTES..],
+            )
+            .unwrap();
+        bytes.extend_from_slice(tag.as_slice());
+        let path = state_path(temp.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+
+        let loaded = load_state(temp.path(), Some(&state_key)).unwrap();
+        assert_eq!(loaded.local_public_key, state.local_public_key);
+    }
+
+    #[test]
+    fn chunked_registry_rejects_tampering_truncation_and_trailing_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_key = derive_state_key(&[90; 32]);
+        let state = ServiceState {
+            local_public_key: hex::encode([91_u8; 32]),
+            ..ServiceState::default()
+        };
+        persist_state(temp.path(), &state, Some(&state_key)).unwrap();
+        let path = state_path(temp.path());
+        let original = std::fs::read(&path).unwrap();
+        assert!(original.starts_with(ENCRYPTED_REGISTRY_V2_MAGIC));
+        assert!(load_state(temp.path(), Some(&derive_state_key(&[93; 32]))).is_err());
+
+        let mut tampered = original.clone();
+        let first_ciphertext = ENCRYPTED_REGISTRY_V2_MAGIC.len()
+            + ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES
+            + 4
+            + ENCRYPTED_REGISTRY_V2_TAG_BYTES;
+        tampered[first_ciphertext] ^= 0x80;
+        std::fs::write(&path, tampered).unwrap();
+        assert!(load_state(temp.path(), Some(&state_key)).is_err());
+
+        std::fs::write(&path, &original[..original.len() - 1]).unwrap();
+        assert!(load_state(temp.path(), Some(&state_key)).is_err());
+
+        let mut trailing = original;
+        trailing.push(0);
+        std::fs::write(&path, trailing).unwrap();
+        assert!(load_state(temp.path(), Some(&state_key)).is_err());
+    }
+
+    #[test]
+    fn chunked_registry_round_trips_multiple_chunks() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_key = derive_state_key(&[92; 32]);
+        let state = ServiceState {
+            account_state_revision: "x".repeat(ENCRYPTED_REGISTRY_V2_CHUNK_BYTES * 2 + 17),
+            ..ServiceState::default()
+        };
+        persist_state(temp.path(), &state, Some(&state_key)).unwrap();
+        let loaded = load_state(temp.path(), Some(&state_key)).unwrap();
+        assert_eq!(loaded.account_state_revision, state.account_state_revision);
     }
 
     #[test]

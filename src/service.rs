@@ -5626,6 +5626,7 @@ impl CenteralService {
         let existing_resources = state
             .resources
             .iter()
+            .filter(|resource| group_resource_keys.contains(&resource.key))
             .map(|resource| (&resource.key, resource))
             .collect::<HashMap<_, _>>();
         let mut advertised = BTreeMap::new();
@@ -13179,8 +13180,12 @@ struct ExistingSessionRollback {
     routes: Option<Vec<SessionRoute>>,
 }
 
+struct SessionStatusRollback {
+    status: SessionStatus,
+    route_statuses: Option<Vec<SessionStatus>>,
+}
+
 struct RouteOnlyRollback {
-    session_id: String,
     routes: Option<Vec<SessionRoute>>,
 }
 
@@ -13191,36 +13196,49 @@ enum SessionRouteTarget {
 
 #[derive(Default)]
 struct SessionMutationRollback {
-    snapshotted: HashSet<String>,
-    sessions: Vec<ExistingSessionRollback>,
-    routes_without_sessions: Vec<RouteOnlyRollback>,
+    sessions: HashMap<String, SessionStatusRollback>,
+    routes_without_sessions: HashMap<String, RouteOnlyRollback>,
     events: Vec<AppEventPushRollback>,
 }
 
 impl SessionMutationRollback {
     fn snapshot_index(&mut self, state: &ServiceState, index: usize) {
         let session = &state.sessions[index];
-        if !self.snapshotted.insert(session.id.clone()) {
+        if self.sessions.contains_key(&session.id)
+            || self.routes_without_sessions.contains_key(&session.id)
+        {
             return;
         }
-        self.sessions.push(ExistingSessionRollback {
-            session: session.clone(),
-            routes: state.session_routes.get(&session.id).cloned(),
-        });
+        self.sessions.insert(
+            session.id.clone(),
+            SessionStatusRollback {
+                status: session.status,
+                route_statuses: state
+                    .session_routes
+                    .get(&session.id)
+                    .map(|routes| routes.iter().map(|route| route.status).collect()),
+            },
+        );
     }
 
     fn snapshot(&mut self, state: &ServiceState, session_id: &str) {
-        if self.snapshotted.contains(session_id) {
+        if self.sessions.contains_key(session_id)
+            || self.routes_without_sessions.contains_key(session_id)
+        {
             return;
         }
         if let Some(index) = state.sessions.iter().position(|session| session.id == session_id) {
             self.snapshot_index(state, index);
         } else {
-            self.snapshotted.insert(session_id.to_string());
-            self.routes_without_sessions.push(RouteOnlyRollback {
-                session_id: session_id.to_string(),
-                routes: state.session_routes.get(session_id).cloned(),
-            });
+            self.routes_without_sessions.insert(
+                session_id.to_string(),
+                RouteOnlyRollback {
+                    // Orphan routes have no SessionRecord carrying stable identity.
+                    // Preserve them exactly; the common session-backed path below
+                    // snapshots only compact status values.
+                    routes: state.session_routes.get(session_id).cloned(),
+                },
+            );
         }
     }
 
@@ -13228,18 +13246,46 @@ impl SessionMutationRollback {
         for event in self.events.into_iter().rev() {
             restore_app_event_push(state, event);
         }
-        for session in self.sessions.into_iter().rev() {
-            restore_existing_session_state(state, session);
+        for (session_id, rollback) in self.sessions {
+            if let Some(session) = state
+                .sessions
+                .iter_mut()
+                .find(|session| session.id == session_id)
+            {
+                session.status = rollback.status;
+            }
+            restore_session_route_statuses(state, &session_id, rollback.route_statuses);
         }
-        for rollback in self.routes_without_sessions.into_iter().rev() {
+        for (session_id, rollback) in self.routes_without_sessions {
             match rollback.routes {
                 Some(routes) => {
-                    state.session_routes.insert(rollback.session_id, routes);
+                    state.session_routes.insert(session_id, routes);
                 }
                 None => {
-                    state.session_routes.remove(&rollback.session_id);
+                    state.session_routes.remove(&session_id);
                 }
             }
+        }
+    }
+}
+
+fn restore_session_route_statuses(
+    state: &mut ServiceState,
+    session_id: &str,
+    previous: Option<Vec<SessionStatus>>,
+) {
+    match previous {
+        Some(statuses) => {
+            let Some(routes) = state.session_routes.get_mut(session_id) else {
+                return;
+            };
+            debug_assert_eq!(routes.len(), statuses.len());
+            for (route, status) in routes.iter_mut().zip(statuses) {
+                route.status = status;
+            }
+        }
+        None => {
+            state.session_routes.remove(session_id);
         }
     }
 }

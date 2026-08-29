@@ -25,6 +25,7 @@ use hypercore::replication::protomux::Frame;
 use hypercore::replication::{ReadOptions, SharedCore};
 use hypercore::{Hypercore, HypercoreBuilder, Manifest, Storage};
 use peeroxide::SwarmConnection;
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 pub const BLOB_BLOCK_SIZE: usize = 64 * 1024;
@@ -531,15 +532,8 @@ impl Hyperdrive {
             return Ok(false);
         };
         validate_blob_id(&blob)?;
-        if blob.is_block_map()
-            && let Some(map) = read_block_map_optional(&self.content, &blob).await?
-        {
-            for block in map {
-                let end = block.index.checked_add(1).ok_or_else(|| {
-                    Error::InvalidBlockMap("mapped block index overflows u64".into())
-                })?;
-                self.content.clear(block.index, end).await?;
-            }
+        if blob.is_block_map() && validate_block_map_available(&self.content, &blob).await? {
+            clear_block_map_entries(&self.content, &blob).await?;
         }
         let end = blob.block_offset.checked_add(blob.block_length).ok_or_else(|| {
             Error::InvalidBlockMap("blob block range overflows u64".into())
@@ -569,14 +563,14 @@ impl Hyperdrive {
         while let Some(item) = stream.next().await {
             let item = item?;
             let Some(value) = item.value else { continue };
-            let value: serde_json::Value = serde_json::from_slice(&value)?;
-            let Some(blob) = value.get("blob") else {
+            #[derive(Deserialize)]
+            struct BlobValue {
+                #[serde(default)]
+                blob: Option<BlobId>,
+            }
+            let BlobValue { blob: Some(blob) } = serde_json::from_slice(&value)? else {
                 continue;
             };
-            if blob.is_null() {
-                continue;
-            }
-            let blob: BlobId = serde_json::from_value(blob.clone())?;
             validate_blob_id(&blob)?;
             let end = blob.block_offset.checked_add(blob.block_length).ok_or_else(|| {
                 Error::InvalidBlockMap("blob block range overflows u64".into())
@@ -1110,28 +1104,21 @@ fn lexicographic_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BlockMapEntry {
-    index: u64,
-    byte_length: u64,
-}
-
 fn shallow_items(folder: &str, entries: Vec<Entry>) -> Result<Vec<(String, Entry)>> {
     let mut output = Vec::new();
     let mut prev = "/".to_string();
     let mut prev_name = String::new();
-    let mut cursor = 0usize;
+    let mut entries = entries.into_iter().peekable();
 
-    while cursor < entries.len() {
+    loop {
         let gt = format!("{folder}{prev}");
-        while cursor < entries.len() && entries[cursor].key <= gt {
-            cursor += 1;
+        while entries.peek().is_some_and(|entry| entry.key <= gt) {
+            entries.next();
         }
-        if cursor == entries.len() {
+        let Some(entry) = entries.next() else {
             break;
-        }
+        };
 
-        let entry = entries[cursor].clone();
         let suffix = entry
             .key
             .get(folder.len() + 1..)
@@ -1140,63 +1127,75 @@ fn shallow_items(folder: &str, entries: Vec<Entry>) -> Result<Vec<(String, Entry
             Some(index) => (&suffix[..index], true),
             None => (suffix, false),
         };
+        let name = name.to_string();
 
         prev = format!("/{name}{}", if nested { "0" } else { "" });
         if name == prev_name {
             continue;
         }
         prev_name.clear();
-        prev_name.push_str(name);
-        output.push((name.to_string(), entry));
+        prev_name.push_str(&name);
+        output.push((name, entry));
     }
 
     Ok(output)
 }
 
-async fn read_block_map_optional(
-    content: &SharedCore,
-    id: &BlobId,
-) -> Result<Option<Vec<BlockMapEntry>>> {
+async fn validate_block_map_available(content: &SharedCore, id: &BlobId) -> Result<bool> {
     if id.block_length > 64 {
         return Err(Error::InvalidBlockMap("block map is too large".into()));
     }
 
-    let mut entries = Vec::new();
     let end = id.block_offset.checked_add(id.block_length).ok_or_else(|| {
         Error::InvalidBlockMap("block-map range overflows u64".into())
     })?;
+    let mut total = 0u64;
     for index in id.block_offset..end {
         let Some(buffer) = content.get_with_options(index, nowait()).await? else {
-            return Ok(None);
+            return Ok(false);
         };
         let mut cursor = 0usize;
-        let version = decode_compact_uint(&buffer, &mut cursor)?;
-        if version != 0 {
-            return Err(Error::InvalidBlockMap(format!(
-                "unsupported block map version {version}"
-            )));
-        }
-        let count = decode_compact_uint(&buffer, &mut cursor)?;
-        if count > 0x10_0000 {
-            return Err(Error::InvalidBlockMap(
-                "block map array is too large".into(),
-            ));
-        }
-        let count_usize = usize::try_from(count)
-            .map_err(|_| Error::InvalidBlockMap("block map count exceeds usize".into()))?;
-        if entries.len().checked_add(count_usize).is_none_or(|total| total > 0x10_0000) {
+        let count = decode_block_map_header(&buffer, &mut cursor)?;
+        total = total.checked_add(count).ok_or_else(|| {
+            Error::InvalidBlockMap("combined block map count overflows u64".into())
+        })?;
+        if total > 0x10_0000 {
             return Err(Error::InvalidBlockMap(
                 "combined block map is too large".into(),
             ));
         }
         for _ in 0..count {
-            entries.push(BlockMapEntry {
-                index: decode_compact_uint(&buffer, &mut cursor)?,
-                byte_length: decode_compact_uint(&buffer, &mut cursor)?,
-            });
+            let mapped_index = decode_compact_uint(&buffer, &mut cursor)?;
+            mapped_index.checked_add(1).ok_or_else(|| {
+                Error::InvalidBlockMap("mapped block index overflows u64".into())
+            })?;
+            let _byte_length = decode_compact_uint(&buffer, &mut cursor)?;
         }
     }
-    Ok(Some(entries))
+    Ok(true)
+}
+
+async fn clear_block_map_entries(content: &SharedCore, id: &BlobId) -> Result<()> {
+    let end = id.block_offset.checked_add(id.block_length).ok_or_else(|| {
+        Error::InvalidBlockMap("block-map range overflows u64".into())
+    })?;
+    for index in id.block_offset..end {
+        let buffer = content
+            .get_with_options(index, nowait())
+            .await?
+            .ok_or(Error::BlockNotAvailable)?;
+        let mut cursor = 0usize;
+        let count = decode_block_map_header(&buffer, &mut cursor)?;
+        for _ in 0..count {
+            let mapped_index = decode_compact_uint(&buffer, &mut cursor)?;
+            let _byte_length = decode_compact_uint(&buffer, &mut cursor)?;
+            let mapped_end = mapped_index.checked_add(1).ok_or_else(|| {
+                Error::InvalidBlockMap("mapped block index overflows u64".into())
+            })?;
+            content.clear(mapped_index, mapped_end).await?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_blob_id(id: &BlobId) -> Result<()> {

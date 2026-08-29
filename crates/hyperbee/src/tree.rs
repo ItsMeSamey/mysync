@@ -226,6 +226,19 @@ mod test {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn decoded_block_cache_does_not_keep_tree_alive() -> Result<(), HyperbeeError> {
+        let tree = Tree::from_ram().await?;
+        tree.put(b"hello", Some(b"world")).await?;
+        assert!(tree.get(b"hello").await?.is_some());
+        let blocks = Arc::downgrade(&tree.blocks);
+
+        drop(tree);
+
+        assert!(blocks.upgrade().is_none());
+        Ok(())
+    }
     #[cfg(feature = "debug")]
     #[tokio::test]
     async fn height_zero() -> Result<(), HyperbeeError> {

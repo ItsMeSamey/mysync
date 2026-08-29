@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt::Debug,
+    sync::Arc,
+};
 
 use derive_builder::Builder;
 use hypercore::{replication::SharedCore, AppendOutcome};
@@ -12,12 +16,72 @@ use crate::{
     wchildren, Child, HyperbeeError, KeyValue, Node, Shared, SharedNode,
 };
 
+const MAX_BLOCK_CACHE_ENTRIES: usize = 256;
+const MAX_BLOCK_CACHE_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug)]
+struct CachedBlock {
+    block: Shared<BlockEntry>,
+    bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct BlockCache {
+    entries: BTreeMap<u64, CachedBlock>,
+    insertion_order: VecDeque<u64>,
+    bytes: usize,
+}
+
+impl BlockCache {
+    fn get(&self, seq: &u64) -> Option<Shared<BlockEntry>> {
+        self.entries.get(seq).map(|cached| cached.block.clone())
+    }
+
+    fn insert(&mut self, seq: u64, block: Shared<BlockEntry>, bytes: usize) -> Shared<BlockEntry> {
+        if let Some(cached) = self.entries.get(&seq) {
+            return cached.block.clone();
+        }
+        // Very large decoded mutation blocks are useful once, but retaining even
+        // one would defeat the aggregate cache bound. Encoded bytes are a stable
+        // proxy for decoded allocation size and avoid walking the tree to weigh it.
+        if bytes > MAX_BLOCK_CACHE_BYTES {
+            return block;
+        }
+        while self.entries.len() >= MAX_BLOCK_CACHE_ENTRIES
+            || self.bytes.saturating_add(bytes) > MAX_BLOCK_CACHE_BYTES
+        {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.insertion_order.push_back(seq);
+        self.entries.insert(
+            seq,
+            CachedBlock {
+                block: block.clone(),
+                bytes,
+            },
+        );
+        block
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.insertion_order.clear();
+        self.bytes = 0;
+    }
+}
+
 #[derive(Builder, Debug)]
 #[builder(derive(Debug))]
 /// Interface to the underlying Hypercore
 pub struct Blocks {
     #[builder(default)]
-    cache: Shared<BTreeMap<u64, Shared<BlockEntry>>>,
+    cache: Shared<BlockCache>,
     #[builder(setter(custom))]
     pub(crate) core: SharedCore,
 }
@@ -44,17 +108,16 @@ impl Blocks {
         seq: &u64,
         blocks: Shared<Self>,
     ) -> Result<Shared<BlockEntry>, HyperbeeError> {
-        if let Some(block) = self.cache.read().await.get(seq).cloned() {
+        if let Some(block) = self.cache.read().await.get(seq) {
             return Ok(block);
         }
         trace!("from Hypercore");
-        let block_entry = Arc::new(RwLock::new(
-            self.get_from_core(seq, blocks)
-                .await?
-                .ok_or(HyperbeeError::NoBlockAtSeqError(*seq))?,
-        ));
-        self.cache.write().await.insert(*seq, block_entry.clone());
-        Ok(block_entry)
+        let (entry, bytes) = self
+            .get_from_core(seq, blocks)
+            .await?
+            .ok_or(HyperbeeError::NoBlockAtSeqError(*seq))?;
+        let block_entry = Arc::new(RwLock::new(entry));
+        Ok(self.cache.write().await.insert(*seq, block_entry, bytes))
     }
 
     pub async fn clear_cache(&self) {
@@ -65,11 +128,12 @@ impl Blocks {
         &self,
         seq: &u64,
         blocks: Shared<Self>,
-    ) -> Result<Option<BlockEntry>, HyperbeeError> {
+    ) -> Result<Option<(BlockEntry, usize)>, HyperbeeError> {
         match self.core.get(*seq).await? {
             Some(core_block) => {
+                let bytes = core_block.len();
                 let node = NodeSchema::decode(&core_block[..])?;
-                Ok(Some(BlockEntry::new(node, blocks)?))
+                Ok(Some((BlockEntry::new(node, blocks)?, bytes)))
             }
             None => Ok(None),
         }
@@ -279,5 +343,40 @@ impl Debug for BlockEntry {
         }
         f.debug_list().entries(nodes).finish()?;
         write!(f, "}}")
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn empty_block() -> Shared<BlockEntry> {
+        Arc::new(RwLock::new(BlockEntry {
+            nodes: Vec::new(),
+            key: Vec::new(),
+            value: None,
+        }))
+    }
+
+    #[test]
+    fn block_cache_is_bounded_by_entry_count_and_bytes() {
+        let mut cache = BlockCache::default();
+        for seq in 0..400 {
+            cache.insert(seq, empty_block(), 8 * 1024);
+        }
+        assert!(cache.entries.len() <= MAX_BLOCK_CACHE_ENTRIES);
+        assert!(cache.bytes <= MAX_BLOCK_CACHE_BYTES);
+        assert!(!cache.entries.contains_key(&0));
+        assert!(cache.entries.contains_key(&399));
+    }
+
+    #[test]
+    fn oversized_block_is_not_cached() {
+        let mut cache = BlockCache::default();
+        let block = empty_block();
+        let returned = cache.insert(7, block.clone(), MAX_BLOCK_CACHE_BYTES + 1);
+        assert!(Arc::ptr_eq(&returned, &block));
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.bytes, 0);
     }
 }

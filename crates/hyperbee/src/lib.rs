@@ -30,7 +30,7 @@ mod external;
 use std::{
     fmt::Debug,
     ops::{Deref, Range},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use tokio::sync::RwLock;
@@ -50,6 +50,7 @@ pub use hb::Hyperbee;
 pub use messages::{header::Metadata, Header as HyperbeeHeader};
 
 type Shared<T> = Arc<RwLock<T>>;
+type WeakShared<T> = Weak<RwLock<T>>;
 type SharedNode = Shared<Node>;
 type NodePath = Vec<(SharedNode, usize)>;
 
@@ -104,16 +105,24 @@ impl Child {
 }
 
 struct Children {
-    blocks: Shared<Blocks>,
+    blocks: WeakShared<Blocks>,
     children: RwLock<Vec<Child>>,
 }
 
 impl Children {
     fn new(blocks: Shared<Blocks>, children: Vec<Child>) -> Self {
         Self {
-            blocks,
+            blocks: Arc::downgrade(&blocks),
             children: RwLock::new(children),
         }
+    }
+
+    fn blocks(&self) -> Result<Shared<Blocks>, HyperbeeError> {
+        self.blocks.upgrade().ok_or_else(|| {
+            HyperbeeError::CorruptTree(
+                "block store was dropped while a node is still in use".into(),
+            )
+        })
     }
 
     #[tracing::instrument(skip(self, new_children))]
@@ -151,11 +160,11 @@ impl Children {
             })?;
             (child_ref.seq, child_ref.offset)
         };
-        let block = self
-            .blocks
+        let blocks = self.blocks()?;
+        let block = blocks
             .read()
             .await
-            .get(&seq, self.blocks.clone())
+            .get(&seq, blocks.clone())
             .await?;
         let node = block.read().await.get_tree_node(offset)?;
         Ok(node)
@@ -192,15 +201,13 @@ pub(crate) use wchildren;
 struct Node {
     keys: Vec<KeyValue>,
     children: Children,
-    blocks: Shared<Blocks>,
 }
 
 impl Node {
     fn new(keys: Vec<KeyValue>, children: Vec<Child>, blocks: Shared<Blocks>) -> Self {
         Node {
             keys,
-            children: Children::new(blocks.clone(), children),
-            blocks,
+            children: Children::new(blocks, children),
         }
     }
 
@@ -252,26 +259,15 @@ impl Node {
                 self.keys.len()
             ))
         })?;
-        let key = self
-            .blocks
+        let blocks = self.children.blocks()?;
+        let block = blocks
             .read()
             .await
-            .get(&seq, self.blocks.clone())
-            .await?
-            .read()
-            .await
-            .key
-            .clone();
-        let value = self
-            .blocks
-            .read()
-            .await
-            .get(&seq, self.blocks.clone())
-            .await?
-            .read()
-            .await
-            .value
-            .clone();
+            .get(&seq, blocks.clone())
+            .await?;
+        let block = block.read().await;
+        let key = block.key.clone();
+        let value = block.value.clone();
         Ok(KeyValueData { seq, key, value })
     }
 

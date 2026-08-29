@@ -319,8 +319,8 @@ impl Hyperbee {
         let block = crate::blocks::BlockEntry::new(entry, blocks)?;
         Ok(Some(KeyValueData {
             seq,
-            key: block.key.clone(),
-            value: block.value.clone(),
+            key: block.key,
+            value: block.value,
         }))
     }
 
@@ -520,26 +520,69 @@ impl Hyperbee {
         mut config: TraverseConfig,
     ) -> Result<impl Stream<Item = Result<DiffEntry, HyperbeeError>> + use<>, HyperbeeError> {
         let limit = config.limit.take().unwrap_or(usize::MAX);
+        // The existing API emits diffs in ascending key order even when the
+        // caller requests a reverse traversal. Normalize both inputs to that
+        // canonical order so they can be merged without materializing either tree.
+        config.reversed = false;
         let other = self.checkout(other_version).await?;
-        let left = collect_entries(self.traverse(config.clone()).await?).await?;
-        let right = collect_entries(other.traverse(config).await?).await?;
-        let mut keys: Vec<Vec<u8>> = left.keys().chain(right.keys()).cloned().collect();
-        keys.sort();
-        keys.dedup();
-        let entries = keys
-            .into_iter()
-            .filter_map(|key| {
-                let l = left.get(&key).cloned();
-                let r = right.get(&key).cloned();
-                if l.as_ref().map(|v| v.seq) == r.as_ref().map(|v| v.seq) {
-                    None
-                } else {
-                    Some(Ok(DiffEntry { left: l, right: r }))
+        let mut left = self.traverse(config.clone()).await?;
+        let mut right = other.traverse(config).await?;
+        let stream = try_stream! {
+            let mut left_entry = left.next().await.transpose()?;
+            let mut right_entry = right.next().await.transpose()?;
+            let mut emitted = 0usize;
+            while emitted < limit && (left_entry.is_some() || right_entry.is_some()) {
+                match (left_entry.is_some(), right_entry.is_some()) {
+                    (true, true) => {
+                        let ordering = left_entry
+                            .as_ref()
+                            .unwrap()
+                            .key
+                            .cmp(&right_entry.as_ref().unwrap().key);
+                        match ordering {
+                            std::cmp::Ordering::Less => {
+                                let current = left_entry.take();
+                                left_entry = left.next().await.transpose()?;
+                                emitted += 1;
+                                yield DiffEntry { left: current, right: None };
+                            }
+                            std::cmp::Ordering::Greater => {
+                                let previous = right_entry.take();
+                                right_entry = right.next().await.transpose()?;
+                                emitted += 1;
+                                yield DiffEntry { left: None, right: previous };
+                            }
+                            std::cmp::Ordering::Equal => {
+                                let changed = left_entry.as_ref().unwrap().seq
+                                    != right_entry.as_ref().unwrap().seq;
+                                let current = left_entry.take();
+                                let previous = right_entry.take();
+                                left_entry = left.next().await.transpose()?;
+                                right_entry = right.next().await.transpose()?;
+                                if changed {
+                                    emitted += 1;
+                                    yield DiffEntry { left: current, right: previous };
+                                }
+                            }
+                        }
+                    }
+                    (true, false) => {
+                        let current = left_entry.take();
+                        left_entry = left.next().await.transpose()?;
+                        emitted += 1;
+                        yield DiffEntry { left: current, right: None };
+                    }
+                    (false, true) => {
+                        let previous = right_entry.take();
+                        right_entry = right.next().await.transpose()?;
+                        emitted += 1;
+                        yield DiffEntry { left: None, right: previous };
+                    }
+                    (false, false) => break,
                 }
-            })
-            .take(limit)
-            .collect::<Vec<_>>();
-        Ok(futures_lite::stream::iter(entries))
+            }
+        };
+        Ok(stream)
     }
 
     /// Watch version transitions on the main bee.
@@ -643,17 +686,6 @@ impl Hyperbee {
             result
         }))
     }
-}
-
-async fn collect_entries(
-    mut stream: KeyDataStream,
-) -> Result<BTreeMap<Vec<u8>, KeyValueData>, HyperbeeError> {
-    let mut entries = BTreeMap::new();
-    while let Some(entry) = stream.next().await {
-        let entry = entry?;
-        entries.insert(entry.key.clone(), entry);
-    }
-    Ok(entries)
 }
 
 async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, HyperbeeError> {

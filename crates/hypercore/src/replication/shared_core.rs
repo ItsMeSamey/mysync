@@ -3667,7 +3667,10 @@ impl SharedCore {
         match self.encryption_mode() {
             SessionEncryption::Disabled => {
                 return match self.get_raw_with_options_inner(index, options).await? {
-                    Some(block) => Ok(Some(Self::decode_value(value_encoding.as_ref(), &block)?)),
+                    Some(block) => Ok(Some(Self::decode_owned_value(
+                        value_encoding.as_ref(),
+                        block,
+                    )?)),
                     None => Ok(None),
                 };
             }
@@ -3685,7 +3688,10 @@ impl SharedCore {
                 }
                 let padding = provider.padding(context, index).min(block.len());
                 block.drain(..padding);
-                return Ok(Some(Self::decode_value(value_encoding.as_ref(), &block)?));
+                return Ok(Some(Self::decode_owned_value(
+                    value_encoding.as_ref(),
+                    block,
+                )?));
             }
             SessionEncryption::Inherit => {}
         }
@@ -3698,7 +3704,7 @@ impl SharedCore {
                 let padding = crate::crypto::DefaultEncryption::PADDING.min(block.len());
                 block.drain(..padding);
             }
-            return Ok(Some(Self::decode_value(value_encoding.as_ref(), &block)?));
+            return Ok(Some(Self::decode_owned_value(value_encoding.as_ref(), block)?));
         }
         self.ensure_open()?;
         let wait = options.wait.unwrap_or(self.wait);
@@ -3731,26 +3737,41 @@ impl SharedCore {
                     return Ok(None);
                 }
                 if let Some(value) = self.state.lock().await.get_local(index).await? {
-                    return Ok(Some(Self::decode_value(value_encoding.as_ref(), &value)?));
+                    return Ok(Some(Self::decode_owned_value(
+                        value_encoding.as_ref(),
+                        value,
+                    )?));
                 }
                 if let Some(parent) = dependency_parent.as_ref()
                     && let Some(value) = parent.lock().await.get_local(index).await?
                 {
-                    return Ok(Some(Self::decode_value(value_encoding.as_ref(), &value)?));
+                    return Ok(Some(Self::decode_owned_value(
+                        value_encoding.as_ref(),
+                        value,
+                    )?));
                 }
             } else if let Some(parent) = dependency_parent.as_ref() {
                 if let Some(value) = parent.lock().await.get_local(index).await? {
-                    return Ok(Some(Self::decode_value(value_encoding.as_ref(), &value)?));
+                    return Ok(Some(Self::decode_owned_value(
+                        value_encoding.as_ref(),
+                        value,
+                    )?));
                 }
             } else if let Some(value) = self.state.lock().await.get_local(index).await? {
-                return Ok(Some(Self::decode_value(value_encoding.as_ref(), &value)?));
+                return Ok(Some(Self::decode_owned_value(
+                    value_encoding.as_ref(),
+                    value,
+                )?));
             }
             if self.kind == SessionKind::Snapshot {
                 self.check_snapshot_index(index)?;
                 let value = self.family.root.lock().await.get_local(index).await?;
                 self.check_snapshot_index(index)?;
                 if let Some(value) = value {
-                    return Ok(Some(Self::decode_value(value_encoding.as_ref(), &value)?));
+                    return Ok(Some(Self::decode_owned_value(
+                        value_encoding.as_ref(),
+                        value,
+                    )?));
                 }
             }
             if !wait {
@@ -3788,19 +3809,19 @@ impl SharedCore {
         }
     }
 
-    fn decode_value(
+    fn decode_owned_value(
         encoding: Option<&Arc<dyn ValueEncoding>>,
-        value: &[u8],
+        value: Vec<u8>,
     ) -> Result<Vec<u8>, HypercoreError> {
         match encoding {
             Some(encoding) => {
                 encoding
-                    .decode(value)
+                    .decode(&value)
                     .map_err(|error| HypercoreError::DecodingError {
                         context: error.to_string(),
                     })
             }
-            None => Ok(value.to_vec()),
+            None => Ok(value),
         }
     }
 
@@ -4375,17 +4396,26 @@ impl SharedCore {
             key_pair,
             writable: options.writable || unsigned,
         };
-        let values: Vec<Vec<u8>> = batch
-            .as_ref()
-            .iter()
-            .map(|value| value.as_ref().to_vec())
-            .collect();
-        let encoded = if let Some(encoder) = self
+        let batch = batch.as_ref();
+        let encoder = self
             .local
             .encode_batch
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        {
+            .clone();
+        let value_encoding = self
+            .local
+            .value_encoding
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mode = self.encryption_mode();
+        let append_start = self.state.lock().await.length();
+        let outcome = if let Some(encoder) = encoder {
+            // Batch encoders own their API input, so this is the one path where
+            // an input copy is unavoidable before application encoding.
+            let values: Vec<Vec<u8>> = batch
+                .iter()
+                .map(|value| value.as_ref().to_vec())
+                .collect();
             let encoded = encoder.encode_batch(&values)?;
             if encoded.len() != values.len() {
                 return Err(HypercoreError::BadArgument {
@@ -4396,36 +4426,69 @@ impl SharedCore {
                     ),
                 });
             }
-            encoded
-        } else if let Some(encoding) = self
-            .local
-            .value_encoding
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        {
-            values
+            self.append_prepared_batch(
+                &encoded,
+                core_options,
+                encryption_fork,
+                mode,
+                append_start,
+            )
+            .await?
+        } else if let Some(encoding) = value_encoding {
+            let encoded = batch
                 .iter()
-                .map(|value| encoding.encode(value))
-                .collect::<Result<Vec<_>, _>>()?
+                .map(|value| encoding.encode(value.as_ref()))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.append_prepared_batch(
+                &encoded,
+                core_options,
+                encryption_fork,
+                mode,
+                append_start,
+            )
+            .await?
         } else {
-            values
+            // Preserve the caller's borrowed batch all the way into Hypercore.
+            // Large Hyperblobs appends otherwise paid for a full duplicate batch.
+            self.append_prepared_batch(
+                batch,
+                core_options,
+                encryption_fork,
+                mode,
+                append_start,
+            )
+            .await?
         };
-        let mode = self.encryption_mode();
-        let append_start = self.state.lock().await.length();
-        let outcome = match mode {
+        if let Some(branch) = self.branch.as_ref() {
+            branch.record_available(append_start, outcome.length);
+        }
+        self.notify_default_append(append_start, outcome.length.saturating_sub(append_start))
+            .await;
+        Ok(outcome)
+    }
+
+    async fn append_prepared_batch<A: AsRef<[u8]>>(
+        &self,
+        encoded: &[A],
+        core_options: AppendOptions<'_>,
+        encryption_fork: Option<u64>,
+        mode: SessionEncryption,
+        append_start: u64,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        match mode {
             SessionEncryption::Inherit => {
                 self.state
                     .lock()
                     .await
-                    .append_session(&encoded, core_options, encryption_fork)
-                    .await?
+                    .append_session(encoded, core_options, encryption_fork)
+                    .await
             }
             SessionEncryption::Disabled => {
                 self.state
                     .lock()
                     .await
-                    .append_session_encoded(&encoded, core_options)
-                    .await?
+                    .append_session_encoded(encoded, core_options)
+                    .await
             }
             SessionEncryption::Custom(provider) => {
                 let context = self.encryption_context().await?;
@@ -4435,6 +4498,7 @@ impl SharedCore {
                 let padding = provider.padding(context, append_start);
                 let mut encrypted = Vec::with_capacity(encoded.len());
                 for (offset, source) in encoded.iter().enumerate() {
+                    let source = source.as_ref();
                     let length = padding.checked_add(source.len()).ok_or_else(|| {
                         HypercoreError::BadArgument {
                             context: "Encrypted application block length overflow".into(),
@@ -4451,15 +4515,9 @@ impl SharedCore {
                     .lock()
                     .await
                     .append_session_encoded(&encrypted, core_options)
-                    .await?
+                    .await
             }
-        };
-        if let Some(branch) = self.branch.as_ref() {
-            branch.record_available(append_start, outcome.length);
         }
-        self.notify_default_append(append_start, outcome.length.saturating_sub(append_start))
-            .await;
-        Ok(outcome)
     }
 
     /// Truncate this session state.

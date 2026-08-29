@@ -13789,24 +13789,45 @@ fn state_fingerprint<T: Serialize>(value: &T) -> String {
     hex::encode(writer.0.finalize())
 }
 
-fn refresh_entity_revision_set(
-    state: &mut ServiceState,
-    current: BTreeMap<String, String>,
-    fingerprints: &mut BTreeMap<String, String>,
-    revisions: &mut BTreeMap<String, String>,
-    tombstones: &mut BTreeMap<String, String>,
-    section_revision: &str,
-    mut rollback: Option<&mut AccountEntityMetadataRollback>,
-) -> Result<bool, String> {
-    let removed: Vec<String> = fingerprints
+struct EntityRevisionPlan {
+    removed: Vec<String>,
+    missing_revisions: Vec<String>,
+    changed: Vec<(String, String)>,
+}
+
+fn plan_entity_revision_set<'a>(
+    current: impl IntoIterator<Item = (Cow<'a, str>, String)>,
+    fingerprints: &BTreeMap<String, String>,
+    revisions: &BTreeMap<String, String>,
+    tombstones: &BTreeMap<String, String>,
+) -> Result<EntityRevisionPlan, String> {
+    let mut current_ids = HashSet::new();
+    let mut missing_revisions = Vec::new();
+    let mut changed = Vec::new();
+    let mut resurrected = 0_usize;
+
+    for (id, fingerprint) in current {
+        let fingerprint_unchanged = fingerprints.get(id.as_ref()) == Some(&fingerprint);
+        if fingerprint_unchanged {
+            if !revisions.contains_key(id.as_ref()) {
+                missing_revisions.push(id.to_string());
+            }
+        } else {
+            if !fingerprints.contains_key(id.as_ref()) && tombstones.contains_key(id.as_ref()) {
+                resurrected += 1;
+            }
+            changed.push((id.to_string(), fingerprint));
+        }
+        current_ids.insert(id);
+    }
+
+    let removed = fingerprints
         .keys()
-        .filter(|id| !current.contains_key(*id))
+        .filter(|id| !current_ids.contains(id.as_str()))
         .cloned()
-        .collect();
-    let resurrected = current
-        .keys()
-        .filter(|id| !fingerprints.contains_key(*id) && tombstones.contains_key(*id))
-        .count();
+        .collect::<Vec<_>>();
+    missing_revisions.sort();
+    changed.sort_by(|left, right| left.0.cmp(&right.0));
     let new_tombstones = removed
         .iter()
         .filter(|id| !tombstones.contains_key(*id))
@@ -13819,8 +13840,24 @@ fn refresh_entity_revision_set(
         return Err("account entity tombstone limit reached".into());
     }
 
-    let mut changed = false;
-    for id in removed {
+    Ok(EntityRevisionPlan {
+        removed,
+        missing_revisions,
+        changed,
+    })
+}
+
+fn apply_entity_revision_plan(
+    state: &mut ServiceState,
+    plan: EntityRevisionPlan,
+    fingerprints: &mut BTreeMap<String, String>,
+    revisions: &mut BTreeMap<String, String>,
+    tombstones: &mut BTreeMap<String, String>,
+    section_revision: &str,
+    mut rollback: Option<&mut AccountEntityMetadataRollback>,
+) -> Result<bool, String> {
+    let mut changed_any = false;
+    for id in plan.removed {
         let revision = next_state_revision(state)?;
         if let Some(rollback) = rollback.as_deref_mut() {
             rollback.snapshot_entry(&id, revisions, tombstones, fingerprints);
@@ -13828,27 +13865,23 @@ fn refresh_entity_revision_set(
         fingerprints.remove(&id);
         revisions.remove(&id);
         tombstones.insert(id, revision);
-        changed = true;
+        changed_any = true;
     }
 
-    for (id, fingerprint) in current {
-        let fingerprint_unchanged = fingerprints.get(&id) == Some(&fingerprint);
-        if fingerprint_unchanged {
-            if !revisions.contains_key(&id) {
-                let revision = if section_revision.is_empty() {
-                    next_state_revision(state)?
-                } else {
-                    section_revision.to_string()
-                };
-                if let Some(rollback) = rollback.as_deref_mut() {
-                    rollback.snapshot_entry(&id, revisions, tombstones, fingerprints);
-                }
-                revisions.insert(id, revision);
-                changed = true;
-            }
-            continue;
+    for id in plan.missing_revisions {
+        let revision = if section_revision.is_empty() {
+            next_state_revision(state)?
+        } else {
+            section_revision.to_string()
+        };
+        if let Some(rollback) = rollback.as_deref_mut() {
+            rollback.snapshot_entry(&id, revisions, tombstones, fingerprints);
         }
+        revisions.insert(id, revision);
+        changed_any = true;
+    }
 
+    for (id, fingerprint) in plan.changed {
         let revision = next_state_revision(state)?;
         if let Some(rollback) = rollback.as_deref_mut() {
             rollback.snapshot_entry(&id, revisions, tombstones, fingerprints);
@@ -13856,10 +13889,11 @@ fn refresh_entity_revision_set(
         revisions.insert(id.clone(), revision);
         tombstones.remove(&id);
         fingerprints.insert(id, fingerprint);
-        changed = true;
+        changed_any = true;
     }
-    Ok(changed)
+    Ok(changed_any)
 }
+
 
 fn refresh_account_entity_fingerprints_touched(
     state: &mut ServiceState,
@@ -14047,123 +14081,20 @@ fn refresh_account_entity_fingerprints_scoped(
 }
 
 fn refresh_account_entity_revisions(state: &mut ServiceState) -> Result<bool, String> {
-    let mut fingerprints = std::mem::take(&mut state.account_entity_fingerprints);
-    let mut revisions = std::mem::take(&mut state.account_entity_revisions);
-
-    let apps = state
-        .apps
-        .iter()
-        .map(|item| (item.id.clone(), state_fingerprint(item)))
-        .collect();
-    let resources = state
-        .resources
-        .iter()
-        .map(|item| (resource_entity_id(&item.key), state_fingerprint(item)))
-        .collect();
-    let people = state
-        .people
-        .iter()
-        .map(|item| (item.public_key.clone(), state_fingerprint(item)))
-        .collect();
-    let requests = state
-        .connection_requests
-        .iter()
-        .map(|item| (connection_request_entity_id(item), state_fingerprint(item)))
-        .collect();
-    let decisions = state
-        .pending_connection_decisions
-        .iter()
-        .map(|(id, value)| (id.clone(), state_fingerprint(value)))
-        .collect();
-    let disconnects = state
-        .pending_disconnects
-        .iter()
-        .map(|(id, value)| (id.clone(), state_fingerprint(value)))
-        .collect();
-    let tunnels = state
-        .tunnels
-        .iter()
-        .map(|item| (tunnel_entity_id(item), state_fingerprint(item)))
-        .collect();
-
-    let mut changed = false;
-    let section = state.account_state_revisions.apps.clone();
-    changed |= refresh_entity_revision_set(
+    refresh_account_entity_revisions_scoped(
         state,
-        apps,
-        &mut fingerprints.apps,
-        &mut revisions.apps,
-        &mut revisions.app_tombstones,
-        &section,
+        AccountStateSyncChangeMask {
+            apps: true,
+            resources: true,
+            people: true,
+            connection_requests: true,
+            pending_connection_decisions: true,
+            pending_disconnects: true,
+            tunnels: true,
+            ..Default::default()
+        },
         None,
-    )?;
-    let section = state.account_state_revisions.resources.clone();
-    changed |= refresh_entity_revision_set(
-        state,
-        resources,
-        &mut fingerprints.resources,
-        &mut revisions.resources,
-        &mut revisions.resource_tombstones,
-        &section,
-        None,
-    )?;
-    let section = state.account_state_revisions.people.clone();
-    changed |= refresh_entity_revision_set(
-        state,
-        people,
-        &mut fingerprints.people,
-        &mut revisions.people,
-        &mut revisions.people_tombstones,
-        &section,
-        None,
-    )?;
-    let section = state.account_state_revisions.connection_requests.clone();
-    changed |= refresh_entity_revision_set(
-        state,
-        requests,
-        &mut fingerprints.connection_requests,
-        &mut revisions.connection_requests,
-        &mut revisions.connection_request_tombstones,
-        &section,
-        None,
-    )?;
-    let section = state
-        .account_state_revisions
-        .pending_connection_decisions
-        .clone();
-    changed |= refresh_entity_revision_set(
-        state,
-        decisions,
-        &mut fingerprints.pending_connection_decisions,
-        &mut revisions.pending_connection_decisions,
-        &mut revisions.pending_connection_decision_tombstones,
-        &section,
-        None,
-    )?;
-    let section = state.account_state_revisions.pending_disconnects.clone();
-    changed |= refresh_entity_revision_set(
-        state,
-        disconnects,
-        &mut fingerprints.pending_disconnects,
-        &mut revisions.pending_disconnects,
-        &mut revisions.pending_disconnect_tombstones,
-        &section,
-        None,
-    )?;
-    let section = state.account_state_revisions.tunnels.clone();
-    changed |= refresh_entity_revision_set(
-        state,
-        tunnels,
-        &mut fingerprints.tunnels,
-        &mut revisions.tunnels,
-        &mut revisions.tunnel_tombstones,
-        &section,
-        None,
-    )?;
-
-    state.account_entity_fingerprints = fingerprints;
-    state.account_entity_revisions = revisions;
-    Ok(changed)
+    )
 }
 
 fn refresh_account_state_revisions(state: &mut ServiceState) -> Result<bool, String> {
@@ -14243,7 +14174,6 @@ fn refresh_account_entity_revisions_scoped(
     macro_rules! refresh_section {
         ($enabled:expr, $current:expr, $fingerprints:ident, $revisions:ident, $tombstones:ident, $section:ident, $rollback:ident) => {
             if $enabled {
-                let current = $current;
                 let mut fingerprints =
                     std::mem::take(&mut state.account_entity_fingerprints.$fingerprints);
                 let mut revisions =
@@ -14251,18 +14181,26 @@ fn refresh_account_entity_revisions_scoped(
                 let mut tombstones =
                     std::mem::take(&mut state.account_entity_revisions.$tombstones);
                 let section = state.account_state_revisions.$section.clone();
+                let plan = plan_entity_revision_set(
+                    $current,
+                    &fingerprints,
+                    &revisions,
+                    &tombstones,
+                );
                 let entity_rollback = rollback
                     .as_deref_mut()
                     .map(|rollback| &mut rollback.$rollback);
-                let result = refresh_entity_revision_set(
-                    state,
-                    current,
-                    &mut fingerprints,
-                    &mut revisions,
-                    &mut tombstones,
-                    &section,
-                    entity_rollback,
-                );
+                let result = plan.and_then(|plan| {
+                    apply_entity_revision_plan(
+                        state,
+                        plan,
+                        &mut fingerprints,
+                        &mut revisions,
+                        &mut tombstones,
+                        &section,
+                        entity_rollback,
+                    )
+                });
                 state.account_entity_fingerprints.$fingerprints = fingerprints;
                 state.account_entity_revisions.$revisions = revisions;
                 state.account_entity_revisions.$tombstones = tombstones;
@@ -14276,8 +14214,7 @@ fn refresh_account_entity_revisions_scoped(
         state
             .apps
             .iter()
-            .map(|item| (item.id.clone(), state_fingerprint(item)))
-            .collect(),
+            .map(|item| (Cow::Borrowed(item.id.as_str()), state_fingerprint(item))),
         apps,
         apps,
         app_tombstones,
@@ -14286,11 +14223,12 @@ fn refresh_account_entity_revisions_scoped(
     );
     refresh_section!(
         mask.resources,
-        state
-            .resources
-            .iter()
-            .map(|item| (resource_entity_id(&item.key), state_fingerprint(item)))
-            .collect(),
+        state.resources.iter().map(|item| {
+            (
+                Cow::Owned(resource_entity_id(&item.key)),
+                state_fingerprint(item),
+            )
+        }),
         resources,
         resources,
         resource_tombstones,
@@ -14299,11 +14237,12 @@ fn refresh_account_entity_revisions_scoped(
     );
     refresh_section!(
         mask.people,
-        state
-            .people
-            .iter()
-            .map(|item| (item.public_key.clone(), state_fingerprint(item)))
-            .collect(),
+        state.people.iter().map(|item| {
+            (
+                Cow::Borrowed(item.public_key.as_str()),
+                state_fingerprint(item),
+            )
+        }),
         people,
         people,
         people_tombstones,
@@ -14312,11 +14251,12 @@ fn refresh_account_entity_revisions_scoped(
     );
     refresh_section!(
         mask.connection_requests,
-        state
-            .connection_requests
-            .iter()
-            .map(|item| (connection_request_entity_id(item), state_fingerprint(item)))
-            .collect(),
+        state.connection_requests.iter().map(|item| {
+            (
+                Cow::Owned(connection_request_entity_id(item)),
+                state_fingerprint(item),
+            )
+        }),
         connection_requests,
         connection_requests,
         connection_request_tombstones,
@@ -14325,11 +14265,9 @@ fn refresh_account_entity_revisions_scoped(
     );
     refresh_section!(
         mask.pending_connection_decisions,
-        state
-            .pending_connection_decisions
-            .iter()
-            .map(|(id, value)| (id.clone(), state_fingerprint(value)))
-            .collect(),
+        state.pending_connection_decisions.iter().map(|(id, value)| {
+            (Cow::Borrowed(id.as_str()), state_fingerprint(value))
+        }),
         pending_connection_decisions,
         pending_connection_decisions,
         pending_connection_decision_tombstones,
@@ -14338,11 +14276,9 @@ fn refresh_account_entity_revisions_scoped(
     );
     refresh_section!(
         mask.pending_disconnects,
-        state
-            .pending_disconnects
-            .iter()
-            .map(|(id, value)| (id.clone(), state_fingerprint(value)))
-            .collect(),
+        state.pending_disconnects.iter().map(|(id, value)| {
+            (Cow::Borrowed(id.as_str()), state_fingerprint(value))
+        }),
         pending_disconnects,
         pending_disconnects,
         pending_disconnect_tombstones,
@@ -14351,11 +14287,9 @@ fn refresh_account_entity_revisions_scoped(
     );
     refresh_section!(
         mask.tunnels,
-        state
-            .tunnels
-            .iter()
-            .map(|item| (tunnel_entity_id(item), state_fingerprint(item)))
-            .collect(),
+        state.tunnels.iter().map(|item| {
+            (Cow::Owned(tunnel_entity_id(item)), state_fingerprint(item))
+        }),
         tunnels,
         tunnels,
         tunnel_tombstones,

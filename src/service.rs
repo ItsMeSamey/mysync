@@ -14637,41 +14637,78 @@ fn valid_tunnel_record_shape(tunnel: &TunnelRecord) -> bool {
         && tunnel.allowed.iter().all(valid_target_shape)
 }
 
-fn tombstone_union_within_limit(
-    local_tombstones: &BTreeMap<String, String>,
-    incoming_tombstones: &BTreeMap<String, String>,
-    local_active: &BTreeSet<String>,
-    incoming_active: &BTreeSet<String>,
+fn tombstone_union_within_limit<'a, L, I>(
+    local_tombstones: &'a BTreeMap<String, String>,
+    incoming_tombstones: &'a BTreeMap<String, String>,
+    local_active: L,
+    incoming_active: I,
     local_revisions: &BTreeMap<String, String>,
     incoming_revisions: &BTreeMap<String, String>,
     section_revision: &str,
     current_section_revision: &str,
-) -> bool {
+) -> bool
+where
+    L: IntoIterator<Item = Cow<'a, str>>,
+    I: IntoIterator<Item = Cow<'a, str>>,
+{
     let explicit_metadata = !incoming_revisions.is_empty() || !incoming_tombstones.is_empty();
     if !explicit_metadata && !revision_is_newer(section_revision, current_section_revision) {
         return true;
     }
-    // We only need membership and a final count. Borrow tombstone IDs instead of
-    // cloning every key into another owned tree during replication preflight.
+    // Borrow existing tombstone IDs. Incoming active IDs are streamed directly for
+    // modern entity-aware frames; only legacy whole-section snapshots need to retain
+    // their active membership while finding implied deletions.
     let mut projected = local_tombstones
         .keys()
-        .map(String::as_str)
+        .map(|id| Cow::Borrowed(id.as_str()))
         .collect::<HashSet<_>>();
 
-    for id in incoming_active {
-        let revision = incoming_revisions
-            .get(id)
-            .map(String::as_str)
-            .unwrap_or(section_revision);
-        if revision.is_empty() {
-            continue;
+    if explicit_metadata {
+        for id in incoming_active {
+            let id = id.as_ref();
+            let revision = incoming_revisions
+                .get(id)
+                .map(String::as_str)
+                .unwrap_or(section_revision);
+            if revision.is_empty() {
+                continue;
+            }
+            let current_revision = local_revisions.get(id).map(String::as_str).unwrap_or("");
+            let tombstone_revision = local_tombstones.get(id).map(String::as_str).unwrap_or("");
+            if revision_is_newer(revision, current_revision)
+                && revision_is_newer(revision, tombstone_revision)
+            {
+                projected.remove(id);
+            }
         }
-        let current_revision = local_revisions.get(id).map(String::as_str).unwrap_or("");
-        let tombstone_revision = local_tombstones.get(id).map(String::as_str).unwrap_or("");
-        if revision_is_newer(revision, current_revision)
-            && revision_is_newer(revision, tombstone_revision)
-        {
-            projected.remove(id.as_str());
+    } else {
+        let incoming_active = incoming_active.into_iter().collect::<HashSet<_>>();
+        for id in &incoming_active {
+            let id = id.as_ref();
+            if section_revision.is_empty() {
+                continue;
+            }
+            let current_revision = local_revisions.get(id).map(String::as_str).unwrap_or("");
+            let tombstone_revision = local_tombstones.get(id).map(String::as_str).unwrap_or("");
+            if revision_is_newer(section_revision, current_revision)
+                && revision_is_newer(section_revision, tombstone_revision)
+            {
+                projected.remove(id);
+            }
+        }
+        if !section_revision.is_empty() {
+            for id in local_active {
+                if incoming_active.contains(id.as_ref()) {
+                    continue;
+                }
+                let current_revision = local_revisions
+                    .get(id.as_ref())
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if revision_is_newer(section_revision, current_revision) {
+                    projected.insert(id);
+                }
+            }
         }
     }
 
@@ -14681,16 +14718,7 @@ fn tombstone_union_within_limit(
         if revision_is_newer(revision, current_revision)
             && revision_is_newer(revision, tombstone_revision)
         {
-            projected.insert(id.as_str());
-        }
-    }
-
-    if !explicit_metadata && !section_revision.is_empty() {
-        for id in local_active.iter().filter(|id| !incoming_active.contains(*id)) {
-            let current_revision = local_revisions.get(id).map(String::as_str).unwrap_or("");
-            if revision_is_newer(section_revision, current_revision) {
-                projected.insert(id.as_str());
-            }
+            projected.insert(Cow::Borrowed(id.as_str()));
         }
     }
 
@@ -14725,30 +14753,20 @@ fn account_tombstone_merge_within_limits(
         ) => {{
             let explicit_metadata =
                 !$incoming_revisions.is_empty() || !$incoming_tombstones.is_empty();
-            if explicit_metadata
-                || revision_is_newer($section_revision, $current_section_revision)
-            {
-                // Keep only one section's active-ID indexes alive at a time. Modern
-                // entity-aware frames never need the local-active index at all;
-                // legacy whole-section frames need it only when their revision wins.
-                let local_active = if explicit_metadata {
-                    BTreeSet::new()
-                } else {
-                    $local_active
-                };
-                let incoming_active = $incoming_active;
-                if !tombstone_union_within_limit(
+            if (explicit_metadata
+                || revision_is_newer($section_revision, $current_section_revision))
+                && !tombstone_union_within_limit(
                     $local_tombstones,
                     $incoming_tombstones,
-                    &local_active,
-                    &incoming_active,
+                    $local_active,
+                    $incoming_active,
                     $local_revisions,
                     $incoming_revisions,
                     $section_revision,
                     $current_section_revision,
-                ) {
-                    return false;
-                }
+                )
+            {
+                return false;
             }
         }};
     }
@@ -14756,8 +14774,8 @@ fn account_tombstone_merge_within_limits(
     check_section!(
         &local.app_tombstones,
         &incoming.app_tombstones,
-        state.apps.iter().map(|item| item.id.clone()).collect::<BTreeSet<_>>(),
-        apps.iter().map(|item| item.id.clone()).collect::<BTreeSet<_>>(),
+        state.apps.iter().map(|item| Cow::Borrowed(item.id.as_str())),
+        apps.iter().map(|item| Cow::Borrowed(item.id.as_str())),
         &local.apps,
         &incoming.apps,
         &effective.apps,
@@ -14769,12 +14787,10 @@ fn account_tombstone_merge_within_limits(
         state
             .resources
             .iter()
-            .map(|item| resource_entity_id(&item.key))
-            .collect::<BTreeSet<_>>(),
+            .map(|item| Cow::Owned(resource_entity_id(&item.key))),
         resources
             .iter()
-            .map(|item| resource_entity_id(&item.key))
-            .collect::<BTreeSet<_>>(),
+            .map(|item| Cow::Owned(resource_entity_id(&item.key))),
         &local.resources,
         &incoming.resources,
         &effective.resources,
@@ -14786,12 +14802,10 @@ fn account_tombstone_merge_within_limits(
         state
             .people
             .iter()
-            .map(|item| item.public_key.clone())
-            .collect::<BTreeSet<_>>(),
+            .map(|item| Cow::Borrowed(item.public_key.as_str())),
         people
             .iter()
-            .map(|item| item.public_key.clone())
-            .collect::<BTreeSet<_>>(),
+            .map(|item| Cow::Borrowed(item.public_key.as_str())),
         &local.people,
         &incoming.people,
         &effective.people,
@@ -14803,12 +14817,10 @@ fn account_tombstone_merge_within_limits(
         state
             .connection_requests
             .iter()
-            .map(connection_request_entity_id)
-            .collect::<BTreeSet<_>>(),
+            .map(|item| Cow::Owned(connection_request_entity_id(item))),
         connection_requests
             .iter()
-            .map(connection_request_entity_id)
-            .collect::<BTreeSet<_>>(),
+            .map(|item| Cow::Owned(connection_request_entity_id(item))),
         &local.connection_requests,
         &incoming.connection_requests,
         &effective.connection_requests,
@@ -14820,12 +14832,10 @@ fn account_tombstone_merge_within_limits(
         state
             .pending_connection_decisions
             .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>(),
+            .map(|id| Cow::Borrowed(id.as_str())),
         pending_connection_decisions
             .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>(),
+            .map(|id| Cow::Borrowed(id.as_str())),
         &local.pending_connection_decisions,
         &incoming.pending_connection_decisions,
         &effective.pending_connection_decisions,
@@ -14837,12 +14847,10 @@ fn account_tombstone_merge_within_limits(
         state
             .pending_disconnects
             .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>(),
+            .map(|id| Cow::Borrowed(id.as_str())),
         pending_disconnects
             .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>(),
+            .map(|id| Cow::Borrowed(id.as_str())),
         &local.pending_disconnects,
         &incoming.pending_disconnects,
         &effective.pending_disconnects,
@@ -14854,18 +14862,15 @@ fn account_tombstone_merge_within_limits(
         state
             .tunnels
             .iter()
-            .map(tunnel_entity_id)
-            .collect::<BTreeSet<_>>(),
+            .map(|item| Cow::Owned(tunnel_entity_id(item))),
         tunnels
             .iter()
-            .map(tunnel_entity_id)
-            .collect::<BTreeSet<_>>(),
+            .map(|item| Cow::Owned(tunnel_entity_id(item))),
         &local.tunnels,
         &incoming.tunnels,
         &effective.tunnels,
         &state.account_state_revisions.tunnels
     );
-
     true
 }
 
@@ -17100,8 +17105,8 @@ mod tests {
         assert!(tombstone_union_within_limit(
             &local_tombstones,
             &BTreeMap::new(),
-            &local_active,
-            &incoming_active,
+            local_active.iter().map(|id| Cow::Borrowed(id.as_str())),
+            incoming_active.iter().map(|id| Cow::Borrowed(id.as_str())),
             &local_revisions,
             &incoming_revisions,
             "2",
@@ -17126,8 +17131,8 @@ mod tests {
         assert!(tombstone_union_within_limit(
             &local_tombstones,
             &BTreeMap::new(),
-            &local_active,
-            &incoming_active,
+            local_active.iter().map(|id| Cow::Borrowed(id.as_str())),
+            incoming_active.iter().map(|id| Cow::Borrowed(id.as_str())),
             &local_revisions,
             &BTreeMap::new(),
             "2",
@@ -17141,8 +17146,8 @@ mod tests {
         assert!(!tombstone_union_within_limit(
             &local_tombstones,
             &BTreeMap::new(),
-            &two_missing,
-            &incoming_active,
+            two_missing.iter().map(|id| Cow::Borrowed(id.as_str())),
+            incoming_active.iter().map(|id| Cow::Borrowed(id.as_str())),
             &revisions,
             &BTreeMap::new(),
             "2",
@@ -17338,8 +17343,8 @@ mod tests {
         assert!(tombstone_union_within_limit(
             &local_tombstones,
             &incoming_tombstones,
-            &local_active,
-            &incoming_active,
+            local_active.iter().map(|id| Cow::Borrowed(id.as_str())),
+            incoming_active.iter().map(|id| Cow::Borrowed(id.as_str())),
             &local_revisions,
             &incoming_revisions,
             "2",

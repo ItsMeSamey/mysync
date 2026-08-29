@@ -1,4 +1,4 @@
-use crate::framing::{read_json, write_json};
+use crate::framing::{read_json, read_json_with_budget, write_json, write_json_with_budget};
 use crate::protocol::{Envelope, Request, Response, validate_app_id};
 use crate::{Endpoint, Error, Result};
 use std::future::Future;
@@ -18,6 +18,7 @@ pub trait Handler: Send + Sync + 'static {
 }
 
 const MAX_CONNECTIONS: usize = 128;
+const MAX_IN_FLIGHT_IPC_BYTES: usize = 64 * 1024 * 1024;
 const CONNECTION_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const ENDPOINT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 const MAX_ENDPOINT_FILE_BYTES: u64 = 4 * 1024;
@@ -89,6 +90,7 @@ impl<H: Handler> Server<H> {
 
     pub async fn run(self) -> Result<()> {
         let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let io_bytes = Arc::new(Semaphore::new(MAX_IN_FLIGHT_IPC_BYTES));
         loop {
             let permit = permits
                 .clone()
@@ -98,9 +100,10 @@ impl<H: Handler> Server<H> {
             let (stream, _) = self.listener.accept().await?;
             let token = self.token.clone();
             let handler = self.handler.clone();
+            let io_bytes = io_bytes.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = serve_connection(stream, &token, handler).await;
+                let _ = serve_connection(stream, &token, handler, io_bytes).await;
             });
         }
     }
@@ -137,11 +140,12 @@ async fn serve_connection<H: Handler>(
     mut stream: TcpStream,
     token: &str,
     handler: Arc<H>,
+    io_bytes: Arc<Semaphore>,
 ) -> Result<()> {
     loop {
-        let envelope: Envelope = match tokio::time::timeout(
+        let (envelope, request_byte_permit): (Envelope, _) = match tokio::time::timeout(
             CONNECTION_IDLE_TIMEOUT,
-            read_json(&mut stream),
+            read_json_with_budget(&mut stream, &io_bytes),
         )
         .await
         {
@@ -159,18 +163,31 @@ async fn serve_connection<H: Handler>(
             }
             Ok(Err(error)) => return Err(error),
         };
-        let response = if envelope.token != token {
+        let Envelope {
+            token: provided_token,
+            app_id,
+            request,
+        } = envelope;
+        let response = if provided_token != token {
+            drop(request);
             rejected("authentication", "invalid endpoint token")
-        } else if !validate_app_id(&envelope.app_id) {
+        } else if !validate_app_id(&app_id) {
+            drop(request);
             rejected("app_id", "invalid app id")
-        } else if matches!(envelope.request, Request::Ping) {
+        } else if matches!(request, Request::Ping) {
+            drop(request);
             Response::Pong
         } else {
-            handler.handle(&envelope.app_id, envelope.request).await
+            handler.handle(&app_id, request).await
         };
+        // The decoded request has been consumed by the handler (or explicitly
+        // dropped for rejected/Ping requests), so release its byte reservation
+        // before reserving space for the response. Using one shared semaphore
+        // avoids request/response budget deadlock.
+        drop(request_byte_permit);
         let write_result = tokio::time::timeout(
             RESPONSE_WRITE_TIMEOUT,
-            write_json(&mut stream, &response),
+            write_json_with_budget(&mut stream, &response, &io_bytes),
         )
         .await
         .map_err(|_| Error::Protocol("IPC response write timed out".into()))?;
@@ -179,12 +196,13 @@ async fn serve_connection<H: Handler>(
             Err(Error::Protocol(_)) => {
                 tokio::time::timeout(
                     RESPONSE_WRITE_TIMEOUT,
-                    write_json(
+                    write_json_with_budget(
                         &mut stream,
                         &rejected(
                             "response_too_large",
                             "response exceeds the 16 MiB IPC frame limit; request a smaller range",
                         ),
+                        &io_bytes,
                     ),
                 )
                 .await

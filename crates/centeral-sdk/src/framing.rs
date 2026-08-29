@@ -1,12 +1,19 @@
 use crate::{Error, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
 struct BoundedJsonBuffer {
     bytes: Vec<u8>,
+    exceeded: bool,
+}
+
+struct BoundedJsonCounter {
+    bytes: usize,
     exceeded: bool,
 }
 
@@ -29,9 +36,18 @@ impl std::io::Write for BoundedJsonBuffer {
             self.exceeded = true;
             return Err(std::io::Error::other("message exceeds 16 MiB"));
         }
-        self.bytes
-            .try_reserve_exact(buf.len())
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        if new_len > self.bytes.capacity() {
+            let target_capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(8 * 1024)
+                .max(new_len)
+                .min(MAX_MESSAGE);
+            self.bytes
+                .try_reserve_exact(target_capacity.saturating_sub(self.bytes.len()))
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+        }
         self.bytes.extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -39,6 +55,36 @@ impl std::io::Write for BoundedJsonBuffer {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+impl std::io::Write for BoundedJsonCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let Some(new_len) = self.bytes.checked_add(buf.len()) else {
+            self.exceeded = true;
+            return Err(std::io::Error::other("message exceeds 16 MiB"));
+        };
+        if new_len > MAX_MESSAGE {
+            self.exceeded = true;
+            return Err(std::io::Error::other("message exceeds 16 MiB"));
+        }
+        self.bytes = new_len;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_size_bounded(value: &impl Serialize) -> Result<usize> {
+    let mut counter = BoundedJsonCounter { bytes: 0, exceeded: false };
+    if let Err(error) = serde_json::to_writer(&mut counter, value) {
+        if counter.exceeded {
+            return Err(Error::Protocol("message exceeds 16 MiB".into()));
+        }
+        return Err(Error::Json(error));
+    }
+    Ok(counter.bytes)
 }
 
 fn serialize_bounded(value: &impl Serialize) -> Result<Vec<u8>> {
@@ -63,6 +109,27 @@ pub(crate) async fn write_json<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+pub(crate) async fn write_json_with_budget<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &impl Serialize,
+    budget: &Arc<Semaphore>,
+) -> Result<()> {
+    let length = serialized_size_bounded(value)?;
+    let permits = u32::try_from(length.max(1))
+        .map_err(|_| Error::Protocol("message exceeds IPC byte budget".into()))?;
+    let _permit = budget
+        .clone()
+        .acquire_many_owned(permits)
+        .await
+        .map_err(|_| Error::Protocol("IPC byte budget closed".into()))?;
+    let bytes = serialize_bounded(value)?;
+    debug_assert_eq!(bytes.len(), length);
+    writer.write_u32(bytes.len() as u32).await?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
 pub(crate) async fn read_json<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader: &mut R,
 ) -> Result<T> {
@@ -73,6 +140,27 @@ pub(crate) async fn read_json<R: AsyncRead + Unpin, T: DeserializeOwned>(
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes).await?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub(crate) async fn read_json_with_budget<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+    budget: &Arc<Semaphore>,
+) -> Result<(T, OwnedSemaphorePermit)> {
+    let length = reader.read_u32().await? as usize;
+    if length > MAX_MESSAGE {
+        return Err(Error::Protocol("message exceeds 16 MiB".into()));
+    }
+    let permits = u32::try_from(length.max(1))
+        .map_err(|_| Error::Protocol("message exceeds IPC byte budget".into()))?;
+    let permit = budget
+        .clone()
+        .acquire_many_owned(permits)
+        .await
+        .map_err(|_| Error::Protocol("IPC byte budget closed".into()))?;
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes).await?;
+    let value = serde_json::from_slice(&bytes)?;
+    Ok((value, permit))
 }
 
 #[cfg(test)]
@@ -90,5 +178,23 @@ mod tests {
     fn bounded_serializer_preserves_normal_json() {
         let value = vec!["one", "two", "three"];
         assert_eq!(serialize_bounded(&value).unwrap(), serde_json::to_vec(&value).unwrap());
+    }
+
+    #[tokio::test]
+    async fn budgeted_read_retains_frame_bytes_until_the_request_is_released() {
+        let value = vec!["one", "two", "three"];
+        let json = serde_json::to_vec(&value).unwrap();
+        let mut frame = Vec::with_capacity(4 + json.len());
+        frame.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&json);
+        let mut input = frame.as_slice();
+        let budget = Arc::new(Semaphore::new(json.len()));
+
+        let (decoded, permit): (Vec<String>, _) =
+            read_json_with_budget(&mut input, &budget).await.unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(budget.available_permits(), 0);
+        drop(permit);
+        assert_eq!(budget.available_permits(), json.len());
     }
 }

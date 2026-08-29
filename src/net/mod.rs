@@ -5,10 +5,12 @@ use peeroxide::{JoinOpts, SwarmConfig, SwarmConnection, SwarmHandle, discovery_k
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 const CONNECTION_QUEUE: usize = 256;
 const INCOMING_QUEUE: usize = 1_024;
+const NETWORK_OUTGOING_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+const NETWORK_INCOMING_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TRANSPORT_CONNECTIONS: usize = 32_768;
 const MAX_DIRECT_ENDPOINTS: usize = 32;
 const PEER_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -20,6 +22,7 @@ struct ConnectionEntry {
 
 struct OutgoingFrame {
     bytes: Arc<[u8]>,
+    _byte_permit: OwnedSemaphorePermit,
     ack: oneshot::Sender<Result<(), String>>,
 }
 
@@ -41,7 +44,11 @@ fn connection_generation_is_current(
 pub enum NetworkEvent {
     Connected { peer: [u8; 32] },
     Disconnected { peer: [u8; 32] },
-    Frame { peer: [u8; 32], bytes: Vec<u8> },
+    Frame {
+        peer: [u8; 32],
+        bytes: Vec<u8>,
+        _byte_permit: OwnedSemaphorePermit,
+    },
 }
 
 /// Running account-scoped Hyperswarm and its retained encrypted streams.
@@ -52,6 +59,7 @@ pub struct Swarm {
     incoming: AsyncMutex<mpsc::Receiver<NetworkEvent>>,
     swarm_task: tokio::task::JoinHandle<()>,
     connection_task: tokio::task::JoinHandle<()>,
+    outgoing_bytes: Arc<Semaphore>,
 }
 
 impl fmt::Debug for Swarm {
@@ -206,6 +214,15 @@ impl Swarm {
         bytes: Arc<[u8]>,
     ) -> Result<(), String> {
         validate_frame_size(bytes.len())?;
+        let byte_permits = u32::try_from(bytes.len().max(1))
+            .map_err(|_| "peer frame exceeds queue byte budget".to_string())?;
+        let byte_permit = tokio::time::timeout(
+            PEER_SEND_TIMEOUT,
+            self.outgoing_bytes.clone().acquire_many_owned(byte_permits),
+        )
+        .await
+        .map_err(|_| "peer send byte budget timed out".to_string())?
+        .map_err(|_| "peer send byte budget is unavailable".to_string())?;
         let (generation, sender) = self
             .connections
             .lock()
@@ -216,7 +233,7 @@ impl Swarm {
         let (ack_tx, ack_rx) = oneshot::channel();
         match tokio::time::timeout(
             PEER_SEND_TIMEOUT,
-            sender.send(OutgoingFrame { bytes, ack: ack_tx }),
+            sender.send(OutgoingFrame { bytes, _byte_permit: byte_permit, ack: ack_tx }),
         )
         .await
         {
@@ -314,9 +331,16 @@ pub async fn start_for_account(
     let connections = Arc::new(Mutex::new(HashMap::new()));
     let connection_registry = connections.clone();
     let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE);
+    let incoming_bytes = Arc::new(Semaphore::new(NETWORK_INCOMING_QUEUE_BYTES));
+    let outgoing_bytes = Arc::new(Semaphore::new(NETWORK_OUTGOING_QUEUE_BYTES));
     let connection_task = tokio::spawn(async move {
         while let Some(connection) = connection_rx.recv().await {
-            spawn_connection(connection, connection_registry.clone(), incoming_tx.clone());
+            spawn_connection(
+                connection,
+                connection_registry.clone(),
+                incoming_tx.clone(),
+                incoming_bytes.clone(),
+            );
         }
     });
 
@@ -327,6 +351,7 @@ pub async fn start_for_account(
         incoming: AsyncMutex::new(incoming_rx),
         swarm_task,
         connection_task,
+        outgoing_bytes,
     }))
 }
 
@@ -334,6 +359,7 @@ fn spawn_connection(
     mut connection: SwarmConnection,
     connections: ConnectionRegistry,
     incoming: mpsc::Sender<NetworkEvent>,
+    incoming_bytes: Arc<Semaphore>,
 ) {
     let peer = *connection.remote_public_key();
     let (outgoing_tx, mut outgoing_rx) = mpsc::channel(CONNECTION_QUEUE);
@@ -373,7 +399,7 @@ fn spawn_connection(
         loop {
             tokio::select! {
                 outgoing = outgoing_rx.recv() => {
-                    let Some(OutgoingFrame { bytes, ack }) = outgoing else {
+                    let Some(OutgoingFrame { bytes, _byte_permit, ack }) = outgoing else {
                         break;
                     };
                     if !connection_generation_is_current(&connections, &peer, generation) {
@@ -406,6 +432,18 @@ fn spawn_connection(
                             if validate_frame_size(bytes.len()).is_err() {
                                 break;
                             }
+                            let byte_permits = match u32::try_from(bytes.len().max(1)) {
+                                Ok(permits) => permits,
+                                Err(_) => break,
+                            };
+                            let byte_permit = match incoming_bytes
+                                .clone()
+                                .acquire_many_owned(byte_permits)
+                                .await
+                            {
+                                Ok(permit) => permit,
+                                Err(_) => break,
+                            };
                             let permit = match incoming.reserve().await {
                                 Ok(permit) => permit,
                                 Err(_) => break,
@@ -415,7 +453,11 @@ fn spawn_connection(
                                     .get(&peer)
                                     .is_some_and(|entry| entry.generation == generation)
                                 {
-                                    permit.send(NetworkEvent::Frame { peer, bytes });
+                                    permit.send(NetworkEvent::Frame {
+                                        peer,
+                                        bytes,
+                                        _byte_permit: byte_permit,
+                                    });
                                     true
                                 } else {
                                     false
@@ -542,7 +584,7 @@ mod tests {
             .unwrap();
         let bytes = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                if let Some(NetworkEvent::Frame { peer, bytes }) = first.receive().await
+                if let Some(NetworkEvent::Frame { peer, bytes, .. }) = first.receive().await
                     && peer == second_public
                 {
                     break bytes;

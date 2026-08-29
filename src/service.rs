@@ -2568,7 +2568,7 @@ impl CenteralService {
                 crate::net::NetworkEvent::Disconnected { peer } => {
                     self.handle_peer_disconnected(peer).await;
                 }
-                crate::net::NetworkEvent::Frame { peer, bytes } => {
+                crate::net::NetworkEvent::Frame { peer, bytes, .. } => {
                     if bytes.len() > centeral_core::protocol::MAX_FRAME_SIZE {
                         tracing::debug!(
                             peer = %hex::encode(peer),
@@ -12592,7 +12592,7 @@ pub async fn request_device_pairing(
                     };
                     swarm.send(peer, encode_peer_frame(&frame)?).await?;
                 }
-                Some(crate::net::NetworkEvent::Frame { peer, bytes })
+                Some(crate::net::NetworkEvent::Frame { peer, bytes, .. })
                     if pairing_peer == Some(peer) =>
                 {
                     if bytes.len() > centeral_core::protocol::MAX_FRAME_SIZE {
@@ -22911,7 +22911,7 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Some(crate::net::NetworkEvent::Frame { peer, bytes }) =
+                if let Some(crate::net::NetworkEvent::Frame { peer, bytes, .. }) =
                     second_swarm.receive().await
                     && peer == first_peer
                     && let Ok(PeerFrame::DevicePairApproved { seed, devices }) =

@@ -13699,20 +13699,24 @@ where
         {
             continue;
         }
+        // Accepted entities need an owned revision-map key anyway. Take ownership
+        // once here so the incoming record can move into the local vector.
         let id = id.into_owned();
-        match local
-            .iter_mut()
-            .find(|current| key(current).as_ref() == id.as_str())
-        {
-            Some(current) if *current != item => *current = item,
-            None if local_was_sorted => {
-                let index = local
-                    .binary_search_by(|current| key(current).as_ref().cmp(id.as_str()))
-                    .unwrap_or_else(|index| index);
-                local.insert(index, item);
+        if local_was_sorted {
+            match local.binary_search_by(|current| key(current).as_ref().cmp(id.as_str())) {
+                Ok(index) if local[index] != item => local[index] = item,
+                Err(index) => local.insert(index, item),
+                _ => {}
             }
-            None => local.push(item),
-            _ => {}
+        } else {
+            match local
+                .iter_mut()
+                .find(|current| key(current).as_ref() == id.as_str())
+            {
+                Some(current) if *current != item => *current = item,
+                None => local.push(item),
+                _ => {}
+            }
         }
         local_tombstones.remove(&id);
         local_revisions.insert(id, revision.to_string());
@@ -21351,6 +21355,45 @@ mod tests {
 
         rollback.restore(&mut local, |item| Cow::Borrowed(item.id.as_str()));
         assert_eq!(local, before);
+    }
+
+    #[test]
+    fn modern_account_merge_keeps_canonical_vector_sorted() {
+        let app = |id: &str, display_name: &str| AppRecord {
+            id: id.into(),
+            display_name: display_name.into(),
+            protocols: Vec::new(),
+        };
+        let old_revision = test_account_revision(1, 1);
+        let new_revision = test_account_revision(2, 1);
+        let mut local = vec![app("a", "A"), app("c", "C")];
+        let mut local_revisions = BTreeMap::from([
+            ("a".to_string(), old_revision.clone()),
+            ("c".to_string(), old_revision.clone()),
+        ]);
+        let mut local_tombstones = BTreeMap::new();
+        let incoming_revisions = BTreeMap::from([
+            ("b".to_string(), new_revision.clone()),
+            ("c".to_string(), new_revision.clone()),
+        ]);
+
+        assert!(merge_account_entities(
+            &mut local,
+            vec![app("c", "C2"), app("b", "B")],
+            &mut local_revisions,
+            &mut local_tombstones,
+            &incoming_revisions,
+            &BTreeMap::new(),
+            &new_revision,
+            &old_revision,
+            |item| Cow::Borrowed(item.id.as_str()),
+        ));
+
+        assert_eq!(
+            local.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(local[2].display_name, "C2");
     }
 
     #[tokio::test]

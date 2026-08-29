@@ -297,6 +297,15 @@ struct GroupSyncFrameRef<'a> {
 }
 
 #[derive(Serialize)]
+struct ResourceMutationFrameRef<'a> {
+    frame: &'static str,
+    group_id: &'a str,
+    resource: &'a ResourceRecord,
+    mutation_id: &'a str,
+    mutation: &'a ResourceMutation,
+}
+
+#[derive(Serialize)]
 struct ResourceMutationChunkFrameRef<'a> {
     frame: &'static str,
     group_id: &'a str,
@@ -673,6 +682,187 @@ impl AccountStateSyncChangeMask {
     }
 }
 
+struct AccountStateSyncRevisionRollback {
+    account_state_revision: String,
+    next_mutation_sequence: u64,
+    state_revisions: AccountStateRevisions,
+    state_fingerprints: AccountStateFingerprints,
+    app_revisions: Option<BTreeMap<String, String>>,
+    app_tombstones: Option<BTreeMap<String, String>>,
+    app_fingerprints: Option<BTreeMap<String, String>>,
+    resource_revisions: Option<BTreeMap<String, String>>,
+    resource_tombstones: Option<BTreeMap<String, String>>,
+    resource_fingerprints: Option<BTreeMap<String, String>>,
+    people_revisions: Option<BTreeMap<String, String>>,
+    people_tombstones: Option<BTreeMap<String, String>>,
+    people_fingerprints: Option<BTreeMap<String, String>>,
+    connection_request_revisions: Option<BTreeMap<String, String>>,
+    connection_request_tombstones: Option<BTreeMap<String, String>>,
+    connection_request_fingerprints: Option<BTreeMap<String, String>>,
+    pending_connection_decision_revisions: Option<BTreeMap<String, String>>,
+    pending_connection_decision_tombstones: Option<BTreeMap<String, String>>,
+    pending_connection_decision_fingerprints: Option<BTreeMap<String, String>>,
+    pending_disconnect_revisions: Option<BTreeMap<String, String>>,
+    pending_disconnect_tombstones: Option<BTreeMap<String, String>>,
+    pending_disconnect_fingerprints: Option<BTreeMap<String, String>>,
+    tunnel_revisions: Option<BTreeMap<String, String>>,
+    tunnel_tombstones: Option<BTreeMap<String, String>>,
+    tunnel_fingerprints: Option<BTreeMap<String, String>>,
+}
+
+impl AccountStateSyncRevisionRollback {
+    fn snapshot(state: &ServiceState, mask: AccountStateSyncChangeMask) -> Self {
+        Self {
+            account_state_revision: state.account_state_revision.clone(),
+            next_mutation_sequence: state.next_mutation_sequence,
+            state_revisions: state.account_state_revisions.clone(),
+            state_fingerprints: state.account_state_fingerprints.clone(),
+            app_revisions: mask.apps.then(|| state.account_entity_revisions.apps.clone()),
+            app_tombstones: mask
+                .apps
+                .then(|| state.account_entity_revisions.app_tombstones.clone()),
+            app_fingerprints: mask
+                .apps
+                .then(|| state.account_entity_fingerprints.apps.clone()),
+            resource_revisions: mask
+                .resources
+                .then(|| state.account_entity_revisions.resources.clone()),
+            resource_tombstones: mask
+                .resources
+                .then(|| state.account_entity_revisions.resource_tombstones.clone()),
+            resource_fingerprints: mask
+                .resources
+                .then(|| state.account_entity_fingerprints.resources.clone()),
+            people_revisions: mask
+                .people
+                .then(|| state.account_entity_revisions.people.clone()),
+            people_tombstones: mask
+                .people
+                .then(|| state.account_entity_revisions.people_tombstones.clone()),
+            people_fingerprints: mask
+                .people
+                .then(|| state.account_entity_fingerprints.people.clone()),
+            connection_request_revisions: mask
+                .connection_requests
+                .then(|| state.account_entity_revisions.connection_requests.clone()),
+            connection_request_tombstones: mask
+                .connection_requests
+                .then(|| state.account_entity_revisions.connection_request_tombstones.clone()),
+            connection_request_fingerprints: mask
+                .connection_requests
+                .then(|| state.account_entity_fingerprints.connection_requests.clone()),
+            pending_connection_decision_revisions: mask
+                .pending_connection_decisions
+                .then(|| state.account_entity_revisions.pending_connection_decisions.clone()),
+            pending_connection_decision_tombstones: mask.pending_connection_decisions.then(|| {
+                state
+                    .account_entity_revisions
+                    .pending_connection_decision_tombstones
+                    .clone()
+            }),
+            pending_connection_decision_fingerprints: mask
+                .pending_connection_decisions
+                .then(|| state.account_entity_fingerprints.pending_connection_decisions.clone()),
+            pending_disconnect_revisions: mask
+                .pending_disconnects
+                .then(|| state.account_entity_revisions.pending_disconnects.clone()),
+            pending_disconnect_tombstones: mask
+                .pending_disconnects
+                .then(|| state.account_entity_revisions.pending_disconnect_tombstones.clone()),
+            pending_disconnect_fingerprints: mask
+                .pending_disconnects
+                .then(|| state.account_entity_fingerprints.pending_disconnects.clone()),
+            tunnel_revisions: mask
+                .tunnels
+                .then(|| state.account_entity_revisions.tunnels.clone()),
+            tunnel_tombstones: mask
+                .tunnels
+                .then(|| state.account_entity_revisions.tunnel_tombstones.clone()),
+            tunnel_fingerprints: mask
+                .tunnels
+                .then(|| state.account_entity_fingerprints.tunnels.clone()),
+        }
+    }
+
+    fn restore(self, state: &mut ServiceState) {
+        state.account_state_revision = self.account_state_revision;
+        state.next_mutation_sequence = self.next_mutation_sequence;
+        state.account_state_revisions = self.state_revisions;
+        state.account_state_fingerprints = self.state_fingerprints;
+
+        macro_rules! restore_section {
+            ($field:ident, $tombstone:ident, $fingerprint:ident, $revisions:expr, $tombstones:expr, $fingerprints:expr) => {
+                if let Some(value) = $revisions {
+                    state.account_entity_revisions.$field = value;
+                }
+                if let Some(value) = $tombstones {
+                    state.account_entity_revisions.$tombstone = value;
+                }
+                if let Some(value) = $fingerprints {
+                    state.account_entity_fingerprints.$fingerprint = value;
+                }
+            };
+        }
+
+        restore_section!(
+            apps,
+            app_tombstones,
+            apps,
+            self.app_revisions,
+            self.app_tombstones,
+            self.app_fingerprints
+        );
+        restore_section!(
+            resources,
+            resource_tombstones,
+            resources,
+            self.resource_revisions,
+            self.resource_tombstones,
+            self.resource_fingerprints
+        );
+        restore_section!(
+            people,
+            people_tombstones,
+            people,
+            self.people_revisions,
+            self.people_tombstones,
+            self.people_fingerprints
+        );
+        restore_section!(
+            connection_requests,
+            connection_request_tombstones,
+            connection_requests,
+            self.connection_request_revisions,
+            self.connection_request_tombstones,
+            self.connection_request_fingerprints
+        );
+        restore_section!(
+            pending_connection_decisions,
+            pending_connection_decision_tombstones,
+            pending_connection_decisions,
+            self.pending_connection_decision_revisions,
+            self.pending_connection_decision_tombstones,
+            self.pending_connection_decision_fingerprints
+        );
+        restore_section!(
+            pending_disconnects,
+            pending_disconnect_tombstones,
+            pending_disconnects,
+            self.pending_disconnect_revisions,
+            self.pending_disconnect_tombstones,
+            self.pending_disconnect_fingerprints
+        );
+        restore_section!(
+            tunnels,
+            tunnel_tombstones,
+            tunnels,
+            self.tunnel_revisions,
+            self.tunnel_tombstones,
+            self.tunnel_fingerprints
+        );
+    }
+}
+
 struct AccountStateSyncRollback {
     connection_policy: Option<ConnectionPolicy>,
     apps: Option<Vec<AppRecord>>,
@@ -683,7 +873,7 @@ struct AccountStateSyncRollback {
     pending_connection_decisions: Option<BTreeMap<String, bool>>,
     pending_disconnects: Option<BTreeMap<String, String>>,
     tunnels: Option<Vec<TunnelRecord>>,
-    revisions: AccountRevisionMetadata,
+    revisions: AccountStateSyncRevisionRollback,
 }
 
 impl AccountStateSyncRollback {
@@ -704,7 +894,7 @@ impl AccountStateSyncRollback {
                 .pending_disconnects
                 .then(|| state.pending_disconnects.clone()),
             tunnels: mask.tunnels.then(|| state.tunnels.clone()),
-            revisions: AccountRevisionMetadata::snapshot(state),
+            revisions: AccountStateSyncRevisionRollback::snapshot(state, mask),
         }
     }
 
@@ -6081,7 +6271,15 @@ impl CenteralService {
         // out-of-order histories use bounded scans, while the in-process flight guard
         // serializes identical concurrent deliveries.
 
-        let applied_mutation = mutation.clone();
+        let is_core_mutation = matches!(&mutation, ResourceMutation::CoreBlock { .. });
+        // Backend application consumes the mutation. Retain only the small path/kind
+        // metadata needed for registry bookkeeping rather than cloning a potentially
+        // multi-megabyte block or file payload.
+        let file_mutation = match &mutation {
+            ResourceMutation::FilePut { path, .. } => Some((path.clone(), false)),
+            ResourceMutation::FileDelete { path } => Some((path.clone(), true)),
+            ResourceMutation::CoreBlock { .. } => None,
+        };
         let applied = if core_already_applied {
             Ok(())
         } else {
@@ -6131,7 +6329,7 @@ impl CenteralService {
             return;
         }
 
-        if matches!(&applied_mutation, ResourceMutation::CoreBlock { .. }) {
+        if is_core_mutation {
             self.remember_core_mutation(
                 &canonical_resource.key,
                 mutation_id,
@@ -6149,8 +6347,7 @@ impl CenteralService {
             }
             return;
         }
-        if let ResourceMutation::FilePut { path: file_path, .. }
-        | ResourceMutation::FileDelete { path: file_path } = &applied_mutation
+        if let Some((file_path, _)) = file_mutation.as_ref()
             && state.file_revisions.get(&resource_storage_id).is_some_and(|revisions| {
                 !revisions.contains_key(file_path) && revisions.len() >= MAX_RESOURCE_FILE_PATHS
             })
@@ -6162,10 +6359,7 @@ impl CenteralService {
             );
             return;
         }
-        let is_file_mutation = matches!(
-            &applied_mutation,
-            ResourceMutation::FilePut { .. } | ResourceMutation::FileDelete { .. }
-        );
+        let is_file_mutation = file_mutation.is_some();
         let previous_clock = (!is_file_mutation).then(|| {
             state
                 .resource_mutation_sequences
@@ -6213,23 +6407,17 @@ impl CenteralService {
             .file_tombstones
             .entry(resource_storage_id.clone())
             .or_default();
-        match &applied_mutation {
-            ResourceMutation::FilePut { path, .. } => {
-                tombstones.remove(path);
+        if let Some((file_path, is_delete)) = file_mutation.as_ref() {
+            if *is_delete {
+                tombstones.insert(file_path.clone());
+            } else {
+                tombstones.remove(file_path);
             }
-            ResourceMutation::FileDelete { path } => {
-                tombstones.insert(path.clone());
-            }
-            ResourceMutation::CoreBlock { .. } => {}
-        }
-        if let ResourceMutation::FilePut { path, .. }
-        | ResourceMutation::FileDelete { path } = &applied_mutation
-        {
             state
                 .file_revisions
                 .entry(resource_storage_id.clone())
                 .or_default()
-                .insert(path.clone(), mutation_id.to_string());
+                .insert(file_path.clone(), mutation_id.to_string());
         }
         let event_rollback = broadcast_event_with_rollback(
             &mut state,
@@ -6571,12 +6759,12 @@ impl CenteralService {
     async fn send_resource_mutation_frame(
         &self,
         peers: Vec<[u8; 32]>,
-        group_id: String,
-        resource: ResourceRecord,
-        mutation_id: String,
-        mutation: ResourceMutation,
+        group_id: &str,
+        resource: &ResourceRecord,
+        mutation_id: &str,
+        mutation: &ResourceMutation,
     ) -> Result<(), String> {
-        let (kind, payload) = match &mutation {
+        let (kind, payload) = match mutation {
             ResourceMutation::CoreBlock { block } if block.len() > MAX_RELIABLE_PAYLOAD_CHUNK => {
                 (Some(ResourceMutationChunkKind::CoreBlock), Some(block.as_slice()))
             }
@@ -6591,16 +6779,19 @@ impl CenteralService {
             _ => (None, None),
         };
         let (Some(kind), Some(payload)) = (kind, payload) else {
+            let bytes = serialize_with_limit(
+                &ResourceMutationFrameRef {
+                    frame: "resource_mutation",
+                    group_id,
+                    resource,
+                    mutation_id,
+                    mutation,
+                },
+                centeral_core::protocol::MAX_FRAME_SIZE,
+            )
+            .map_err(|_| "resource mutation exceeds the peer-frame limit".to_string())?;
             return self
-                .send_transport_frame(
-                    peers,
-                    PeerFrame::ResourceMutation {
-                        group_id,
-                        resource,
-                        mutation_id,
-                        mutation,
-                    },
-                )
+                .send_transport_bytes(peers, Arc::<[u8]>::from(bytes))
                 .await;
         };
         if payload.len() > MAX_RESOURCE_MUTATION_BYTES {
@@ -6614,9 +6805,9 @@ impl CenteralService {
             let bytes = serialize_with_limit(
                 &ResourceMutationChunkFrameRef {
                     frame: "resource_mutation_chunk",
-                    group_id: &group_id,
-                    resource: &resource,
-                    mutation_id: &mutation_id,
+                    group_id,
+                    resource,
+                    mutation_id,
                     kind: &kind,
                     index,
                     total,
@@ -6637,47 +6828,47 @@ impl CenteralService {
         mutation_id: String,
         mutation: ResourceMutation,
     ) {
-        let (groups, local, mut device_peers) = {
+        let (groups, mut device_peers) = {
             let state = self.state.lock().await;
-            (
-                state
-                    .groups
-                    .iter()
-                    .filter(|group| group.resources.contains(&resource.key))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                state.local_public_key.clone(),
-                Self::linked_device_peers(&state),
-            )
+            let local = state.local_public_key.as_str();
+            let groups = state
+                .groups
+                .iter()
+                .filter(|group| group.resources.contains(&resource.key))
+                .map(|group| {
+                    let members = group
+                        .members
+                        .iter()
+                        .filter(|member| member.public_key != local)
+                        .filter_map(|member| decode_public_key(&member.public_key).ok())
+                        .collect::<Vec<_>>();
+                    (group.id.clone(), members)
+                })
+                .collect::<Vec<_>>();
+            (groups, Self::linked_device_peers(&state))
         };
         device_peers.sort_unstable();
         device_peers.dedup();
         let _ = self
             .send_resource_mutation_frame(
                 device_peers,
-                String::new(),
-                resource.clone(),
-                mutation_id.clone(),
-                mutation.clone(),
+                "",
+                &resource,
+                &mutation_id,
+                &mutation,
             )
             .await;
-        for group in groups {
-            let mut peers = self.resolve_account_transports(
-                group
-                    .members
-                    .iter()
-                    .filter(|member| member.public_key != local)
-                    .filter_map(|member| decode_public_key(&member.public_key).ok()),
-            );
+        for (group_id, accounts) in groups {
+            let mut peers = self.resolve_account_transports(accounts);
             peers.sort_unstable();
             peers.dedup();
             let _ = self
                 .send_resource_mutation_frame(
                     peers,
-                    group.id,
-                    resource.clone(),
-                    mutation_id.clone(),
-                    mutation.clone(),
+                    &group_id,
+                    &resource,
+                    &mutation_id,
+                    &mutation,
                 )
                 .await;
         }
@@ -6837,13 +7028,14 @@ impl CenteralService {
                                         &[path.as_bytes(), &bytes],
                                     )
                                 });
+                            let mutation = ResourceMutation::FilePut { path, bytes };
                             let _ = self
                                 .send_resource_mutation_frame(
                                     vec![peer],
-                                    group_id.clone(),
-                                    resource.clone(),
-                                    mutation_id,
-                                    ResourceMutation::FilePut { path, bytes },
+                                    &group_id,
+                                    &resource,
+                                    &mutation_id,
+                                    &mutation,
                                 )
                                 .await;
                         }
@@ -6904,13 +7096,14 @@ impl CenteralService {
                                     &[b"delete:", path.as_bytes()],
                                 )
                             });
+                            let mutation = ResourceMutation::FileDelete { path };
                             let _ = self
                                 .send_resource_mutation_frame(
                                     vec![peer],
-                                    group_id.clone(),
-                                    resource.clone(),
-                                    mutation_id,
-                                    ResourceMutation::FileDelete { path },
+                                    &group_id,
+                                    &resource,
+                                    &mutation_id,
+                                    &mutation,
                                 )
                                 .await;
                         }
@@ -7949,13 +8142,14 @@ impl CenteralService {
             for (offset, block) in blocks.into_iter().enumerate() {
                 let (mutation_id, payload) =
                     decode_core_entry_owned(&resource.key, start + offset as u64, block);
+                let mutation = ResourceMutation::CoreBlock { block: payload };
                 let _ = self
                     .send_resource_mutation_frame(
                         vec![peer],
-                        group_id.to_string(),
-                        resource.clone(),
-                        mutation_id,
-                        ResourceMutation::CoreBlock { block: payload },
+                        group_id,
+                        resource,
+                        &mutation_id,
+                        &mutation,
                     )
                     .await;
             }
@@ -14875,6 +15069,29 @@ mod tests {
             path: "folder/file".into(),
         };
         let payload = b"borrowed payload".to_vec();
+        let mutation = ResourceMutation::FilePut {
+            path: "folder/file".into(),
+            bytes: payload.clone(),
+        };
+        let owned_mutation = PeerFrame::ResourceMutation {
+            group_id: "group".into(),
+            resource: resource.clone(),
+            mutation_id: "mutation".into(),
+            mutation: mutation.clone(),
+        };
+        let borrowed_mutation = ResourceMutationFrameRef {
+            frame: "resource_mutation",
+            group_id: "group",
+            resource: &resource,
+            mutation_id: "mutation",
+            mutation: &mutation,
+        };
+        assert_eq!(
+            serialize_with_limit(&borrowed_mutation, centeral_core::protocol::MAX_FRAME_SIZE)
+                .unwrap(),
+            encode_peer_frame(&owned_mutation).unwrap()
+        );
+
         let owned_chunk = PeerFrame::ResourceMutationChunk {
             group_id: "group".into(),
             resource: resource.clone(),
@@ -19311,6 +19528,89 @@ mod tests {
         assert!(!mask.resources);
         assert!(!mask.resource_owners);
         assert!(!mask.tunnels);
+    }
+
+    #[test]
+    fn account_state_sync_revision_rollback_preserves_unrelated_large_maps() {
+        let mut state = ServiceState::default();
+        state.account_state_revision = "before".into();
+        state.next_mutation_sequence = 7;
+        state
+            .account_entity_revisions
+            .apps
+            .insert("app".into(), "app-before".into());
+        state
+            .account_entity_revisions
+            .resources
+            .insert("resource".into(), "resource-before".into());
+        state
+            .account_entity_fingerprints
+            .apps
+            .insert("app".into(), "app-fingerprint-before".into());
+        state
+            .account_entity_fingerprints
+            .resources
+            .insert("resource".into(), "resource-fingerprint-before".into());
+
+        let rollback = AccountStateSyncRevisionRollback::snapshot(
+            &state,
+            AccountStateSyncChangeMask {
+                apps: true,
+                ..AccountStateSyncChangeMask::default()
+            },
+        );
+
+        state.account_state_revision = "after".into();
+        state.next_mutation_sequence = 99;
+        state
+            .account_entity_revisions
+            .apps
+            .insert("app".into(), "app-after".into());
+        state
+            .account_entity_revisions
+            .resources
+            .insert("resource".into(), "resource-after".into());
+        state
+            .account_entity_fingerprints
+            .apps
+            .insert("app".into(), "app-fingerprint-after".into());
+        state
+            .account_entity_fingerprints
+            .resources
+            .insert("resource".into(), "resource-fingerprint-after".into());
+
+        rollback.restore(&mut state);
+
+        assert_eq!(state.account_state_revision, "before");
+        assert_eq!(state.next_mutation_sequence, 7);
+        assert_eq!(
+            state.account_entity_revisions.apps.get("app").map(String::as_str),
+            Some("app-before")
+        );
+        assert_eq!(
+            state
+                .account_entity_fingerprints
+                .apps
+                .get("app")
+                .map(String::as_str),
+            Some("app-fingerprint-before")
+        );
+        assert_eq!(
+            state
+                .account_entity_revisions
+                .resources
+                .get("resource")
+                .map(String::as_str),
+            Some("resource-after")
+        );
+        assert_eq!(
+            state
+                .account_entity_fingerprints
+                .resources
+                .get("resource")
+                .map(String::as_str),
+            Some("resource-fingerprint-after")
+        );
     }
 
     #[test]

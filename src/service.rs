@@ -826,40 +826,30 @@ struct AccountSyncTouchedEntities {
 enum AccountVecSectionRollback<T> {
     Full(Vec<T>),
     Delta {
-        order: Option<Vec<String>>,
-        entries: Vec<(String, Option<T>)>,
+        entries: Vec<(String, Option<(usize, T)>)>,
     },
 }
 
 impl<T: Clone> AccountVecSectionRollback<T> {
     fn snapshot<F>(local: &[T], touched: &BTreeSet<String>, explicit_metadata: bool, key: F) -> Self
     where
-        F: Fn(&T) -> String,
+        F: for<'a> Fn(&'a T) -> Cow<'a, str>,
     {
         if !explicit_metadata {
             return Self::Full(local.to_vec());
         }
-        let mut previous_id = None::<String>;
-        let sorted = local.iter().all(|item| {
-            let id = key(item);
-            let in_order = previous_id.as_ref().is_none_or(|previous| previous <= &id);
-            previous_id = Some(id);
-            in_order
-        });
-        let order = (!sorted).then(|| local.iter().map(&key).collect());
         let mut entries = touched
             .iter()
             .cloned()
             .map(|id| (id, None))
             .collect::<BTreeMap<_, _>>();
-        for item in local {
+        for (index, item) in local.iter().enumerate() {
             let id = key(item);
-            if let Some(previous) = entries.get_mut(&id) {
-                *previous = Some(item.clone());
+            if let Some(previous) = entries.get_mut(id.as_ref()) {
+                *previous = Some((index, item.clone()));
             }
         }
         Self::Delta {
-            order,
             entries: entries.into_iter().collect(),
         }
     }
@@ -871,9 +861,9 @@ impl<T: Clone> AccountVecSectionRollback<T> {
                     visit(item);
                 }
             }
-            Self::Delta { entries, .. } => {
+            Self::Delta { entries } => {
                 for (_, previous) in entries {
-                    if let Some(item) = previous {
+                    if let Some((_, item)) = previous {
                         visit(item);
                     }
                 }
@@ -883,41 +873,26 @@ impl<T: Clone> AccountVecSectionRollback<T> {
 
     fn restore<F>(self, local: &mut Vec<T>, key: F)
     where
-        F: Fn(&T) -> String,
+        F: for<'a> Fn(&'a T) -> Cow<'a, str>,
     {
         match self {
             Self::Full(previous) => *local = previous,
-            Self::Delta { order, entries } => {
-                // Rebuild only on failure. Canonically ordered sections need no
-                // retained order vector at all; BTreeMap iteration recreates it.
-                // For a pre-existing noncanonical section, retain the old IDs so
-                // rollback remains byte-for-byte exact.
-                let mut by_id = std::mem::take(local)
+            Self::Delta { entries } => {
+                let touched = entries
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .collect::<HashSet<_>>();
+                local.retain(|item| !touched.contains(key(item).as_ref()));
+                drop(touched);
+
+                let mut previous = entries
                     .into_iter()
-                    .map(|item| (key(&item), item))
-                    .collect::<BTreeMap<_, _>>();
-                for (id, previous) in entries {
-                    match previous {
-                        Some(item) => {
-                            by_id.insert(id, item);
-                        }
-                        None => {
-                            by_id.remove(&id);
-                        }
-                    }
+                    .filter_map(|(_, previous)| previous)
+                    .collect::<Vec<_>>();
+                previous.sort_unstable_by_key(|(index, _)| *index);
+                for (index, item) in previous {
+                    local.insert(index.min(local.len()), item);
                 }
-                if let Some(order) = order {
-                    local.reserve(order.len());
-                    for id in order {
-                        if let Some(item) = by_id.remove(&id) {
-                            local.push(item);
-                        }
-                    }
-                }
-                // Valid account-state shape guarantees unique IDs. If the old
-                // section was canonical this is the entire restored section; for
-                // a noncanonical section it normally contains nothing.
-                local.extend(by_id.into_values());
             }
         }
     }
@@ -1204,7 +1179,7 @@ impl AccountStateSyncRollback {
                     &state.apps,
                     &touched.apps,
                     !entities.apps.is_empty() || !entities.app_tombstones.is_empty(),
-                    |item| item.id.clone(),
+                    |item| Cow::Borrowed(item.id.as_str()),
                 )
             }),
             resources: mask.resources.then(|| {
@@ -1212,7 +1187,7 @@ impl AccountStateSyncRollback {
                     &state.resources,
                     &touched.resources,
                     !entities.resources.is_empty() || !entities.resource_tombstones.is_empty(),
-                    |item| resource_entity_id(&item.key),
+                    |item| Cow::Owned(resource_entity_id(&item.key)),
                 )
             }),
             resource_owners: mask.resource_owners.then(|| {
@@ -1226,7 +1201,7 @@ impl AccountStateSyncRollback {
                     &state.people,
                     &touched.people,
                     !entities.people.is_empty() || !entities.people_tombstones.is_empty(),
-                    |item| item.public_key.clone(),
+                    |item| Cow::Borrowed(item.public_key.as_str()),
                 )
             }),
             connection_requests: mask.connection_requests.then(|| {
@@ -1235,7 +1210,7 @@ impl AccountStateSyncRollback {
                     &touched.connection_requests,
                     !entities.connection_requests.is_empty()
                         || !entities.connection_request_tombstones.is_empty(),
-                    connection_request_entity_id,
+                    |item| Cow::Owned(connection_request_entity_id(item)),
                 )
             }),
             pending_connection_decisions: mask.pending_connection_decisions.then(|| {
@@ -1255,7 +1230,7 @@ impl AccountStateSyncRollback {
                     &state.tunnels,
                     &touched.tunnels,
                     !entities.tunnels.is_empty() || !entities.tunnel_tombstones.is_empty(),
-                    tunnel_entity_id,
+                    |item| Cow::Owned(tunnel_entity_id(item)),
                 )
             }),
             revisions: AccountSyncRevisionRollback::snapshot(state, touched),
@@ -1267,19 +1242,19 @@ impl AccountStateSyncRollback {
             state.connection_policy = connection_policy;
         }
         if let Some(apps) = self.apps {
-            apps.restore(&mut state.apps, |item| item.id.clone());
+            apps.restore(&mut state.apps, |item| Cow::Borrowed(item.id.as_str()));
         }
         if let Some(resources) = self.resources {
-            resources.restore(&mut state.resources, |item| resource_entity_id(&item.key));
+            resources.restore(&mut state.resources, |item| Cow::Owned(resource_entity_id(&item.key)));
         }
         if let Some(resource_owners) = self.resource_owners {
             resource_owners.restore(&mut state.resource_owners);
         }
         if let Some(people) = self.people {
-            people.restore(&mut state.people, |item| item.public_key.clone());
+            people.restore(&mut state.people, |item| Cow::Borrowed(item.public_key.as_str()));
         }
         if let Some(connection_requests) = self.connection_requests {
-            connection_requests.restore(&mut state.connection_requests, connection_request_entity_id);
+            connection_requests.restore(&mut state.connection_requests, |item| Cow::Owned(connection_request_entity_id(item)));
         }
         if let Some(pending_connection_decisions) = self.pending_connection_decisions {
             pending_connection_decisions.restore(&mut state.pending_connection_decisions);
@@ -1288,7 +1263,7 @@ impl AccountStateSyncRollback {
             pending_disconnects.restore(&mut state.pending_disconnects);
         }
         if let Some(tunnels) = self.tunnels {
-            tunnels.restore(&mut state.tunnels, tunnel_entity_id);
+            tunnels.restore(&mut state.tunnels, |item| Cow::Owned(tunnel_entity_id(item)));
         }
         self.revisions.restore(state);
     }
@@ -13210,7 +13185,7 @@ fn account_sync_touched_vec_entities<T, F>(
     key: F,
 ) -> BTreeSet<String>
 where
-    F: Fn(&T) -> String,
+    F: for<'a> Fn(&'a T) -> Cow<'a, str>,
 {
     if !changed {
         return BTreeSet::new();
@@ -13221,8 +13196,8 @@ where
         // coverage because they may imply deletion of any local entity.
         return local
             .iter()
-            .map(&key)
-            .chain(incoming.iter().map(&key))
+            .map(|item| key(item).into_owned())
+            .chain(incoming.iter().map(|item| key(item).into_owned()))
             .collect();
     }
 
@@ -13230,11 +13205,16 @@ where
     for item in incoming {
         let id = key(item);
         let revision = incoming_revisions
-            .get(&id)
+            .get(id.as_ref())
             .map(String::as_str)
             .unwrap_or(section_revision);
-        if account_sync_revision_wins(revision, &id, local_revisions, local_tombstones) {
-            ids.insert(id);
+        if account_sync_revision_wins(
+            revision,
+            id.as_ref(),
+            local_revisions,
+            local_tombstones,
+        ) {
+            ids.insert(id.into_owned());
         }
     }
     for (id, revision) in incoming_tombstones {
@@ -13310,7 +13290,7 @@ fn account_state_sync_touched_entities(
         &state.account_entity_revisions.apps,
         &state.account_entity_revisions.app_tombstones,
         &effective.apps,
-        |item| item.id.clone(),
+        |item| Cow::Borrowed(item.id.as_str()),
     );
     let resources = account_sync_touched_vec_entities(
         mask.resources,
@@ -13321,7 +13301,7 @@ fn account_state_sync_touched_entities(
         &state.account_entity_revisions.resources,
         &state.account_entity_revisions.resource_tombstones,
         &effective.resources,
-        |item| resource_entity_id(&item.key),
+        |item| Cow::Owned(resource_entity_id(&item.key)),
     );
     let resource_owners = if mask.resource_owners {
         let local_live_resources = borrowed_resource_entities(&state.resources);
@@ -13352,7 +13332,7 @@ fn account_state_sync_touched_entities(
         &state.account_entity_revisions.people,
         &state.account_entity_revisions.people_tombstones,
         &effective.people,
-        |item| item.public_key.clone(),
+        |item| Cow::Borrowed(item.public_key.as_str()),
     );
     let connection_requests = account_sync_touched_vec_entities(
         mask.connection_requests,
@@ -13365,7 +13345,7 @@ fn account_state_sync_touched_entities(
             .account_entity_revisions
             .connection_request_tombstones,
         &effective.connection_requests,
-        connection_request_entity_id,
+        |item| Cow::Owned(connection_request_entity_id(item)),
     );
     let pending_connection_decisions = account_sync_touched_map_entities(
         mask.pending_connection_decisions,
@@ -13398,7 +13378,7 @@ fn account_state_sync_touched_entities(
         &state.account_entity_revisions.tunnels,
         &state.account_entity_revisions.tunnel_tombstones,
         &effective.tunnels,
-        tunnel_entity_id,
+        |item| Cow::Owned(tunnel_entity_id(item)),
     );
 
     AccountSyncTouchedEntities {
@@ -13648,6 +13628,17 @@ where
         return false;
     }
     let mut changed = false;
+    // Modern entity-aware merges preserve the relative order of pre-existing
+    // records. That lets persistence-failure rollback restore an old noncanonical
+    // vector from touched records plus their original indices, without retaining a
+    // second full ID-order vector. Canonical vectors stay canonical because new
+    // entities are inserted at their sorted position.
+    let local_was_sorted = explicit_metadata
+        && local.windows(2).all(|pair| {
+            let left = key(&pair[0]);
+            let right = key(&pair[1]);
+            left.as_ref() <= right.as_ref()
+        });
     // Legacy snapshots need membership for implied deletions. Keep the keys in one
     // sorted vector instead of a node-allocating tree. Modern entity-aware frames
     // stream incoming values and allocate no full active-key index here.
@@ -13688,6 +13679,12 @@ where
             .find(|current| key(current).as_ref() == id.as_str())
         {
             Some(current) if *current != item => *current = item,
+            None if local_was_sorted => {
+                let index = local
+                    .binary_search_by(|current| key(current).as_ref().cmp(id.as_str()))
+                    .unwrap_or_else(|index| index);
+                local.insert(index, item);
+            }
             None => local.push(item),
             _ => {}
         }
@@ -13757,7 +13754,9 @@ where
         }
     }
 
-    local.sort_by(|left, right| key(left).as_ref().cmp(key(right).as_ref()));
+    if !explicit_metadata {
+        local.sort_by(|left, right| key(left).as_ref().cmp(key(right).as_ref()));
+    }
     changed
 }
 
@@ -21220,12 +21219,61 @@ mod tests {
             &local,
             &touched,
             true,
-            |item| item.id.clone(),
+            |item| Cow::Borrowed(item.id.as_str()),
         );
 
         local = vec![app("a", "A2"), app("b", "B"), app("c", "C"), app("d", "D")];
-        rollback.restore(&mut local, |item| item.id.clone());
+        rollback.restore(&mut local, |item| Cow::Borrowed(item.id.as_str()));
 
+        assert_eq!(local, before);
+    }
+
+    #[test]
+    fn account_state_sync_delta_rollback_preserves_noncanonical_untouched_order() {
+        let app = |id: &str, display_name: &str| AppRecord {
+            id: id.into(),
+            display_name: display_name.into(),
+            protocols: Vec::new(),
+        };
+        let before = vec![app("c", "C"), app("b", "B"), app("a", "A")];
+        let mut local = before.clone();
+        let touched = BTreeSet::from(["a".to_string(), "d".to_string()]);
+        let rollback = AccountVecSectionRollback::snapshot(
+            &local,
+            &touched,
+            true,
+            |item| Cow::Borrowed(item.id.as_str()),
+        );
+        let old_revision = test_account_revision(1, 1);
+        let new_revision = test_account_revision(2, 1);
+        let mut local_revisions = BTreeMap::from([
+            ("a".to_string(), old_revision.clone()),
+            ("b".to_string(), old_revision.clone()),
+            ("c".to_string(), old_revision.clone()),
+        ]);
+        let mut local_tombstones = BTreeMap::new();
+        let incoming_revisions = BTreeMap::from([
+            ("a".to_string(), new_revision.clone()),
+            ("d".to_string(), new_revision.clone()),
+        ]);
+
+        assert!(merge_account_entities(
+            &mut local,
+            vec![app("a", "A2"), app("d", "D")],
+            &mut local_revisions,
+            &mut local_tombstones,
+            &incoming_revisions,
+            &BTreeMap::new(),
+            &new_revision,
+            &old_revision,
+            |item| Cow::Borrowed(item.id.as_str()),
+        ));
+        assert_eq!(
+            local.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec!["c", "b", "a", "d"]
+        );
+
+        rollback.restore(&mut local, |item| Cow::Borrowed(item.id.as_str()));
         assert_eq!(local, before);
     }
 

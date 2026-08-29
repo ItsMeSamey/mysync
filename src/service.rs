@@ -379,6 +379,22 @@ struct SizeLimitedVecWriter {
     limit: usize,
 }
 
+struct SizeLimitedIoWriter<W> {
+    inner: W,
+    bytes: usize,
+    limit: usize,
+}
+
+impl<W> SizeLimitedIoWriter<W> {
+    fn new(inner: W, limit: usize) -> Self {
+        Self {
+            inner,
+            bytes: 0,
+            limit,
+        }
+    }
+}
+
 impl SizeLimitedVecWriter {
     fn new(limit: usize) -> Self {
         Self {
@@ -436,6 +452,28 @@ impl Write for SizeLimitedVecWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+impl<W: Write> Write for SizeLimitedIoWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let projected = self
+            .bytes
+            .checked_add(buffer.len())
+            .ok_or_else(|| std::io::Error::other("serialized size overflow"))?;
+        if projected > self.limit {
+            return Err(std::io::Error::other("serialized size limit exceeded"));
+        }
+        let written = self.inner.write(buffer)?;
+        self.bytes = self
+            .bytes
+            .checked_add(written)
+            .ok_or_else(|| std::io::Error::other("serialized size overflow"))?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -16059,7 +16097,7 @@ fn load_state(base_path: &Path, key: Option<&[u8; 32]>) -> Result<ServiceState, 
     if !path.exists() {
         return Ok(ServiceState::default());
     }
-    let file = std::fs::File::open(&path)
+    let mut file = std::fs::File::open(&path)
         .map_err(|error| format!("open service registry: {error}"))?;
     let file_len = file
         .metadata()
@@ -16071,20 +16109,33 @@ fn load_state(base_path: &Path, key: Option<&[u8; 32]>) -> Result<ServiceState, 
             MAX_SERVICE_REGISTRY_BYTES
         ));
     }
-    let mut bytes = Vec::with_capacity(file_len as usize);
-    file.take(MAX_SERVICE_REGISTRY_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("read service registry: {error}"))?;
-    if bytes.len() > MAX_SERVICE_REGISTRY_BYTES {
-        return Err(format!(
-            "service registry exceeds {} byte limit",
-            MAX_SERVICE_REGISTRY_BYTES
-        ));
+
+    let mut prefix = [0_u8; 6];
+    let mut prefix_len = 0usize;
+    while prefix_len < prefix.len() {
+        let read = file
+            .read(&mut prefix[prefix_len..])
+            .map_err(|error| format!("read service registry header: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        prefix_len += read;
     }
-    if bytes.starts_with(b"CTRAL1") {
+    if prefix_len == prefix.len() && &prefix == b"CTRAL1" {
         let key = key.ok_or_else(|| "service registry is locked".to_string())?;
         const HEADER_BYTES: usize = 6 + 24;
         const TAG_BYTES: usize = 16;
+        let mut bytes = Vec::with_capacity(file_len as usize);
+        bytes.extend_from_slice(&prefix);
+        file.take(MAX_SERVICE_REGISTRY_BYTES as u64 + 1 - prefix.len() as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("read service registry: {error}"))?;
+        if bytes.len() > MAX_SERVICE_REGISTRY_BYTES {
+            return Err(format!(
+                "service registry exceeds {} byte limit",
+                MAX_SERVICE_REGISTRY_BYTES
+            ));
+        }
         if bytes.len() < HEADER_BYTES + TAG_BYTES {
             return Err("encrypted service registry is truncated".into());
         }
@@ -16108,7 +16159,14 @@ fn load_state(base_path: &Path, key: Option<&[u8; 32]>) -> Result<ServiceState, 
     if key.is_some() {
         return Err("service registry is not authenticated for this account".into());
     }
-    serde_json::from_slice(&bytes).map_err(|error| format!("decode service registry: {error}"))
+
+    // Plaintext registries are used before account enrollment and by tests/tools.
+    // Stream them directly into serde instead of materializing a second copy of a
+    // registry that may approach the 512 MiB persisted-state ceiling.
+    let prefix_reader = std::io::Cursor::new(&prefix[..prefix_len]);
+    let remaining_limit = (MAX_SERVICE_REGISTRY_BYTES + 1).saturating_sub(prefix_len) as u64;
+    serde_json::from_reader(prefix_reader.chain(file.take(remaining_limit)))
+        .map_err(|error| format!("decode service registry: {error}"))
 }
 
 fn persist_state(
@@ -16132,7 +16190,7 @@ fn persist_state(
     ));
     const ENCRYPTED_REGISTRY_HEADER_BYTES: usize = 6 + 24;
     const ENCRYPTED_REGISTRY_TAG_BYTES: usize = 16;
-    let bytes = if let Some(key) = key {
+    let encrypted_bytes = if let Some(key) = key {
         let mut nonce = [0u8; 24];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let mut prefix = [0u8; ENCRYPTED_REGISTRY_HEADER_BYTES];
@@ -16161,21 +16219,16 @@ fn persist_state(
             )
             .map_err(|_| "encrypt service registry".to_string())?;
         bytes.extend_from_slice(tag.as_slice());
-        bytes
-    } else {
-        serialize_with_limit(state, MAX_SERVICE_REGISTRY_BYTES).map_err(|error| {
-            format!(
-                "encode registry within {} byte limit: {error}",
+        if bytes.len() > MAX_SERVICE_REGISTRY_BYTES {
+            return Err(format!(
+                "service registry exceeds {} byte limit",
                 MAX_SERVICE_REGISTRY_BYTES
-            )
-        })?
+            ));
+        }
+        Some(bytes)
+    } else {
+        None
     };
-    if bytes.len() > MAX_SERVICE_REGISTRY_BYTES {
-        return Err(format!(
-            "service registry exceeds {} byte limit",
-            MAX_SERVICE_REGISTRY_BYTES
-        ));
-    }
     let mut temporary_created = false;
     let write_result = (|| -> Result<(), String> {
         let mut options = std::fs::OpenOptions::new();
@@ -16189,8 +16242,21 @@ fn persist_state(
             .open(&temporary)
             .map_err(|error| format!("create registry temporary file: {error}"))?;
         temporary_created = true;
-        file.write_all(&bytes)
-            .map_err(|error| format!("write registry: {error}"))?;
+        if let Some(bytes) = encrypted_bytes.as_deref() {
+            file.write_all(bytes)
+                .map_err(|error| format!("write registry: {error}"))?;
+        } else {
+            let mut writer = SizeLimitedIoWriter::new(&mut file, MAX_SERVICE_REGISTRY_BYTES);
+            serde_json::to_writer(&mut writer, state).map_err(|error| {
+                format!(
+                    "encode registry within {} byte limit: {error}",
+                    MAX_SERVICE_REGISTRY_BYTES
+                )
+            })?;
+            writer
+                .flush()
+                .map_err(|error| format!("write registry: {error}"))?;
+        }
         file.sync_all()
             .map_err(|error| format!("sync registry: {error}"))?;
         drop(file);

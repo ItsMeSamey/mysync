@@ -5372,140 +5372,158 @@ impl CenteralService {
 
         let current_section_revisions = state.account_state_revisions.clone();
         let mut local_entities = std::mem::take(&mut state.account_entity_revisions);
-        changed |= merge_account_entities(
-            &mut state.apps,
-            apps,
-            &mut local_entities.apps,
-            &mut local_entities.app_tombstones,
-            &entities.apps,
-            &entities.app_tombstones,
-            &effective.apps,
-            &current_section_revisions.apps,
-            |item| item.id.clone(),
-        );
-        changed |= merge_account_entities(
-            &mut state.resources,
-            resources,
-            &mut local_entities.resources,
-            &mut local_entities.resource_tombstones,
-            &entities.resources,
-            &entities.resource_tombstones,
-            &effective.resources,
-            &current_section_revisions.resources,
-            |item| resource_entity_id(&item.key),
-        );
-        // Linked devices replicate ownership alongside resource metadata. Existing
-        // ownership is immutable: a conflicting frame is ignored rather than
-        // allowing a linked device race to rewrite the authority boundary.
-        let live_resource_ids = state
-            .resources
-            .iter()
-            .map(|resource| resource_entity_id(&resource.key))
-            .collect::<BTreeSet<_>>();
-        let owner_count = state.resource_owners.len();
-        state
-            .resource_owners
-            .retain(|entity_id, _| live_resource_ids.contains(entity_id));
-        changed |= state.resource_owners.len() != owner_count;
-        for (entity_id, owner) in resource_owners {
-            if !live_resource_ids.contains(&entity_id) || validate_public_key(&owner).is_err() {
-                continue;
-            }
-            match state.resource_owners.get(&entity_id) {
-                Some(existing) if existing != &owner => {
-                    tracing::warn!(%entity_id, %existing, %owner, "ignoring conflicting replicated resource ownership");
+        if change_mask.apps {
+            changed |= merge_account_entities(
+                &mut state.apps,
+                apps,
+                &mut local_entities.apps,
+                &mut local_entities.app_tombstones,
+                &entities.apps,
+                &entities.app_tombstones,
+                &effective.apps,
+                &current_section_revisions.apps,
+                |item| item.id.clone(),
+            );
+        }
+        if change_mask.resources {
+            changed |= merge_account_entities(
+                &mut state.resources,
+                resources,
+                &mut local_entities.resources,
+                &mut local_entities.resource_tombstones,
+                &entities.resources,
+                &entities.resource_tombstones,
+                &effective.resources,
+                &current_section_revisions.resources,
+                |item| resource_entity_id(&item.key),
+            );
+        }
+        if change_mask.resource_owners {
+            // Linked devices replicate ownership alongside resource metadata. Existing
+            // ownership is immutable: a conflicting frame is ignored rather than
+            // allowing a linked device race to rewrite the authority boundary.
+            let live_resource_ids = state
+                .resources
+                .iter()
+                .map(|resource| resource_entity_id(&resource.key))
+                .collect::<BTreeSet<_>>();
+            let owner_count = state.resource_owners.len();
+            state
+                .resource_owners
+                .retain(|entity_id, _| live_resource_ids.contains(entity_id));
+            changed |= state.resource_owners.len() != owner_count;
+            for (entity_id, owner) in resource_owners {
+                if !live_resource_ids.contains(&entity_id) || validate_public_key(&owner).is_err() {
+                    continue;
                 }
-                Some(_) => {}
-                None => {
-                    state.resource_owners.insert(entity_id, owner);
-                    changed = true;
+                match state.resource_owners.get(&entity_id) {
+                    Some(existing) if existing != &owner => {
+                        tracing::warn!(%entity_id, %existing, %owner, "ignoring conflicting replicated resource ownership");
+                    }
+                    Some(_) => {}
+                    None => {
+                        state.resource_owners.insert(entity_id, owner);
+                        changed = true;
+                    }
                 }
             }
         }
-        changed |= merge_account_entities(
-            &mut state.people,
-            people,
-            &mut local_entities.people,
-            &mut local_entities.people_tombstones,
-            &entities.people,
-            &entities.people_tombstones,
-            &effective.people,
-            &current_section_revisions.people,
-            |item| item.public_key.clone(),
-        );
-        changed |= merge_account_entities(
-            &mut state.connection_requests,
-            connection_requests,
-            &mut local_entities.connection_requests,
-            &mut local_entities.connection_request_tombstones,
-            &entities.connection_requests,
-            &entities.connection_request_tombstones,
-            &effective.connection_requests,
-            &current_section_revisions.connection_requests,
-            connection_request_entity_id,
-        );
-        changed |= merge_account_map_entities(
-            &mut state.pending_connection_decisions,
-            pending_connection_decisions,
-            &mut local_entities.pending_connection_decisions,
-            &mut local_entities.pending_connection_decision_tombstones,
-            &entities.pending_connection_decisions,
-            &entities.pending_connection_decision_tombstones,
-            &effective.pending_connection_decisions,
-            &current_section_revisions.pending_connection_decisions,
-        );
-        changed |= merge_account_map_entities(
-            &mut state.pending_disconnects,
-            pending_disconnects,
-            &mut local_entities.pending_disconnects,
-            &mut local_entities.pending_disconnect_tombstones,
-            &entities.pending_disconnects,
-            &entities.pending_disconnect_tombstones,
-            &effective.pending_disconnects,
-            &current_section_revisions.pending_disconnects,
-        );
-        changed |= merge_account_entities(
-            &mut state.tunnels,
-            tunnels,
-            &mut local_entities.tunnels,
-            &mut local_entities.tunnel_tombstones,
-            &entities.tunnels,
-            &entities.tunnel_tombstones,
-            &effective.tunnels,
-            &current_section_revisions.tunnels,
-            |item| tunnel_entity_id(item),
-        );
+        if change_mask.people {
+            changed |= merge_account_entities(
+                &mut state.people,
+                people,
+                &mut local_entities.people,
+                &mut local_entities.people_tombstones,
+                &entities.people,
+                &entities.people_tombstones,
+                &effective.people,
+                &current_section_revisions.people,
+                |item| item.public_key.clone(),
+            );
+        }
+        if change_mask.connection_requests {
+            changed |= merge_account_entities(
+                &mut state.connection_requests,
+                connection_requests,
+                &mut local_entities.connection_requests,
+                &mut local_entities.connection_request_tombstones,
+                &entities.connection_requests,
+                &entities.connection_request_tombstones,
+                &effective.connection_requests,
+                &current_section_revisions.connection_requests,
+                connection_request_entity_id,
+            );
+        }
+        if change_mask.pending_connection_decisions {
+            changed |= merge_account_map_entities(
+                &mut state.pending_connection_decisions,
+                pending_connection_decisions,
+                &mut local_entities.pending_connection_decisions,
+                &mut local_entities.pending_connection_decision_tombstones,
+                &entities.pending_connection_decisions,
+                &entities.pending_connection_decision_tombstones,
+                &effective.pending_connection_decisions,
+                &current_section_revisions.pending_connection_decisions,
+            );
+        }
+        if change_mask.pending_disconnects {
+            changed |= merge_account_map_entities(
+                &mut state.pending_disconnects,
+                pending_disconnects,
+                &mut local_entities.pending_disconnects,
+                &mut local_entities.pending_disconnect_tombstones,
+                &entities.pending_disconnects,
+                &entities.pending_disconnect_tombstones,
+                &effective.pending_disconnects,
+                &current_section_revisions.pending_disconnects,
+            );
+        }
+        if change_mask.tunnels {
+            changed |= merge_account_entities(
+                &mut state.tunnels,
+                tunnels,
+                &mut local_entities.tunnels,
+                &mut local_entities.tunnel_tombstones,
+                &entities.tunnels,
+                &entities.tunnel_tombstones,
+                &effective.tunnels,
+                &current_section_revisions.tunnels,
+                |item| tunnel_entity_id(item),
+            );
+        }
         state.account_entity_revisions = local_entities;
 
         // Replicated account-state changes must have the same live side effects as
         // the originating local request. Otherwise a linked device can observe a
         // tombstone while still retaining open sessions, transports, or storage.
-        let current_app_ids = state
-            .apps
-            .iter()
-            .map(|app| app.id.as_str())
-            .collect::<HashSet<_>>();
-        let removed_apps = account_rollback
-            .apps
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .filter(|previous| !current_app_ids.contains(previous.id.as_str()))
-            .map(|app| app.id.clone())
-            .collect::<Vec<_>>();
-        let current_resource_keys = state
-            .resources
-            .iter()
-            .map(|resource| &resource.key)
-            .collect::<HashSet<_>>();
-        let removed_resources = account_rollback
-            .resources
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .filter(|previous| !current_resource_keys.contains(&previous.key))
-            .map(|resource| resource.key.clone())
-            .collect::<Vec<_>>();
+        let removed_apps = if let Some(previous_apps) = account_rollback.apps.as_deref() {
+            let current_app_ids = state
+                .apps
+                .iter()
+                .map(|app| app.id.as_str())
+                .collect::<HashSet<_>>();
+            previous_apps
+                .iter()
+                .filter(|previous| !current_app_ids.contains(previous.id.as_str()))
+                .map(|app| app.id.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let removed_resources = if let Some(previous_resources) = account_rollback.resources.as_deref() {
+            let current_resource_keys = state
+                .resources
+                .iter()
+                .map(|resource| &resource.key)
+                .collect::<HashSet<_>>();
+            previous_resources
+                .iter()
+                .filter(|previous| !current_resource_keys.contains(&previous.key))
+                .map(|resource| resource.key.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         if !pending_resource_deletions_within_limit(
             &state.pending_resource_deletions,
             &removed_resources,
@@ -5517,46 +5535,48 @@ impl CenteralService {
             );
             return;
         }
-        let current_people = state
-            .people
-            .iter()
-            .map(|person| person.public_key.as_str())
-            .collect::<HashSet<_>>();
-        let removed_people = account_rollback
-            .people
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .filter(|previous| !current_people.contains(previous.public_key.as_str()))
-            .map(|person| person.public_key.clone())
-            .collect::<Vec<_>>();
+        let removed_people = if let Some(previous_people) = account_rollback.people.as_deref() {
+            let current_people = state
+                .people
+                .iter()
+                .map(|person| person.public_key.as_str())
+                .collect::<HashSet<_>>();
+            previous_people
+                .iter()
+                .filter(|previous| !current_people.contains(previous.public_key.as_str()))
+                .map(|person| person.public_key.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
 
-        let current_tunnels = state
-            .tunnels
-            .iter()
-            .map(|tunnel| ((tunnel.owner_app.as_str(), tunnel.id.as_str()), tunnel))
-            .collect::<HashMap<_, _>>();
         let mut tunnel_revalidations = Vec::new();
-        for previous_tunnel in account_rollback.tunnels.as_deref().unwrap_or(&[]) {
-            let current = current_tunnels
-                .get(&(previous_tunnel.owner_app.as_str(), previous_tunnel.id.as_str()))
-                .copied();
-            let force_close = current.is_none_or(|current| {
-                current.transport != previous_tunnel.transport
-                    || current.host != previous_tunnel.host
-                    || current.port != previous_tunnel.port
-            });
-            let authorization_changed =
-                current.is_some_and(|current| current.allowed != previous_tunnel.allowed);
-            if force_close || authorization_changed {
-                tunnel_revalidations.push((
-                    previous_tunnel.owner_app.clone(),
-                    previous_tunnel.id.clone(),
-                    force_close,
-                ));
+        if let Some(previous_tunnels) = account_rollback.tunnels.as_deref() {
+            let current_tunnels = state
+                .tunnels
+                .iter()
+                .map(|tunnel| ((tunnel.owner_app.as_str(), tunnel.id.as_str()), tunnel))
+                .collect::<HashMap<_, _>>();
+            for previous_tunnel in previous_tunnels {
+                let current = current_tunnels
+                    .get(&(previous_tunnel.owner_app.as_str(), previous_tunnel.id.as_str()))
+                    .copied();
+                let force_close = current.is_none_or(|current| {
+                    current.transport != previous_tunnel.transport
+                        || current.host != previous_tunnel.host
+                        || current.port != previous_tunnel.port
+                });
+                let authorization_changed =
+                    current.is_some_and(|current| current.allowed != previous_tunnel.allowed);
+                if force_close || authorization_changed {
+                    tunnel_revalidations.push((
+                        previous_tunnel.owner_app.clone(),
+                        previous_tunnel.id.clone(),
+                        force_close,
+                    ));
+                }
             }
         }
-        drop(current_tunnels);
 
         // Roll back only session/route records and event deltas actually touched
         // by the live side effects below. This avoids cloning whole app event queues.
@@ -5612,8 +5632,9 @@ impl CenteralService {
         }
 
         macro_rules! advance_section_revision {
-            ($field:ident) => {
-                if !effective.$field.is_empty()
+            ($enabled:expr, $field:ident) => {
+                if $enabled
+                    && !effective.$field.is_empty()
                     && revision_is_newer(
                         &effective.$field,
                         &state.account_state_revisions.$field,
@@ -5624,25 +5645,43 @@ impl CenteralService {
                 }
             };
         }
-        advance_section_revision!(apps);
-        advance_section_revision!(resources);
-        advance_section_revision!(people);
-        advance_section_revision!(connection_requests);
-        advance_section_revision!(pending_connection_decisions);
-        advance_section_revision!(pending_disconnects);
-        advance_section_revision!(tunnels);
+        advance_section_revision!(change_mask.apps, apps);
+        advance_section_revision!(change_mask.resources, resources);
+        advance_section_revision!(change_mask.people, people);
+        advance_section_revision!(change_mask.connection_requests, connection_requests);
+        advance_section_revision!(
+            change_mask.pending_connection_decisions,
+            pending_connection_decisions
+        );
+        advance_section_revision!(change_mask.pending_disconnects, pending_disconnects);
+        advance_section_revision!(change_mask.tunnels, tunnels);
 
         if changed {
-            state.account_state_fingerprints.apps = state_fingerprint(&state.apps);
-            state.account_state_fingerprints.resources = resource_state_fingerprint(&state);
-            state.account_state_fingerprints.people = state_fingerprint(&state.people);
-            state.account_state_fingerprints.connection_requests =
-                state_fingerprint(&state.connection_requests);
-            state.account_state_fingerprints.pending_connection_decisions =
-                state_fingerprint(&state.pending_connection_decisions);
-            state.account_state_fingerprints.pending_disconnects = state_fingerprint(&state.pending_disconnects);
-            state.account_state_fingerprints.tunnels = state_fingerprint(&state.tunnels);
-            refresh_account_entity_fingerprints(&mut state);
+            if change_mask.apps {
+                state.account_state_fingerprints.apps = state_fingerprint(&state.apps);
+            }
+            if change_mask.resource_revision_changed() {
+                state.account_state_fingerprints.resources = resource_state_fingerprint(&state);
+            }
+            if change_mask.people {
+                state.account_state_fingerprints.people = state_fingerprint(&state.people);
+            }
+            if change_mask.connection_requests {
+                state.account_state_fingerprints.connection_requests =
+                    state_fingerprint(&state.connection_requests);
+            }
+            if change_mask.pending_connection_decisions {
+                state.account_state_fingerprints.pending_connection_decisions =
+                    state_fingerprint(&state.pending_connection_decisions);
+            }
+            if change_mask.pending_disconnects {
+                state.account_state_fingerprints.pending_disconnects =
+                    state_fingerprint(&state.pending_disconnects);
+            }
+            if change_mask.tunnels {
+                state.account_state_fingerprints.tunnels = state_fingerprint(&state.tunnels);
+            }
+            refresh_account_entity_fingerprints_scoped(&mut state, change_mask);
         }
 
         let previous_sequence = state.next_mutation_sequence;
@@ -12979,7 +13018,8 @@ where
         return false;
     }
     let mut changed = false;
-    let incoming_keys: BTreeSet<String> = incoming.iter().map(&key).collect();
+    let incoming_keys = (!explicit_metadata)
+        .then(|| incoming.iter().map(&key).collect::<BTreeSet<_>>());
 
     for item in incoming {
         let id = key(&item);
@@ -13025,7 +13065,9 @@ where
     // Legacy peers sent whole-section LWW snapshots and no entity metadata.
     // Preserve that behavior without allowing a new per-entity frame to imply
     // deletion merely because it raced with another device's insertion.
-    if !explicit_metadata && !section_revision.is_empty() {
+    if let Some(incoming_keys) = incoming_keys.as_ref()
+        && !section_revision.is_empty()
+    {
         let stale_ids: Vec<String> = local
             .iter()
             .map(&key)
@@ -13064,7 +13106,8 @@ where
     if !explicit_metadata && !revision_is_newer(section_revision, current_section_revision) {
         return false;
     }
-    let incoming_keys: BTreeSet<String> = incoming.keys().cloned().collect();
+    let incoming_keys = (!explicit_metadata)
+        .then(|| incoming.keys().cloned().collect::<BTreeSet<_>>());
     let mut changed = false;
     for (id, value) in incoming {
         let revision = incoming_revisions
@@ -13097,7 +13140,9 @@ where
             local_tombstones.insert(id.clone(), revision.clone());
         }
     }
-    if !explicit_metadata && !section_revision.is_empty() {
+    if let Some(incoming_keys) = incoming_keys.as_ref()
+        && !section_revision.is_empty()
+    {
         let stale_ids: Vec<String> = local
             .keys()
             .filter(|id| !incoming_keys.contains(*id))
@@ -13228,38 +13273,76 @@ fn refresh_entity_revision_set(
     Ok(changed)
 }
 
+#[cfg(test)]
 fn refresh_account_entity_fingerprints(state: &mut ServiceState) {
-    state.account_entity_fingerprints.apps = state
-        .apps
-        .iter()
-        .map(|item| (item.id.clone(), state_fingerprint(item)))
-        .collect();
-    state.account_entity_fingerprints.resources = state
-        .resources
-        .iter()
-        .map(|item| (resource_entity_id(&item.key), state_fingerprint(item)))
-        .collect();
-    state.account_entity_fingerprints.people = state
-        .people
-        .iter()
-        .map(|item| (item.public_key.clone(), state_fingerprint(item)))
-        .collect();
-    state.account_entity_fingerprints.connection_requests = state
-        .connection_requests
-        .iter()
-        .map(|item| (connection_request_entity_id(item), state_fingerprint(item)))
-        .collect();
-    state.account_entity_fingerprints.pending_connection_decisions = state
-        .pending_connection_decisions
-        .iter()
-        .map(|(id, value)| (id.clone(), state_fingerprint(value)))
-        .collect();
-    state.account_entity_fingerprints.pending_disconnects = state.pending_disconnects.iter().map(|(id, value)| (id.clone(), state_fingerprint(value))).collect();
-    state.account_entity_fingerprints.tunnels = state
-        .tunnels
-        .iter()
-        .map(|item| (tunnel_entity_id(item), state_fingerprint(item)))
-        .collect();
+    refresh_account_entity_fingerprints_scoped(
+        state,
+        AccountStateSyncChangeMask {
+            apps: true,
+            resources: true,
+            people: true,
+            connection_requests: true,
+            pending_connection_decisions: true,
+            pending_disconnects: true,
+            tunnels: true,
+            ..Default::default()
+        },
+    );
+}
+
+fn refresh_account_entity_fingerprints_scoped(
+    state: &mut ServiceState,
+    mask: AccountStateSyncChangeMask,
+) {
+    if mask.apps {
+        state.account_entity_fingerprints.apps = state
+            .apps
+            .iter()
+            .map(|item| (item.id.clone(), state_fingerprint(item)))
+            .collect();
+    }
+    if mask.resources {
+        state.account_entity_fingerprints.resources = state
+            .resources
+            .iter()
+            .map(|item| (resource_entity_id(&item.key), state_fingerprint(item)))
+            .collect();
+    }
+    if mask.people {
+        state.account_entity_fingerprints.people = state
+            .people
+            .iter()
+            .map(|item| (item.public_key.clone(), state_fingerprint(item)))
+            .collect();
+    }
+    if mask.connection_requests {
+        state.account_entity_fingerprints.connection_requests = state
+            .connection_requests
+            .iter()
+            .map(|item| (connection_request_entity_id(item), state_fingerprint(item)))
+            .collect();
+    }
+    if mask.pending_connection_decisions {
+        state.account_entity_fingerprints.pending_connection_decisions = state
+            .pending_connection_decisions
+            .iter()
+            .map(|(id, value)| (id.clone(), state_fingerprint(value)))
+            .collect();
+    }
+    if mask.pending_disconnects {
+        state.account_entity_fingerprints.pending_disconnects = state
+            .pending_disconnects
+            .iter()
+            .map(|(id, value)| (id.clone(), state_fingerprint(value)))
+            .collect();
+    }
+    if mask.tunnels {
+        state.account_entity_fingerprints.tunnels = state
+            .tunnels
+            .iter()
+            .map(|item| (tunnel_entity_id(item), state_fingerprint(item)))
+            .collect();
+    }
 }
 
 fn refresh_account_entity_revisions(state: &mut ServiceState) -> Result<bool, String> {
@@ -20099,6 +20182,45 @@ mod tests {
                 .get("resource")
                 .map(String::as_str),
             Some("resource-fingerprint-after")
+        );
+    }
+
+    #[test]
+    fn scoped_account_fingerprint_refresh_preserves_unrelated_maps() {
+        let mut state = ServiceState::default();
+        state.apps.push(AppRecord {
+            id: "app".into(),
+            display_name: "App".into(),
+            protocols: Vec::new(),
+        });
+        state
+            .account_entity_fingerprints
+            .resources
+            .insert("resource".into(), "keep".into());
+
+        refresh_account_entity_fingerprints_scoped(
+            &mut state,
+            AccountStateSyncChangeMask {
+                apps: true,
+                ..AccountStateSyncChangeMask::default()
+            },
+        );
+
+        assert_eq!(
+            state
+                .account_entity_fingerprints
+                .apps
+                .get("app")
+                .map(String::as_str),
+            Some(state_fingerprint(&state.apps[0]).as_str())
+        );
+        assert_eq!(
+            state
+                .account_entity_fingerprints
+                .resources
+                .get("resource")
+                .map(String::as_str),
+            Some("keep")
         );
     }
 

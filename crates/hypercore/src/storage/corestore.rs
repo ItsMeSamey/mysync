@@ -821,9 +821,12 @@ impl Drop for CorestoreSnapshotReader {
 
 #[derive(Debug, Clone)]
 enum CorestoreOp {
-    Put(Vec<u8>, Vec<u8>),
-    Delete(Vec<u8>),
-    DeleteRange(Vec<u8>, Vec<u8>),
+    // Batches are cloned to maintain atom overlays and prepared commits. Share
+    // immutable operation payloads so those logical snapshots do not duplicate
+    // block/header values.
+    Put(Arc<[u8]>, Arc<[u8]>),
+    Delete(Arc<[u8]>),
+    DeleteRange(Arc<[u8]>, Arc<[u8]>),
 }
 
 /// Logical RocksDB batch kept in safe Rust until the actual database commit.
@@ -844,19 +847,19 @@ impl CorestoreBatch {
         value: V,
     ) {
         self.ops.push(CorestoreOp::Put(
-            key.as_ref().to_vec(),
-            value.as_ref().to_vec(),
+            Arc::from(key.as_ref()),
+            Arc::from(value.as_ref()),
         ));
     }
 
     fn delete_cf<K: AsRef<[u8]>>(&mut self, _cf: &rocksdb::ColumnFamily, key: K) {
-        self.ops.push(CorestoreOp::Delete(key.as_ref().to_vec()));
+        self.ops.push(CorestoreOp::Delete(Arc::from(key.as_ref())));
     }
 
     fn delete_range_cf<K: AsRef<[u8]>>(&mut self, _cf: &rocksdb::ColumnFamily, from: K, to: K) {
         self.ops.push(CorestoreOp::DeleteRange(
-            from.as_ref().to_vec(),
-            to.as_ref().to_vec(),
+            Arc::from(from.as_ref()),
+            Arc::from(to.as_ref()),
         ));
     }
 
@@ -931,14 +934,14 @@ impl CorestoreReader for CorestoreOverlayReader {
         for (_, batch) in ordered.into_iter().rev() {
             for op in batch.ops.iter().rev() {
                 match op {
-                    CorestoreOp::Put(candidate, value) if candidate.as_slice() == key => {
-                        return Ok(Some(value.clone()));
+                    CorestoreOp::Put(candidate, value) if candidate.as_ref() == key => {
+                        return Ok(Some(value.to_vec()));
                     }
-                    CorestoreOp::Delete(candidate) if candidate.as_slice() == key => {
+                    CorestoreOp::Delete(candidate) if candidate.as_ref() == key => {
                         return Ok(None);
                     }
                     CorestoreOp::DeleteRange(from, to)
-                        if from.as_slice() <= key && key < to.as_slice() =>
+                        if from.as_ref() <= key && key < to.as_ref() =>
                     {
                         return Ok(None);
                     }
@@ -964,13 +967,13 @@ impl CorestoreReader for CorestoreOverlayReader {
             for op in &batch.ops {
                 match op {
                     CorestoreOp::Put(key, value) if key.starts_with(prefix) => {
-                        rows.insert(key.clone(), value.clone());
+                        rows.insert(key.to_vec(), value.to_vec());
                     }
                     CorestoreOp::Delete(key) if key.starts_with(prefix) => {
-                        rows.remove(key);
+                        rows.remove(key.as_ref());
                     }
                     CorestoreOp::DeleteRange(from, to) => {
-                        rows.retain(|key, _| !(from <= key && key < to))
+                        rows.retain(|key, _| !(from.as_ref() <= key.as_slice() && key.as_slice() < to.as_ref()))
                     }
                     _ => {}
                 }
@@ -1493,9 +1496,9 @@ impl CorestoreDb {
         let mut rocks = RocksWriteBatch::default();
         for op in &batch.ops {
             match op {
-                CorestoreOp::Put(key, value) => rocks.put_cf(cf, key, value),
-                CorestoreOp::Delete(key) => rocks.delete_cf(cf, key),
-                CorestoreOp::DeleteRange(from, to) => rocks.delete_range_cf(cf, from, to),
+                CorestoreOp::Put(key, value) => rocks.put_cf(cf, key.as_ref(), value.as_ref()),
+                CorestoreOp::Delete(key) => rocks.delete_cf(cf, key.as_ref()),
+                CorestoreOp::DeleteRange(from, to) => rocks.delete_range_cf(cf, from.as_ref(), to.as_ref()),
             }
         }
         let mut opts = WriteOptions::default();
@@ -2520,16 +2523,16 @@ impl CorestoreRuntime {
                     })?;
             match op {
                 PendingBlockOp::Put(index, value) => transaction.direct.ops.push(CorestoreOp::Put(
-                    key_block(binding.data_pointer, index),
-                    value,
+                    Arc::from(key_block(binding.data_pointer, index)),
+                    Arc::from(value),
                 )),
                 PendingBlockOp::DeleteRange(start, end) => {
                     transaction.direct.ops.push(CorestoreOp::DeleteRange(
-                        key_block(binding.data_pointer, start),
-                        end.map_or_else(
+                        Arc::from(key_block(binding.data_pointer, start)),
+                        Arc::from(end.map_or_else(
                             || key_block_infinity(binding.data_pointer),
                             |end| key_block(binding.data_pointer, end),
-                        ),
+                        )),
                     ))
                 }
             }
@@ -2596,8 +2599,10 @@ impl CorestoreRuntime {
         let key = key_user_data(binding.data_pointer, name);
         let mut batch = CorestoreBatch::default();
         match value {
-            Some(value) => batch.ops.push(CorestoreOp::Put(key, value.to_vec())),
-            None => batch.ops.push(CorestoreOp::Delete(key)),
+            Some(value) => batch
+                .ops
+                .push(CorestoreOp::Put(Arc::from(key), Arc::from(value))),
+            None => batch.ops.push(CorestoreOp::Delete(Arc::from(key))),
         }
         self.apply_direct_batch(batch)
     }
@@ -2614,7 +2619,9 @@ impl CorestoreRuntime {
         // next subspace as the exclusive end exactly like the JS range key.
         let end = key_parts(&[TL_DATA, binding.data_pointer, DATA_LOCAL]);
         let mut batch = CorestoreBatch::default();
-        batch.ops.push(CorestoreOp::DeleteRange(prefix, end));
+        batch
+            .ops
+            .push(CorestoreOp::DeleteRange(Arc::from(prefix), Arc::from(end)));
         self.apply_direct_batch(batch)
     }
 
@@ -2627,8 +2634,8 @@ impl CorestoreRuntime {
             })?;
         let mut batch = CorestoreBatch::default();
         batch.ops.push(CorestoreOp::Put(
-            key_local(binding.data_pointer, key)?,
-            value.to_vec(),
+            Arc::from(key_local(binding.data_pointer, key)?),
+            Arc::from(value),
         ));
         self.apply_direct_batch(batch)
     }
@@ -2643,7 +2650,10 @@ impl CorestoreRuntime {
         let mut batch = CorestoreBatch::default();
         batch
             .ops
-            .push(CorestoreOp::Delete(key_local(binding.data_pointer, key)?));
+            .push(CorestoreOp::Delete(Arc::from(key_local(
+                binding.data_pointer,
+                key,
+            )?)));
         self.apply_direct_batch(batch)
     }
 
@@ -2660,11 +2670,11 @@ impl CorestoreRuntime {
             })?;
         let mut batch = CorestoreBatch::default();
         batch.ops.push(CorestoreOp::DeleteRange(
-            key_local(binding.data_pointer, start)?,
-            match end {
+            Arc::from(key_local(binding.data_pointer, start)?),
+            Arc::from(match end {
                 Some(end) => key_local(binding.data_pointer, end)?,
                 None => key_local_end(binding.data_pointer),
-            },
+            }),
         ));
         self.apply_direct_batch(batch)
     }
@@ -3482,7 +3492,8 @@ impl CorestoreRuntime {
         )?;
 
         let next_timestamp = now_millis();
-        self.write_header_records(&mut batch, cf, &binding, &header, next_timestamp)?;
+        let next_user_data =
+            self.write_header_records(&mut batch, cf, &binding, &header, next_timestamp)?;
         self.write_tree_changes(&mut batch, cf, &binding, &self.pending)?;
         self.write_page_changes(&mut batch, cf, &binding, &self.pending)?;
         self.write_block_changes(&mut batch, cf, &binding, block_changes);
@@ -3520,11 +3531,7 @@ impl CorestoreRuntime {
             timestamp: next_timestamp,
             tree_length: header.tree.length,
             data_length: self.prefix_byte_length(header.tree.length)?,
-            user_data: header
-                .user_data
-                .iter()
-                .map(|kv| (kv.key.clone(), kv.value.clone()))
-                .collect(),
+            user_data: next_user_data,
             group: next_group,
         };
         if let Some(transaction) = self.transaction.as_mut() {
@@ -3713,7 +3720,7 @@ impl CorestoreRuntime {
         binding: &CoreBinding,
         header: &Header,
         timestamp: u64,
-    ) -> Result<(), HypercoreError> {
+    ) -> Result<HashMap<String, Vec<u8>>, HypercoreError> {
         let auth = AuthRecord {
             key: header.key,
             discovery_key: binding.discovery_key,
@@ -3768,7 +3775,7 @@ impl CorestoreRuntime {
                 batch.put_cf(cf, key_user_data(binding.data_pointer, key), value);
             }
         }
-        Ok(())
+        Ok(next)
     }
 
     fn write_tree_changes(

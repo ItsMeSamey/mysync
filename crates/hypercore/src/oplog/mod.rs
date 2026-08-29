@@ -18,7 +18,7 @@ mod header;
 pub(crate) use entry::{Entry, EntryTreeUpgrade};
 #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
 pub(crate) use header::HeaderHints;
-pub(crate) use header::{ExternalHeader, Header, HeaderDescriptor, HeaderTree};
+pub(crate) use header::{ExternalHeader, Header, HeaderDescriptor, HeaderTree, UserDataUndo};
 
 pub(crate) const MAX_OPLOG_ENTRIES_BYTE_SIZE: u64 = 65536;
 pub(crate) const MAX_EXTERNAL_HEADER_BYTES: u64 = 64 * 1024 * 1024;
@@ -48,6 +48,15 @@ pub(crate) struct Oplog {
 #[derive(Debug)]
 pub(crate) struct OplogCreateHeaderOutcome {
     pub(crate) header: Header,
+    pub(crate) infos_to_flush: Box<[StoreInfo]>,
+}
+
+/// Oplog append outcome. Only the tree portion of the logical header can change
+/// while appending a Merkle changeset, so retaining a full Header here would
+/// duplicate unrelated user data on every append.
+#[derive(Debug)]
+pub(crate) struct OplogAppendOutcome {
+    pub(crate) tree: HeaderTree,
     pub(crate) infos_to_flush: Box<[StoreInfo]>,
 }
 
@@ -397,12 +406,12 @@ impl Oplog {
         bitfield_update: Option<BitfieldUpdate>,
         atomic: bool,
         header: &Header,
-    ) -> Result<OplogCreateHeaderOutcome, HypercoreError> {
-        let mut header: Header = header.clone();
-        let entry = self.update_header_with_changeset(changeset, bitfield_update, &mut header)?;
+    ) -> Result<OplogAppendOutcome, HypercoreError> {
+        let mut tree = header.tree.clone();
+        let entry = self.update_tree_with_changeset(changeset, bitfield_update, &mut tree)?;
 
-        Ok(OplogCreateHeaderOutcome {
-            header,
+        Ok(OplogAppendOutcome {
+            tree,
             infos_to_flush: self.append_entries(&[entry], atomic)?,
         })
     }
@@ -413,6 +422,15 @@ impl Oplog {
         bitfield_update: Option<BitfieldUpdate>,
         header: &mut Header,
     ) -> Result<Entry, HypercoreError> {
+        self.update_tree_with_changeset(changeset, bitfield_update, &mut header.tree)
+    }
+
+    fn update_tree_with_changeset(
+        &self,
+        changeset: &MerkleTreeChangeset,
+        bitfield_update: Option<BitfieldUpdate>,
+        tree: &mut HeaderTree,
+    ) -> Result<Entry, HypercoreError> {
         let tree_nodes: Vec<Node> = changeset.nodes.clone();
         let entry: Entry = if changeset.upgraded {
             let hash = changeset.hash.as_ref().ok_or_else(|| HypercoreError::InvalidOperation {
@@ -422,10 +440,10 @@ impl Oplog {
             // commit an unsigned local head. `c.buffer` represents a null signature
             // as a zero-length field, which is the empty boxed slice here.
             let signature = changeset.signature.clone().unwrap_or_default();
-            header.tree.root_hash = hash.clone();
-            header.tree.signature = signature.clone();
-            header.tree.length = changeset.length;
-            header.tree.fork = changeset.fork;
+            tree.root_hash = hash.clone();
+            tree.signature = signature.clone();
+            tree.length = changeset.length;
+            tree.fork = changeset.fork;
 
             Entry {
                 user_data: None,
@@ -543,7 +561,12 @@ impl Oplog {
         self.entries_length += len as u64;
         self.entries_byte_length += size as u64;
 
-        Ok(vec![StoreInfo::new_content(Store::Oplog, index, &buffer)].into_boxed_slice())
+        Ok(vec![StoreInfo::new_content_owned(
+            Store::Oplog,
+            index,
+            buffer.into_boxed_slice(),
+        )]
+        .into_boxed_slice())
     }
 
     fn fresh(
@@ -617,7 +640,11 @@ impl Oplog {
                     .ok_or_else(|| HypercoreError::BadArgument {
                         context: "External oplog header offset overflow".into(),
                     })?;
-                infos.push(StoreInfo::new_content(Store::Header, start, &header_bytes));
+                infos.push(StoreInfo::new_content_owned(
+                    Store::Header,
+                    start,
+                    header_bytes.into_boxed_slice(),
+                ));
                 (
                     Header::encode_external_descriptor(ExternalHeader { start, length })?,
                     end,
@@ -640,10 +667,10 @@ impl Oplog {
         let mut buffer = vec![0u8; size];
         encode_bytes_with_leader(&payload, false, header_bit, &mut buffer)?;
 
-        infos.push(StoreInfo::new_content(
+        infos.push(StoreInfo::new_content_owned(
             Store::Oplog,
             oplog_slot as u64,
-            &buffer,
+            buffer.into_boxed_slice(),
         ));
         infos.push(StoreInfo::new_truncate(
             Store::Oplog,

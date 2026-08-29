@@ -682,10 +682,10 @@ impl Storage {
                     }
                     let read_result = storage.read(instruction.index, read_length).await;
                     let info: StoreInfo = match read_result {
-                        Ok(buf) => Ok(StoreInfo::new_content(
+                        Ok(buf) => Ok(StoreInfo::new_content_owned(
                             instruction.store.clone(),
                             instruction.index,
-                            &buf,
+                            buf.into_boxed_slice(),
                         )),
                         Err(RandomAccessError::OutOfBounds { length, .. }) => {
                             if instruction.allow_miss {
@@ -873,11 +873,46 @@ impl Storage {
     }
 
     #[cfg(feature = "shared-core")]
-    pub(crate) fn journal_snapshot(&self) -> Vec<StoreInfo> {
+    pub(crate) fn take_journal_contents(&mut self) -> Vec<StoreInfo> {
         self.journal
             .as_ref()
-            .map(|journal| journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone())
+            .map(|journal| {
+                std::mem::take(
+                    &mut *journal
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                )
+            })
             .unwrap_or_default()
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn prepend_journal_contents(&mut self, mut infos: Vec<StoreInfo>) {
+        if infos.is_empty() {
+            return;
+        }
+        let journal = match self.journal.as_ref() {
+            Some(journal) => journal.clone(),
+            None => self.start_journal(),
+        };
+        let mut current = journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        infos.append(&mut *current);
+        *current = infos;
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn take_journal_handle(&mut self) -> Option<Arc<StdMutex<Vec<StoreInfo>>>> {
+        self.journal.take()
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn restore_journal_handle(
+        &mut self,
+        journal: Option<Arc<StdMutex<Vec<StoreInfo>>>>,
+    ) {
+        self.journal = journal;
     }
 
     #[cfg(feature = "shared-core")]

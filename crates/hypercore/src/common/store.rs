@@ -1,3 +1,6 @@
+use std::ops::Deref;
+use std::sync::Arc;
+
 /// The types of stores that can be created.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Store {
@@ -40,6 +43,34 @@ pub(crate) enum StoreInfoType {
     Size,
 }
 
+
+/// Immutable storage payload with cheap clones for journals and rollback state.
+/// The boxed slice remains recoverable without copying when the last logical
+/// owner consumes a read result.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedBytes(Arc<Box<[u8]>>);
+
+impl SharedBytes {
+    fn new(data: Box<[u8]>) -> Self {
+        Self(Arc::new(data))
+    }
+
+    pub(crate) fn into_boxed_slice(self) -> Box<[u8]> {
+        match Arc::try_unwrap(self.0) {
+            Ok(data) => data,
+            Err(data) => data.as_ref().clone(),
+        }
+    }
+}
+
+impl Deref for SharedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().as_ref()
+    }
+}
+
 /// Piece of information about a store. Useful for indicating changes that should be made to random
 /// access storages or information read from them.
 #[derive(Debug, Clone)]
@@ -48,7 +79,7 @@ pub(crate) struct StoreInfo {
     pub(crate) info_type: StoreInfoType,
     pub(crate) index: u64,
     pub(crate) length: Option<u64>,
-    pub(crate) data: Option<Box<[u8]>>,
+    pub(crate) data: Option<SharedBytes>,
     /// When reading, indicates missing value (can be true only if allow_miss is given as instruction).
     /// When writing indicates that the value should be dropped.
     pub(crate) miss: bool,
@@ -61,7 +92,7 @@ impl StoreInfo {
             info_type: StoreInfoType::Content,
             index,
             length: Some(data.len() as u64),
-            data: Some(data.into()),
+            data: Some(SharedBytes::new(data.into())),
             miss: false,
         }
     }
@@ -73,7 +104,7 @@ impl StoreInfo {
             info_type: StoreInfoType::Content,
             index,
             length: Some(length),
-            data: Some(data),
+            data: Some(SharedBytes::new(data)),
             miss: false,
         }
     }

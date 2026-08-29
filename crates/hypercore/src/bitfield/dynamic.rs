@@ -221,10 +221,10 @@ impl DynamicBitfield {
                 continue;
             };
             let data = p.to_bytes();
-            infos_to_flush.push(StoreInfo::new_content(
+            infos_to_flush.push(StoreInfo::new_content_owned(
                 self.store.clone(),
                 *unflushed_id * data.len() as u64,
-                &data,
+                data,
             ));
             p.dirty = false;
         }

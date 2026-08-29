@@ -521,7 +521,7 @@ impl MerkleTree {
         let offset = index.checked_mul(NODE_SIZE).ok_or_else(|| HypercoreError::BadArgument {
             context: "Merkle tree clear offset overflow".into(),
         })?;
-        Ok(StoreInfo::new_content(Store::Tree, offset, &buffer))
+        Ok(StoreInfo::new_content_owned(Store::Tree, offset, buffer))
     }
 
     /// Load a raw tree node for packed-storage address calculations. Unlike normal
@@ -1258,7 +1258,7 @@ impl MerkleTree {
                     context: "Merkle tree flush offset overflow".into(),
                 }
             })?;
-            infos_to_flush.push(StoreInfo::new_content(Store::Tree, offset, &buffer));
+            infos_to_flush.push(StoreInfo::new_content_owned(Store::Tree, offset, buffer));
         }
         Ok(infos_to_flush)
     }

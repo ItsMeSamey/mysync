@@ -14,6 +14,13 @@ pub(crate) struct KeyValue {
     pub(crate) value: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub(crate) enum UserDataUndo {
+    Replaced { index: usize, value: Vec<u8> },
+    Removed { index: usize, entry: KeyValue },
+    Inserted { index: usize },
+}
+
 impl CompactEncoding for KeyValue {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
         Ok(sum_encoded_size!(self.key, self.value))
@@ -212,14 +219,50 @@ impl Header {
     }
 
     pub(crate) fn set_user_data(&mut self, key: String, value: Option<Vec<u8>>) {
+        let _ = self.update_user_data(key, value);
+    }
+
+    pub(crate) fn update_user_data(
+        &mut self,
+        key: String,
+        value: Option<Vec<u8>>,
+    ) -> Option<UserDataUndo> {
         if let Some(index) = self.user_data.iter().position(|entry| entry.key == key) {
-            if let Some(value) = value {
-                self.user_data[index].value = value;
-            } else {
-                self.user_data.remove(index);
+            return match value {
+                Some(value) => {
+                    let previous = std::mem::replace(&mut self.user_data[index].value, value);
+                    Some(UserDataUndo::Replaced {
+                        index,
+                        value: previous,
+                    })
+                }
+                None => Some(UserDataUndo::Removed {
+                    index,
+                    entry: self.user_data.remove(index),
+                }),
+            };
+        }
+        let value = value?;
+        let index = self.user_data.len();
+        self.user_data.push(KeyValue { key, value });
+        Some(UserDataUndo::Inserted { index })
+    }
+
+    pub(crate) fn rollback_user_data(&mut self, undo: UserDataUndo) {
+        match undo {
+            UserDataUndo::Replaced { index, value } => {
+                if let Some(entry) = self.user_data.get_mut(index) {
+                    entry.value = value;
+                }
             }
-        } else if let Some(value) = value {
-            self.user_data.push(KeyValue { key, value });
+            UserDataUndo::Removed { index, entry } => {
+                self.user_data.insert(index.min(self.user_data.len()), entry);
+            }
+            UserDataUndo::Inserted { index } => {
+                if index < self.user_data.len() {
+                    self.user_data.remove(index);
+                }
+            }
         }
     }
 }

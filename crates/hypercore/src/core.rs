@@ -1315,7 +1315,7 @@ impl Hypercore {
                 .append_changeset(&changeset, Some(drop.clone()), false, &self.header)?;
         self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
             .await?;
-        self.header = outcome.header;
+        self.header.tree = outcome.tree;
         self.bitfield.update(&drop)?;
         self.header.hints.contiguous_length = self.header.hints.contiguous_length.min(length);
         self.header.hints.remote_contiguous_length =
@@ -1616,7 +1616,7 @@ impl Hypercore {
             .append_changeset(&changeset, None, false, &self.header)?;
         self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
             .await?;
-        self.header = outcome.header;
+        self.header.tree = outcome.tree;
         self.flush_bitfield_and_tree_and_oplog(false).await
     }
 
@@ -1859,7 +1859,7 @@ impl Hypercore {
         )?;
         self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
             .await?;
-        self.header = outcome.header;
+        self.header.tree = outcome.tree;
         self.bitfield.update(&bitfield_update)?;
         update_contiguous_length(&mut self.header, &self.bitfield, &bitfield_update)?;
         self.tree.commit(changeset)?;
@@ -1910,7 +1910,7 @@ impl Hypercore {
             .append_changeset(&changeset, None, false, &self.header)?;
         self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
             .await?;
-        self.header = outcome.header;
+        self.header.tree = outcome.tree;
         self.tree.commit(changeset)?;
         self.flush_bitfield_and_tree_and_oplog(false).await?;
         Ok(AppendOutcome {
@@ -2203,7 +2203,7 @@ impl Hypercore {
         )?;
         self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
             .await?;
-        self.header = outcome.header;
+        self.header.tree = outcome.tree;
         self.bitfield.update(&bitfield_update)?;
         update_contiguous_length(&mut self.header, &self.bitfield, &bitfield_update)?;
         self.tree.commit(changeset)?;
@@ -2982,14 +2982,13 @@ impl Hypercore {
         if self.storage.is_corestore() {
             return self.storage.corestore_clear_user_data();
         }
-        let keys: Vec<String> = self
-            .header
-            .user_data
-            .iter()
-            .map(|entry| entry.key.clone())
-            .collect();
-        for key in keys {
-            self.set_user_data(key, None).await?;
+        if self.header.user_data.is_empty() {
+            return Ok(());
+        }
+        let previous = std::mem::take(&mut self.header.user_data);
+        if let Err(error) = self.flush_bitfield_and_tree_and_oplog(false).await {
+            self.header.user_data = previous;
+            return Err(error);
         }
         Ok(())
     }
@@ -3131,12 +3130,15 @@ impl Hypercore {
             return Ok(());
         }
 
-        let header_checkpoint = self.header.clone();
-        self.header.set_user_data(key, value);
+        let undo = self.header.update_user_data(key, value).ok_or_else(|| {
+            HypercoreError::InvalidOperation {
+                context: "User-data mutation unexpectedly produced no change".into(),
+            }
+        })?;
         // User data is local state. Persist it immediately in the rotated header instead of
         // abusing an oplog value as a deletion sentinel (empty buffers are valid values).
         if let Err(error) = self.flush_bitfield_and_tree_and_oplog(false).await {
-            self.header = header_checkpoint;
+            self.header.rollback_user_data(undo);
             return Err(error);
         }
         Ok(())
@@ -3445,7 +3447,7 @@ impl Hypercore {
                 .append_changeset(&changeset, Some(drop.clone()), false, &self.header)?;
         self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
             .await?;
-        self.header = outcome.header;
+        self.header.tree = outcome.tree;
         self.bitfield.update(&drop)?;
         if length < self.header.hints.contiguous_length {
             self.header.hints.contiguous_length = length;
@@ -3950,7 +3952,7 @@ impl Hypercore {
         )?;
         self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
             .await?;
-        self.header = outcome.header;
+        self.header.tree = outcome.tree;
 
         if drop.length > 0 {
             self.bitfield.update(&drop)?;
@@ -4113,7 +4115,7 @@ impl Hypercore {
         )?;
         self.persist_oplog_infos(oplog_checkpoint, &outcome.infos_to_flush)
             .await?;
-        self.header = outcome.header;
+        self.header.tree = outcome.tree;
 
         if let Some(bitfield_update) = &bitfield_update {
             // Write to bitfield

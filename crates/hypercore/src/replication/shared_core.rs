@@ -604,8 +604,6 @@ async fn rebase_atomic_branch_locked(
     // one final head rather than replaying every historical append/truncate.
     rebased.persist_staged_head(key_pair).await?;
     rebased.flush().await?;
-    let delta = rebased.storage.journal_snapshot();
-    rebased.storage.replace_journal(delta);
     *branch.core.lock().await = rebased;
     branch
         .parent_generation
@@ -1116,8 +1114,8 @@ impl SharedAtom {
                 Ok(state) => applied.push((entry.target.clone(), entry.branch.clone(), state)),
                 Err(error) => {
                     let mut rollback_error = None;
-                    for (target, _, state) in applied.drain(..).rev() {
-                        if let Err(err) = rollback_atomic_storage_state(&target, state).await
+                    for (target, branch, state) in applied.drain(..).rev() {
+                        if let Err(err) = rollback_atomic_storage_state(&target, &branch, state).await
                             && rollback_error.is_none()
                         {
                             rollback_error = Some(err);
@@ -1360,6 +1358,7 @@ impl From<Hypercore> for SharedCore {
 #[derive(Debug)]
 struct AppliedAtomicState {
     undo: crate::storage::StorageUndo,
+    journal_delta: Vec<crate::common::StoreInfo>,
     outcome: AppendOutcome,
     published_length: u64,
     published_fork: u64,
@@ -1432,7 +1431,7 @@ async fn apply_atomic_storage_state_locked(
     .await?;
     // Materialize any pending tree/bitfield traces into the branch journal.
     src.flush().await?;
-    let delta = src.storage.journal_snapshot();
+    let delta = src.storage.take_journal_contents();
 
     // Apply the branch delta and dependency clears exactly once inside one
     // recoverable storage transaction. Earlier code previewed the delta,
@@ -1449,8 +1448,15 @@ async fn apply_atomic_storage_state_locked(
         })
         .collect::<Vec<_>>();
 
-    let saved_journal = dst.storage.journal_snapshot();
-    dst.storage.begin_transaction()?;
+    // Temporarily detach the destination journal instead of deep-cloning it.
+    // A journal record can own full data blocks, so snapshotting an unrelated
+    // parent journal here can otherwise double its entire retained payload.
+    let saved_journal = dst.storage.take_journal_handle();
+    if let Err(error) = dst.storage.begin_transaction() {
+        dst.storage.restore_journal_handle(saved_journal);
+        src.storage.prepend_journal_contents(delta);
+        return Err(error);
+    }
     let publication = async {
         dst.storage.apply_unjournaled(&delta).await?;
         dst.reload_from_storage().await?;
@@ -1468,14 +1474,25 @@ async fn apply_atomic_storage_state_locked(
 
     if let Err(error) = publication {
         let error = rollback_transaction_error(dst, error, "Atomic publication").await;
-        dst.storage.replace_journal(saved_journal);
+        dst.storage.restore_journal_handle(saved_journal);
+        src.storage.prepend_journal_contents(delta);
         return Err(error);
     }
 
-    let undo = dst.storage.seal_transaction()?;
-    dst.storage.replace_journal(saved_journal);
+    let undo = match dst.storage.seal_transaction() {
+        Ok(undo) => undo,
+        Err(error) => {
+            let error = rollback_transaction_error(dst, error, "Atomic publication").await;
+            dst.storage.restore_journal_handle(saved_journal);
+            src.storage.prepend_journal_contents(delta);
+            return Err(error);
+        }
+    };
+    dst.storage.restore_journal_handle(saved_journal);
+    drop(src);
 
     Ok(AppliedAtomicState {
+        journal_delta: delta,
         outcome: AppendOutcome {
             length: dst.length(),
             byte_length: dst.encoded_byte_length(),
@@ -1489,17 +1506,30 @@ async fn apply_atomic_storage_state_locked(
 
 async fn rollback_atomic_storage_state(
     target: &Arc<Mutex<Hypercore>>,
+    branch: &Arc<BranchState>,
     applied: AppliedAtomicState,
 ) -> Result<(), HypercoreError> {
-    let mut dst = target.lock().await;
-    rollback_atomic_storage_state_locked(&mut dst, applied).await
+    let AppliedAtomicState {
+        undo, journal_delta, ..
+    } = applied;
+    let result = {
+        let mut dst = target.lock().await;
+        rollback_atomic_storage_state_locked(&mut dst, undo).await
+    };
+    branch
+        .core
+        .lock()
+        .await
+        .storage
+        .prepend_journal_contents(journal_delta);
+    result
 }
 
 async fn rollback_atomic_storage_state_locked(
     dst: &mut Hypercore,
-    applied: AppliedAtomicState,
+    undo: crate::storage::StorageUndo,
 ) -> Result<(), HypercoreError> {
-    dst.storage.rollback(applied.undo).await?;
+    dst.storage.rollback(undo).await?;
     dst.reload_from_storage().await
 }
 
@@ -1644,7 +1674,7 @@ async fn commit_atomic_state(
         dst.storage.commit_sealed_backend_transaction()
     };
     if let Err(error) = backend_commit {
-        return match rollback_atomic_storage_state(target, applied).await {
+        return match rollback_atomic_storage_state(target, branch, applied).await {
             Ok(()) => Err(error),
             Err(rollback_error) => Err(HypercoreError::InvalidOperation {
                 context: format!(
@@ -2469,8 +2499,6 @@ impl SharedCore {
             rebased.set_user_data(key, Some(value)).await?;
         }
         rebased.flush().await?;
-        let delta = rebased.storage.journal_snapshot();
-        rebased.storage.replace_journal(delta);
         *branch.core.lock().await = rebased;
         branch
             .parent_generation
@@ -3234,8 +3262,6 @@ impl SharedCore {
                 rebased.set_user_data(key, Some(value)).await?;
             }
             rebased.flush().await?;
-            let delta = rebased.storage.journal_snapshot();
-            rebased.storage.replace_journal(delta);
             *branch.core.lock().await = rebased;
             branch.set_base_fork(base_fork)?;
             branch

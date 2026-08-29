@@ -16,7 +16,7 @@ impl BlockStore {
         for data in batch.as_ref().iter() {
             buffer.extend_from_slice(data.as_ref());
         }
-        StoreInfo::new_content(Store::Data, byte_length, &buffer)
+        StoreInfo::new_content_owned(Store::Data, byte_length, buffer.into_boxed_slice())
     }
 
     pub(crate) fn put(&self, value: &[u8], offset: u64) -> StoreInfo {
@@ -37,7 +37,7 @@ impl BlockStore {
                 store: Store::Data,
                 context: Some("block read returned no data".into()),
             })?;
-            Ok(Either::Right(data))
+            Ok(Either::Right(data.into_boxed_slice()))
         } else {
             Ok(Either::Left(StoreInfoInstruction::new_content(
                 Store::Data,

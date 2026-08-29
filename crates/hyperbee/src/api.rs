@@ -688,113 +688,186 @@ impl Hyperbee {
     }
 }
 
+#[derive(Clone, PartialEq, Message)]
+struct BatchNodeIndex {
+    #[prost(bytes = "vec", required, tag = "1")]
+    index: Vec<u8>,
+}
+
+async fn batch_block(active: &BatchState, seq: u64) -> Result<Vec<u8>, HyperbeeError> {
+    active
+        .core
+        .get(seq)
+        .await?
+        .ok_or(HyperbeeError::NoBlockAtSeqError(seq))
+}
+
+async fn load_batch_index(active: &BatchState, seq: u64) -> Result<YoloIndex, HyperbeeError> {
+    let block = batch_block(active, seq).await?;
+    // Only decode the outer index field during graph/offset passes. Decoding a
+    // full NodeSchema here would duplicate every staged key/value merely to
+    // inspect tree links. Unknown protobuf fields are skipped without being
+    // materialized by this narrow schema.
+    let node = BatchNodeIndex::decode(block.as_slice())?;
+    Ok(YoloIndex::decode(node.index.as_slice())?)
+}
+
+async fn load_batch_node(
+    active: &BatchState,
+    seq: u64,
+) -> Result<(NodeSchema, YoloIndex), HyperbeeError> {
+    let block = batch_block(active, seq).await?;
+    let node = NodeSchema::decode(block.as_slice())?;
+    let index = YoloIndex::decode(node.index.as_slice())?;
+    Ok((node, index))
+}
+
+fn canonical_level_order(
+    level_count: usize,
+    reachable: Option<&BTreeSet<usize>>,
+    final_node: bool,
+) -> Result<Vec<usize>, HyperbeeError> {
+    if final_node {
+        return Ok((0..level_count).collect());
+    }
+
+    let mut pending = (0..level_count)
+        .map(|offset| reachable.is_some_and(|owned| owned.contains(&offset)).then_some(offset))
+        .collect::<Vec<_>>();
+    if !pending.is_empty() {
+        pending[0] = None;
+    }
+    let mut compacted = Vec::new();
+    let mut cursor = 0;
+    while cursor < pending.len() {
+        if let Some(offset) = pending[cursor] {
+            compacted.push(offset);
+            cursor += 1;
+        } else if cursor + 1 == pending.len() {
+            pending.pop();
+        } else {
+            let replacement = pending.pop().ok_or_else(|| {
+                HyperbeeError::CorruptTree("batch compaction lost a pending node".into())
+            })?;
+            pending[cursor] = replacement;
+        }
+    }
+    Ok(compacted)
+}
+
 async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, HyperbeeError> {
     let end = active.core.info().await?.length;
     if end <= active.start {
         return Ok(Vec::new());
     }
 
-    let mut raw = BTreeMap::new();
-    let mut nodes = BTreeMap::new();
-    for seq in active.start..end {
-        let block = active
-            .core
-            .get(seq)
-            .await?
-            .ok_or(HyperbeeError::NoBlockAtSeqError(seq))?;
-        if seq > 0 {
-            nodes.insert(seq, NodeSchema::decode(block.as_slice())?);
-        }
-        raw.insert(seq, block);
-    }
-
     let final_seq = end - 1;
     let mut reachable = BTreeMap::<u64, BTreeSet<usize>>::new();
-    let mut stack = vec![(final_seq, 0_usize)];
-    while let Some((seq, offset)) = stack.pop() {
-        if !reachable.entry(seq).or_default().insert(offset) {
+    let mut pending = BTreeMap::<u64, BTreeSet<usize>>::new();
+    pending.entry(final_seq).or_default().insert(0);
+    while let Some(seq) = pending.keys().next_back().copied() {
+        let mut offsets = pending.remove(&seq).unwrap_or_default();
+        if seq == 0 {
+            reachable.entry(seq).or_default().append(&mut offsets);
             continue;
         }
-        let Some(node) = nodes.get(&seq) else {
-            continue;
-        };
-        let index = YoloIndex::decode(node.index.as_slice())?;
-        let Some(level) = index.levels.get(offset) else {
-            return Err(HyperbeeError::InvalidArgument(format!(
-                "batch node {seq}:{offset} is out of bounds"
-            )));
-        };
-        for child in level.children.chunks_exact(2) {
-            stack.push((
-                child[0],
-                usize::try_from(child[1]).map_err(|error| {
-                    HyperbeeError::InvalidArgument(format!("batch child offset overflow: {error}"))
-                })?,
-            ));
-        }
-    }
-
-    let mut orders = BTreeMap::<u64, Vec<usize>>::new();
-    let mut offsets = BTreeMap::<(u64, u64), u64>::new();
-    for (&seq, node) in &nodes {
-        let index = YoloIndex::decode(node.index.as_slice())?;
-        let order = if seq == final_seq {
-            (0..index.levels.len()).collect::<Vec<_>>()
-        } else {
-            let owned = reachable.get(&seq).cloned().unwrap_or_default();
-            let mut pending = (0..index.levels.len())
-                .map(|offset| owned.contains(&offset).then_some(offset))
-                .collect::<Vec<_>>();
-            if !pending.is_empty() {
-                pending[0] = None;
+        let index = load_batch_index(active, seq).await?;
+        let mut local = offsets.into_iter().collect::<Vec<_>>();
+        while let Some(offset) = local.pop() {
+            if !reachable.entry(seq).or_default().insert(offset) {
+                continue;
             }
-            let mut compacted = Vec::new();
-            let mut cursor = 0;
-            while cursor < pending.len() {
-                if let Some(offset) = pending[cursor] {
-                    compacted.push(offset);
-                    cursor += 1;
-                } else if cursor + 1 == pending.len() {
-                    pending.pop();
-                } else {
-                    let replacement = pending.pop().ok_or_else(|| {
-                        HyperbeeError::CorruptTree("batch compaction lost a pending node".into())
-                    })?;
-                    pending[cursor] = replacement;
+            let Some(level) = index.levels.get(offset) else {
+                return Err(HyperbeeError::InvalidArgument(format!(
+                    "batch node {seq}:{offset} is out of bounds"
+                )));
+            };
+            for child in level.children.chunks_exact(2) {
+                let child_seq = child[0];
+                let child_offset = usize::try_from(child[1]).map_err(|error| {
+                    HyperbeeError::InvalidArgument(format!("batch child offset overflow: {error}"))
+                })?;
+                if child_seq == seq {
+                    local.push(child_offset);
+                } else if !reachable
+                    .get(&child_seq)
+                    .is_some_and(|seen| seen.contains(&child_offset))
+                {
+                    pending.entry(child_seq).or_default().insert(child_offset);
                 }
             }
-            compacted
-        };
-        for (new_offset, old_offset) in order.iter().copied().enumerate() {
-            offsets.insert((seq, old_offset as u64), new_offset as u64);
         }
-        orders.insert(seq, order);
     }
 
     let capacity = usize::try_from(end - active.start)
         .map_err(|_| HyperbeeError::CorruptTree("batch range exceeds platform usize".into()))?;
+
+    // Compute only the old->new child offsets required to rewrite references.
+    // Keep one compact sorted vector per staged sequence instead of a tree node
+    // allocation for every `(seq, offset)` pair.
+    let mut offset_maps = vec![Vec::<(u64, u64)>::new(); capacity];
+    for seq in active.start..end {
+        if seq == 0 {
+            continue;
+        }
+        let index = load_batch_index(active, seq).await?;
+        let order = canonical_level_order(
+            index.levels.len(),
+            reachable.get(&seq),
+            seq == final_seq,
+        )?;
+        let relative = usize::try_from(seq - active.start).map_err(|_| {
+            HyperbeeError::CorruptTree("batch sequence offset exceeds platform usize".into())
+        })?;
+        let mapping = &mut offset_maps[relative];
+        mapping.reserve(order.len());
+        for (new_offset, old_offset) in order.into_iter().enumerate() {
+            mapping.push((
+                u64::try_from(old_offset).map_err(|_| {
+                    HyperbeeError::CorruptTree("batch level offset exceeds u64".into())
+                })?,
+                u64::try_from(new_offset).map_err(|_| {
+                    HyperbeeError::CorruptTree("batch compacted offset exceeds u64".into())
+                })?,
+            ));
+        }
+        mapping.sort_unstable_by_key(|(old_offset, _)| *old_offset);
+    }
+
     let mut result = Vec::with_capacity(capacity);
     for seq in active.start..end {
         if seq == 0 {
-            result.push(raw.remove(&seq).ok_or_else(|| {
-                HyperbeeError::CorruptTree("batch header block disappeared".into())
-            })?);
+            result.push(
+                batch_block(active, seq).await?,
+            );
             continue;
         }
-        let node = nodes.remove(&seq).ok_or_else(|| {
-            HyperbeeError::CorruptTree(format!("batch node {seq} disappeared after decoding"))
-        })?;
-        let index = YoloIndex::decode(node.index.as_slice())?;
-        let mut levels = Vec::new();
-        for old_offset in orders.remove(&seq).unwrap_or_default() {
+        let (node, index) = load_batch_node(active, seq).await?;
+        let order = canonical_level_order(
+            index.levels.len(),
+            reachable.get(&seq),
+            seq == final_seq,
+        )?;
+        let mut levels = Vec::with_capacity(order.len());
+        for old_offset in order {
             let mut level = index.levels.get(old_offset).cloned().ok_or_else(|| {
                 HyperbeeError::CorruptTree(format!(
                     "batch node {seq} level {old_offset} is out of bounds"
                 ))
             })?;
             for child in level.children.chunks_exact_mut(2) {
-                if let Some(new_offset) = offsets.get(&(child[0], child[1])) {
-                    child[1] = *new_offset;
+                let Some(relative) = child[0]
+                    .checked_sub(active.start)
+                    .and_then(|relative| usize::try_from(relative).ok())
+                    .filter(|relative| *relative < offset_maps.len())
+                else {
+                    continue;
+                };
+                let mapping = &offset_maps[relative];
+                if let Ok(position) =
+                    mapping.binary_search_by_key(&child[1], |(old_offset, _)| *old_offset)
+                {
+                    child[1] = mapping[position].1;
                 }
             }
             levels.push(level);

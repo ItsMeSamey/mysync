@@ -5719,7 +5719,7 @@ impl CenteralService {
                 &entities.app_tombstones,
                 &effective.apps,
                 &current_section_revisions.apps,
-                |item| item.id.clone(),
+                |item| Cow::Borrowed(item.id.as_str()),
             );
         }
         if change_mask.resources {
@@ -5732,7 +5732,7 @@ impl CenteralService {
                 &entities.resource_tombstones,
                 &effective.resources,
                 &current_section_revisions.resources,
-                |item| resource_entity_id(&item.key),
+                |item| Cow::Owned(resource_entity_id(&item.key)),
             );
         }
         if change_mask.resource_owners {
@@ -5777,7 +5777,7 @@ impl CenteralService {
                 &entities.people_tombstones,
                 &effective.people,
                 &current_section_revisions.people,
-                |item| item.public_key.clone(),
+                |item| Cow::Borrowed(item.public_key.as_str()),
             );
         }
         if change_mask.connection_requests {
@@ -5790,7 +5790,7 @@ impl CenteralService {
                 &entities.connection_request_tombstones,
                 &effective.connection_requests,
                 &current_section_revisions.connection_requests,
-                connection_request_entity_id,
+                |item| Cow::Owned(connection_request_entity_id(item)),
             );
         }
         if change_mask.pending_connection_decisions {
@@ -5827,7 +5827,7 @@ impl CenteralService {
                 &entities.tunnel_tombstones,
                 &effective.tunnels,
                 &current_section_revisions.tunnels,
-                |item| tunnel_entity_id(item),
+                |item| Cow::Owned(tunnel_entity_id(item)),
             );
         }
         state.account_entity_revisions = local_entities;
@@ -13640,86 +13640,124 @@ fn merge_account_entities<T, F>(
     key: F,
 ) -> bool
 where
-    T: Clone + PartialEq,
-    F: Fn(&T) -> String,
+    T: PartialEq,
+    F: for<'a> Fn(&'a T) -> Cow<'a, str>,
 {
     let explicit_metadata = !incoming_revisions.is_empty() || !incoming_tombstones.is_empty();
-    // A legacy frame is a whole-section LWW snapshot. If its section revision
-    // is not newer, none of its values or implied deletions may participate in
-    // the per-entity merge. Otherwise an older legacy snapshot can overwrite a
-    // newer section merely because that local entity predates entity revisions.
     if !explicit_metadata && !revision_is_newer(section_revision, current_section_revision) {
         return false;
     }
     let mut changed = false;
-    let incoming_keys = (!explicit_metadata)
-        .then(|| incoming.iter().map(&key).collect::<BTreeSet<_>>());
+    // Legacy snapshots need membership for implied deletions. Keep the keys in one
+    // sorted vector instead of a node-allocating tree. Modern entity-aware frames
+    // stream incoming values and allocate no full active-key index here.
+    let incoming_keys = (!explicit_metadata).then(|| {
+        let mut keys = incoming
+            .iter()
+            .map(|item| key(item).into_owned())
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys
+    });
 
     for item in incoming {
         let id = key(&item);
         let revision = incoming_revisions
-            .get(&id)
+            .get(id.as_ref())
             .map(String::as_str)
             .unwrap_or(section_revision);
         if revision.is_empty() {
             continue;
         }
-        let current_revision = local_revisions.get(&id).map(String::as_str).unwrap_or("");
-        let tombstone_revision = local_tombstones.get(&id).map(String::as_str).unwrap_or("");
+        let current_revision = local_revisions
+            .get(id.as_ref())
+            .map(String::as_str)
+            .unwrap_or("");
+        let tombstone_revision = local_tombstones
+            .get(id.as_ref())
+            .map(String::as_str)
+            .unwrap_or("");
         if !revision_is_newer(revision, current_revision)
             || !revision_is_newer(revision, tombstone_revision)
         {
             continue;
         }
-        match local.iter_mut().find(|current| key(current) == id) {
+        let id = id.into_owned();
+        match local
+            .iter_mut()
+            .find(|current| key(current).as_ref() == id.as_str())
+        {
             Some(current) if *current != item => *current = item,
             None => local.push(item),
             _ => {}
         }
-        // Accepting a newer revision is itself persistent state, even when
-        // the value bytes are unchanged.
-        changed = true;
-        local_revisions.insert(id.clone(), revision.to_string());
         local_tombstones.remove(&id);
+        local_revisions.insert(id, revision.to_string());
+        changed = true;
     }
 
-    for (id, revision) in incoming_tombstones {
-        let current_revision = local_revisions.get(id).map(String::as_str).unwrap_or("");
-        let tombstone_revision = local_tombstones.get(id).map(String::as_str).unwrap_or("");
-        if revision_is_newer(revision, current_revision)
-            && revision_is_newer(revision, tombstone_revision)
-        {
-            local.retain(|item| key(item) != *id);
-            changed = true;
+    let accepted_tombstones = incoming_tombstones
+        .iter()
+        .filter(|(id, revision)| {
+            let current_revision = local_revisions
+                .get(*id)
+                .map(String::as_str)
+                .unwrap_or("");
+            let tombstone_revision = local_tombstones
+                .get(*id)
+                .map(String::as_str)
+                .unwrap_or("");
+            revision_is_newer(revision, current_revision)
+                && revision_is_newer(revision, tombstone_revision)
+        })
+        .collect::<Vec<_>>();
+    if !accepted_tombstones.is_empty() {
+        let removed_ids = accepted_tombstones
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<HashSet<_>>();
+        local.retain(|item| !removed_ids.contains(key(item).as_ref()));
+        drop(removed_ids);
+        for (id, revision) in accepted_tombstones {
             local_revisions.remove(id);
             local_tombstones.insert(id.clone(), revision.clone());
         }
+        changed = true;
     }
 
-    // Legacy peers sent whole-section LWW snapshots and no entity metadata.
-    // Preserve that behavior without allowing a new per-entity frame to imply
-    // deletion merely because it raced with another device's insertion.
     if let Some(incoming_keys) = incoming_keys.as_ref()
         && !section_revision.is_empty()
     {
-        let stale_ids: Vec<String> = local
+        let stale_ids = local
             .iter()
-            .map(&key)
-            .filter(|id| !incoming_keys.contains(id))
+            .map(|item| key(item))
             .filter(|id| {
-                let current = local_revisions.get(id).map(String::as_str).unwrap_or("");
+                incoming_keys
+                    .binary_search_by(|candidate| candidate.as_str().cmp(id.as_ref()))
+                    .is_err()
+            })
+            .filter(|id| {
+                let current = local_revisions
+                    .get(id.as_ref())
+                    .map(String::as_str)
+                    .unwrap_or("");
                 revision_is_newer(section_revision, current)
             })
-            .collect();
-        for id in stale_ids {
-            local.retain(|item| key(item) != id);
-            local_revisions.remove(&id);
-            local_tombstones.insert(id, section_revision.to_string());
+            .map(Cow::into_owned)
+            .collect::<Vec<_>>();
+        if !stale_ids.is_empty() {
+            let removed_ids = stale_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+            local.retain(|item| !removed_ids.contains(key(item).as_ref()));
+            drop(removed_ids);
+            for id in stale_ids {
+                local_revisions.remove(&id);
+                local_tombstones.insert(id, section_revision.to_string());
+            }
             changed = true;
         }
     }
 
-    local.sort_by_key(|item| key(item));
+    local.sort_by(|left, right| key(left).as_ref().cmp(key(right).as_ref()));
     changed
 }
 
@@ -13734,14 +13772,31 @@ fn merge_account_map_entities<V>(
     current_section_revision: &str,
 ) -> bool
 where
-    V: Clone + PartialEq,
+    V: PartialEq,
 {
     let explicit_metadata = !incoming_revisions.is_empty() || !incoming_tombstones.is_empty();
     if !explicit_metadata && !revision_is_newer(section_revision, current_section_revision) {
         return false;
     }
-    let incoming_keys = (!explicit_metadata)
-        .then(|| incoming.keys().cloned().collect::<BTreeSet<_>>());
+    // Legacy whole-section frames can test membership against the owned incoming
+    // map before it is consumed. Retain only IDs that are actually deleted.
+    let stale_ids = if !explicit_metadata && !section_revision.is_empty() {
+        local
+            .keys()
+            .filter(|id| !incoming.contains_key(*id))
+            .filter(|id| {
+                let current = local_revisions
+                    .get(*id)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                revision_is_newer(section_revision, current)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+
     let mut changed = false;
     for (id, value) in incoming {
         let revision = incoming_revisions
@@ -13774,24 +13829,11 @@ where
             local_tombstones.insert(id.clone(), revision.clone());
         }
     }
-    if let Some(incoming_keys) = incoming_keys.as_ref()
-        && !section_revision.is_empty()
-    {
-        let stale_ids: Vec<String> = local
-            .keys()
-            .filter(|id| !incoming_keys.contains(*id))
-            .filter(|id| {
-                let current = local_revisions.get(*id).map(String::as_str).unwrap_or("");
-                revision_is_newer(section_revision, current)
-            })
-            .cloned()
-            .collect();
-        for id in stale_ids {
-            local.remove(&id);
-            local_revisions.remove(&id);
-            local_tombstones.insert(id, section_revision.to_string());
-            changed = true;
-        }
+    for id in stale_ids {
+        local.remove(&id);
+        local_revisions.remove(&id);
+        local_tombstones.insert(id, section_revision.to_string());
+        changed = true;
     }
     changed
 }

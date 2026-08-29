@@ -14609,7 +14609,12 @@ fn tombstone_union_within_limit(
     if !explicit_metadata && !revision_is_newer(section_revision, current_section_revision) {
         return true;
     }
-    let mut projected = local_tombstones.keys().cloned().collect::<BTreeSet<_>>();
+    // We only need membership and a final count. Borrow tombstone IDs instead of
+    // cloning every key into another owned tree during replication preflight.
+    let mut projected = local_tombstones
+        .keys()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
 
     for id in incoming_active {
         let revision = incoming_revisions
@@ -14624,7 +14629,7 @@ fn tombstone_union_within_limit(
         if revision_is_newer(revision, current_revision)
             && revision_is_newer(revision, tombstone_revision)
         {
-            projected.remove(id);
+            projected.remove(id.as_str());
         }
     }
 
@@ -14634,7 +14639,7 @@ fn tombstone_union_within_limit(
         if revision_is_newer(revision, current_revision)
             && revision_is_newer(revision, tombstone_revision)
         {
-            projected.insert(id.clone());
+            projected.insert(id.as_str());
         }
     }
 
@@ -14642,7 +14647,7 @@ fn tombstone_union_within_limit(
         for id in local_active.iter().filter(|id| !incoming_active.contains(*id)) {
             let current_revision = local_revisions.get(id).map(String::as_str).unwrap_or("");
             if revision_is_newer(section_revision, current_revision) {
-                projected.insert(id.clone());
+                projected.insert(id.as_str());
             }
         }
     }
@@ -14664,118 +14669,162 @@ fn account_tombstone_merge_within_limits(
     tunnels: &[TunnelRecord],
 ) -> bool {
     let local = &state.account_entity_revisions;
-    let app_ids = apps.iter().map(|item| item.id.clone()).collect::<BTreeSet<_>>();
-    let local_app_ids = state.apps.iter().map(|item| item.id.clone()).collect::<BTreeSet<_>>();
-    let resource_ids = resources
-        .iter()
-        .map(|item| resource_entity_id(&item.key))
-        .collect::<BTreeSet<_>>();
-    let local_resource_ids = state
-        .resources
-        .iter()
-        .map(|item| resource_entity_id(&item.key))
-        .collect::<BTreeSet<_>>();
-    let people_ids = people
-        .iter()
-        .map(|item| item.public_key.clone())
-        .collect::<BTreeSet<_>>();
-    let local_people_ids = state
-        .people
-        .iter()
-        .map(|item| item.public_key.clone())
-        .collect::<BTreeSet<_>>();
-    let request_ids = connection_requests
-        .iter()
-        .map(connection_request_entity_id)
-        .collect::<BTreeSet<_>>();
-    let local_request_ids = state
-        .connection_requests
-        .iter()
-        .map(connection_request_entity_id)
-        .collect::<BTreeSet<_>>();
-    let decision_ids = pending_connection_decisions.keys().cloned().collect::<BTreeSet<_>>();
-    let local_decision_ids = state
-        .pending_connection_decisions
-        .keys()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let disconnect_ids = pending_disconnects.keys().cloned().collect::<BTreeSet<_>>();
-    let local_disconnect_ids = state
-        .pending_disconnects
-        .keys()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let tunnel_ids = tunnels.iter().map(tunnel_entity_id).collect::<BTreeSet<_>>();
-    let local_tunnel_ids = state
-        .tunnels
-        .iter()
-        .map(tunnel_entity_id)
-        .collect::<BTreeSet<_>>();
 
-    tombstone_union_within_limit(
+    macro_rules! check_section {
+        (
+            $local_tombstones:expr,
+            $incoming_tombstones:expr,
+            $local_active:expr,
+            $incoming_active:expr,
+            $local_revisions:expr,
+            $incoming_revisions:expr,
+            $section_revision:expr,
+            $current_section_revision:expr
+        ) => {{
+            let explicit_metadata =
+                !$incoming_revisions.is_empty() || !$incoming_tombstones.is_empty();
+            if explicit_metadata
+                || revision_is_newer($section_revision, $current_section_revision)
+            {
+                // Keep only one section's active-ID indexes alive at a time. Modern
+                // entity-aware frames never need the local-active index at all;
+                // legacy whole-section frames need it only when their revision wins.
+                let local_active = if explicit_metadata {
+                    BTreeSet::new()
+                } else {
+                    $local_active
+                };
+                let incoming_active = $incoming_active;
+                if !tombstone_union_within_limit(
+                    $local_tombstones,
+                    $incoming_tombstones,
+                    &local_active,
+                    &incoming_active,
+                    $local_revisions,
+                    $incoming_revisions,
+                    $section_revision,
+                    $current_section_revision,
+                ) {
+                    return false;
+                }
+            }
+        }};
+    }
+
+    check_section!(
         &local.app_tombstones,
         &incoming.app_tombstones,
-        &local_app_ids,
-        &app_ids,
+        state.apps.iter().map(|item| item.id.clone()).collect::<BTreeSet<_>>(),
+        apps.iter().map(|item| item.id.clone()).collect::<BTreeSet<_>>(),
         &local.apps,
         &incoming.apps,
         &effective.apps,
-        &state.account_state_revisions.apps,
-    ) && tombstone_union_within_limit(
+        &state.account_state_revisions.apps
+    );
+    check_section!(
         &local.resource_tombstones,
         &incoming.resource_tombstones,
-        &local_resource_ids,
-        &resource_ids,
+        state
+            .resources
+            .iter()
+            .map(|item| resource_entity_id(&item.key))
+            .collect::<BTreeSet<_>>(),
+        resources
+            .iter()
+            .map(|item| resource_entity_id(&item.key))
+            .collect::<BTreeSet<_>>(),
         &local.resources,
         &incoming.resources,
         &effective.resources,
-        &state.account_state_revisions.resources,
-    ) && tombstone_union_within_limit(
+        &state.account_state_revisions.resources
+    );
+    check_section!(
         &local.people_tombstones,
         &incoming.people_tombstones,
-        &local_people_ids,
-        &people_ids,
+        state
+            .people
+            .iter()
+            .map(|item| item.public_key.clone())
+            .collect::<BTreeSet<_>>(),
+        people
+            .iter()
+            .map(|item| item.public_key.clone())
+            .collect::<BTreeSet<_>>(),
         &local.people,
         &incoming.people,
         &effective.people,
-        &state.account_state_revisions.people,
-    ) && tombstone_union_within_limit(
+        &state.account_state_revisions.people
+    );
+    check_section!(
         &local.connection_request_tombstones,
         &incoming.connection_request_tombstones,
-        &local_request_ids,
-        &request_ids,
+        state
+            .connection_requests
+            .iter()
+            .map(connection_request_entity_id)
+            .collect::<BTreeSet<_>>(),
+        connection_requests
+            .iter()
+            .map(connection_request_entity_id)
+            .collect::<BTreeSet<_>>(),
         &local.connection_requests,
         &incoming.connection_requests,
         &effective.connection_requests,
-        &state.account_state_revisions.connection_requests,
-    ) && tombstone_union_within_limit(
+        &state.account_state_revisions.connection_requests
+    );
+    check_section!(
         &local.pending_connection_decision_tombstones,
         &incoming.pending_connection_decision_tombstones,
-        &local_decision_ids,
-        &decision_ids,
+        state
+            .pending_connection_decisions
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        pending_connection_decisions
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
         &local.pending_connection_decisions,
         &incoming.pending_connection_decisions,
         &effective.pending_connection_decisions,
-        &state.account_state_revisions.pending_connection_decisions,
-    ) && tombstone_union_within_limit(
+        &state.account_state_revisions.pending_connection_decisions
+    );
+    check_section!(
         &local.pending_disconnect_tombstones,
         &incoming.pending_disconnect_tombstones,
-        &local_disconnect_ids,
-        &disconnect_ids,
+        state
+            .pending_disconnects
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        pending_disconnects
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
         &local.pending_disconnects,
         &incoming.pending_disconnects,
         &effective.pending_disconnects,
-        &state.account_state_revisions.pending_disconnects,
-    ) && tombstone_union_within_limit(
+        &state.account_state_revisions.pending_disconnects
+    );
+    check_section!(
         &local.tunnel_tombstones,
         &incoming.tunnel_tombstones,
-        &local_tunnel_ids,
-        &tunnel_ids,
+        state
+            .tunnels
+            .iter()
+            .map(tunnel_entity_id)
+            .collect::<BTreeSet<_>>(),
+        tunnels
+            .iter()
+            .map(tunnel_entity_id)
+            .collect::<BTreeSet<_>>(),
         &local.tunnels,
         &incoming.tunnels,
         &effective.tunnels,
-        &state.account_state_revisions.tunnels,
-    )
+        &state.account_state_revisions.tunnels
+    );
+
+    true
 }
 
 fn revision_map_within_limits(
@@ -14876,51 +14925,69 @@ fn valid_account_state_shape(
     {
         return false;
     }
-    let unique_apps = apps.iter().map(|app| &app.id).collect::<HashSet<_>>().len() == apps.len();
-    let unique_resources = resources.iter().map(|resource| &resource.key).collect::<HashSet<_>>().len()
-        == resources.len();
+
+    // Validate one section at a time so uniqueness indexes do not accumulate
+    // across the whole account during every persisted-state or sync preflight.
+    {
+        let mut ids = HashSet::with_capacity(apps.len());
+        if apps
+            .iter()
+            .any(|app| !valid_app_record_shape(app) || !ids.insert(app.id.as_str()))
+        {
+            return false;
+        }
+    }
+    {
+        let mut keys = HashSet::with_capacity(resources.len());
+        if resources.iter().any(|resource| {
+            !valid_resource_record_shape(resource) || !keys.insert(&resource.key)
+        }) {
+            return false;
+        }
+    }
+    {
+        let mut ids = HashSet::with_capacity(people.len());
+        if people.iter().any(|account| {
+            !valid_account_record_shape(account) || !ids.insert(account.public_key.as_str())
+        }) {
+            return false;
+        }
+    }
+    {
+        let mut ids = HashSet::with_capacity(connection_requests.len());
+        if connection_requests.iter().any(|request| {
+            !valid_connection_request_record_shape(request)
+                || !ids.insert((request.incoming, request.public_key.as_str()))
+        }) {
+            return false;
+        }
+    }
+    if !pending_connection_decisions
+        .keys()
+        .all(|key| validate_public_key(key).is_ok())
+        || !pending_disconnects.iter().all(|(key, token)| {
+            validate_public_key(key).is_ok() && !token.is_empty() && token.len() <= 256
+        })
+    {
+        return false;
+    }
+
     let resource_entities = resources
         .iter()
         .map(|resource| resource_entity_id(&resource.key))
         .collect::<HashSet<_>>();
-    let unique_people = people
-        .iter()
-        .map(|account| &account.public_key)
-        .collect::<HashSet<_>>()
-        .len()
-        == people.len();
-    let unique_requests = connection_requests
-        .iter()
-        .map(connection_request_entity_id)
-        .collect::<HashSet<_>>()
-        .len()
-        == connection_requests.len();
-    let unique_tunnels = tunnels
-        .iter()
-        .map(tunnel_entity_id)
-        .collect::<HashSet<_>>()
-        .len()
-        == tunnels.len();
+    if !resource_owners.iter().all(|(entity, owner)| {
+        resource_entities.contains(entity) && validate_public_key(owner).is_ok()
+    }) {
+        return false;
+    }
+    drop(resource_entities);
 
-    unique_apps
-        && unique_resources
-        && unique_people
-        && unique_requests
-        && unique_tunnels
-        && apps.iter().all(valid_app_record_shape)
-        && resources.iter().all(valid_resource_record_shape)
-        && people.iter().all(valid_account_record_shape)
-        && connection_requests.iter().all(valid_connection_request_record_shape)
-        && pending_connection_decisions
-            .keys()
-            .all(|key| validate_public_key(key).is_ok())
-        && pending_disconnects.iter().all(|(key, token)| {
-            validate_public_key(key).is_ok() && !token.is_empty() && token.len() <= 256
-        })
-        && resource_owners.iter().all(|(entity, owner)| {
-            resource_entities.contains(entity) && validate_public_key(owner).is_ok()
-        })
-        && tunnels.iter().all(valid_tunnel_record_shape)
+    let mut tunnel_ids = HashSet::with_capacity(tunnels.len());
+    !tunnels.iter().any(|tunnel| {
+        !valid_tunnel_record_shape(tunnel)
+            || !tunnel_ids.insert((tunnel.owner_app.as_str(), tunnel.id.as_str()))
+    })
 }
 
 fn valid_fingerprint_map(map: &BTreeMap<String, String>, max_entries: usize) -> bool {

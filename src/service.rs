@@ -5743,27 +5743,29 @@ impl CenteralService {
             // Linked devices replicate ownership alongside resource metadata. Existing
             // ownership is immutable: a conflicting frame is ignored rather than
             // allowing a linked device race to rewrite the authority boundary.
-            let live_resource_ids = state
-                .resources
-                .iter()
-                .map(|resource| resource_entity_id(&resource.key))
-                .collect::<BTreeSet<_>>();
-            let owner_count = state.resource_owners.len();
-            state
-                .resource_owners
-                .retain(|entity_id, _| live_resource_ids.contains(entity_id));
-            changed |= state.resource_owners.len() != owner_count;
+            let ServiceState {
+                resources,
+                resource_owners: local_resource_owners,
+                ..
+            } = &mut *state;
+            let live_resources = borrowed_resource_entities(resources);
+            let owner_count = local_resource_owners.len();
+            local_resource_owners
+                .retain(|entity_id, _| resource_entity_is_live(entity_id, &live_resources));
+            changed |= local_resource_owners.len() != owner_count;
             for (entity_id, owner) in resource_owners {
-                if !live_resource_ids.contains(&entity_id) || validate_public_key(&owner).is_err() {
+                if !resource_entity_is_live(&entity_id, &live_resources)
+                    || validate_public_key(&owner).is_err()
+                {
                     continue;
                 }
-                match state.resource_owners.get(&entity_id) {
+                match local_resource_owners.get(&entity_id) {
                     Some(existing) if existing != &owner => {
                         tracing::warn!(%entity_id, %existing, %owner, "ignoring conflicting replicated resource ownership");
                     }
                     Some(_) => {}
                     None => {
-                        state.resource_owners.insert(entity_id, owner);
+                        local_resource_owners.insert(entity_id, owner);
                         changed = true;
                     }
                 }
@@ -13290,16 +13292,13 @@ fn account_state_sync_touched_entities(
         |item| resource_entity_id(&item.key),
     );
     let resource_owners = if mask.resource_owners {
-        let local_live_ids = state
-            .resources
-            .iter()
-            .map(|resource| resource_entity_id(&resource.key))
-            .collect::<BTreeSet<_>>();
+        let local_live_resources = borrowed_resource_entities(&state.resources);
         state
             .resource_owners
             .keys()
             .filter(|entity_id| {
-                !local_live_ids.contains(*entity_id) || resources.contains(*entity_id)
+                !resource_entity_is_live(entity_id, &local_live_resources)
+                    || resources.contains(*entity_id)
             })
             .cloned()
             .chain(
@@ -13461,18 +13460,14 @@ fn account_state_sync_change_mask(
         tunnels.iter().map(tunnel_entity_id),
     );
 
-    let live_resource_ids = state
-        .resources
-        .iter()
-        .map(|resource| resource_entity_id(&resource.key))
-        .collect::<BTreeSet<_>>();
+    let live_resources = borrowed_resource_entities(&state.resources);
     let resource_owners_may_change = resources
         || state
             .resource_owners
             .keys()
-            .any(|entity_id| !live_resource_ids.contains(entity_id))
+            .any(|entity_id| !resource_entity_is_live(entity_id, &live_resources))
         || resource_owners.iter().any(|(entity_id, owner)| {
-            live_resource_ids.contains(entity_id)
+            resource_entity_is_live(entity_id, &live_resources)
                 && validate_public_key(owner).is_ok()
                 && !state.resource_owners.contains_key(entity_id)
         });
@@ -13556,6 +13551,37 @@ impl AccountEntityRevisions {
 
 fn resource_entity_id(key: &ResourceKey) -> String {
     format!("{}:{}{}", key.app_id.len(), key.app_id, key.resource_id)
+}
+
+fn resource_entity_parts(entity_id: &str) -> Option<(&str, &str)> {
+    let (app_len, rest) = entity_id.split_once(':')?;
+    if app_len.is_empty()
+        || (app_len.len() > 1 && app_len.starts_with('0'))
+        || !app_len.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let app_len = app_len.parse::<usize>().ok()?;
+    if app_len > rest.len() || !rest.is_char_boundary(app_len) {
+        return None;
+    }
+    Some((&rest[..app_len], &rest[app_len..]))
+}
+
+fn borrowed_resource_entities(resources: &[ResourceRecord]) -> HashSet<(&str, &str)> {
+    resources
+        .iter()
+        .map(|resource| {
+            (
+                resource.key.app_id.as_str(),
+                resource.key.resource_id.as_str(),
+            )
+        })
+        .collect()
+}
+
+fn resource_entity_is_live(entity_id: &str, resources: &HashSet<(&str, &str)>) -> bool {
+    resource_entity_parts(entity_id).is_some_and(|parts| resources.contains(&parts))
 }
 
 fn connection_request_entity_id(request: &ConnectionRequestRecord) -> String {
@@ -14988,12 +15014,9 @@ fn valid_account_state_shape(
         return false;
     }
 
-    let resource_entities = resources
-        .iter()
-        .map(|resource| resource_entity_id(&resource.key))
-        .collect::<HashSet<_>>();
+    let resource_entities = borrowed_resource_entities(resources);
     if !resource_owners.iter().all(|(entity, owner)| {
-        resource_entities.contains(entity) && validate_public_key(owner).is_ok()
+        resource_entity_is_live(entity, &resource_entities) && validate_public_key(owner).is_ok()
     }) {
         return false;
     }
@@ -17152,6 +17175,52 @@ mod tests {
             &[],
             &[],
             &owners,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        ));
+    }
+
+    #[test]
+    fn resource_entity_ids_parse_canonically_for_owner_membership() {
+        let key = ResourceKey {
+            app_id: "files.app".into(),
+            resource_id: "documents".into(),
+        };
+        let entity_id = resource_entity_id(&key);
+        assert_eq!(
+            resource_entity_parts(&entity_id),
+            Some((key.app_id.as_str(), key.resource_id.as_str()))
+        );
+        assert_eq!(resource_entity_parts("2:édocs"), Some(("é", "docs")));
+        assert!(resource_entity_parts("1:édocs").is_none());
+        assert!(resource_entity_parts("09:files.appdocuments").is_none());
+        assert!(resource_entity_parts("x:files.appdocuments").is_none());
+
+        let resource = ResourceRecord {
+            key: key.clone(),
+            display_name: "Documents".into(),
+            kind: ResourceKind::Hyperdrive,
+            public_key: hex::encode([7_u8; 32]),
+            metadata: BTreeMap::new(),
+        };
+        let owner = hex::encode([8_u8; 32]);
+        assert!(valid_account_state_shape(
+            &[],
+            std::slice::from_ref(&resource),
+            &BTreeMap::from([(entity_id, owner.clone())]),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        ));
+        assert!(!valid_account_state_shape(
+            &[],
+            &[resource],
+            &BTreeMap::from([("09:files.appdocuments".into(), owner)]),
             &[],
             &[],
             &BTreeMap::new(),

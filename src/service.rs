@@ -4064,7 +4064,7 @@ impl CenteralService {
         owner_app: &str,
         tunnel_id: &str,
         force_close: bool,
-        mut rollback: Option<&mut SessionMutationRollback>,
+        rollback: Option<&mut SessionMutationRollback>,
     ) -> Vec<(String, String)> {
         let tunnel = state
             .tunnels
@@ -4101,29 +4101,38 @@ impl CenteralService {
             })
             .collect::<Vec<_>>();
 
+        Self::close_tunnel_session_indices(state, session_indices, rollback)
+    }
+
+    fn close_tunnel_session_indices(
+        state: &mut ServiceState,
+        session_indices: Vec<usize>,
+        mut rollback: Option<&mut SessionMutationRollback>,
+    ) -> Vec<(String, String)> {
         let mut closed = Vec::with_capacity(session_indices.len());
         for index in session_indices {
             if let Some(rollback) = rollback.as_deref_mut() {
                 rollback.snapshot_index(state, index);
             }
             let session_id = state.sessions[index].id.clone();
+            let owner_app = state.sessions[index].owner_app.clone();
             state.sessions[index].status = SessionStatus::Closed;
             let changed = state.sessions[index].clone();
             if let Some(rollback) = rollback.as_deref_mut() {
                 rollback.events.push(push_event_with_rollback(
                     state,
-                    owner_app,
+                    &owner_app,
                     Event::SessionChanged(changed),
                 ));
             } else {
-                push_event(state, owner_app, Event::SessionChanged(changed));
+                push_event(state, &owner_app, Event::SessionChanged(changed));
             }
             if let Some(routes) = state.session_routes.get_mut(&session_id) {
                 for route in routes.iter_mut().filter(|route| !route.initiated_by_local) {
                     route.status = SessionStatus::Closed;
                 }
             }
-            closed.push((session_id, owner_app.to_string()));
+            closed.push((session_id, owner_app));
         }
         closed
     }
@@ -4157,31 +4166,47 @@ impl CenteralService {
     fn close_group_authorized_tunnel_sessions(
         state: &mut ServiceState,
         group_id: &str,
-        mut rollback: Option<&mut SessionMutationRollback>,
+        rollback: Option<&mut SessionMutationRollback>,
     ) -> Vec<(String, String)> {
         let target = Target::Group {
             group_id: group_id.to_string(),
         };
-        let tunnel_indices = state
-            .tunnels
-            .iter()
-            .enumerate()
-            .filter_map(|(index, tunnel)| tunnel.allowed.contains(&target).then_some(index))
-            .collect::<Vec<_>>();
-        let mut closed = Vec::new();
-        for index in tunnel_indices {
-            // Clone one identity at a time. Retaining every matching tunnel's
-            // strings used to multiply temporary memory for group-wide ACL edits.
-            let owner_app = state.tunnels[index].owner_app.clone();
-            let tunnel_id = state.tunnels[index].id.clone();
-            closed.extend(Self::close_invalid_tunnel_sessions(
-                state,
-                &owner_app,
-                &tunnel_id,
-                false,
-                rollback.as_deref_mut(),
-            ));
-        }
+        let session_indices = {
+            // A group can authorize thousands of tunnels. The old implementation
+            // rescanned every durable session once per tunnel. Index the affected
+            // tunnel identities with borrowed strings and classify sessions once.
+            let affected_tunnels = state
+                .tunnels
+                .iter()
+                .filter(|tunnel| tunnel.allowed.contains(&target))
+                .map(|tunnel| ((tunnel.owner_app.as_str(), tunnel.id.as_str()), tunnel))
+                .collect::<HashMap<_, _>>();
+            state
+                .sessions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, session)| {
+                    let tunnel_id = session.metadata.get("tunnel_id")?;
+                    let tunnel = affected_tunnels
+                        .get(&(session.owner_app.as_str(), tunnel_id.as_str()))?;
+                    if !matches!(session.status, SessionStatus::Requested | SessionStatus::Open) {
+                        return None;
+                    }
+                    state
+                        .session_routes
+                        .get(&session.id)
+                        .filter(|routes| routes.iter().any(|route| !route.initiated_by_local))
+                        .filter(|routes| {
+                            routes
+                                .iter()
+                                .filter(|route| !route.initiated_by_local)
+                                .all(|route| !Self::tunnel_route_allowed(state, tunnel, route))
+                        })
+                        .map(|_| index)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut closed = Self::close_tunnel_session_indices(state, session_indices, rollback);
         closed.sort();
         closed.dedup();
         closed

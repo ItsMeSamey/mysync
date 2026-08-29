@@ -302,7 +302,7 @@ struct ResourceMutationFrameRef<'a> {
     group_id: &'a str,
     resource: &'a ResourceRecord,
     mutation_id: &'a str,
-    mutation: &'a ResourceMutation,
+    mutation: ResourceMutationRef<'a>,
 }
 
 #[derive(Serialize)]
@@ -462,6 +462,47 @@ enum ResourceMutation {
     CoreBlock { block: Vec<u8> },
     FilePut { path: String, bytes: Vec<u8> },
     FileDelete { path: String },
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ResourceMutationRef<'a> {
+    CoreBlock { block: &'a [u8] },
+    FilePut { path: &'a str, bytes: &'a [u8] },
+    FileDelete { path: &'a str },
+}
+
+impl<'a> From<&'a ResourceMutation> for ResourceMutationRef<'a> {
+    fn from(mutation: &'a ResourceMutation) -> Self {
+        match mutation {
+            ResourceMutation::CoreBlock { block } => Self::CoreBlock { block },
+            ResourceMutation::FilePut { path, bytes } => Self::FilePut { path, bytes },
+            ResourceMutation::FileDelete { path } => Self::FileDelete { path },
+        }
+    }
+}
+
+enum LocalFileMutation {
+    Put { path: String, bytes: Arc<Vec<u8>> },
+    Delete { path: String },
+}
+
+impl LocalFileMutation {
+    fn path(&self) -> &str {
+        match self {
+            Self::Put { path, .. } | Self::Delete { path } => path,
+        }
+    }
+
+    fn as_resource_ref(&self) -> ResourceMutationRef<'_> {
+        match self {
+            Self::Put { path, bytes } => ResourceMutationRef::FilePut {
+                path,
+                bytes: bytes.as_slice(),
+            },
+            Self::Delete { path } => ResourceMutationRef::FileDelete { path },
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -6302,7 +6343,7 @@ impl CenteralService {
                     ) =>
                 {
                     self.backends
-                        .file(path.clone(), FileOperation::Put(name, bytes))
+                        .file(path.clone(), FileOperation::Put(name, Arc::new(bytes)))
                         .await
                         .map(|_| ())
                 }
@@ -6762,18 +6803,22 @@ impl CenteralService {
         group_id: &str,
         resource: &ResourceRecord,
         mutation_id: &str,
-        mutation: &ResourceMutation,
+        mutation: ResourceMutationRef<'_>,
     ) -> Result<(), String> {
         let (kind, payload) = match mutation {
-            ResourceMutation::CoreBlock { block } if block.len() > MAX_RELIABLE_PAYLOAD_CHUNK => {
-                (Some(ResourceMutationChunkKind::CoreBlock), Some(block.as_slice()))
+            ResourceMutationRef::CoreBlock { block }
+                if block.len() > MAX_RELIABLE_PAYLOAD_CHUNK =>
+            {
+                (Some(ResourceMutationChunkKind::CoreBlock), Some(block))
             }
-            ResourceMutation::FilePut { path, bytes }
+            ResourceMutationRef::FilePut { path, bytes }
                 if bytes.len() > MAX_RELIABLE_PAYLOAD_CHUNK =>
             {
                 (
-                    Some(ResourceMutationChunkKind::FilePut { path: path.clone() }),
-                    Some(bytes.as_slice()),
+                    Some(ResourceMutationChunkKind::FilePut {
+                        path: path.to_string(),
+                    }),
+                    Some(bytes),
                 )
             }
             _ => (None, None),
@@ -6828,6 +6873,20 @@ impl CenteralService {
         mutation_id: String,
         mutation: ResourceMutation,
     ) {
+        self.broadcast_resource_mutation_ref(
+            &resource,
+            &mutation_id,
+            ResourceMutationRef::from(&mutation),
+        )
+        .await;
+    }
+
+    async fn broadcast_resource_mutation_ref(
+        &self,
+        resource: &ResourceRecord,
+        mutation_id: &str,
+        mutation: ResourceMutationRef<'_>,
+    ) {
         let (groups, mut device_peers) = {
             let state = self.state.lock().await;
             let local = state.local_public_key.as_str();
@@ -6850,13 +6909,7 @@ impl CenteralService {
         device_peers.sort_unstable();
         device_peers.dedup();
         let _ = self
-            .send_resource_mutation_frame(
-                device_peers,
-                "",
-                &resource,
-                &mutation_id,
-                &mutation,
-            )
+            .send_resource_mutation_frame(device_peers, "", resource, mutation_id, mutation)
             .await;
         for (group_id, accounts) in groups {
             let mut peers = self.resolve_account_transports(accounts);
@@ -6866,9 +6919,9 @@ impl CenteralService {
                 .send_resource_mutation_frame(
                     peers,
                     &group_id,
-                    &resource,
-                    &mutation_id,
-                    &mutation,
+                    resource,
+                    mutation_id,
+                    mutation,
                 )
                 .await;
         }
@@ -7035,7 +7088,7 @@ impl CenteralService {
                                     &group_id,
                                     &resource,
                                     &mutation_id,
-                                    &mutation,
+                                    ResourceMutationRef::from(&mutation),
                                 )
                                 .await;
                         }
@@ -7103,7 +7156,7 @@ impl CenteralService {
                                     &group_id,
                                     &resource,
                                     &mutation_id,
-                                    &mutation,
+                                    ResourceMutationRef::from(&mutation),
                                 )
                                 .await;
                         }
@@ -8149,7 +8202,7 @@ impl CenteralService {
                         group_id,
                         resource,
                         &mutation_id,
-                        &mutation,
+                        ResourceMutationRef::from(&mutation),
                     )
                     .await;
             }
@@ -8524,33 +8577,29 @@ impl CenteralService {
             .lock_owned()
             .await;
         let mutation = match &operation {
-            FileOperation::Put(path, bytes) => Some(ResourceMutation::FilePut {
+            FileOperation::Put(path, bytes) => Some(LocalFileMutation::Put {
                 path: path.clone(),
                 bytes: bytes.clone(),
             }),
-            FileOperation::Delete(path) => {
-                Some(ResourceMutation::FileDelete { path: path.clone() })
-            }
+            FileOperation::Delete(path) => Some(LocalFileMutation::Delete { path: path.clone() }),
             FileOperation::Get(_) => None,
         };
-        let _file_mutation_guard = match &mutation {
-            Some(ResourceMutation::FilePut { path, .. })
-            | Some(ResourceMutation::FileDelete { path }) => Some(
-                self.file_mutation_lock(&resource_storage_id, path)
+        let _file_mutation_guard = if let Some(mutation) = mutation.as_ref() {
+            Some(
+                self.file_mutation_lock(&resource_storage_id, mutation.path())
                     .lock_owned()
                     .await,
-            ),
-            Some(ResourceMutation::CoreBlock { .. }) | None => None,
+            )
+        } else {
+            None
         };
         if mutation.is_some()
             && let Err(response) = self.ensure_resource_write(&resource).await
         {
             return *response;
         }
-        if let Some(
-            ResourceMutation::FilePut { path, .. } | ResourceMutation::FileDelete { path },
-        ) = &mutation
-        {
+        if let Some(mutation) = mutation.as_ref() {
+            let path = mutation.path();
             if let Err(error) = self
                 .reconcile_committed_file_mutation_intent(&resource, path)
                 .await
@@ -8585,18 +8634,15 @@ impl CenteralService {
                 (id, previous)
             };
             let (path, intent_operation) = match mutation {
-                ResourceMutation::FilePut { path, bytes } => (
+                LocalFileMutation::Put { path, bytes } => (
                     path.clone(),
                     FileMutationIntentOperation::Put {
-                        content_sha256: hex::encode(Sha256::digest(bytes)),
+                        content_sha256: hex::encode(Sha256::digest(bytes.as_slice())),
                         size: bytes.len() as u64,
                     },
                 ),
-                ResourceMutation::FileDelete { path } => {
+                LocalFileMutation::Delete { path } => {
                     (path.clone(), FileMutationIntentOperation::Delete)
-                }
-                ResourceMutation::CoreBlock { .. } => {
-                    return rejected("internal", "invalid core mutation in file operation");
                 }
             };
             let intent = FileMutationIntent {
@@ -8633,13 +8679,7 @@ impl CenteralService {
         match self.backends.file(drive_path.clone(), operation).await {
             Ok(FileResult::Applied) => {
                 if let (Some(mutation), Some(mutation_id)) = (mutation, mutation_id) {
-                    let mutation_path = match &mutation {
-                        ResourceMutation::FilePut { path, .. }
-                        | ResourceMutation::FileDelete { path } => path.clone(),
-                        ResourceMutation::CoreBlock { .. } => {
-                            return rejected("internal", "invalid core mutation in file operation");
-                        }
-                    };
+                    let mutation_path = mutation.path().to_string();
                     let persisted = {
                         let mut state = self.state.lock().await;
                         if state.pending_resource_deletions.contains(&resource.key)
@@ -8673,13 +8713,12 @@ impl CenteralService {
                             .entry(resource_storage_id.clone())
                             .or_default();
                         match &mutation {
-                            ResourceMutation::FilePut { path, .. } => {
+                            LocalFileMutation::Put { path, .. } => {
                                 tombstones.remove(path);
                             }
-                            ResourceMutation::FileDelete { path } => {
+                            LocalFileMutation::Delete { path } => {
                                 tombstones.insert(path.clone());
                             }
-                            ResourceMutation::CoreBlock { .. } => {}
                         }
                         state
                             .file_revisions
@@ -8717,8 +8756,12 @@ impl CenteralService {
                             "file mutation committed but intent cleanup failed"
                         );
                     }
-                    self.broadcast_resource_mutation(resource, mutation_id, mutation)
-                        .await;
+                    self.broadcast_resource_mutation_ref(
+                        &resource,
+                        &mutation_id,
+                        mutation.as_resource_ref(),
+                    )
+                    .await;
                 }
                 Response::Applied
             }
@@ -10545,7 +10588,7 @@ impl Handler for CenteralService {
                 path,
                 bytes,
             } => {
-                self.file_operation(app_id, resource_id, FileOperation::Put(path, bytes))
+                self.file_operation(app_id, resource_id, FileOperation::Put(path, Arc::new(bytes)))
                     .await
             }
             Request::FileGet { resource_id, path } => {
@@ -15084,7 +15127,7 @@ mod tests {
             group_id: "group",
             resource: &resource,
             mutation_id: "mutation",
-            mutation: &mutation,
+            mutation: ResourceMutationRef::from(&mutation),
         };
         assert_eq!(
             serialize_with_limit(&borrowed_mutation, centeral_core::protocol::MAX_FRAME_SIZE)
@@ -15415,7 +15458,7 @@ mod tests {
             .backends
             .file(
                 backend_path.clone(),
-                FileOperation::Put(valid_path.clone(), b"hello".to_vec()),
+                FileOperation::Put(valid_path.clone(), Arc::new(b"hello".to_vec())),
             )
             .await
             .unwrap();
@@ -15585,7 +15628,7 @@ mod tests {
             .backends
             .file(
                 backend_path.clone(),
-                FileOperation::Put(intent.path.clone(), b"hello".to_vec()),
+                FileOperation::Put(intent.path.clone(), Arc::new(b"hello".to_vec())),
             )
             .await
             .unwrap();

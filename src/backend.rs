@@ -75,7 +75,7 @@ enum Backend {
 
 #[derive(Clone)]
 pub enum FileOperation {
-    Put(String, Vec<u8>),
+    Put(String, Arc<Vec<u8>>),
     Get(String),
     Delete(String),
 }
@@ -389,7 +389,7 @@ async fn file_operation(
     };
     match operation {
         FileOperation::Put(name, bytes) => drive
-            .put(&name, &bytes, PutOptions::default())
+            .put(&name, bytes.as_slice(), PutOptions::default())
             .await
             .map(|_| FileResult::Applied)
             .map_err(|error| error.to_string()),

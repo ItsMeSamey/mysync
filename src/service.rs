@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{Mutex, Notify, Semaphore, watch};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::backend::{BackendWorker, FileOperation, FileResult};
 
@@ -101,6 +101,7 @@ const MAX_PENDING_RESOURCE_MUTATIONS: usize = 8;
 const MAX_PENDING_RESOURCE_MUTATION_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PENDING_RESOURCE_MUTATIONS_PER_PEER: usize = 2;
 const MAX_CONCURRENT_PEER_SENDS: usize = 16;
+const MAX_PEER_FRAME_SERIALIZATION_BYTES: usize = 64 * 1024 * 1024;
 const RECONNECT_TOMBSTONE_BATCH: usize = 256;
 const MAX_LEGACY_MUTATION_CLOCKS: usize = MAX_ACCOUNT_RESOURCES + MAX_PENDING_RESOURCE_DELETIONS;
 const RESOURCE_MUTATION_ASSEMBLY_TTL_MS: u64 = 60_000;
@@ -2284,6 +2285,7 @@ pub struct CenteralService {
     tunnel_status: Arc<Mutex<HashMap<String, watch::Sender<SessionStatus>>>>,
     local_forwards: Arc<Mutex<HashMap<String, LocalForwardTask>>>,
     active_tunnel_relays: Arc<Semaphore>,
+    peer_frame_serialization_bytes: Arc<Semaphore>,
     peer_accounts: Arc<std::sync::RwLock<HashMap<[u8; 32], String>>>,
     pending_resource_mutations: Arc<Mutex<HashMap<([u8; 32], String), PendingResourceMutation>>>,
     resource_mutations_in_flight: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
@@ -2494,6 +2496,9 @@ impl CenteralService {
             tunnel_status: Arc::new(Mutex::new(HashMap::new())),
             local_forwards: Arc::new(Mutex::new(HashMap::new())),
             active_tunnel_relays: Arc::new(Semaphore::new(MAX_ACTIVE_TUNNEL_RELAYS)),
+            peer_frame_serialization_bytes: Arc::new(Semaphore::new(
+                MAX_PEER_FRAME_SERIALIZATION_BYTES,
+            )),
             peer_accounts: Arc::new(std::sync::RwLock::new(HashMap::new())),
             pending_resource_mutations: Arc::new(Mutex::new(HashMap::new())),
             resource_mutations_in_flight: Arc::new(std::sync::Mutex::new(HashSet::new())),
@@ -4015,7 +4020,10 @@ impl CenteralService {
             .network
             .as_ref()
             .ok_or_else(|| "network is unavailable".to_string())?;
-        network.send(peer, encode_peer_frame(frame)?).await
+        let (bytes, _serialization_permit) = self
+            .serialize_peer_value(frame, "peer frame exceeds maximum size")
+            .await?;
+        network.send_shared(peer, bytes).await
     }
 
     async fn send_pending_connection_request(&self, peer: [u8; 32], account: &str) {
@@ -4999,7 +5007,7 @@ impl CenteralService {
     }
 
     async fn handle_peer_connected(&self, peer: [u8; 32]) {
-        if let (Some(network), Some(seed)) = (&self.network, self.pairing_seed) {
+        if let (Some(_network), Some(seed)) = (&self.network, self.pairing_seed) {
             let (account_public_key, device_id, device_name, platform) = {
                 let state = self.state.lock().await;
                 let current = state
@@ -5032,9 +5040,7 @@ impl CenteralService {
                 platform,
                 signature: hex::encode(signature),
             };
-            if let Ok(bytes) = encode_peer_frame(&frame) {
-                let _ = network.send(peer, bytes).await;
-            }
+            let _ = self.send_direct_peer_frame(peer, &frame).await;
         }
         let public_key = hex::encode(peer);
         let (outgoing, trusted) = {
@@ -5057,10 +5063,11 @@ impl CenteralService {
             )
         };
         if self.pairing_seed.is_none()
-            && let (Some(network), Some(message)) = (&self.network, outgoing)
-            && let Ok(bytes) = encode_peer_frame(&PeerFrame::ConnectionRequest { message })
+            && let Some(message) = outgoing
         {
-            let _ = network.send(peer, bytes).await;
+            let _ = self
+                .send_direct_peer_frame(peer, &PeerFrame::ConnectionRequest { message })
+                .await;
         }
         if trusted {
             self.sync_peer(peer).await;
@@ -6519,6 +6526,12 @@ impl CenteralService {
     }
 
     async fn send_account_state_to_peer(&self, peer: [u8; 32]) {
+        let Ok(_serialization_permit) = self
+            .reserve_peer_frame_serialization(centeral_core::protocol::MAX_FRAME_SIZE)
+            .await
+        else {
+            return;
+        };
         let bytes = {
             let state = self.state.lock().await;
             Self::encode_account_state_frame(&state).map(Arc::<[u8]>::from)
@@ -6529,6 +6542,12 @@ impl CenteralService {
     }
 
     async fn broadcast_current_account_state(&self) {
+        let Ok(_serialization_permit) = self
+            .reserve_peer_frame_serialization(centeral_core::protocol::MAX_FRAME_SIZE)
+            .await
+        else {
+            return;
+        };
         let encoded = {
             let state = self.state.lock().await;
             let peers = Self::linked_device_peers(&state);
@@ -7521,12 +7540,40 @@ impl CenteralService {
         }
     }
 
+    async fn reserve_peer_frame_serialization(
+        &self,
+        bytes: usize,
+    ) -> Result<OwnedSemaphorePermit, String> {
+        let permits = u32::try_from(bytes.max(1))
+            .map_err(|_| "peer frame exceeds serialization byte budget".to_string())?;
+        self.peer_frame_serialization_bytes
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .map_err(|_| "peer frame serialization byte budget is unavailable".to_string())
+    }
+
+    async fn serialize_peer_value(
+        &self,
+        value: &impl Serialize,
+        too_large: &'static str,
+    ) -> Result<(Arc<[u8]>, OwnedSemaphorePermit), String> {
+        let bytes = serialized_size_with_limit(value, centeral_core::protocol::MAX_FRAME_SIZE)
+            .map_err(|_| too_large.to_string())?;
+        let permit = self.reserve_peer_frame_serialization(bytes).await?;
+        let encoded = serialize_with_limit(value, centeral_core::protocol::MAX_FRAME_SIZE)
+            .map_err(|_| too_large.to_string())?;
+        Ok((Arc::from(encoded), permit))
+    }
+
     async fn send_transport_frame(
         &self,
         peers: Vec<[u8; 32]>,
         frame: PeerFrame,
     ) -> Result<(), String> {
-        let bytes: Arc<[u8]> = Arc::from(encode_peer_frame(&frame)?);
+        let (bytes, _serialization_permit) = self
+            .serialize_peer_value(&frame, "peer frame exceeds maximum size")
+            .await?;
         self.send_transport_bytes(peers, bytes).await
     }
 
@@ -7612,10 +7659,21 @@ impl CenteralService {
             .iter()
             .find(|group| group.id == group_id)
             .ok_or_else(|| "group not found".to_string())?;
-        Self::encode_group_sync_frame(state, group).map(|_| ())
+        serialized_size_with_limit(
+            &GroupSyncFrameRef::from_state(state, group),
+            centeral_core::protocol::MAX_FRAME_SIZE,
+        )
+        .map(|_| ())
+        .map_err(|_| "group replication state exceeds the 16 MiB peer-frame limit".to_string())
     }
 
     async fn broadcast_group(&self, group: GroupRecord) {
+        let Ok(_serialization_permit) = self
+            .reserve_peer_frame_serialization(centeral_core::protocol::MAX_FRAME_SIZE)
+            .await
+        else {
+            return;
+        };
         let encoded = {
             let state = self.state.lock().await;
             let local = state.local_public_key.clone();
@@ -7707,20 +7765,19 @@ impl CenteralService {
             _ => (None, None),
         };
         let (Some(kind), Some(payload)) = (kind, payload) else {
-            let bytes = serialize_with_limit(
-                &ResourceMutationFrameRef {
-                    frame: "resource_mutation",
-                    group_id,
-                    resource,
-                    mutation_id,
-                    mutation,
-                },
-                centeral_core::protocol::MAX_FRAME_SIZE,
-            )
-            .map_err(|_| "resource mutation exceeds the peer-frame limit".to_string())?;
-            return self
-                .send_transport_bytes(peers, Arc::<[u8]>::from(bytes))
-                .await;
+            let (bytes, _serialization_permit) = self
+                .serialize_peer_value(
+                    &ResourceMutationFrameRef {
+                        frame: "resource_mutation",
+                        group_id,
+                        resource,
+                        mutation_id,
+                        mutation,
+                    },
+                    "resource mutation exceeds the peer-frame limit",
+                )
+                .await?;
+            return self.send_transport_bytes(peers, bytes).await;
         };
         if payload.len() > MAX_RESOURCE_MUTATION_BYTES {
             return Err("resource mutation exceeds maximum replicated size".into());
@@ -7730,22 +7787,22 @@ impl CenteralService {
         for index in 0..total {
             let start = index as usize * MAX_RELIABLE_PAYLOAD_CHUNK;
             let end = (start + MAX_RELIABLE_PAYLOAD_CHUNK).min(payload.len());
-            let bytes = serialize_with_limit(
-                &ResourceMutationChunkFrameRef {
-                    frame: "resource_mutation_chunk",
-                    group_id,
-                    resource,
-                    mutation_id,
-                    kind: &kind,
-                    index,
-                    total,
-                    bytes: &payload[start..end],
-                },
-                centeral_core::protocol::MAX_FRAME_SIZE,
-            )
-            .map_err(|_| "resource mutation chunk exceeds the peer-frame limit".to_string())?;
-            self.send_transport_bytes_to(&peers, Arc::<[u8]>::from(bytes))
+            let (bytes, _serialization_permit) = self
+                .serialize_peer_value(
+                    &ResourceMutationChunkFrameRef {
+                        frame: "resource_mutation_chunk",
+                        group_id,
+                        resource,
+                        mutation_id,
+                        kind: &kind,
+                        index,
+                        total,
+                        bytes: &payload[start..end],
+                    },
+                    "resource mutation chunk exceeds the peer-frame limit",
+                )
                 .await?;
+            self.send_transport_bytes_to(&peers, bytes).await?;
         }
         Ok(())
     }
@@ -7873,6 +7930,12 @@ impl CenteralService {
         // snapshot of group/resource ownership state. Authorization may have changed
         // while earlier frames were in flight, so re-check it under the state lock.
         for group_id in group_ids {
+            let Ok(_serialization_permit) = self
+                .reserve_peer_frame_serialization(centeral_core::protocol::MAX_FRAME_SIZE)
+                .await
+            else {
+                return;
+            };
             let bytes = {
                 let state = self.state.lock().await;
                 let own_device_now = state
@@ -10152,17 +10215,20 @@ impl CenteralService {
             return rejected("network", "no accepted connected peer for session");
         }
         for (start, end) in ranges {
-            let bytes = match serialize_with_limit(
-                &SessionPayloadFrameRef {
-                    frame: "session_payload",
-                    app_id,
-                    session_id: &session_id,
-                    payload: &payload[start..end],
-                    datagram,
-                },
-                centeral_core::protocol::MAX_FRAME_SIZE,
-            ) {
-                Ok(bytes) => Arc::<[u8]>::from(bytes),
+            let (bytes, _serialization_permit) = match self
+                .serialize_peer_value(
+                    &SessionPayloadFrameRef {
+                        frame: "session_payload",
+                        app_id,
+                        session_id: &session_id,
+                        payload: &payload[start..end],
+                        datagram,
+                    },
+                    "session payload exceeds the peer-frame limit",
+                )
+                .await
+            {
+                Ok(encoded) => encoded,
                 Err(error) => return rejected("network", &error),
             };
             if let Err(error) = self.send_transport_bytes_to(&peers, bytes).await {
@@ -11737,18 +11803,21 @@ impl Handler for CenteralService {
                     };
                 }
                 drop(state);
-                let bytes = match serialize_with_limit(
-                    &MessageFrameRef {
-                        frame: "message",
-                        app_id,
-                        target: &target,
-                        protocol: &protocol,
-                        payload: &payload,
-                    },
-                    centeral_core::protocol::MAX_FRAME_SIZE,
-                ) {
-                    Ok(bytes) => Arc::<[u8]>::from(bytes),
-                    Err(_) => return rejected("network", "peer frame exceeds maximum size"),
+                let (bytes, _serialization_permit) = match self
+                    .serialize_peer_value(
+                        &MessageFrameRef {
+                            frame: "message",
+                            app_id,
+                            target: &target,
+                            protocol: &protocol,
+                            payload: &payload,
+                        },
+                        "peer frame exceeds maximum size",
+                    )
+                    .await
+                {
+                    Ok(encoded) => encoded,
+                    Err(error) => return rejected("network", &error),
                 };
                 match self.send_transport_bytes(peers, bytes).await {
                     Ok(()) => Response::Applied,

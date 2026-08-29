@@ -21,7 +21,7 @@ use rand::RngCore;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{DeserializeSeed, SeqAccess, Visitor},
-    ser::{SerializeMap, SerializeSeq},
+    ser::{SerializeMap, SerializeSeq, SerializeStruct},
 };
 use sha2::Sha256;
 use std::borrow::Cow;
@@ -293,13 +293,103 @@ impl<'a> AccountStateFrameRef<'a> {
     }
 }
 
-#[derive(Serialize)]
 struct GroupSyncFrameRef<'a> {
     frame: &'static str,
     group: &'a GroupRecord,
     revision: &'a str,
-    resources: Vec<&'a ResourceRecord>,
-    resource_owners: BTreeMap<String, &'a String>,
+    state: &'a ServiceState,
+    resource_keys: HashSet<(&'a str, &'a str)>,
+}
+
+struct GroupResourceRefs<'a, 'b> {
+    resources: &'a [ResourceRecord],
+    resource_keys: &'b HashSet<(&'a str, &'a str)>,
+}
+
+impl Serialize for GroupResourceRefs<'_, '_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let count = self
+            .resources
+            .iter()
+            .filter(|resource| {
+                self.resource_keys.contains(&(
+                    resource.key.app_id.as_str(),
+                    resource.key.resource_id.as_str(),
+                ))
+            })
+            .count();
+        let mut sequence = serializer.serialize_seq(Some(count))?;
+        for resource in self.resources.iter().filter(|resource| {
+            self.resource_keys.contains(&(
+                resource.key.app_id.as_str(),
+                resource.key.resource_id.as_str(),
+            ))
+        }) {
+            sequence.serialize_element(resource)?;
+        }
+        sequence.end()
+    }
+}
+
+struct GroupResourceOwnersRef<'a, 'b> {
+    resource_owners: &'a BTreeMap<String, String>,
+    resource_keys: &'b HashSet<(&'a str, &'a str)>,
+}
+
+impl Serialize for GroupResourceOwnersRef<'_, '_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let belongs_to_group = |entity_id: &str| {
+            resource_entity_parts(entity_id)
+                .is_some_and(|parts| self.resource_keys.contains(&parts))
+        };
+        let count = self
+            .resource_owners
+            .keys()
+            .filter(|entity_id| belongs_to_group(entity_id))
+            .count();
+        let mut map = serializer.serialize_map(Some(count))?;
+        for (entity_id, owner) in self
+            .resource_owners
+            .iter()
+            .filter(|(entity_id, _)| belongs_to_group(entity_id))
+        {
+            map.serialize_entry(entity_id, owner)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for GroupSyncFrameRef<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut frame = serializer.serialize_struct("GroupSyncFrameRef", 5)?;
+        frame.serialize_field("frame", self.frame)?;
+        frame.serialize_field("group", self.group)?;
+        frame.serialize_field("revision", self.revision)?;
+        frame.serialize_field(
+            "resources",
+            &GroupResourceRefs {
+                resources: &self.state.resources,
+                resource_keys: &self.resource_keys,
+            },
+        )?;
+        frame.serialize_field(
+            "resource_owners",
+            &GroupResourceOwnersRef {
+                resource_owners: &self.state.resource_owners,
+                resource_keys: &self.resource_keys,
+            },
+        )?;
+        frame.end()
+    }
 }
 
 #[derive(Serialize)]
@@ -343,23 +433,6 @@ struct SessionPayloadFrameRef<'a> {
 
 impl<'a> GroupSyncFrameRef<'a> {
     fn from_state(state: &'a ServiceState, group: &'a GroupRecord) -> Self {
-        let resource_keys = group.resources.iter().collect::<HashSet<_>>();
-        let resources = state
-            .resources
-            .iter()
-            .filter(|resource| resource_keys.contains(&resource.key))
-            .collect();
-        let resource_owners = group
-            .resources
-            .iter()
-            .filter_map(|key| {
-                let entity_id = resource_entity_id(key);
-                state
-                    .resource_owners
-                    .get(&entity_id)
-                    .map(|owner| (entity_id, owner))
-            })
-            .collect();
         Self {
             frame: "group_sync",
             group,
@@ -368,8 +441,12 @@ impl<'a> GroupSyncFrameRef<'a> {
                 .get(&group.id)
                 .map(String::as_str)
                 .unwrap_or_default(),
-            resources,
-            resource_owners,
+            state,
+            resource_keys: group
+                .resources
+                .iter()
+                .map(|key| (key.app_id.as_str(), key.resource_id.as_str()))
+                .collect(),
         }
     }
 }

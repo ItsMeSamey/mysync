@@ -17,6 +17,7 @@ const BACKEND_BLOCK_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const BACKEND_FILE_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
 const BACKEND_FILE_LIST_HASH_BYTES: usize = 32 * 1024 * 1024;
 const BACKEND_FILE_PATH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_OPEN_BACKENDS: usize = 128;
 
 #[derive(Clone)]
 pub struct BackendWorker {
@@ -73,6 +74,84 @@ enum Backend {
     Drive(Box<Hyperdrive>),
 }
 
+struct BackendEntry {
+    backend: Backend,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct BackendPool {
+    entries: HashMap<PathBuf, BackendEntry>,
+    access_clock: u64,
+}
+
+impl BackendPool {
+    async fn ensure(&mut self, path: PathBuf, kind: ResourceKind) -> Result<&mut Backend, String> {
+        self.access_clock = self.access_clock.saturating_add(1);
+        let access_clock = self.access_clock;
+
+        if let Some(existing) = self.entries.get(&path) {
+            let compatible = matches!(
+                (&existing.backend, kind),
+                (Backend::Core(_), ResourceKind::KeyValue | ResourceKind::AppendOnlyLog)
+                    | (Backend::Drive(_), ResourceKind::Hyperdrive | ResourceKind::BlobStore)
+            );
+            if !compatible {
+                return Err("resource path is already open with an incompatible storage kind".into());
+            }
+        } else {
+            if self.entries.len() >= MAX_OPEN_BACKENDS {
+                self.evict_least_recently_used();
+            }
+            let backend = open_backend(&path, kind).await?;
+            self.entries.insert(
+                path.clone(),
+                BackendEntry {
+                    backend,
+                    last_used: access_clock,
+                },
+            );
+        }
+
+        let entry = self
+            .entries
+            .get_mut(&path)
+            .ok_or_else(|| "storage backend disappeared".to_string())?;
+        entry.last_used = access_clock;
+        Ok(&mut entry.backend)
+    }
+
+    fn close(&mut self, path: &PathBuf) {
+        self.entries.remove(path);
+    }
+
+    fn evict_least_recently_used(&mut self) {
+        let candidate = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(path, _)| path.clone());
+        if let Some(path) = candidate {
+            self.entries.remove(&path);
+        }
+    }
+}
+
+async fn open_backend(path: &PathBuf, kind: ResourceKind) -> Result<Backend, String> {
+    match kind {
+        ResourceKind::Hyperdrive | ResourceKind::BlobStore => Ok(Backend::Drive(Box::new(
+            Hyperdrive::create(path.join("drive"))
+                .await
+                .map_err(|error| error.to_string())?,
+        ))),
+        ResourceKind::KeyValue | ResourceKind::AppendOnlyLog => Ok(Backend::Core(Box::new(
+            centeral_core::log::CoreLog::create(path.join("core"))
+                .await
+                .map_err(|error| error.to_string())?,
+        ))),
+    }
+}
+
 #[derive(Clone)]
 pub enum FileOperation {
     Put(String, Arc<Vec<u8>>),
@@ -105,7 +184,7 @@ impl BackendWorker {
                 };
                 let _ = ready_tx.send(Ok(()));
                 runtime.block_on(async move {
-                    let mut backends = HashMap::<PathBuf, Backend>::new();
+                    let mut backends = BackendPool::default();
                     while let Some(queued) = receiver.recv().await {
                         let QueuedCommand {
                             command,
@@ -172,7 +251,7 @@ impl BackendWorker {
                                 let _ = reply.send(result);
                             }
                             Command::Close { path, reply } => {
-                                backends.remove(&path);
+                                backends.close(&path);
                                 let _ = reply.send(Ok(()));
                             }
                         }
@@ -303,41 +382,15 @@ impl BackendWorker {
 }
 
 async fn ensure_backend(
-    backends: &mut HashMap<PathBuf, Backend>,
+    backends: &mut BackendPool,
     path: PathBuf,
     kind: ResourceKind,
 ) -> Result<&mut Backend, String> {
-    if let Some(existing) = backends.get(&path) {
-        let compatible = matches!(
-            (existing, kind),
-            (Backend::Core(_), ResourceKind::KeyValue | ResourceKind::AppendOnlyLog)
-                | (Backend::Drive(_), ResourceKind::Hyperdrive | ResourceKind::BlobStore)
-        );
-        if !compatible {
-            return Err("resource path is already open with an incompatible storage kind".into());
-        }
-    } else {
-        let backend = match kind {
-            ResourceKind::Hyperdrive | ResourceKind::BlobStore => Backend::Drive(Box::new(
-                Hyperdrive::create(path.join("drive"))
-                    .await
-                    .map_err(|error| error.to_string())?,
-            )),
-            ResourceKind::KeyValue | ResourceKind::AppendOnlyLog => Backend::Core(Box::new(
-                centeral_core::log::CoreLog::create(path.join("core"))
-                    .await
-                    .map_err(|error| error.to_string())?,
-            )),
-        };
-        backends.insert(path.clone(), backend);
-    }
-    backends
-        .get_mut(&path)
-        .ok_or_else(|| "storage backend disappeared".to_string())
+    backends.ensure(path, kind).await
 }
 
 async fn read_blocks(
-    backends: &mut HashMap<PathBuf, Backend>,
+    backends: &mut BackendPool,
     path: PathBuf,
     start: u64,
     limit: u32,
@@ -379,7 +432,7 @@ async fn read_blocks(
 }
 
 async fn file_operation(
-    backends: &mut HashMap<PathBuf, Backend>,
+    backends: &mut BackendPool,
     path: PathBuf,
     operation: FileOperation,
 ) -> Result<FileResult, String> {
@@ -407,7 +460,7 @@ async fn file_operation(
 }
 
 async fn list_file_paths(
-    backends: &mut HashMap<PathBuf, Backend>,
+    backends: &mut BackendPool,
     path: PathBuf,
     max_entries: usize,
 ) -> Result<FilePaths, String> {
@@ -425,7 +478,7 @@ async fn list_file_paths(
 }
 
 async fn list_files(
-    backends: &mut HashMap<PathBuf, Backend>,
+    backends: &mut BackendPool,
     path: PathBuf,
     prefix: &str,
     max_entries: usize,
@@ -472,4 +525,36 @@ async fn list_files(
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn memory_core_entry(last_used: u64) -> BackendEntry {
+        BackendEntry {
+            backend: Backend::Core(Box::new(
+                centeral_core::log::CoreLog::memory().await.unwrap(),
+            )),
+            last_used,
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_pool_evicts_least_recently_used_handle() {
+        let mut pool = BackendPool::default();
+        pool.entries
+            .insert(PathBuf::from("recent"), memory_core_entry(30).await);
+        pool.entries
+            .insert(PathBuf::from("oldest"), memory_core_entry(10).await);
+        pool.entries
+            .insert(PathBuf::from("middle"), memory_core_entry(20).await);
+
+        pool.evict_least_recently_used();
+
+        assert_eq!(pool.entries.len(), 2);
+        assert!(!pool.entries.contains_key(&PathBuf::from("oldest")));
+        assert!(pool.entries.contains_key(&PathBuf::from("middle")));
+        assert!(pool.entries.contains_key(&PathBuf::from("recent")));
+    }
 }

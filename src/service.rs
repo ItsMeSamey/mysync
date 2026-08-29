@@ -906,38 +906,405 @@ impl AccountRevisionRollback {
 
 }
 
+#[derive(Default)]
+struct AccountSyncTouchedEntities {
+    apps: BTreeSet<String>,
+    resources: BTreeSet<String>,
+    resource_owners: BTreeSet<String>,
+    people: BTreeSet<String>,
+    connection_requests: BTreeSet<String>,
+    pending_connection_decisions: BTreeSet<String>,
+    pending_disconnects: BTreeSet<String>,
+    tunnels: BTreeSet<String>,
+}
+
+enum AccountVecSectionRollback<T> {
+    Full(Vec<T>),
+    Delta {
+        order: Option<Vec<String>>,
+        entries: Vec<(String, Option<T>)>,
+    },
+}
+
+impl<T: Clone> AccountVecSectionRollback<T> {
+    fn snapshot<F>(local: &[T], touched: &BTreeSet<String>, explicit_metadata: bool, key: F) -> Self
+    where
+        F: Fn(&T) -> String,
+    {
+        if !explicit_metadata {
+            return Self::Full(local.to_vec());
+        }
+        let mut previous_id = None::<String>;
+        let sorted = local.iter().all(|item| {
+            let id = key(item);
+            let in_order = previous_id.as_ref().is_none_or(|previous| previous <= &id);
+            previous_id = Some(id);
+            in_order
+        });
+        let order = (!sorted).then(|| local.iter().map(&key).collect());
+        let mut entries = touched
+            .iter()
+            .cloned()
+            .map(|id| (id, None))
+            .collect::<BTreeMap<_, _>>();
+        for item in local {
+            let id = key(item);
+            if let Some(previous) = entries.get_mut(&id) {
+                *previous = Some(item.clone());
+            }
+        }
+        Self::Delta {
+            order,
+            entries: entries.into_iter().collect(),
+        }
+    }
+
+    fn for_each_previous(&self, mut visit: impl FnMut(&T)) {
+        match self {
+            Self::Full(previous) => {
+                for item in previous {
+                    visit(item);
+                }
+            }
+            Self::Delta { entries, .. } => {
+                for (_, previous) in entries {
+                    if let Some(item) = previous {
+                        visit(item);
+                    }
+                }
+            }
+        }
+    }
+
+    fn restore<F>(self, local: &mut Vec<T>, key: F)
+    where
+        F: Fn(&T) -> String,
+    {
+        match self {
+            Self::Full(previous) => *local = previous,
+            Self::Delta { order, entries } => {
+                // Rebuild only on failure. Canonically ordered sections need no
+                // retained order vector at all; BTreeMap iteration recreates it.
+                // For a pre-existing noncanonical section, retain the old IDs so
+                // rollback remains byte-for-byte exact.
+                let mut by_id = std::mem::take(local)
+                    .into_iter()
+                    .map(|item| (key(&item), item))
+                    .collect::<BTreeMap<_, _>>();
+                for (id, previous) in entries {
+                    match previous {
+                        Some(item) => {
+                            by_id.insert(id, item);
+                        }
+                        None => {
+                            by_id.remove(&id);
+                        }
+                    }
+                }
+                if let Some(order) = order {
+                    local.reserve(order.len());
+                    for id in order {
+                        if let Some(item) = by_id.remove(&id) {
+                            local.push(item);
+                        }
+                    }
+                }
+                // Valid account-state shape guarantees unique IDs. If the old
+                // section was canonical this is the entire restored section; for
+                // a noncanonical section it normally contains nothing.
+                local.extend(by_id.into_values());
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct AccountMapSectionRollback<V> {
+    entries: Vec<(String, Option<V>)>,
+}
+
+impl<V: Clone> AccountMapSectionRollback<V> {
+    fn snapshot(local: &BTreeMap<String, V>, touched: &BTreeSet<String>) -> Self {
+        Self {
+            entries: touched
+                .iter()
+                .map(|id| (id.clone(), local.get(id).cloned()))
+                .collect(),
+        }
+    }
+
+    fn restore(self, local: &mut BTreeMap<String, V>) {
+        for (id, previous) in self.entries {
+            match previous {
+                Some(value) => {
+                    local.insert(id, value);
+                }
+                None => {
+                    local.remove(&id);
+                }
+            }
+        }
+    }
+}
+
+struct AccountEntityMetadataEntryRollback {
+    id: String,
+    revision: Option<String>,
+    tombstone: Option<String>,
+    fingerprint: Option<String>,
+}
+
+#[derive(Default)]
+struct AccountEntityMetadataRollback {
+    entries: Vec<AccountEntityMetadataEntryRollback>,
+}
+
+impl AccountEntityMetadataRollback {
+    fn snapshot(
+        ids: &BTreeSet<String>,
+        revisions: &BTreeMap<String, String>,
+        tombstones: &BTreeMap<String, String>,
+        fingerprints: &BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            entries: ids
+                .iter()
+                .map(|id| AccountEntityMetadataEntryRollback {
+                    id: id.clone(),
+                    revision: revisions.get(id).cloned(),
+                    tombstone: tombstones.get(id).cloned(),
+                    fingerprint: fingerprints.get(id).cloned(),
+                })
+                .collect(),
+        }
+    }
+
+    fn restore(
+        self,
+        revisions: &mut BTreeMap<String, String>,
+        tombstones: &mut BTreeMap<String, String>,
+        fingerprints: &mut BTreeMap<String, String>,
+    ) {
+        for entry in self.entries {
+            match entry.revision {
+                Some(value) => {
+                    revisions.insert(entry.id.clone(), value);
+                }
+                None => {
+                    revisions.remove(&entry.id);
+                }
+            }
+            match entry.tombstone {
+                Some(value) => {
+                    tombstones.insert(entry.id.clone(), value);
+                }
+                None => {
+                    tombstones.remove(&entry.id);
+                }
+            }
+            match entry.fingerprint {
+                Some(value) => {
+                    fingerprints.insert(entry.id, value);
+                }
+                None => {
+                    fingerprints.remove(&entry.id);
+                }
+            }
+        }
+    }
+}
+
+struct AccountSyncRevisionRollback {
+    account_state_revision: String,
+    next_mutation_sequence: u64,
+    state_revisions: AccountStateRevisions,
+    state_fingerprints: AccountStateFingerprints,
+    apps: AccountEntityMetadataRollback,
+    resources: AccountEntityMetadataRollback,
+    people: AccountEntityMetadataRollback,
+    connection_requests: AccountEntityMetadataRollback,
+    pending_connection_decisions: AccountEntityMetadataRollback,
+    pending_disconnects: AccountEntityMetadataRollback,
+    tunnels: AccountEntityMetadataRollback,
+}
+
+impl AccountSyncRevisionRollback {
+    fn snapshot(state: &ServiceState, touched: &AccountSyncTouchedEntities) -> Self {
+        Self {
+            account_state_revision: state.account_state_revision.clone(),
+            next_mutation_sequence: state.next_mutation_sequence,
+            state_revisions: state.account_state_revisions.clone(),
+            state_fingerprints: state.account_state_fingerprints.clone(),
+            apps: AccountEntityMetadataRollback::snapshot(
+                &touched.apps,
+                &state.account_entity_revisions.apps,
+                &state.account_entity_revisions.app_tombstones,
+                &state.account_entity_fingerprints.apps,
+            ),
+            resources: AccountEntityMetadataRollback::snapshot(
+                &touched.resources,
+                &state.account_entity_revisions.resources,
+                &state.account_entity_revisions.resource_tombstones,
+                &state.account_entity_fingerprints.resources,
+            ),
+            people: AccountEntityMetadataRollback::snapshot(
+                &touched.people,
+                &state.account_entity_revisions.people,
+                &state.account_entity_revisions.people_tombstones,
+                &state.account_entity_fingerprints.people,
+            ),
+            connection_requests: AccountEntityMetadataRollback::snapshot(
+                &touched.connection_requests,
+                &state.account_entity_revisions.connection_requests,
+                &state.account_entity_revisions.connection_request_tombstones,
+                &state.account_entity_fingerprints.connection_requests,
+            ),
+            pending_connection_decisions: AccountEntityMetadataRollback::snapshot(
+                &touched.pending_connection_decisions,
+                &state.account_entity_revisions.pending_connection_decisions,
+                &state.account_entity_revisions.pending_connection_decision_tombstones,
+                &state.account_entity_fingerprints.pending_connection_decisions,
+            ),
+            pending_disconnects: AccountEntityMetadataRollback::snapshot(
+                &touched.pending_disconnects,
+                &state.account_entity_revisions.pending_disconnects,
+                &state.account_entity_revisions.pending_disconnect_tombstones,
+                &state.account_entity_fingerprints.pending_disconnects,
+            ),
+            tunnels: AccountEntityMetadataRollback::snapshot(
+                &touched.tunnels,
+                &state.account_entity_revisions.tunnels,
+                &state.account_entity_revisions.tunnel_tombstones,
+                &state.account_entity_fingerprints.tunnels,
+            ),
+        }
+    }
+
+    fn restore(self, state: &mut ServiceState) {
+        state.account_state_revision = self.account_state_revision;
+        state.next_mutation_sequence = self.next_mutation_sequence;
+        state.account_state_revisions = self.state_revisions;
+        state.account_state_fingerprints = self.state_fingerprints;
+        self.apps.restore(
+            &mut state.account_entity_revisions.apps,
+            &mut state.account_entity_revisions.app_tombstones,
+            &mut state.account_entity_fingerprints.apps,
+        );
+        self.resources.restore(
+            &mut state.account_entity_revisions.resources,
+            &mut state.account_entity_revisions.resource_tombstones,
+            &mut state.account_entity_fingerprints.resources,
+        );
+        self.people.restore(
+            &mut state.account_entity_revisions.people,
+            &mut state.account_entity_revisions.people_tombstones,
+            &mut state.account_entity_fingerprints.people,
+        );
+        self.connection_requests.restore(
+            &mut state.account_entity_revisions.connection_requests,
+            &mut state.account_entity_revisions.connection_request_tombstones,
+            &mut state.account_entity_fingerprints.connection_requests,
+        );
+        self.pending_connection_decisions.restore(
+            &mut state.account_entity_revisions.pending_connection_decisions,
+            &mut state.account_entity_revisions.pending_connection_decision_tombstones,
+            &mut state.account_entity_fingerprints.pending_connection_decisions,
+        );
+        self.pending_disconnects.restore(
+            &mut state.account_entity_revisions.pending_disconnects,
+            &mut state.account_entity_revisions.pending_disconnect_tombstones,
+            &mut state.account_entity_fingerprints.pending_disconnects,
+        );
+        self.tunnels.restore(
+            &mut state.account_entity_revisions.tunnels,
+            &mut state.account_entity_revisions.tunnel_tombstones,
+            &mut state.account_entity_fingerprints.tunnels,
+        );
+    }
+}
+
 struct AccountStateSyncRollback {
     connection_policy: Option<ConnectionPolicy>,
-    apps: Option<Vec<AppRecord>>,
-    resources: Option<Vec<ResourceRecord>>,
-    resource_owners: Option<BTreeMap<String, String>>,
-    people: Option<Vec<AccountRecord>>,
-    connection_requests: Option<Vec<ConnectionRequestRecord>>,
-    pending_connection_decisions: Option<BTreeMap<String, bool>>,
-    pending_disconnects: Option<BTreeMap<String, String>>,
-    tunnels: Option<Vec<TunnelRecord>>,
-    revisions: AccountRevisionRollback,
+    apps: Option<AccountVecSectionRollback<AppRecord>>,
+    resources: Option<AccountVecSectionRollback<ResourceRecord>>,
+    resource_owners: Option<AccountMapSectionRollback<String>>,
+    people: Option<AccountVecSectionRollback<AccountRecord>>,
+    connection_requests: Option<AccountVecSectionRollback<ConnectionRequestRecord>>,
+    pending_connection_decisions: Option<AccountMapSectionRollback<bool>>,
+    pending_disconnects: Option<AccountMapSectionRollback<String>>,
+    tunnels: Option<AccountVecSectionRollback<TunnelRecord>>,
+    revisions: AccountSyncRevisionRollback,
 }
 
 impl AccountStateSyncRollback {
-    fn snapshot(state: &ServiceState, mask: AccountStateSyncChangeMask) -> Self {
+    fn snapshot(
+        state: &ServiceState,
+        mask: AccountStateSyncChangeMask,
+        touched: &AccountSyncTouchedEntities,
+        entities: &AccountEntityRevisions,
+    ) -> Self {
         Self {
             connection_policy: mask.connection_policy.then_some(state.connection_policy),
-            apps: mask.apps.then(|| state.apps.clone()),
-            resources: mask.resources.then(|| state.resources.clone()),
-            resource_owners: mask.resource_owners.then(|| state.resource_owners.clone()),
-            people: mask.people.then(|| state.people.clone()),
-            connection_requests: mask
-                .connection_requests
-                .then(|| state.connection_requests.clone()),
-            pending_connection_decisions: mask
-                .pending_connection_decisions
-                .then(|| state.pending_connection_decisions.clone()),
-            pending_disconnects: mask
-                .pending_disconnects
-                .then(|| state.pending_disconnects.clone()),
-            tunnels: mask.tunnels.then(|| state.tunnels.clone()),
-            revisions: AccountRevisionRollback::snapshot(state, mask),
+            apps: mask.apps.then(|| {
+                AccountVecSectionRollback::snapshot(
+                    &state.apps,
+                    &touched.apps,
+                    !entities.apps.is_empty() || !entities.app_tombstones.is_empty(),
+                    |item| item.id.clone(),
+                )
+            }),
+            resources: mask.resources.then(|| {
+                AccountVecSectionRollback::snapshot(
+                    &state.resources,
+                    &touched.resources,
+                    !entities.resources.is_empty() || !entities.resource_tombstones.is_empty(),
+                    |item| resource_entity_id(&item.key),
+                )
+            }),
+            resource_owners: mask.resource_owners.then(|| {
+                AccountMapSectionRollback::snapshot(
+                    &state.resource_owners,
+                    &touched.resource_owners,
+                )
+            }),
+            people: mask.people.then(|| {
+                AccountVecSectionRollback::snapshot(
+                    &state.people,
+                    &touched.people,
+                    !entities.people.is_empty() || !entities.people_tombstones.is_empty(),
+                    |item| item.public_key.clone(),
+                )
+            }),
+            connection_requests: mask.connection_requests.then(|| {
+                AccountVecSectionRollback::snapshot(
+                    &state.connection_requests,
+                    &touched.connection_requests,
+                    !entities.connection_requests.is_empty()
+                        || !entities.connection_request_tombstones.is_empty(),
+                    connection_request_entity_id,
+                )
+            }),
+            pending_connection_decisions: mask.pending_connection_decisions.then(|| {
+                AccountMapSectionRollback::snapshot(
+                    &state.pending_connection_decisions,
+                    &touched.pending_connection_decisions,
+                )
+            }),
+            pending_disconnects: mask.pending_disconnects.then(|| {
+                AccountMapSectionRollback::snapshot(
+                    &state.pending_disconnects,
+                    &touched.pending_disconnects,
+                )
+            }),
+            tunnels: mask.tunnels.then(|| {
+                AccountVecSectionRollback::snapshot(
+                    &state.tunnels,
+                    &touched.tunnels,
+                    !entities.tunnels.is_empty() || !entities.tunnel_tombstones.is_empty(),
+                    tunnel_entity_id,
+                )
+            }),
+            revisions: AccountSyncRevisionRollback::snapshot(state, touched),
         }
     }
 
@@ -946,28 +1313,28 @@ impl AccountStateSyncRollback {
             state.connection_policy = connection_policy;
         }
         if let Some(apps) = self.apps {
-            state.apps = apps;
+            apps.restore(&mut state.apps, |item| item.id.clone());
         }
         if let Some(resources) = self.resources {
-            state.resources = resources;
+            resources.restore(&mut state.resources, |item| resource_entity_id(&item.key));
         }
         if let Some(resource_owners) = self.resource_owners {
-            state.resource_owners = resource_owners;
+            resource_owners.restore(&mut state.resource_owners);
         }
         if let Some(people) = self.people {
-            state.people = people;
+            people.restore(&mut state.people, |item| item.public_key.clone());
         }
         if let Some(connection_requests) = self.connection_requests {
-            state.connection_requests = connection_requests;
+            connection_requests.restore(&mut state.connection_requests, connection_request_entity_id);
         }
         if let Some(pending_connection_decisions) = self.pending_connection_decisions {
-            state.pending_connection_decisions = pending_connection_decisions;
+            pending_connection_decisions.restore(&mut state.pending_connection_decisions);
         }
         if let Some(pending_disconnects) = self.pending_disconnects {
-            state.pending_disconnects = pending_disconnects;
+            pending_disconnects.restore(&mut state.pending_disconnects);
         }
         if let Some(tunnels) = self.tunnels {
-            state.tunnels = tunnels;
+            tunnels.restore(&mut state.tunnels, tunnel_entity_id);
         }
         self.revisions.restore(state);
     }
@@ -5351,9 +5718,29 @@ impl CenteralService {
             return;
         }
         // Only account sections whose incoming revision can win are copied for
-        // rollback. File histories, event queues, and unrelated account sections
-        // must not be duplicated for a sparse linked-device update.
-        let account_rollback = AccountStateSyncRollback::snapshot(&state, change_mask);
+        // data rollback. Entity revision/tombstone/fingerprint metadata is saved
+        // only for IDs that this frame can touch.
+        let touched_entities = account_state_sync_touched_entities(
+            &state,
+            change_mask,
+            &effective,
+            &entities,
+            &apps,
+            &resources,
+            &resource_owners,
+            &people,
+            &connection_requests,
+            &pending_connection_decisions,
+            &pending_disconnects,
+            &tunnels,
+        );
+        let account_rollback =
+            AccountStateSyncRollback::snapshot(
+                &state,
+                change_mask,
+                &touched_entities,
+                &entities,
+            );
         let mut changed = false;
 
         if !effective.connection_policy.is_empty()
@@ -5496,34 +5883,33 @@ impl CenteralService {
         // Replicated account-state changes must have the same live side effects as
         // the originating local request. Otherwise a linked device can observe a
         // tombstone while still retaining open sessions, transports, or storage.
-        let removed_apps = if let Some(previous_apps) = account_rollback.apps.as_deref() {
+        let mut removed_apps = Vec::new();
+        if let Some(previous_apps) = account_rollback.apps.as_ref() {
             let current_app_ids = state
                 .apps
                 .iter()
                 .map(|app| app.id.as_str())
                 .collect::<HashSet<_>>();
-            previous_apps
-                .iter()
-                .filter(|previous| !current_app_ids.contains(previous.id.as_str()))
-                .map(|app| app.id.clone())
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let removed_resources = if let Some(previous_resources) = account_rollback.resources.as_deref() {
+            previous_apps.for_each_previous(|previous| {
+                if !current_app_ids.contains(previous.id.as_str()) {
+                    removed_apps.push(previous.id.clone());
+                }
+            });
+        }
+
+        let mut removed_resources = Vec::new();
+        if let Some(previous_resources) = account_rollback.resources.as_ref() {
             let current_resource_keys = state
                 .resources
                 .iter()
                 .map(|resource| &resource.key)
                 .collect::<HashSet<_>>();
-            previous_resources
-                .iter()
-                .filter(|previous| !current_resource_keys.contains(&previous.key))
-                .map(|resource| resource.key.clone())
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+            previous_resources.for_each_previous(|previous| {
+                if !current_resource_keys.contains(&previous.key) {
+                    removed_resources.push(previous.key.clone());
+                }
+            });
+        }
         if !pending_resource_deletions_within_limit(
             &state.pending_resource_deletions,
             &removed_resources,
@@ -5535,29 +5921,29 @@ impl CenteralService {
             );
             return;
         }
-        let removed_people = if let Some(previous_people) = account_rollback.people.as_deref() {
+
+        let mut removed_people = Vec::new();
+        if let Some(previous_people) = account_rollback.people.as_ref() {
             let current_people = state
                 .people
                 .iter()
                 .map(|person| person.public_key.as_str())
                 .collect::<HashSet<_>>();
-            previous_people
-                .iter()
-                .filter(|previous| !current_people.contains(previous.public_key.as_str()))
-                .map(|person| person.public_key.clone())
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+            previous_people.for_each_previous(|previous| {
+                if !current_people.contains(previous.public_key.as_str()) {
+                    removed_people.push(previous.public_key.clone());
+                }
+            });
+        }
 
         let mut tunnel_revalidations = Vec::new();
-        if let Some(previous_tunnels) = account_rollback.tunnels.as_deref() {
+        if let Some(previous_tunnels) = account_rollback.tunnels.as_ref() {
             let current_tunnels = state
                 .tunnels
                 .iter()
                 .map(|tunnel| ((tunnel.owner_app.as_str(), tunnel.id.as_str()), tunnel))
                 .collect::<HashMap<_, _>>();
-            for previous_tunnel in previous_tunnels {
+            previous_tunnels.for_each_previous(|previous_tunnel| {
                 let current = current_tunnels
                     .get(&(previous_tunnel.owner_app.as_str(), previous_tunnel.id.as_str()))
                     .copied();
@@ -5575,7 +5961,7 @@ impl CenteralService {
                         force_close,
                     ));
                 }
-            }
+            });
         }
 
         // Roll back only session/route records and event deltas actually touched
@@ -5681,7 +6067,7 @@ impl CenteralService {
             if change_mask.tunnels {
                 state.account_state_fingerprints.tunnels = state_fingerprint(&state.tunnels);
             }
-            refresh_account_entity_fingerprints_scoped(&mut state, change_mask);
+            refresh_account_entity_fingerprints_touched(&mut state, &touched_entities);
         }
 
         let previous_sequence = state.next_mutation_sequence;
@@ -12806,6 +13192,242 @@ where
     })
 }
 
+fn account_sync_revision_wins(
+    revision: &str,
+    id: &str,
+    local_revisions: &BTreeMap<String, String>,
+    local_tombstones: &BTreeMap<String, String>,
+) -> bool {
+    !revision.is_empty()
+        && revision_is_newer(
+            revision,
+            local_revisions.get(id).map(String::as_str).unwrap_or(""),
+        )
+        && revision_is_newer(
+            revision,
+            local_tombstones.get(id).map(String::as_str).unwrap_or(""),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn account_sync_touched_vec_entities<T, F>(
+    changed: bool,
+    local: &[T],
+    incoming: &[T],
+    incoming_revisions: &BTreeMap<String, String>,
+    incoming_tombstones: &BTreeMap<String, String>,
+    local_revisions: &BTreeMap<String, String>,
+    local_tombstones: &BTreeMap<String, String>,
+    section_revision: &str,
+    key: F,
+) -> BTreeSet<String>
+where
+    F: Fn(&T) -> String,
+{
+    if !changed {
+        return BTreeSet::new();
+    }
+    let explicit_metadata = !incoming_revisions.is_empty() || !incoming_tombstones.is_empty();
+    if !explicit_metadata {
+        // Legacy frames are whole-section snapshots. Keep conservative rollback
+        // coverage because they may imply deletion of any local entity.
+        return local
+            .iter()
+            .map(&key)
+            .chain(incoming.iter().map(&key))
+            .collect();
+    }
+
+    let mut ids = BTreeSet::new();
+    for item in incoming {
+        let id = key(item);
+        let revision = incoming_revisions
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or(section_revision);
+        if account_sync_revision_wins(revision, &id, local_revisions, local_tombstones) {
+            ids.insert(id);
+        }
+    }
+    for (id, revision) in incoming_tombstones {
+        if account_sync_revision_wins(revision, id, local_revisions, local_tombstones) {
+            ids.insert(id.clone());
+        }
+    }
+    ids
+}
+
+#[allow(clippy::too_many_arguments)]
+fn account_sync_touched_map_entities<V>(
+    changed: bool,
+    local: &BTreeMap<String, V>,
+    incoming: &BTreeMap<String, V>,
+    incoming_revisions: &BTreeMap<String, String>,
+    incoming_tombstones: &BTreeMap<String, String>,
+    local_revisions: &BTreeMap<String, String>,
+    local_tombstones: &BTreeMap<String, String>,
+    section_revision: &str,
+) -> BTreeSet<String> {
+    if !changed {
+        return BTreeSet::new();
+    }
+    let explicit_metadata = !incoming_revisions.is_empty() || !incoming_tombstones.is_empty();
+    if !explicit_metadata {
+        return local
+            .keys()
+            .cloned()
+            .chain(incoming.keys().cloned())
+            .collect();
+    }
+
+    let mut ids = BTreeSet::new();
+    for id in incoming.keys() {
+        let revision = incoming_revisions
+            .get(id)
+            .map(String::as_str)
+            .unwrap_or(section_revision);
+        if account_sync_revision_wins(revision, id, local_revisions, local_tombstones) {
+            ids.insert(id.clone());
+        }
+    }
+    for (id, revision) in incoming_tombstones {
+        if account_sync_revision_wins(revision, id, local_revisions, local_tombstones) {
+            ids.insert(id.clone());
+        }
+    }
+    ids
+}
+
+#[allow(clippy::too_many_arguments)]
+fn account_state_sync_touched_entities(
+    state: &ServiceState,
+    mask: AccountStateSyncChangeMask,
+    effective: &AccountStateRevisions,
+    entities: &AccountEntityRevisions,
+    apps: &[AppRecord],
+    resources: &[ResourceRecord],
+    resource_owners: &BTreeMap<String, String>,
+    people: &[AccountRecord],
+    connection_requests: &[ConnectionRequestRecord],
+    pending_connection_decisions: &BTreeMap<String, bool>,
+    pending_disconnects: &BTreeMap<String, String>,
+    tunnels: &[TunnelRecord],
+) -> AccountSyncTouchedEntities {
+    let apps = account_sync_touched_vec_entities(
+        mask.apps,
+        &state.apps,
+        apps,
+        &entities.apps,
+        &entities.app_tombstones,
+        &state.account_entity_revisions.apps,
+        &state.account_entity_revisions.app_tombstones,
+        &effective.apps,
+        |item| item.id.clone(),
+    );
+    let resources = account_sync_touched_vec_entities(
+        mask.resources,
+        &state.resources,
+        resources,
+        &entities.resources,
+        &entities.resource_tombstones,
+        &state.account_entity_revisions.resources,
+        &state.account_entity_revisions.resource_tombstones,
+        &effective.resources,
+        |item| resource_entity_id(&item.key),
+    );
+    let resource_owners = if mask.resource_owners {
+        let local_live_ids = state
+            .resources
+            .iter()
+            .map(|resource| resource_entity_id(&resource.key))
+            .collect::<BTreeSet<_>>();
+        state
+            .resource_owners
+            .keys()
+            .filter(|entity_id| {
+                !local_live_ids.contains(*entity_id) || resources.contains(*entity_id)
+            })
+            .cloned()
+            .chain(
+                resource_owners
+                    .keys()
+                    .filter(|entity_id| !state.resource_owners.contains_key(*entity_id))
+                    .cloned(),
+            )
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let people = account_sync_touched_vec_entities(
+        mask.people,
+        &state.people,
+        people,
+        &entities.people,
+        &entities.people_tombstones,
+        &state.account_entity_revisions.people,
+        &state.account_entity_revisions.people_tombstones,
+        &effective.people,
+        |item| item.public_key.clone(),
+    );
+    let connection_requests = account_sync_touched_vec_entities(
+        mask.connection_requests,
+        &state.connection_requests,
+        connection_requests,
+        &entities.connection_requests,
+        &entities.connection_request_tombstones,
+        &state.account_entity_revisions.connection_requests,
+        &state
+            .account_entity_revisions
+            .connection_request_tombstones,
+        &effective.connection_requests,
+        connection_request_entity_id,
+    );
+    let pending_connection_decisions = account_sync_touched_map_entities(
+        mask.pending_connection_decisions,
+        &state.pending_connection_decisions,
+        pending_connection_decisions,
+        &entities.pending_connection_decisions,
+        &entities.pending_connection_decision_tombstones,
+        &state.account_entity_revisions.pending_connection_decisions,
+        &state
+            .account_entity_revisions
+            .pending_connection_decision_tombstones,
+        &effective.pending_connection_decisions,
+    );
+    let pending_disconnects = account_sync_touched_map_entities(
+        mask.pending_disconnects,
+        &state.pending_disconnects,
+        pending_disconnects,
+        &entities.pending_disconnects,
+        &entities.pending_disconnect_tombstones,
+        &state.account_entity_revisions.pending_disconnects,
+        &state.account_entity_revisions.pending_disconnect_tombstones,
+        &effective.pending_disconnects,
+    );
+    let tunnels = account_sync_touched_vec_entities(
+        mask.tunnels,
+        &state.tunnels,
+        tunnels,
+        &entities.tunnels,
+        &entities.tunnel_tombstones,
+        &state.account_entity_revisions.tunnels,
+        &state.account_entity_revisions.tunnel_tombstones,
+        &effective.tunnels,
+        tunnel_entity_id,
+    );
+
+    AccountSyncTouchedEntities {
+        apps,
+        resources,
+        resource_owners,
+        people,
+        connection_requests,
+        pending_connection_decisions,
+        pending_disconnects,
+        tunnels,
+    }
+}
+
 fn account_state_sync_change_mask(
     state: &ServiceState,
     effective: &AccountStateRevisions,
@@ -13271,6 +13893,118 @@ fn refresh_entity_revision_set(
         fingerprints.insert(id, fingerprint);
     }
     Ok(changed)
+}
+
+fn refresh_account_entity_fingerprints_touched(
+    state: &mut ServiceState,
+    touched: &AccountSyncTouchedEntities,
+) {
+    let apps = state
+        .apps
+        .iter()
+        .filter(|item| touched.apps.contains(item.id.as_str()))
+        .map(|item| (item.id.clone(), state_fingerprint(item)))
+        .collect::<Vec<_>>();
+    for id in &touched.apps {
+        state.account_entity_fingerprints.apps.remove(id);
+    }
+    state.account_entity_fingerprints.apps.extend(apps);
+
+    let resources = state
+        .resources
+        .iter()
+        .filter_map(|item| {
+            let id = resource_entity_id(&item.key);
+            touched
+                .resources
+                .contains(&id)
+                .then(|| (id, state_fingerprint(item)))
+        })
+        .collect::<Vec<_>>();
+    for id in &touched.resources {
+        state.account_entity_fingerprints.resources.remove(id);
+    }
+    state.account_entity_fingerprints.resources.extend(resources);
+
+    let people = state
+        .people
+        .iter()
+        .filter(|item| touched.people.contains(item.public_key.as_str()))
+        .map(|item| (item.public_key.clone(), state_fingerprint(item)))
+        .collect::<Vec<_>>();
+    for id in &touched.people {
+        state.account_entity_fingerprints.people.remove(id);
+    }
+    state.account_entity_fingerprints.people.extend(people);
+
+    let connection_requests = state
+        .connection_requests
+        .iter()
+        .filter_map(|item| {
+            let id = connection_request_entity_id(item);
+            touched
+                .connection_requests
+                .contains(&id)
+                .then(|| (id, state_fingerprint(item)))
+        })
+        .collect::<Vec<_>>();
+    for id in &touched.connection_requests {
+        state
+            .account_entity_fingerprints
+            .connection_requests
+            .remove(id);
+    }
+    state
+        .account_entity_fingerprints
+        .connection_requests
+        .extend(connection_requests);
+
+    for id in &touched.pending_connection_decisions {
+        match state.pending_connection_decisions.get(id) {
+            Some(value) => {
+                state
+                    .account_entity_fingerprints
+                    .pending_connection_decisions
+                    .insert(id.clone(), state_fingerprint(value));
+            }
+            None => {
+                state
+                    .account_entity_fingerprints
+                    .pending_connection_decisions
+                    .remove(id);
+            }
+        }
+    }
+
+    for id in &touched.pending_disconnects {
+        match state.pending_disconnects.get(id) {
+            Some(value) => {
+                state
+                    .account_entity_fingerprints
+                    .pending_disconnects
+                    .insert(id.clone(), state_fingerprint(value));
+            }
+            None => {
+                state.account_entity_fingerprints.pending_disconnects.remove(id);
+            }
+        }
+    }
+
+    let tunnels = state
+        .tunnels
+        .iter()
+        .filter_map(|item| {
+            let id = tunnel_entity_id(item);
+            touched
+                .tunnels
+                .contains(&id)
+                .then(|| (id, state_fingerprint(item)))
+        })
+        .collect::<Vec<_>>();
+    for id in &touched.tunnels {
+        state.account_entity_fingerprints.tunnels.remove(id);
+    }
+    state.account_entity_fingerprints.tunnels.extend(tunnels);
 }
 
 #[cfg(test)]
@@ -20183,6 +20917,276 @@ mod tests {
                 .map(String::as_str),
             Some("resource-fingerprint-after")
         );
+    }
+
+    #[test]
+    fn account_state_sync_touched_entities_only_tracks_winning_modern_records() {
+        let stable_revision = test_account_revision(10, 1);
+        let newer_revision = test_account_revision(11, 2);
+        let stable = AppRecord {
+            id: "stable.app".into(),
+            display_name: "Stable".into(),
+            protocols: Vec::new(),
+        };
+        let changed = AppRecord {
+            id: "changed.app".into(),
+            display_name: "Changed".into(),
+            protocols: Vec::new(),
+        };
+        let deleted = AppRecord {
+            id: "deleted.app".into(),
+            display_name: "Deleted".into(),
+            protocols: Vec::new(),
+        };
+        let mut state = ServiceState {
+            apps: vec![stable.clone(), changed.clone(), deleted.clone()],
+            ..ServiceState::default()
+        };
+        for app in [&stable, &changed, &deleted] {
+            state
+                .account_entity_revisions
+                .apps
+                .insert(app.id.clone(), stable_revision.clone());
+        }
+        let mut entities = AccountEntityRevisions::default();
+        entities
+            .apps
+            .insert(stable.id.clone(), stable_revision.clone());
+        entities
+            .apps
+            .insert(changed.id.clone(), newer_revision.clone());
+        entities
+            .app_tombstones
+            .insert(deleted.id.clone(), newer_revision.clone());
+        let effective = AccountStateRevisions {
+            apps: newer_revision,
+            ..AccountStateRevisions::default()
+        };
+
+        let touched = account_state_sync_touched_entities(
+            &state,
+            AccountStateSyncChangeMask {
+                apps: true,
+                ..AccountStateSyncChangeMask::default()
+            },
+            &effective,
+            &entities,
+            &[stable, changed],
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+
+        assert_eq!(
+            touched.apps,
+            BTreeSet::from(["changed.app".to_string(), "deleted.app".to_string()])
+        );
+    }
+
+    #[test]
+    fn account_state_sync_owner_rollback_excludes_unchanged_existing_owners() {
+        let stable_revision = test_account_revision(10, 1);
+        let newer_revision = test_account_revision(11, 2);
+        let make_resource = |id: &str, key_byte: u8| ResourceRecord {
+            key: ResourceKey {
+                app_id: "files.app".into(),
+                resource_id: id.into(),
+            },
+            display_name: id.into(),
+            kind: ResourceKind::Hyperdrive,
+            public_key: hex::encode([key_byte; 32]),
+            metadata: BTreeMap::new(),
+        };
+        let stable = make_resource("stable", 1);
+        let deleted = make_resource("deleted", 2);
+        let inserted = make_resource("inserted", 3);
+        let stable_id = resource_entity_id(&stable.key);
+        let deleted_id = resource_entity_id(&deleted.key);
+        let inserted_id = resource_entity_id(&inserted.key);
+        let owner = hex::encode([9_u8; 32]);
+        let mut state = ServiceState {
+            resources: vec![stable.clone(), deleted.clone()],
+            resource_owners: BTreeMap::from([
+                (stable_id.clone(), owner.clone()),
+                (deleted_id.clone(), owner.clone()),
+            ]),
+            ..ServiceState::default()
+        };
+        state
+            .account_entity_revisions
+            .resources
+            .insert(stable_id.clone(), stable_revision.clone());
+        state
+            .account_entity_revisions
+            .resources
+            .insert(deleted_id.clone(), stable_revision.clone());
+        let mut entities = AccountEntityRevisions::default();
+        entities
+            .resources
+            .insert(stable_id.clone(), stable_revision.clone());
+        entities
+            .resources
+            .insert(inserted_id.clone(), newer_revision.clone());
+        entities
+            .resource_tombstones
+            .insert(deleted_id.clone(), newer_revision.clone());
+        let effective = AccountStateRevisions {
+            resources: newer_revision,
+            ..AccountStateRevisions::default()
+        };
+        let incoming_owners = BTreeMap::from([
+            (stable_id.clone(), owner.clone()),
+            (inserted_id.clone(), owner),
+        ]);
+
+        let touched = account_state_sync_touched_entities(
+            &state,
+            AccountStateSyncChangeMask {
+                resources: true,
+                resource_owners: true,
+                ..AccountStateSyncChangeMask::default()
+            },
+            &effective,
+            &entities,
+            &[].as_slice(),
+            &[stable, inserted],
+            &incoming_owners,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+        );
+
+        assert_eq!(
+            touched.resources,
+            BTreeSet::from([deleted_id.clone(), inserted_id.clone()])
+        );
+        assert_eq!(
+            touched.resource_owners,
+            BTreeSet::from([deleted_id, inserted_id])
+        );
+        assert!(!touched.resource_owners.contains(&stable_id));
+    }
+
+    #[test]
+    fn account_state_sync_delta_rollback_restores_exact_vector_order() {
+        let app = |id: &str, display_name: &str| AppRecord {
+            id: id.into(),
+            display_name: display_name.into(),
+            protocols: Vec::new(),
+        };
+        let before = vec![app("b", "B"), app("a", "A"), app("c", "C")];
+        let mut local = before.clone();
+        let touched = BTreeSet::from(["a".to_string(), "d".to_string()]);
+        let rollback = AccountVecSectionRollback::snapshot(
+            &local,
+            &touched,
+            true,
+            |item| item.id.clone(),
+        );
+
+        local = vec![app("a", "A2"), app("b", "B"), app("c", "C"), app("d", "D")];
+        rollback.restore(&mut local, |item| item.id.clone());
+
+        assert_eq!(local, before);
+    }
+
+    #[tokio::test]
+    async fn account_state_sync_persist_failure_restores_delta_and_side_effects() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = peeroxide::KeyPair::from_seed([57; 32]).public_key;
+        let remove_app = AppRecord {
+            id: "remove.app".into(),
+            display_name: "Remove".into(),
+            protocols: vec!["sync.test".into()],
+        };
+        let keep_app = AppRecord {
+            id: "keep.app".into(),
+            display_name: "Keep".into(),
+            protocols: vec!["sync.test".into()],
+        };
+        let (keep_revision, incoming_revision, connection_policy) = {
+            let mut state = service.state.lock().await;
+            state.devices.push(DeviceRecord {
+                id: hex::encode(peer),
+                name: "Phone".into(),
+                platform: "android".into(),
+                added_at: 1,
+                last_seen_at: 1,
+                current: false,
+                revoked: false,
+            });
+            state.apps = vec![remove_app.clone(), keep_app.clone()];
+            let local_public_key = state.local_public_key.clone();
+            state.sessions.push(SessionRecord {
+                id: "remove-session".into(),
+                owner_app: remove_app.id.clone(),
+                target: Target::Account {
+                    public_key: local_public_key,
+                },
+                protocol: "sync.test".into(),
+                transport: SessionTransport::ReliableStream,
+                status: SessionStatus::Open,
+                metadata: BTreeMap::new(),
+                created_at: 1,
+            });
+            prepare_account_state_revision_in_place(&mut state).unwrap();
+            let keep_revision = state
+                .account_entity_revisions
+                .apps
+                .get(&keep_app.id)
+                .unwrap()
+                .clone();
+            let incoming_revision = test_account_revision(
+                state.next_mutation_sequence.saturating_add(100),
+                57,
+            );
+            let connection_policy = state.connection_policy;
+            service.persist(&state).unwrap();
+            (keep_revision, incoming_revision, connection_policy)
+        };
+        let (before, before_event_bytes) = {
+            let state = service.state.lock().await;
+            (serde_json::to_value(&*state).unwrap(), state.event_bytes.clone())
+        };
+        let backup_path = block_service_persistence(temp.path());
+        let mut entities = AccountEntityRevisions::default();
+        entities.apps.insert(keep_app.id.clone(), keep_revision);
+        entities
+            .app_tombstones
+            .insert(remove_app.id.clone(), incoming_revision.clone());
+
+        service
+            .apply_account_state_sync(
+                peer,
+                "",
+                AccountStateRevisions {
+                    apps: incoming_revision,
+                    ..AccountStateRevisions::default()
+                },
+                entities,
+                connection_policy,
+                vec![keep_app],
+                Vec::new(),
+                BTreeMap::new(),
+                Vec::new(),
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new(),
+            )
+            .await;
+
+        restore_service_persistence(temp.path(), backup_path);
+        let state = service.state.lock().await;
+        assert_eq!(serde_json::to_value(&*state).unwrap(), before);
+        assert_eq!(state.event_bytes, before_event_bytes);
     }
 
     #[test]

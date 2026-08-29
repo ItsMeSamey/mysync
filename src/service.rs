@@ -1725,7 +1725,7 @@ struct UnregisterAppRollback {
     resources: Vec<RemovedAppResourceRollback>,
     groups: Vec<GroupResourceRemovalRollback>,
     tunnels: Vec<RemovedTunnelRollback>,
-    events: Option<VecDeque<EventRecord>>,
+    events: Option<VecDeque<StoredEventRecord>>,
     event_bytes: Option<usize>,
     event_total_bytes: usize,
     side_effects: AccountStateSideEffectsRollback,
@@ -2130,6 +2130,55 @@ impl<'de> Deserialize<'de> for LegacyMutationClocks {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct StoredEventRecord {
+    sequence: u64,
+    created_at: u64,
+    event: Arc<Event>,
+}
+
+impl From<EventRecord> for StoredEventRecord {
+    fn from(record: EventRecord) -> Self {
+        Self {
+            sequence: record.sequence,
+            created_at: record.created_at,
+            event: Arc::new(record.event),
+        }
+    }
+}
+
+impl StoredEventRecord {
+    fn to_event_record(&self) -> EventRecord {
+        EventRecord {
+            sequence: self.sequence,
+            created_at: self.created_at,
+            event: self.event.as_ref().clone(),
+        }
+    }
+}
+
+impl Serialize for StoredEventRecord {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut record = serializer.serialize_struct("EventRecord", 3)?;
+        record.serialize_field("sequence", &self.sequence)?;
+        record.serialize_field("created_at", &self.created_at)?;
+        record.serialize_field("event", self.event.as_ref())?;
+        record.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredEventRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        EventRecord::deserialize(deserializer).map(Into::into)
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ServiceState {
     #[serde(default)]
@@ -2183,7 +2232,7 @@ struct ServiceState {
     #[serde(default)]
     tunnels: Vec<TunnelRecord>,
     #[serde(default, serialize_with = "serialize_events_without_session_payloads")]
-    events: HashMap<String, VecDeque<EventRecord>>,
+    events: HashMap<String, VecDeque<StoredEventRecord>>,
     #[serde(skip)]
     event_bytes: HashMap<String, usize>,
     #[serde(skip)]
@@ -13162,7 +13211,7 @@ fn restore_new_session(state: &mut ServiceState, rollback: NewSessionRollback) {
 struct BroadcastQueueRollback {
     app_id: String,
     existed: bool,
-    evicted: Vec<EventRecord>,
+    evicted: Vec<StoredEventRecord>,
     previous_bytes: Option<usize>,
 }
 
@@ -13172,7 +13221,7 @@ struct AppEventPushRollback {
     previous_total_bytes: usize,
     existed: bool,
     added: bool,
-    evicted: Vec<EventRecord>,
+    evicted: Vec<StoredEventRecord>,
     previous_bytes: Option<usize>,
 }
 
@@ -13185,7 +13234,7 @@ fn push_event_with_rollback(
     let previous_total_bytes = state.event_total_bytes;
     let existed = state.events.contains_key(app_id);
     let previous_bytes = state.event_bytes.get(app_id).copied();
-    let Some(record) = next_event_record(state, event) else {
+    let Some(record) = next_event_record(state, Arc::new(event)) else {
         return AppEventPushRollback {
             app_id: app_id.to_string(),
             next_event_sequence,
@@ -13251,11 +13300,12 @@ fn broadcast_event_with_rollback(
     let rollback_sequence = state.next_event_sequence;
     let previous_total_bytes = state.event_total_bytes;
     let mut queues = Vec::with_capacity(state.apps.len());
+    let event = Arc::new(event);
     for index in 0..state.apps.len() {
         let app_id = state.apps[index].id.clone();
         let existed = state.events.contains_key(&app_id);
         let previous_bytes = state.event_bytes.get(&app_id).copied();
-        let Some(record) = next_event_record(state, event.clone()) else {
+        let Some(record) = next_event_record(state, Arc::clone(&event)) else {
             continue;
         };
         let mut evicted = Vec::new();
@@ -13304,7 +13354,7 @@ fn is_transient_session_event(event: &Event) -> bool {
     matches!(event, Event::SessionData { .. } | Event::SessionDatagram { .. })
 }
 
-struct DurableEventQueue<'a>(&'a VecDeque<EventRecord>);
+struct DurableEventQueue<'a>(&'a VecDeque<StoredEventRecord>);
 
 impl Serialize for DurableEventQueue<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -13329,7 +13379,7 @@ impl Serialize for DurableEventQueue<'_> {
 }
 
 fn serialize_events_without_session_payloads<S>(
-    events: &HashMap<String, VecDeque<EventRecord>>,
+    events: &HashMap<String, VecDeque<StoredEventRecord>>,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
 where
@@ -13360,7 +13410,7 @@ where
     map.end()
 }
 
-fn event_record_bytes(record: &EventRecord) -> usize {
+fn event_record_bytes(record: &StoredEventRecord) -> usize {
     serialized_size_with_limit(record, MAX_EVENT_BYTES_PER_APP.saturating_add(1))
         .unwrap_or(MAX_EVENT_BYTES_PER_APP.saturating_add(1))
 }
@@ -13422,13 +13472,13 @@ fn rebuild_event_bytes(state: &mut ServiceState) {
     state.event_total_bytes = event_total_bytes;
 }
 
-fn next_event_record(state: &mut ServiceState, event: Event) -> Option<EventRecord> {
+fn next_event_record(state: &mut ServiceState, event: Arc<Event>) -> Option<StoredEventRecord> {
     let Some(next_sequence) = state.next_event_sequence.checked_add(1) else {
         tracing::error!("event sequence exhausted; refusing to emit duplicate event id");
         return None;
     };
     state.next_event_sequence = next_sequence;
-    Some(EventRecord {
+    Some(StoredEventRecord {
         sequence: next_sequence,
         created_at: unix_millis(),
         event,
@@ -13438,8 +13488,8 @@ fn next_event_record(state: &mut ServiceState, event: Event) -> Option<EventReco
 fn enqueue_event_record_inner(
     state: &mut ServiceState,
     app_id: &str,
-    record: EventRecord,
-    mut evicted: Option<&mut Vec<EventRecord>>,
+    record: StoredEventRecord,
+    mut evicted: Option<&mut Vec<StoredEventRecord>>,
 ) -> bool {
     let record_bytes = event_record_bytes(&record);
     // A single event that cannot ever fit must not evict the existing queue.
@@ -13504,21 +13554,25 @@ fn enqueue_event_record_inner(
     true
 }
 
-fn enqueue_event_record(state: &mut ServiceState, app_id: &str, record: EventRecord) -> bool {
+fn enqueue_event_record(state: &mut ServiceState, app_id: &str, record: StoredEventRecord) -> bool {
     enqueue_event_record_inner(state, app_id, record, None)
 }
 
 fn push_event(state: &mut ServiceState, app_id: &str, event: Event) {
-    let Some(record) = next_event_record(state, event) else {
+    let Some(record) = next_event_record(state, Arc::new(event)) else {
         return;
     };
     let _ = enqueue_event_record(state, app_id, record);
 }
 
 fn broadcast_event(state: &mut ServiceState, event: Event) {
+    let event = Arc::new(event);
     for index in 0..state.apps.len() {
         let app_id = state.apps[index].id.clone();
-        push_event(state, &app_id, event.clone());
+        let Some(record) = next_event_record(state, Arc::clone(&event)) else {
+            return;
+        };
+        let _ = enqueue_event_record(state, &app_id, record);
     }
 }
 
@@ -13546,7 +13600,7 @@ fn events_after(
             break;
         }
         encoded_bytes = encoded_bytes.saturating_add(event_bytes);
-        events.push(event.clone());
+        events.push(event.to_event_record());
         if encoded_bytes >= MAX_EVENT_RESPONSE_BYTES {
             break;
         }
@@ -18227,7 +18281,7 @@ mod tests {
                 sequence,
                 created_at: sequence,
                 event: Event::NotificationDelivered { tag: None },
-            });
+            }.into());
         }
         events.push_back(EventRecord {
             sequence: 99_999,
@@ -18238,14 +18292,14 @@ mod tests {
                 protocol: "events.test".into(),
                 payload: vec![0; MAX_EVENT_BYTES_PER_APP + 1],
             },
-        });
+        }.into());
         state.events.insert(
             "removed.app".into(),
             VecDeque::from([EventRecord {
                 sequence: 1,
                 created_at: 1,
                 event: Event::NotificationDelivered { tag: None },
-            }]),
+            }.into()]),
         );
 
         assert!(sanitize_persisted_events(&mut state));
@@ -18260,6 +18314,55 @@ mod tests {
         assert!(payload_bytes <= MAX_EVENT_BYTES_PER_APP);
         assert_eq!(state.event_bytes.get("events.app").copied().unwrap_or(0), payload_bytes);
         assert_eq!(state.event_total_bytes, payload_bytes);
+    }
+
+    #[test]
+    fn stored_event_record_preserves_sdk_wire_shape() {
+        let sdk = EventRecord {
+            sequence: 7,
+            created_at: 11,
+            event: Event::NotificationDelivered {
+                tag: Some("wire".into()),
+            },
+        };
+        let stored = StoredEventRecord::from(sdk.clone());
+        let encoded = serde_json::to_vec(&stored).unwrap();
+        assert_eq!(encoded, serde_json::to_vec(&sdk).unwrap());
+        let decoded: StoredEventRecord = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.to_event_record(), sdk);
+    }
+
+    #[test]
+    fn broadcast_event_queues_share_immutable_payload() {
+        let mut state = ServiceState::default();
+        for id in ["one", "two", "three"] {
+            state.apps.push(AppRecord {
+                id: id.into(),
+                display_name: id.into(),
+                protocols: Vec::new(),
+            });
+        }
+        broadcast_event(
+            &mut state,
+            Event::GroupChanged(GroupRecord {
+                id: "group".into(),
+                name: "Shared".into(),
+                members: vec![GroupMember {
+                    public_key: "11".repeat(32),
+                    role: GroupRole::Member,
+                }],
+                resources: Vec::new(),
+                created_at: 1,
+            }),
+        );
+
+        let one = &state.events["one"][0];
+        let two = &state.events["two"][0];
+        let three = &state.events["three"][0];
+        assert!(Arc::ptr_eq(&one.event, &two.event));
+        assert!(Arc::ptr_eq(&one.event, &three.event));
+        assert_eq!(one.sequence + 1, two.sequence);
+        assert_eq!(two.sequence + 1, three.sequence);
     }
 
     #[test]
@@ -23020,7 +23123,7 @@ mod tests {
                     .unwrap_or_default();
                 if events.iter().any(|event| {
                     matches!(
-                        &event.event,
+                        event.event.as_ref(),
                         Event::SessionData { session_id, payload }
                             if session_id == &session.id && payload == b"ping"
                     )

@@ -664,38 +664,6 @@ struct AccountStateFingerprints {
     tunnels: String,
 }
 
-#[derive(Clone)]
-struct AccountRevisionMetadata {
-    account_state_revision: String,
-    next_mutation_sequence: u64,
-    state_revisions: AccountStateRevisions,
-    entity_revisions: AccountEntityRevisions,
-    state_fingerprints: AccountStateFingerprints,
-    entity_fingerprints: AccountEntityFingerprints,
-}
-
-impl AccountRevisionMetadata {
-    fn snapshot(state: &ServiceState) -> Self {
-        Self {
-            account_state_revision: state.account_state_revision.clone(),
-            next_mutation_sequence: state.next_mutation_sequence,
-            state_revisions: state.account_state_revisions.clone(),
-            entity_revisions: state.account_entity_revisions.clone(),
-            state_fingerprints: state.account_state_fingerprints.clone(),
-            entity_fingerprints: state.account_entity_fingerprints.clone(),
-        }
-    }
-
-    fn restore_from(&self, state: &mut ServiceState) {
-        state.account_state_revision = self.account_state_revision.clone();
-        state.next_mutation_sequence = self.next_mutation_sequence;
-        state.account_state_revisions = self.state_revisions.clone();
-        state.account_entity_revisions = self.entity_revisions.clone();
-        state.account_state_fingerprints = self.state_fingerprints.clone();
-        state.account_entity_fingerprints = self.entity_fingerprints.clone();
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 struct AccountStateSyncChangeMask {
     connection_policy: bool,
@@ -936,41 +904,6 @@ impl AccountRevisionRollback {
         restore_section!(tunnels, tunnel_tombstones, tunnels, self.tunnel_revisions, self.tunnel_tombstones, self.tunnel_fingerprints);
     }
 
-    fn changed(&self, state: &ServiceState) -> bool {
-        if state.account_state_revisions != self.state_revisions
-            || state.account_state_fingerprints != self.state_fingerprints
-        {
-            return true;
-        }
-
-        macro_rules! section_changed {
-            ($previous:expr, $current:expr) => {
-                $previous.as_ref().is_some_and(|value| value != $current)
-            };
-        }
-
-        section_changed!(self.app_revisions, &state.account_entity_revisions.apps)
-            || section_changed!(self.app_tombstones, &state.account_entity_revisions.app_tombstones)
-            || section_changed!(self.app_fingerprints, &state.account_entity_fingerprints.apps)
-            || section_changed!(self.resource_revisions, &state.account_entity_revisions.resources)
-            || section_changed!(self.resource_tombstones, &state.account_entity_revisions.resource_tombstones)
-            || section_changed!(self.resource_fingerprints, &state.account_entity_fingerprints.resources)
-            || section_changed!(self.people_revisions, &state.account_entity_revisions.people)
-            || section_changed!(self.people_tombstones, &state.account_entity_revisions.people_tombstones)
-            || section_changed!(self.people_fingerprints, &state.account_entity_fingerprints.people)
-            || section_changed!(self.connection_request_revisions, &state.account_entity_revisions.connection_requests)
-            || section_changed!(self.connection_request_tombstones, &state.account_entity_revisions.connection_request_tombstones)
-            || section_changed!(self.connection_request_fingerprints, &state.account_entity_fingerprints.connection_requests)
-            || section_changed!(self.pending_connection_decision_revisions, &state.account_entity_revisions.pending_connection_decisions)
-            || section_changed!(self.pending_connection_decision_tombstones, &state.account_entity_revisions.pending_connection_decision_tombstones)
-            || section_changed!(self.pending_connection_decision_fingerprints, &state.account_entity_fingerprints.pending_connection_decisions)
-            || section_changed!(self.pending_disconnect_revisions, &state.account_entity_revisions.pending_disconnects)
-            || section_changed!(self.pending_disconnect_tombstones, &state.account_entity_revisions.pending_disconnect_tombstones)
-            || section_changed!(self.pending_disconnect_fingerprints, &state.account_entity_fingerprints.pending_disconnects)
-            || section_changed!(self.tunnel_revisions, &state.account_entity_revisions.tunnels)
-            || section_changed!(self.tunnel_tombstones, &state.account_entity_revisions.tunnel_tombstones)
-            || section_changed!(self.tunnel_fingerprints, &state.account_entity_fingerprints.tunnels)
-    }
 }
 
 struct AccountStateSyncRollback {
@@ -1902,7 +1835,7 @@ impl CenteralService {
         // Repair any crash window from older builds where account data reached disk before
         // its replication revision metadata. Persist only if this or another startup repair
         // actually changed state; clean restarts should not rewrite the registry.
-        dirty |= prepare_account_state_revision(&mut state)?;
+        dirty |= prepare_account_state_revision_in_place(&mut state)?;
         if dirty {
             persist_state(&base_path, &state, state_key.as_ref())?;
         }
@@ -6309,11 +6242,8 @@ impl CenteralService {
                         .entry(entity_id.clone())
                         .or_insert_with(|| owner.clone());
                 }
-                let revision_rollback =
-                    AccountRevisionRollback::snapshot(&projected, revision_mask);
-                if prepare_account_state_revision_scoped(
+                if prepare_account_state_revision_scoped_in_place(
                     &mut projected,
-                    &revision_rollback,
                     revision_mask,
                 )
                 .is_err()
@@ -13242,7 +13172,7 @@ fn refresh_entity_revision_set(
     revisions: &mut BTreeMap<String, String>,
     tombstones: &mut BTreeMap<String, String>,
     section_revision: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let removed: Vec<String> = fingerprints
         .keys()
         .filter(|id| !current.contains_key(*id))
@@ -13263,11 +13193,14 @@ fn refresh_entity_revision_set(
     if projected_tombstones > MAX_REPLICATION_TOMBSTONES {
         return Err("account entity tombstone limit reached".into());
     }
+
+    let mut changed = false;
     for id in removed {
         let revision = next_state_revision(state)?;
         fingerprints.remove(&id);
         revisions.remove(&id);
         tombstones.insert(id, revision);
+        changed = true;
     }
 
     for (id, fingerprint) in current {
@@ -13280,17 +13213,19 @@ fn refresh_entity_revision_set(
                         section_revision.to_string()
                     };
                     revisions.insert(id.clone(), revision);
+                    changed = true;
                 }
             }
             _ => {
                 let revision = next_state_revision(state)?;
                 revisions.insert(id.clone(), revision);
                 tombstones.remove(&id);
+                changed = true;
             }
         }
         fingerprints.insert(id, fingerprint);
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn refresh_account_entity_fingerprints(state: &mut ServiceState) {
@@ -13327,7 +13262,7 @@ fn refresh_account_entity_fingerprints(state: &mut ServiceState) {
         .collect();
 }
 
-fn refresh_account_entity_revisions(state: &mut ServiceState) -> Result<(), String> {
+fn refresh_account_entity_revisions(state: &mut ServiceState) -> Result<bool, String> {
     let mut fingerprints = std::mem::take(&mut state.account_entity_fingerprints);
     let mut revisions = std::mem::take(&mut state.account_entity_revisions);
 
@@ -13356,58 +13291,92 @@ fn refresh_account_entity_revisions(state: &mut ServiceState) -> Result<(), Stri
         .iter()
         .map(|(id, value)| (id.clone(), state_fingerprint(value)))
         .collect();
-    let disconnects = state.pending_disconnects.iter().map(|(id, value)| (id.clone(), state_fingerprint(value))).collect();
+    let disconnects = state
+        .pending_disconnects
+        .iter()
+        .map(|(id, value)| (id.clone(), state_fingerprint(value)))
+        .collect();
     let tunnels = state
         .tunnels
         .iter()
         .map(|item| (tunnel_entity_id(item), state_fingerprint(item)))
         .collect();
 
+    let mut changed = false;
     let section = state.account_state_revisions.apps.clone();
-    refresh_entity_revision_set(
-        state, apps, &mut fingerprints.apps, &mut revisions.apps,
-        &mut revisions.app_tombstones, &section,
+    changed |= refresh_entity_revision_set(
+        state,
+        apps,
+        &mut fingerprints.apps,
+        &mut revisions.apps,
+        &mut revisions.app_tombstones,
+        &section,
     )?;
     let section = state.account_state_revisions.resources.clone();
-    refresh_entity_revision_set(
-        state, resources, &mut fingerprints.resources, &mut revisions.resources,
-        &mut revisions.resource_tombstones, &section,
+    changed |= refresh_entity_revision_set(
+        state,
+        resources,
+        &mut fingerprints.resources,
+        &mut revisions.resources,
+        &mut revisions.resource_tombstones,
+        &section,
     )?;
     let section = state.account_state_revisions.people.clone();
-    refresh_entity_revision_set(
-        state, people, &mut fingerprints.people, &mut revisions.people,
-        &mut revisions.people_tombstones, &section,
+    changed |= refresh_entity_revision_set(
+        state,
+        people,
+        &mut fingerprints.people,
+        &mut revisions.people,
+        &mut revisions.people_tombstones,
+        &section,
     )?;
     let section = state.account_state_revisions.connection_requests.clone();
-    refresh_entity_revision_set(
-        state, requests, &mut fingerprints.connection_requests,
+    changed |= refresh_entity_revision_set(
+        state,
+        requests,
+        &mut fingerprints.connection_requests,
         &mut revisions.connection_requests,
-        &mut revisions.connection_request_tombstones, &section,
+        &mut revisions.connection_request_tombstones,
+        &section,
     )?;
-    let section = state.account_state_revisions.pending_connection_decisions.clone();
-    refresh_entity_revision_set(
-        state, decisions, &mut fingerprints.pending_connection_decisions,
+    let section = state
+        .account_state_revisions
+        .pending_connection_decisions
+        .clone();
+    changed |= refresh_entity_revision_set(
+        state,
+        decisions,
+        &mut fingerprints.pending_connection_decisions,
         &mut revisions.pending_connection_decisions,
-        &mut revisions.pending_connection_decision_tombstones, &section,
+        &mut revisions.pending_connection_decision_tombstones,
+        &section,
     )?;
     let section = state.account_state_revisions.pending_disconnects.clone();
-    refresh_entity_revision_set(
-        state, disconnects, &mut fingerprints.pending_disconnects,
+    changed |= refresh_entity_revision_set(
+        state,
+        disconnects,
+        &mut fingerprints.pending_disconnects,
         &mut revisions.pending_disconnects,
-        &mut revisions.pending_disconnect_tombstones, &section,
+        &mut revisions.pending_disconnect_tombstones,
+        &section,
     )?;
     let section = state.account_state_revisions.tunnels.clone();
-    refresh_entity_revision_set(
-        state, tunnels, &mut fingerprints.tunnels, &mut revisions.tunnels,
-        &mut revisions.tunnel_tombstones, &section,
+    changed |= refresh_entity_revision_set(
+        state,
+        tunnels,
+        &mut fingerprints.tunnels,
+        &mut revisions.tunnels,
+        &mut revisions.tunnel_tombstones,
+        &section,
     )?;
 
     state.account_entity_fingerprints = fingerprints;
     state.account_entity_revisions = revisions;
-    Ok(())
+    Ok(changed)
 }
 
-fn refresh_account_state_revisions(state: &mut ServiceState) -> Result<(), String> {
+fn refresh_account_state_revisions(state: &mut ServiceState) -> Result<bool, String> {
+    let mut changed = false;
     macro_rules! refresh {
         ($field:ident) => {{
             let fingerprint = state_fingerprint(&state.$field);
@@ -13415,6 +13384,7 @@ fn refresh_account_state_revisions(state: &mut ServiceState) -> Result<(), Strin
                 let revision = next_state_revision(state)?;
                 state.account_state_revisions.$field = revision;
                 state.account_state_fingerprints.$field = fingerprint;
+                changed = true;
             }
         }};
     }
@@ -13425,19 +13395,21 @@ fn refresh_account_state_revisions(state: &mut ServiceState) -> Result<(), Strin
         let revision = next_state_revision(state)?;
         state.account_state_revisions.resources = revision;
         state.account_state_fingerprints.resources = resources_fingerprint;
+        changed = true;
     }
     refresh!(people);
     refresh!(connection_requests);
     refresh!(pending_connection_decisions);
     refresh!(pending_disconnects);
     refresh!(tunnels);
-    Ok(())
+    Ok(changed)
 }
 
 fn refresh_account_state_revisions_scoped(
     state: &mut ServiceState,
     mask: AccountStateSyncChangeMask,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut changed = false;
     macro_rules! refresh {
         ($enabled:expr, $field:ident) => {
             if $enabled {
@@ -13446,6 +13418,7 @@ fn refresh_account_state_revisions_scoped(
                     let revision = next_state_revision(state)?;
                     state.account_state_revisions.$field = revision;
                     state.account_state_fingerprints.$field = fingerprint;
+                    changed = true;
                 }
             }
         };
@@ -13459,6 +13432,7 @@ fn refresh_account_state_revisions_scoped(
             let revision = next_state_revision(state)?;
             state.account_state_revisions.resources = revision;
             state.account_state_fingerprints.resources = fingerprint;
+            changed = true;
         }
     }
     refresh!(mask.people, people);
@@ -13466,13 +13440,14 @@ fn refresh_account_state_revisions_scoped(
     refresh!(mask.pending_connection_decisions, pending_connection_decisions);
     refresh!(mask.pending_disconnects, pending_disconnects);
     refresh!(mask.tunnels, tunnels);
-    Ok(())
+    Ok(changed)
 }
 
 fn refresh_account_entity_revisions_scoped(
     state: &mut ServiceState,
     mask: AccountStateSyncChangeMask,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut changed = false;
     macro_rules! refresh_section {
         ($enabled:expr, $current:expr, $fingerprints:ident, $revisions:ident, $tombstones:ident, $section:ident) => {
             if $enabled {
@@ -13495,7 +13470,7 @@ fn refresh_account_entity_revisions_scoped(
                 state.account_entity_fingerprints.$fingerprints = fingerprints;
                 state.account_entity_revisions.$revisions = revisions;
                 state.account_entity_revisions.$tombstones = tombstones;
-                result?;
+                changed |= result?;
             }
         };
     }
@@ -13584,7 +13559,35 @@ fn refresh_account_entity_revisions_scoped(
         tunnel_tombstones,
         tunnels
     );
-    Ok(())
+    Ok(changed)
+}
+
+fn finish_account_state_revision(
+    state: &mut ServiceState,
+    changed: bool,
+) -> Result<bool, String> {
+    if !changed {
+        ensure_account_state_frame_encodable(state)?;
+        return Ok(false);
+    }
+    state.account_state_revision = next_state_revision(state)?;
+    ensure_account_state_frame_encodable(state)?;
+    Ok(true)
+}
+
+fn prepare_account_state_revision_scoped_in_place(
+    state: &mut ServiceState,
+    mask: AccountStateSyncChangeMask,
+) -> Result<bool, String> {
+    let state_changed = refresh_account_state_revisions_scoped(state, mask)?;
+    let entity_changed = refresh_account_entity_revisions_scoped(state, mask)?;
+    finish_account_state_revision(state, state_changed || entity_changed)
+}
+
+fn prepare_account_state_revision_in_place(state: &mut ServiceState) -> Result<bool, String> {
+    let state_changed = refresh_account_state_revisions(state)?;
+    let entity_changed = refresh_account_entity_revisions(state)?;
+    finish_account_state_revision(state, state_changed || entity_changed)
 }
 
 fn prepare_account_state_revision_scoped(
@@ -13592,75 +13595,13 @@ fn prepare_account_state_revision_scoped(
     previous: &AccountRevisionRollback,
     mask: AccountStateSyncChangeMask,
 ) -> Result<bool, String> {
-    if let Err(error) = refresh_account_state_revisions_scoped(state, mask)
-        .and_then(|_| refresh_account_entity_revisions_scoped(state, mask))
-    {
-        previous.restore_from(state);
-        return Err(error);
-    }
-    if !previous.changed(state) {
-        if let Err(error) = ensure_account_state_frame_encodable(state) {
-            previous.restore_from(state);
-            return Err(error);
-        }
-        return Ok(false);
-    }
-    match next_state_revision(state) {
-        Ok(revision) => {
-            state.account_state_revision = revision;
-            if let Err(error) = ensure_account_state_frame_encodable(state) {
-                previous.restore_from(state);
-                return Err(error);
-            }
-            Ok(true)
-        }
+    match prepare_account_state_revision_scoped_in_place(state, mask) {
+        Ok(changed) => Ok(changed),
         Err(error) => {
             previous.restore_from(state);
             Err(error)
         }
     }
-}
-
-fn prepare_account_state_revision_against(
-    state: &mut ServiceState,
-    previous: &AccountRevisionMetadata,
-) -> Result<bool, String> {
-    if let Err(error) = refresh_account_state_revisions(state)
-        .and_then(|_| refresh_account_entity_revisions(state))
-    {
-        previous.restore_from(state);
-        return Err(error);
-    }
-    let changed = state.account_state_revisions != previous.state_revisions
-        || state.account_entity_revisions != previous.entity_revisions
-        || state.account_state_fingerprints != previous.state_fingerprints
-        || state.account_entity_fingerprints != previous.entity_fingerprints;
-    if !changed {
-        if let Err(error) = ensure_account_state_frame_encodable(state) {
-            previous.restore_from(state);
-            return Err(error);
-        }
-        return Ok(false);
-    }
-    match next_state_revision(state) {
-        Ok(revision) => {
-            state.account_state_revision = revision;
-            if let Err(error) = ensure_account_state_frame_encodable(state) {
-                previous.restore_from(state);
-                return Err(error);
-            }
-            Ok(true)
-        }
-        Err(error) => {
-            previous.restore_from(state);
-            Err(error)
-        }
-    }
-}
-
-fn prepare_account_state_revision(state: &mut ServiceState) -> Result<bool, String> {
-    let previous = AccountRevisionMetadata::snapshot(state);
-    prepare_account_state_revision_against(state, &previous)
 }
 
 fn ensure_account_state_frame_encodable(state: &ServiceState) -> Result<(), String> {
@@ -15695,11 +15636,7 @@ mod tests {
             display_name: "x".repeat(centeral_core::protocol::MAX_FRAME_SIZE + 1),
             protocols: Vec::new(),
         });
-        let before = AccountRevisionMetadata::snapshot(&state);
-        assert!(prepare_account_state_revision(&mut state).is_err());
-        assert_eq!(state.account_state_revision, before.account_state_revision);
-        assert_eq!(state.next_mutation_sequence, before.next_mutation_sequence);
-        assert!(state.account_state_revisions == before.state_revisions);
+        assert!(prepare_account_state_revision_in_place(&mut state).is_err());
     }
 
     #[test]
@@ -16067,7 +16004,7 @@ mod tests {
             state
                 .resource_owners
                 .insert(resource_entity_id(&resource.key), owner);
-            prepare_account_state_revision(&mut state).unwrap();
+            prepare_account_state_revision_in_place(&mut state).unwrap();
             service.persist(&state).unwrap();
         }
 
@@ -16127,7 +16064,7 @@ mod tests {
             state
                 .resource_owners
                 .insert(resource_entity_id(&resource.key), owner);
-            prepare_account_state_revision(&mut state).unwrap();
+            prepare_account_state_revision_in_place(&mut state).unwrap();
             service.persist(&state).unwrap();
         }
         let intent = test_file_intent(resource.clone(), 7);
@@ -16197,7 +16134,7 @@ mod tests {
             state
                 .resource_owners
                 .insert(resource_entity_id(&resource.key), owner);
-            prepare_account_state_revision(&mut state).unwrap();
+            prepare_account_state_revision_in_place(&mut state).unwrap();
             service.persist(&state).unwrap();
         }
         let intent = test_file_intent(resource.clone(), 8);
@@ -18126,7 +18063,7 @@ mod tests {
             );
             state.kv_revision_sequences.insert(storage, 19);
             state.pending_resource_deletions.push(unrelated_key);
-            prepare_account_state_revision(&mut state).unwrap();
+            prepare_account_state_revision_in_place(&mut state).unwrap();
             service.persist(&state).unwrap();
         }
         let (before, before_event_bytes) = {
@@ -18244,7 +18181,7 @@ mod tests {
                     tag: Some("keep".into()),
                 },
             );
-            prepare_account_state_revision(&mut state).unwrap();
+            prepare_account_state_revision_in_place(&mut state).unwrap();
             service.persist(&state).unwrap();
         }
         let (before, before_event_bytes) = {

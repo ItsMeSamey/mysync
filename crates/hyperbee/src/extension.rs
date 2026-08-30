@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use compact_encoding::CompactEncoding;
@@ -19,7 +19,7 @@ const MAX_ACTIVE_BATCH: usize = 2048 + FLUSH_BATCH;
 
 struct TraceCollector {
     skip_remaining: usize,
-    unique: BTreeSet<u64>,
+    unique: HashSet<u64>,
     blocks: Vec<u64>,
 }
 
@@ -27,7 +27,7 @@ impl TraceCollector {
     fn new(skip: usize) -> Self {
         Self {
             skip_remaining: skip,
-            unique: BTreeSet::new(),
+            unique: HashSet::with_capacity(MAX_ACTIVE_BATCH),
             blocks: Vec::with_capacity(MAX_ACTIVE_BATCH),
         }
     }

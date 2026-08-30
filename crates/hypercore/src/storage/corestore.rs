@@ -1340,6 +1340,13 @@ struct BlockCommitChanges {
     blocks: Vec<(u64, Option<Box<[u8]>>)>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DataChangeRange {
+    start: u64,
+    end: u64,
+    empty: bool,
+}
+
 #[derive(Debug, Clone)]
 enum PendingBlockOp {
     Put(u64, Vec<u8>),
@@ -4626,7 +4633,12 @@ impl CorestoreRuntime {
         // actual legacy packed-Data StoreInfo here. Tree writes alone must not
         // trigger a packed byte-range read, otherwise a native append would try
         // to read its not-yet-published block back through CorestoreDataView.
-        let mut candidates = BTreeSet::new();
+        //
+        // Keep the legacy byte ranges compact here instead of expanding them
+        // into a BTreeSet of every affected block. Sorted ranges let the lazy
+        // tree walk emit each candidate at most once while carrying its byte
+        // offset forward from the previous block.
+        let mut ranges = Vec::with_capacity(infos.len());
         let mut truncate_offset = None;
         for info in infos.iter().filter(|info| info.store == Store::Data) {
             match info.info_type {
@@ -4638,45 +4650,130 @@ impl CorestoreRuntime {
                         .index
                         .checked_add(length)
                         .ok_or_else(|| overflow("data change range"))?;
-                    if let Some(first) = self.block_for_offset(info.index)? {
-                        let mut index = first;
-                        while index <= JS_MAX_SAFE_UINT {
-                            let start = self.prefix_byte_length(index)?;
-                            if start >= end && length != 0 {
-                                break;
-                            }
-                            candidates.insert(index);
-                            if length == 0 || index == JS_MAX_SAFE_UINT {
-                                break;
-                            }
-                            index += 1;
-                        }
-                    }
+                    ranges.push(DataChangeRange {
+                        start: info.index,
+                        end,
+                        empty: length == 0,
+                    });
                 }
                 StoreInfoType::Size => truncate_offset = Some(info.index),
             }
         }
-        let mut blocks = Vec::with_capacity(candidates.len());
-        for index in candidates {
-            if !block_available(storage, index).await? {
-                blocks.push((index, None));
+        ranges.sort_unstable_by_key(|range| (range.start, range.end, range.empty));
+
+        let data_pointer = self
+            .binding
+            .as_ref()
+            .map_or(0, |binding| binding.data_pointer);
+        let dependencies = self
+            .dependencies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut blocks = Vec::new();
+        let mut last_candidate = None;
+
+        for range in ranges {
+            let Some((mut index, mut block_start, mut size)) = tree_block_span_for_offset_lazy(
+                self.reader.as_ref(),
+                data_pointer,
+                &dependencies,
+                &self.tree,
+                logical_length,
+                range.start,
+            )?
+            else {
+                continue;
+            };
+
+            if range.empty {
+                if last_candidate.is_none_or(|last| index > last) {
+                    let bytes = if !block_available(storage, index).await? {
+                        None
+                    } else if size == 0 {
+                        Some(Box::<[u8]>::default())
+                    } else {
+                        Some(
+                            storage
+                                .data
+                                .read(block_start, size)
+                                .await
+                                .map_err(map_random_access_err)?
+                                .into_boxed_slice(),
+                        )
+                    };
+                    blocks.push((index, bytes));
+                    last_candidate = Some(index);
+                }
                 continue;
             }
-            let size =
-                self.node_size(index.checked_mul(2).ok_or_else(|| overflow("tree index"))?)?;
-            let offset = self.prefix_byte_length(index)?;
-            let bytes = if size == 0 {
-                Box::<[u8]>::default()
-            } else {
-                storage
-                    .data
-                    .read(offset, size)
-                    .await
-                    .map_err(map_random_access_err)?
-                    .into_boxed_slice()
-            };
-            blocks.push((index, Some(bytes)));
+
+            if let Some(last) = last_candidate {
+                if index <= last {
+                    index = last
+                        .checked_add(1)
+                        .ok_or_else(|| overflow("block index"))?;
+                    if index >= logical_length {
+                        continue;
+                    }
+                    block_start = tree_prefix_byte_length_lazy(
+                        self.reader.as_ref(),
+                        data_pointer,
+                        &dependencies,
+                        &self.tree,
+                        index,
+                    )?;
+                    size = tree_node_size_lazy(
+                        self.reader.as_ref(),
+                        data_pointer,
+                        &dependencies,
+                        &self.tree,
+                        index
+                            .checked_mul(2)
+                            .ok_or_else(|| overflow("tree index"))?,
+                    )?;
+                }
+            }
+
+            while index < logical_length && block_start < range.end {
+                let block_end = block_start
+                    .checked_add(size)
+                    .ok_or_else(|| overflow("data block end"))?;
+                let bytes = if !block_available(storage, index).await? {
+                    None
+                } else if size == 0 {
+                    Some(Box::<[u8]>::default())
+                } else {
+                    Some(
+                        storage
+                            .data
+                            .read(block_start, size)
+                            .await
+                            .map_err(map_random_access_err)?
+                            .into_boxed_slice(),
+                    )
+                };
+                blocks.push((index, bytes));
+                last_candidate = Some(index);
+
+                index = index
+                    .checked_add(1)
+                    .ok_or_else(|| overflow("block index"))?;
+                block_start = block_end;
+                if index < logical_length && block_start < range.end {
+                    size = tree_node_size_lazy(
+                        self.reader.as_ref(),
+                        data_pointer,
+                        &dependencies,
+                        &self.tree,
+                        index
+                            .checked_mul(2)
+                            .ok_or_else(|| overflow("tree index"))?,
+                    )?;
+                }
+            }
         }
+
         Ok(BlockCommitChanges {
             truncate_from: truncate_offset.map(|_| logical_length),
             blocks,
@@ -4770,30 +4867,6 @@ impl CorestoreRuntime {
         Ok(Some(group))
     }
 
-    fn node_size(&self, index: u64) -> Result<u64, HypercoreError> {
-        // A brand-new core builds its first authenticated tree before the
-        // Corestore core/data pointers are allocated. All nodes needed for
-        // that first commit are already present in the transient tree cache;
-        // pointer zero is only a harmless reader fallback for corrupt/missing
-        // cache entries.
-        let data_pointer = self
-            .binding
-            .as_ref()
-            .map_or(0, |binding| binding.data_pointer);
-        let dependencies = self
-            .dependencies
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        tree_node_size_lazy(
-            self.reader.as_ref(),
-            data_pointer,
-            &dependencies,
-            &self.tree,
-            index,
-        )
-    }
-
     fn prefix_byte_length(&self, block_index: u64) -> Result<u64, HypercoreError> {
         let data_pointer = self
             .binding
@@ -4810,30 +4883,6 @@ impl CorestoreRuntime {
             &dependencies,
             &self.tree,
             block_index,
-        )
-    }
-
-    fn block_for_offset(&self, offset: u64) -> Result<Option<u64>, HypercoreError> {
-        let data_pointer = self
-            .binding
-            .as_ref()
-            .map_or(0, |binding| binding.data_pointer);
-        let dependencies = self
-            .dependencies
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let tree_length = *self
-            .tree_length
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tree_block_for_offset_lazy(
-            self.reader.as_ref(),
-            data_pointer,
-            &dependencies,
-            &self.tree,
-            tree_length,
-            offset,
         )
     }
 

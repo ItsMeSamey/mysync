@@ -1330,7 +1330,7 @@ struct StagedCommit {
     timestamp: u64,
     tree_length: u64,
     data_length: u64,
-    user_data: HashMap<String, Arc<[u8]>>,
+    user_data: Arc<HashMap<String, Arc<[u8]>>>,
     group: Option<GroupRecord>,
 }
 
@@ -3049,7 +3049,7 @@ pub(crate) struct CorestoreRuntime {
     tree_length: Arc<StdMutex<u64>>,
     dependencies: Arc<StdMutex<Arc<[DependencyRecord]>>>,
     data_overlay: Option<Arc<StdMutex<DataOverlay>>>,
-    user_data: HashMap<String, Arc<[u8]>>,
+    user_data: Arc<HashMap<String, Arc<[u8]>>>,
     group: Option<GroupRecord>,
     group_key: Option<[u8; 32]>,
     head_timestamp: u64,
@@ -3101,7 +3101,7 @@ impl CorestoreRuntime {
             tree_length: Arc::new(StdMutex::new(tree_length)),
             dependencies: Arc::new(StdMutex::new(Arc::from(dependencies))),
             data_overlay: None,
-            user_data: HashMap::new(),
+            user_data: Arc::new(HashMap::new()),
             group_key: group.as_ref().and_then(|group| group.key),
             group,
             head_timestamp,
@@ -3141,7 +3141,7 @@ impl CorestoreRuntime {
             tree_length: Arc::new(StdMutex::new(0)),
             dependencies: Arc::new(StdMutex::new(Arc::from(Vec::<DependencyRecord>::new()))),
             data_overlay: None,
-            user_data: HashMap::new(),
+            user_data: Arc::new(HashMap::new()),
             group: None,
             group_key: None,
             head_timestamp: 0,
@@ -3831,7 +3831,7 @@ impl CorestoreRuntime {
             tree_length: Arc::new(StdMutex::new(0)),
             dependencies: Arc::new(StdMutex::new(Arc::from(binding.dependencies.clone()))),
             data_overlay: None,
-            user_data: HashMap::new(),
+            user_data: Arc::new(HashMap::new()),
             group: None,
             group_key: None,
             head_timestamp: 0,
@@ -3958,7 +3958,7 @@ impl CorestoreRuntime {
         lock_unpoison(&self.tree)
             .clear();
         self.data_overlay = None;
-        self.user_data.clear();
+        self.user_data = Arc::new(HashMap::new());
         self.group = None;
         self.group_key = None;
         self.head_timestamp = 0;
@@ -4272,7 +4272,7 @@ impl CorestoreRuntime {
         // User data is keyed local metadata in HypercoreStorage. Do not scan
         // the complete namespace during open; point reads and explicit
         // enumeration use the logical Corestore reader on demand.
-        self.user_data.clear();
+        self.user_data = Arc::new(HashMap::new());
         self.group = group.clone();
         self.group_key = group.as_ref().and_then(|g| g.key);
         self.head_timestamp = head.timestamp;
@@ -4609,7 +4609,7 @@ impl CorestoreRuntime {
         binding: &CoreBinding,
         header: &Header,
         timestamp: u64,
-    ) -> Result<HashMap<String, Arc<[u8]>>, HypercoreError> {
+    ) -> Result<Arc<HashMap<String, Arc<[u8]>>>, HypercoreError> {
         let auth = AuthRecord {
             key: header.key,
             discovery_key: binding.discovery_key,
@@ -4670,7 +4670,7 @@ impl CorestoreRuntime {
                 batch.delete_cf(cf, key_user_data(binding.data_pointer, key));
             }
         }
-        Ok(next)
+        Ok(Arc::new(next))
     }
 
     fn write_tree_changes(

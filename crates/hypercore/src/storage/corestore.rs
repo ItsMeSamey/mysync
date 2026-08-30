@@ -1994,6 +1994,13 @@ struct DataOverlay {
     base_len: u64,
     len: u64,
     patches: Vec<DataPatch>,
+    // Disjoint visible ranges keyed by range start. The value is
+    // (range_end, patch_index). This turns reads into O(log n + visible
+    // segments) instead of replaying every historical patch.
+    segments: BTreeMap<u64, (u64, usize)>,
+    // Union of all overlay ranges. Keeping it merged makes the hot
+    // "is this persisted block completely shadowed?" test O(log n).
+    coverage: BTreeMap<u64, u64>,
 }
 
 impl DataOverlay {
@@ -2002,6 +2009,8 @@ impl DataOverlay {
             base_len: len,
             len,
             patches: Vec::new(),
+            segments: BTreeMap::new(),
+            coverage: BTreeMap::new(),
         }
     }
 
@@ -2012,73 +2021,170 @@ impl DataOverlay {
     fn restore(&mut self, checkpoint: (usize, u64)) {
         self.patches.truncate(checkpoint.0);
         self.len = checkpoint.1;
+        self.rebuild_index();
     }
 
     fn commit(&mut self, len: u64) {
         self.base_len = len;
         self.len = len;
         self.patches.clear();
+        self.segments.clear();
+        self.coverage.clear();
+    }
+
+    fn push(&mut self, patch: DataPatch) {
+        let range = Self::patch_range(&patch);
+        let patch_index = self.patches.len();
+        self.patches.push(patch);
+        if let Some((start, end)) = range {
+            self.index_patch(start, end, patch_index);
+        }
+    }
+
+    fn patch_range(patch: &DataPatch) -> Option<(u64, u64)> {
+        let (start, end) = match patch {
+            DataPatch::Write { offset, data } => (
+                *offset,
+                offset.checked_add(data.len() as u64).unwrap_or(u64::MAX),
+            ),
+            DataPatch::Zero { start, end } => (*start, *end),
+        };
+        (start < end).then_some((start, end))
+    }
+
+    fn rebuild_index(&mut self) {
+        self.segments.clear();
+        self.coverage.clear();
+        for patch_index in 0..self.patches.len() {
+            if let Some((start, end)) = Self::patch_range(&self.patches[patch_index]) {
+                self.index_patch(start, end, patch_index);
+            }
+        }
+    }
+
+    fn index_patch(&mut self, start: u64, end: u64, patch_index: usize) {
+        debug_assert!(start < end);
+
+        // Preserve the part of the preceding segment left of the new patch,
+        // and remember a possible tail that extends beyond it.
+        let mut trailing = None;
+        if let Some((&segment_start, &(segment_end, segment_patch))) =
+            self.segments.range(..=start).next_back()
+        {
+            if segment_end > start {
+                self.segments.remove(&segment_start);
+                if segment_start < start {
+                    self.segments
+                        .insert(segment_start, (start, segment_patch));
+                }
+                if segment_end > end {
+                    trailing = Some((end, segment_end, segment_patch));
+                }
+            }
+        }
+
+        // Any segment starting inside the new range is hidden by this patch.
+        // Only the last one can have a tail beyond `end` because segments are
+        // disjoint.
+        for (_, (segment_end, segment_patch)) in
+            self.segments.extract_if(start..end, |_, _| true)
+        {
+            if segment_end > end {
+                trailing = Some((end, segment_end, segment_patch));
+            }
+        }
+
+        self.segments.insert(start, (end, patch_index));
+        if let Some((tail_start, tail_end, tail_patch)) = trailing {
+            self.segments.insert(tail_start, (tail_end, tail_patch));
+        }
+        self.add_coverage(start, end);
+    }
+
+    fn add_coverage(&mut self, mut start: u64, mut end: u64) {
+        if let Some((&prev_start, &prev_end)) = self.coverage.range(..=start).next_back() {
+            if prev_end >= start {
+                start = prev_start;
+                end = end.max(prev_end);
+                self.coverage.remove(&prev_start);
+            }
+        }
+
+        while let Some((&range_start, _)) = self.coverage.range(start..=end).next() {
+            if let Some(range_end) = self.coverage.remove(&range_start) {
+                end = end.max(range_end);
+            }
+        }
+        self.coverage.insert(start, end);
     }
 
     fn covers(&self, start: u64, end: u64) -> bool {
         if start >= end {
             return true;
         }
-        let mut cursor = start;
-        while cursor < end {
-            let mut covered_to = cursor;
-            for patch in &self.patches {
-                let (patch_start, patch_end) = match patch {
-                    DataPatch::Write { offset, data } => {
-                        (*offset, offset.checked_add(data.len() as u64).unwrap_or(u64::MAX))
-                    }
-                    DataPatch::Zero { start, end } => (*start, *end),
-                };
-                if patch_start <= cursor && patch_end > covered_to {
-                    covered_to = patch_end;
-                }
-            }
-            if covered_to == cursor {
-                return false;
-            }
-            cursor = covered_to.min(end);
+        self.coverage
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, &covered_end)| covered_end >= end)
+    }
+
+    fn apply_segment(
+        &self,
+        segment_start: u64,
+        segment_end: u64,
+        patch_index: usize,
+        offset: u64,
+        end: u64,
+        bytes: &mut [u8],
+    ) {
+        let start = offset.max(segment_start);
+        let stop = end.min(segment_end);
+        if start >= stop {
+            return;
         }
-        true
+        let dst = (start - offset) as usize;
+        let amount = (stop - start) as usize;
+        match &self.patches[patch_index] {
+            DataPatch::Write {
+                offset: patch_start,
+                data,
+            } => {
+                let src = (start - patch_start) as usize;
+                bytes[dst..dst + amount].copy_from_slice(&data[src..src + amount]);
+            }
+            DataPatch::Zero { .. } => bytes[dst..dst + amount].fill(0),
+        }
     }
 
     fn apply(&self, offset: u64, bytes: &mut [u8]) {
         let end = offset.checked_add(bytes.len() as u64).unwrap_or(u64::MAX);
-        for patch in &self.patches {
-            match patch {
-                DataPatch::Write {
-                    offset: patch_start,
-                    data,
-                } => {
-                    let patch_end = patch_start.checked_add(data.len() as u64).unwrap_or(u64::MAX);
-                    let start = offset.max(*patch_start);
-                    let stop = end.min(patch_end);
-                    if start >= stop {
-                        continue;
-                    }
-                    let dst = (start - offset) as usize;
-                    let src = (start - patch_start) as usize;
-                    let amount = (stop - start) as usize;
-                    bytes[dst..dst + amount].copy_from_slice(&data[src..src + amount]);
-                }
-                DataPatch::Zero {
-                    start: patch_start,
-                    end: patch_end,
-                } => {
-                    let start = offset.max(*patch_start);
-                    let stop = end.min(*patch_end);
-                    if start >= stop {
-                        continue;
-                    }
-                    let dst = (start - offset) as usize;
-                    let amount = (stop - start) as usize;
-                    bytes[dst..dst + amount].fill(0);
-                }
+        if offset >= end {
+            return;
+        }
+
+        if let Some((&segment_start, &(segment_end, patch_index))) =
+            self.segments.range(..offset).next_back()
+        {
+            if segment_end > offset {
+                self.apply_segment(
+                    segment_start,
+                    segment_end,
+                    patch_index,
+                    offset,
+                    end,
+                    bytes,
+                );
             }
+        }
+        for (&segment_start, &(segment_end, patch_index)) in self.segments.range(offset..end) {
+            self.apply_segment(
+                segment_start,
+                segment_end,
+                patch_index,
+                offset,
+                end,
+                bytes,
+            );
         }
     }
 }
@@ -2230,7 +2336,7 @@ impl RandomAccess for CorestoreDataView {
             .overlay
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        overlay.patches.push(DataPatch::Write {
+        overlay.push(DataPatch::Write {
             offset,
             data: data.to_vec().into_boxed_slice(),
         });
@@ -2287,7 +2393,7 @@ impl RandomAccess for CorestoreDataView {
             });
         }
         if length != 0 {
-            overlay.patches.push(DataPatch::Zero { start: offset, end });
+            overlay.push(DataPatch::Zero { start: offset, end });
         }
         if end >= overlay.len {
             overlay.len = offset;
@@ -2302,7 +2408,7 @@ impl RandomAccess for CorestoreDataView {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let old_len = overlay.len;
         if length != old_len {
-            overlay.patches.push(DataPatch::Zero {
+            overlay.push(DataPatch::Zero {
                 start: length.min(old_len),
                 end: length.max(old_len),
             });
@@ -6574,12 +6680,12 @@ mod tests {
     #[test]
     fn data_overlay_checkpoint_restores_length_and_patches() {
         let mut overlay = DataOverlay::new(10);
-        overlay.patches.push(DataPatch::Write {
+        overlay.push(DataPatch::Write {
             offset: 2,
             data: vec![1, 2, 3].into_boxed_slice(),
         });
         let checkpoint = overlay.checkpoint();
-        overlay.patches.push(DataPatch::Zero { start: 0, end: 10 });
+        overlay.push(DataPatch::Zero { start: 0, end: 10 });
         overlay.len = 4;
         overlay.restore(checkpoint);
 
@@ -6593,20 +6699,126 @@ mod tests {
     #[test]
     fn data_overlay_detects_ranges_fully_shadowed_from_rocksdb() {
         let mut overlay = DataOverlay::new(20);
-        overlay.patches.push(DataPatch::Write {
+        overlay.push(DataPatch::Write {
             offset: 4,
             data: vec![1; 4].into_boxed_slice(),
         });
-        overlay.patches.push(DataPatch::Zero { start: 8, end: 12 });
+        overlay.push(DataPatch::Zero { start: 8, end: 12 });
         assert!(overlay.covers(4, 12));
         assert!(!overlay.covers(3, 12));
         assert!(!overlay.covers(4, 13));
     }
 
     #[test]
+    fn data_overlay_index_matches_patch_replay() {
+        fn replay(patches: &[DataPatch], offset: u64, bytes: &mut [u8]) {
+            let end = offset.saturating_add(bytes.len() as u64);
+            for patch in patches {
+                match patch {
+                    DataPatch::Write {
+                        offset: patch_start,
+                        data,
+                    } => {
+                        let patch_end = patch_start.saturating_add(data.len() as u64);
+                        let start = offset.max(*patch_start);
+                        let stop = end.min(patch_end);
+                        if start < stop {
+                            let dst = (start - offset) as usize;
+                            let src = (start - patch_start) as usize;
+                            let amount = (stop - start) as usize;
+                            bytes[dst..dst + amount]
+                                .copy_from_slice(&data[src..src + amount]);
+                        }
+                    }
+                    DataPatch::Zero {
+                        start: patch_start,
+                        end: patch_end,
+                    } => {
+                        let start = offset.max(*patch_start);
+                        let stop = end.min(*patch_end);
+                        if start < stop {
+                            let dst = (start - offset) as usize;
+                            let amount = (stop - start) as usize;
+                            bytes[dst..dst + amount].fill(0);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn replay_covers(patches: &[DataPatch], start: u64, end: u64) -> bool {
+            if start >= end {
+                return true;
+            }
+            let mut cursor = start;
+            while cursor < end {
+                let mut covered_to = cursor;
+                for patch in patches {
+                    let Some((patch_start, patch_end)) = DataOverlay::patch_range(patch) else {
+                        continue;
+                    };
+                    if patch_start <= cursor && patch_end > covered_to {
+                        covered_to = patch_end;
+                    }
+                }
+                if covered_to == cursor {
+                    return false;
+                }
+                cursor = covered_to.min(end);
+            }
+            true
+        }
+
+        let mut seed = 0x6a09_e667_f3bc_c909u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut overlay = DataOverlay::new(128);
+        let mut reference = Vec::new();
+
+        for step in 0..2_000 {
+            let start = next() % 128;
+            let len = next() % 33;
+            let end = start.saturating_add(len).min(128);
+            let patch = if next() & 1 == 0 {
+                DataPatch::Zero { start, end }
+            } else {
+                let data = (0..(end - start))
+                    .map(|_| next() as u8)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                DataPatch::Write {
+                    offset: start,
+                    data,
+                }
+            };
+            reference.push(patch.clone());
+            overlay.push(patch);
+
+            for _ in 0..8 {
+                let read_start = next() % 128;
+                let read_end = read_start.saturating_add(next() % 33).min(128);
+                let mut expected = vec![0x5a; (read_end - read_start) as usize];
+                let mut actual = expected.clone();
+                replay(&reference, read_start, &mut expected);
+                overlay.apply(read_start, &mut actual);
+                assert_eq!(actual, expected, "apply mismatch at step {step}");
+                assert_eq!(
+                    overlay.covers(read_start, read_end),
+                    replay_covers(&reference, read_start, read_end),
+                    "coverage mismatch at step {step}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn data_overlay_native_commit_advances_synthetic_packed_length() {
         let mut overlay = DataOverlay::new(4);
-        overlay.patches.push(DataPatch::Write {
+        overlay.push(DataPatch::Write {
             offset: 4,
             data: vec![1, 2, 3].into_boxed_slice(),
         });

@@ -816,6 +816,14 @@ async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, Hyp
                 })?;
                 if child_seq == seq {
                     local.push(child_offset);
+                } else if child_seq < active.start {
+                    // Pre-batch blocks are immutable inputs. Hyperbee child
+                    // pointers only reference the same or an older sequence,
+                    // so an old block cannot lead back into this staged batch.
+                    // Treat it as a terminal edge instead of walking the
+                    // historical tree just to discover nodes we will not
+                    // rewrite.
+                    continue;
                 } else if !reachable
                     .get(&child_seq)
                     .is_some_and(|seen| seen.contains(&child_offset))

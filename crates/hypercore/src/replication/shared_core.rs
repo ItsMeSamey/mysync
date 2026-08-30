@@ -1588,9 +1588,8 @@ async fn commit_atomic_prefix(
                 };
                 blocks.push(block);
             }
-            let refs = blocks.iter().map(Vec::as_slice).collect::<Vec<_>>();
             dst.append_session(
-                refs,
+                &blocks,
                 AppendOptions {
                     key_pair,
                     ..AppendOptions::default()

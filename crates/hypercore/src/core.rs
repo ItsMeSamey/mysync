@@ -3048,6 +3048,34 @@ impl Hypercore {
             .collect())
     }
 
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn take_header_user_data_entries(
+        &mut self,
+    ) -> Result<Vec<(String, Vec<u8>)>, HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot move keyed Corestore user data through the legacy header".into(),
+            });
+        }
+        Ok(self.header.take_user_data_entries())
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn replace_header_user_data_entries(
+        &mut self,
+        entries: Vec<(String, Vec<u8>)>,
+    ) -> Result<(), HypercoreError> {
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if self.storage.is_corestore() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot replace keyed Corestore user data through the legacy header".into(),
+            });
+        }
+        self.header.replace_user_data_entries(entries);
+        Ok(())
+    }
+
     /// Rebase core-wide/local metadata in a branch onto its live dependency
     /// without changing the branch's authenticated tree head.
     ///

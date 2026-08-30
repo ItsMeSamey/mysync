@@ -2435,10 +2435,8 @@ impl SharedCore {
         }
         let named_user_data = branch.core.lock().await.user_data_entries().await?;
         effective = materialize_named_view(effective, branch, false).await?;
-        effective.clear_user_data_namespace().await?;
-        for (key, value) in named_user_data {
-            effective.set_user_data(key, Some(value)).await?;
-        }
+        effective.replace_header_user_data_entries(named_user_data)?;
+        effective.flush().await?;
         Ok(Some(effective))
     }
 
@@ -2485,7 +2483,6 @@ impl SharedCore {
                 .store(parent_generation, Ordering::Release);
             return Ok(());
         }
-        let named_user_data = branch.core.lock().await.user_data_entries().await?;
         let rebased = parent.dependency_branch_copy(None).await?;
         let parent_generation = parent.storage.generation();
         drop(parent);
@@ -2496,14 +2493,17 @@ impl SharedCore {
         // dependency, so this remains correct after close/reopen as well.
         let mut rebased = materialize_named_view(rebased, branch, true).await?;
         // The named user-data namespace is independent of the parent data
-        // pointer and survives close/reopen, so restore the final namespace
-        // from the current branch rather than from replay history.
-        rebased.clear_user_data_namespace().await?;
-        for (key, value) in named_user_data {
-            rebased.set_user_data(key, Some(value)).await?;
+        // pointer. Hold the branch lock while transferring ownership so readers
+        // never observe the temporary empty namespace; on failure move it back.
+        let mut branch_core = branch.core.lock().await;
+        let named_user_data = branch_core.take_header_user_data_entries()?;
+        rebased.replace_header_user_data_entries(named_user_data)?;
+        if let Err(error) = rebased.flush().await {
+            let named_user_data = rebased.take_header_user_data_entries()?;
+            branch_core.replace_header_user_data_entries(named_user_data)?;
+            return Err(error);
         }
-        rebased.flush().await?;
-        *branch.core.lock().await = rebased;
+        *branch_core = rebased;
         branch
             .parent_generation
             .store(parent_generation, Ordering::Release);
@@ -3255,18 +3255,20 @@ impl SharedCore {
             let rebased = parent.dependency_branch_copy(None).await?;
             drop(parent);
 
-            let named_user_data = branch.core.lock().await.user_data_entries().await?;
             let mut rebased = materialize_named_view(rebased, &branch, true).await?;
             let rebased_length = rebased.length();
             rebased
                 .stage_dependency_checkout(rebased_length, base_fork)
                 .await?;
-            rebased.clear_user_data_namespace().await?;
-            for (key, value) in named_user_data {
-                rebased.set_user_data(key, Some(value)).await?;
+            let mut branch_core = branch.core.lock().await;
+            let named_user_data = branch_core.take_header_user_data_entries()?;
+            rebased.replace_header_user_data_entries(named_user_data)?;
+            if let Err(error) = rebased.flush().await {
+                let named_user_data = rebased.take_header_user_data_entries()?;
+                branch_core.replace_header_user_data_entries(named_user_data)?;
+                return Err(error);
             }
-            rebased.flush().await?;
-            *branch.core.lock().await = rebased;
+            *branch_core = rebased;
             branch.set_base_fork(base_fork)?;
             branch
                 .parent_generation

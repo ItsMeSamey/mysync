@@ -218,6 +218,20 @@ impl Header {
             .map(|entry| entry.value.as_slice())
     }
 
+    pub(crate) fn take_user_data_entries(&mut self) -> Vec<(String, Vec<u8>)> {
+        std::mem::take(&mut self.user_data)
+            .into_iter()
+            .map(|entry| (entry.key, entry.value))
+            .collect()
+    }
+
+    pub(crate) fn replace_user_data_entries(&mut self, entries: Vec<(String, Vec<u8>)>) {
+        self.user_data = entries
+            .into_iter()
+            .map(|(key, value)| KeyValue { key, value })
+            .collect();
+    }
+
     pub(crate) fn set_user_data(&mut self, key: String, value: Option<Vec<u8>>) {
         let _ = self.update_user_data(key, value);
     }

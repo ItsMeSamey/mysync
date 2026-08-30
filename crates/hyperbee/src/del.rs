@@ -489,7 +489,7 @@ impl Tree {
             return Ok(None);
         };
 
-        let (matched, mut path) = nearest_node(root.clone(), key).await?;
+        let (matched, mut path) = nearest_node(root, key).await?;
 
         let Some(seq) = matched else {
             return Ok(None);
@@ -509,7 +509,11 @@ impl Tree {
         }
         // NB: js hyperbee stores the "key" the deleted "key" in the created BlockEntry. So we are
         // doing that too
-        let mut changes: Changes = Changes::new(self.version().await?, key, None);
+        let mut changes = Changes::from_key_value(KeyValueData {
+            seq: self.version().await?,
+            key: key.to_vec(),
+            value: None,
+        });
 
         let (cur_node, cur_index) = path.pop().ok_or_else(|| {
             HyperbeeError::CorruptTree(
@@ -522,7 +526,7 @@ impl Tree {
 
         if cur_node.read().await.is_leaf().await {
             info!("deleted key from leaf");
-            path.push((cur_node.clone(), cur_index));
+            path.push((cur_node, cur_index));
         } else {
             // removed from internal node
             info!("deleted key from internal node");
@@ -541,7 +545,7 @@ impl Tree {
                 repair(&mut path, MAX_KEYS, &mut changes).await?
             } else {
                 info!("del does not require a rebalance");
-                changes.add_node(bottom_node.clone())
+                changes.add_node(bottom_node)
             };
 
         // if not root propagate changes

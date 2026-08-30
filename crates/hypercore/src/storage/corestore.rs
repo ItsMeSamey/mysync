@@ -5920,18 +5920,12 @@ impl<'a> CompactReader<'a> {
     fn fixed32(&mut self) -> Result<[u8; 32], HypercoreError> {
         self.take::<32>()
     }
-    fn buffer(&mut self) -> Result<Vec<u8>, HypercoreError> {
+    fn buffer_slice(&mut self) -> Result<&'a [u8], HypercoreError> {
         let len = usize::try_from(self.uint()?).map_err(|_| corrupt_value("buffer length"))?;
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| corrupt_value("buffer length overflow"))?;
-        let bytes = self
-            .bytes
-            .get(self.pos..end)
-            .ok_or_else(|| corrupt_value("short buffer"))?;
-        self.pos = end;
-        Ok(bytes.to_vec())
+        self.slice(len)
+    }
+    fn buffer(&mut self) -> Result<Vec<u8>, HypercoreError> {
+        Ok(self.buffer_slice()?.to_vec())
     }
     fn optional_buffer(&mut self) -> Result<Option<Vec<u8>>, HypercoreError> {
         let value = self.buffer()?;
@@ -6001,8 +5995,7 @@ fn decode_sessions(raw: &[u8]) -> Result<Vec<SessionRecord>, HypercoreError> {
     }
     let mut sessions = Vec::with_capacity(count);
     for _ in 0..count {
-        let name = r.buffer()?;
-        let name = std::str::from_utf8(&name)
+        let name = std::str::from_utf8(r.buffer_slice()?)
             .map_err(|_| corrupt_value("session name is not UTF-8"))?
             .to_owned();
         sessions.push(SessionRecord {
@@ -6148,8 +6141,9 @@ fn decode_core_record(raw: &[u8]) -> Result<CoreRecord, HypercoreError> {
         return Err(corrupt_value("unknown Corestore core flags"));
     }
     let alias = if flags & 1 != 0 {
-        let name = String::from_utf8(r.buffer()?)
-            .map_err(|_| corrupt_value("core alias name is not UTF-8"))?;
+        let name = std::str::from_utf8(r.buffer_slice()?)
+            .map_err(|_| corrupt_value("core alias name is not UTF-8"))?
+            .to_owned();
         Some(CoreAlias {
             name,
             namespace: r.fixed32()?,
@@ -6198,8 +6192,8 @@ fn decode_auth(raw: &[u8]) -> Result<AuthRecord, HypercoreError> {
     let discovery_key = r.fixed32()?;
     let flags = r.uint()?;
     let manifest = if flags & 1 != 0 {
-        let framed = r.buffer()?;
-        let (manifest, rest) = Manifest::decode(&framed)?;
+        let framed = r.buffer_slice()?;
+        let (manifest, rest) = Manifest::decode(framed)?;
         if !rest.is_empty() {
             return Err(corrupt_value("trailing manifest frame bytes"));
         }

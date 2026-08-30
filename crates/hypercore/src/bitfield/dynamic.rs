@@ -212,6 +212,28 @@ impl DynamicBitfield {
         StoreInfo::new_truncate(self.store.clone(), 0)
     }
 
+    /// Snapshot only the dirty-page queue consumed by `flush`.
+    ///
+    /// The bitfield pages themselves are not mutated by flushing other than
+    /// clearing their dirty flags, so cloning the complete sparse page map for
+    /// I/O rollback can retain/copy hundreds of megabytes unnecessarily.
+    pub(crate) fn flush_checkpoint(&self) -> Vec<u64> {
+        self.unflushed.clone()
+    }
+
+    /// Restore a failed flush without cloning or replacing the page map.
+    pub(crate) fn restore_flush_checkpoint(&mut self, unflushed: Vec<u64>) {
+        {
+            let mut pages = self.pages.borrow_mut();
+            for page in &unflushed {
+                if let Some(page) = pages.get_mut(page) {
+                    page.dirty = true;
+                }
+            }
+        }
+        self.unflushed = unflushed;
+    }
+
     /// Flushes pending changes, returns info slices to write to storage.
     pub(crate) fn flush(&mut self) -> Box<[StoreInfo]> {
         let mut infos_to_flush: Vec<StoreInfo> = Vec::with_capacity(self.unflushed.len());
@@ -538,6 +560,22 @@ mod tests {
             Either::Left(_) => panic!("Could not open bitfield"),
             Either::Right(bitfield) => bitfield,
         }
+    }
+
+    #[test]
+    fn flush_checkpoint_restores_dirty_pages_for_retry() {
+        let mut bitfield = get_dynamic_bitfield();
+        bitfield.set(7, true).unwrap();
+        let checkpoint = bitfield.flush_checkpoint();
+        let first = bitfield.flush();
+        assert_eq!(first.len(), 1);
+        assert!(bitfield.unflushed.is_empty());
+
+        bitfield.restore_flush_checkpoint(checkpoint);
+        let retry = bitfield.flush();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].index, first[0].index);
+        assert_eq!(retry[0].data.as_deref(), first[0].data.as_deref());
     }
 
     #[test]

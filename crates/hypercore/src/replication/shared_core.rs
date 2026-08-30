@@ -13,7 +13,7 @@ use futures::{
     future::{Either, select},
 };
 use futures_timer::Delay;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, Mutex as StdMutex, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -330,7 +330,7 @@ struct BranchState {
     base_fork: AtomicU64,
     parent_generation: AtomicU64,
     dependency_parent: Option<Weak<Mutex<Hypercore>>>,
-    pending_user_data: StdMutex<HashMap<String, Option<Vec<u8>>>>,
+    pending_user_data: StdMutex<HashSet<String>>,
     cleared_ranges: StdMutex<Vec<(u64, u64)>>,
     #[cfg(not(target_arch = "wasm32"))]
     metadata_path: Option<std::path::PathBuf>,
@@ -1409,7 +1409,6 @@ async fn apply_atomic_storage_state_locked(
     key_pair: Option<&PartialKeypair>,
 ) -> Result<AppliedAtomicState, HypercoreError> {
     rebase_atomic_branch_locked(dst, branch, key_pair).await?;
-    let parent_user_data = dst.user_data_entries().await?;
     let remote_contiguous_length = dst.remote_contiguous_length();
     let recovering = dst.recovering();
     let touched_user_data = branch
@@ -1422,8 +1421,8 @@ async fn apply_atomic_storage_state_locked(
     // CoreStorage-global before flushing it so the final journalled header does
     // not overwrite unrelated parent user data/hints with values captured when
     // the branch was created.
-    src.sync_dependency_metadata(
-        &parent_user_data,
+    src.sync_dependency_metadata_from_parent(
+        dst,
         &touched_user_data,
         remote_contiguous_length,
         recovering,
@@ -2684,7 +2683,7 @@ impl SharedCore {
                     base_fork: AtomicU64::new(parent.fork()),
                     parent_generation: AtomicU64::new(parent.storage.generation()),
                     dependency_parent: Some(Arc::downgrade(&self.state)),
-                    pending_user_data: StdMutex::new(HashMap::new()),
+                    pending_user_data: StdMutex::new(HashSet::new()),
                     cleared_ranges: StdMutex::new(Vec::new()),
                     #[cfg(not(target_arch = "wasm32"))]
                     metadata_path: None,
@@ -3228,7 +3227,7 @@ impl SharedCore {
             base_fork: AtomicU64::new(persisted_fork.unwrap_or(base_fork)),
             parent_generation: AtomicU64::new(parent_generation),
             dependency_parent: Some(Arc::downgrade(&self.state)),
-            pending_user_data: StdMutex::new(HashMap::new()),
+            pending_user_data: StdMutex::new(HashSet::new()),
             // Hypercore JS keeps dependency clears in the live SessionState,
             // but they are not part of the persisted named-session dependency.
             // Reopening resolves those dependency blocks from the parent again.
@@ -3382,7 +3381,7 @@ impl SharedCore {
             base_fork: AtomicU64::new(base_fork),
             parent_generation: AtomicU64::new(parent_generation),
             dependency_parent: Some(Arc::downgrade(&self.state)),
-            pending_user_data: StdMutex::new(HashMap::new()),
+            pending_user_data: StdMutex::new(HashSet::new()),
             cleared_ranges: StdMutex::new(Vec::new()),
             metadata_path: None,
             fork_metadata_path: None,
@@ -4624,13 +4623,12 @@ impl SharedCore {
         if self.kind == SessionKind::Atomic
             && let Some(branch) = self.branch.as_ref()
         {
-            if let Some(value) = branch
+            let touched = branch
                 .pending_user_data
                 .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(key)
-                .cloned()
-            {
-                return Ok(value);
+                .contains(key);
+            if touched {
+                return self.state.lock().await.get_user_data(key).await;
             }
             if let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade) {
                 return parent.lock().await.get_user_data(key).await;
@@ -4655,18 +4653,18 @@ impl SharedCore {
         self.state
             .lock()
             .await
-            .set_user_data(key.clone(), value.clone())
+            .set_user_data(key.clone(), value)
             .await?;
         if self.kind == SessionKind::Atomic
             && let Some(branch) = self.branch.as_ref()
         {
-            // Record the explicit operation even when it leaves the isolated branch
-            // unchanged. Hypercore storage atoms replay writes, not a full metadata
-            // snapshot, so a same-value write must still win over a later parent edit.
+            // Record only that the key was explicitly touched. The branch state
+            // already owns the resulting value (or deletion), so retaining a
+            // second potentially multi-megabyte copy here is unnecessary.
             branch
                 .pending_user_data
                 .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(key, value);
+                .insert(key);
         }
         Ok(())
     }
@@ -7450,7 +7448,7 @@ mod tests {
             base_fork: AtomicU64::new(0),
             parent_generation: AtomicU64::new(0),
             dependency_parent: None,
-            pending_user_data: StdMutex::new(HashMap::new()),
+            pending_user_data: StdMutex::new(HashSet::new()),
             cleared_ranges: StdMutex::new(Vec::new()),
             metadata_path: Some(invalid_target),
             fork_metadata_path: None,

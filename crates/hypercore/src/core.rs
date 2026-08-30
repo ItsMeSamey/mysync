@@ -2488,6 +2488,48 @@ impl Hypercore {
         Ok(Some(data.into_vec()))
     }
 
+    async fn reload_marks_after_failed_write(
+        &mut self,
+        write_error: HypercoreError,
+    ) -> Result<(), HypercoreError> {
+        let restored: Result<Bitfield, HypercoreError> = async {
+            #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+            if let Some(provider) = self.storage.corestore_bitfield_page_provider(true) {
+                return Ok(Bitfield::with_provider(crate::Store::Mark, provider));
+            }
+
+            let first = match Bitfield::open_for(crate::Store::Mark, None)? {
+                Either::Right(value) => return Ok(value),
+                Either::Left(instruction) => self.storage.read_info(instruction).await?,
+            };
+            match Bitfield::open_for(crate::Store::Mark, Some(first))? {
+                Either::Right(value) => Ok(value),
+                Either::Left(instruction) => {
+                    let second = self.storage.read_info(instruction).await?;
+                    match Bitfield::open_for(crate::Store::Mark, Some(second))? {
+                        Either::Right(value) => Ok(value),
+                        Either::Left(_) => Err(HypercoreError::InvalidOperation {
+                            context: "Could not reload mark bitfield after failed write".into(),
+                        }),
+                    }
+                }
+            }
+        }
+        .await;
+
+        match restored {
+            Ok(marks) => {
+                self.marks = marks;
+                Err(write_error)
+            }
+            Err(reload_error) => Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "mark storage write failed ({write_error}) and durable mark reload failed ({reload_error})"
+                ),
+            }),
+        }
+    }
+
     /// Persist mark bits for `[start, end)`. Marks are independent of block availability.
     pub async fn mark_block(&mut self, start: u64, end: u64) -> Result<(), HypercoreError> {
         self.ensure_open()?;
@@ -2495,12 +2537,10 @@ impl Hypercore {
         if end <= start {
             return Ok(());
         }
-        let marks_checkpoint = self.marks.clone();
         self.marks.set_range(start, end - start, true)?;
         let infos = self.marks.flush();
         if let Err(error) = self.storage.flush_infos(&infos).await {
-            self.marks = marks_checkpoint;
-            return Err(error);
+            return self.reload_marks_after_failed_write(error).await;
         }
         Ok(())
     }
@@ -2508,11 +2548,9 @@ impl Hypercore {
     /// Delete all persisted GC marks.
     pub async fn clear_markings(&mut self) -> Result<(), HypercoreError> {
         self.ensure_open()?;
-        let marks_checkpoint = self.marks.clone();
         let info = self.marks.clear_all();
         if let Err(error) = self.storage.flush_info(info).await {
-            self.marks = marks_checkpoint;
-            return Err(error);
+            return self.reload_marks_after_failed_write(error).await;
         }
         Ok(())
     }
@@ -3011,39 +3049,76 @@ impl Hypercore {
 
     /// Rebase core-wide/local metadata in a branch onto its live dependency
     /// without changing the branch's authenticated tree head.
+    ///
+    /// Legacy RandomAccess parents are borrowed directly so a large user-data
+    /// header is not duplicated merely to publish an atom. Corestore still has
+    /// to materialize its keyed user-data records, but only that backend pays
+    /// for owned values.
     #[cfg(feature = "shared-core")]
-    pub(crate) async fn sync_dependency_metadata(
+    pub(crate) async fn sync_dependency_metadata_from_parent(
         &mut self,
-        parent_user_data: &[(String, Vec<u8>)],
-        touched_user_data: &std::collections::HashMap<String, Option<Vec<u8>>>,
+        parent_core: &Hypercore,
+        touched_user_data: &std::collections::HashSet<String>,
         remote_contiguous_length: u64,
         recovering: u64,
     ) -> Result<(), HypercoreError> {
         #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        let parent_owned = if parent_core.storage.is_corestore() {
+            Some(parent_core.storage.corestore_user_data_entries()?)
+        } else {
+            None
+        };
+
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        let parent: std::collections::HashMap<&str, &[u8]> =
+            if let Some(entries) = parent_owned.as_ref() {
+                entries
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_slice()))
+                    .collect()
+            } else {
+                parent_core
+                    .header
+                    .user_data
+                    .iter()
+                    .map(|entry| (entry.key.as_str(), entry.value.as_slice()))
+                    .collect()
+            };
+
+        #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
+        let parent: std::collections::HashMap<&str, &[u8]> = parent_core
+            .header
+            .user_data
+            .iter()
+            .map(|entry| (entry.key.as_str(), entry.value.as_slice()))
+            .collect();
+
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
         if self.storage.is_corestore() {
             let current = self.storage.corestore_user_data_entries()?;
             let current: std::collections::HashMap<String, Vec<u8>> = current.into_iter().collect();
-            let parent: std::collections::HashMap<&str, &[u8]> = parent_user_data
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_slice()))
-                .collect();
             for key in current.keys() {
-                if !touched_user_data.contains_key(key) && !parent.contains_key(key.as_str()) {
+                if !touched_user_data.contains(key) && !parent.contains_key(key.as_str()) {
                     self.storage.corestore_set_user_data(key, None)?;
                 }
             }
-            for (key, value) in parent_user_data {
-                if touched_user_data.contains_key(key) {
+            for (&key, &value) in &parent {
+                if touched_user_data.contains(key) {
                     continue;
                 }
-                if current.get(key) != Some(value) {
+                if current.get(key).map(Vec::as_slice) != Some(value) {
                     self.storage.corestore_set_user_data(key, Some(value))?;
                 }
             }
-            for (key, value) in touched_user_data {
-                if current.get(key).map(Vec::as_slice) != value.as_deref() {
-                    self.storage
-                        .corestore_set_user_data(key, value.as_deref())?;
+            // An explicit same-value branch write still has ordering semantics.
+            // If the parent changed that key after the atom was created, replay
+            // the branch's current value/deletion even though the isolated state
+            // itself does not need another mutation.
+            for key in touched_user_data {
+                let branch_value = current.get(key).map(Vec::as_slice);
+                let parent_value = parent.get(key.as_str()).copied();
+                if branch_value != parent_value {
+                    self.storage.corestore_set_user_data(key, branch_value)?;
                 }
             }
             let mut changed = false;
@@ -3060,18 +3135,14 @@ impl Hypercore {
             }
             return Ok(());
         }
-        let parent: std::collections::HashMap<&str, &[u8]> = parent_user_data
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_slice()))
-            .collect();
-        let mut changed = false;
 
+        let mut changed = false;
         let stale: Vec<String> = self
             .header
             .user_data
             .iter()
             .filter(|entry| {
-                !touched_user_data.contains_key(&entry.key)
+                !touched_user_data.contains(&entry.key)
                     && !parent.contains_key(entry.key.as_str())
             })
             .map(|entry| entry.key.clone())
@@ -3080,18 +3151,20 @@ impl Hypercore {
             self.header.set_user_data(key, None);
             changed = true;
         }
-        for (key, value) in parent_user_data {
-            if touched_user_data.contains_key(key) {
+        for (&key, &value) in &parent {
+            if touched_user_data.contains(key) {
                 continue;
             }
-            if self.header.user_data(key) != Some(value.as_slice()) {
-                self.header.set_user_data(key.clone(), Some(value.clone()));
+            if self.header.user_data(key) != Some(value) {
+                self.header.set_user_data(key.to_owned(), Some(value.to_vec()));
                 changed = true;
             }
         }
-        for (key, value) in touched_user_data {
-            if self.header.user_data(key) != value.as_deref() {
-                self.header.set_user_data(key.clone(), value.clone());
+        for key in touched_user_data {
+            if self.header.user_data(key) != parent.get(key.as_str()).copied() {
+                // The branch already contains the intended value. Marking the
+                // header dirty is enough to journal it and make the explicit
+                // write win over a newer parent value.
                 changed = true;
             }
         }
@@ -4446,14 +4519,14 @@ impl Hypercore {
         // the corresponding storage writes happen. Preserve checkpoints so a failed I/O
         // does not make a retry skip dirty bitfield pages, tree nodes, truncations, or an
         // oplog header rotation that never actually reached storage.
-        let bitfield_checkpoint = self.bitfield.clone();
-        let tree_checkpoint = self.tree.clone();
+        let bitfield_checkpoint = self.bitfield.flush_checkpoint();
+        let tree_checkpoint = self.tree.take_flush_checkpoint();
         let oplog_checkpoint = self.oplog.clone();
 
         let result = async {
             let infos = self.bitfield.flush();
             self.storage.flush_infos(&infos).await?;
-            let infos = self.tree.flush()?;
+            let infos = MerkleTree::encode_flush_checkpoint(&tree_checkpoint)?;
             self.storage.flush_infos(&infos).await?;
             let infos = self.oplog.flush(&self.header, clear_traces)?;
             self.storage.flush_infos(&infos).await?;
@@ -4462,8 +4535,8 @@ impl Hypercore {
         .await;
 
         if let Err(error) = result {
-            self.bitfield = bitfield_checkpoint;
-            self.tree = tree_checkpoint;
+            self.bitfield.restore_flush_checkpoint(bitfield_checkpoint);
+            self.tree.restore_flush_checkpoint(tree_checkpoint);
             self.oplog = oplog_checkpoint;
             return Err(error);
         }

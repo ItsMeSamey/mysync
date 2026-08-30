@@ -47,6 +47,10 @@ const COLUMN_FAMILY: &str = "corestore";
 const SCHEMA_VERSION: u64 = 2;
 const CORE_VERSION: u64 = 2;
 const TREE_NODE_SIZE: u64 = 40;
+// Lazy tree reads are a cache, not authoritative state. Dirty transaction nodes
+// may temporarily exceed this cap until commit/rollback, but read traversal alone
+// must not retain an unbounded Merkle namespace.
+const CORESTORE_TREE_CACHE_MAX_ENTRIES: usize = 4096;
 const BITFIELD_PAGE_BYTES: u64 = 4096;
 const JS_MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
 const LEGACY_OPLOG_MAX_BYTES: u64 = 8_192 + MAX_OPLOG_ENTRIES_BYTE_SIZE;
@@ -866,6 +870,11 @@ impl CorestoreBatch {
     fn extend(&mut self, other: &Self) {
         self.ops.extend(other.ops.iter().cloned());
     }
+
+    fn append_owned(&mut self, mut other: Self) {
+        self.ops.append(&mut other.ops);
+    }
+
     fn is_empty(&self) -> bool {
         self.ops.is_empty()
     }
@@ -875,10 +884,19 @@ impl CorestoreBatch {
 /// owns one logical batch, while all atomized sessions in the same Corestore
 /// read through the union of those unflushed batches before falling back to
 /// RocksDB. This is the storage-level equivalent of hypercore-storage's View.
+#[derive(Debug, Default)]
+struct CorestoreOverlayState {
+    // Sequence order is the visibility order. Keep it as the primary index so
+    // reads can walk newest-to-oldest without allocating and sorting a scratch
+    // vector on every lookup.
+    by_sequence: BTreeMap<u64, (u64, CorestoreBatch)>,
+    owner_sequence: HashMap<u64, u64>,
+}
+
 #[derive(Debug)]
 struct CorestoreOverlayReader {
     base: Arc<dyn CorestoreReader>,
-    batches: StdMutex<BTreeMap<u64, (u64, CorestoreBatch)>>,
+    batches: StdMutex<CorestoreOverlayState>,
     sequence: AtomicU64,
     owners: AtomicU64,
 }
@@ -887,7 +905,7 @@ impl CorestoreOverlayReader {
     fn new(base: Arc<dyn CorestoreReader>) -> Arc<Self> {
         Arc::new(Self {
             base,
-            batches: StdMutex::new(BTreeMap::new()),
+            batches: StdMutex::new(CorestoreOverlayState::default()),
             sequence: AtomicU64::new(0),
             owners: AtomicU64::new(1),
         })
@@ -899,29 +917,51 @@ impl CorestoreOverlayReader {
 
     fn replace(&self, owner: u64, batch: CorestoreBatch) {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-        self.batches
+        let mut batches = self
+            .batches
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(owner, (sequence, batch));
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = batches.owner_sequence.insert(owner, sequence) {
+            batches.by_sequence.remove(&previous);
+        }
+        batches.by_sequence.insert(sequence, (owner, batch));
+    }
+
+    fn append(&self, owner: u64, batch: CorestoreBatch) {
+        if batch.is_empty() {
+            return;
+        }
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let mut batches = self
+            .batches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut combined = batches
+            .owner_sequence
+            .insert(owner, sequence)
+            .and_then(|previous| batches.by_sequence.remove(&previous))
+            .map_or_else(CorestoreBatch::default, |(_, batch)| batch);
+        combined.append_owned(batch);
+        batches.by_sequence.insert(sequence, (owner, combined));
     }
 
     fn remove(&self, owner: u64) {
-        self.batches
+        let mut batches = self
+            .batches
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&owner);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sequence) = batches.owner_sequence.remove(&owner) {
+            batches.by_sequence.remove(&sequence);
+        }
     }
 
     fn snapshot_batches(&self) -> Vec<(u64, CorestoreBatch)> {
-        let batches = self.batches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut ordered = batches
-            .iter()
-            .map(|(owner, (sequence, batch))| (*sequence, *owner, batch.clone()))
-            .collect::<Vec<_>>();
-        ordered.sort_by_key(|(sequence, _, _)| *sequence);
-        ordered
-            .into_iter()
-            .map(|(_, owner, batch)| (owner, batch))
+        self.batches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .by_sequence
+            .values()
+            .map(|(owner, batch)| (*owner, batch.clone()))
             .collect()
     }
 }
@@ -929,9 +969,7 @@ impl CorestoreOverlayReader {
 impl CorestoreReader for CorestoreOverlayReader {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
         let batches = self.batches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut ordered = batches.values().collect::<Vec<_>>();
-        ordered.sort_by_key(|(sequence, _)| *sequence);
-        for (_, batch) in ordered.into_iter().rev() {
+        for (_, batch) in batches.by_sequence.values().rev() {
             for op in batch.ops.iter().rev() {
                 match op {
                     CorestoreOp::Put(candidate, value) if candidate.as_ref() == key => {
@@ -961,9 +999,7 @@ impl CorestoreReader for CorestoreOverlayReader {
             .map(|(key, value)| (key.into_vec(), value.into_vec()))
             .collect::<BTreeMap<_, _>>();
         let batches = self.batches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut ordered = batches.values().collect::<Vec<_>>();
-        ordered.sort_by_key(|(sequence, _)| *sequence);
-        for (_, batch) in ordered {
+        for (_, batch) in batches.by_sequence.values() {
             for op in &batch.ops {
                 match op {
                     CorestoreOp::Put(key, value) if key.starts_with(prefix) => {
@@ -1001,7 +1037,7 @@ struct StagedCommit {
     timestamp: u64,
     tree_length: u64,
     data_length: u64,
-    user_data: HashMap<String, Vec<u8>>,
+    user_data: HashMap<String, Arc<[u8]>>,
     group: Option<GroupRecord>,
 }
 
@@ -1734,7 +1770,7 @@ impl DataOverlay {
 struct CorestoreDataView {
     reader: Arc<dyn CorestoreReader>,
     data_pointer: u64,
-    dependencies: Arc<StdMutex<Vec<DependencyRecord>>>,
+    dependencies: Arc<StdMutex<Arc<[DependencyRecord]>>>,
     tree: Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
     tree_length: Arc<StdMutex<u64>>,
     overlay: Arc<StdMutex<DataOverlay>>,
@@ -1744,7 +1780,7 @@ impl CorestoreDataView {
     fn new(
         reader: Arc<dyn CorestoreReader>,
         data_pointer: u64,
-        dependencies: Arc<StdMutex<Vec<DependencyRecord>>>,
+        dependencies: Arc<StdMutex<Arc<[DependencyRecord]>>>,
         tree: Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
         tree_length: Arc<StdMutex<u64>>,
         overlay: Arc<StdMutex<DataOverlay>>,
@@ -1816,12 +1852,7 @@ impl CorestoreDataView {
             {
                 continue;
             }
-            let data_pointer = find_block_dependency(
-                &self
-                    .dependencies
-                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
-                index,
-            )
+            let data_pointer = find_block_dependency(&dependencies, index)
             .map_or(self.data_pointer, |dependency| dependency.data_pointer);
             let Some(block) = self
                 .reader
@@ -2010,8 +2041,12 @@ fn effective_tree_meta(
             context: Some("Corestore tree key/value index mismatch".into()),
         });
     }
-    lock_unpoison(cache)
-        .insert(index, node);
+    {
+        let mut cache = lock_unpoison(cache);
+        if cache.len() < CORESTORE_TREE_CACHE_MAX_ENTRIES {
+            cache.insert(index, node);
+        }
+    }
     Ok(Some(node))
 }
 
@@ -2294,9 +2329,9 @@ pub(crate) struct CorestoreRuntime {
     binding: Option<CoreBinding>,
     tree: Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
     tree_length: Arc<StdMutex<u64>>,
-    dependencies: Arc<StdMutex<Vec<DependencyRecord>>>,
+    dependencies: Arc<StdMutex<Arc<[DependencyRecord]>>>,
     data_overlay: Option<Arc<StdMutex<DataOverlay>>>,
-    user_data: HashMap<String, Vec<u8>>,
+    user_data: HashMap<String, Arc<[u8]>>,
     group: Option<GroupRecord>,
     group_key: Option<[u8; 32]>,
     head_timestamp: u64,
@@ -2346,7 +2381,7 @@ impl CorestoreRuntime {
             binding: Some(binding),
             tree: Arc::new(StdMutex::new(BTreeMap::new())),
             tree_length: Arc::new(StdMutex::new(tree_length)),
-            dependencies: Arc::new(StdMutex::new(dependencies)),
+            dependencies: Arc::new(StdMutex::new(Arc::from(dependencies))),
             data_overlay: None,
             user_data: HashMap::new(),
             group_key: group.as_ref().and_then(|group| group.key),
@@ -2386,7 +2421,7 @@ impl CorestoreRuntime {
             binding: None,
             tree: Arc::new(StdMutex::new(BTreeMap::new())),
             tree_length: Arc::new(StdMutex::new(0)),
-            dependencies: Arc::new(StdMutex::new(Vec::new())),
+            dependencies: Arc::new(StdMutex::new(Arc::from(Vec::<DependencyRecord>::new()))),
             data_overlay: None,
             user_data: HashMap::new(),
             group: None,
@@ -2493,7 +2528,27 @@ impl CorestoreRuntime {
         index: u64,
         value: &[u8],
     ) -> Result<(), HypercoreError> {
-        self.stage_block_op(PendingBlockOp::Put(index, value.to_vec()))
+        if self.snapshotted {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot write through a Corestore snapshot".into(),
+            });
+        }
+        if self.transaction.is_some() {
+            let binding = self.binding.as_ref().ok_or_else(|| {
+                HypercoreError::InvalidOperation {
+                    context:
+                        "Cannot stage a transactional Corestore block before core initialization"
+                            .into(),
+                }
+            })?;
+            return self.push_transaction_direct_op(CorestoreOp::Put(
+                Arc::from(key_block(binding.data_pointer, index)),
+                Arc::from(value),
+            ));
+        }
+        self.pending_blocks
+            .push(PendingBlockOp::Put(index, value.to_vec()));
+        Ok(())
     }
 
     pub(crate) fn stage_block_delete_range(
@@ -2501,44 +2556,41 @@ impl CorestoreRuntime {
         start: u64,
         end: Option<u64>,
     ) -> Result<(), HypercoreError> {
-        self.stage_block_op(PendingBlockOp::DeleteRange(start, end))
-    }
-
-    fn stage_block_op(&mut self, op: PendingBlockOp) -> Result<(), HypercoreError> {
         if self.snapshotted {
             return Err(HypercoreError::InvalidOperation {
                 context: "Cannot write through a Corestore snapshot".into(),
             });
         }
-        if let Some(transaction) = self.transaction.as_mut() {
-            let binding =
-                self.binding
-                    .as_ref()
-                    .ok_or_else(|| {
-                        HypercoreError::InvalidOperation {
+        if self.transaction.is_some() {
+            let binding = self.binding.as_ref().ok_or_else(|| {
+                HypercoreError::InvalidOperation {
                     context:
                         "Cannot stage a transactional Corestore block before core initialization"
                             .into(),
                 }
-                    })?;
-            match op {
-                PendingBlockOp::Put(index, value) => transaction.direct.ops.push(CorestoreOp::Put(
-                    Arc::from(key_block(binding.data_pointer, index)),
-                    Arc::from(value),
+            })?;
+            return self.push_transaction_direct_op(CorestoreOp::DeleteRange(
+                Arc::from(key_block(binding.data_pointer, start)),
+                Arc::from(end.map_or_else(
+                    || key_block_infinity(binding.data_pointer),
+                    |end| key_block(binding.data_pointer, end),
                 )),
-                PendingBlockOp::DeleteRange(start, end) => {
-                    transaction.direct.ops.push(CorestoreOp::DeleteRange(
-                        Arc::from(key_block(binding.data_pointer, start)),
-                        Arc::from(end.map_or_else(
-                            || key_block_infinity(binding.data_pointer),
-                            |end| key_block(binding.data_pointer, end),
-                        )),
-                    ))
-                }
+            ));
+        }
+        self.pending_blocks
+            .push(PendingBlockOp::DeleteRange(start, end));
+        Ok(())
+    }
+
+    fn push_transaction_direct_op(&mut self, op: CorestoreOp) -> Result<(), HypercoreError> {
+        let transaction = self.transaction.as_mut().ok_or_else(|| {
+            HypercoreError::InvalidOperation {
+                context: "No Corestore storage transaction is active".into(),
             }
-            self.refresh_atom_transaction_view();
-        } else {
-            self.pending_blocks.push(op);
+        })?;
+        transaction.direct.ops.push(op.clone());
+        if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
+            view.append(owner, CorestoreBatch { ops: vec![op] });
         }
         Ok(())
     }
@@ -2686,8 +2738,10 @@ impl CorestoreRuntime {
             });
         }
         if let Some(transaction) = self.transaction.as_mut() {
-            transaction.direct.extend(&batch);
-            self.refresh_atom_transaction_view();
+            if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
+                view.append(owner, batch.clone());
+            }
+            transaction.direct.append_owned(batch);
             return Ok(());
         }
         let _guard = self
@@ -2964,7 +3018,7 @@ impl CorestoreRuntime {
         *self
             .dependencies
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = dependencies;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::from(dependencies);
         Ok(())
     }
 
@@ -3009,7 +3063,7 @@ impl CorestoreRuntime {
             binding: Some(binding.clone()),
             tree: Arc::new(StdMutex::new(BTreeMap::new())),
             tree_length: Arc::new(StdMutex::new(0)),
-            dependencies: Arc::new(StdMutex::new(binding.dependencies.clone())),
+            dependencies: Arc::new(StdMutex::new(Arc::from(binding.dependencies.clone()))),
             data_overlay: None,
             user_data: HashMap::new(),
             group: None,
@@ -3267,6 +3321,7 @@ impl CorestoreRuntime {
         if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
             view.remove(owner);
         }
+        self.prune_tree_cache();
         Ok(())
     }
 
@@ -3282,6 +3337,15 @@ impl CorestoreRuntime {
         }
     }
 
+    fn prune_tree_cache(&self) {
+        let mut tree = lock_unpoison(&self.tree);
+        while tree.len() > CORESTORE_TREE_CACHE_MAX_ENTRIES {
+            // Keep the highest flat-tree indices. They are normally the newest
+            // append frontier and therefore the most useful entries to retain.
+            tree.pop_first();
+        }
+    }
+
     fn apply_staged(&mut self, staged: StagedCommit) {
         self.binding = Some(staged.binding);
         self.head_timestamp = staged.timestamp;
@@ -3293,6 +3357,7 @@ impl CorestoreRuntime {
         self.group = staged.group;
         self.pending.clear();
         self.pending_blocks.clear();
+        self.prune_tree_cache();
         if let Some(overlay) = &self.data_overlay {
             overlay
                 .lock()
@@ -3363,7 +3428,8 @@ impl CorestoreRuntime {
         *self
             .dependencies
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = binding.dependencies.clone();
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Arc::from(binding.dependencies.clone());
         // User data is keyed local metadata in HypercoreStorage. Do not scan
         // the complete namespace during open; point reads and explicit
         // enumeration use the logical Corestore reader on demand.
@@ -3720,7 +3786,7 @@ impl CorestoreRuntime {
         binding: &CoreBinding,
         header: &Header,
         timestamp: u64,
-    ) -> Result<HashMap<String, Vec<u8>>, HypercoreError> {
+    ) -> Result<HashMap<String, Arc<[u8]>>, HypercoreError> {
         let auth = AuthRecord {
             key: header.key,
             discovery_key: binding.discovery_key,
@@ -3760,19 +3826,25 @@ impl CorestoreRuntime {
             }),
         );
 
-        let next: HashMap<_, _> = header
-            .user_data
-            .iter()
-            .map(|kv| (kv.key.clone(), kv.value.clone()))
-            .collect();
+        let mut next = HashMap::with_capacity(header.user_data.len());
+        for entry in &header.user_data {
+            if let Some(existing) = self.user_data.get(&entry.key)
+                && existing.as_ref() == entry.value.as_slice()
+            {
+                next.insert(entry.key.clone(), existing.clone());
+                continue;
+            }
+
+            let value: Arc<[u8]> = Arc::from(entry.value.as_slice());
+            batch.ops.push(CorestoreOp::Put(
+                Arc::from(key_user_data(binding.data_pointer, &entry.key)),
+                value.clone(),
+            ));
+            next.insert(entry.key.clone(), value);
+        }
         for key in self.user_data.keys() {
             if !next.contains_key(key) {
                 batch.delete_cf(cf, key_user_data(binding.data_pointer, key));
-            }
-        }
-        for (key, value) in &next {
-            if self.user_data.get(key) != Some(value) {
-                batch.put_cf(cf, key_user_data(binding.data_pointer, key), value);
             }
         }
         Ok(next)

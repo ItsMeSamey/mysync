@@ -42,6 +42,13 @@ pub(super) const NODE_SIZE: u64 = 40;
 // larger flat-tree indices before arithmetic can wrap the storage offset.
 pub(crate) const MAX_TREE_INDEX: u64 = u64::MAX / NODE_SIZE;
 
+#[derive(Debug)]
+pub(crate) struct MerkleTreeFlushCheckpoint {
+    unflushed: IntMap<Node>,
+    truncated: bool,
+    truncate_to: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LogicalSeekResult {
     Found(u64, u64),
@@ -217,6 +224,73 @@ impl MerkleTree {
         }
 
         Ok(())
+    }
+
+    /// Move the pending persistence state out of the tree without cloning it.
+    /// The checkpoint can be restored after a failed storage write.
+    pub(crate) fn take_flush_checkpoint(&mut self) -> MerkleTreeFlushCheckpoint {
+        MerkleTreeFlushCheckpoint {
+            unflushed: std::mem::take(&mut self.unflushed),
+            truncated: std::mem::replace(&mut self.truncated, false),
+            truncate_to: std::mem::take(&mut self.truncate_to),
+        }
+    }
+
+    /// Encode a moved flush checkpoint while retaining the nodes for rollback.
+    pub(crate) fn encode_flush_checkpoint(
+        checkpoint: &MerkleTreeFlushCheckpoint,
+    ) -> Result<Box<[StoreInfo]>, HypercoreError> {
+        let mut infos_to_flush = Vec::with_capacity(
+            checkpoint.unflushed.len() + usize::from(checkpoint.truncated),
+        );
+        if checkpoint.truncated {
+            let offset = if checkpoint.truncate_to == 0 {
+                0
+            } else {
+                (checkpoint.truncate_to - 1) * 80 + 40
+            };
+            infos_to_flush.push(StoreInfo::new_truncate(Store::Tree, offset));
+        }
+        for (_, node) in checkpoint.unflushed.iter() {
+            let buffer = (|| {
+                let hash = as_array::<32>(&node.hash)?;
+                Ok::<Box<[u8]>, EncodingError>(to_encoded_bytes!(
+                    node.length.as_fixed_width(),
+                    hash
+                ))
+            })()?;
+            let offset = node.index.checked_mul(NODE_SIZE).ok_or_else(|| {
+                HypercoreError::BadArgument {
+                    context: "Merkle tree flush offset overflow".into(),
+                }
+            })?;
+            infos_to_flush.push(StoreInfo::new_content_owned(Store::Tree, offset, buffer));
+        }
+        Ok(infos_to_flush.into_boxed_slice())
+    }
+
+    /// Restore a moved flush checkpoint after persistence failed.
+    pub(crate) fn restore_flush_checkpoint(&mut self, checkpoint: MerkleTreeFlushCheckpoint) {
+        // There cannot normally be new pending writes while an exclusive `&mut self`
+        // flush is awaiting storage. Merge defensively so a future caller cannot lose them.
+        let MerkleTreeFlushCheckpoint {
+            mut unflushed,
+            truncated,
+            truncate_to,
+        } = checkpoint;
+        for (index, node) in unflushed.drain() {
+            if self.unflushed.get(index).is_none() {
+                self.unflushed.insert(index, node);
+            }
+        }
+        if truncated {
+            self.truncate_to = if self.truncated {
+                self.truncate_to.min(truncate_to)
+            } else {
+                truncate_to
+            };
+            self.truncated = true;
+        }
     }
 
     /// Flush committed made changes to the tree
@@ -2389,6 +2463,37 @@ impl NodeQueue {
 #[cfg(test)]
 mod storage_codec_tests {
     use super::*;
+
+    #[test]
+    fn flush_checkpoint_restores_pending_nodes_without_cloning_tree_state() {
+        let mut tree = MerkleTree {
+            roots: Vec::new(),
+            length: 0,
+            byte_length: 0,
+            fork: 0,
+            signature: None,
+            unflushed: IntMap::new(),
+            truncated: false,
+            truncate_to: 0,
+            #[cfg(feature = "cache")]
+            node_cache: None,
+        };
+        tree.add_node(block_node(0, b"pending"));
+        tree.truncated = true;
+        tree.truncate_to = 3;
+
+        let checkpoint = tree.take_flush_checkpoint();
+        assert!(tree.unflushed.is_empty());
+        assert!(!tree.truncated);
+        assert_eq!(tree.truncate_to, 0);
+        let infos = MerkleTree::encode_flush_checkpoint(&checkpoint).unwrap();
+        assert_eq!(infos.len(), 2);
+
+        tree.restore_flush_checkpoint(checkpoint);
+        assert!(tree.unflushed.get(0).is_some());
+        assert!(tree.truncated);
+        assert_eq!(tree.truncate_to, 3);
+    }
 
     #[test]
     fn stored_tree_node_rejects_unsafe_javascript_uint64_length() {

@@ -1992,7 +1992,7 @@ impl CorestoreReader for CorestoreDb {
 
 #[derive(Debug, Clone)]
 enum DataPatch {
-    Write { offset: u64, data: Box<[u8]> },
+    Write { offset: u64, data: Arc<[u8]> },
     Zero { start: u64, end: u64 },
     // A fully shadowed patch whose payload can no longer affect the current
     // overlay or any active rollback checkpoint.
@@ -2204,6 +2204,70 @@ impl DataOverlay {
             .is_some_and(|(_, &covered_end)| covered_end >= end)
     }
 
+    fn read_snapshot(&self, offset: u64, end: u64) -> DataOverlayReadSnapshot {
+        let coverage_start = self
+            .coverage
+            .range(..=offset)
+            .next_back()
+            .filter(|&(_, &covered_end)| covered_end > offset)
+            .map_or(offset, |(&covered_start, _)| covered_start);
+        let coverage = self
+            .coverage
+            .range(coverage_start..end)
+            .filter_map(|(&covered_start, &covered_end)| {
+                let start = offset.max(covered_start);
+                let stop = end.min(covered_end);
+                (start < stop).then_some((start, stop))
+            })
+            .collect();
+        let mut segments = Vec::new();
+
+        let mut push_segment = |segment_start: u64, segment_end: u64, patch_index: usize| {
+            let start = offset.max(segment_start);
+            let stop = end.min(segment_end);
+            if start >= stop {
+                return;
+            }
+            match &self.patches[patch_index] {
+                DataPatch::Write {
+                    offset: patch_start,
+                    data,
+                } => segments.push(DataOverlayReadSegment::Write {
+                    start,
+                    end: stop,
+                    patch_start: *patch_start,
+                    data: data.clone(),
+                }),
+                DataPatch::Zero { .. } => {
+                    segments.push(DataOverlayReadSegment::Zero { start, end: stop });
+                }
+                DataPatch::Discarded => {
+                    unreachable!("visible data overlay segment references a discarded patch")
+                }
+            }
+        };
+
+        if let Some((&segment_start, &(segment_end, patch_index))) =
+            self.segments.range(..offset).next_back()
+        {
+            if segment_end > offset {
+                push_segment(segment_start, segment_end, patch_index);
+            }
+        }
+        for (&segment_start, &(segment_end, patch_index)) in self.segments.range(offset..end) {
+            push_segment(segment_start, segment_end, patch_index);
+        }
+
+        DataOverlayReadSnapshot {
+            logical_len: self.len,
+            base_len: self.base_len,
+            read_start: offset,
+            read_end: end,
+            coverage,
+            segments,
+        }
+    }
+
     fn apply_segment(
         &self,
         segment_start: u64,
@@ -2268,6 +2332,67 @@ impl DataOverlay {
     }
 }
 
+#[derive(Debug, Clone)]
+enum DataOverlayReadSegment {
+    Write {
+        start: u64,
+        end: u64,
+        patch_start: u64,
+        data: Arc<[u8]>,
+    },
+    Zero {
+        start: u64,
+        end: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DataOverlayReadSnapshot {
+    logical_len: u64,
+    base_len: u64,
+    read_start: u64,
+    read_end: u64,
+    coverage: Vec<(u64, u64)>,
+    segments: Vec<DataOverlayReadSegment>,
+}
+
+impl DataOverlayReadSnapshot {
+    fn covers(&self, start: u64, end: u64) -> bool {
+        let start = start.max(self.read_start);
+        let end = end.min(self.read_end);
+        if start >= end {
+            return true;
+        }
+        let index = self
+            .coverage
+            .partition_point(|&(range_start, _)| range_start <= start);
+        index != 0 && self.coverage[index - 1].1 >= end
+    }
+
+    fn apply(&self, offset: u64, bytes: &mut [u8]) {
+        for segment in &self.segments {
+            match segment {
+                DataOverlayReadSegment::Write {
+                    start,
+                    end,
+                    patch_start,
+                    data,
+                } => {
+                    let dst = (*start - offset) as usize;
+                    let src = (*start - *patch_start) as usize;
+                    let amount = (*end - *start) as usize;
+                    bytes[dst..dst + amount].copy_from_slice(&data[src..src + amount]);
+                }
+                DataOverlayReadSegment::Zero { start, end } => {
+                    let dst = (*start - offset) as usize;
+                    let amount = (*end - *start) as usize;
+                    bytes[dst..dst + amount].fill(0);
+                }
+            }
+        }
+    }
+}
+
 /// Lazy view of Hypercore's packed Data store.
 ///
 /// Corestore already stores blocks as individually keyed values, so copying
@@ -2305,7 +2430,12 @@ impl CorestoreDataView {
         }
     }
 
-    fn base_read(&self, offset: u64, length: u64) -> Result<Vec<u8>, RandomAccessError> {
+    fn base_read(
+        &self,
+        offset: u64,
+        length: u64,
+        overlay: &DataOverlayReadSnapshot,
+    ) -> Result<Vec<u8>, RandomAccessError> {
         let amount = usize::try_from(length).map_err(|_| RandomAccessError::OutOfBounds {
             offset,
             end: offset.checked_add(length),
@@ -2316,24 +2446,17 @@ impl CorestoreDataView {
             return Ok(out);
         }
 
-        let overlay = self
-            .overlay
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let logical_len = overlay.len;
-        let base_len = overlay.base_len;
-        drop(overlay);
         let end = offset
             .checked_add(length)
             .ok_or(RandomAccessError::OutOfBounds {
                 offset,
                 end: None,
-                length: logical_len,
+                length: overlay.logical_len,
             })?;
-        if offset >= base_len {
+        if offset >= overlay.base_len {
             return Ok(out);
         }
-        let base_end = end.min(base_len);
+        let base_end = end.min(overlay.base_len);
         let dependencies = self
             .dependencies
             .lock()
@@ -2355,7 +2478,7 @@ impl CorestoreDataView {
                 let block_end = block_start.checked_add(block_size).ok_or_else(|| {
                     random_access_error(overflow("data block end"))
                 })?;
-                if lock_unpoison(&self.overlay).covers(block_start, block_end) {
+                if overlay.covers(block_start, block_end) {
                     return Ok(());
                 }
                 let data_pointer = find_block_dependency(&dependencies, index)
@@ -2414,38 +2537,33 @@ impl RandomAccess for CorestoreDataView {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         overlay.push(DataPatch::Write {
             offset,
-            data: data.to_vec().into_boxed_slice(),
+            data: Arc::from(data),
         });
         overlay.len = overlay.len.max(end);
         Ok(())
     }
 
     async fn read(&mut self, offset: u64, length: u64) -> Result<Vec<u8>, RandomAccessError> {
+        let overlay = lock_unpoison(&self.overlay);
         let end = offset
             .checked_add(length)
             .ok_or(RandomAccessError::OutOfBounds {
                 offset,
                 end: None,
-                length: self
-                    .overlay
-                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .len,
+                length: overlay.len,
             })?;
-        let logical_len = self
-            .overlay
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len;
-        if end > logical_len {
+        if end > overlay.len {
             return Err(RandomAccessError::OutOfBounds {
                 offset,
                 end: Some(end),
-                length: logical_len,
+                length: overlay.len,
             });
         }
-        let mut out = self.base_read(offset, length)?;
-        lock_unpoison(&self.overlay)
-            .apply(offset, &mut out);
+        let snapshot = overlay.read_snapshot(offset, end);
+        drop(overlay);
+
+        let mut out = self.base_read(offset, length, &snapshot)?;
+        snapshot.apply(offset, &mut out);
         Ok(out)
     }
 
@@ -6926,7 +7044,7 @@ mod tests {
         let mut overlay = DataOverlay::new(10);
         overlay.push(DataPatch::Write {
             offset: 2,
-            data: vec![1, 2, 3].into_boxed_slice(),
+            data: vec![1, 2, 3].into(),
         });
         let checkpoint = overlay.checkpoint();
         overlay.push(DataPatch::Zero { start: 0, end: 10 });
@@ -6945,7 +7063,7 @@ mod tests {
         let mut overlay = DataOverlay::new(20);
         overlay.push(DataPatch::Write {
             offset: 4,
-            data: vec![1; 4].into_boxed_slice(),
+            data: vec![1; 4].into(),
         });
         overlay.push(DataPatch::Zero { start: 8, end: 12 });
         assert!(overlay.covers(4, 12));
@@ -7065,11 +7183,11 @@ mod tests {
         let mut overlay = DataOverlay::new(16);
         overlay.push(DataPatch::Write {
             offset: 0,
-            data: vec![1; 16].into_boxed_slice(),
+            data: vec![1; 16].into(),
         });
         overlay.push(DataPatch::Write {
             offset: 0,
-            data: vec![2; 16].into_boxed_slice(),
+            data: vec![2; 16].into(),
         });
 
         assert!(matches!(overlay.patches[0], DataPatch::Discarded));
@@ -7083,12 +7201,12 @@ mod tests {
         let mut overlay = DataOverlay::new(16);
         overlay.push(DataPatch::Write {
             offset: 0,
-            data: vec![1; 16].into_boxed_slice(),
+            data: vec![1; 16].into(),
         });
         let checkpoint = overlay.checkpoint();
         overlay.push(DataPatch::Write {
             offset: 0,
-            data: vec![2; 16].into_boxed_slice(),
+            data: vec![2; 16].into(),
         });
 
         assert!(matches!(overlay.patches[0], DataPatch::Write { .. }));
@@ -7099,11 +7217,32 @@ mod tests {
     }
 
     #[test]
+    fn data_overlay_read_snapshot_is_stable_after_mutation() {
+        let mut overlay = DataOverlay::new(8);
+        overlay.push(DataPatch::Write {
+            offset: 2,
+            data: vec![1, 2, 3, 4].into(),
+        });
+        let snapshot = overlay.read_snapshot(0, 8);
+
+        overlay.push(DataPatch::Zero { start: 0, end: 8 });
+        let mut bytes = vec![9; 8];
+        snapshot.apply(0, &mut bytes);
+
+        assert_eq!(bytes, vec![9, 9, 1, 2, 3, 4, 9, 9]);
+        assert!(snapshot.covers(2, 6));
+        assert!(!snapshot.covers(0, 8));
+
+        let partial = overlay.read_snapshot(2, 6);
+        assert!(partial.covers(0, 8));
+    }
+
+    #[test]
     fn data_overlay_native_commit_advances_synthetic_packed_length() {
         let mut overlay = DataOverlay::new(4);
         overlay.push(DataPatch::Write {
             offset: 4,
-            data: vec![1, 2, 3].into_boxed_slice(),
+            data: vec![1, 2, 3].into(),
         });
         overlay.commit(7);
 

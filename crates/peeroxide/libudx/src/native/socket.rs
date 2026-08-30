@@ -295,6 +295,7 @@ impl UdxSocketInner {
             send_lock: Arc::clone(&self.send_lock),
             counters: Arc::clone(&self.counters),
             runtime: Arc::clone(&self.runtime),
+            stream_counters: None,
             socket_id: self.id,
         };
         let (tx, mut rx) = mpsc::channel::<OutboundDatagram>(MAX_UNRELIABLE_SEND_BACKLOG);
@@ -363,17 +364,33 @@ pub(crate) struct SocketSender {
     send_lock: Arc<Mutex<()>>,
     counters: Arc<SocketCounters>,
     runtime: Arc<RuntimeHandle>,
+    stream_counters: Option<Arc<super::stream::StreamTrafficCounters>>,
     pub(crate) socket_id: u64,
 }
 
 impl SocketSender {
+    pub(crate) fn with_stream_counters(
+        mut self,
+        counters: Arc<super::stream::StreamTrafficCounters>,
+    ) -> Self {
+        self.stream_counters = Some(counters);
+        self
+    }
+
+    fn record_send(&self, bytes: usize) {
+        self.counters.record_send(&self.runtime, bytes);
+        if let Some(counters) = &self.stream_counters {
+            counters.record_send(bytes);
+        }
+    }
+
     pub(crate) fn try_send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
         let result = {
             let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.udp.try_send_to(data, addr)
         };
         if let Ok(bytes) = result {
-            self.counters.record_send(&self.runtime, bytes);
+            self.record_send(bytes);
         }
         result
     }
@@ -387,7 +404,7 @@ impl SocketSender {
             match result {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.udp.writable().await?,
                 Ok(bytes) => {
-                    self.counters.record_send(&self.runtime, bytes);
+                    self.record_send(bytes);
                     return Ok(bytes);
                 }
                 Err(error) => return Err(error),
@@ -414,7 +431,7 @@ impl SocketSender {
             match result {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.udp.writable().await?,
                 Ok(bytes) => {
-                    self.counters.record_send(&self.runtime, bytes);
+                    self.record_send(bytes);
                     return Ok(bytes);
                 }
                 Err(error) => return Err(error),
@@ -619,6 +636,7 @@ impl UdxSocket {
             send_lock: Arc::clone(&self.inner.send_lock),
             counters: Arc::clone(&self.inner.counters),
             runtime: Arc::clone(&self.inner.runtime),
+            stream_counters: None,
             socket_id: self.inner.id,
         })
     }

@@ -221,7 +221,7 @@ impl UdxStreamControl {
         remote_id: u32,
         remote_addr: std::net::SocketAddr,
     ) -> UdxResult<UdxRouteChange> {
-        let udp = socket.sender()?;
+        let udp = super::stream::stream_socket_sender(&self.inner, socket)?;
         let (observed_tx, observed_rx) = oneshot::channel();
         let generation = self
             .inner
@@ -256,7 +256,7 @@ impl UdxStreamControl {
         remote_addr: std::net::SocketAddr,
         handoff: Option<super::stream::UdxStreamHandoff>,
     ) -> UdxResult<UdxRouteChange> {
-        let udp = socket.sender()?;
+        let udp = super::stream::stream_socket_sender(&self.inner, socket)?;
         let (observed_tx, observed_rx) = oneshot::channel();
         let generation = self
             .inner
@@ -295,7 +295,7 @@ impl UdxStreamControl {
         remote_id: u32,
         remote_addr: std::net::SocketAddr,
     ) -> UdxResult<()> {
-        let udp = socket.sender()?;
+        let udp = super::stream::stream_socket_sender(&self.inner, socket)?;
         self.registration.register(socket)?;
         self.inner
             .lock()
@@ -317,7 +317,7 @@ impl UdxStreamControl {
         remote_id: u32,
         remote_addr: std::net::SocketAddr,
     ) -> UdxResult<()> {
-        let udp = socket.sender()?;
+        let udp = super::stream::stream_socket_sender(&self.inner, socket)?;
         self.registration.register_replacing(socket)?;
         self.inner
             .lock()

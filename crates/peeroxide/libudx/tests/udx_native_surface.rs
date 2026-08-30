@@ -180,3 +180,37 @@ async fn stream_observability_and_interactive_mode_are_public() {
     assert_eq!(control.cwnd(), 10);
     assert_eq!(control.inflight(), 0);
 }
+
+#[tokio::test]
+async fn stream_transport_counters_include_udx_datagrams() {
+    common::with_timeout(common::DEFAULT_TIMEOUT, async {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let (stream_a, mut stream_b, socket_a, socket_b) =
+            common::create_connected_pair(&runtime).await;
+        let payload = b"transport counters";
+
+        stream_a.write(payload).await.expect("write");
+        stream_a.flush().await.expect("flush");
+        let received = stream_b
+            .read()
+            .await
+            .expect("read")
+            .expect("stream payload");
+        assert_eq!(received, payload);
+
+        let sent = stream_a.stats();
+        let received = stream_b.stats();
+        assert_eq!(sent.raw_bytes_written, payload.len() as u64);
+        assert_eq!(received.raw_bytes_read, payload.len() as u64);
+        assert!(sent.packets_transmitted >= 1);
+        assert!(received.packets_received >= 1);
+        assert!(sent.bytes_transmitted >= payload.len() as u64 + 20);
+        assert!(received.bytes_received >= payload.len() as u64 + 20);
+        assert!(sent.bytes_transmitted > sent.raw_bytes_written);
+        assert!(received.bytes_received > received.raw_bytes_read);
+
+        assert!(socket_a.stats().bytes_transmitted >= sent.bytes_transmitted);
+        assert!(socket_b.stats().bytes_received >= received.bytes_received);
+    })
+    .await;
+}

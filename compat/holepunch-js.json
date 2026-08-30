@@ -103,8 +103,7 @@
       "wire_storage": "exact",
       "feature_state": "implemented-unverified",
       "known_gaps": [
-        "runtime/socket packetsDroppedByKernel parity (Rust exposes bounded-ingress backpressure drops separately)",
-        "exact udx-native stream-level packet/transport-byte counters"
+        "runtime/socket packetsDroppedByKernel parity (Rust exposes bounded-ingress backpressure drops separately)"
       ],
       "implemented": {
         "ip-helper-facade": "implemented-unverified",
@@ -115,13 +114,14 @@
         "multicast-membership": "implemented-unverified",
         "runtime-socket-transfer-counters": "implemented-unverified",
         "setInteractive-equivalent": "implemented-unverified",
-        "rtt-cwnd-inflight-rto-retransmit-bbr-observability": "implemented-unverified"
+        "rtt-cwnd-inflight-rto-retransmit-bbr-observability": "implemented-unverified",
+        "stream-transport-byte-packet-counters": "implemented-unverified"
       },
       "stronger_equivalents": [
         "bounded Rust ingress queues expose explicit backpressure-drop counters",
         "typed SocketAddr/IpAddr APIs reject malformed endpoints before transport setup"
       ],
-      "notes": "udx-native 1.21.1 wrapper/system surface was re-audited against current JS. Rust-only public-surface tests cover IP helpers, family-constrained lookup, interface watcher watch/unwatch/destroy lifecycle, socket bind flags/buffers, loopback transfer counters, IPv6-only validation, stream observability and interactive mode. Existing Node wire oracles remain unavailable in this VM because the udx-native npm package is not installed; these rows therefore remain implemented-unverified rather than exact."
+      "notes": "udx-native 1.21.1 wrapper/system surface was re-audited against current JS. Rust-only public-surface tests cover IP helpers, family-constrained lookup, interface watcher watch/unwatch/destroy lifecycle, socket bind flags/buffers, loopback runtime/socket transfer counters, IPv6-only validation, exact-shape full-UDX-datagram stream byte/packet counters, stream observability and interactive mode. bbrBandwidth now follows libudx udx_stream_get_bw units (payload bytes/second). Existing Node wire oracles remain unavailable in this VM because the udx-native npm package is not installed; these rows therefore remain implemented-unverified rather than exact."
     },
     {
       "rust": "peeroxide-dht",

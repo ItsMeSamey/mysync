@@ -277,8 +277,12 @@ impl CongestionController {
         self.bbr.mode() as u8
     }
 
+    /// Returns the BBR bottleneck-bandwidth estimate in payload bytes/second,
+    /// matching `libudx` `udx_stream_get_bw()`. The controller stores bandwidth
+    /// internally as packets/ms, so convert using the current MSS and truncate
+    /// to the integer byte-rate exposed by the C implementation.
     pub(crate) fn bbr_bandwidth(&self) -> f64 {
-        self.bbr.bandwidth()
+        (self.bbr.bandwidth() * 1000.0 * f64::from(self.mss)) as u64 as f64
     }
 
     pub(crate) fn can_send(&self, inflight: u32, send_rwnd: u32) -> bool {

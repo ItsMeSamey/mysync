@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
 use std::time::{Duration, Instant};
@@ -459,6 +460,35 @@ type FirewallHook =
 
 // ── StreamInner ──────────────────────────────────────────────────────────────
 
+#[derive(Default)]
+pub(crate) struct StreamTrafficCounters {
+    bytes_tx: AtomicU64,
+    packets_tx: AtomicU64,
+    bytes_rx: AtomicU64,
+    packets_rx: AtomicU64,
+}
+
+impl StreamTrafficCounters {
+    pub(crate) fn record_send(&self, bytes: usize) {
+        self.bytes_tx.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.packets_tx.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_recv(&self, bytes: usize) {
+        self.bytes_rx.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.packets_rx.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.bytes_tx.load(Ordering::Relaxed),
+            self.packets_tx.load(Ordering::Relaxed),
+            self.bytes_rx.load(Ordering::Relaxed),
+            self.packets_rx.load(Ordering::Relaxed),
+        )
+    }
+}
+
 pub(crate) struct StreamInner {
     // ── Connection identity ──
     pub(crate) remote_id: u32,
@@ -491,6 +521,8 @@ pub(crate) struct StreamInner {
     pub(crate) raw_bytes_written: u64,
     /// Application/stream bytes delivered from the remote peer.
     pub(crate) raw_bytes_read: u64,
+    /// Full UDX datagram counters, matching `udx-native` stream observability.
+    pub(crate) traffic: Arc<StreamTrafficCounters>,
 
     // ── RTT estimation (Jacobson/Karels, matching C libudx constants) ──
     srtt: u32,
@@ -1543,9 +1575,21 @@ pub struct UdxStreamStats {
     pub retransmits: u64,
     pub fast_recoveries: u64,
     pub bbr_state: u8,
-    /// BBR bottleneck-bandwidth estimate in packets per millisecond.
+    /// BBR bottleneck-bandwidth estimate in payload bytes per second, matching
+    /// `udx-native`'s `bbrBandwidth` getter.
     pub bbr_bandwidth: f64,
+    /// Full UDX datagram bytes transmitted by this stream, including headers,
+    /// control packets, and retransmissions.
+    pub bytes_transmitted: u64,
+    /// UDX datagrams transmitted by this stream.
+    pub packets_transmitted: u64,
+    /// Full UDX datagram bytes received for this stream.
+    pub bytes_received: u64,
+    /// UDX datagrams received for this stream.
+    pub packets_received: u64,
+    /// Application bytes accepted for ordered transmission.
     pub raw_bytes_written: u64,
+    /// Application bytes delivered through ordered reads.
     pub raw_bytes_read: u64,
 }
 
@@ -1569,6 +1613,8 @@ pub struct UdxStream {
 }
 
 pub(crate) fn stream_stats(inner: &StreamInner) -> UdxStreamStats {
+    let (bytes_transmitted, packets_transmitted, bytes_received, packets_received) =
+        inner.traffic.snapshot();
     UdxStreamStats {
         mtu: inner.mtu,
         rtt: inner.srtt,
@@ -1579,9 +1625,25 @@ pub(crate) fn stream_stats(inner: &StreamInner) -> UdxStreamStats {
         fast_recoveries: inner.fast_recovery_count,
         bbr_state: inner.congestion.bbr_state(),
         bbr_bandwidth: inner.congestion.bbr_bandwidth(),
+        bytes_transmitted,
+        packets_transmitted,
+        bytes_received,
+        packets_received,
         raw_bytes_written: inner.raw_bytes_written,
         raw_bytes_read: inner.raw_bytes_read,
     }
+}
+
+pub(crate) fn stream_socket_sender(
+    inner: &Arc<Mutex<StreamInner>>,
+    socket: &super::socket::UdxSocket,
+) -> Result<super::socket::SocketSender> {
+    let counters = inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .traffic
+        .clone();
+    Ok(socket.sender()?.with_stream_counters(counters))
 }
 
 impl UdxStream {
@@ -1608,6 +1670,7 @@ impl UdxStream {
             window_update_pending: false,
             raw_bytes_written: 0,
             raw_bytes_read: 0,
+            traffic: Arc::new(StreamTrafficCounters::default()),
             srtt: 0,
             rttvar: 0,
             rto: INITIAL_RTO_MS,
@@ -1847,7 +1910,7 @@ impl UdxStream {
         remote_id: u32,
         remote_addr: SocketAddr,
     ) -> Result<()> {
-        let udp = socket.sender()?;
+        let udp = stream_socket_sender(&self.inner, socket)?;
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();
 
         self.incoming_tx
@@ -2109,7 +2172,7 @@ impl UdxStream {
     where
         F: FnOnce(&super::socket::UdxSocket, u16, std::net::IpAddr) -> bool + Send + 'static,
     {
-        let udp = socket.sender()?;
+        let udp = stream_socket_sender(&self.inner, socket)?;
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();
 
         self.incoming_tx
@@ -2289,6 +2352,10 @@ async fn process_incoming(
             // ── Incoming packet processing ───────────────────────────
             packet = incoming_rx.recv() => {
                 let Some(packet) = packet else { break };
+                {
+                    let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.traffic.record_recv(packet.data.len());
+                }
 
                 // ── Header decode (early — defense in depth) ─────────
                 // The socket-layer demux (`UdxSocket::ensure_recv_loop`) only
@@ -3311,6 +3378,7 @@ mod mtu_tests {
             window_update_pending: false,
             raw_bytes_written: 0,
             raw_bytes_read: 0,
+            traffic: Arc::new(StreamTrafficCounters::default()),
             srtt: 0,
             rttvar: 0,
             rto: INITIAL_RTO_MS,

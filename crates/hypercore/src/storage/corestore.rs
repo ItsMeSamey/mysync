@@ -1217,7 +1217,9 @@ impl CorestoreReader for CorestoreOverlayReader {
                     .peek()
                     .is_some_and(|range| range.start.as_ref() <= key)
                 {
-                    let range = self.pending.next().expect("peeked range");
+                    let Some(range) = self.pending.next() else {
+                        break;
+                    };
                     self.active.push((range.order, range.end));
                 }
                 while self
@@ -1307,7 +1309,9 @@ impl CorestoreReader for CorestoreOverlayReader {
                 .peek()
                 .is_some_and(|(key, _)| key.as_ref() < base_key)
             {
-                let (key, value) = exact.next().expect("peeked exact overlay key");
+                let Some((key, value)) = exact.next() else {
+                    break;
+                };
                 emit_exact(&key, &value, &mut ranges, visitor)?;
             }
 
@@ -1315,7 +1319,9 @@ impl CorestoreReader for CorestoreOverlayReader {
                 .peek()
                 .is_some_and(|(key, _)| key.as_ref() == base_key)
             {
-                let (key, value) = exact.next().expect("peeked exact overlay key");
+                let Some((key, value)) = exact.next() else {
+                    return Ok(());
+                };
                 let range_order = ranges.latest(base_key);
                 if range_order.is_none_or(|range_order| value.order > range_order) {
                     if let Some(overlay_value) = value.value.as_deref() {
@@ -2229,7 +2235,11 @@ impl DataOverlay {
             .is_some_and(|(_, &covered_end)| covered_end >= end)
     }
 
-    fn read_snapshot(&self, offset: u64, end: u64) -> DataOverlayReadSnapshot {
+    fn read_snapshot(
+        &self,
+        offset: u64,
+        end: u64,
+    ) -> Result<DataOverlayReadSnapshot, RandomAccessError> {
         let coverage_start = self
             .coverage
             .range(..=offset)
@@ -2247,13 +2257,19 @@ impl DataOverlay {
             .collect();
         let mut segments = Vec::new();
 
-        let mut push_segment = |segment_start: u64, segment_end: u64, patch_index: usize| {
+        let mut push_segment = |segment_start: u64,
+                                segment_end: u64,
+                                patch_index: usize|
+         -> Result<(), RandomAccessError> {
             let start = offset.max(segment_start);
             let stop = end.min(segment_end);
             if start >= stop {
-                return;
+                return Ok(());
             }
-            match &self.patches[patch_index] {
+            let patch = self.patches.get(patch_index).ok_or_else(|| {
+                data_overlay_read_error("visible segment references a missing patch")
+            })?;
+            match patch {
                 DataPatch::Write {
                     offset: patch_start,
                     data,
@@ -2267,32 +2283,36 @@ impl DataOverlay {
                     segments.push(DataOverlayReadSegment::Zero { start, end: stop });
                 }
                 DataPatch::Discarded => {
-                    unreachable!("visible data overlay segment references a discarded patch")
+                    return Err(data_overlay_read_error(
+                        "visible segment references a discarded patch",
+                    ));
                 }
             }
+            Ok(())
         };
 
         if let Some((&segment_start, &(segment_end, patch_index))) =
             self.segments.range(..offset).next_back()
         {
             if segment_end > offset {
-                push_segment(segment_start, segment_end, patch_index);
+                push_segment(segment_start, segment_end, patch_index)?;
             }
         }
         for (&segment_start, &(segment_end, patch_index)) in self.segments.range(offset..end) {
-            push_segment(segment_start, segment_end, patch_index);
+            push_segment(segment_start, segment_end, patch_index)?;
         }
 
-        DataOverlayReadSnapshot {
+        Ok(DataOverlayReadSnapshot {
             logical_len: self.len,
             base_len: self.base_len,
             read_start: offset,
             read_end: end,
             coverage,
             segments,
-        }
+        })
     }
 
+    #[cfg(test)]
     fn apply_segment(
         &self,
         segment_start: u64,
@@ -2324,6 +2344,7 @@ impl DataOverlay {
         }
     }
 
+    #[cfg(test)]
     fn apply(&self, offset: u64, bytes: &mut [u8]) {
         let end = offset.checked_add(bytes.len() as u64).unwrap_or(u64::MAX);
         if offset >= end {
@@ -2584,7 +2605,7 @@ impl RandomAccess for CorestoreDataView {
                 length: overlay.len,
             });
         }
-        let snapshot = overlay.read_snapshot(offset, end);
+        let snapshot = overlay.read_snapshot(offset, end)?;
         drop(overlay);
 
         let mut out = self.base_read(offset, length, &snapshot)?;
@@ -2655,6 +2676,14 @@ impl RandomAccess for CorestoreDataView {
 
     async fn sync_all(&mut self) -> Result<(), RandomAccessError> {
         Ok(())
+    }
+}
+
+fn data_overlay_read_error(context: &str) -> RandomAccessError {
+    RandomAccessError::IO {
+        return_code: None,
+        context: Some(format!("Corestore Data overlay is inconsistent: {context}")),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, context),
     }
 }
 
@@ -3333,15 +3362,13 @@ impl CorestoreRuntime {
         if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
             view.append_op(owner, op.clone());
         }
-        Arc::make_mut(
-            &mut self
-                .transaction
-                .as_mut()
-                .expect("transaction checked above")
-                .direct
-                .ops,
-        )
-        .push(op);
+        let transaction = self
+            .transaction
+            .as_mut()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "No Corestore storage transaction is active".into(),
+            })?;
+        Arc::make_mut(&mut transaction.direct.ops).push(op);
         Ok(())
     }
 
@@ -3947,21 +3974,6 @@ impl CorestoreRuntime {
                 .as_ref()
                 .is_some_and(|staged| !staged.batch.is_empty())
                 || !transaction.direct.is_empty()
-        })
-    }
-
-    pub(crate) fn take_prepared_transaction(&mut self) -> Option<PreparedCorestoreCommit> {
-        let transaction = self.transaction.as_mut()?;
-        let staged = transaction
-            .staged
-            .as_mut()
-            .map_or_else(CorestoreBatch::default, |staged| {
-                std::mem::take(&mut staged.batch)
-            });
-        let direct = std::mem::take(&mut transaction.direct);
-        (!staged.is_empty() || !direct.is_empty()).then(|| PreparedCorestoreCommit {
-            db: self.db.clone(),
-            batches: [staged, direct],
         })
     }
 
@@ -7198,7 +7210,7 @@ mod tests {
             offset: 2,
             data: vec![1, 2, 3, 4].into(),
         });
-        let snapshot = overlay.read_snapshot(0, 8);
+        let snapshot = overlay.read_snapshot(0, 8).unwrap();
 
         overlay.push(DataPatch::Zero { start: 0, end: 8 });
         let mut bytes = vec![9; 8];
@@ -7208,8 +7220,19 @@ mod tests {
         assert!(snapshot.covers(2, 6));
         assert!(!snapshot.covers(0, 8));
 
-        let partial = overlay.read_snapshot(2, 6);
+        let partial = overlay.read_snapshot(2, 6).unwrap();
         assert!(partial.covers(0, 8));
+    }
+
+    #[test]
+    fn data_overlay_read_reports_stale_visible_patch_instead_of_panicking() {
+        let mut overlay = DataOverlay::new(8);
+        overlay.patches.push(DataPatch::Discarded);
+        overlay.segments.insert(0, (4, 0));
+        overlay.coverage.insert(0, 4);
+
+        let error = overlay.read_snapshot(0, 4).unwrap_err();
+        assert!(matches!(error, RandomAccessError::IO { .. }));
     }
 
     #[test]

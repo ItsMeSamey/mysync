@@ -1571,13 +1571,26 @@ impl CorestoreDb {
     }
 
     fn write(&self, batch: &CorestoreBatch) -> Result<(), HypercoreError> {
+        self.write_batches(std::iter::once(batch))
+    }
+
+    fn write_batches<'a>(
+        &self,
+        batches: impl IntoIterator<Item = &'a CorestoreBatch>,
+    ) -> Result<(), HypercoreError> {
         let cf = self.cf()?;
         let mut rocks = RocksWriteBatch::default();
-        for op in &batch.ops {
-            match op {
-                CorestoreOp::Put(key, value) => rocks.put_cf(cf, key.as_ref(), value.as_ref()),
-                CorestoreOp::Delete(key) => rocks.delete_cf(cf, key.as_ref()),
-                CorestoreOp::DeleteRange(from, to) => rocks.delete_range_cf(cf, from.as_ref(), to.as_ref()),
+        for batch in batches {
+            for op in &batch.ops {
+                match op {
+                    CorestoreOp::Put(key, value) => {
+                        rocks.put_cf(cf, key.as_ref(), value.as_ref())
+                    }
+                    CorestoreOp::Delete(key) => rocks.delete_cf(cf, key.as_ref()),
+                    CorestoreOp::DeleteRange(from, to) => {
+                        rocks.delete_range_cf(cf, from.as_ref(), to.as_ref())
+                    }
+                }
             }
         }
         let mut opts = WriteOptions::default();
@@ -4414,11 +4427,9 @@ pub(crate) fn commit_prepared(commits: &[PreparedCorestoreCommit]) -> Result<(),
         .write_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut combined = CorestoreBatch::default();
-    for commit in commits {
-        combined.extend(&commit.batch);
-    }
-    first.db.write(&combined)
+    // RocksDB can absorb every participant directly into one native WriteBatch.
+    // Do not clone the prepared logical op arrays into another combined Vec first.
+    first.db.write_batches(commits.iter().map(|commit| &commit.batch))
 }
 
 async fn block_available(storage: &mut Storage, index: u64) -> Result<bool, HypercoreError> {

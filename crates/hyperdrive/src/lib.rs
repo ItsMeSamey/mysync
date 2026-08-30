@@ -14,8 +14,8 @@ mod types;
 pub use crypto::{content_manifest, discovery_key};
 pub use error::{Error, Result};
 pub use types::{
-    BlobId, DiffEntry, EntriesOptions, Entry, FileValue, ListOptions, PutOptions,
-    ReadStreamOptions,
+    BlobId, DiffEntry, EntriesOptions, Entry, FileValue, ListOptions, MirrorChange, MirrorCounts,
+    MirrorOperation, MirrorOptions, MirrorReport, MirrorTransformer, PutOptions, ReadStreamOptions,
 };
 
 use futures::{StreamExt, stream::{self, BoxStream}};
@@ -799,6 +799,185 @@ impl Hyperdrive {
             current: std::sync::Arc::new(std::sync::Mutex::new(None)),
             run_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Mirror this drive into another Hyperdrive. The implementation follows
+    /// `mirror-drive`: prune first, compare content before rewriting, preserve
+    /// destination blob references for metadata-only changes, support atomic
+    /// destination metadata batches, and stream transformer pipelines.
+    pub async fn mirror(&self, out: &Hyperdrive, options: MirrorOptions) -> Result<MirrorReport> {
+        if !out.writable().await {
+            return Err(Error::MirrorDestinationReadOnly);
+        }
+
+        let prefixes = normalize_mirror_prefixes(&options.prefixes)?;
+        let ignored = normalize_mirror_ignored(&options.ignore)?;
+        let explicit = options.entries.as_ref().map(|entries| {
+            entries
+                .iter()
+                .map(|entry| path::resolve("/", entry))
+                .collect::<Result<Vec<_>>>()
+        }).transpose()?;
+        let batch = if options.batch && !options.dry_run {
+            Some(out.batch().await?)
+        } else {
+            None
+        };
+        let mut report = MirrorReport::default();
+
+        if options.prune {
+            let mut keys = mirror_candidate_keys(out, &prefixes, explicit.as_deref(), &ignored).await?;
+            keys.sort();
+            keys.dedup();
+            for key in keys {
+                if self.entry(&key, false).await?.is_some() {
+                    continue;
+                }
+                let Some(dst_entry) = out.entry(&key, false).await? else { continue };
+                let removed = out.entry_blob_byte_length(&dst_entry).await?;
+                report.count.remove += 1;
+                report.bytes_removed = report.bytes_removed.saturating_add(removed);
+                emit_mirror_change(&options, MirrorChange {
+                    operation: MirrorOperation::Remove,
+                    key: key.clone(),
+                    bytes_removed: removed,
+                    bytes_added: 0,
+                });
+                if !options.dry_run {
+                    if let Some(batch) = batch.as_ref() {
+                        batch.delete(&key).await?;
+                    } else {
+                        out.delete(&key).await?;
+                    }
+                }
+            }
+        }
+
+        let mut keys = mirror_candidate_keys(self, &prefixes, explicit.as_deref(), &ignored).await?;
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            if options.filter.as_ref().is_some_and(|filter| !filter(&key)) {
+                continue;
+            }
+            let Some(src_entry) = self.entry(&key, false).await? else { continue };
+            let dst_entry = if let Some(batch) = batch.as_ref() {
+                batch.entry(&key, false).await?
+            } else {
+                out.entry(&key, false).await?
+            };
+            report.count.files += 1;
+
+            let sameness = if options.transformers.is_empty() {
+                mirror_sameness(self, out, &src_entry, dst_entry.as_ref(), &options).await?
+            } else {
+                MirrorSameness::Different
+            };
+            if sameness == MirrorSameness::Same {
+                if options.include_equals {
+                    emit_mirror_change(&options, MirrorChange {
+                        operation: MirrorOperation::Equal,
+                        key,
+                        bytes_removed: 0,
+                        bytes_added: 0,
+                    });
+                }
+                continue;
+            }
+
+            let metadata_only = sameness == MirrorSameness::MetadataOnly && dst_entry.is_some();
+            let removed = if metadata_only {
+                0
+            } else if let Some(entry) = dst_entry.as_ref() {
+                out.entry_blob_byte_length(entry).await?
+            } else {
+                0
+            };
+            let added = if metadata_only {
+                0
+            } else {
+                self.entry_blob_byte_length(&src_entry).await?
+            };
+            let operation = if dst_entry.is_some() {
+                report.count.change += 1;
+                MirrorOperation::Change
+            } else {
+                report.count.add += 1;
+                MirrorOperation::Add
+            };
+            report.bytes_removed = report.bytes_removed.saturating_add(removed);
+            report.bytes_added = report.bytes_added.saturating_add(added);
+            emit_mirror_change(&options, MirrorChange {
+                operation,
+                key: key.clone(),
+                bytes_removed: removed,
+                bytes_added: added,
+            });
+            if options.dry_run {
+                continue;
+            }
+
+            if let Some(linkname) = src_entry.value.linkname.as_deref() {
+                if let Some(batch) = batch.as_ref() {
+                    batch.symlink(&key, linkname, None).await?;
+                } else {
+                    out.symlink(&key, linkname, None).await?;
+                }
+                continue;
+            }
+
+            if metadata_only {
+                let mut value = src_entry.value.clone();
+                value.blob = dst_entry.and_then(|entry| entry.value.blob);
+                if let Some(batch) = batch.as_ref() {
+                    batch.put_entry(&key, value).await?;
+                } else {
+                    out.put_entry(&key, value).await?;
+                }
+                continue;
+            }
+
+            let mut input = self
+                .create_read_stream(&key, ReadStreamOptions::default())
+                .await?
+                .ok_or(Error::BlockNotAvailable)?;
+            for transformer in &options.transformers {
+                input = transformer(&key, input)?;
+            }
+            let put_options = PutOptions {
+                executable: src_entry.value.executable,
+                metadata: src_entry.value.metadata.clone(),
+            };
+            if let Some(batch) = batch.as_ref() {
+                // A transformed stream cannot be represented without first
+                // allocating blob blocks. Stream into the destination drive,
+                // then stage the resulting metadata in the batch.
+                let blob = mirror_stream_to_blob(out, input).await?;
+                batch
+                    .put_entry(
+                        &key,
+                        FileValue::file(blob, put_options.executable, put_options.metadata),
+                    )
+                    .await?;
+            } else {
+                let mut writer = out.create_write_stream(&key, put_options).await?;
+                while let Some(chunk) = input.next().await {
+                    let chunk = chunk?;
+                    writer.write(chunk.as_slice()).await?;
+                }
+                writer.finish().await?;
+            }
+        }
+
+        if let Some(batch) = batch.as_ref() {
+            batch.flush().await?;
+        }
+        Ok(report)
+    }
+
+    async fn entry_blob_byte_length(&self, entry: &Entry) -> Result<u64> {
+        let Some(blob) = entry.value.blob.as_ref() else { return Ok(0) };
+        blob_logical_byte_length(&self.content, blob).await
     }
 
     /// Start an atomic metadata batch. Blob blocks are appended eagerly, matching JS Hyperdrive.
@@ -2058,6 +2237,219 @@ impl HyperdriveBatch {
             value: serde_json::from_slice(&value)?,
         }))
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MirrorSameness {
+    Same,
+    MetadataOnly,
+    Different,
+}
+
+fn emit_mirror_change(options: &MirrorOptions, change: MirrorChange) {
+    if let Some(callback) = options.on_change.as_ref() {
+        callback(&change);
+    }
+}
+
+fn normalize_mirror_prefixes(prefixes: &[String]) -> Result<Vec<String>> {
+    if prefixes.is_empty() {
+        return Ok(vec!["/".to_string()]);
+    }
+    prefixes.iter().map(|prefix| path::resolve("/", prefix)).collect()
+}
+
+fn normalize_mirror_ignored(ignore: &[String]) -> Result<Vec<String>> {
+    ignore.iter().map(|path| path::resolve("/", path)).collect()
+}
+
+fn mirror_ignored(key: &str, ignored: &[String]) -> bool {
+    ignored.iter().any(|path| {
+        path == "/" || key == path || key.strip_prefix(path).is_some_and(|tail| tail.starts_with('/'))
+    })
+}
+
+async fn mirror_candidate_keys(
+    drive: &Hyperdrive,
+    prefixes: &[String],
+    explicit: Option<&[String]>,
+    ignored: &[String],
+) -> Result<Vec<String>> {
+    if let Some(explicit) = explicit {
+        // `mirror-drive`'s explicit `entries` option bypasses list-level ignore.
+        return Ok(explicit.to_vec());
+    }
+    let mut keys = Vec::new();
+    for prefix in prefixes {
+        let folder = if prefix == "/" { "" } else { prefix.as_str() };
+        for entry in drive.list(folder, ListOptions::default()).await? {
+            if !mirror_ignored(&entry.key, ignored) {
+                keys.push(entry.key);
+            }
+        }
+        // `mirror-drive` checks an exact non-root prefix after the ignored list
+        // traversal, so the prefix entry itself is not filtered by `ignore`.
+        if prefix != "/" && drive.entry(prefix, false).await?.is_some() {
+            keys.push(prefix.clone());
+        }
+    }
+    Ok(keys)
+}
+
+async fn mirror_sameness(
+    src: &Hyperdrive,
+    dst: &Hyperdrive,
+    src_entry: &Entry,
+    dst_entry: Option<&Entry>,
+    options: &MirrorOptions,
+) -> Result<MirrorSameness> {
+    let Some(dst_entry) = dst_entry else { return Ok(MirrorSameness::Different) };
+    if src_entry.value.linkname.is_some() || dst_entry.value.linkname.is_some() {
+        return Ok(if src_entry.value.linkname == dst_entry.value.linkname {
+            MirrorSameness::Same
+        } else {
+            MirrorSameness::Different
+        });
+    }
+    match (&src_entry.value.blob, &dst_entry.value.blob) {
+        (None, None) => {}
+        (Some(src_blob), Some(dst_blob)) => {
+            if !src_blob.is_block_map()
+                && !dst_blob.is_block_map()
+                && src_blob.byte_length != dst_blob.byte_length
+            {
+                return Ok(MirrorSameness::Different);
+            }
+        }
+        _ => return Ok(MirrorSameness::Different),
+    }
+
+    if !mirror_file_contents_equal(src, dst, &src_entry.key, &dst_entry.key).await? {
+        return Ok(MirrorSameness::Different);
+    }
+    let executable_equal = src_entry.value.executable == dst_entry.value.executable;
+    let metadata_equal = options.metadata_equals.as_ref().map_or_else(
+        || src_entry.value.metadata == dst_entry.value.metadata,
+        |equals| equals(src_entry.value.metadata.as_ref(), dst_entry.value.metadata.as_ref()),
+    );
+    Ok(if executable_equal && metadata_equal {
+        MirrorSameness::Same
+    } else {
+        MirrorSameness::MetadataOnly
+    })
+}
+
+async fn mirror_file_contents_equal(
+    src: &Hyperdrive,
+    dst: &Hyperdrive,
+    src_key: &str,
+    dst_key: &str,
+) -> Result<bool> {
+    let Some(mut left) = src.create_read_stream(src_key, ReadStreamOptions::default()).await? else {
+        return Ok(false);
+    };
+    let Some(mut right) = dst.create_read_stream(dst_key, ReadStreamOptions::default()).await? else {
+        return Ok(false);
+    };
+    loop {
+        match (left.next().await, right.next().await) {
+            (None, None) => return Ok(true),
+            (Some(left), Some(right)) => {
+                if left? != right? {
+                    return Ok(false);
+                }
+            }
+            (Some(left), None) => {
+                left?;
+                return Ok(false);
+            }
+            (None, Some(right)) => {
+                right?;
+                return Ok(false);
+            }
+        }
+    }
+}
+
+async fn mirror_stream_to_blob(
+    drive: &Hyperdrive,
+    mut input: BoxStream<'static, Result<Vec<u8>>>,
+) -> Result<BlobId> {
+    let guard = drive.content_write_lock.clone().lock_owned().await;
+    let info = drive.content.info().await?;
+    let block_offset = info.length;
+    let byte_offset = u64::try_from(info.byte_length)
+        .map_err(|_| Error::InvalidBlockMap("negative content byte length".into()))?;
+    let mut block_length = 0u64;
+    let mut byte_length = 0u64;
+    let mut pending = Vec::with_capacity(BLOB_BLOCK_SIZE);
+    while let Some(chunk) = input.next().await {
+        let bytes = chunk?;
+        byte_length = byte_length
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| Error::ResourceLimit("mirrored file length overflows u64".into()))?;
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let take = (BLOB_BLOCK_SIZE - pending.len()).min(bytes.len() - offset);
+            pending.extend_from_slice(&bytes[offset..offset + take]);
+            offset += take;
+            if pending.len() == BLOB_BLOCK_SIZE {
+                drive.content.append(&pending).await?;
+                block_length = block_length
+                    .checked_add(1)
+                    .ok_or_else(|| Error::ResourceLimit("mirror block count overflows u64".into()))?;
+                pending.clear();
+            }
+        }
+    }
+    if !pending.is_empty() {
+        drive.content.append(&pending).await?;
+        block_length = block_length
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceLimit("mirror block count overflows u64".into()))?;
+    }
+    drop(guard);
+    Ok(BlobId {
+        block_offset,
+        block_length,
+        byte_offset,
+        byte_length,
+        block_map: None,
+    })
+}
+
+async fn blob_logical_byte_length(content: &SharedCore, blob: &BlobId) -> Result<u64> {
+    validate_blob_id(blob)?;
+    if !blob.is_block_map() {
+        return Ok(blob.byte_length);
+    }
+    let end = blob.block_offset.checked_add(blob.block_length)
+        .ok_or_else(|| Error::InvalidBlockMap("block-map range overflows u64".into()))?;
+    let mut total = 0u64;
+    let mut entries = 0u64;
+    for index in blob.block_offset..end {
+        let buffer = content.get_with_options(index, nowait()).await?
+            .ok_or(Error::BlockNotAvailable)?;
+        let mut cursor = 0usize;
+        let count = decode_block_map_header(&buffer, &mut cursor)?;
+        entries = entries.checked_add(count)
+            .ok_or_else(|| Error::InvalidBlockMap("combined block map count overflows u64".into()))?;
+        if entries > 0x10_0000 {
+            return Err(Error::InvalidBlockMap("combined block map is too large".into()));
+        }
+        for _ in 0..count {
+            let _ = decode_compact_uint(&buffer, &mut cursor)?;
+            let length = decode_compact_uint(&buffer, &mut cursor)?;
+            if length > BLOB_BLOCK_SIZE as u64 {
+                return Err(Error::InvalidBlockMap(
+                    "mapped block byteLength exceeds Hyperblobs block size".into(),
+                ));
+            }
+            total = total.checked_add(length)
+                .ok_or_else(|| Error::InvalidBlockMap("mapped blob byteLength overflows u64".into()))?;
+        }
+    }
+    Ok(total)
 }
 
 async fn get_blobs_length_for(db: &Hyperbee) -> Result<u64> {
@@ -3333,6 +3725,81 @@ mod tests {
         assert!(drive.content_core().length().await.unwrap() > before);
         batch.close().await.unwrap();
         assert_eq!(drive.get("/orphan").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn mirror_matches_add_change_remove_equal_and_metadata_only_semantics() {
+        let src = Hyperdrive::memory().await.unwrap();
+        let dst = Hyperdrive::memory().await.unwrap();
+        src.put("/same", b"same", PutOptions::default()).await.unwrap();
+        dst.put("/same", b"same", PutOptions::default()).await.unwrap();
+        src.put("/change", b"new", PutOptions::default()).await.unwrap();
+        dst.put("/change", b"old", PutOptions::default()).await.unwrap();
+        src.put(
+            "/meta",
+            b"payload",
+            PutOptions { executable: true, metadata: Some(json!({"v": 2})) },
+        ).await.unwrap();
+        let old_meta = dst.put(
+            "/meta",
+            b"payload",
+            PutOptions { executable: false, metadata: Some(json!({"v": 1})) },
+        ).await.unwrap();
+        dst.put("/remove", b"remove", PutOptions::default()).await.unwrap();
+        src.symlink("/link", "/same", None).await.unwrap();
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callback_seen = seen.clone();
+        let report = src.mirror(&dst, MirrorOptions {
+            include_equals: true,
+            batch: true,
+            on_change: Some(std::sync::Arc::new(move |change| {
+                callback_seen.lock().unwrap().push(change.operation);
+            })),
+            ..MirrorOptions::default()
+        }).await.unwrap();
+
+        assert_eq!(report.count, MirrorCounts { files: 4, add: 1, remove: 1, change: 2 });
+        assert_eq!(dst.get("/same").await.unwrap(), Some(b"same".to_vec()));
+        assert_eq!(dst.get("/change").await.unwrap(), Some(b"new".to_vec()));
+        assert_eq!(dst.get("/remove").await.unwrap(), None);
+        assert_eq!(dst.entry("/link", true).await.unwrap().unwrap().key, "/same");
+        let meta = dst.entry("/meta", false).await.unwrap().unwrap();
+        assert!(meta.value.executable);
+        assert_eq!(meta.value.metadata, Some(json!({"v": 2})));
+        assert_eq!(meta.value.blob, old_meta.value.blob);
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&MirrorOperation::Equal));
+        assert!(seen.contains(&MirrorOperation::Remove));
+        assert_eq!(seen.iter().filter(|op| **op == MirrorOperation::Change).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn mirror_transformers_stream_into_destination_and_dry_run_is_non_mutating() {
+        let src = Hyperdrive::memory().await.unwrap();
+        let dst = Hyperdrive::memory().await.unwrap();
+        src.put("/x", b"abc", PutOptions::default()).await.unwrap();
+
+        let transformer: MirrorTransformer = std::sync::Arc::new(|_, input| {
+            Ok(input
+                .map(|chunk| chunk.map(|bytes| bytes.into_iter().map(|b| b.to_ascii_uppercase()).collect()))
+                .boxed())
+        });
+        src.mirror(&dst, MirrorOptions {
+            prune: false,
+            transformers: vec![transformer],
+            ..MirrorOptions::default()
+        }).await.unwrap();
+        assert_eq!(dst.get("/x").await.unwrap(), Some(b"ABC".to_vec()));
+
+        src.put("/later", b"later", PutOptions::default()).await.unwrap();
+        let report = src.mirror(&dst, MirrorOptions {
+            dry_run: true,
+            prune: false,
+            ..MirrorOptions::default()
+        }).await.unwrap();
+        assert_eq!(report.count.add, 1);
+        assert_eq!(dst.get("/later").await.unwrap(), None);
     }
 
     #[test]

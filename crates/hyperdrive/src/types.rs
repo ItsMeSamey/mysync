@@ -114,3 +114,88 @@ impl Default for ReadStreamOptions {
         }
     }
 }
+
+/// Operation emitted while mirroring one Hyperdrive into another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MirrorOperation {
+    Add,
+    Remove,
+    Change,
+    Equal,
+}
+
+/// One mirror decision, equivalent to a `mirror-drive` iterator item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirrorChange {
+    pub operation: MirrorOperation,
+    pub key: String,
+    pub bytes_removed: u64,
+    pub bytes_added: u64,
+}
+
+/// Aggregate mirror counters.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MirrorCounts {
+    pub files: u64,
+    pub add: u64,
+    pub remove: u64,
+    pub change: u64,
+}
+
+/// Final mirror result. Individual changes can also be observed incrementally
+/// through `MirrorOptions::on_change` without retaining them all in memory.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MirrorReport {
+    pub count: MirrorCounts,
+    pub bytes_removed: u64,
+    pub bytes_added: u64,
+}
+
+/// Streaming content transformer used by `Hyperdrive::mirror`.
+pub type MirrorTransformer = std::sync::Arc<
+    dyn Fn(
+            &str,
+            futures::stream::BoxStream<'static, crate::Result<Vec<u8>>>,
+        ) -> crate::Result<futures::stream::BoxStream<'static, crate::Result<Vec<u8>>>>
+        + Send
+        + Sync,
+>;
+
+/// Rust mirror options corresponding to the meaningful `mirror-drive` controls.
+pub struct MirrorOptions {
+    pub prefixes: Vec<String>,
+    pub dry_run: bool,
+    pub prune: bool,
+    pub include_equals: bool,
+    pub batch: bool,
+    /// Optional explicit paths. When set, normal prefix traversal is skipped.
+    pub entries: Option<Vec<String>>,
+    /// Paths to exclude recursively.
+    pub ignore: Vec<String>,
+    pub filter: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    pub metadata_equals: Option<
+        std::sync::Arc<
+            dyn Fn(Option<&serde_json::Value>, Option<&serde_json::Value>) -> bool + Send + Sync,
+        >,
+    >,
+    pub transformers: Vec<MirrorTransformer>,
+    pub on_change: Option<std::sync::Arc<dyn Fn(&MirrorChange) + Send + Sync>>,
+}
+
+impl Default for MirrorOptions {
+    fn default() -> Self {
+        Self {
+            prefixes: vec!["/".to_string()],
+            dry_run: false,
+            prune: true,
+            include_equals: false,
+            batch: false,
+            entries: None,
+            ignore: Vec::new(),
+            filter: None,
+            metadata_equals: None,
+            transformers: Vec::new(),
+            on_change: None,
+        }
+    }
+}

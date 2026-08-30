@@ -18,6 +18,8 @@ pub enum Error {
     BatchClosed,
     #[error("operation requires the main Hyperdrive session")]
     MainSessionRequired,
+    #[error("mirror destination must be writable")]
+    MirrorDestinationReadOnly,
     #[error("drive storage already contains incompatible data: {0}")]
     Incompatible(PathBuf),
     #[error("replication error: {0}")]

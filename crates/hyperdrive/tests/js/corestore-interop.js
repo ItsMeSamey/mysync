@@ -95,6 +95,40 @@ async function main () {
       c: await drive.get('/c')
     }
 
+    const mirrorSrcStore = new Corestore(directory + '-mirror-src')
+    const mirrorDstStore = new Corestore(directory + '-mirror-dst')
+    const mirrorSrc = new Hyperdrive(mirrorSrcStore)
+    const mirrorDst = new Hyperdrive(mirrorDstStore)
+    await mirrorSrc.ready()
+    await mirrorDst.ready()
+    await mirrorSrc.put('/same', Buffer.from('same'))
+    await mirrorDst.put('/same', Buffer.from('same'))
+    await mirrorSrc.put('/change', Buffer.from('new'))
+    await mirrorDst.put('/change', Buffer.from('old'))
+    await mirrorSrc.put('/meta', Buffer.from('payload'), { executable: true, metadata: { v: 2 } })
+    await mirrorDst.put('/meta', Buffer.from('payload'), { metadata: { v: 1 } })
+    const oldMeta = await mirrorDst.entry('/meta')
+    await mirrorDst.put('/remove', Buffer.from('remove'))
+    await mirrorSrc.symlink('/link', '/same')
+    const mirrorChanges = []
+    const mirror = mirrorSrc.mirror(mirrorDst, { batch: true, includeEquals: true })
+    for await (const change of mirror) mirrorChanges.push(change.op)
+    const mirroredMeta = await mirrorDst.entry('/meta')
+    const mirrorResult = {
+      count: mirror.count,
+      bytesRemoved: mirror.bytesRemoved,
+      bytesAdded: mirror.bytesAdded,
+      changes: mirrorChanges.sort(),
+      change: (await mirrorDst.get('/change')).toString(),
+      removed: await mirrorDst.get('/remove'),
+      link: (await mirrorDst.entry('/link')).value.linkname,
+      meta: mirroredMeta.value.metadata,
+      executable: mirroredMeta.value.executable,
+      retainedBlob: JSON.stringify(mirroredMeta.value.blob) === JSON.stringify(oldMeta.value.blob)
+    }
+    await mirrorSrc.close()
+    await mirrorDst.close()
+
     process.stdout.write(JSON.stringify({
       previous,
       blobsAtPrevious,
@@ -108,7 +142,8 @@ async function main () {
       stream: Buffer.concat(streamed).toString(),
       hasBeforeClear,
       hasAfterClear,
-      afterTruncate
+      afterTruncate,
+      mirror: mirrorResult
     }) + '\n')
   } else {
     throw new Error(`unknown mode: ${mode}`)

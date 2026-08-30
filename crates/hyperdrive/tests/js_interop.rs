@@ -173,6 +173,54 @@ async fn current_javascript_feature_semantics_match_rust() {
     checkout.close().await.unwrap();
 
     drive.truncate(previous, None).await.unwrap();
+
+    let mirror_src = Hyperdrive::memory().await.unwrap();
+    let mirror_dst = Hyperdrive::memory().await.unwrap();
+    mirror_src.put("/same", b"same", PutOptions::default()).await.unwrap();
+    mirror_dst.put("/same", b"same", PutOptions::default()).await.unwrap();
+    mirror_src.put("/change", b"new", PutOptions::default()).await.unwrap();
+    mirror_dst.put("/change", b"old", PutOptions::default()).await.unwrap();
+    mirror_src.put("/meta", b"payload", PutOptions { executable: true, metadata: Some(json!({"v": 2})) }).await.unwrap();
+    let old_meta = mirror_dst.put("/meta", b"payload", PutOptions { executable: false, metadata: Some(json!({"v": 1})) }).await.unwrap();
+    mirror_dst.put("/remove", b"remove", PutOptions::default()).await.unwrap();
+    mirror_src.symlink("/link", "/same", None).await.unwrap();
+    let mirror_changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let changes_out = mirror_changes.clone();
+    let mirror_report = mirror_src.mirror(&mirror_dst, hyperdrive_rs::MirrorOptions {
+        batch: true,
+        include_equals: true,
+        on_change: Some(std::sync::Arc::new(move |change| {
+            let op = match change.operation {
+                hyperdrive_rs::MirrorOperation::Add => "add",
+                hyperdrive_rs::MirrorOperation::Remove => "remove",
+                hyperdrive_rs::MirrorOperation::Change => "change",
+                hyperdrive_rs::MirrorOperation::Equal => "equal",
+            };
+            changes_out.lock().unwrap().push(op.to_string());
+        })),
+        ..hyperdrive_rs::MirrorOptions::default()
+    }).await.unwrap();
+    let mirrored_meta = mirror_dst.entry("/meta", false).await.unwrap().unwrap();
+    let mut mirror_change_names = mirror_changes.lock().unwrap().clone();
+    mirror_change_names.sort();
+    let mirror_json = json!({
+        "count": {
+            "files": mirror_report.count.files,
+            "add": mirror_report.count.add,
+            "remove": mirror_report.count.remove,
+            "change": mirror_report.count.change
+        },
+        "bytesRemoved": mirror_report.bytes_removed,
+        "bytesAdded": mirror_report.bytes_added,
+        "changes": mirror_change_names,
+        "change": String::from_utf8(mirror_dst.get("/change").await.unwrap().unwrap()).unwrap(),
+        "removed": mirror_dst.get("/remove").await.unwrap().map(|bytes| String::from_utf8(bytes).unwrap()),
+        "link": mirror_dst.entry("/link", false).await.unwrap().unwrap().value.linkname,
+        "meta": mirrored_meta.value.metadata,
+        "executable": mirrored_meta.value.executable,
+        "retainedBlob": mirrored_meta.value.blob == old_meta.value.blob
+    });
+
     let rust = json!({
         "previous": previous,
         "blobsAtPrevious": blobs_at_previous,
@@ -192,7 +240,8 @@ async fn current_javascript_feature_semantics_match_rust() {
             "a": String::from_utf8(drive.get("/a").await.unwrap().unwrap()).unwrap(),
             "b": String::from_utf8(drive.get("/b").await.unwrap().unwrap()).unwrap(),
             "c": drive.get("/c").await.unwrap().map(|bytes| String::from_utf8(bytes).unwrap())
-        }
+        },
+        "mirror": mirror_json
     });
 
     assert_eq!(rust, expected);

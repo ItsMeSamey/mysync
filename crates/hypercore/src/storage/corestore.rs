@@ -2551,6 +2551,33 @@ impl CorestoreRuntime {
         Ok(())
     }
 
+    pub(crate) fn stage_block_put_owned(
+        &mut self,
+        index: u64,
+        value: Vec<u8>,
+    ) -> Result<(), HypercoreError> {
+        if self.snapshotted {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot write through a Corestore snapshot".into(),
+            });
+        }
+        if self.transaction.is_some() {
+            let binding = self.binding.as_ref().ok_or_else(|| {
+                HypercoreError::InvalidOperation {
+                    context:
+                        "Cannot stage a transactional Corestore block before core initialization"
+                            .into(),
+                }
+            })?;
+            return self.push_transaction_direct_op(CorestoreOp::Put(
+                Arc::from(key_block(binding.data_pointer, index)),
+                Arc::from(value),
+            ));
+        }
+        self.pending_blocks.push(PendingBlockOp::Put(index, value));
+        Ok(())
+    }
+
     pub(crate) fn stage_block_delete_range(
         &mut self,
         start: u64,

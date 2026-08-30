@@ -1700,6 +1700,20 @@ impl Storage {
     }
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_stage_block_put_owned(
+        &mut self,
+        index: u64,
+        value: Vec<u8>,
+    ) -> Result<(), HypercoreError> {
+        self.corestore
+            .as_mut()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Logical block writes require Corestore-backed storage".into(),
+            })?
+            .stage_block_put_owned(index, value)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) fn corestore_stage_block_delete_range(
         &mut self,
         start: u64,

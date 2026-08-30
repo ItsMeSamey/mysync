@@ -1206,7 +1206,7 @@ impl Hypercore {
     ) -> Result<(), HypercoreError> {
         #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
         if self.storage.is_corestore() {
-            return self.storage.corestore_stage_block_put(_index, &value);
+            return self.storage.corestore_stage_block_put_owned(_index, value);
         }
         self.storage
             .flush_info(self.block_store.put_owned(value, byte_offset))

@@ -74,7 +74,9 @@ The Rust facade now implements the major Hyperdrive 13 lifecycle and data APIs:
 - bounded file read/write streams;
 - cancellable file/folder, diff, and explicit metadata/blob range downloads, including block maps;
 - Hyperdrive-to-Hyperdrive mirroring with prune/dry-run/batch/prefix/entries/ignore/filter,
-  metadata-only updates, incremental change callbacks, and streaming transform pipelines;
+  metadata-only updates, incremental change callbacks, streaming transform pipelines, the exact
+  Holepunch librabin content-defined chunking defaults, Hyperblobs v0 block-map deduplication,
+  source preload, and snapshot/callback progress reporting;
 - transfer monitoring with real metadata/content replication counters, entry-range filtering,
   peer counts, targets, percentages, and sampled upload/download rates without a background task;
 - JavaScript-compatible read defaults (`wait: true`, no timeout), explicit per-operation
@@ -82,10 +84,13 @@ The Rust facade now implements the major Hyperdrive 13 lifecycle and data APIs:
   and recursive String/Array-style ignore filtering for list/entries/download enumeration.
 
 These surfaces are `implemented-unverified` until the pinned JavaScript 13.3.3
-behavioral oracle runs successfully. The remaining meaningful API gap in this tranche is
-mirror-drive's optional Rabin dedup/preload/progress machinery. Rust stream/future shapes
-intentionally do not reproduce Node's EventEmitter object model. These are API-semantic
-differences, not alternate wire encodings.
+behavioral oracle runs successfully. Mirror dedup uses the same 64-byte-window librabin
+polynomial and 512 KiB / 8 MiB / 20-bit boundary defaults as current Holepunch rabin-native,
+then writes Hyperblobs v0 maps. Rust exposes progress as snapshots/callbacks instead of Node's
+EventEmitter timer object; the transfer counters, preload state and final progress semantics are
+preserved without requiring a background task. Rust stream/future shapes intentionally do not
+reproduce Node's EventEmitter object model. These are API-semantic differences, not alternate
+wire encodings.
 
 ## Tests
 

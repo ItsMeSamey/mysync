@@ -183,6 +183,48 @@ async function main () {
     await mirrorSrc.close()
     await mirrorDst.close()
 
+    const mirrorDedupSrcStore = new Corestore(directory + '-mirror-dedup-src')
+    const mirrorDedupDstStore = new Corestore(directory + '-mirror-dedup-dst')
+    const mirrorDedupSrc = new Hyperdrive(mirrorDedupSrcStore)
+    const mirrorDedupDst = new Hyperdrive(mirrorDedupDstStore)
+    await mirrorDedupSrc.ready()
+    await mirrorDedupDst.ready()
+    const mirrorPayload = Buffer.alloc(4 * 1024 * 1024)
+    let mirrorState = 0x12345678
+    for (let i = 0; i < mirrorPayload.length; i++) {
+      mirrorState ^= mirrorState << 13
+      mirrorState ^= mirrorState >>> 17
+      mirrorState ^= mirrorState << 5
+      mirrorState >>>= 0
+      mirrorPayload[i] = mirrorState & 0xff
+    }
+    await mirrorDedupSrc.put('/large', mirrorPayload)
+    const mirrorDedupBlobs = await mirrorDedupDst.getBlobs()
+    let mirrorDedupBefore = mirrorDedupBlobs.core.length
+    const mirrorDedupFirst = mirrorDedupSrc.mirror(mirrorDedupDst, { dedup: true, progress: true })
+    await mirrorDedupFirst.done()
+    const firstGrowth = mirrorDedupBlobs.core.length - mirrorDedupBefore
+
+    mirrorPayload[2000000] ^= 1
+    await mirrorDedupSrc.put('/large', mirrorPayload)
+    mirrorDedupBefore = mirrorDedupBlobs.core.length
+    const mirrorDedupSecond = mirrorDedupSrc.mirror(mirrorDedupDst, { dedup: true, progress: true })
+    await mirrorDedupSecond.done()
+    const mirrorDedupEntry = await mirrorDedupDst.entry('/large')
+    const mirrorDedupContent = await mirrorDedupDst.get('/large')
+    const mirrorDedupResult = {
+      firstGrowth,
+      secondGrowth: mirrorDedupBlobs.core.length - mirrorDedupBefore,
+      blockMap: mirrorDedupEntry.value.blob.blockMap === true,
+      contentMatches: mirrorDedupContent.equals(mirrorPayload),
+      firstPreloaded: mirrorDedupFirst.preloaded,
+      firstProgress: mirrorDedupFirst.downloadProgress,
+      secondPreloaded: mirrorDedupSecond.preloaded,
+      secondProgress: mirrorDedupSecond.downloadProgress
+    }
+    await mirrorDedupSrc.close()
+    await mirrorDedupDst.close()
+
     process.stdout.write(JSON.stringify({
       previous,
       blobsAtPrevious,
@@ -202,7 +244,8 @@ async function main () {
       hasAfterClear,
       monitorInitial,
       afterTruncate,
-      mirror: mirrorResult
+      mirror: mirrorResult,
+      mirrorDedup: mirrorDedupResult
     }) + '\n')
   } else {
     throw new Error(`unknown mode: ${mode}`)

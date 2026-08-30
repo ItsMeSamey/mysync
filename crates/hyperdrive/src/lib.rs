@@ -1,8 +1,10 @@
 //! Rust implementation of the Hyperdrive metadata and Hyperblobs data model.
 //!
 //! Files are indexed in the same Hyperbee `files\0` sub-database used by
-//! JavaScript Hyperdrive, and content uses Hyperblobs-compatible identifiers
-//! and 64 KiB blocks. See `COMPATIBILITY.md` for the Hypercore-v11 boundary.
+//! JavaScript Hyperdrive, and content uses Hyperblobs-compatible identifiers.
+//! Buffered `put` uses Hyperblobs' 64 KiB default chunks, while stream and
+//! deduplicated writes preserve their JavaScript block/chunk boundaries. See
+//! `COMPATIBILITY.md` for the Hypercore-v11 boundary.
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +18,8 @@ pub use error::{Error, Result};
 pub use types::{
     BlobId, DiffEntry, EntriesOptions, EntriesReadOptions, Entry, EntryOptions, FileValue, HyperdriveMonitorSnapshot,
     ListOptions, ListReadOptions, MirrorChange, MirrorCounts, MirrorOperation, MirrorOptions,
-    MirrorReport, MirrorTransformer, PutOptions, ReadOptions, ReadStreamOptions, TransferStats,
+    MirrorProgressSnapshot, MirrorReport, MirrorTransformer, PutOptions, ReadOptions,
+    ReadStreamOptions, TransferStats,
     UpdateOptions, WriteOptions,
 };
 
@@ -614,7 +617,8 @@ impl Hyperdrive {
                 "read stream chunk size must be greater than zero".into(),
             ));
         }
-        let start = options.start.min(blob.byte_length);
+        let logical_length = blob_logical_byte_length(&self.content, &blob, core_read_options(read)).await?;
+        let start = options.start.min(logical_length);
         let requested_end = if let Some(length) = options.length {
             start.checked_add(length).ok_or_else(|| {
                 Error::ResourceLimit("read stream byte range overflows u64".into())
@@ -624,9 +628,9 @@ impl Hyperdrive {
                 Error::ResourceLimit("read stream inclusive end overflows u64".into())
             })?
         } else {
-            blob.byte_length
+            logical_length
         };
-        let end = requested_end.min(blob.byte_length).max(start);
+        let end = requested_end.min(logical_length).max(start);
         let state = (
             self.clone(),
             blob,
@@ -1219,8 +1223,30 @@ impl Hyperdrive {
     /// Mirror this drive into another Hyperdrive. The implementation follows
     /// `mirror-drive`: prune first, compare content before rewriting, preserve
     /// destination blob references for metadata-only changes, support atomic
-    /// destination metadata batches, and stream transformer pipelines.
+    /// destination metadata batches, stream transformer pipelines, preload,
+    /// and optional Rabin/Hyperblobs deduplication.
     pub async fn mirror(&self, out: &Hyperdrive, options: MirrorOptions) -> Result<MirrorReport> {
+        let (report, _) = self.mirror_inner(out, options).await?;
+        Ok(report)
+    }
+
+    /// Mirror and return the final transfer-progress snapshot in addition to
+    /// the normal aggregate report. This is the snapshot-oriented Rust
+    /// equivalent of `mirror-drive`'s live progress properties/monitor.
+    pub async fn mirror_with_progress(
+        &self,
+        out: &Hyperdrive,
+        mut options: MirrorOptions,
+    ) -> Result<(MirrorReport, MirrorProgressSnapshot)> {
+        options.progress = true;
+        self.mirror_inner(out, options).await
+    }
+
+    async fn mirror_inner(
+        &self,
+        out: &Hyperdrive,
+        options: MirrorOptions,
+    ) -> Result<(MirrorReport, MirrorProgressSnapshot)> {
         if !out.writable().await {
             return Err(Error::MirrorDestinationReadOnly);
         }
@@ -1239,6 +1265,48 @@ impl Hyperdrive {
             None
         };
         let mut report = MirrorReport::default();
+        let mut progress = MirrorProgressTracker::new(self);
+        let include_progress = options.progress || options.on_progress.is_some();
+        if include_progress {
+            emit_mirror_progress(&options, &mut progress, self).await;
+        }
+
+        let mut source_keys =
+            mirror_candidate_keys(self, &prefixes, explicit.as_deref(), &ignored).await?;
+        source_keys.sort();
+        source_keys.dedup();
+
+        if options.preload {
+            let mut plans = Vec::new();
+            let mut preload_blobs = Vec::new();
+            for key in &source_keys {
+                if options.filter.as_ref().is_some_and(|filter| !filter(key)) {
+                    continue;
+                }
+                let Some(entry) = self.entry(key, false).await? else { continue };
+                if let Some(blob) = entry.value.blob {
+                    preload_blobs.push(blob.clone());
+                    plans.push(DownloadPlan::Blob(blob));
+                }
+            }
+            if !plans.is_empty() {
+                let download = self.make_download(plans);
+                let _ = download.done().await?;
+            }
+            let mut estimated_blocks = 0u64;
+            for blob in &preload_blobs {
+                estimated_blocks = estimated_blocks.saturating_add(blob.block_length);
+                if blob.is_block_map() {
+                    estimated_blocks = estimated_blocks.saturating_add(
+                        self.blob_block_entries(blob, nowait()).await?.len() as u64,
+                    );
+                }
+            }
+            progress.mark_preloaded(self, estimated_blocks);
+            if include_progress {
+                emit_mirror_progress(&options, &mut progress, self).await;
+            }
+        }
 
         if options.prune {
             let mut keys = mirror_candidate_keys(out, &prefixes, explicit.as_deref(), &ignored).await?;
@@ -1265,13 +1333,13 @@ impl Hyperdrive {
                         out.delete(&key).await?;
                     }
                 }
+                if include_progress {
+                    emit_mirror_progress(&options, &mut progress, self).await;
+                }
             }
         }
 
-        let mut keys = mirror_candidate_keys(self, &prefixes, explicit.as_deref(), &ignored).await?;
-        keys.sort();
-        keys.dedup();
-        for key in keys {
+        for key in source_keys {
             if options.filter.as_ref().is_some_and(|filter| !filter(&key)) {
                 continue;
             }
@@ -1281,6 +1349,10 @@ impl Hyperdrive {
             } else {
                 out.entry(&key, false).await?
             };
+            let dst_blob = dst_entry
+                .as_ref()
+                .and_then(|entry| entry.value.blob.as_ref())
+                .cloned();
             report.count.files += 1;
 
             let sameness = if options.transformers.is_empty() {
@@ -1296,6 +1368,9 @@ impl Hyperdrive {
                         bytes_removed: 0,
                         bytes_added: 0,
                     });
+                }
+                if include_progress {
+                    emit_mirror_progress(&options, &mut progress, self).await;
                 }
                 continue;
             }
@@ -1329,6 +1404,9 @@ impl Hyperdrive {
                 bytes_added: added,
             });
             if options.dry_run {
+                if include_progress {
+                    emit_mirror_progress(&options, &mut progress, self).await;
+                }
                 continue;
             }
 
@@ -1338,16 +1416,22 @@ impl Hyperdrive {
                 } else {
                     out.symlink(&key, linkname, None).await?;
                 }
+                if include_progress {
+                    emit_mirror_progress(&options, &mut progress, self).await;
+                }
                 continue;
             }
 
             if metadata_only {
                 let mut value = src_entry.value.clone();
-                value.blob = dst_entry.and_then(|entry| entry.value.blob);
+                value.blob = dst_blob;
                 if let Some(batch) = batch.as_ref() {
                     batch.put_entry(&key, value).await?;
                 } else {
                     out.put_entry(&key, value).await?;
+                }
+                if include_progress {
+                    emit_mirror_progress(&options, &mut progress, self).await;
                 }
                 continue;
             }
@@ -1363,17 +1447,21 @@ impl Hyperdrive {
                 executable: src_entry.value.executable,
                 metadata: src_entry.value.metadata.clone(),
             };
-            if let Some(batch) = batch.as_ref() {
-                // A transformed stream cannot be represented without first
-                // allocating blob blocks. Stream into the destination drive,
-                // then stage the resulting metadata in the batch.
-                let blob = mirror_stream_to_blob(out, input).await?;
-                batch
-                    .put_entry(
-                        &key,
-                        FileValue::file(blob, put_options.executable, put_options.metadata),
-                    )
-                    .await?;
+
+            if options.dedup || batch.is_some() {
+                let blob = mirror_stream_to_blob(
+                    out,
+                    input,
+                    if options.dedup { dst_blob.as_ref() } else { None },
+                    options.dedup,
+                )
+                .await?;
+                let value = FileValue::file(blob, put_options.executable, put_options.metadata);
+                if let Some(batch) = batch.as_ref() {
+                    batch.put_entry(&key, value).await?;
+                } else {
+                    out.put_entry(&key, value).await?;
+                }
             } else {
                 let mut writer = out.create_write_stream(&key, put_options).await?;
                 while let Some(chunk) = input.next().await {
@@ -1382,17 +1470,22 @@ impl Hyperdrive {
                 }
                 writer.finish().await?;
             }
+            if include_progress {
+                emit_mirror_progress(&options, &mut progress, self).await;
+            }
         }
 
         if let Some(batch) = batch.as_ref() {
             batch.flush().await?;
         }
-        Ok(report)
+        progress.finished = true;
+        let final_progress = emit_mirror_progress(&options, &mut progress, self).await;
+        Ok((report, final_progress))
     }
 
     async fn entry_blob_byte_length(&self, entry: &Entry) -> Result<u64> {
         let Some(blob) = entry.value.blob.as_ref() else { return Ok(0) };
-        blob_logical_byte_length(&self.content, blob).await
+        blob_logical_byte_length(&self.content, blob, core_read_options(ReadOptions::default())).await
     }
 
     /// Start an atomic metadata batch. Blob blocks are appended eagerly, matching JS Hyperdrive.
@@ -2865,6 +2958,195 @@ impl HyperdriveBatch {
     }
 }
 
+struct MirrorProgressTracker {
+    baseline: MonitorCounters,
+    last_sample: Instant,
+    last_upload_bytes: u64,
+    last_download_bytes: u64,
+    downloaded_blocks_estimate: u64,
+    preloaded: bool,
+    finished: bool,
+}
+
+impl MirrorProgressTracker {
+    fn new(src: &Hyperdrive) -> Self {
+        Self {
+            baseline: src.content.replication_transfer_stats().into(),
+            last_sample: Instant::now(),
+            last_upload_bytes: 0,
+            last_download_bytes: 0,
+            downloaded_blocks_estimate: 0,
+            preloaded: false,
+            finished: false,
+        }
+    }
+
+    fn counters(&self, src: &Hyperdrive) -> MonitorCounters {
+        let current: MonitorCounters = src.content.replication_transfer_stats().into();
+        MonitorCounters {
+            upload_blocks: current.upload_blocks.saturating_sub(self.baseline.upload_blocks),
+            upload_bytes: current.upload_bytes.saturating_sub(self.baseline.upload_bytes),
+            download_blocks: current
+                .download_blocks
+                .saturating_sub(self.baseline.download_blocks),
+            download_bytes: current
+                .download_bytes
+                .saturating_sub(self.baseline.download_bytes),
+        }
+    }
+
+    fn mark_preloaded(&mut self, src: &Hyperdrive, estimated_blocks: u64) {
+        let counters = self.counters(src);
+        self.downloaded_blocks_estimate = estimated_blocks.max(counters.download_blocks);
+        self.preloaded = true;
+    }
+
+    async fn snapshot(&mut self, src: &Hyperdrive) -> MirrorProgressSnapshot {
+        let counters = self.counters(src);
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_sample).as_secs_f64();
+        let upload_speed = if elapsed > 0.0 {
+            counters
+                .upload_bytes
+                .saturating_sub(self.last_upload_bytes) as f64
+                / elapsed
+        } else {
+            0.0
+        };
+        let download_speed = if elapsed > 0.0 {
+            counters
+                .download_bytes
+                .saturating_sub(self.last_download_bytes) as f64
+                / elapsed
+        } else {
+            0.0
+        };
+        self.last_sample = now;
+        self.last_upload_bytes = counters.upload_bytes;
+        self.last_download_bytes = counters.download_bytes;
+        let download_progress = if self.finished {
+            1.0
+        } else if self.downloaded_blocks_estimate == 0 {
+            0.0
+        } else {
+            (counters.download_blocks as f64 / self.downloaded_blocks_estimate as f64).min(0.99)
+        };
+        MirrorProgressSnapshot {
+            preloaded: self.preloaded,
+            finished: self.finished,
+            peers: src.metadata.replication_stats().await.peers,
+            downloaded_bytes: counters.download_bytes,
+            downloaded_blocks: counters.download_blocks,
+            download_speed,
+            download_progress,
+            uploaded_bytes: counters.upload_bytes,
+            uploaded_blocks: counters.upload_blocks,
+            upload_speed,
+        }
+    }
+}
+
+const RABIN_WINDOW_SIZE: usize = 64;
+const RABIN_POLYNOMIAL: u64 = 0x3DA3358B4DC173;
+const RABIN_POLYNOMIAL_SHIFT: u32 = 45;
+const RABIN_MIN_SIZE: usize = 512 * 1024;
+const RABIN_MAX_SIZE: usize = 8 * 1024 * 1024;
+const RABIN_FINGERPRINT_MASK: u64 = (1 << 20) - 1;
+
+struct RabinChunker {
+    mod_table: [u64; 256],
+    out_table: [u64; 256],
+    window: [u8; RABIN_WINDOW_SIZE],
+    wpos: usize,
+    digest: u64,
+    count: usize,
+}
+
+impl RabinChunker {
+    fn new() -> Self {
+        let mut chunker = Self {
+            mod_table: [0; 256],
+            out_table: [0; 256],
+            window: [0; RABIN_WINDOW_SIZE],
+            wpos: 0,
+            digest: 0,
+            count: 0,
+        };
+        chunker.precompute_tables();
+        chunker.reset();
+        chunker
+    }
+
+    fn degree(value: u64) -> i32 {
+        if value == 0 {
+            -1
+        } else {
+            63 - value.leading_zeros() as i32
+        }
+    }
+
+    fn modulo(mut value: u64) -> u64 {
+        let polynomial_degree = Self::degree(RABIN_POLYNOMIAL);
+        while Self::degree(value) >= polynomial_degree {
+            let shift = (Self::degree(value) - polynomial_degree) as u32;
+            value ^= RABIN_POLYNOMIAL << shift;
+        }
+        value
+    }
+
+    fn append_byte_slow(hash: u64, byte: u8) -> u64 {
+        Self::modulo((hash << 8) | u64::from(byte))
+    }
+
+    fn precompute_tables(&mut self) {
+        for byte in 0..256usize {
+            let mut hash = Self::append_byte_slow(0, byte as u8);
+            for _ in 0..RABIN_WINDOW_SIZE - 1 {
+                hash = Self::append_byte_slow(hash, 0);
+            }
+            self.out_table[byte] = hash;
+        }
+        for byte in 0..256usize {
+            let high = (byte as u64) << 53;
+            self.mod_table[byte] = Self::modulo(high) | high;
+        }
+    }
+
+    fn append(&mut self, byte: u8) {
+        let index = (self.digest >> RABIN_POLYNOMIAL_SHIFT) as u8;
+        self.digest = (self.digest << 8) | u64::from(byte);
+        self.digest ^= self.mod_table[index as usize];
+    }
+
+    fn slide(&mut self, byte: u8) {
+        let outgoing = self.window[self.wpos];
+        self.window[self.wpos] = byte;
+        self.digest ^= self.out_table[outgoing as usize];
+        self.wpos = (self.wpos + 1) % RABIN_WINDOW_SIZE;
+        self.append(byte);
+    }
+
+    fn reset(&mut self) {
+        self.window.fill(0);
+        self.wpos = 0;
+        self.digest = 0;
+        self.count = 0;
+        self.slide(1);
+    }
+
+    fn push_byte(&mut self, byte: u8) -> bool {
+        self.slide(byte);
+        self.count += 1;
+        let boundary = (self.count >= RABIN_MIN_SIZE
+            && (self.digest & RABIN_FINGERPRINT_MASK) == 0)
+            || self.count >= RABIN_MAX_SIZE;
+        if boundary {
+            self.reset();
+        }
+        boundary
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MirrorSameness {
     Same,
@@ -2876,6 +3158,18 @@ fn emit_mirror_change(options: &MirrorOptions, change: MirrorChange) {
     if let Some(callback) = options.on_change.as_ref() {
         callback(&change);
     }
+}
+
+async fn emit_mirror_progress(
+    options: &MirrorOptions,
+    tracker: &mut MirrorProgressTracker,
+    src: &Hyperdrive,
+) -> MirrorProgressSnapshot {
+    let snapshot = tracker.snapshot(src).await;
+    if let Some(callback) = options.on_progress.as_ref() {
+        callback(&snapshot);
+    }
+    snapshot
 }
 
 fn normalize_mirror_prefixes(prefixes: &[String]) -> Result<Vec<String>> {
@@ -3000,51 +3294,136 @@ async fn mirror_file_contents_equal(
 async fn mirror_stream_to_blob(
     drive: &Hyperdrive,
     mut input: BoxStream<'static, Result<Vec<u8>>>,
+    dedup_against: Option<&BlobId>,
+    dedup: bool,
 ) -> Result<BlobId> {
-    let guard = drive.content_write_lock.clone().lock_owned().await;
+    let mut hashes = if dedup {
+        if let Some(blob) = dedup_against {
+            drive
+                .blob_hashes(blob, CoreReadOptions::default())
+                .await?
+        } else {
+            HashMap::new()
+        }
+    } else {
+        HashMap::new()
+    };
+
+    let _guard = drive.content_write_lock.clone().lock_owned().await;
     let info = drive.content.info().await?;
-    let block_offset = info.length;
-    let byte_offset = u64::try_from(info.byte_length)
-        .map_err(|_| Error::InvalidBlockMap("negative content byte length".into()))?;
-    let mut block_length = 0u64;
-    let mut byte_length = 0u64;
-    let mut pending = Vec::with_capacity(BLOB_BLOCK_SIZE);
+    if !dedup {
+        let block_offset = info.length;
+        let byte_offset = u64::try_from(info.byte_length)
+            .map_err(|_| Error::InvalidBlockMap("negative content byte length".into()))?;
+        let mut block_length = 0u64;
+        let mut byte_length = 0u64;
+        while let Some(chunk) = input.next().await {
+            let bytes = chunk?;
+            byte_length = byte_length
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| Error::ResourceLimit("mirrored file length overflows u64".into()))?;
+            if bytes.is_empty() {
+                continue;
+            }
+            drive.content.append(&bytes).await?;
+            block_length = block_length
+                .checked_add(1)
+                .ok_or_else(|| Error::ResourceLimit("mirror block count overflows u64".into()))?;
+        }
+        return Ok(BlobId {
+            block_offset,
+            block_length,
+            byte_offset,
+            byte_length,
+            block_map: None,
+        });
+    }
+
+    let mut next_block_index = info.length;
+    let mut map_entries = Vec::new();
+    let mut rabin = RabinChunker::new();
+    let mut pending = Vec::with_capacity(RABIN_MIN_SIZE);
     while let Some(chunk) = input.next().await {
         let bytes = chunk?;
-        byte_length = byte_length
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| Error::ResourceLimit("mirrored file length overflows u64".into()))?;
-        let mut offset = 0usize;
-        while offset < bytes.len() {
-            let take = (BLOB_BLOCK_SIZE - pending.len()).min(bytes.len() - offset);
-            pending.extend_from_slice(&bytes[offset..offset + take]);
-            offset += take;
-            if pending.len() == BLOB_BLOCK_SIZE {
-                drive.content.append(&pending).await?;
-                block_length = block_length
-                    .checked_add(1)
-                    .ok_or_else(|| Error::ResourceLimit("mirror block count overflows u64".into()))?;
+        for byte in bytes {
+            pending.push(byte);
+            if rabin.push_byte(byte) {
+                mirror_append_dedup_chunk(
+                    drive,
+                    &pending,
+                    &mut hashes,
+                    &mut map_entries,
+                    &mut next_block_index,
+                )
+                .await?;
                 pending.clear();
             }
         }
     }
     if !pending.is_empty() {
-        drive.content.append(&pending).await?;
-        block_length = block_length
-            .checked_add(1)
-            .ok_or_else(|| Error::ResourceLimit("mirror block count overflows u64".into()))?;
+        mirror_append_dedup_chunk(
+            drive,
+            &pending,
+            &mut hashes,
+            &mut map_entries,
+            &mut next_block_index,
+        )
+        .await?;
     }
-    drop(guard);
+
+    let map_info = drive.content.info().await?;
+    let block_offset = map_info.length;
+    let byte_offset = u64::try_from(map_info.byte_length)
+        .map_err(|_| Error::InvalidBlockMap("negative content byte length".into()))?;
+    let map_blocks = encode_block_map(&map_entries);
+    if !map_blocks.is_empty() {
+        drive.content.append_batch(&map_blocks).await?;
+    }
+    let byte_length = map_blocks.iter().try_fold(0u64, |total, block| {
+        total
+            .checked_add(block.len() as u64)
+            .ok_or_else(|| Error::ResourceLimit("block map byte length overflows u64".into()))
+    })?;
     Ok(BlobId {
         block_offset,
-        block_length,
+        block_length: map_blocks.len() as u64,
         byte_offset,
         byte_length,
-        block_map: None,
+        block_map: Some(true),
     })
 }
 
-async fn blob_logical_byte_length(content: &SharedCore, blob: &BlobId) -> Result<u64> {
+async fn mirror_append_dedup_chunk(
+    drive: &Hyperdrive,
+    chunk: &[u8],
+    hashes: &mut HashMap<[u8; 32], (u64, u64)>,
+    map_entries: &mut Vec<(u64, u64)>,
+    next_block_index: &mut u64,
+) -> Result<()> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    let hash = crypto::hash_parts(&[chunk]);
+    if let Some(&(index, byte_length)) = hashes.get(&hash) {
+        map_entries.push((index, byte_length));
+        return Ok(());
+    }
+    let index = *next_block_index;
+    drive.content.append(chunk).await?;
+    *next_block_index = next_block_index
+        .checked_add(1)
+        .ok_or_else(|| Error::ResourceLimit("content block index overflows u64".into()))?;
+    let byte_length = chunk.len() as u64;
+    hashes.insert(hash, (index, byte_length));
+    map_entries.push((index, byte_length));
+    Ok(())
+}
+
+async fn blob_logical_byte_length(
+    content: &SharedCore,
+    blob: &BlobId,
+    read_options: CoreReadOptions,
+) -> Result<u64> {
     validate_blob_id(blob)?;
     if !blob.is_block_map() {
         return Ok(blob.byte_length);
@@ -3054,7 +3433,9 @@ async fn blob_logical_byte_length(content: &SharedCore, blob: &BlobId) -> Result
     let mut total = 0u64;
     let mut entries = 0u64;
     for index in blob.block_offset..end {
-        let buffer = content.get_with_options(index, nowait()).await?
+        let buffer = content
+            .get_with_options(index, read_options.clone())
+            .await?
             .ok_or(Error::BlockNotAvailable)?;
         let mut cursor = 0usize;
         let count = decode_block_map_header(&buffer, &mut cursor)?;
@@ -4259,6 +4640,133 @@ mod tests {
         assert_eq!(decode_compact_uint(&map, &mut cursor).unwrap(), 3);
         assert_eq!(decode_compact_uint(&map, &mut cursor).unwrap(), 1);
         assert_eq!(decode_compact_uint(&map, &mut cursor).unwrap(), 3);
+    }
+
+    #[test]
+    fn rabin_chunker_matches_holepunch_boundaries_across_stream_chunks() {
+        let mut chunker = RabinChunker::new();
+        let mut state = 0x1234_5678u32;
+        let mut chunk_len = 0usize;
+        let mut boundaries = Vec::new();
+
+        for _ in 0..4 * 1024 * 1024 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let byte = state as u8;
+            chunk_len += 1;
+            if chunker.push_byte(byte) {
+                boundaries.push(chunk_len);
+                chunk_len = 0;
+            }
+        }
+
+        assert_eq!(boundaries, vec![1_417_111, 1_565_065, 1_139_142]);
+        assert_eq!(chunk_len, 72_986);
+    }
+
+    #[tokio::test]
+    async fn mirror_dedup_reuses_unchanged_rabin_chunks_and_reports_preload() {
+        let source = Hyperdrive::memory().await.unwrap();
+        let destination = Hyperdrive::memory().await.unwrap();
+        let mut payload = vec![0u8; 4 * 1024 * 1024];
+        let mut state = 0x1234_5678u32;
+        for byte in &mut payload {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+
+        source
+            .put("/large", &payload, PutOptions::default())
+            .await
+            .unwrap();
+        let before = destination.content_core().length().await.unwrap();
+        let (first, progress) = source
+            .mirror_with_progress(
+                &destination,
+                MirrorOptions {
+                    dedup: true,
+                    preload: true,
+                    progress: true,
+                    ..MirrorOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.count.add, 1);
+        assert_eq!(destination.content_core().length().await.unwrap() - before, 5);
+        assert_eq!(destination.get("/large").await.unwrap().unwrap(), payload);
+        assert!(destination
+            .entry("/large", false)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .blob
+            .unwrap()
+            .is_block_map());
+        assert!(progress.preloaded);
+        assert!(progress.finished);
+        assert_eq!(progress.download_progress, 1.0);
+
+        payload[2_000_000] ^= 1;
+        source
+            .put("/large", &payload, PutOptions::default())
+            .await
+            .unwrap();
+        let before = destination.content_core().length().await.unwrap();
+        let (second, progress) = source
+            .mirror_with_progress(
+                &destination,
+                MirrorOptions {
+                    dedup: true,
+                    preload: true,
+                    progress: true,
+                    ..MirrorOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.count.change, 1);
+        assert_eq!(destination.content_core().length().await.unwrap() - before, 2);
+        assert_eq!(destination.get("/large").await.unwrap().unwrap(), payload);
+        assert!(progress.preloaded);
+        assert!(progress.finished);
+        assert_eq!(progress.download_progress, 1.0);
+    }
+
+    #[tokio::test]
+    async fn block_map_read_stream_uses_logical_file_length() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        let payload = vec![7u8; 4096];
+        let entry = drive
+            .put_with_write_options(
+                "/mapped-stream",
+                &payload,
+                WriteOptions {
+                    put: PutOptions::default(),
+                    dedup: false,
+                    block_map: true,
+                },
+            )
+            .await
+            .unwrap();
+        let blob = entry.value.blob.as_ref().unwrap();
+        assert!(blob.is_block_map());
+        assert!(blob.byte_length < payload.len() as u64);
+
+        let mut stream = drive
+            .create_read_stream("/mapped-stream", ReadStreamOptions::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut streamed = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            streamed.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(streamed, payload);
     }
 
     #[tokio::test]

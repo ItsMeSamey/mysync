@@ -305,6 +305,71 @@ async fn current_javascript_feature_semantics_match_rust() {
         "retainedBlob": mirrored_meta.value.blob == old_meta.value.blob
     });
 
+    let mirror_dedup_src = Hyperdrive::memory().await.unwrap();
+    let mirror_dedup_dst = Hyperdrive::memory().await.unwrap();
+    let mut mirror_payload = vec![0u8; 4 * 1024 * 1024];
+    let mut mirror_state = 0x1234_5678u32;
+    for byte in &mut mirror_payload {
+        mirror_state ^= mirror_state << 13;
+        mirror_state ^= mirror_state >> 17;
+        mirror_state ^= mirror_state << 5;
+        *byte = mirror_state as u8;
+    }
+    mirror_dedup_src
+        .put("/large", &mirror_payload, PutOptions::default())
+        .await
+        .unwrap();
+    let mirror_dedup_before = mirror_dedup_dst.content_core().length().await.unwrap();
+    let (_, mirror_dedup_first_progress) = mirror_dedup_src
+        .mirror_with_progress(
+            &mirror_dedup_dst,
+            hyperdrive_rs::MirrorOptions {
+                dedup: true,
+                preload: true,
+                progress: true,
+                ..hyperdrive_rs::MirrorOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mirror_dedup_first_growth =
+        mirror_dedup_dst.content_core().length().await.unwrap() - mirror_dedup_before;
+
+    mirror_payload[2_000_000] ^= 1;
+    mirror_dedup_src
+        .put("/large", &mirror_payload, PutOptions::default())
+        .await
+        .unwrap();
+    let mirror_dedup_before = mirror_dedup_dst.content_core().length().await.unwrap();
+    let (_, mirror_dedup_second_progress) = mirror_dedup_src
+        .mirror_with_progress(
+            &mirror_dedup_dst,
+            hyperdrive_rs::MirrorOptions {
+                dedup: true,
+                preload: true,
+                progress: true,
+                ..hyperdrive_rs::MirrorOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mirror_dedup_entry = mirror_dedup_dst
+        .entry("/large", false)
+        .await
+        .unwrap()
+        .unwrap();
+    let mirror_dedup_content = mirror_dedup_dst.get("/large").await.unwrap().unwrap();
+    let mirror_dedup_json = json!({
+        "firstGrowth": mirror_dedup_first_growth,
+        "secondGrowth": mirror_dedup_dst.content_core().length().await.unwrap() - mirror_dedup_before,
+        "blockMap": mirror_dedup_entry.value.blob.as_ref().unwrap().is_block_map(),
+        "contentMatches": mirror_dedup_content == mirror_payload,
+        "firstPreloaded": mirror_dedup_first_progress.preloaded,
+        "firstProgress": mirror_dedup_first_progress.download_progress,
+        "secondPreloaded": mirror_dedup_second_progress.preloaded,
+        "secondProgress": mirror_dedup_second_progress.download_progress
+    });
+
     let rust = json!({
         "previous": previous,
         "blobsAtPrevious": blobs_at_previous,
@@ -330,7 +395,8 @@ async fn current_javascript_feature_semantics_match_rust() {
             "b": String::from_utf8(drive.get("/b").await.unwrap().unwrap()).unwrap(),
             "c": drive.get("/c").await.unwrap().map(|bytes| String::from_utf8(bytes).unwrap())
         },
-        "mirror": mirror_json
+        "mirror": mirror_json,
+        "mirrorDedup": mirror_dedup_json
     });
 
     assert_eq!(rust, expected);

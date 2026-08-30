@@ -222,6 +222,24 @@ pub struct MirrorReport {
     pub bytes_added: u64,
 }
 
+/// Point-in-time `mirror-drive` transfer progress. Values are sampled from the
+/// source Hyperblobs replication counters; no background timer is required.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MirrorProgressSnapshot {
+    pub preloaded: bool,
+    pub finished: bool,
+    pub peers: usize,
+    pub downloaded_bytes: u64,
+    pub downloaded_blocks: u64,
+    pub download_speed: f64,
+    /// Fraction in the inclusive range 0.0..=1.0, matching mirror-drive's
+    /// `downloadProgress` semantics (capped below 1 until finished).
+    pub download_progress: f64,
+    pub uploaded_bytes: u64,
+    pub uploaded_blocks: u64,
+    pub upload_speed: f64,
+}
+
 /// Streaming content transformer used by `Hyperdrive::mirror`.
 pub type MirrorTransformer = std::sync::Arc<
     dyn Fn(
@@ -250,7 +268,19 @@ pub struct MirrorOptions {
         >,
     >,
     pub transformers: Vec<MirrorTransformer>,
+    /// Enable content-defined Rabin chunking plus Hyperblobs v0 block-map
+    /// deduplication, matching `mirror-drive`'s `dedup` option.
+    pub dedup: bool,
+    /// Preload source blob ranges before mutation. JavaScript mirror-drive
+    /// defaults this to true for Hyperdrive-like sources and destinations.
+    pub preload: bool,
+    /// Collect source transfer progress while mirroring. A progress callback
+    /// also enables collection even when this flag is false.
+    pub progress: bool,
     pub on_change: Option<std::sync::Arc<dyn Fn(&MirrorChange) + Send + Sync>>,
+    pub on_progress: Option<
+        std::sync::Arc<dyn Fn(&MirrorProgressSnapshot) + Send + Sync>,
+    >,
 }
 
 impl Default for MirrorOptions {
@@ -266,7 +296,11 @@ impl Default for MirrorOptions {
             filter: None,
             metadata_equals: None,
             transformers: Vec::new(),
+            dedup: false,
+            preload: true,
+            progress: false,
             on_change: None,
+            on_progress: None,
         }
     }
 }

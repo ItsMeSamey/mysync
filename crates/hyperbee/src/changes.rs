@@ -1,4 +1,4 @@
-use crate::{Child, SharedNode};
+use crate::{Child, KeyValueData, SharedNode};
 
 #[derive(Debug, Default)]
 /// Structure to store in-progress changes to the [`Hyperbee`]
@@ -10,11 +10,11 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
-    pub fn new(seq: u64, key: &[u8], value: Option<&[u8]>) -> Self {
+    pub fn from_key_value(data: KeyValueData) -> Self {
         Self {
-            seq,
-            key: key.to_vec(),
-            value: value.map(<[u8]>::to_vec),
+            seq: data.seq,
+            key: data.key,
+            value: data.value,
             nodes: vec![],
         }
     }
@@ -24,7 +24,7 @@ impl Changes {
     pub fn add_node(&mut self, node: SharedNode) -> Child {
         // `usize` is never wider than `u64` on Rust's supported targets.
         let offset = self.nodes.len() as u64;
-        self.nodes.push(node.clone());
+        self.nodes.push(node);
         Child::new(self.seq, offset)
     }
 }

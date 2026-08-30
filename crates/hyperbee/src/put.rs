@@ -101,59 +101,61 @@ impl Tree {
         let maybe_root = self.get_root(true).await?;
 
         let seq = self.version().await?;
-        let mut changes: Changes = Changes::new(seq, key, value);
-        let mut cur_key = KeyValue::new(seq);
-        let mut children: Vec<Child> = vec![];
-
         let new_key_data = KeyValueData {
             seq,
             key: key.to_vec(),
-            value: value.map(|v| v.to_vec()),
+            value: value.map(<[u8]>::to_vec),
         };
+        let mut cur_key = KeyValue::new(seq);
+        let mut children: Vec<Child> = vec![];
 
-        let matched = 'new_root: {
-            // Get root and handle when it don't exist
-            let root = match maybe_root {
-                None => {
-                    if !cas(None, &new_key_data) {
-                        return Ok((None, None));
-                    }
-                    break 'new_root None;
+        // Run CAS before constructing the mutation journal. The accepted key/value
+        // can then be moved into Changes instead of storing a second full copy for
+        // the duration of every put.
+        let (matched, path) = match maybe_root {
+            None => {
+                if !cas(None, &new_key_data) {
+                    return Ok((None, None));
                 }
-                Some(node) => node,
-            };
-
-            let (matched, mut path) = nearest_node(root, key).await?;
-
-            let old_key_data = if matched.is_some() {
-                let (node, index) = path.last().ok_or_else(|| {
-                    HyperbeeError::CorruptTree(
-                        "matched key was returned without a traversal node".to_string(),
-                    )
-                })?;
-                Some(node.read().await.get_key_value(*index).await?)
-            } else {
-                None
-            };
-
-            if !cas(old_key_data.as_ref(), &new_key_data) {
-                return Ok((matched, None));
+                (None, None)
             }
-
-            loop {
-                let (cur_node, cur_index) = match path.pop() {
-                    None => break 'new_root matched,
-                    Some(cur) => cur,
+            Some(root) => {
+                let (matched, path) = nearest_node(root, key).await?;
+                let old_key_data = if matched.is_some() {
+                    let (node, index) = path.last().ok_or_else(|| {
+                        HyperbeeError::CorruptTree(
+                            "matched key was returned without a traversal node".to_string(),
+                        )
+                    })?;
+                    Some(node.read().await.get_key_value(*index).await?)
+                } else {
+                    None
                 };
 
-                // If this is a replacemet but we have not replaced yet
-                // OR there is room on this node to insert the current key
+                if !cas(old_key_data.as_ref(), &new_key_data) {
+                    return Ok((matched, None));
+                }
+                (matched, Some(path))
+            }
+        };
+
+        let mut changes = Changes::from_key_value(new_key_data);
+
+        if let Some(mut path) = path {
+            loop {
+                let Some((cur_node, cur_index)) = path.pop() else {
+                    break;
+                };
+
+                // If this is a replacement but we have not replaced yet
+                // OR there is room on this node to insert the current key.
                 let room_for_more_keys = cur_node.read().await.keys.len() < MAX_KEYS;
                 if matched.is_some() || room_for_more_keys {
                     trace!("room for more keys or key matched");
-                    let stop = match matched.is_some() {
-                        true => cur_index + 1,
-                        false => cur_index,
+                    let stop = if matched.is_some() {
+                        cur_index + 1
+                    } else {
+                        cur_index
                     };
 
                     cur_node
@@ -162,14 +164,11 @@ impl Tree {
                         .insert(cur_key, children, cur_index..stop)
                         .await?;
 
-                    let child = changes.add_node(cur_node.clone());
+                    let child = changes.add_node(cur_node);
                     if !path.is_empty() {
                         trace!("inserted into some child");
                         propagate_changes_up_tree(&mut changes, path, child).await?;
-                        let _ = self.blocks.read().await.add_changes(changes).await?;
-                        return Ok((matched, Some(seq)));
-                    };
-
+                    }
                     let _ = self.blocks.read().await.add_changes(changes).await?;
                     return Ok((matched, Some(seq)));
                 }
@@ -183,14 +182,10 @@ impl Tree {
 
                 let (left, mid_key, right) = cur_node.write().await.split().await?;
 
-                children = vec![
-                    changes.add_node(left.clone()),
-                    changes.add_node(right.clone()),
-                ];
-
+                children = vec![changes.add_node(left), changes.add_node(right)];
                 cur_key = mid_key;
             }
-        };
+        }
 
         trace!(
             "creating a new root with key = [{:#?}] and # children = [{}]",
@@ -198,13 +193,11 @@ impl Tree {
             children.len(),
         );
         let new_root = Arc::new(RwLock::new(Node::new(
-            vec![cur_key.clone()],
+            vec![cur_key],
             children,
             self.blocks.clone(),
         )));
 
-        // create a new root
-        // put chlidren in node_schema then put the below thing
         changes.add_node(new_root);
         let _ = self.blocks.read().await.add_changes(changes).await?;
 

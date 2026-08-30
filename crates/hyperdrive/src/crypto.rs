@@ -45,7 +45,7 @@ fn namespace(name: &str, id: u8) -> [u8; 32] {
     hash_parts(&[&name_hash, &[id]])
 }
 
-fn hash_parts(parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn hash_parts(parts: &[&[u8]]) -> [u8; 32] {
     let mut hash = Blake2b::<U32>::new();
     for part in parts {
         Digest::update(&mut hash, part);

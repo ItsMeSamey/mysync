@@ -1,6 +1,6 @@
 #![cfg(feature = "js_interop_tests")]
 
-use hyperdrive_rs::{Hyperdrive, PutOptions};
+use hyperdrive_rs::{Hyperdrive, PutOptions, WriteOptions};
 use serde_json::{Value, json};
 use std::process::Command;
 
@@ -164,6 +164,30 @@ async fn current_javascript_feature_semantics_match_rust() {
         streamed.extend_from_slice(&chunk.unwrap());
     }
 
+    drive.put("/dedup", b"old", PutOptions::default()).await.unwrap();
+    let dedup_before = drive.content_core().length().await.unwrap();
+    let mut dedup_writer = drive
+        .create_write_stream_with_options(
+            "/dedup",
+            WriteOptions {
+                put: PutOptions::default(),
+                dedup: true,
+                block_map: false,
+            },
+        )
+        .await
+        .unwrap();
+    dedup_writer.write(b"old").await.unwrap();
+    dedup_writer.write(b"new").await.unwrap();
+    let dedup_entry = dedup_writer.finish().await.unwrap();
+    let dedup_content = drive.get("/dedup").await.unwrap().unwrap();
+    let dedup_result = json!({
+        "blockMap": dedup_entry.value.blob.as_ref().unwrap().is_block_map(),
+        "blockLength": dedup_entry.value.blob.as_ref().unwrap().block_length,
+        "content": String::from_utf8(dedup_content).unwrap(),
+        "growth": drive.content_core().length().await.unwrap() - dedup_before,
+    });
+
     drive
         .put("/wait-local", b"wait-local", PutOptions::default())
         .await
@@ -293,6 +317,7 @@ async fn current_javascript_feature_semantics_match_rust() {
         "batchAfter": String::from_utf8(batch_after.unwrap()).unwrap(),
         "stream": String::from_utf8(streamed).unwrap(),
         "streamBlockLength": stream_entry.value.blob.as_ref().unwrap().block_length,
+        "dedup": dedup_result,
         "nowaitError": nowait_error,
         "ignoredList": ignored_list,
         "hasBeforeClear": has_before_clear,

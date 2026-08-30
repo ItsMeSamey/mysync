@@ -17,7 +17,7 @@ pub use types::{
     BlobId, DiffEntry, EntriesOptions, EntriesReadOptions, Entry, EntryOptions, FileValue, HyperdriveMonitorSnapshot,
     ListOptions, ListReadOptions, MirrorChange, MirrorCounts, MirrorOperation, MirrorOptions,
     MirrorReport, MirrorTransformer, PutOptions, ReadOptions, ReadStreamOptions, TransferStats,
-    UpdateOptions,
+    UpdateOptions, WriteOptions,
 };
 
 use futures::{StreamExt, stream::{self, BoxStream}};
@@ -34,6 +34,7 @@ use hypercore::replication::{
 use hypercore::{Hypercore, HypercoreBuilder, Manifest, Storage};
 use peeroxide::SwarmConnection;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -99,6 +100,11 @@ pub struct HyperdriveWriteStream {
     byte_offset: u64,
     block_length: u64,
     byte_length: u64,
+    block_map: bool,
+    dedup: bool,
+    map_entries: Vec<(u64, u64)>,
+    hashes: HashMap<[u8; 32], (u64, u64)>,
+    next_block_index: u64,
 }
 
 impl Hyperblobs {
@@ -656,19 +662,50 @@ impl Hyperdrive {
         name: impl Into<String>,
         options: PutOptions,
     ) -> Result<HyperdriveWriteStream> {
+        self.create_write_stream_with_options(
+            name,
+            WriteOptions {
+                put: options,
+                ..WriteOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Create a writer with JavaScript Hyperblobs block-map/dedup controls.
+    pub async fn create_write_stream_with_options(
+        &self,
+        name: impl Into<String>,
+        options: WriteOptions,
+    ) -> Result<HyperdriveWriteStream> {
+        let name = name.into();
         let guard = self.content_write_lock.clone().lock_owned().await;
         let info = self.content.info().await?;
         let byte_offset = u64::try_from(info.byte_length)
             .map_err(|_| Error::InvalidBlockMap("negative content byte length".into()))?;
+        let block_map = options.block_map || options.dedup;
+        let mut hashes = HashMap::new();
+        if options.dedup {
+            if let Some(entry) = self.entry(&name, false).await? {
+                if let Some(blob) = entry.value.blob.as_ref() {
+                    hashes = self.blob_hashes(blob, CoreReadOptions::default()).await?;
+                }
+            }
+        }
         Ok(HyperdriveWriteStream {
             drive: self.clone(),
-            name: name.into(),
-            options,
+            name,
+            options: options.put,
             _guard: guard,
             block_offset: info.length,
             byte_offset,
             block_length: 0,
             byte_length: 0,
+            block_map,
+            dedup: options.dedup,
+            map_entries: Vec::new(),
+            hashes,
+            next_block_index: info.length,
         })
     }
 
@@ -1396,6 +1433,25 @@ impl Hyperdrive {
         })
     }
 
+    /// Put a complete buffer with Hyperblobs block-map/dedup controls. As in
+    /// JavaScript `Hyperblobs.put`, complete buffers are fed to the writer in
+    /// 64 KiB chunks even though incremental stream writes preserve caller
+    /// chunk boundaries.
+    pub async fn put_with_write_options(
+        &self,
+        name: impl Into<String>,
+        bytes: &[u8],
+        options: WriteOptions,
+    ) -> Result<Entry> {
+        let mut writer = self
+            .create_write_stream_with_options(name, options)
+            .await?;
+        for block in bytes.chunks(BLOB_BLOCK_SIZE) {
+            writer.write(block).await?;
+        }
+        writer.finish().await
+    }
+
     pub async fn put_entry(&self, name: &str, value: FileValue) -> Result<Entry> {
         let name = path::normalize(name, false)?;
         let encoded = serde_json::to_vec(&value)?;
@@ -1722,6 +1778,87 @@ impl Hyperdrive {
         get_blobs_length_for(&checkout).await
     }
 
+    async fn blob_block_entries(
+        &self,
+        id: &BlobId,
+        read_options: CoreReadOptions,
+    ) -> Result<Vec<(u64, u64)>> {
+        validate_blob_id(id)?;
+        if !id.is_block_map() {
+            let end = id.block_offset.checked_add(id.block_length).ok_or_else(|| {
+                Error::InvalidBlockMap("blob block range overflows u64".into())
+            })?;
+            let mut entries = Vec::with_capacity(
+                usize::try_from(id.block_length).unwrap_or(usize::MAX).min(1 << 20),
+            );
+            for index in id.block_offset..end {
+                let block = self
+                    .content
+                    .get_with_options(index, read_options.clone())
+                    .await?
+                    .ok_or(Error::BlockNotAvailable)?;
+                entries.push((index, block.len() as u64));
+            }
+            return Ok(entries);
+        }
+
+        if id.block_length > 64 {
+            return Err(Error::InvalidBlockMap("block map is too large".into()));
+        }
+        let map_end = id.block_offset.checked_add(id.block_length).ok_or_else(|| {
+            Error::InvalidBlockMap("block-map range overflows u64".into())
+        })?;
+        let mut entries = Vec::new();
+        for map_index in id.block_offset..map_end {
+            let buffer = self
+                .content
+                .get_with_options(map_index, read_options.clone())
+                .await?
+                .ok_or(Error::BlockNotAvailable)?;
+            let mut cursor = 0usize;
+            let count = decode_block_map_header(&buffer, &mut cursor)?;
+            if entries.len().saturating_add(count as usize) > 0x10_0000 {
+                return Err(Error::InvalidBlockMap(
+                    "combined block map is too large".into(),
+                ));
+            }
+            for _ in 0..count {
+                entries.push((
+                    decode_compact_uint(&buffer, &mut cursor)?,
+                    decode_compact_uint(&buffer, &mut cursor)?,
+                ));
+            }
+        }
+        Ok(entries)
+    }
+
+    async fn blob_hashes(
+        &self,
+        id: &BlobId,
+        read_options: CoreReadOptions,
+    ) -> Result<HashMap<[u8; 32], (u64, u64)>> {
+        let mut hashes = HashMap::new();
+        for (index, byte_length) in self
+            .blob_block_entries(id, read_options.clone())
+            .await?
+        {
+            let block = self
+                .content
+                .get_with_options(index, read_options.clone())
+                .await?
+                .ok_or(Error::BlockNotAvailable)?;
+            let length = usize::try_from(byte_length)
+                .map_err(|_| Error::InvalidBlockMap("block byteLength overflows usize".into()))?;
+            if block.len() < length {
+                return Err(Error::InvalidBlockMap(
+                    "mapped block is shorter than its byteLength".into(),
+                ));
+            }
+            hashes.insert(crypto::hash_parts(&[&block]), (index, byte_length));
+        }
+        Ok(hashes)
+    }
+
     async fn put_blob(&self, bytes: &[u8]) -> Result<BlobId> {
         let _guard = self.content_write_lock.lock().await;
         self.put_blob_locked(bytes).await
@@ -1790,11 +1927,6 @@ impl Hyperdrive {
                     }
                     let mapped_index = decode_compact_uint(&buffer, &mut cursor)?;
                     let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
-                    if byte_length > BLOB_BLOCK_SIZE as u64 {
-                        return Err(Error::InvalidBlockMap(
-                            "mapped block byteLength exceeds Hyperblobs block size".into(),
-                        ));
-                    }
                     let block_end = logical_offset.checked_add(byte_length).ok_or_else(|| {
                         Error::InvalidBlockMap("mapped blob byteLength overflows u64".into())
                     })?;
@@ -1839,42 +1971,49 @@ impl Hyperdrive {
         let capacity = usize::try_from(end - start)
             .map_err(|_| Error::ResourceLimit("requested range exceeds usize".into()))?;
         let mut output = Vec::with_capacity(capacity.min(BLOB_BLOCK_SIZE * 16));
-        let first_block = start / BLOB_BLOCK_SIZE as u64;
-        let last_block = (end - 1) / BLOB_BLOCK_SIZE as u64;
-        for block_number in first_block..=last_block {
-            if block_number >= id.block_length {
-                return Err(Error::InvalidBlockMap(
-                    "blob block range is shorter than declared byteLength".into(),
-                ));
-            }
-            let index = id.block_offset.checked_add(block_number).ok_or_else(|| {
-                Error::InvalidBlockMap("blob block range overflows u64".into())
-            })?;
+        let absolute_start = id
+            .byte_offset
+            .checked_add(start)
+            .ok_or_else(|| Error::InvalidBlockMap("blob byte offset overflows u64".into()))?;
+        let Some((mut index, mut relative_offset)) = self
+            .content
+            .seek_with_options(absolute_start, read_options.clone())
+            .await?
+        else {
+            return Err(Error::BlockNotAvailable);
+        };
+        let block_end = id.block_offset.checked_add(id.block_length).ok_or_else(|| {
+            Error::InvalidBlockMap("blob block range overflows u64".into())
+        })?;
+        if index < id.block_offset || index >= block_end {
+            return Err(Error::InvalidBlockMap(
+                "blob byteOffset does not point inside its block range".into(),
+            ));
+        }
+        let mut remaining = capacity;
+        while remaining != 0 && index < block_end {
             let block = self
                 .content
                 .get_with_options(index, read_options.clone())
                 .await?
                 .ok_or(Error::BlockNotAvailable)?;
-            let consumed = block_number
-                .checked_mul(BLOB_BLOCK_SIZE as u64)
-                .ok_or_else(|| Error::InvalidBlockMap("blob byte offset overflows u64".into()))?;
-            let remaining = id.byte_length.checked_sub(consumed).ok_or_else(|| {
-                Error::InvalidBlockMap("blob block range exceeds declared byteLength".into())
-            })?;
-            let expected_len = usize::try_from(remaining.min(BLOB_BLOCK_SIZE as u64))
-                .map_err(|_| Error::InvalidBlockMap("blob block length exceeds usize".into()))?;
-            if block.len() != expected_len {
-                return Err(Error::InvalidBlockMap(format!(
-                    "content block {index} contains {} bytes but {expected_len} were expected",
-                    block.len()
-                )));
+            let from = usize::try_from(relative_offset)
+                .map_err(|_| Error::InvalidBlockMap("range offset exceeds usize".into()))?;
+            if from > block.len() {
+                return Err(Error::InvalidBlockMap(
+                    "blob byteOffset exceeds content block length".into(),
+                ));
             }
-            let logical_offset = consumed;
-            let from = usize::try_from(start.saturating_sub(logical_offset))
-                .map_err(|_| Error::InvalidBlockMap("range offset exceeds usize".into()))?;
-            let to = usize::try_from((end - logical_offset).min(block.len() as u64))
-                .map_err(|_| Error::InvalidBlockMap("range offset exceeds usize".into()))?;
-            output.extend_from_slice(&block[from..to]);
+            let take = remaining.min(block.len() - from);
+            output.extend_from_slice(&block[from..from + take]);
+            remaining -= take;
+            relative_offset = 0;
+            index += 1;
+        }
+        if remaining != 0 {
+            return Err(Error::InvalidBlockMap(
+                "blob block range is shorter than declared byteLength".into(),
+            ));
         }
         Ok(output)
     }
@@ -1921,11 +2060,6 @@ impl Hyperdrive {
                 for _ in 0..count {
                     let _index = decode_compact_uint(&buffer, &mut cursor)?;
                     let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
-                    if byte_length > BLOB_BLOCK_SIZE as u64 {
-                        return Err(Error::InvalidBlockMap(
-                            "mapped block byteLength exceeds Hyperblobs block size".into(),
-                        ));
-                    }
                     mapped_length = mapped_length.checked_add(byte_length).ok_or_else(|| {
                         Error::InvalidBlockMap("mapped blob byteLength overflows u64".into())
                     })?;
@@ -1972,37 +2106,25 @@ impl Hyperdrive {
             return Ok(output);
         }
 
-        let capacity = usize::try_from(id.byte_length).unwrap_or(usize::MAX);
+        let expected = usize::try_from(id.byte_length)
+            .map_err(|_| Error::InvalidBlockMap("blob byteLength overflows usize".into()))?;
         let eager_capacity = BLOB_BLOCK_SIZE.checked_mul(16).unwrap_or(BLOB_BLOCK_SIZE);
-        let mut output = Vec::with_capacity(capacity.min(eager_capacity));
+        let mut output = Vec::with_capacity(expected.min(eager_capacity));
         let end = id.block_offset.checked_add(id.block_length).ok_or_else(|| {
             Error::InvalidBlockMap("blob block range overflows u64".into())
         })?;
         for index in id.block_offset..end {
+            if output.len() == expected {
+                break;
+            }
             let block = self
                 .content
                 .get_with_options(index, read_options.clone())
                 .await?
                 .ok_or(Error::BlockNotAvailable)?;
-            let block_number = index - id.block_offset;
-            let consumed = block_number
-                .checked_mul(BLOB_BLOCK_SIZE as u64)
-                .ok_or_else(|| Error::InvalidBlockMap("blob byte offset overflows u64".into()))?;
-            let remaining = id.byte_length.checked_sub(consumed).ok_or_else(|| {
-                Error::InvalidBlockMap("blob block range exceeds declared byteLength".into())
-            })?;
-            let expected_len = usize::try_from(remaining.min(BLOB_BLOCK_SIZE as u64))
-                .map_err(|_| Error::InvalidBlockMap("blob block length exceeds usize".into()))?;
-            if block.len() != expected_len {
-                return Err(Error::InvalidBlockMap(format!(
-                    "content block {index} contains {} bytes but {expected_len} were expected",
-                    block.len()
-                )));
-            }
-            output.extend_from_slice(&block);
+            let remaining = expected - output.len();
+            output.extend_from_slice(&block[..remaining.min(block.len())]);
         }
-        let expected = usize::try_from(id.byte_length)
-            .map_err(|_| Error::InvalidBlockMap("blob byteLength overflows usize".into()))?;
         if output.len() != expected {
             return Err(Error::InvalidBlockMap(format!(
                 "blob contains {} bytes but metadata declares {expected}",
@@ -2341,7 +2463,8 @@ impl Hyperdrive {
 
 impl HyperdriveWriteStream {
     /// Append bytes to this file. JavaScript Hyperblobs preserves every
-    /// non-empty `write(data)` as one Hypercore block, so this facade does too.
+    /// non-empty `write(data)` as one logical block. With block maps enabled,
+    /// duplicate blocks can point at an existing content index instead.
     pub async fn write(&mut self, bytes: &[u8]) -> Result<()> {
         self.byte_length = self
             .byte_length
@@ -2350,22 +2473,72 @@ impl HyperdriveWriteStream {
         if bytes.is_empty() {
             return Ok(());
         }
+
+        if self.block_map {
+            let byte_length = bytes.len() as u64;
+            let hash = crypto::hash_parts(&[bytes]);
+            if self.dedup {
+                if let Some(&(index, existing_length)) = self.hashes.get(&hash) {
+                    self.map_entries.push((index, existing_length));
+                    return Ok(());
+                }
+            }
+
+            let index = self.next_block_index;
+            self.drive.content.append(bytes).await?;
+            self.next_block_index = self
+                .next_block_index
+                .checked_add(1)
+                .ok_or_else(|| Error::ResourceLimit("content block index overflows u64".into()))?;
+            self.map_entries.push((index, byte_length));
+            if self.dedup {
+                self.hashes.insert(hash, (index, byte_length));
+            }
+            return Ok(());
+        }
+
         self.drive.content.append(bytes).await?;
         self.block_length = self
             .block_length
             .checked_add(1)
             .ok_or_else(|| Error::ResourceLimit("stream block count overflows u64".into()))?;
+        self.next_block_index = self
+            .next_block_index
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceLimit("content block index overflows u64".into()))?;
         Ok(())
     }
 
     /// Publish metadata for all content blocks appended by this writer.
     pub async fn finish(mut self) -> Result<Entry> {
-        let blob = BlobId {
-            block_offset: self.block_offset,
-            block_length: self.block_length,
-            byte_offset: self.byte_offset,
-            byte_length: self.byte_length,
-            block_map: None,
+        let blob = if self.block_map {
+            let info = self.drive.content.info().await?;
+            let block_offset = info.length;
+            let byte_offset = u64::try_from(info.byte_length)
+                .map_err(|_| Error::InvalidBlockMap("negative content byte length".into()))?;
+            let map_blocks = encode_block_map(&self.map_entries);
+            if !map_blocks.is_empty() {
+                self.drive.content.append_batch(&map_blocks).await?;
+            }
+            let map_byte_length = map_blocks.iter().try_fold(0u64, |sum, block| {
+                sum.checked_add(block.len() as u64)
+                    .ok_or_else(|| Error::ResourceLimit("block map byte length overflows u64".into()))
+            })?;
+            BlobId {
+                block_offset,
+                block_length: map_blocks.len() as u64,
+                byte_offset,
+                byte_length: map_byte_length,
+                block_map: Some(true),
+            }
+        } else {
+            BlobId {
+                block_offset: self.block_offset,
+                block_length: self.block_length,
+                byte_offset: self.byte_offset,
+                byte_length: self.byte_length,
+                block_map: None,
+            }
         };
         self.drive
             .put_entry(
@@ -2504,12 +2677,7 @@ impl HyperdriveDownload {
             }
             for _ in 0..count {
                 let mapped_index = decode_compact_uint(&buffer, &mut cursor)?;
-                let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
-                if byte_length > BLOB_BLOCK_SIZE as u64 {
-                    return Err(Error::InvalidBlockMap(
-                        "mapped block byteLength exceeds Hyperblobs block size".into(),
-                    ));
-                }
+                let _byte_length = decode_compact_uint(&buffer, &mut cursor)?;
                 mapped.push(mapped_index);
             }
         }
@@ -2898,11 +3066,6 @@ async fn blob_logical_byte_length(content: &SharedCore, blob: &BlobId) -> Result
         for _ in 0..count {
             let _ = decode_compact_uint(&buffer, &mut cursor)?;
             let length = decode_compact_uint(&buffer, &mut cursor)?;
-            if length > BLOB_BLOCK_SIZE as u64 {
-                return Err(Error::InvalidBlockMap(
-                    "mapped block byteLength exceeds Hyperblobs block size".into(),
-                ));
-            }
             total = total.checked_add(length)
                 .ok_or_else(|| Error::InvalidBlockMap("mapped blob byteLength overflows u64".into()))?;
         }
@@ -3093,11 +3256,6 @@ async fn has_blob(content: &SharedCore, id: &BlobId) -> Result<bool> {
         for _ in 0..count {
             let mapped_index = decode_compact_uint(&buffer, &mut cursor)?;
             let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
-            if byte_length > BLOB_BLOCK_SIZE as u64 {
-                return Err(Error::InvalidBlockMap(
-                    "mapped block byteLength exceeds Hyperblobs block size".into(),
-                ));
-            }
             if !content.has(mapped_index).await? {
                 return Ok(false);
             }
@@ -3220,18 +3378,9 @@ fn validate_blob_id(id: &BlobId) -> Result<()> {
         return Ok(());
     }
 
-    let expected_blocks = if id.byte_length == 0 {
-        0
-    } else {
-        id.byte_length
-            .checked_sub(1)
-            .and_then(|value| value.checked_div(BLOB_BLOCK_SIZE as u64))
-            .and_then(|value| value.checked_add(1))
-            .ok_or_else(|| Error::InvalidBlockMap("blob block count overflows u64".into()))?
-    };
-    if id.block_length != expected_blocks {
+    if (id.byte_length == 0) != (id.block_length == 0) {
         return Err(Error::InvalidBlockMap(format!(
-            "blob blockLength {} does not match byteLength {} (expected {expected_blocks})",
+            "ordinary blob blockLength {} is inconsistent with byteLength {}",
             id.block_length, id.byte_length
         )));
     }
@@ -3250,6 +3399,36 @@ fn nowait() -> CoreReadOptions {
     CoreReadOptions {
         wait: Some(false),
         ..CoreReadOptions::default()
+    }
+}
+
+fn encode_block_map(entries: &[(u64, u64)]) -> Vec<Vec<u8>> {
+    let mut maps = Vec::new();
+    for chunk in entries.chunks(8192) {
+        let mut buffer = Vec::with_capacity(chunk.len().saturating_mul(6).saturating_add(8));
+        encode_compact_uint(&mut buffer, 0);
+        encode_compact_uint(&mut buffer, chunk.len() as u64);
+        for &(index, byte_length) in chunk {
+            encode_compact_uint(&mut buffer, index);
+            encode_compact_uint(&mut buffer, byte_length);
+        }
+        maps.push(buffer);
+    }
+    maps
+}
+
+fn encode_compact_uint(buffer: &mut Vec<u8>, value: u64) {
+    if value <= 0xfc {
+        buffer.push(value as u8);
+    } else if value <= 0xffff {
+        buffer.push(0xfd);
+        buffer.extend_from_slice(&(value as u16).to_le_bytes());
+    } else if value <= 0xffff_ffff {
+        buffer.push(0xfe);
+        buffer.extend_from_slice(&(value as u32).to_le_bytes());
+    } else {
+        buffer.push(0xff);
+        buffer.extend_from_slice(&value.to_le_bytes());
     }
 }
 
@@ -4038,6 +4217,48 @@ mod tests {
             bytes.extend_from_slice(&chunk.unwrap());
         }
         assert_eq!(bytes, b"ab");
+    }
+
+    #[tokio::test]
+    async fn dedup_writer_reuses_existing_blocks_and_emits_v0_block_map() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.put("/dedup", b"old", PutOptions::default()).await.unwrap();
+        let before = drive.content_core().length().await.unwrap();
+
+        let mut writer = drive
+            .create_write_stream_with_options(
+                "/dedup",
+                WriteOptions {
+                    put: PutOptions::default(),
+                    dedup: true,
+                    block_map: false,
+                },
+            )
+            .await
+            .unwrap();
+        writer.write(b"old").await.unwrap();
+        writer.write(b"new").await.unwrap();
+        let entry = writer.finish().await.unwrap();
+        let blob = entry.value.blob.as_ref().unwrap();
+
+        assert!(blob.is_block_map());
+        assert_eq!(blob.block_length, 1);
+        assert_eq!(drive.get("/dedup").await.unwrap().unwrap(), b"oldnew");
+        // One new logical data block plus one map block. The first logical
+        // block points back at the original file's content block.
+        assert_eq!(drive.content_core().length().await.unwrap() - before, 2);
+        let map = drive
+            .content_core()
+            .get(blob.block_offset)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut cursor = 0;
+        assert_eq!(decode_block_map_header(&map, &mut cursor).unwrap(), 2);
+        assert_eq!(decode_compact_uint(&map, &mut cursor).unwrap(), 0);
+        assert_eq!(decode_compact_uint(&map, &mut cursor).unwrap(), 3);
+        assert_eq!(decode_compact_uint(&map, &mut cursor).unwrap(), 1);
+        assert_eq!(decode_compact_uint(&map, &mut cursor).unwrap(), 3);
     }
 
     #[tokio::test]

@@ -79,6 +79,27 @@ async function main () {
     })) streamed.push(chunk)
     const streamEntry = await drive.entry('/stream')
 
+    await drive.put('/dedup', Buffer.from('old'))
+    const dedupBlobs = await drive.getBlobs()
+    const dedupBefore = dedupBlobs.core.length
+    const dedupWs = drive.createWriteStream('/dedup', { dedup: true })
+    const dedupClosed = new Promise((resolve, reject) => {
+      dedupWs.once('close', resolve)
+      dedupWs.once('error', reject)
+    })
+    dedupWs.write(Buffer.from('old'))
+    dedupWs.write(Buffer.from('new'))
+    dedupWs.end()
+    await dedupClosed
+    const dedupEntry = await drive.entry('/dedup')
+    const dedupContent = await drive.get('/dedup')
+    const dedupResult = {
+      blockMap: dedupEntry.value.blob.blockMap === true,
+      blockLength: dedupEntry.value.blob.blockLength,
+      content: dedupContent.toString(),
+      growth: dedupBlobs.core.length - dedupBefore
+    }
+
     await drive.put('/wait-local', Buffer.from('wait-local'))
     await drive.clear('/wait-local')
     let nowaitError = null
@@ -174,6 +195,7 @@ async function main () {
       batchAfter: batchAfter && batchAfter.toString(),
       stream: Buffer.concat(streamed).toString(),
       streamBlockLength: streamEntry.value.blob.blockLength,
+      dedup: dedupResult,
       nowaitError,
       ignoredList,
       hasBeforeClear,

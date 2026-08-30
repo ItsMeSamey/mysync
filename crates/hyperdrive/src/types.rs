@@ -115,6 +115,15 @@ pub struct PutOptions {
     pub metadata: Option<serde_json::Value>,
 }
 
+/// Extended Hyperblobs writer controls. `dedup` implies a v0 block map,
+/// matching JavaScript Hyperblobs.
+#[derive(Clone, Debug, Default)]
+pub struct WriteOptions {
+    pub put: PutOptions,
+    pub dedup: bool,
+    pub block_map: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ListOptions {
     pub recursive: bool,

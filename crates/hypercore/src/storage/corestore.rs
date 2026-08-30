@@ -2336,7 +2336,7 @@ impl CorestoreDataView {
             .tree_length
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let spans = data_spans_lazy(
+        for_each_data_span_lazy(
             self.reader.as_ref(),
             self.data_pointer,
             &dependencies,
@@ -2344,49 +2344,46 @@ impl CorestoreDataView {
             tree_length,
             offset,
             base_end,
-        )
-        .map_err(random_access_error)?;
-        for (index, block_start, block_size) in spans {
-            let block_end = block_start.checked_add(block_size).ok_or_else(||
-                random_access_error(overflow("data block end"))
-            )?;
-            if lock_unpoison(&self.overlay)
-                .covers(block_start, block_end)
-            {
-                continue;
-            }
-            let data_pointer = find_block_dependency(&dependencies, index)
-            .map_or(self.data_pointer, |dependency| dependency.data_pointer);
-            let Some(block) = self
-                .reader
-                .get(&key_block(data_pointer, index))
-                .map_err(random_access_error)?
-            else {
-                continue;
-            };
-            if block.len() as u64 != block_size {
-                return Err(RandomAccessError::IO {
-                    return_code: None,
-                    context: Some(format!(
-                        "Corestore block {index} has {} bytes, expected {block_size}",
-                        block.len(),
-                    )),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Corestore block size mismatch",
-                    ),
-                });
-            }
-            let start = offset.max(block_start);
-            let stop = base_end.min(block_end);
-            if start >= stop {
-                continue;
-            }
-            let dst = (start - offset) as usize;
-            let src = (start - block_start) as usize;
-            let count = (stop - start) as usize;
-            out[dst..dst + count].copy_from_slice(&block[src..src + count]);
-        }
+            |index, block_start, block_size| {
+                let block_end = block_start.checked_add(block_size).ok_or_else(|| {
+                    random_access_error(overflow("data block end"))
+                })?;
+                if lock_unpoison(&self.overlay).covers(block_start, block_end) {
+                    return Ok(());
+                }
+                let data_pointer = find_block_dependency(&dependencies, index)
+                    .map_or(self.data_pointer, |dependency| dependency.data_pointer);
+                let Some(block) = self
+                    .reader
+                    .get(&key_block(data_pointer, index))
+                    .map_err(random_access_error)?
+                else {
+                    return Ok(());
+                };
+                if block.len() as u64 != block_size {
+                    return Err(RandomAccessError::IO {
+                        return_code: None,
+                        context: Some(format!(
+                            "Corestore block {index} has {} bytes, expected {block_size}",
+                            block.len(),
+                        )),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "Corestore block size mismatch",
+                        ),
+                    });
+                }
+                let start = offset.max(block_start);
+                let stop = base_end.min(block_end);
+                if start < stop {
+                    let dst = (start - offset) as usize;
+                    let src = (start - block_start) as usize;
+                    let count = (stop - start) as usize;
+                    out[dst..dst + count].copy_from_slice(&block[src..src + count]);
+                }
+                Ok(())
+            },
+        )?;
         Ok(out)
     }
 }
@@ -2610,14 +2607,14 @@ fn tree_prefix_byte_length_lazy(
     })
 }
 
-fn tree_block_for_offset_lazy(
+fn tree_block_span_for_offset_lazy(
     reader: &dyn CorestoreReader,
     data_pointer: u64,
     dependencies: &[DependencyRecord],
     cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
     tree_length: u64,
     offset: u64,
-) -> Result<Option<u64>, HypercoreError> {
+) -> Result<Option<(u64, u64, u64)>, HypercoreError> {
     if tree_length == 0 {
         return Ok(None);
     }
@@ -2627,7 +2624,9 @@ fn tree_block_for_offset_lazy(
         let mid = lo + (hi - lo) / 2;
         let start = tree_prefix_byte_length_lazy(reader, data_pointer, dependencies, cache, mid)?;
         let size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, mid * 2)?;
-        let block_end = start.checked_add(size).ok_or_else(|| overflow("tree block end"))?;
+        let block_end = start
+            .checked_add(size)
+            .ok_or_else(|| overflow("tree block end"))?;
         if offset < start || (size != 0 && offset < block_end) {
             hi = mid;
         } else {
@@ -2639,11 +2638,32 @@ fn tree_block_for_offset_lazy(
     }
     let start = tree_prefix_byte_length_lazy(reader, data_pointer, dependencies, cache, lo)?;
     let size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, lo * 2)?;
-    let block_end = start.checked_add(size).ok_or_else(|| overflow("tree block end"))?;
-    Ok((size != 0 && offset >= start && offset < block_end).then_some(lo))
+    let block_end = start
+        .checked_add(size)
+        .ok_or_else(|| overflow("tree block end"))?;
+    Ok((size != 0 && offset >= start && offset < block_end).then_some((lo, start, size)))
 }
 
-fn data_spans_lazy(
+fn tree_block_for_offset_lazy(
+    reader: &dyn CorestoreReader,
+    data_pointer: u64,
+    dependencies: &[DependencyRecord],
+    cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    tree_length: u64,
+    offset: u64,
+) -> Result<Option<u64>, HypercoreError> {
+    Ok(tree_block_span_for_offset_lazy(
+        reader,
+        data_pointer,
+        dependencies,
+        cache,
+        tree_length,
+        offset,
+    )?
+    .map(|(index, _, _)| index))
+}
+
+fn for_each_data_span_lazy(
     reader: &dyn CorestoreReader,
     data_pointer: u64,
     dependencies: &[DependencyRecord],
@@ -2651,40 +2671,47 @@ fn data_spans_lazy(
     tree_length: u64,
     start: u64,
     end: u64,
-) -> Result<Vec<(u64, u64, u64)>, HypercoreError> {
+    mut visitor: impl FnMut(u64, u64, u64) -> Result<(), RandomAccessError>,
+) -> Result<(), RandomAccessError> {
     if start >= end {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let Some(mut index) = tree_block_for_offset_lazy(
+    let Some((mut index, mut block_start, mut size)) = tree_block_span_for_offset_lazy(
         reader,
         data_pointer,
         dependencies,
         cache,
         tree_length,
         start,
-    )?
+    )
+    .map_err(random_access_error)?
     else {
-        return Ok(Vec::new());
+        return Ok(());
     };
-    let mut spans = Vec::new();
-    while index < tree_length {
-        let block_start =
-            tree_prefix_byte_length_lazy(reader, data_pointer, dependencies, cache, index)?;
-        if block_start >= end {
-            break;
-        }
-        let size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, index * 2)?;
+
+    while index < tree_length && block_start < end {
         let block_end = block_start
             .checked_add(size)
-            .ok_or_else(|| overflow("data span end"))?;
+            .ok_or_else(|| random_access_error(overflow("data span end")))?;
         if size != 0 && block_end > start {
-            spans.push((index, block_start, size));
+            visitor(index, block_start, size)?;
         }
         index = index
             .checked_add(1)
-            .ok_or_else(|| overflow("block index"))?;
+            .ok_or_else(|| random_access_error(overflow("block index")))?;
+        block_start = block_end;
+        if index < tree_length && block_start < end {
+            size = tree_node_size_lazy(
+                reader,
+                data_pointer,
+                dependencies,
+                cache,
+                index * 2,
+            )
+            .map_err(random_access_error)?;
+        }
     }
-    Ok(spans)
+    Ok(())
 }
 
 fn absolute_path(path: &Path) -> Result<PathBuf, HypercoreError> {
@@ -6753,6 +6780,58 @@ mod tests {
         set_page_bit(&mut pages, 10);
         assert_eq!(contiguous_page_prefix(&pages, 11), 11);
         assert_eq!(contiguous_page_prefix(&BTreeMap::new(), 100), 0);
+    }
+
+    #[test]
+    fn data_span_stream_matches_packed_block_offsets() {
+        let sizes = [3u64, 0, 5, 2, 11, 0, 1, 7, 4, 9, 0, 6];
+        let tree = Arc::new(StdMutex::new(BTreeMap::new()));
+        {
+            let mut tree = lock_unpoison(&tree);
+            for (index, size) in sizes.into_iter().enumerate() {
+                tree.insert(
+                    index as u64 * 2,
+                    TreeMeta {
+                        size,
+                        hash: [0; 32],
+                    },
+                );
+            }
+        }
+        let reader = EmptyCorestoreReader;
+        let total: u64 = sizes.iter().sum();
+
+        for start in 0..total {
+            for length in 1..=13 {
+                let end = start.saturating_add(length).min(total);
+                let mut actual = Vec::new();
+                for_each_data_span_lazy(
+                    &reader,
+                    0,
+                    &[],
+                    &tree,
+                    sizes.len() as u64,
+                    start,
+                    end,
+                    |index, block_start, size| {
+                        actual.push((index, block_start, size));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+                let mut expected = Vec::new();
+                let mut block_start = 0u64;
+                for (index, size) in sizes.into_iter().enumerate() {
+                    let block_end = block_start + size;
+                    if size != 0 && block_start < end && block_end > start {
+                        expected.push((index as u64, block_start, size));
+                    }
+                    block_start = block_end;
+                }
+                assert_eq!(actual, expected, "range {start}..{end}");
+            }
+        }
     }
 
     #[test]

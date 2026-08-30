@@ -145,12 +145,28 @@ impl Default for TraverseConfig {
 /// We don't care about the other bounding value here because that is handled within the Traverse
 /// logic.
 #[allow(clippy::collapsible_else_if)]
+enum ChildKeyIndexIter {
+    Forward(std::iter::StepBy<std::ops::Range<usize>>),
+    Reverse(std::iter::Rev<std::iter::StepBy<std::ops::Range<usize>>>),
+}
+
+impl Iterator for ChildKeyIndexIter {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Forward(iter) => iter.next(),
+            Self::Reverse(iter) => iter.next(),
+        }
+    }
+}
+
 async fn make_child_key_index_iter(
     conf: Arc<TraverseConfig>,
     node: SharedNode,
     n_keys: usize,
     n_children: usize,
-) -> Result<Box<dyn DoubleEndedIterator<Item = usize> + Send>, HyperbeeError> {
+) -> Result<ChildKeyIndexIter, HyperbeeError> {
     let is_leaf = n_children == 0;
     if !is_leaf && n_children != n_keys.checked_add(1).ok_or_else(|| {
         HyperbeeError::CorruptTree("key count overflows while validating child count".into())
@@ -185,7 +201,7 @@ async fn make_child_key_index_iter(
                     // when reversed, and matched, and the max limit is exclusive
                     // and matched key is the lowest key and node is a leaf.
                     // Then we can't take any keys or children from this node
-                    return Ok(Box::new(0..0));
+                    return Ok(ChildKeyIndexIter::Forward((0..0).step_by(1)));
                     // NB don't let clippy rustfmt rewrite this if/else it is easier to document
                     // this way
                 } else {
@@ -243,9 +259,9 @@ async fn make_child_key_index_iter(
     let iter = (start..stop).step_by(step_by);
 
     if conf.reversed {
-        Ok(Box::new(iter.rev()))
+        Ok(ChildKeyIndexIter::Reverse(iter.rev()))
     } else {
-        Ok(Box::new(iter))
+        Ok(ChildKeyIndexIter::Forward(iter))
     }
 }
 
@@ -281,10 +297,8 @@ pub(crate) struct Traverse<'a> {
     /// The index to the current key/child within the keys/children is geven by `i >> 1`.
     /// Leaf nodes get an iterator that on yields odd values.
     #[allow(clippy::type_complexity)]
-    iter_fut: Option<
-        PinnedFut<'a, Result<Box<dyn DoubleEndedIterator<Item = usize> + Send>, HyperbeeError>>,
-    >,
-    iter: Option<Pin<Box<dyn DoubleEndedIterator<Item = usize> + Unpin + Send>>>,
+    iter_fut: Option<PinnedFut<'a, Result<ChildKeyIndexIter, HyperbeeError>>>,
+    iter: Option<ChildKeyIndexIter>,
 
     /// Future holding the next key
     next_key: Option<PinnedFut<'a, KeyDataResult>>,
@@ -318,10 +332,8 @@ impl Traverse<'_> {
 
 /// Return the tuple (number_of_keys, number_of_children) for the given node
 async fn get_n_keys_and_children(node: SharedNode) -> (usize, usize) {
-    (
-        node.read().await.keys.len(),
-        node.read().await.n_children().await,
-    )
+    let node = node.read().await;
+    (node.keys.len(), node.n_children().await)
 }
 
 async fn get_key_and_value(node: SharedNode, index: usize) -> KeyDataResult {
@@ -431,7 +443,7 @@ impl Stream for Traverse<'_> {
                 Some(iter_fut) => match iter_fut.poll(cx) {
                     Poll::Ready(iter_result) => match iter_result {
                         Ok(iter) => {
-                            self.iter = Some(Box::pin(iter));
+                            self.iter = Some(iter);
                             cx.waker().wake_by_ref();
                             return Poll::Pending;
                         }

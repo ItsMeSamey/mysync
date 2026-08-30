@@ -525,12 +525,7 @@ impl Hyperdrive {
 
     pub async fn readdir(&self, folder: &str) -> Result<Vec<String>> {
         let folder = path::normalize(folder, true)?;
-        Ok(self
-            .shallow_entries_under(&folder)
-            .await?
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect())
+        self.shallow_names_under(&folder).await
     }
 
     pub async fn clear(&self, name: &str) -> Result<bool> {
@@ -1064,47 +1059,91 @@ impl Hyperdrive {
         let mut stream = self.files().traverse(&config).await?;
         let mut output = Vec::new();
         let mut gt = format!("{folder}/");
-        let mut prev_name = String::new();
 
         while let Some(item) = stream.next().await {
             let item = item?;
             let Some(value) = item.value else { continue };
-            let key = String::from_utf8(item.key).map_err(|e| Error::InvalidPath(e.to_string()))?;
-            if !key.starts_with(&folder_prefix) {
-                continue;
-            }
-            if key <= gt {
+            let key = std::str::from_utf8(&item.key)
+                .map_err(|error| Error::InvalidPath(error.to_string()))?;
+            if !key.starts_with(&folder_prefix) || key <= gt.as_str() {
                 continue;
             }
 
             let suffix = key
                 .get(folder.len() + 1..)
-                .ok_or_else(|| Error::InvalidPath(key.clone()))?;
+                .ok_or_else(|| Error::InvalidPath(key.to_string()))?;
             let (name, nested) = match suffix.find('/') {
                 Some(index) => (&suffix[..index], true),
                 None => (suffix, false),
             };
-            let name = name.to_string();
             gt.clear();
             gt.push_str(folder);
             gt.push('/');
-            gt.push_str(&name);
+            gt.push_str(name);
             if nested {
                 gt.push('0');
             }
-            if name == prev_name {
+            if output.last().is_some_and(|(previous, _)| previous == name) {
                 continue;
             }
-            prev_name.clear();
-            prev_name.push_str(&name);
             output.push((
-                name,
+                name.to_string(),
                 Entry {
                     seq: item.seq,
-                    key,
+                    key: key.to_string(),
                     value: serde_json::from_slice(&value)?,
                 },
             ));
+        }
+        Ok(output)
+    }
+
+    async fn shallow_names_under(&self, folder: &str) -> Result<Vec<String>> {
+        let folder_prefix = format!("{folder}/");
+        let max_value = lexicographic_prefix_end(folder_prefix.as_bytes())
+            .map(LimitValue::Finite)
+            .unwrap_or(LimitValue::Infinite(InfiniteKeys::Positive));
+        let config = TraverseConfig {
+            min_value: LimitValue::Finite(folder_prefix.as_bytes().to_vec()),
+            min_inclusive: true,
+            max_value,
+            max_inclusive: false,
+            reversed: false,
+            limit: None,
+        };
+        let mut stream = self.files().traverse(&config).await?;
+        let mut output = Vec::new();
+        let mut gt = format!("{folder}/");
+
+        while let Some(item) = stream.next().await {
+            let item = item?;
+            if item.value.is_none() {
+                continue;
+            }
+            let key = std::str::from_utf8(&item.key)
+                .map_err(|error| Error::InvalidPath(error.to_string()))?;
+            if !key.starts_with(&folder_prefix) || key <= gt.as_str() {
+                continue;
+            }
+
+            let suffix = key
+                .get(folder.len() + 1..)
+                .ok_or_else(|| Error::InvalidPath(key.to_string()))?;
+            let (name, nested) = match suffix.find('/') {
+                Some(index) => (&suffix[..index], true),
+                None => (suffix, false),
+            };
+            gt.clear();
+            gt.push_str(folder);
+            gt.push('/');
+            gt.push_str(name);
+            if nested {
+                gt.push('0');
+            }
+            if output.last().is_some_and(|previous| previous == name) {
+                continue;
+            }
+            output.push(name.to_string());
         }
         Ok(output)
     }

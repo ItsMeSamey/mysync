@@ -3351,24 +3351,47 @@ impl CorestoreRuntime {
     }
 
     pub(crate) fn commit_transaction(&mut self) -> Result<(), HypercoreError> {
-        let Some(transaction) = self.transaction.as_ref() else {
-            return Err(HypercoreError::InvalidOperation {
-                context: "No Corestore storage transaction is active".into(),
-            });
-        };
+        let mut transaction =
+            self.transaction
+                .take()
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "No Corestore storage transaction is active".into(),
+                })?;
+
+        // The ordinary single-core path owns the transaction. Move its operation
+        // arrays into the physical write rather than cloning every Arc-bearing op
+        // merely to keep a retry copy. RocksDB borrows the assembled batch, so on
+        // failure split it back into the staged/direct components before returning.
         let mut batch = transaction
             .staged
-            .as_ref()
-            .map_or_else(CorestoreBatch::default, |staged| staged.batch.clone());
-        batch.extend(&transaction.direct);
+            .as_mut()
+            .map_or_else(CorestoreBatch::default, |staged| {
+                std::mem::take(&mut staged.batch)
+            });
+        let staged_len = batch.ops.len();
+        batch.append_owned(std::mem::take(&mut transaction.direct));
+
         if !batch.is_empty() {
-            let _guard = self
-                .db
-                .write_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.db.write(&batch)?;
+            let result = {
+                let _guard = self
+                    .db
+                    .write_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.db.write(&batch)
+            };
+            if let Err(error) = result {
+                let direct = batch.ops.split_off(staged_len);
+                transaction.direct.ops = direct;
+                if let Some(staged) = transaction.staged.as_mut() {
+                    staged.batch = batch;
+                }
+                self.transaction = Some(transaction);
+                return Err(error);
+            }
         }
+
+        self.transaction = Some(transaction);
         self.finalize_transaction_after_external_commit()
     }
 

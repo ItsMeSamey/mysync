@@ -14,7 +14,7 @@ use rocksdb::{
     Options, WriteBatch as RocksWriteBatch, WriteOptions,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap},
     fmt,
     fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom, Write},
@@ -1153,33 +1153,165 @@ impl CorestoreReader for CorestoreOverlayReader {
     }
 
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
-        let mut rows = self
-            .base
-            .scan_prefix(prefix)?
-            .into_iter()
-            .map(|(key, value)| (key.into_vec(), value.into_vec()))
-            .collect::<BTreeMap<_, _>>();
-        let batches = self.batches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (_, entry) in batches.by_sequence.values() {
-            for op in entry.staged.ops.iter().chain(&entry.direct.ops) {
-                match op {
-                    CorestoreOp::Put(key, value) if key.starts_with(prefix) => {
-                        rows.insert(key.to_vec(), value.to_vec());
+        let mut rows = Vec::new();
+        self.for_each_prefix(prefix, &mut |key, value| {
+            rows.push((Box::from(key), Box::from(value)));
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    fn for_each_prefix(
+        &self,
+        prefix: &[u8],
+        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError>,
+    ) -> Result<(), HypercoreError> {
+        #[derive(Debug)]
+        struct Exact {
+            order: u64,
+            value: Option<Arc<[u8]>>,
+        }
+
+        #[derive(Debug)]
+        struct RangeDelete {
+            start: Arc<[u8]>,
+            end: Arc<[u8]>,
+            order: u64,
+        }
+
+        struct RangeDeletes {
+            pending: std::iter::Peekable<std::vec::IntoIter<RangeDelete>>,
+            // Highest operation order first. Expired lower-order ranges may stay
+            // buried until they reach the top, which is harmless because they
+            // cannot affect the latest active delete decision.
+            active: BinaryHeap<(u64, Arc<[u8]>)>,
+        }
+
+        impl RangeDeletes {
+            fn latest(&mut self, key: &[u8]) -> Option<u64> {
+                while self
+                    .pending
+                    .peek()
+                    .is_some_and(|range| range.start.as_ref() <= key)
+                {
+                    let range = self.pending.next().expect("peeked range");
+                    self.active.push((range.order, range.end));
+                }
+                while self
+                    .active
+                    .peek()
+                    .is_some_and(|(_, end)| end.as_ref() <= key)
+                {
+                    self.active.pop();
+                }
+                self.active.peek().map(|(order, _)| *order)
+            }
+        }
+
+        let mut exact = BTreeMap::<Arc<[u8]>, Exact>::new();
+        let mut ranges = Vec::new();
+        let mut order = 0u64;
+        {
+            let batches = self
+                .batches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (_, entry) in batches.by_sequence.values() {
+                for op in entry.staged.ops.iter().chain(&entry.direct.ops) {
+                    order = order.checked_add(1).ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "Corestore overlay operation order overflow".into(),
+                    })?;
+                    match op {
+                        CorestoreOp::Put(key, value) if key.starts_with(prefix) => {
+                            exact.insert(
+                                key.clone(),
+                                Exact {
+                                    order,
+                                    value: Some(value.clone()),
+                                },
+                            );
+                        }
+                        CorestoreOp::Delete(key) if key.starts_with(prefix) => {
+                            exact.insert(key.clone(), Exact { order, value: None });
+                        }
+                        CorestoreOp::DeleteRange(from, to)
+                            if to.as_ref() > prefix
+                                && (from.as_ref() <= prefix || from.starts_with(prefix)) =>
+                        {
+                            ranges.push(RangeDelete {
+                                start: from.clone(),
+                                end: to.clone(),
+                                order,
+                            });
+                        }
+                        _ => {}
                     }
-                    CorestoreOp::Delete(key) if key.starts_with(prefix) => {
-                        rows.remove(key.as_ref());
-                    }
-                    CorestoreOp::DeleteRange(from, to) => {
-                        rows.retain(|key, _| !(from.as_ref() <= key.as_slice() && key.as_slice() < to.as_ref()))
-                    }
-                    _ => {}
                 }
             }
         }
-        Ok(rows
-            .into_iter()
-            .map(|(key, value)| (key.into_boxed_slice(), value.into_boxed_slice()))
-            .collect())
+        ranges.sort_unstable_by(|a, b| {
+            a.start
+                .cmp(&b.start)
+                .then_with(|| a.order.cmp(&b.order))
+        });
+        let mut ranges = RangeDeletes {
+            pending: ranges.into_iter().peekable(),
+            active: BinaryHeap::new(),
+        };
+        let mut exact = exact.into_iter().peekable();
+
+        let emit_exact = |
+            key: &Arc<[u8]>,
+            exact: &Exact,
+            ranges: &mut RangeDeletes,
+            visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError>,
+        |
+         -> Result<(), HypercoreError> {
+            if ranges
+                .latest(key)
+                .is_some_and(|range_order| range_order > exact.order)
+            {
+                return Ok(());
+            }
+            if let Some(value) = exact.value.as_deref() {
+                visitor(key, value)?;
+            }
+            Ok(())
+        };
+
+        self.base.for_each_prefix(prefix, &mut |base_key, base_value| {
+            while exact
+                .peek()
+                .is_some_and(|(key, _)| key.as_ref() < base_key)
+            {
+                let (key, value) = exact.next().expect("peeked exact overlay key");
+                emit_exact(&key, &value, &mut ranges, visitor)?;
+            }
+
+            if exact
+                .peek()
+                .is_some_and(|(key, _)| key.as_ref() == base_key)
+            {
+                let (key, value) = exact.next().expect("peeked exact overlay key");
+                let range_order = ranges.latest(base_key);
+                if range_order.is_none_or(|range_order| value.order > range_order) {
+                    if let Some(overlay_value) = value.value.as_deref() {
+                        visitor(&key, overlay_value)?;
+                    }
+                }
+                return Ok(());
+            }
+
+            if ranges.latest(base_key).is_none() {
+                visitor(base_key, base_value)?;
+            }
+            Ok(())
+        })?;
+
+        for (key, value) in exact {
+            emit_exact(&key, &value, &mut ranges, visitor)?;
+        }
+        Ok(())
     }
 }
 
@@ -6226,6 +6358,116 @@ mod tests {
         ) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
             Ok(Vec::new())
         }
+    }
+
+    #[derive(Debug)]
+    struct StaticCorestoreReader(BTreeMap<Vec<u8>, Vec<u8>>);
+
+    impl CorestoreReader for StaticCorestoreReader {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
+            Ok(self.0.get(key).cloned())
+        }
+
+        fn scan_prefix(
+            &self,
+            prefix: &[u8],
+        ) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+            Ok(self
+                .0
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, value)| {
+                    (
+                        key.clone().into_boxed_slice(),
+                        value.clone().into_boxed_slice(),
+                    )
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn overlay_prefix_iteration_preserves_operation_order() {
+        let base = StaticCorestoreReader(BTreeMap::from([
+            (b"aa".to_vec(), b"base-a".to_vec()),
+            (b"ab".to_vec(), b"base-b".to_vec()),
+            (b"ac".to_vec(), b"base-c".to_vec()),
+            (b"ba".to_vec(), b"outside".to_vec()),
+        ]));
+        let overlay = CorestoreOverlayReader::new(Arc::new(base));
+        let owner = overlay.allocate_owner();
+        overlay.replace_staged(
+            owner,
+            CorestoreBatch {
+                ops: vec![
+                    CorestoreOp::Put(Arc::from(&b"aa"[..]), Arc::from(&b"staged-a"[..])),
+                    CorestoreOp::DeleteRange(Arc::from(&b"ab"[..]), Arc::from(&b"ad"[..])),
+                    CorestoreOp::Put(Arc::from(&b"ac"[..]), Arc::from(&b"restored-c"[..])),
+                ],
+            },
+        );
+        overlay.append(
+            owner,
+            CorestoreBatch {
+                ops: vec![
+                    CorestoreOp::Put(Arc::from(&b"ab"[..]), Arc::from(&b"direct-b"[..])),
+                    CorestoreOp::Delete(Arc::from(&b"aa"[..])),
+                    CorestoreOp::Put(Arc::from(&b"ad"[..]), Arc::from(&b"direct-d"[..])),
+                ],
+            },
+        );
+
+        let mut streamed = Vec::new();
+        overlay
+            .for_each_prefix(b"a", &mut |key, value| {
+                streamed.push((key.to_vec(), value.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            streamed,
+            vec![
+                (b"ab".to_vec(), b"direct-b".to_vec()),
+                (b"ac".to_vec(), b"restored-c".to_vec()),
+                (b"ad".to_vec(), b"direct-d".to_vec()),
+            ]
+        );
+
+        let collected = overlay
+            .scan_prefix(b"a")
+            .unwrap()
+            .into_iter()
+            .map(|(key, value)| (key.into_vec(), value.into_vec()))
+            .collect::<Vec<_>>();
+        assert_eq!(collected, streamed);
+    }
+
+    #[test]
+    fn overlay_prefix_iteration_applies_ranges_starting_before_prefix() {
+        let base = StaticCorestoreReader(BTreeMap::from([
+            (b"b0".to_vec(), b"zero".to_vec()),
+            (b"b1".to_vec(), b"one".to_vec()),
+        ]));
+        let overlay = CorestoreOverlayReader::new(Arc::new(base));
+        let owner = overlay.allocate_owner();
+        overlay.append(
+            owner,
+            CorestoreBatch {
+                ops: vec![CorestoreOp::DeleteRange(
+                    Arc::from(&b"a9"[..]),
+                    Arc::from(&b"b1"[..]),
+                )],
+            },
+        );
+
+        let mut streamed = Vec::new();
+        overlay
+            .for_each_prefix(b"b", &mut |key, value| {
+                streamed.push((key.to_vec(), value.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(streamed, vec![(b"b1".to_vec(), b"one".to_vec())]);
     }
 
     #[test]

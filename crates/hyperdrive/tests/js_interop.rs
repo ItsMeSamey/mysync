@@ -168,6 +168,24 @@ async fn current_javascript_feature_semantics_match_rust() {
     let has_before_clear = drive.has("/batch").await.unwrap();
     drive.clear("/batch").await.unwrap();
     let has_after_clear = drive.has("/batch").await.unwrap();
+    let mut monitor = drive.monitor(Some("/stream")).await.unwrap();
+    let monitor_initial = monitor.snapshot().await.unwrap();
+    let monitor_json = json!({
+        "peers": monitor_initial.peers,
+        "upload": {
+            "blocks": monitor_initial.upload.blocks,
+            "monitoringBytes": monitor_initial.upload.monitoring_bytes,
+            "targetBytes": monitor_initial.upload.target_bytes,
+            "targetBlocks": monitor_initial.upload.target_blocks
+        },
+        "download": {
+            "blocks": monitor_initial.download.blocks,
+            "monitoringBytes": monitor_initial.download.monitoring_bytes,
+            "targetBytes": monitor_initial.download.target_bytes,
+            "targetBlocks": monitor_initial.download.target_blocks
+        }
+    });
+    monitor.close();
     let historical_b = checkout.get("/b").await.unwrap();
     let historical_c = checkout.get("/c").await.unwrap();
     checkout.close().await.unwrap();
@@ -234,6 +252,7 @@ async fn current_javascript_feature_semantics_match_rust() {
         "stream": String::from_utf8(streamed).unwrap(),
         "hasBeforeClear": has_before_clear,
         "hasAfterClear": has_after_clear,
+        "monitorInitial": monitor_json,
         "afterTruncate": {
             "version": drive.version().await.unwrap(),
             "blobs": drive.content_core().length().await.unwrap(),

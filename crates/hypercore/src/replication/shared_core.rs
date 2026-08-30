@@ -773,6 +773,11 @@ struct SessionFamily {
     root: Arc<Mutex<Hypercore>>,
     replicator: Mutex<Replicator>,
     replication_outgoing: StdMutex<VecDeque<(PeerId, WireMessage)>>,
+    transfer_uploaded_blocks: AtomicU64,
+    transfer_uploaded_bytes: AtomicU64,
+    transfer_downloaded_blocks: AtomicU64,
+    transfer_downloaded_bytes: AtomicU64,
+    transfer_monitors: StdMutex<Vec<Weak<TransferMonitorCounters>>>,
     discovery_id: String,
     lifecycle: StdMutex<()>,
     closing: AtomicBool,
@@ -786,6 +791,76 @@ struct SessionFamily {
     strong_sessions: AtomicUsize,
     active_sessions: AtomicUsize,
     finding_peers: AtomicUsize,
+}
+
+/// Monotonic payload transfer counters for one shared Hypercore family.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplicationTransferStats {
+    pub uploaded_blocks: u64,
+    pub uploaded_bytes: u64,
+    pub downloaded_blocks: u64,
+    pub downloaded_bytes: u64,
+}
+
+#[derive(Debug)]
+struct TransferMonitorCounters {
+    start: u64,
+    end: u64,
+    uploaded_blocks: AtomicU64,
+    uploaded_bytes: AtomicU64,
+    downloaded_blocks: AtomicU64,
+    downloaded_bytes: AtomicU64,
+}
+
+/// Active block-range transfer monitor. It only retains counters for the
+/// requested range and therefore does not grow with the core's history.
+#[derive(Debug, Clone)]
+pub struct ReplicationTransferMonitor {
+    counters: Arc<TransferMonitorCounters>,
+}
+
+impl ReplicationTransferMonitor {
+    /// Snapshot counters accumulated since this monitor was created.
+    pub fn stats(&self) -> ReplicationTransferStats {
+        ReplicationTransferStats {
+            uploaded_blocks: self.counters.uploaded_blocks.load(Ordering::Acquire),
+            uploaded_bytes: self.counters.uploaded_bytes.load(Ordering::Acquire),
+            downloaded_blocks: self.counters.downloaded_blocks.load(Ordering::Acquire),
+            downloaded_bytes: self.counters.downloaded_bytes.load(Ordering::Acquire),
+        }
+    }
+}
+
+impl SessionFamily {
+    fn record_transfer(&self, uploaded: bool, index: u64, bytes: u64) {
+        let (blocks, total_bytes) = if uploaded {
+            (&self.transfer_uploaded_blocks, &self.transfer_uploaded_bytes)
+        } else {
+            (&self.transfer_downloaded_blocks, &self.transfer_downloaded_bytes)
+        };
+        blocks.fetch_add(1, Ordering::Relaxed);
+        total_bytes.fetch_add(bytes, Ordering::Relaxed);
+
+        let mut monitors = self
+            .transfer_monitors
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        monitors.retain(|weak| {
+            let Some(monitor) = weak.upgrade() else {
+                return false;
+            };
+            if index < monitor.start || index >= monitor.end {
+                return true;
+            }
+            let (blocks, total_bytes) = if uploaded {
+                (&monitor.uploaded_blocks, &monitor.uploaded_bytes)
+            } else {
+                (&monitor.downloaded_blocks, &monitor.downloaded_bytes)
+            };
+            blocks.fetch_add(1, Ordering::Relaxed);
+            total_bytes.fetch_add(bytes, Ordering::Relaxed);
+            true
+        });
+    }
 }
 
 fn register_branch(family: &SessionFamily, branch: &Arc<BranchState>) {
@@ -1330,6 +1405,11 @@ impl From<Hypercore> for SharedCore {
             root: state.clone(),
             replicator: Mutex::new(replicator),
             replication_outgoing: StdMutex::new(VecDeque::new()),
+            transfer_uploaded_blocks: AtomicU64::new(0),
+            transfer_uploaded_bytes: AtomicU64::new(0),
+            transfer_downloaded_blocks: AtomicU64::new(0),
+            transfer_downloaded_bytes: AtomicU64::new(0),
+            transfer_monitors: StdMutex::new(Vec::new()),
             discovery_id,
             lifecycle: StdMutex::new(()),
             closing: AtomicBool::new(false),
@@ -1713,6 +1793,16 @@ impl SharedCore {
             .extend(messages);
     }
 
+    fn record_outgoing_transfer(&self, message: &WireMessage) {
+        if let WireMessage::Data(data) = message
+            && let Some(block) = data.block.as_ref()
+            && let Some(value) = block.value.as_ref()
+        {
+            self.family
+                .record_transfer(true, block.index, value.len() as u64);
+        }
+    }
+
     async fn notify_default_append(&self, start: u64, length: u64) {
         if self.kind != SessionKind::Default || length == 0 {
             return;
@@ -1902,12 +1992,29 @@ impl SharedCore {
             return Ok(Vec::new());
         }
         self.ensure_open()?;
+        let received_payload = match &message {
+            WireMessage::Data(data) => data.block.as_ref().and_then(|block| {
+                block
+                    .value
+                    .as_ref()
+                    .map(|value| (block.index, value.len() as u64))
+            }),
+            _ => None,
+        };
         let mut root = self.family.root.lock().await;
         let mut replicator = self.family.replicator.lock().await;
         let step = replicator.on_message(&mut root, peer, message).await?;
         let scheduled = replicator.schedule(&mut root).await?;
         drop(replicator);
         drop(root);
+        if let Some((index, bytes)) = received_payload
+            && step
+                .events
+                .iter()
+                .any(|event| matches!(event, PeerEvent::Data { applied: true, .. }))
+        {
+            self.family.record_transfer(false, index, bytes);
+        }
         self.enqueue_replication(step.outgoing);
         self.enqueue_replication(scheduled);
         for event in &step.events {
@@ -2065,11 +2172,16 @@ impl SharedCore {
 
     /// Drain wire messages produced by the high-level Replicator.
     pub fn replication_outgoing(&self) -> Vec<(PeerId, WireMessage)> {
-        self.family
+        let outgoing = self
+            .family
             .replication_outgoing
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .drain(..)
-            .collect()
+            .collect::<Vec<_>>();
+        for (_, message) in &outgoing {
+            self.record_outgoing_transfer(message);
+        }
+        outgoing
     }
 
     /// Drain only messages belonging to one attached peer. Multi-transport
@@ -2089,12 +2201,50 @@ impl SharedCore {
             }
         }
         *queue = keep;
+        drop(queue);
+        for message in &outgoing {
+            self.record_outgoing_transfer(message);
+        }
         outgoing
     }
 
     /// Snapshot high-level replication scheduler counters.
     pub async fn replication_stats(&self) -> ReplicatorStats {
         self.family.replicator.lock().await.stats()
+    }
+
+    /// Snapshot payload transfer counters across all sessions of this core.
+    pub fn replication_transfer_stats(&self) -> ReplicationTransferStats {
+        ReplicationTransferStats {
+            uploaded_blocks: self.family.transfer_uploaded_blocks.load(Ordering::Acquire),
+            uploaded_bytes: self.family.transfer_uploaded_bytes.load(Ordering::Acquire),
+            downloaded_blocks: self.family.transfer_downloaded_blocks.load(Ordering::Acquire),
+            downloaded_bytes: self.family.transfer_downloaded_bytes.load(Ordering::Acquire),
+        }
+    }
+
+    /// Monitor payload traffic for a half-open block range. The monitor uses
+    /// constant memory and is automatically detached when all handles drop.
+    pub fn monitor_replication_range(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> ReplicationTransferMonitor {
+        let counters = Arc::new(TransferMonitorCounters {
+            start,
+            end: end.max(start),
+            uploaded_blocks: AtomicU64::new(0),
+            uploaded_bytes: AtomicU64::new(0),
+            downloaded_blocks: AtomicU64::new(0),
+            downloaded_bytes: AtomicU64::new(0),
+        });
+        let mut monitors = self
+            .family
+            .transfer_monitors
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        monitors.retain(|weak| weak.strong_count() != 0);
+        monitors.push(Arc::downgrade(&counters));
+        ReplicationTransferMonitor { counters }
     }
 
     /// Return whether this session handle has been closed.
@@ -7383,6 +7533,64 @@ mod tests {
         assert_eq!(core.family.finding_peers.load(Ordering::Acquire), 0);
         finding.done();
         assert_eq!(core.family.finding_peers.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn transfer_monitors_are_range_scoped_and_constant_state() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let monitor = core.monitor_replication_range(4, 6);
+
+        core.family.record_transfer(false, 3, 10);
+        core.family.record_transfer(false, 4, 11);
+        core.family.record_transfer(true, 5, 12);
+        core.family.record_transfer(true, 6, 13);
+
+        assert_eq!(
+            monitor.stats(),
+            ReplicationTransferStats {
+                uploaded_blocks: 1,
+                uploaded_bytes: 12,
+                downloaded_blocks: 1,
+                downloaded_bytes: 11,
+            }
+        );
+        assert_eq!(
+            core.replication_transfer_stats(),
+            ReplicationTransferStats {
+                uploaded_blocks: 2,
+                uploaded_bytes: 25,
+                downloaded_blocks: 2,
+                downloaded_bytes: 21,
+            }
+        );
+    }
+
+    #[async_std::test]
+    async fn upload_transfer_is_counted_when_payload_leaves_the_queue() {
+        let core = SharedCore::from(core_with(&[]).await);
+        core.enqueue_replication([(
+            7,
+            WireMessage::Data(crate::messages::WireData {
+                request: 1,
+                fork: 0,
+                block: Some(crate::messages::DataBlock {
+                    index: 9,
+                    value: Some(vec![1, 2, 3]),
+                    nodes: Vec::new(),
+                }),
+                hash: None,
+                seek: None,
+                upgrade: None,
+                manifest: None,
+            }),
+        )]);
+        assert_eq!(core.replication_transfer_stats().uploaded_blocks, 0);
+
+        let outgoing = core.replication_outgoing_for(7);
+        assert_eq!(outgoing.len(), 1);
+        let stats = core.replication_transfer_stats();
+        assert_eq!(stats.uploaded_blocks, 1);
+        assert_eq!(stats.uploaded_bytes, 3);
     }
 
     #[async_std::test]

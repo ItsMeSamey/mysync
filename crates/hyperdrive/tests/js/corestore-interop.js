@@ -82,6 +82,24 @@ async function main () {
     const hasBeforeClear = await drive.has('/batch')
     await drive.clear('/batch')
     const hasAfterClear = await drive.has('/batch')
+    const monitor = drive.monitor('/stream')
+    await monitor.ready()
+    const monitorInitial = {
+      peers: monitor.peers,
+      upload: {
+        blocks: monitor.uploadStats.blocks,
+        monitoringBytes: monitor.uploadStats.monitoringBytes,
+        targetBytes: monitor.uploadStats.targetBytes,
+        targetBlocks: monitor.uploadStats.targetBlocks
+      },
+      download: {
+        blocks: monitor.downloadStats.blocks,
+        monitoringBytes: monitor.downloadStats.monitoringBytes,
+        targetBytes: monitor.downloadStats.targetBytes,
+        targetBlocks: monitor.downloadStats.targetBlocks
+      }
+    }
+    await monitor.close()
     const historicalB = await checkout.get('/b')
     const historicalC = await checkout.get('/c')
     await checkout.close()
@@ -142,6 +160,7 @@ async function main () {
       stream: Buffer.concat(streamed).toString(),
       hasBeforeClear,
       hasAfterClear,
+      monitorInitial,
       afterTruncate,
       mirror: mirrorResult
     }) + '\n')

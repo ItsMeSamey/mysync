@@ -74,11 +74,13 @@ The Rust facade now implements the major Hyperdrive 13 lifecycle and data APIs:
 - bounded file read/write streams;
 - cancellable file/folder, diff, and explicit metadata/blob range downloads, including block maps;
 - Hyperdrive-to-Hyperdrive mirroring with prune/dry-run/batch/prefix/entries/ignore/filter,
-  metadata-only updates, incremental change callbacks, and streaming transform pipelines.
+  metadata-only updates, incremental change callbacks, and streaming transform pipelines;
+- transfer monitoring with real metadata/content replication counters, entry-range filtering,
+  peer counts, targets, percentages, and sampled upload/download rates without a background task.
 
 These surfaces are `implemented-unverified` until the pinned JavaScript 13.3.3
-behavioral oracle runs successfully. The remaining meaningful API gaps are transfer monitoring/observability,
-mirror-drive's optional Rabin dedup/preload/progress machinery, and complete
+behavioral oracle runs successfully. The remaining meaningful API gaps are
+mirror-drive's optional Rabin dedup/preload/progress machinery and complete
 per-operation `wait`/`timeout`/`ignore` option parity. Rust stream/future shapes intentionally
 do not reproduce Node's EventEmitter object model. These are API-semantic gaps,
 not alternate wire encodings.

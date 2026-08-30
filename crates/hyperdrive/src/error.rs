@@ -20,6 +20,8 @@ pub enum Error {
     MainSessionRequired,
     #[error("mirror destination must be writable")]
     MirrorDestinationReadOnly,
+    #[error("Hyperdrive monitor is closed")]
+    MonitorClosed,
     #[error("drive storage already contains incompatible data: {0}")]
     Incompatible(PathBuf),
     #[error("replication error: {0}")]

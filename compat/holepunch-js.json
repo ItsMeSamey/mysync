@@ -85,7 +85,7 @@
         "read-write-streams": "implemented-unverified",
         "clearAll-truncate-purge": "implemented-unverified",
         "has-findingPeers-update-getBlobs": "implemented-unverified",
-        "monitor-observability": "gap",
+        "monitor-observability": "implemented-unverified",
         "per-operation-wait-timeout-ignore-options": "gap",
         "mirror-core-semantics": "implemented-unverified",
         "mirror-dedup-preload-progress": "gap"

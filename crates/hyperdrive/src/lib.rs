@@ -15,7 +15,8 @@ pub use crypto::{content_manifest, discovery_key};
 pub use error::{Error, Result};
 pub use types::{
     BlobId, DiffEntry, EntriesOptions, Entry, FileValue, ListOptions, MirrorChange, MirrorCounts,
-    MirrorOperation, MirrorOptions, MirrorReport, MirrorTransformer, PutOptions, ReadStreamOptions,
+    HyperdriveMonitorSnapshot, MirrorOperation, MirrorOptions, MirrorReport, MirrorTransformer,
+    PutOptions, ReadStreamOptions, TransferStats,
 };
 
 use futures::{StreamExt, stream::{self, BoxStream}};
@@ -26,12 +27,14 @@ use hyperbee::{Hyperbee, Metadata};
 use hypercore::CorestoreHandle;
 use hypercore::replication::protomux::Frame;
 use hypercore::replication::{
-    Download as CoreDownload, DownloadOptions, FindingPeers, ReadOptions, SharedCore,
+    Download as CoreDownload, DownloadOptions, FindingPeers, ReadOptions,
+    ReplicationTransferMonitor, ReplicationTransferStats, SharedCore,
 };
 use hypercore::{Hypercore, HypercoreBuilder, Manifest, Storage};
 use peeroxide::SwarmConnection;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const BLOB_BLOCK_SIZE: usize = 64 * 1024;
 const FILES_PREFIX: &[u8] = b"files";
@@ -141,6 +144,55 @@ pub struct HyperdriveDownload {
     run_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
+/// Snapshot-based Hyperdrive transfer monitor. Unlike the JavaScript timer
+/// wrapper this owns no background task; callers sample it when useful.
+pub struct HyperdriveMonitor {
+    drive: Hyperdrive,
+    entry_specific: bool,
+    range_monitor: Option<ReplicationTransferMonitor>,
+    start_time_ms: u64,
+    last_sample: Instant,
+    baseline_upload_blocks: u64,
+    baseline_upload_bytes: u64,
+    baseline_download_blocks: u64,
+    baseline_download_bytes: u64,
+    last_upload_bytes: u64,
+    last_download_bytes: u64,
+    target_bytes: u64,
+    target_blocks: u64,
+    closed: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct MonitorCounters {
+    upload_blocks: u64,
+    upload_bytes: u64,
+    download_blocks: u64,
+    download_bytes: u64,
+}
+
+impl From<ReplicationTransferStats> for MonitorCounters {
+    fn from(stats: ReplicationTransferStats) -> Self {
+        Self {
+            upload_blocks: stats.uploaded_blocks,
+            upload_bytes: stats.uploaded_bytes,
+            download_blocks: stats.downloaded_blocks,
+            download_bytes: stats.downloaded_bytes,
+        }
+    }
+}
+
+impl MonitorCounters {
+    fn saturating_add(self, other: Self) -> Self {
+        Self {
+            upload_blocks: self.upload_blocks.saturating_add(other.upload_blocks),
+            upload_bytes: self.upload_bytes.saturating_add(other.upload_bytes),
+            download_blocks: self.download_blocks.saturating_add(other.download_blocks),
+            download_bytes: self.download_bytes.saturating_add(other.download_bytes),
+        }
+    }
+}
+
 impl Clone for Hyperdrive {
     fn clone(&self) -> Self {
         Self {
@@ -155,6 +207,107 @@ impl Clone for Hyperdrive {
             // original main session owns the underlying Hypercore lifecycle.
             owns_cores: false,
         }
+    }
+}
+
+impl HyperdriveMonitor {
+    fn current_counters(&self) -> MonitorCounters {
+        let current = if let Some(monitor) = &self.range_monitor {
+            monitor.stats().into()
+        } else if self.entry_specific {
+            self.drive.content.replication_transfer_stats().into()
+        } else {
+            MonitorCounters::from(self.drive.metadata.replication_transfer_stats())
+                .saturating_add(self.drive.content.replication_transfer_stats().into())
+        };
+        MonitorCounters {
+            upload_blocks: current
+                .upload_blocks
+                .saturating_sub(self.baseline_upload_blocks),
+            upload_bytes: current
+                .upload_bytes
+                .saturating_sub(self.baseline_upload_bytes),
+            download_blocks: current
+                .download_blocks
+                .saturating_sub(self.baseline_download_blocks),
+            download_bytes: current
+                .download_bytes
+                .saturating_sub(self.baseline_download_bytes),
+        }
+    }
+
+    /// Sample current transfer statistics. Speed is calculated from the bytes
+    /// transferred since the previous sample rather than from a background timer.
+    pub async fn snapshot(&mut self) -> Result<HyperdriveMonitorSnapshot> {
+        if self.closed {
+            return Err(Error::MonitorClosed);
+        }
+        let counters = self.current_counters();
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_sample).as_secs_f64();
+        let upload_speed = if elapsed > 0.0 {
+            counters
+                .upload_bytes
+                .saturating_sub(self.last_upload_bytes) as f64
+                / elapsed
+        } else {
+            0.0
+        };
+        let download_speed = if elapsed > 0.0 {
+            counters
+                .download_bytes
+                .saturating_sub(self.last_download_bytes) as f64
+                / elapsed
+        } else {
+            0.0
+        };
+        self.last_sample = now;
+        self.last_upload_bytes = counters.upload_bytes;
+        self.last_download_bytes = counters.download_bytes;
+
+        let peers = self.drive.content.replication_stats().await.peers;
+        let percentage = |blocks: u64| {
+            if self.target_blocks == 0 {
+                0.0
+            } else {
+                ((blocks as f64 / self.target_blocks as f64) * 10_000.0).round() / 100.0
+            }
+        };
+        Ok(HyperdriveMonitorSnapshot {
+            peers,
+            upload: TransferStats {
+                start_time_ms: self.start_time_ms,
+                percentage: percentage(counters.upload_blocks),
+                peers,
+                speed: upload_speed,
+                blocks: counters.upload_blocks,
+                total_bytes: counters.upload_bytes,
+                monitoring_bytes: counters.upload_bytes,
+                target_bytes: self.target_bytes,
+                target_blocks: self.target_blocks,
+            },
+            download: TransferStats {
+                start_time_ms: self.start_time_ms,
+                percentage: percentage(counters.download_blocks),
+                peers,
+                speed: download_speed,
+                blocks: counters.download_blocks,
+                total_bytes: counters.download_bytes,
+                monitoring_bytes: counters.download_bytes,
+                target_bytes: self.target_bytes,
+                target_blocks: self.target_blocks,
+            },
+        })
+    }
+
+    /// Stop observing this drive and release any block-range registration.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.range_monitor = None;
+    }
+
+    pub const fn closed(&self) -> bool {
+        self.closed
     }
 }
 
@@ -347,6 +500,66 @@ impl Hyperdrive {
     /// Return the Hyperblobs facade used by file entries.
     pub fn get_blobs(&self) -> Hyperblobs {
         Hyperblobs { drive: self.clone() }
+    }
+
+    /// Create a transfer monitor. Passing a path scopes content counters to
+    /// that entry's Hyperblobs block range; omitting it monitors metadata and
+    /// content traffic for the whole drive.
+    pub async fn monitor(&self, name: Option<&str>) -> Result<HyperdriveMonitor> {
+        let entry = if let Some(name) = name {
+            self.entry(name, false).await?
+        } else {
+            None
+        };
+        if let Some(entry) = &entry
+            && entry.value.blob.is_none()
+            && entry.value.linkname.is_some()
+        {
+            return Err(Error::IsSymlink(entry.key.clone()));
+        }
+        let entry_specific = entry.is_some();
+        let (range_monitor, target_bytes, target_blocks) = entry
+            .as_ref()
+            .and_then(|entry| entry.value.blob.as_ref())
+            .map(|blob| {
+                let end = blob.block_offset.saturating_add(blob.block_length);
+                (
+                    Some(self.content.monitor_replication_range(blob.block_offset, end)),
+                    blob.byte_length,
+                    blob.block_length,
+                )
+            })
+            .unwrap_or((None, 0, 0));
+        let baseline = if range_monitor.is_some() {
+            MonitorCounters::default()
+        } else if entry_specific {
+            self.content.replication_transfer_stats().into()
+        } else {
+            MonitorCounters::from(self.metadata.replication_transfer_stats())
+                .saturating_add(self.content.replication_transfer_stats().into())
+        };
+        let now = Instant::now();
+        let start_time_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        Ok(HyperdriveMonitor {
+            drive: self.clone(),
+            entry_specific,
+            range_monitor,
+            start_time_ms,
+            last_sample: now,
+            baseline_upload_blocks: baseline.upload_blocks,
+            baseline_upload_bytes: baseline.upload_bytes,
+            baseline_download_blocks: baseline.download_blocks,
+            baseline_download_bytes: baseline.download_bytes,
+            last_upload_bytes: 0,
+            last_download_bytes: 0,
+            target_bytes,
+            target_blocks,
+            closed: false,
+        })
     }
 
     /// Stream a file without materializing the complete blob. `None` means the
@@ -3580,6 +3793,35 @@ mod tests {
             .unwrap();
         download.destroy();
         assert!(!download.done().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn monitor_exposes_js_shaped_targets_without_background_tasks() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive
+            .put(
+                "/large",
+                &vec![7; BLOB_BLOCK_SIZE + 3],
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let mut monitor = drive.monitor(Some("/large")).await.unwrap();
+        let snapshot = monitor.snapshot().await.unwrap();
+        assert_eq!(snapshot.peers, 0);
+        assert_eq!(snapshot.download.target_bytes, BLOB_BLOCK_SIZE as u64 + 3);
+        assert_eq!(snapshot.download.target_blocks, 2);
+        assert_eq!(snapshot.upload.target_bytes, BLOB_BLOCK_SIZE as u64 + 3);
+        assert_eq!(snapshot.upload.target_blocks, 2);
+        assert_eq!(snapshot.download.blocks, 0);
+        assert_eq!(snapshot.upload.blocks, 0);
+        assert_eq!(snapshot.download.percentage, 0.0);
+        assert_eq!(snapshot.upload.percentage, 0.0);
+
+        monitor.close();
+        assert!(monitor.closed());
+        assert!(matches!(monitor.snapshot().await, Err(Error::MonitorClosed)));
     }
 
     #[tokio::test]

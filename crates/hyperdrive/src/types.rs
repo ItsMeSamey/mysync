@@ -199,3 +199,36 @@ impl Default for MirrorOptions {
         }
     }
 }
+
+
+/// Transfer statistics exposed by [`crate::HyperdriveMonitor`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TransferStats {
+    /// Unix timestamp in milliseconds when monitoring started.
+    pub start_time_ms: u64,
+    /// Percentage of the configured target blocks observed since monitor start.
+    pub percentage: f64,
+    /// Currently attached content peers.
+    pub peers: usize,
+    /// Recent transfer rate in bytes per second.
+    pub speed: f64,
+    /// Payload-bearing blocks observed since monitor start.
+    pub blocks: u64,
+    /// Bytes observed since monitor start. Kept separately from
+    /// `monitoring_bytes` for API parity with JavaScript Hyperdrive.
+    pub total_bytes: u64,
+    /// Bytes observed since monitor start.
+    pub monitoring_bytes: u64,
+    /// Target logical bytes for an entry-specific monitor, otherwise zero.
+    pub target_bytes: u64,
+    /// Target Hyperblobs blocks for an entry-specific monitor, otherwise zero.
+    pub target_blocks: u64,
+}
+
+/// Point-in-time transfer monitor snapshot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HyperdriveMonitorSnapshot {
+    pub peers: usize,
+    pub upload: TransferStats,
+    pub download: TransferStats,
+}

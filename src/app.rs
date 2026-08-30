@@ -70,6 +70,7 @@ pub enum Modal {
     JoinDevice,
     RestoreAccount,
     ExportSecret,
+    ConfirmDestructive,
     ConfirmLogout,
 }
 
@@ -98,7 +99,11 @@ pub struct State {
     pub data_root: std::path::PathBuf,
     pub ipc_port: Option<u16>,
     pub service_runtime: Option<service::ServiceRuntime>,
+    pub service_starting: bool,
     pub swarm: Option<Arc<net::Swarm>>,
+    pub swarm_starting: bool,
+    pub pending_operation: Option<&'static str>,
+    pub pending_destructive: Option<DestructiveAction>,
     pub peer_keys: Vec<String>,
     pub snapshot: service::UiSnapshot,
     pub tab: Tab,
@@ -138,6 +143,15 @@ pub enum SocialSelection {
     Person(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DestructiveAction {
+    DeleteApp(String),
+    DeleteGroup(String),
+    DisconnectAccount(String),
+    CloseTunnel(String, String),
+    RevokeDevice(String),
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     CreateAccount,
@@ -146,6 +160,7 @@ pub enum Message {
     DeviceJoined(Result<peeroxide::KeyPair, String>),
     SwarmStarted(Result<Arc<net::Swarm>, String>),
     ServiceStarted(Result<service::ServiceRuntime, String>),
+    RetryRuntime,
     Poll,
     PeerPoll,
     SystemAppearance(SystemAppearance),
@@ -185,11 +200,8 @@ pub enum Message {
     SetGroupMember(String, String, bool),
     SetResourceShare(String, String, String, bool),
     SetTunnelAccess(String, String, Target, bool),
-    DeleteApp(String),
-    DeleteGroup(String),
-    DisconnectAccount(String),
-    CloseTunnel(String, String),
-    RevokeDevice(String),
+    RequestDestructive(DestructiveAction),
+    ConfirmDestructive,
     RespondConnection(String, bool),
     RespondDevicePairing(String, bool),
     Logout,
@@ -234,7 +246,11 @@ pub fn boot() -> (State, Task<Message>) {
         data_root,
         ipc_port: None,
         service_runtime: None,
+        service_starting: false,
         swarm: None,
+        swarm_starting: keypair.is_some(),
+        pending_operation: None,
+        pending_destructive: None,
         peer_keys: Vec::new(),
         selected_app: snapshot.apps.first().map(|app| app.id.clone()),
         selected_social: snapshot
@@ -293,17 +309,26 @@ pub fn boot() -> (State, Task<Message>) {
 
 pub fn update(state: &mut State, message: Message) -> Task<Message> {
     match message {
-        Message::CreateAccount => Task::perform(
-            async { account::create_account().map_err(|error| error.to_string()) },
-            Message::AccountCreated,
-        ),
+        Message::CreateAccount => {
+            if state.pending_operation.is_some() {
+                return Task::none();
+            }
+            state.pending_operation = Some("Creating account");
+            state.status = None;
+            Task::perform(
+                async { account::create_account().map_err(|error| error.to_string()) },
+                Message::AccountCreated,
+            )
+        }
         Message::AccountCreated(result) => match result {
             Ok(keypair) => {
+                state.pending_operation = None;
                 state.public_key = account::public_key_hex(&keypair);
                 state.base_path = account_data_path(&state.data_root, &state.public_key);
                 state.snapshot = service::load_ui_snapshot(&state.base_path);
                 state.screen = Screen::Dashboard;
-                state.status = None;
+                state.status = Some(("Account created. Connecting provider…".into(), true));
+                state.swarm_starting = true;
                 let swarm_base_path = state.base_path.clone();
                 Task::perform(
                     start_account_swarm(keypair, swarm_base_path),
@@ -311,43 +336,57 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 )
             }
             Err(error) => {
-                state.modal_error = Some(error);
+                state.pending_operation = None;
+                state.status = Some((error, false));
                 Task::none()
             }
         },
         Message::AccountRestored(result) => match result {
             Ok(keypair) => {
-                state.public_key = account::public_key_hex(&keypair);
-                state.base_path = account_data_path(&state.data_root, &state.public_key);
-                state.snapshot = service::load_ui_snapshot(&state.base_path);
+                state.pending_operation = None;
+                let public_key = account::public_key_hex(&keypair);
+                let base_path = account_data_path(&state.data_root, &public_key);
+                state.public_key = public_key;
+                state.base_path = base_path.clone();
+                state.snapshot = service::load_ui_snapshot(&base_path);
                 state.screen = Screen::Dashboard;
                 state.modal = None;
                 state.modal_error = None;
-                state.status = None;
-                if let Err(error) = account::ensure_device_identity(&state.base_path) {
-                    state.modal_error = Some(error);
-                    return Task::none();
+                if let Err(error) = account::ensure_device_identity(&base_path) {
+                    state.status = Some((
+                        format!("Account restored, but peer identity setup failed: {error}"),
+                        false,
+                    ));
+                    state.service_starting = true;
+                    return Task::perform(
+                        service::start(base_path, None),
+                        Message::ServiceStarted,
+                    );
                 }
-                let swarm_base_path = state.base_path.clone();
+                state.status = Some(("Account restored. Connecting provider…".into(), true));
+                state.swarm_starting = true;
                 Task::perform(
-                    start_account_swarm(keypair, swarm_base_path),
+                    start_account_swarm(keypair, base_path),
                     Message::SwarmStarted,
                 )
             }
             Err(error) => {
+                state.pending_operation = None;
                 state.modal_error = Some(error);
                 Task::none()
             }
         },
         Message::DeviceJoined(result) => match result {
             Ok(keypair) => {
+                state.pending_operation = None;
                 state.public_key = account::public_key_hex(&keypair);
                 state.base_path = account_data_path(&state.data_root, &state.public_key);
                 state.snapshot = service::load_ui_snapshot(&state.base_path);
                 state.screen = Screen::Dashboard;
                 state.modal = None;
                 state.modal_error = None;
-                state.status = None;
+                state.status = Some(("Device linked. Connecting provider…".into(), true));
+                state.swarm_starting = true;
                 let swarm_base_path = state.base_path.clone();
                 Task::perform(
                     start_account_swarm(keypair, swarm_base_path),
@@ -355,33 +394,109 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 )
             }
             Err(error) => {
+                state.pending_operation = None;
                 state.modal_error = Some(error);
                 Task::none()
             }
         },
         Message::SwarmStarted(result) => match result {
             Ok(swarm) => {
+                state.swarm_starting = false;
                 state.swarm = Some(swarm.clone());
+                state.peer_keys = swarm
+                    .connected_keys()
+                    .into_iter()
+                    .map(hex::encode)
+                    .collect();
+                // A provider started without networking cannot be upgraded in-place.
+                // Restart it once the swarm recovers so app traffic immediately gains
+                // peer replication again.
+                state.service_runtime = None;
+                state.ipc_port = None;
+                state.service_starting = true;
+                state.status = Some(("Peer network ready. Starting local provider…".into(), true));
                 Task::perform(
                     service::start(state.base_path.clone(), Some(swarm)),
                     Message::ServiceStarted,
                 )
             }
             Err(error) => {
-                state.status = Some((format!("HyperDHT: {error}"), false));
-                Task::perform(
-                    service::start(state.base_path.clone(), None),
-                    Message::ServiceStarted,
-                )
+                state.swarm_starting = false;
+                state.status = Some((format!("Peer network unavailable: {error}"), false));
+                if state.service_runtime.is_none() && !state.service_starting {
+                    state.service_starting = true;
+                    Task::perform(
+                        service::start(state.base_path.clone(), None),
+                        Message::ServiceStarted,
+                    )
+                } else {
+                    Task::none()
+                }
             }
         },
         Message::ServiceStarted(result) => {
+            state.service_starting = false;
             match result {
                 Ok(runtime) => {
                     state.ipc_port = Some(runtime.port());
                     state.service_runtime = Some(runtime);
+                    state.status = Some((
+                        if state.swarm.is_some() {
+                            "Centeral is ready".into()
+                        } else {
+                            "Local provider ready; peer network will keep retrying".into()
+                        },
+                        true,
+                    ));
+                    Task::none()
                 }
-                Err(error) => state.status = Some((format!("Local provider: {error}"), false)),
+                Err(error) => {
+                    state.ipc_port = None;
+                    state.service_runtime = None;
+                    if state.swarm.take().is_some() {
+                        state.peer_keys.clear();
+                        state.service_starting = true;
+                        state.status = Some((
+                            format!(
+                                "Peer-enabled provider failed: {error}. Restoring local provider…"
+                            ),
+                            false,
+                        ));
+                        Task::perform(
+                            service::start(state.base_path.clone(), None),
+                            Message::ServiceStarted,
+                        )
+                    } else {
+                        state.status = Some((format!("Local provider unavailable: {error}"), false));
+                        Task::none()
+                    }
+                }
+            }
+        }
+        Message::RetryRuntime => {
+            if !matches!(state.screen, Screen::Dashboard) {
+                return Task::none();
+            }
+            if state.swarm.is_none() && !state.swarm_starting && !state.service_starting {
+                state.swarm_starting = true;
+                state.status = Some(("Reconnecting peer network…".into(), true));
+                let base_path = state.base_path.clone();
+                return Task::perform(
+                    async move {
+                        let keypair = account::load_keypair()?
+                            .ok_or_else(|| "account credential is not available".to_string())?;
+                        start_account_swarm(keypair, base_path).await
+                    },
+                    Message::SwarmStarted,
+                );
+            }
+            if state.service_runtime.is_none() && !state.service_starting {
+                state.service_starting = true;
+                state.status = Some(("Restarting local provider…".into(), true));
+                return Task::perform(
+                    service::start(state.base_path.clone(), state.swarm.clone()),
+                    Message::ServiceStarted,
+                );
             }
             Task::none()
         }
@@ -393,18 +508,24 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                     .into_iter()
                     .map(hex::encode)
                     .collect();
+            } else {
+                state.peer_keys.clear();
             }
             normalize_selections(state);
             Task::none()
         }
         Message::PeerPoll => {
+            state.snapshot = service::load_ui_snapshot(&state.base_path);
             if let Some(swarm) = &state.swarm {
                 state.peer_keys = swarm
                     .connected_keys()
                     .into_iter()
                     .map(hex::encode)
                     .collect();
+            } else {
+                state.peer_keys.clear();
             }
+            normalize_selections(state);
             Task::none()
         }
         Message::SystemAppearance(appearance) => {
@@ -451,6 +572,9 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::OpenModal(modal) => {
+            if state.pending_operation.is_some() {
+                return Task::none();
+            }
             if modal == Modal::AddDevice {
                 state.current_invite = None;
             }
@@ -464,9 +588,13 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::CloseModal => {
             state.modal = None;
             state.modal_error = None;
+            state.pending_destructive = None;
             Task::none()
         }
         Message::PrimaryAction => {
+            if state.pending_operation.is_some() {
+                return Task::none();
+            }
             match state.tab {
                 Tab::Overview | Tab::Apps => {}
                 Tab::People => state.modal = Some(Modal::Connect),
@@ -517,11 +645,19 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             if public_key.is_empty() {
                 return validation_error(state, "A public key is required");
             }
-            Task::perform(connect_account(public_key, name), Message::AsyncFinished)
+            begin_management_operation(
+                state,
+                "Sending connection request",
+                Task::perform(connect_account(public_key, name), Message::AsyncFinished),
+            )
         }
         Message::CreateGroup => {
             let name = optional_name(&state.group_name_input, "Group");
-            Task::perform(create_group(name), Message::AsyncFinished)
+            begin_management_operation(
+                state,
+                "Creating group",
+                Task::perform(create_group(name), Message::AsyncFinished),
+            )
         }
         Message::ExposeTunnel => {
             let name = optional_name(&state.tunnel_name_input, "Service");
@@ -533,24 +669,40 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 return validation_error(state, "Target host is required");
             }
             let transport = state.tunnel_transport;
-            Task::perform(
-                expose_tunnel(name, host, port, transport),
-                Message::AsyncFinished,
+            begin_management_operation(
+                state,
+                "Exposing service",
+                Task::perform(
+                    expose_tunnel(name, host, port, transport),
+                    Message::AsyncFinished,
+                ),
             )
         }
-        Message::CreateDeviceInvite => Task::perform(create_device_invite(), |result| {
-            Message::AsyncFinished(result.map(|code| format!("INVITE:{code}")))
-        }),
+        Message::CreateDeviceInvite => begin_management_operation(
+            state,
+            "Creating device invite",
+            Task::perform(create_device_invite(), |result| {
+                Message::AsyncFinished(result.map(|code| format!("INVITE:{code}")))
+            }),
+        ),
         Message::JoinDevice => {
+            if state.pending_operation.is_some() {
+                return Task::none();
+            }
             let code = state.invite_code_input.trim().to_string();
             let name = optional_name(&state.device_name_input, "Device");
             if code.is_empty() {
                 return validation_error(state, "Pairing code is required");
             }
+            state.pending_operation = Some("Linking device");
             Task::perform(join_device(code, name, state.data_root.clone()), Message::DeviceJoined)
         }
         Message::RestoreAccount => {
+            if state.pending_operation.is_some() {
+                return Task::none();
+            }
             let seed = state.restore_seed_input.trim().to_string();
+            state.pending_operation = Some("Restoring account");
             Task::perform(
                 async move { account::restore_from_seed_hex(&seed) },
                 Message::AccountRestored,
@@ -566,54 +718,119 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::CopyText(value) => iced::clipboard::write(value),
-        Message::SetConnectionPolicy(policy) => {
-            Task::perform(set_connection_policy(policy), Message::AsyncFinished)
+        Message::CopyText(value) => {
+            state.status = Some(("Copied to clipboard".into(), true));
+            iced::clipboard::write(value)
         }
-        Message::SetGroupRole(group_id, public_key, role) => Task::perform(
-            set_group_role(group_id, public_key, role),
-            Message::AsyncFinished,
+        Message::SetConnectionPolicy(policy) => begin_management_operation(
+            state,
+            "Updating connection policy",
+            Task::perform(set_connection_policy(policy), Message::AsyncFinished),
         ),
-        Message::SetGroupMember(group_id, public_key, add) => Task::perform(
-            set_group_member(group_id, public_key, add),
-            Message::AsyncFinished,
+        Message::SetGroupRole(group_id, public_key, role) => begin_management_operation(
+            state,
+            "Updating group role",
+            Task::perform(
+                set_group_role(group_id, public_key, role),
+                Message::AsyncFinished,
+            ),
         ),
-        Message::SetResourceShare(app_id, resource_id, group_id, share) => Task::perform(
-            set_resource_share(app_id, resource_id, group_id, share),
-            Message::AsyncFinished,
+        Message::SetGroupMember(group_id, public_key, add) => begin_management_operation(
+            state,
+            "Updating group membership",
+            Task::perform(
+                set_group_member(group_id, public_key, add),
+                Message::AsyncFinished,
+            ),
         ),
-        Message::SetTunnelAccess(owner_app, tunnel_id, target, allowed) => Task::perform(
-            set_tunnel_access(owner_app, tunnel_id, target, allowed),
-            Message::AsyncFinished,
+        Message::SetResourceShare(app_id, resource_id, group_id, share) => begin_management_operation(
+            state,
+            "Updating resource access",
+            Task::perform(
+                set_resource_share(app_id, resource_id, group_id, share),
+                Message::AsyncFinished,
+            ),
         ),
-        Message::DeleteApp(app_id) => Task::perform(delete_app(app_id), Message::AsyncFinished),
-        Message::DeleteGroup(group_id) => {
-            Task::perform(delete_group(group_id), Message::AsyncFinished)
+        Message::SetTunnelAccess(owner_app, tunnel_id, target, allowed) => begin_management_operation(
+            state,
+            "Updating tunnel access",
+            Task::perform(
+                set_tunnel_access(owner_app, tunnel_id, target, allowed),
+                Message::AsyncFinished,
+            ),
+        ),
+        Message::RequestDestructive(action) => {
+            if state.pending_operation.is_some() {
+                return Task::none();
+            }
+            state.pending_destructive = Some(action);
+            state.modal_error = None;
+            state.modal = Some(Modal::ConfirmDestructive);
+            Task::none()
         }
-        Message::DisconnectAccount(public_key) => {
-            Task::perform(disconnect_account(public_key), Message::AsyncFinished)
+        Message::ConfirmDestructive => {
+            let Some(action) = state.pending_destructive.take() else {
+                state.modal = None;
+                return Task::none();
+            };
+            state.modal = None;
+            let (label, task) = match action {
+                DestructiveAction::DeleteApp(app_id) => (
+                    "Removing app",
+                    Task::perform(delete_app(app_id), Message::AsyncFinished),
+                ),
+                DestructiveAction::DeleteGroup(group_id) => (
+                    "Deleting group",
+                    Task::perform(delete_group(group_id), Message::AsyncFinished),
+                ),
+                DestructiveAction::DisconnectAccount(public_key) => (
+                    "Removing connection",
+                    Task::perform(disconnect_account(public_key), Message::AsyncFinished),
+                ),
+                DestructiveAction::CloseTunnel(owner_app, tunnel_id) => (
+                    "Closing tunnel",
+                    Task::perform(close_tunnel(owner_app, tunnel_id), Message::AsyncFinished),
+                ),
+                DestructiveAction::RevokeDevice(device_id) => (
+                    "Revoking device",
+                    Task::perform(revoke_device(device_id), Message::AsyncFinished),
+                ),
+            };
+            begin_management_operation(state, label, task)
         }
-        Message::CloseTunnel(owner_app, tunnel_id) => {
-            Task::perform(close_tunnel(owner_app, tunnel_id), Message::AsyncFinished)
-        }
-        Message::RevokeDevice(device_id) => {
-            Task::perform(revoke_device(device_id), Message::AsyncFinished)
-        }
-        Message::RespondConnection(request_id, accept) => Task::perform(
-            respond_connection(request_id, accept),
-            Message::AsyncFinished,
+        Message::RespondConnection(request_id, accept) => begin_management_operation(
+            state,
+            "Responding to connection request",
+            Task::perform(
+                respond_connection(request_id, accept),
+                Message::AsyncFinished,
+            ),
         ),
-        Message::RespondDevicePairing(request_id, accept) => Task::perform(
-            respond_device_pairing(request_id, accept),
-            Message::AsyncFinished,
+        Message::RespondDevicePairing(request_id, accept) => begin_management_operation(
+            state,
+            "Responding to device request",
+            Task::perform(
+                respond_device_pairing(request_id, accept),
+                Message::AsyncFinished,
+            ),
         ),
-        Message::Logout => Task::perform(async { account::logout() }, Message::LoggedOut),
+        Message::Logout => {
+            if state.pending_operation.is_some() {
+                return Task::none();
+            }
+            state.pending_operation = Some("Logging out");
+            Task::perform(async { account::logout() }, Message::LoggedOut)
+        }
         Message::LoggedOut(result) => match result {
             Ok(()) => {
                 state.modal = None;
                 state.modal_error = None;
                 state.service_runtime = None;
+                state.service_starting = false;
                 state.swarm = None;
+                state.swarm_starting = false;
+                state.pending_operation = None;
+                state.pending_destructive = None;
                 state.ipc_port = None;
                 state.peer_keys.clear();
                 state.public_key.clear();
@@ -624,11 +841,13 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 Task::none()
             }
             Err(error) => {
+                state.pending_operation = None;
                 state.modal_error = Some(error);
                 Task::none()
             }
         },
         Message::AsyncFinished(result) => {
+            state.pending_operation = None;
             match result {
                 Ok(message) => {
                     state.modal_error = None;
@@ -636,8 +855,8 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                         state.current_invite = Some(DeviceInvite::new(code.into()));
                     } else {
                         state.modal = None;
+                        state.status = Some((message, true));
                     }
-                    state.status = None;
                     state.snapshot = service::load_ui_snapshot(&state.base_path);
                     state.peer_key_input.clear();
                     state.peer_name_input.clear();
@@ -703,6 +922,22 @@ fn validation_error(state: &mut State, message: &str) -> Task<Message> {
         state.status = Some((message.into(), false));
     }
     Task::none()
+}
+
+fn begin_management_operation(
+    state: &mut State,
+    label: &'static str,
+    task: Task<Message>,
+) -> Task<Message> {
+    if state.pending_operation.is_some() {
+        return Task::none();
+    }
+    if state.service_runtime.is_none() {
+        return validation_error(state, "The local provider is still starting. Try again in a moment.");
+    }
+    state.pending_operation = Some(label);
+    state.modal_error = None;
+    task
 }
 
 fn optional_name(value: &str, prefix: &str) -> String {
@@ -1021,7 +1256,8 @@ pub fn view(state: &State) -> Element<'_, Message> {
 
 fn view_welcome(state: &State) -> Element<'_, Message> {
     let mark = logo_mark(state.accent, 52.0);
-    let content = column![
+    let ready_for_account_action = state.pending_operation.is_none();
+    let mut content = column![
         mark,
         text("Centeral").size(34),
         text("Your private control plane for apps, files, and devices.")
@@ -1031,21 +1267,46 @@ fn view_welcome(state: &State) -> Element<'_, Message> {
         button("Create account")
             .style(button::primary)
             .padding([11, 24])
-            .on_press(Message::CreateAccount),
+            .on_press_maybe(ready_for_account_action.then_some(Message::CreateAccount)),
         button("Restore from secret key")
             .style(subtle_button_style)
             .padding([10, 20])
-            .on_press(Message::OpenModal(Modal::RestoreAccount)),
+            .on_press_maybe(
+                ready_for_account_action.then_some(Message::OpenModal(Modal::RestoreAccount))
+            ),
         button("Connect to an existing device")
             .style(button::text)
             .padding([10, 20])
-            .on_press(Message::OpenModal(Modal::JoinDevice)),
+            .on_press_maybe(
+                ready_for_account_action.then_some(Message::OpenModal(Modal::JoinDevice))
+            ),
     ]
     .spacing(12)
     .align_x(alignment::Horizontal::Center);
+    if let Some(label) = state.pending_operation {
+        content = content.push(
+            row![text("●").size(10).style(text::secondary), text(label).size(12)]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+        );
+    }
+    let content = if let Some((message, success)) = &state.status {
+        content.push(
+            container(text(message).size(12).style(if *success {
+                text::secondary
+            } else {
+                text::danger
+            }))
+            .padding([10, 12])
+            .style(move |theme: &Theme| toast_style(theme, *success)),
+        )
+    } else {
+        content
+    };
     let base = container(content)
         .width(Length::Fill)
         .height(Length::Fill)
+        .padding(24)
         .center_x(Length::Fill)
         .center_y(Length::Fill);
     with_modal(state, base.into())
@@ -1273,9 +1534,24 @@ fn view_page(state: &State, compact: bool) -> Element<'_, Message> {
         Tab::Account => view_account(state, compact),
     };
     let progress = ease_out(state.page_transition);
-    let mut page = column![body]
+    let mut page = column![]
         .spacing(12)
         .padding([18.0 + 8.0 * (1.0 - progress), 0.0]);
+    if let Some(health) = runtime_health_banner(state) {
+        page = page.push(health);
+    }
+    if let Some(label) = state.pending_operation {
+        page = page.push(
+            container(
+                row![text("●").size(10).style(text::secondary), text(label).size(12)]
+                    .spacing(8)
+                    .align_y(alignment::Vertical::Center),
+            )
+            .padding([8, 12])
+            .style(surface_style),
+        );
+    }
+    page = page.push(body);
     if let Some((message, success)) = &state.status {
         page = page.push(
             container(text(message).size(12).style(if *success {
@@ -1288,6 +1564,70 @@ fn view_page(state: &State, compact: bool) -> Element<'_, Message> {
         );
     }
     scrollable(page).height(Length::Fill).into()
+}
+
+fn runtime_component_status(ready: bool, starting: bool) -> &'static str {
+    if ready {
+        "Ready"
+    } else if starting {
+        "Starting"
+    } else {
+        "Offline"
+    }
+}
+
+fn runtime_health_banner(state: &State) -> Option<Element<'_, Message>> {
+    let (title, detail) = match (
+        state.swarm.is_some(),
+        state.service_runtime.is_some(),
+        state.swarm_starting,
+        state.service_starting,
+    ) {
+        (true, true, _, _) => return None,
+        (false, true, true, _) => (
+            "Peer network reconnecting",
+            "Local apps remain available while peer synchronization reconnects.",
+        ),
+        (false, true, false, _) => (
+            "Peer network offline",
+            "Local apps remain available. Centeral will keep retrying peer synchronization.",
+        ),
+        (true, false, _, true) => (
+            "Local provider starting",
+            "Peer networking is ready. App access will resume when the local provider is listening.",
+        ),
+        (true, false, _, false) => (
+            "Local provider unavailable",
+            "Apps cannot reach Centeral until the local provider is restarted.",
+        ),
+        (false, false, true, _) | (false, false, _, true) => (
+            "Centeral is starting",
+            "Restoring the local provider and peer network.",
+        ),
+        (false, false, false, false) => (
+            "Centeral is offline",
+            "The local provider and peer network are unavailable. Retry now or check the status message below.",
+        ),
+    };
+    Some(
+        container(
+            row![
+                column![text(title).size(13), text(detail).size(11).style(text::secondary)]
+                    .spacing(3)
+                    .width(Length::Fill),
+                button("Retry now")
+                    .style(subtle_button_style)
+                    .padding([7, 10])
+                    .on_press_maybe((!state.swarm_starting && !state.service_starting).then_some(Message::RetryRuntime)),
+            ]
+            .spacing(14)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([11, 12])
+        .width(Length::Fill)
+        .style(runtime_banner_style)
+        .into(),
+    )
 }
 
 fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
@@ -1323,11 +1663,7 @@ fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
         section_label("Connection"),
         key_value_row(
             "HyperDHT",
-            if state.swarm.is_some() {
-                "Ready"
-            } else {
-                "Starting"
-            },
+            runtime_component_status(state.swarm.is_some(), state.swarm_starting),
             false,
         ),
         key_value_row(
@@ -1351,9 +1687,10 @@ fn view_overview(state: &State, compact: bool) -> Element<'_, Message> {
         section_label("Provider"),
         key_value_row(
             "IPC endpoint",
-            state
-                .ipc_port
-                .map_or_else(|| "Starting".into(), |port| format!("127.0.0.1:{port}")),
+            state.ipc_port.map_or_else(
+                || runtime_component_status(false, state.service_starting).into(),
+                |port| format!("127.0.0.1:{port}"),
+            ),
             false,
         ),
         key_value_row(
@@ -1550,6 +1887,7 @@ fn app_detail<'a>(
                         group.id.clone(),
                         !is_shared,
                     ),
+                    state.pending_operation.is_none(),
                 ));
             }
         }
@@ -1574,7 +1912,7 @@ fn app_detail<'a>(
         row![
             button("Remove app and local data")
                 .style(button::danger)
-                .on_press(Message::DeleteApp(app.id.clone())),
+                .on_press(Message::RequestDestructive(DestructiveAction::DeleteApp(app.id.clone()))),
         ],
     ]
     .spacing(16)
@@ -1641,7 +1979,7 @@ fn view_people(state: &State, compact: bool) -> Element<'_, Message> {
             .people
             .iter()
             .find(|person| person.public_key == *key)
-            .map_or_else(|| empty("Select a person or group."), person_detail),
+            .map_or_else(|| empty("Select a person or group."), |person| person_detail(state, person)),
         None => empty("Select a person or group."),
     };
     split_layout(list.into(), detail, compact)
@@ -1652,9 +1990,9 @@ fn group_detail<'a>(state: &'a State, group: &'a GroupRecord) -> Element<'a, Mes
     for member in &group.members {
         let is_local = member.public_key == state.snapshot.local_public_key;
         let mut roles = row![
-            role_button(group, member, GroupRole::Admin, "Admin", is_local),
-            role_button(group, member, GroupRole::Member, "Member", is_local),
-            role_button(group, member, GroupRole::Spectator, "Spectator", is_local),
+            role_button(group, member, GroupRole::Admin, "Admin", is_local || state.pending_operation.is_some()),
+            role_button(group, member, GroupRole::Member, "Member", is_local || state.pending_operation.is_some()),
+            role_button(group, member, GroupRole::Spectator, "Spectator", is_local || state.pending_operation.is_some()),
         ]
         .spacing(2);
         if !is_local {
@@ -1662,11 +2000,11 @@ fn group_detail<'a>(state: &'a State, group: &'a GroupRecord) -> Element<'a, Mes
                 button("Remove")
                     .style(button::text)
                     .padding([6, 9])
-                    .on_press(Message::SetGroupMember(
+                    .on_press_maybe(state.pending_operation.is_none().then(|| Message::SetGroupMember(
                         group.id.clone(),
                         member.public_key.clone(),
                         false,
-                    )),
+                    ))),
             );
         }
         members = members.push(
@@ -1711,11 +2049,11 @@ fn group_detail<'a>(state: &'a State, group: &'a GroupRecord) -> Element<'a, Mes
                 .width(Length::Fill),
                 button("Add")
                     .style(button::text)
-                    .on_press(Message::SetGroupMember(
+                    .on_press_maybe(state.pending_operation.is_none().then(|| Message::SetGroupMember(
                         group.id.clone(),
                         person.public_key.clone(),
                         true
-                    ))
+                    )))
             ]
             .padding([10, 0])
             .align_y(alignment::Vertical::Center),
@@ -1736,7 +2074,7 @@ fn group_detail<'a>(state: &'a State, group: &'a GroupRecord) -> Element<'a, Mes
         Space::new().height(12),
         button("Delete group")
             .style(button::danger)
-            .on_press(Message::DeleteGroup(group.id.clone()))
+            .on_press_maybe(state.pending_operation.is_none().then(|| Message::RequestDestructive(DestructiveAction::DeleteGroup(group.id.clone()))))
     ]
     .spacing(16)
     .into()
@@ -1769,7 +2107,7 @@ fn role_button(
     }
 }
 
-fn person_detail(person: &centeral_sdk::protocol::AccountRecord) -> Element<'_, Message> {
+fn person_detail<'a>(state: &'a State, person: &'a centeral_sdk::protocol::AccountRecord) -> Element<'a, Message> {
     let name = person
         .display_name
         .as_deref()
@@ -1792,7 +2130,7 @@ fn person_detail(person: &centeral_sdk::protocol::AccountRecord) -> Element<'_, 
         Space::new().height(12),
         button("Remove connection")
             .style(button::danger)
-            .on_press(Message::DisconnectAccount(person.public_key.clone()))
+            .on_press_maybe(state.pending_operation.is_none().then(|| Message::RequestDestructive(DestructiveAction::DisconnectAccount(person.public_key.clone()))))
     ]
     .spacing(16)
     .into()
@@ -1875,6 +2213,7 @@ fn tunnel_detail<'a>(
                 target,
                 !allowed,
             ),
+            state.pending_operation.is_none(),
         ));
     }
     for group in &state.snapshot.groups {
@@ -1892,6 +2231,7 @@ fn tunnel_detail<'a>(
                 target,
                 !allowed,
             ),
+            state.pending_operation.is_none(),
         ));
     }
     column![
@@ -1918,10 +2258,10 @@ fn tunnel_detail<'a>(
         Space::new().height(12),
         button("Close tunnel")
             .style(button::danger)
-            .on_press(Message::CloseTunnel(
+            .on_press(Message::RequestDestructive(DestructiveAction::CloseTunnel(
                 tunnel.owner_app.clone(),
-                tunnel.id.clone()
-            ))
+                tunnel.id.clone(),
+            )))
     ]
     .spacing(16)
     .into()
@@ -1960,19 +2300,15 @@ fn view_account(state: &State, compact: bool) -> Element<'_, Message> {
         Space::new().height(12),
         section_label("Connections"),
         row![
-            policy_button("Open", ConnectionPolicy::Open, policy),
-            policy_button("Restricted", ConnectionPolicy::Mutual, policy),
+            policy_button("Open", ConnectionPolicy::Open, policy, state.pending_operation.is_none()),
+            policy_button("Restricted", ConnectionPolicy::Mutual, policy, state.pending_operation.is_none()),
         ]
         .spacing(4),
         Space::new().height(12),
         section_label("Provider"),
         key_value_row(
             "HyperDHT",
-            if state.swarm.is_some() {
-                "Ready"
-            } else {
-                "Starting"
-            },
+            runtime_component_status(state.swarm.is_some(), state.swarm_starting),
             false,
         ),
         key_value_row(
@@ -1982,15 +2318,16 @@ fn view_account(state: &State, compact: bool) -> Element<'_, Message> {
         ),
         key_value_row(
             "Local provider",
-            state
-                .ipc_port
-                .map_or_else(|| "Starting".into(), |port| format!("127.0.0.1:{port}")),
+            state.ipc_port.map_or_else(
+                || runtime_component_status(false, state.service_starting).into(),
+                |port| format!("127.0.0.1:{port}"),
+            ),
             false,
         ),
         Space::new().height(12),
         button("Log out")
             .style(button::danger)
-            .on_press(Message::OpenModal(Modal::ConfirmLogout)),
+            .on_press_maybe(state.pending_operation.is_none().then_some(Message::OpenModal(Modal::ConfirmLogout))),
     ]
     .spacing(8);
     let mut devices = column![section_label("Linked devices"),].spacing(4);
@@ -2081,10 +2418,10 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                 .width(Length::Fill),
                 button("Decline")
                     .style(button::text)
-                    .on_press(Message::RespondDevicePairing(request.id.clone(), false)),
+                    .on_press_maybe(state.pending_operation.is_none().then(|| Message::RespondDevicePairing(request.id.clone(), false))),
                 button("Approve")
                     .style(button::primary)
-                    .on_press(Message::RespondDevicePairing(request.id.clone(), true)),
+                    .on_press_maybe(state.pending_operation.is_none().then(|| Message::RespondDevicePairing(request.id.clone(), true))),
             ]
             .spacing(8)
             .padding([8, 0])
@@ -2119,10 +2456,10 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                 .width(Length::Fill),
                 button("Decline")
                     .style(button::text)
-                    .on_press(Message::RespondConnection(request.id.clone(), false)),
+                    .on_press_maybe(state.pending_operation.is_none().then(|| Message::RespondConnection(request.id.clone(), false))),
                 button("Accept")
                     .style(button::primary)
-                    .on_press(Message::RespondConnection(request.id.clone(), true)),
+                    .on_press_maybe(state.pending_operation.is_none().then(|| Message::RespondConnection(request.id.clone(), true))),
             ]
             .spacing(8)
             .padding([8, 0])
@@ -2148,7 +2485,7 @@ fn device_row(device: &DeviceRecord) -> Element<'_, Message> {
     } else {
         button("Remove")
             .style(button::text)
-            .on_press(Message::RevokeDevice(device.id.clone()))
+            .on_press(Message::RequestDestructive(DestructiveAction::RevokeDevice(device.id.clone())))
             .into()
     };
     row![
@@ -2199,6 +2536,41 @@ fn with_modal<'a>(state: &'a State, base: Element<'a, Message>) -> Element<'a, M
     stack![base, overlay].into()
 }
 
+fn destructive_confirmation(action: Option<&DestructiveAction>) -> (&'static str, &'static str, &'static str) {
+    match action {
+        Some(DestructiveAction::DeleteApp(_)) => (
+            "Remove app?",
+            "Its registration, resources, and provider-owned tunnels will be removed.",
+            "Remove app",
+        ),
+        Some(DestructiveAction::DeleteGroup(_)) => (
+            "Delete group?",
+            "Group membership and group-based access grants will be removed.",
+            "Delete group",
+        ),
+        Some(DestructiveAction::DisconnectAccount(_)) => (
+            "Remove connection?",
+            "Peer access and sessions associated with this account will be closed.",
+            "Remove connection",
+        ),
+        Some(DestructiveAction::CloseTunnel(_, _)) => (
+            "Close tunnel?",
+            "New traffic will stop and active sessions using this tunnel may be disconnected.",
+            "Close tunnel",
+        ),
+        Some(DestructiveAction::RevokeDevice(_)) => (
+            "Revoke device?",
+            "The device will lose account access and must be paired again to return.",
+            "Revoke device",
+        ),
+        None => (
+            "Confirm action",
+            "The selected item is no longer available.",
+            "Confirm",
+        ),
+    }
+}
+
 fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
     let (title, body, primary) = match modal {
         Modal::Connect => (
@@ -2218,7 +2590,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             .into(),
             button("Send")
                 .style(button::primary)
-                .on_press(Message::ConnectAccount),
+                .on_press_maybe(state.pending_operation.is_none().then_some(Message::ConnectAccount)),
         ),
         Modal::CreateGroup => (
             "Create Group",
@@ -2230,7 +2602,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             .into(),
             button("Create")
                 .style(button::primary)
-                .on_press(Message::CreateGroup),
+                .on_press_maybe(state.pending_operation.is_none().then_some(Message::CreateGroup)),
         ),
         Modal::ExposeTunnel => (
             "Expose Service",
@@ -2265,7 +2637,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             .into(),
             button("Create")
                 .style(button::primary)
-                .on_press(Message::ExposeTunnel),
+                .on_press_maybe(state.pending_operation.is_none().then_some(Message::ExposeTunnel)),
         ),
         Modal::AddDevice => (
             "Add Device",
@@ -2277,7 +2649,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             } else {
                 button("Create Invite")
                     .style(button::primary)
-                    .on_press(Message::CreateDeviceInvite)
+                    .on_press_maybe(state.pending_operation.is_none().then_some(Message::CreateDeviceInvite))
             },
         ),
         Modal::JoinDevice => (
@@ -2302,7 +2674,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             .into(),
             button("Join")
                 .style(button::primary)
-                .on_press(Message::JoinDevice),
+                .on_press_maybe(state.pending_operation.is_none().then_some(Message::JoinDevice)),
         ),
         Modal::RestoreAccount => (
             "Restore Account",
@@ -2316,7 +2688,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             .into(),
             button("Restore")
                 .style(button::primary)
-                .on_press(Message::RestoreAccount),
+                .on_press_maybe(state.pending_operation.is_none().then_some(Message::RestoreAccount)),
         ),
         Modal::ExportSecret => (
             "Secret recovery key",
@@ -2331,6 +2703,23 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                     .on_press(Message::RevealSecret)
             },
         ),
+        Modal::ConfirmDestructive => {
+            let (title, detail, action_label) = destructive_confirmation(state.pending_destructive.as_ref());
+            (
+                title,
+                column![
+                    text(detail).size(12).style(text::secondary),
+                    text("This action is applied immediately and may disconnect active sessions.")
+                        .size(11)
+                        .style(text::secondary),
+                ]
+                .spacing(8)
+                .into(),
+                button(action_label)
+                    .style(button::danger)
+                    .on_press_maybe(state.pending_operation.is_none().then_some(Message::ConfirmDestructive)),
+            )
+        }
         Modal::ConfirmLogout => (
             "Log out?",
             text("Local data stays on this device.")
@@ -2339,7 +2728,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 .into(),
             button("Log out")
                 .style(button::danger)
-                .on_press(Message::Logout),
+                .on_press_maybe(state.pending_operation.is_none().then_some(Message::Logout)),
         ),
     };
     let mut content = column![text(title).size(18), rule::horizontal(1), body,].spacing(18);
@@ -2576,6 +2965,7 @@ fn access_row(
     subtitle: String,
     allowed: bool,
     message: Message,
+    enabled: bool,
 ) -> Element<'static, Message> {
     row![
         column![
@@ -2594,7 +2984,7 @@ fn access_row(
         } else {
             subtle_button_style
         })
-        .on_press(message)
+        .on_press_maybe(enabled.then_some(message))
     ]
     .padding([10, 0])
     .align_y(alignment::Vertical::Center)
@@ -2690,6 +3080,7 @@ fn policy_button(
     label: &'static str,
     value: ConnectionPolicy,
     selected: ConnectionPolicy,
+    enabled: bool,
 ) -> Element<'static, Message> {
     button(label)
         .style(if value == selected {
@@ -2698,7 +3089,7 @@ fn policy_button(
             button::text
         })
         .padding([6, 9])
-        .on_press(Message::SetConnectionPolicy(value))
+        .on_press_maybe(enabled.then_some(Message::SetConnectionPolicy(value)))
         .into()
 }
 
@@ -2991,6 +3382,19 @@ fn modal_overlay_style(theme: &Theme) -> container::Style {
     }
 }
 
+fn runtime_banner_style(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style {
+        background: Some(palette.warning.weak.color.into()),
+        border: Border {
+            color: palette.warning.base.color.scale_alpha(0.35),
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 fn toast_style(theme: &Theme, success: bool) -> container::Style {
     let palette = theme.extended_palette();
     container::Style {
@@ -3223,13 +3627,22 @@ pub fn subscription(state: &State) -> Subscription<Message> {
         Subscription::none()
     };
     let live_refresh = if matches!(state.screen, Screen::Dashboard) {
-        iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::PeerPoll)
+        iced::time::every(std::time::Duration::from_secs(2)).map(|_| Message::PeerPoll)
+    } else {
+        Subscription::none()
+    };
+    let runtime_retry = if matches!(state.screen, Screen::Dashboard)
+        && ((state.swarm.is_none() && !state.swarm_starting && !state.service_starting)
+            || (state.service_runtime.is_none() && !state.service_starting))
+    {
+        iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::RetryRuntime)
     } else {
         Subscription::none()
     };
     Subscription::batch([
         provider_events,
         live_refresh,
+        runtime_retry,
         animation,
         Subscription::run(system_preference_stream),
     ])

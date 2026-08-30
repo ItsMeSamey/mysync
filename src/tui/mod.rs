@@ -34,6 +34,7 @@ use crate::{account, net, service};
 
 const APP_ID: &str = "com.centeral.tui";
 const REFRESH: Duration = Duration::from_millis(700);
+const RUNTIME_RETRY: Duration = Duration::from_secs(5);
 const FRAME: Duration = Duration::from_millis(70);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -367,11 +368,30 @@ impl Provider {
                 None
             }
         };
-        let running = self
+        let running = match self
             .runtime
-            .block_on(service::start(model.base_path.clone(), swarm.clone()))?;
+            .block_on(service::start(model.base_path.clone(), swarm.clone()))
+        {
+            Ok(running) => running,
+            Err(peer_error) if swarm.is_some() => {
+                model.dht_online = false;
+                self.swarm = None;
+                tracing::warn!(
+                    %peer_error,
+                    "network-enabled provider failed to start; restoring local-only provider"
+                );
+                self.runtime
+                    .block_on(service::start(model.base_path.clone(), None))
+                    .map_err(|local_error| {
+                        format!(
+                            "network provider failed ({peer_error}); local fallback failed ({local_error})"
+                        )
+                    })?
+            }
+            Err(error) => return Err(error),
+        };
         self.service = Some(running);
-        self.swarm = swarm;
+        self.swarm = swarm.filter(|_| model.dht_online);
         model.provider_online = true;
         model.snapshot =
             service::load_ui_snapshot_with_seed(&model.base_path, &account_seed(&keypair));
@@ -449,6 +469,96 @@ impl Provider {
         result
     }
 
+    fn retry_runtime(&mut self, model: &mut Model) {
+        if model.public_key.is_empty() {
+            return;
+        }
+        let keypair = match account::load_keypair() {
+            Ok(Some(keypair)) => keypair,
+            Ok(None) => return,
+            Err(error) => {
+                model.notice(format!("account: {error}"), true);
+                return;
+            }
+        };
+
+        if !model.provider_online {
+            match self.start_or_attach(model, keypair) {
+                Ok(()) => model.notice("Provider restored", false),
+                Err(error) => model.notice(format!("Provider retry failed · {error}"), true),
+            }
+            return;
+        }
+
+        // An externally managed provider owns its own networking lifecycle.
+        if self.service.is_none() || self.swarm.is_some() {
+            return;
+        }
+        let transport = match account::load_device_identity(&model.base_path) {
+            Ok(transport) => transport,
+            Err(error) => {
+                model.notice(format!("device identity: {error}"), true);
+                return;
+            }
+        };
+        let account_key = keypair.public_key;
+        let swarm = match self
+            .runtime
+            .block_on(net::start_for_account(transport, account_key))
+        {
+            Ok(swarm) => swarm,
+            Err(error) => {
+                model.dht_online = false;
+                tracing::debug!(%error, "peer network retry failed");
+                return;
+            }
+        };
+        if swarm.local_public_key() != account_key
+            && let Err(error) = self.runtime.block_on(swarm.connect_account(account_key))
+        {
+            model.notice(format!("peer reconnect failed · {error}"), true);
+            return;
+        }
+
+        // Replace our local-only provider with a network-enabled provider. If the
+        // network-enabled restart fails, immediately restore local-only service.
+        self.service = None;
+        match self
+            .runtime
+            .block_on(service::start(model.base_path.clone(), Some(swarm.clone())))
+        {
+            Ok(service) => {
+                self.service = Some(service);
+                self.swarm = Some(swarm);
+                model.dht_online = true;
+                model.provider_online = true;
+                model.notice("Peer network restored", false);
+            }
+            Err(error) => {
+                self.swarm = None;
+                model.dht_online = false;
+                match self
+                    .runtime
+                    .block_on(service::start(model.base_path.clone(), None))
+                {
+                    Ok(service) => {
+                        self.service = Some(service);
+                        model.provider_online = true;
+                        model.notice(format!("Peer network retry failed · {error}"), true);
+                    }
+                    Err(local_error) => {
+                        self.service = None;
+                        model.provider_online = false;
+                        model.notice(
+                            format!("Provider restart failed · {error}; local fallback: {local_error}"),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn refresh(&mut self, model: &mut Model) {
         let modified = registry_modified(&model.base_path);
         if modified != self.registry_modified {
@@ -501,6 +611,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut refreshed = Instant::now();
+    let mut runtime_retry = Instant::now();
 
     while !model.should_quit {
         terminal.draw(|frame| draw(frame, &mut model))?;
@@ -537,6 +648,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if model.provider_online && refreshed.elapsed() >= REFRESH {
             provider.refresh(&mut model);
             refreshed = Instant::now();
+        }
+        if runtime_retry.elapsed() >= RUNTIME_RETRY
+            && (!model.provider_online || (provider.service.is_some() && provider.swarm.is_none()))
+        {
+            provider.retry_runtime(&mut model);
+            runtime_retry = Instant::now();
         }
     }
     Ok(())
@@ -576,6 +693,9 @@ fn handle_key(key: KeyEvent, model: &mut Model, provider: &mut Provider) {
     match key.code {
         KeyCode::Char('q') if key.modifiers.is_empty() => model.should_quit = true,
         KeyCode::Char('?') => model.overlay = Some(Overlay::Help),
+        KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            provider.retry_runtime(model)
+        }
         KeyCode::Char('/') => model.searching = true,
         KeyCode::Char('1') => model.set_page(Page::Overview),
         KeyCode::Char('2') => model.set_page(Page::Apps),
@@ -1229,6 +1349,8 @@ fn execute_delete(action: DeleteAction, model: &mut Model, provider: &mut Provid
                 model.public_key.clear();
                 model.snapshot = service::UiSnapshot::default();
                 model.provider_online = false;
+                model.dht_online = false;
+                model.connected_paths = 0;
             } else {
                 provider.refresh(model);
             }
@@ -2232,6 +2354,7 @@ fn draw_overlay(frame: &mut Frame<'_>, area: Rect, overlay: &Overlay, palette: P
                 "a / r        Approve / reject request",
                 "d            Remove selected item",
                 "o            Toggle connection policy",
+                "Ctrl-R       Retry provider / peer network",
                 "e            Export account secret",
                 "q            Quit TUI",
                 "",

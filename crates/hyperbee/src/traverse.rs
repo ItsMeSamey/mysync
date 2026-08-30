@@ -348,7 +348,6 @@ impl Stream for Traverse<'_> {
                 Poll::Ready(out) => {
                     if let Ok(res) = &out {
                         if !self.config.in_bounds(&res.key) {
-                            cx.waker().wake_by_ref();
                             return Poll::Ready(None);
                         }
                     }
@@ -361,24 +360,26 @@ impl Stream for Traverse<'_> {
 
         // if awaiting next child stream, and it is ready, set it up
         if let Some(child_fut) = &mut self.next_child {
-            if let Poll::Ready(out) = child_fut.poll(cx) {
-                self.next_child = None;
-                match out {
-                    Ok(stream) => {
-                        self.child_stream = Some(Box::pin(stream));
-                    }
-                    Err(e) => {
-                        // Push error into stream
-                        return Poll::Ready(Some((
-                            Err(HyperbeeError::GetChildInTraverseError(Box::new(e))),
-                            self.root.clone(),
-                        )));
+            match child_fut.poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(out) => {
+                    self.next_child = None;
+                    match out {
+                        Ok(stream) => {
+                            self.child_stream = Some(Box::pin(stream));
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        Err(e) => {
+                            // Push error into stream
+                            return Poll::Ready(Some((
+                                Err(HyperbeeError::GetChildInTraverseError(Box::new(e))),
+                                self.root.clone(),
+                            )));
+                        }
                     }
                 }
             }
-            // waiting for child stream to resolve
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
         }
 
         // if we have an active child stream yield values from it if ready
@@ -404,16 +405,14 @@ impl Stream for Traverse<'_> {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
-                Some(fut) => {
-                    match fut.poll(cx) {
-                        Poll::Pending => (),
-                        Poll::Ready(n_keys_and_children) => {
-                            self.n_keys_and_children = Some(n_keys_and_children);
-                        }
+                Some(fut) => match fut.poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(n_keys_and_children) => {
+                        self.n_keys_and_children = Some(n_keys_and_children);
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
                     }
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
+                },
             },
         };
 
@@ -444,10 +443,7 @@ impl Stream for Traverse<'_> {
                             )));
                         }
                     },
-                    Poll::Pending => {
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
+                    Poll::Pending => return Poll::Pending,
                 },
             },
         };
@@ -469,7 +465,6 @@ impl Stream for Traverse<'_> {
                 return Poll::Pending;
             } else {
                 // This node is done!
-                cx.waker().wake_by_ref();
                 return Poll::Ready(None);
             }
         }

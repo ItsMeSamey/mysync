@@ -13,16 +13,21 @@ mod types;
 
 pub use crypto::{content_manifest, discovery_key};
 pub use error::{Error, Result};
-pub use types::{BlobId, Entry, FileValue, ListOptions, PutOptions};
+pub use types::{
+    BlobId, DiffEntry, EntriesOptions, Entry, FileValue, ListOptions, PutOptions,
+    ReadStreamOptions,
+};
 
-use futures::StreamExt;
+use futures::{StreamExt, stream::{self, BoxStream}};
 use hyperbee::prefixed::PrefixedConfig;
 use hyperbee::traverse::{InfiniteKeys, LimitValue, TraverseConfig};
 use hyperbee::{Hyperbee, Metadata};
 #[cfg(feature = "corestore")]
 use hypercore::CorestoreHandle;
 use hypercore::replication::protomux::Frame;
-use hypercore::replication::{ReadOptions, SharedCore};
+use hypercore::replication::{
+    Download as CoreDownload, DownloadOptions, FindingPeers, ReadOptions, SharedCore,
+};
 use hypercore::{Hypercore, HypercoreBuilder, Manifest, Storage};
 use peeroxide::SwarmConnection;
 use serde::Deserialize;
@@ -39,6 +44,118 @@ pub struct Hyperdrive {
     key: [u8; 32],
     content_key: [u8; 32],
     base_path: Option<PathBuf>,
+    content_write_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    owns_cores: bool,
+}
+
+/// RAII peer-discovery guard covering both metadata and content cores.
+#[derive(Debug)]
+pub struct HyperdriveFindingPeers {
+    metadata: FindingPeers,
+    content: FindingPeers,
+}
+
+impl HyperdriveFindingPeers {
+    /// End peer discovery early. Dropping the guard has the same effect.
+    pub fn done(&mut self) {
+        self.metadata.done();
+        self.content.done();
+    }
+}
+
+/// Atomic Hyperdrive metadata batch. Content blocks are appended eagerly,
+/// matching JavaScript Hyperdrive's Hyperblobs + Hyperbee batch behavior.
+pub struct HyperdriveBatch {
+    parent: Hyperdrive,
+    db: hyperbee::Batch,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+/// A metadata version transition for a watched Hyperdrive folder.
+#[derive(Clone)]
+pub struct HyperdriveWatchEvent {
+    pub current: Hyperdrive,
+    pub previous: Hyperdrive,
+}
+
+/// Rust Hyperblobs facade backed by this drive's content core.
+#[derive(Clone)]
+pub struct Hyperblobs {
+    drive: Hyperdrive,
+}
+
+/// Incremental Hyperdrive writer that keeps at most one partial Hyperblobs block in memory.
+pub struct HyperdriveWriteStream {
+    drive: Hyperdrive,
+    name: String,
+    options: PutOptions,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    block_offset: u64,
+    byte_offset: u64,
+    block_length: u64,
+    byte_length: u64,
+    pending: Vec<u8>,
+}
+
+impl Hyperblobs {
+    pub fn core(&self) -> &SharedCore {
+        &self.drive.content
+    }
+
+    pub fn key(&self) -> [u8; 32] {
+        self.drive.content_key
+    }
+
+    pub async fn put(&self, bytes: &[u8]) -> Result<BlobId> {
+        self.drive.put_blob(bytes).await
+    }
+
+    pub async fn get(&self, id: &BlobId) -> Result<Vec<u8>> {
+        self.drive.get_blob_limited(id, usize::MAX).await
+    }
+
+    pub async fn has(&self, id: &BlobId) -> Result<bool> {
+        has_blob(&self.drive.content, id).await
+    }
+
+    pub async fn clear(&self, id: &BlobId) -> Result<()> {
+        clear_blob(&self.drive.content, id).await
+    }
+}
+
+#[derive(Clone)]
+enum DownloadPlan {
+    Metadata(DownloadOptions),
+    Content(DownloadOptions),
+    Blob(BlobId),
+}
+
+/// Cancellable Hyperdrive download spanning metadata and Hyperblobs ranges.
+#[derive(Clone)]
+pub struct HyperdriveDownload {
+    metadata: SharedCore,
+    content: SharedCore,
+    plans: Vec<DownloadPlan>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    current: std::sync::Arc<std::sync::Mutex<Option<CoreDownload>>>,
+    run_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Clone for Hyperdrive {
+    fn clone(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            metadata: self.metadata.clone(),
+            content: self.content.clone(),
+            key: self.key,
+            content_key: self.content_key,
+            base_path: self.base_path.clone(),
+            content_write_lock: self.content_write_lock.clone(),
+            // A clone is a borrowed handle to the same logical drive. Only the
+            // original main session owns the underlying Hypercore lifecycle.
+            owns_cores: false,
+        }
+    }
 }
 
 impl Hyperdrive {
@@ -83,6 +200,8 @@ impl Hyperdrive {
             key,
             content_key,
             base_path: Some(base),
+            content_write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            owns_cores: true,
         })
     }
 
@@ -122,6 +241,8 @@ impl Hyperdrive {
             key,
             content_key,
             base_path: None,
+            content_write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            owns_cores: true,
         })
     }
 
@@ -166,6 +287,8 @@ impl Hyperdrive {
             key,
             content_key,
             base_path: Some(base),
+            content_write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            owns_cores: true,
         })
     }
 
@@ -198,6 +321,8 @@ impl Hyperdrive {
             key,
             content_key,
             base_path: None,
+            content_write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            owns_cores: true,
         })
     }
 
@@ -217,6 +342,82 @@ impl Hyperdrive {
     /// The Hyperblobs content Hypercore used by replication.
     pub fn content_core(&self) -> &SharedCore {
         &self.content
+    }
+
+    /// Return the Hyperblobs facade used by file entries.
+    pub fn get_blobs(&self) -> Hyperblobs {
+        Hyperblobs { drive: self.clone() }
+    }
+
+    /// Stream a file without materializing the complete blob. `None` means the
+    /// path is missing or is a symlink, matching `drive.get()`'s non-file semantics.
+    pub async fn create_read_stream(
+        &self,
+        name: &str,
+        options: ReadStreamOptions,
+    ) -> Result<Option<BoxStream<'static, Result<Vec<u8>>>>> {
+        let Some(entry) = self.entry(name, false).await? else {
+            return Ok(None);
+        };
+        let Some(blob) = entry.value.blob else {
+            return Ok(None);
+        };
+        validate_blob_id(&blob)?;
+        if options.chunk_size == 0 {
+            return Err(Error::ResourceLimit(
+                "read stream chunk size must be greater than zero".into(),
+            ));
+        }
+        let start = options.start.min(blob.byte_length);
+        let requested_end = if let Some(length) = options.length {
+            start.checked_add(length).ok_or_else(|| {
+                Error::ResourceLimit("read stream byte range overflows u64".into())
+            })?
+        } else if let Some(end) = options.end {
+            end.checked_add(1).ok_or_else(|| {
+                Error::ResourceLimit("read stream inclusive end overflows u64".into())
+            })?
+        } else {
+            blob.byte_length
+        };
+        let end = requested_end.min(blob.byte_length).max(start);
+        let state = (self.clone(), blob, start, end, options.chunk_size as u64);
+        let stream = stream::try_unfold(state, |(drive, blob, cursor, end, chunk)| async move {
+            if cursor >= end {
+                return Ok(None);
+            }
+            let next = cursor.saturating_add(chunk).min(end);
+            let bytes = drive
+                .get_blob_range(&blob, cursor, Some(next - 1))
+                .await?;
+            Ok(Some((bytes, (drive, blob, next, end, chunk))))
+        })
+        .boxed();
+        Ok(Some(stream))
+    }
+
+    /// Create an incremental Hyperblobs writer. Full 64 KiB blocks are appended
+    /// as data arrives; only one partial block is retained in memory.
+    pub async fn create_write_stream(
+        &self,
+        name: impl Into<String>,
+        options: PutOptions,
+    ) -> Result<HyperdriveWriteStream> {
+        let guard = self.content_write_lock.clone().lock_owned().await;
+        let info = self.content.info().await?;
+        let byte_offset = u64::try_from(info.byte_length)
+            .map_err(|_| Error::InvalidBlockMap("negative content byte length".into()))?;
+        Ok(HyperdriveWriteStream {
+            drive: self.clone(),
+            name: name.into(),
+            options,
+            _guard: guard,
+            block_offset: info.length,
+            byte_offset,
+            block_length: 0,
+            byte_length: 0,
+            pending: Vec::with_capacity(BLOB_BLOCK_SIZE),
+        })
     }
 
     /// Replicate both Hyperdrive cores over one Peeroxide/Hyperswarm connection.
@@ -322,8 +523,304 @@ impl Hyperdrive {
         self.db.clear_read_cache().await;
     }
 
+    /// Stable Hypercore identifier for the metadata core.
+    pub fn id(&self) -> &str {
+        self.metadata.id()
+    }
+
+    /// Hyperdrive 13 always supports per-entry metadata.
+    pub const fn supports_metadata(&self) -> bool {
+        true
+    }
+
+    /// Toggle replication activity on both metadata and content cores.
+    pub async fn set_active(&self, active: bool) -> Result<()> {
+        self.metadata.set_active(active).await?;
+        self.content.set_active(active).await?;
+        Ok(())
+    }
+
+    /// Close the main drive session. Borrowed clones and checkouts only release
+    /// their read caches and never tear down the shared underlying cores.
+    pub async fn close(&self) -> Result<()> {
+        self.db.clear_read_cache().await;
+        if !self.owns_cores {
+            return Ok(());
+        }
+        self.metadata.close().await?;
+        self.content.close().await?;
+        Ok(())
+    }
+
     pub async fn version(&self) -> Result<u64> {
         Ok(self.db.version().await?)
+    }
+
+    /// Whether the metadata view can currently be mutated.
+    pub async fn writable(&self) -> bool {
+        self.db.writable().await
+    }
+
+    /// Whether the metadata view can currently be read.
+    pub async fn readable(&self) -> bool {
+        self.db.readable().await
+    }
+
+    /// Ask peers for a newer authenticated Hyperdrive metadata head.
+    pub async fn update(&self) -> Result<bool> {
+        Ok(self.db.update().await?)
+    }
+
+    /// Hold peer discovery open for both Hyperdrive cores until this guard is dropped.
+    pub fn finding_peers(&self) -> HyperdriveFindingPeers {
+        HyperdriveFindingPeers {
+            metadata: self.metadata.finding_peers(),
+            content: self.content.finding_peers(),
+        }
+    }
+
+    /// Create a read-only metadata view at an earlier Hyperdrive version.
+    /// Blob blocks are shared because Hyperblobs is append-only between truncations.
+    pub async fn checkout(&self, version: u64) -> Result<Self> {
+        Ok(self.with_db(self.db.checkout(version).await?))
+    }
+
+    /// Freeze the current metadata version into a read-only view.
+    pub async fn snapshot(&self) -> Result<Self> {
+        Ok(self.with_db(self.db.snapshot().await?))
+    }
+
+    /// Stream sorted file entries using Hyperbee-compatible range bounds.
+    pub async fn entries_stream(
+        &self,
+        options: EntriesOptions,
+    ) -> Result<BoxStream<'static, Result<Entry>>> {
+        let config = entries_traverse_config(&options);
+        let stream = self.files().traverse(&config).await?;
+        Ok(stream
+            .filter_map(|item| async move {
+                match item {
+                    Err(error) => Some(Err(Error::from(error))),
+                    Ok(item) => {
+                        let value = item.value?;
+                        Some(
+                            String::from_utf8(item.key)
+                                .map_err(|error| Error::InvalidPath(error.to_string()))
+                                .and_then(|key| {
+                                    serde_json::from_slice(&value)
+                                        .map(|value| Entry { seq: item.seq, key, value })
+                                        .map_err(Error::from)
+                                }),
+                        )
+                    }
+                }
+            })
+            .boxed())
+    }
+
+    /// Collect sorted file entries. Prefer `entries_stream` for unbounded trees.
+    pub async fn entries(&self, options: EntriesOptions) -> Result<Vec<Entry>> {
+        let mut stream = self.entries_stream(options).await?;
+        let mut entries = Vec::new();
+        while let Some(entry) = stream.next().await {
+            entries.push(entry?);
+        }
+        Ok(entries)
+    }
+
+    /// Stream shallow file-tree changes against a previous Hyperdrive version.
+    pub async fn diff_stream(
+        &self,
+        version: u64,
+        folder: &str,
+    ) -> Result<BoxStream<'static, Result<DiffEntry>>> {
+        let folder = path::normalize(folder, true)?;
+        let config = files_root_range(&folder);
+        let stream = self.db.create_diff_stream(version, config).await?;
+        Ok(stream
+            .map(|change| {
+                let change = change?;
+                Ok(DiffEntry {
+                    left: change.left.map(decode_root_file_entry).transpose()?,
+                    right: change.right.map(decode_root_file_entry).transpose()?,
+                })
+            })
+            .boxed())
+    }
+
+    /// Collect shallow file-tree changes. Prefer `diff_stream` for large drives.
+    pub async fn diff(&self, version: u64, folder: &str) -> Result<Vec<DiffEntry>> {
+        let mut stream = self.diff_stream(version, folder).await?;
+        let mut out = Vec::new();
+        while let Some(change) = stream.next().await {
+            out.push(change?);
+        }
+        Ok(out)
+    }
+
+    /// Clear every locally stored content block without deleting metadata entries.
+    pub async fn clear_all(&self) -> Result<()> {
+        let length = self.content.length().await?;
+        if length != 0 {
+            self.content.clear(0, length).await?;
+        }
+        Ok(())
+    }
+
+    /// Truncate metadata and content to a previous drive version.
+    ///
+    /// When `blobs` is `None`, the content length is derived from the metadata
+    /// checkout exactly like JavaScript Hyperdrive.
+    pub async fn truncate(&self, version: u64, blobs: Option<u64>) -> Result<()> {
+        let metadata_length = self.metadata.length().await?;
+        if version > metadata_length {
+            return Err(Error::InvalidVersion(format!(
+                "drive version {version} is ahead of metadata length {metadata_length}"
+            )));
+        }
+        let blobs = match blobs {
+            Some(length) => length,
+            None => self.get_blobs_length_at(version).await?,
+        };
+        let content_length = self.content.length().await?;
+        if blobs > content_length {
+            return Err(Error::InvalidVersion(format!(
+                "blob length {blobs} is ahead of content length {content_length}"
+            )));
+        }
+        self.metadata.truncate(version, None).await?;
+        self.content.truncate(blobs, None).await?;
+        Ok(())
+    }
+
+    /// Purge both Hyperdrive cores from their backing storage.
+    pub async fn purge(&self) -> Result<()> {
+        if !self.owns_cores {
+            return Err(Error::MainSessionRequired);
+        }
+        self.metadata.purge().await?;
+        self.content.purge().await?;
+        Ok(())
+    }
+
+    /// Check whether a file or all files below a folder are available locally.
+    pub async fn has(&self, name: &str) -> Result<bool> {
+        if !name.is_empty() && !name.ends_with('/') {
+            let Some(entry) = self.entry(name, false).await? else {
+                return Ok(false);
+            };
+            let Some(blob) = entry.value.blob else {
+                return Ok(false);
+            };
+            return has_blob(&self.content, &blob).await;
+        }
+
+        let mut found = false;
+        for entry in self.list(name, ListOptions::default()).await? {
+            found = true;
+            let Some(blob) = entry.value.blob else { continue };
+            if !has_blob(&self.content, &blob).await? {
+                return Ok(false);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Watch metadata changes below a folder. Each event carries immutable
+    /// current/previous drive checkouts, matching JavaScript Hyperdrive's watcher shape.
+    pub fn watch(&self, folder: &str) -> Result<BoxStream<'static, Result<HyperdriveWatchEvent>>> {
+        let folder = path::normalize(folder, true)?;
+        let template = self.clone();
+        Ok(self
+            .db
+            .watch_range(files_root_range(&folder))
+            .map(move |event| {
+                event
+                    .map(|event| HyperdriveWatchEvent {
+                        current: template.with_db(event.current),
+                        previous: template.with_db(event.previous),
+                    })
+                    .map_err(Error::from)
+            })
+            .boxed())
+    }
+
+    /// Download a file or every blob below a folder. Metadata required to enumerate
+    /// the request is resolved before the cancellable handle is returned.
+    pub async fn download(&self, name: &str, options: ListOptions) -> Result<HyperdriveDownload> {
+        let mut plans = Vec::new();
+        if !name.is_empty() && !name.ends_with('/') {
+            if let Some(entry) = self.entry(name, false).await? {
+                if let Some(blob) = entry.value.blob {
+                    plans.push(DownloadPlan::Blob(blob));
+                }
+                return Ok(self.make_download(plans));
+            }
+        }
+        for entry in self.list(name, options).await? {
+            if let Some(blob) = entry.value.blob {
+                plans.push(DownloadPlan::Blob(blob));
+            }
+        }
+        Ok(self.make_download(plans))
+    }
+
+    /// Download blobs added or changed since `version` below `folder`.
+    pub async fn download_diff(&self, version: u64, folder: &str) -> Result<HyperdriveDownload> {
+        let mut plans = Vec::new();
+        for change in self.diff(version, folder).await? {
+            let Some(entry) = change.left else { continue };
+            let Some(blob) = entry.value.blob else { continue };
+            plans.push(DownloadPlan::Blob(blob));
+        }
+        Ok(self.make_download(plans))
+    }
+
+    /// Download explicit metadata/content Hypercore ranges.
+    pub fn download_range(
+        &self,
+        db_ranges: impl IntoIterator<Item = DownloadOptions>,
+        blob_ranges: impl IntoIterator<Item = DownloadOptions>,
+    ) -> HyperdriveDownload {
+        let plans = db_ranges
+            .into_iter()
+            .map(DownloadPlan::Metadata)
+            .chain(blob_ranges.into_iter().map(DownloadPlan::Content))
+            .collect();
+        self.make_download(plans)
+    }
+
+    fn make_download(&self, plans: Vec<DownloadPlan>) -> HyperdriveDownload {
+        HyperdriveDownload {
+            metadata: self.metadata.clone(),
+            content: self.content.clone(),
+            plans,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            current: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            run_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Start an atomic metadata batch. Blob blocks are appended eagerly, matching JS Hyperdrive.
+    pub async fn batch(&self) -> Result<HyperdriveBatch> {
+        Ok(HyperdriveBatch {
+            parent: self.clone(),
+            db: self.db.batch().await?,
+            closed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn with_db(&self, db: Hyperbee) -> Self {
+        Self {
+            db,
+            metadata: self.metadata.clone(),
+            content: self.content.clone(),
+            key: self.key,
+            content_key: self.content_key,
+            base_path: self.base_path.clone(),
+            content_write_lock: self.content_write_lock.clone(),
+            owns_cores: false,
+        }
     }
 
     pub async fn put(&self, name: &str, bytes: &[u8], options: PutOptions) -> Result<Entry> {
@@ -535,14 +1032,7 @@ impl Hyperdrive {
         let Some(blob) = entry.value.blob else {
             return Ok(false);
         };
-        validate_blob_id(&blob)?;
-        if blob.is_block_map() && validate_block_map_available(&self.content, &blob).await? {
-            clear_block_map_entries(&self.content, &blob).await?;
-        }
-        let end = blob.block_offset.checked_add(blob.block_length).ok_or_else(|| {
-            Error::InvalidBlockMap("blob block range overflows u64".into())
-        })?;
-        self.content.clear(blob.block_offset, end).await?;
+        clear_blob(&self.content, &blob).await?;
         Ok(true)
     }
 
@@ -557,34 +1047,25 @@ impl Hyperdrive {
 
     /// Return the content-core length required by the current metadata tree.
     pub async fn get_blobs_length(&self) -> Result<u64> {
-        let mut length = 0;
-        if self.db.version().await? <= 1 {
-            return Ok(0);
+        get_blobs_length_for(&self.db).await
+    }
+
+    /// Return the content-core length referenced by a historical metadata version.
+    pub async fn get_blobs_length_at(&self, version: u64) -> Result<u64> {
+        // JS `getBlobsLength(checkout)` treats a falsy zero as the current version.
+        if version == 0 {
+            return get_blobs_length_for(&self.db).await;
         }
-        // JS scans the root Hyperbee, not only the `files` sub-database. Values
-        // without a `blob` property are ignored.
-        let mut stream = self.db.traverse(TraverseConfig::default()).await?;
-        while let Some(item) = stream.next().await {
-            let item = item?;
-            let Some(value) = item.value else { continue };
-            #[derive(Deserialize)]
-            struct BlobValue {
-                #[serde(default)]
-                blob: Option<BlobId>,
-            }
-            let BlobValue { blob: Some(blob) } = serde_json::from_slice(&value)? else {
-                continue;
-            };
-            validate_blob_id(&blob)?;
-            let end = blob.block_offset.checked_add(blob.block_length).ok_or_else(|| {
-                Error::InvalidBlockMap("blob block range overflows u64".into())
-            })?;
-            length = length.max(end);
-        }
-        Ok(length)
+        let checkout = self.db.checkout(version).await?;
+        get_blobs_length_for(&checkout).await
     }
 
     async fn put_blob(&self, bytes: &[u8]) -> Result<BlobId> {
+        let _guard = self.content_write_lock.lock().await;
+        self.put_blob_locked(bytes).await
+    }
+
+    async fn put_blob_locked(&self, bytes: &[u8]) -> Result<BlobId> {
         let info = self.content.info().await?;
         let id = BlobId {
             block_offset: info.length,
@@ -1195,6 +1676,581 @@ impl Hyperdrive {
     fn files(&self) -> hyperbee::prefixed::Prefixed {
         self.db.sub(FILES_PREFIX, PrefixedConfig::default())
     }
+}
+
+impl HyperdriveWriteStream {
+    /// Append bytes to this file. The write is serialized against other blob
+    /// writers so one BlobId always references a contiguous block range.
+    pub async fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
+        self.byte_length = self
+            .byte_length
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| Error::ResourceLimit("streamed file length overflows u64".into()))?;
+
+        if !self.pending.is_empty() {
+            let needed = BLOB_BLOCK_SIZE - self.pending.len();
+            let take = needed.min(bytes.len());
+            self.pending.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.pending.len() == BLOB_BLOCK_SIZE {
+                self.drive.content.append(&self.pending).await?;
+                self.block_length += 1;
+                self.pending.clear();
+            }
+        }
+
+        let full_len = (bytes.len() / BLOB_BLOCK_SIZE) * BLOB_BLOCK_SIZE;
+        if full_len != 0 {
+            let blocks: Vec<&[u8]> = bytes[..full_len].chunks(BLOB_BLOCK_SIZE).collect();
+            self.drive.content.append_batch(&blocks).await?;
+            self.block_length = self
+                .block_length
+                .checked_add(blocks.len() as u64)
+                .ok_or_else(|| Error::ResourceLimit("stream block count overflows u64".into()))?;
+            bytes = &bytes[full_len..];
+        }
+        self.pending.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Finalize the last partial content block and publish the file metadata.
+    pub async fn finish(mut self) -> Result<Entry> {
+        if !self.pending.is_empty() {
+            self.drive.content.append(&self.pending).await?;
+            self.block_length = self
+                .block_length
+                .checked_add(1)
+                .ok_or_else(|| Error::ResourceLimit("stream block count overflows u64".into()))?;
+            self.pending.clear();
+        }
+        let blob = BlobId {
+            block_offset: self.block_offset,
+            block_length: self.block_length,
+            byte_offset: self.byte_offset,
+            byte_length: self.byte_length,
+            block_map: None,
+        };
+        self.drive
+            .put_entry(
+                &self.name,
+                FileValue::file(blob, self.options.executable, self.options.metadata.take()),
+            )
+            .await
+    }
+
+    /// Abort before publishing metadata. Already appended content blocks remain
+    /// unreachable, matching interrupted JavaScript Hyperblobs writes.
+    pub fn abort(self) {}
+}
+
+impl HyperdriveDownload {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Wait for all requested data to become locally available.
+    /// Returns `false` when the download was cancelled.
+    pub async fn done(&self) -> Result<bool> {
+        let _run = self.run_lock.lock().await;
+        for plan in &self.plans {
+            if self.is_cancelled() {
+                return Ok(false);
+            }
+            let complete = match plan {
+                DownloadPlan::Metadata(options) => {
+                    self.run_core_download(self.metadata.download(options.clone()))
+                        .await?
+                }
+                DownloadPlan::Content(options) => {
+                    self.run_core_download(self.content.download(options.clone()))
+                        .await?
+                }
+                DownloadPlan::Blob(blob) => self.download_blob(blob).await?,
+            };
+            if !complete {
+                return Ok(false);
+            }
+        }
+        Ok(!self.is_cancelled())
+    }
+
+    /// Cancel this download and wake the currently active Hypercore range.
+    pub fn destroy(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(download) = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            download.destroy();
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.destroy();
+    }
+
+    async fn run_core_download(&self, download: CoreDownload) -> Result<bool> {
+        if self.is_cancelled() {
+            return Ok(false);
+        }
+        {
+            let mut current = self
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *current = Some(download.clone());
+        }
+        if self.is_cancelled() {
+            download.destroy();
+        }
+        let result = download.done().await;
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        Ok(result? && !self.is_cancelled())
+    }
+
+    async fn download_blob(&self, blob: &BlobId) -> Result<bool> {
+        validate_blob_id(blob)?;
+        if blob.block_length == 0 {
+            return Ok(true);
+        }
+        if !blob.is_block_map() {
+            return self
+                .run_core_download(self.content.download(DownloadOptions {
+                    start: blob.block_offset,
+                    length: Some(blob.block_length),
+                    ..DownloadOptions::default()
+                }))
+                .await;
+        }
+
+        if blob.block_length > 64 {
+            return Err(Error::InvalidBlockMap("block map is too large".into()));
+        }
+        if !self
+            .run_core_download(self.content.download(DownloadOptions {
+                start: blob.block_offset,
+                length: Some(blob.block_length),
+                ..DownloadOptions::default()
+            }))
+            .await?
+        {
+            return Ok(false);
+        }
+
+        let map_end = blob.block_offset.checked_add(blob.block_length).ok_or_else(|| {
+            Error::InvalidBlockMap("block-map range overflows u64".into())
+        })?;
+        let mut mapped = Vec::new();
+        let mut total = 0u64;
+        for index in blob.block_offset..map_end {
+            let buffer = self
+                .content
+                .get_with_options(index, nowait())
+                .await?
+                .ok_or(Error::BlockNotAvailable)?;
+            let mut cursor = 0usize;
+            let count = decode_block_map_header(&buffer, &mut cursor)?;
+            total = total.checked_add(count).ok_or_else(|| {
+                Error::InvalidBlockMap("combined block map count overflows u64".into())
+            })?;
+            if total > 0x10_0000 {
+                return Err(Error::InvalidBlockMap(
+                    "combined block map is too large".into(),
+                ));
+            }
+            for _ in 0..count {
+                let mapped_index = decode_compact_uint(&buffer, &mut cursor)?;
+                let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
+                if byte_length > BLOB_BLOCK_SIZE as u64 {
+                    return Err(Error::InvalidBlockMap(
+                        "mapped block byteLength exceeds Hyperblobs block size".into(),
+                    ));
+                }
+                mapped.push(mapped_index);
+            }
+        }
+        if mapped.is_empty() {
+            return Ok(true);
+        }
+        self.run_core_download(self.content.download(DownloadOptions {
+            blocks: Some(mapped),
+            ..DownloadOptions::default()
+        }))
+        .await
+    }
+}
+
+impl HyperdriveBatch {
+    fn ensure_open(&self) -> Result<()> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            Err(Error::BatchClosed)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn put(&self, name: &str, bytes: &[u8], options: PutOptions) -> Result<Entry> {
+        self.ensure_open()?;
+        // Hyperdrive writes Hyperblobs first. Failed path validation therefore
+        // intentionally leaves unreachable content blocks, like the JS implementation.
+        let blob = self.parent.put_blob(bytes).await?;
+        let name = path::normalize(name, false)?;
+        let value = FileValue::file(blob, options.executable, options.metadata);
+        let encoded = serde_json::to_vec(&value)?;
+        let key = root_file_key(&name);
+        let (_, seq) = self.db.put(&key, Some(&encoded)).await?;
+        Ok(Entry { seq, key: name, value })
+    }
+
+    pub async fn put_entry(&self, name: &str, value: FileValue) -> Result<Entry> {
+        self.ensure_open()?;
+        let name = path::normalize(name, false)?;
+        let encoded = serde_json::to_vec(&value)?;
+        let key = root_file_key(&name);
+        let (_, seq) = self.db.put(&key, Some(&encoded)).await?;
+        Ok(Entry { seq, key: name, value })
+    }
+
+    pub async fn get(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        self.ensure_open()?;
+        let Some(entry) = self.entry(name, false).await? else {
+            return Ok(None);
+        };
+        let Some(blob) = entry.value.blob else {
+            return Ok(None);
+        };
+        self.parent.get_blob_limited(&blob, usize::MAX).await.map(Some)
+    }
+
+    pub async fn entry(&self, name: &str, follow: bool) -> Result<Option<Entry>> {
+        self.ensure_open()?;
+        if !follow {
+            let normalized = path::normalize(name, false)?;
+            return self.entry_normalized(&normalized).await;
+        }
+
+        let mut name = name.to_string();
+        for _ in 0..16 {
+            let normalized = path::normalize(&name, false)?;
+            let Some(entry) = self.entry_normalized(&normalized).await? else {
+                return Ok(None);
+            };
+            let Some(linkname) = entry.value.linkname.as_deref() else {
+                return Ok(Some(entry));
+            };
+            name = path::resolve(&entry.key, linkname)?;
+        }
+        Err(Error::SymlinkLoop)
+    }
+
+    pub async fn exists(&self, name: &str) -> Result<bool> {
+        Ok(self.entry(name, false).await?.is_some())
+    }
+
+    pub async fn delete(&self, name: &str) -> Result<bool> {
+        self.ensure_open()?;
+        let name = path::normalize(name, false)?;
+        Ok(self.db.del(&root_file_key(&name)).await?.is_some())
+    }
+
+    pub async fn symlink(
+        &self,
+        name: &str,
+        target: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<Entry> {
+        self.put_entry(name, FileValue::symlink(target.to_string(), metadata))
+            .await
+    }
+
+    pub async fn entries(&self, options: EntriesOptions) -> Result<Vec<Entry>> {
+        self.ensure_open()?;
+        let mut stream = self
+            .db
+            .create_read_stream(root_entries_traverse_config(&options))
+            .await?;
+        let mut entries = Vec::new();
+        while let Some(item) = stream.next().await {
+            let item = item?;
+            if let Some(entry) = decode_root_file_entry_optional(item)? {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+
+    pub async fn list(&self, folder: &str, options: ListOptions) -> Result<Vec<Entry>> {
+        self.ensure_open()?;
+        let folder = path::normalize(folder, true)?;
+        let prefix = format!("{folder}/");
+        let all = self.entries(EntriesOptions::default()).await?;
+        if options.recursive {
+            return Ok(all
+                .into_iter()
+                .filter(|entry| entry.key.starts_with(&prefix))
+                .collect());
+        }
+
+        let mut out = Vec::new();
+        let mut previous_child: Option<String> = None;
+        for entry in all.into_iter().filter(|entry| entry.key.starts_with(&prefix)) {
+            let rest = &entry.key[prefix.len()..];
+            let child = rest.split('/').next().unwrap_or(rest);
+            if previous_child.as_deref() == Some(child) {
+                continue;
+            }
+            previous_child = Some(child.to_string());
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
+    pub async fn clear(&self, name: &str) -> Result<bool> {
+        self.ensure_open()?;
+        let Some(entry) = self.entry(name, false).await? else {
+            return Ok(false);
+        };
+        let Some(blob) = entry.value.blob else {
+            return Ok(false);
+        };
+        clear_blob(&self.parent.content, &blob).await?;
+        Ok(true)
+    }
+
+    /// Commit the atomic metadata batch and close it, matching `drive.batch().flush()`.
+    pub async fn flush(&self) -> Result<()> {
+        self.ensure_open()?;
+        self.db.flush().await?;
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Abort pending metadata changes. Already appended blob blocks remain as unreachable data.
+    pub async fn close(&self) -> Result<()> {
+        if self
+            .closed
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Ok(());
+        }
+        self.db.close().await?;
+        Ok(())
+    }
+
+    async fn entry_normalized(&self, name: &str) -> Result<Option<Entry>> {
+        let Some(item) = self.db.get(&root_file_key(name)).await? else {
+            return Ok(None);
+        };
+        let Some(value) = item.value else {
+            return Ok(None);
+        };
+        Ok(Some(Entry {
+            seq: item.seq,
+            key: name.to_string(),
+            value: serde_json::from_slice(&value)?,
+        }))
+    }
+}
+
+async fn get_blobs_length_for(db: &Hyperbee) -> Result<u64> {
+    let mut length = 0;
+    if db.version().await? <= 1 {
+        return Ok(0);
+    }
+    // JS scans the root Hyperbee, not only the `files` sub-database. Values
+    // without a `blob` property are ignored.
+    let mut stream = db.traverse(TraverseConfig::default()).await?;
+    while let Some(item) = stream.next().await {
+        let item = item?;
+        let Some(value) = item.value else { continue };
+        #[derive(Deserialize)]
+        struct BlobValue {
+            #[serde(default)]
+            blob: Option<BlobId>,
+        }
+        let BlobValue { blob: Some(blob) } = serde_json::from_slice(&value)? else {
+            continue;
+        };
+        validate_blob_id(&blob)?;
+        let end = blob.block_offset.checked_add(blob.block_length).ok_or_else(|| {
+            Error::InvalidBlockMap("blob block range overflows u64".into())
+        })?;
+        length = length.max(end);
+    }
+    Ok(length)
+}
+
+fn entries_traverse_config(options: &EntriesOptions) -> TraverseConfig {
+    let (min_value, min_inclusive) = if let Some(gt) = options.gt.as_ref() {
+        (LimitValue::Finite(gt.as_bytes().to_vec()), false)
+    } else if let Some(gte) = options.gte.as_ref() {
+        (LimitValue::Finite(gte.as_bytes().to_vec()), true)
+    } else {
+        (LimitValue::Infinite(InfiniteKeys::Negative), true)
+    };
+    let (max_value, max_inclusive) = if let Some(lt) = options.lt.as_ref() {
+        (LimitValue::Finite(lt.as_bytes().to_vec()), false)
+    } else if let Some(lte) = options.lte.as_ref() {
+        (LimitValue::Finite(lte.as_bytes().to_vec()), true)
+    } else {
+        (LimitValue::Infinite(InfiniteKeys::Positive), true)
+    };
+    TraverseConfig {
+        min_value,
+        min_inclusive,
+        max_value,
+        max_inclusive,
+        reversed: options.reverse,
+        limit: options.limit,
+    }
+}
+
+fn root_file_key(path: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(FILES_PREFIX.len() + 1 + path.len());
+    key.extend_from_slice(FILES_PREFIX);
+    key.push(0);
+    key.extend_from_slice(path.as_bytes());
+    key
+}
+
+fn root_file_namespace() -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(FILES_PREFIX.len() + 1);
+    prefix.extend_from_slice(FILES_PREFIX);
+    prefix.push(0);
+    prefix
+}
+
+fn root_entries_traverse_config(options: &EntriesOptions) -> TraverseConfig {
+    let namespace = root_file_namespace();
+    let (min_value, min_inclusive) = if let Some(gt) = options.gt.as_ref() {
+        (LimitValue::Finite(root_file_key(gt)), false)
+    } else if let Some(gte) = options.gte.as_ref() {
+        (LimitValue::Finite(root_file_key(gte)), true)
+    } else {
+        (LimitValue::Finite(namespace.clone()), false)
+    };
+    let (max_value, max_inclusive) = if let Some(lt) = options.lt.as_ref() {
+        (LimitValue::Finite(root_file_key(lt)), false)
+    } else if let Some(lte) = options.lte.as_ref() {
+        (LimitValue::Finite(root_file_key(lte)), true)
+    } else {
+        (
+            lexicographic_prefix_end(&namespace)
+                .map(LimitValue::Finite)
+                .unwrap_or(LimitValue::Infinite(InfiniteKeys::Positive)),
+            false,
+        )
+    };
+    TraverseConfig {
+        min_value,
+        min_inclusive,
+        max_value,
+        max_inclusive,
+        reversed: options.reverse,
+        limit: options.limit,
+    }
+}
+
+fn files_root_range(folder: &str) -> TraverseConfig {
+    let prefix = root_file_key(&format!("{folder}/"));
+    let max_value = lexicographic_prefix_end(&prefix)
+        .map(LimitValue::Finite)
+        .unwrap_or(LimitValue::Infinite(InfiniteKeys::Positive));
+    TraverseConfig {
+        min_value: LimitValue::Finite(prefix),
+        min_inclusive: true,
+        max_value,
+        max_inclusive: false,
+        reversed: false,
+        limit: None,
+    }
+}
+
+fn decode_root_file_entry_optional(item: hyperbee::KeyValueData) -> Result<Option<Entry>> {
+    let Some(value) = item.value else { return Ok(None) };
+    let namespace = root_file_namespace();
+    let key = item.key.strip_prefix(namespace.as_slice()).ok_or_else(|| {
+        Error::InvalidPath("Hyperbee entry is outside the Hyperdrive files namespace".into())
+    })?;
+    let key = String::from_utf8(key.to_vec())
+        .map_err(|error| Error::InvalidPath(error.to_string()))?;
+    Ok(Some(Entry {
+        seq: item.seq,
+        key,
+        value: serde_json::from_slice(&value)?,
+    }))
+}
+
+fn decode_root_file_entry(item: hyperbee::KeyValueData) -> Result<Entry> {
+    decode_root_file_entry_optional(item)?.ok_or_else(|| {
+        Error::InvalidPath("Hyperdrive diff contained a deleted raw tree entry".into())
+    })
+}
+
+async fn has_blob(content: &SharedCore, id: &BlobId) -> Result<bool> {
+    validate_blob_id(id)?;
+    if !id.is_block_map() {
+        let end = id.block_offset.checked_add(id.block_length).ok_or_else(|| {
+            Error::InvalidBlockMap("blob block range overflows u64".into())
+        })?;
+        return Ok(content.has_range(id.block_offset, end).await?);
+    }
+
+    if id.block_length > 64 {
+        return Err(Error::InvalidBlockMap("block map is too large".into()));
+    }
+    let map_end = id.block_offset.checked_add(id.block_length).ok_or_else(|| {
+        Error::InvalidBlockMap("block-map range overflows u64".into())
+    })?;
+    let mut total = 0u64;
+    for index in id.block_offset..map_end {
+        let Some(buffer) = content.get_with_options(index, nowait()).await? else {
+            return Ok(false);
+        };
+        let mut cursor = 0usize;
+        let count = decode_block_map_header(&buffer, &mut cursor)?;
+        total = total.checked_add(count).ok_or_else(|| {
+            Error::InvalidBlockMap("combined block map count overflows u64".into())
+        })?;
+        if total > 0x10_0000 {
+            return Err(Error::InvalidBlockMap(
+                "combined block map is too large".into(),
+            ));
+        }
+        for _ in 0..count {
+            let mapped_index = decode_compact_uint(&buffer, &mut cursor)?;
+            let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
+            if byte_length > BLOB_BLOCK_SIZE as u64 {
+                return Err(Error::InvalidBlockMap(
+                    "mapped block byteLength exceeds Hyperblobs block size".into(),
+                ));
+            }
+            if !content.has(mapped_index).await? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+async fn clear_blob(content: &SharedCore, blob: &BlobId) -> Result<()> {
+    validate_blob_id(blob)?;
+    if blob.is_block_map() && validate_block_map_available(content, blob).await? {
+        clear_block_map_entries(content, blob).await?;
+    }
+    let end = blob.block_offset.checked_add(blob.block_length).ok_or_else(|| {
+        Error::InvalidBlockMap("blob block range overflows u64".into())
+    })?;
+    content.clear(blob.block_offset, end).await?;
+    Ok(())
 }
 
 fn lexicographic_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
@@ -2069,6 +3125,214 @@ mod tests {
             Err(Error::Replication(message))
                 if message == "content core does not match the metadata manifest"
         ));
+    }
+
+    #[tokio::test]
+    async fn read_and_write_streams_cross_hyperblobs_block_boundaries() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        let mut writer = drive
+            .create_write_stream(
+                "/stream",
+                PutOptions {
+                    executable: true,
+                    metadata: Some(json!({"streamed": true})),
+                },
+            )
+            .await
+            .unwrap();
+        writer.write(&vec![b'a'; BLOB_BLOCK_SIZE - 1]).await.unwrap();
+        writer.write(b"bcdef").await.unwrap();
+        let entry = writer.finish().await.unwrap();
+        assert_eq!(entry.value.blob.as_ref().unwrap().block_length, 2);
+        assert!(entry.value.executable);
+
+        let stream = drive
+            .create_read_stream(
+                "/stream",
+                ReadStreamOptions {
+                    start: BLOB_BLOCK_SIZE as u64 - 2,
+                    length: Some(5),
+                    chunk_size: 2,
+                    ..ReadStreamOptions::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let chunks = stream.collect::<Vec<_>>().await;
+        let mut bytes = Vec::new();
+        for chunk in chunks {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(bytes, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn download_handles_local_data_and_cancellation() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.put("/a", b"a", PutOptions::default()).await.unwrap();
+        drive.put("/dir/b", b"b", PutOptions::default()).await.unwrap();
+
+        assert!(drive
+            .download("/dir/", ListOptions::default())
+            .await
+            .unwrap()
+            .done()
+            .await
+            .unwrap());
+
+        drive.clear("/a").await.unwrap();
+        let download = drive
+            .download("/a", ListOptions::default())
+            .await
+            .unwrap();
+        download.destroy();
+        assert!(!download.done().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn watch_filters_changes_by_folder_and_yields_checkouts() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        let mut watcher = drive.watch("/watched").unwrap();
+        let waiting = tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(1), watcher.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        drive.put("/other", b"x", PutOptions::default()).await.unwrap();
+        drive
+            .put("/watched/file", b"y", PutOptions::default())
+            .await
+            .unwrap();
+        let event = waiting.await.unwrap();
+        assert!(event.current.get("/watched/file").await.unwrap().is_some());
+        assert!(event.previous.get("/watched/file").await.unwrap().is_none());
+        assert!(!event.current.writable().await);
+    }
+
+    #[tokio::test]
+    async fn checkout_and_snapshot_keep_historical_metadata() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.put("/x", b"old", PutOptions::default()).await.unwrap();
+        let version = drive.version().await.unwrap();
+        let checkout = drive.checkout(version).await.unwrap();
+        let snapshot = drive.snapshot().await.unwrap();
+
+        drive.put("/x", b"new", PutOptions::default()).await.unwrap();
+        drive.put("/y", b"later", PutOptions::default()).await.unwrap();
+
+        assert!(!checkout.writable().await);
+        assert!(!snapshot.writable().await);
+        assert_eq!(checkout.get("/x").await.unwrap(), Some(b"old".to_vec()));
+        assert_eq!(snapshot.get("/x").await.unwrap(), Some(b"old".to_vec()));
+        assert_eq!(checkout.get("/y").await.unwrap(), None);
+        assert_eq!(drive.get("/x").await.unwrap(), Some(b"new".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn entries_and_diff_match_file_namespace_semantics() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.put("/a", b"a", PutOptions::default()).await.unwrap();
+        drive.put("/b", b"old-b", PutOptions::default()).await.unwrap();
+        let previous = drive.version().await.unwrap();
+
+        drive.delete("/a").await.unwrap();
+        drive.put("/b", b"new-b", PutOptions::default()).await.unwrap();
+        drive.put("/c", b"c", PutOptions::default()).await.unwrap();
+
+        let entries = drive
+            .entries(EntriesOptions {
+                gte: Some("/b".into()),
+                lt: Some("/d".into()),
+                ..EntriesOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            entries.iter().map(|entry| entry.key.as_str()).collect::<Vec<_>>(),
+            ["/b", "/c"]
+        );
+
+        let diff = drive.diff(previous, "/").await.unwrap();
+        assert_eq!(diff.len(), 3);
+        assert_eq!(diff[0].left.as_ref().map(|entry| entry.key.as_str()), None);
+        assert_eq!(diff[0].right.as_ref().map(|entry| entry.key.as_str()), Some("/a"));
+        assert_eq!(diff[1].left.as_ref().map(|entry| entry.key.as_str()), Some("/b"));
+        assert_eq!(diff[1].right.as_ref().map(|entry| entry.key.as_str()), Some("/b"));
+        assert_eq!(diff[2].left.as_ref().map(|entry| entry.key.as_str()), Some("/c"));
+        assert_eq!(diff[2].right.as_ref().map(|entry| entry.key.as_str()), None);
+    }
+
+    #[tokio::test]
+    async fn has_and_clear_all_check_local_blob_availability() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.put("/a", b"a", PutOptions::default()).await.unwrap();
+        drive.put("/dir/b", b"b", PutOptions::default()).await.unwrap();
+        assert!(drive.has("/a").await.unwrap());
+        assert!(drive.has("/dir/").await.unwrap());
+
+        drive.clear("/a").await.unwrap();
+        assert!(!drive.has("/a").await.unwrap());
+        assert!(drive.exists("/a").await.unwrap());
+        assert!(drive.has("/dir/").await.unwrap());
+
+        drive.clear_all().await.unwrap();
+        assert!(!drive.has("/dir/").await.unwrap());
+        assert!(drive.exists("/dir/b").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn truncate_rewinds_metadata_and_blob_heads_together() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.put("/a", b"a", PutOptions::default()).await.unwrap();
+        let version = drive.version().await.unwrap();
+        let blobs = drive.get_blobs_length().await.unwrap();
+        drive.put("/b", b"b", PutOptions::default()).await.unwrap();
+        assert!(drive.version().await.unwrap() > version);
+        assert!(drive.get_blobs_length().await.unwrap() > blobs);
+
+        drive.truncate(version, None).await.unwrap();
+        assert_eq!(drive.version().await.unwrap(), version);
+        assert_eq!(drive.content_core().length().await.unwrap(), blobs);
+        assert_eq!(drive.get("/a").await.unwrap(), Some(b"a".to_vec()));
+        assert_eq!(drive.get("/b").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn batch_reads_pending_state_and_flushes_atomically() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        let batch = drive.batch().await.unwrap();
+        batch.put("/a", b"a", PutOptions::default()).await.unwrap();
+        batch.symlink("/link", "/a", None).await.unwrap();
+
+        assert_eq!(drive.get("/a").await.unwrap(), None);
+        assert_eq!(batch.get("/a").await.unwrap(), Some(b"a".to_vec()));
+        assert_eq!(
+            batch.entry("/link", true).await.unwrap().unwrap().key,
+            "/a"
+        );
+
+        batch.flush().await.unwrap();
+        assert_eq!(drive.get("/a").await.unwrap(), Some(b"a".to_vec()));
+        assert_eq!(drive.entry("/link", true).await.unwrap().unwrap().key, "/a");
+        assert!(matches!(batch.get("/a").await, Err(Error::BatchClosed)));
+    }
+
+    #[tokio::test]
+    async fn aborted_batch_keeps_eager_blob_but_not_metadata() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        let before = drive.content_core().length().await.unwrap();
+        let batch = drive.batch().await.unwrap();
+        batch
+            .put("/orphan", b"orphan", PutOptions::default())
+            .await
+            .unwrap();
+        assert!(drive.content_core().length().await.unwrap() > before);
+        batch.close().await.unwrap();
+        assert_eq!(drive.get("/orphan").await.unwrap(), None);
     }
 
     #[test]

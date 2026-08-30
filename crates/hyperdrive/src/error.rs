@@ -12,6 +12,12 @@ pub enum Error {
     BlockNotAvailable,
     #[error("invalid Hyperblobs block map: {0}")]
     InvalidBlockMap(String),
+    #[error("invalid Hyperdrive version: {0}")]
+    InvalidVersion(String),
+    #[error("Hyperdrive batch is closed")]
+    BatchClosed,
+    #[error("operation requires the main Hyperdrive session")]
+    MainSessionRequired,
     #[error("drive storage already contains incompatible data: {0}")]
     Incompatible(PathBuf),
     #[error("replication error: {0}")]

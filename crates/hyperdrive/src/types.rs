@@ -71,3 +71,46 @@ impl Default for ListOptions {
         Self { recursive: true }
     }
 }
+
+
+/// Sorted Hyperdrive entry range, matching Hyperbee's `gt`/`gte`/`lt`/`lte`
+/// bounds after the `files\0` sub-encoding has been removed.
+#[derive(Clone, Debug, Default)]
+pub struct EntriesOptions {
+    pub gt: Option<String>,
+    pub gte: Option<String>,
+    pub lt: Option<String>,
+    pub lte: Option<String>,
+    pub reverse: bool,
+    pub limit: Option<usize>,
+}
+
+/// One shallow metadata difference between the current drive and a checkout.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffEntry {
+    pub left: Option<Entry>,
+    pub right: Option<Entry>,
+}
+
+
+/// Inclusive byte-range options for a streaming file read.
+#[derive(Clone, Debug)]
+pub struct ReadStreamOptions {
+    pub start: u64,
+    pub end: Option<u64>,
+    /// When set, overrides `end`, matching JavaScript Hyperdrive.
+    pub length: Option<u64>,
+    /// Maximum chunk yielded by the Rust stream facade.
+    pub chunk_size: usize,
+}
+
+impl Default for ReadStreamOptions {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            end: None,
+            length: None,
+            chunk_size: 64 * 1024,
+        }
+    }
+}

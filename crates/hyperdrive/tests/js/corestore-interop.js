@@ -31,6 +31,85 @@ async function main () {
       metadata: entry.value.metadata,
       contentKey: drive.contentKey.toString('hex')
     }) + '\n')
+  } else if (mode === 'features') {
+    await drive.put('/a', Buffer.from('a'))
+    await drive.put('/b', Buffer.from('old-b'))
+    const previous = drive.version
+    const blobsAtPrevious = await drive.getBlobsLength(previous)
+    const checkout = drive.checkout(previous)
+
+    await drive.del('/a')
+    await drive.put('/b', Buffer.from('new-b'))
+    await drive.put('/c', Buffer.from('c'))
+
+    const entries = []
+    for await (const entry of drive.entries({ gte: '/b', lt: '/d' })) entries.push(entry.key)
+    const diff = []
+    for await (const change of drive.diff(previous, '/')) {
+      diff.push([
+        change.left ? change.left.key : null,
+        change.right ? change.right.key : null
+      ])
+    }
+
+    const batch = drive.batch()
+    await batch.put('/batch', Buffer.from('batch'))
+    await batch.symlink('/batch-link', '/batch')
+    const batchBefore = await drive.get('/batch')
+    const batchPending = await batch.get('/batch')
+    await batch.flush()
+
+    const ws = drive.createWriteStream('/stream', {
+      executable: true,
+      metadata: { streamed: true }
+    })
+    const streamClosed = new Promise((resolve, reject) => {
+      ws.once('close', resolve)
+      ws.once('error', reject)
+    })
+    ws.write(Buffer.alloc(65535, 'a'))
+    ws.write(Buffer.from('bcdef'))
+    ws.end()
+    await streamClosed
+
+    const streamed = []
+    for await (const chunk of drive.createReadStream('/stream', {
+      start: 65534,
+      length: 5
+    })) streamed.push(chunk)
+
+    const batchAfter = await drive.get('/batch')
+    const hasBeforeClear = await drive.has('/batch')
+    await drive.clear('/batch')
+    const hasAfterClear = await drive.has('/batch')
+    const historicalB = await checkout.get('/b')
+    const historicalC = await checkout.get('/c')
+    await checkout.close()
+
+    await drive.truncate(previous)
+    const afterTruncate = {
+      version: drive.version,
+      blobs: (await drive.getBlobs()).core.length,
+      a: (await drive.get('/a')).toString(),
+      b: (await drive.get('/b')).toString(),
+      c: await drive.get('/c')
+    }
+
+    process.stdout.write(JSON.stringify({
+      previous,
+      blobsAtPrevious,
+      entries,
+      diff,
+      historicalB: historicalB.toString(),
+      historicalC,
+      batchBefore: batchBefore && batchBefore.toString(),
+      batchPending: batchPending.toString(),
+      batchAfter: batchAfter && batchAfter.toString(),
+      stream: Buffer.concat(streamed).toString(),
+      hasBeforeClear,
+      hasAfterClear,
+      afterTruncate
+    }) + '\n')
   } else {
     throw new Error(`unknown mode: ${mode}`)
   }

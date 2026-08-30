@@ -75,26 +75,22 @@
         "hyperdrive"
       ],
       "wire_storage": "exact",
-      "feature_state": "gap",
-      "known_gaps": [
-        "checkout",
-        "batch",
-        "watch",
-        "diff",
-        "download",
-        "downloadDiff",
-        "downloadRange",
-        "mirror-equivalent",
-        "read/write stream APIs",
-        "clearAll",
-        "truncate",
-        "purge",
-        "entries",
-        "has",
-        "findingPeers",
-        "update",
-        "getBlobs"
-      ]
+      "feature_state": "implemented-unverified",
+      "features": {
+        "checkout-snapshot": "implemented-unverified",
+        "batch": "implemented-unverified",
+        "watch": "implemented-unverified",
+        "entries-diff-streams": "implemented-unverified",
+        "download-downloadDiff-downloadRange": "implemented-unverified",
+        "read-write-streams": "implemented-unverified",
+        "clearAll-truncate-purge": "implemented-unverified",
+        "has-findingPeers-update-getBlobs": "implemented-unverified",
+        "mirror-equivalent": "gap",
+        "monitor-observability": "gap",
+        "per-operation-wait-timeout-ignore-options": "gap"
+      },
+      "oracle": "crates/hyperdrive/tests/js_interop.rs::current_javascript_feature_semantics_match_rust",
+      "notes": "Pinned oracle targets Hyperdrive 13.3.3. Rust-only regression tests do not promote these rows to exact."
     },
     {
       "rust": "peeroxide::libudx",

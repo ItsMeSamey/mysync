@@ -63,12 +63,23 @@ relative symlinks.
 
 ## API surface
 
-Wire/storage compatibility does not imply that every JavaScript convenience
-method has a Rust-shaped equivalent. The current crate does not yet wrap all of
-Hyperdrive's checkout/batch/watch/diff/download/monitor/mirror and stream
-interfaces. Callers can use the exposed `SharedCore`s and the sibling Hyperbee
-APIs for lower-level operations. These are Rust API surface gaps, not alternate
-wire encodings.
+The Rust facade now implements the major Hyperdrive 13 lifecycle and data APIs:
+
+- checkout/snapshot and historical shallow diff;
+- atomic metadata batches with JavaScript-compatible eager Hyperblobs writes;
+- folder-scoped watching with immutable current/previous checkouts;
+- streaming and collecting entry/diff traversal;
+- local-availability `has`, `clearAll`, coordinated metadata/blob truncation, and purge;
+- `findingPeers`, update/activity control, and a Hyperblobs facade;
+- bounded file read/write streams;
+- cancellable file/folder, diff, and explicit metadata/blob range downloads, including block maps.
+
+These surfaces are `implemented-unverified` until the pinned JavaScript 13.3.3
+behavioral oracle runs successfully. The remaining meaningful API gaps are
+`mirror`, transfer monitoring/observability, and complete per-operation
+`wait`/`timeout`/`ignore` option parity. Rust stream/future shapes intentionally
+do not reproduce Node's EventEmitter object model. These are API-semantic gaps,
+not alternate wire encodings.
 
 ## Tests
 

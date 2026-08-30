@@ -1,7 +1,7 @@
 //! Implementation of [`Prefixed`] a "sub" [`Hyperbee`](crate::Hyperbee) used for grouping data.
 
 use derive_builder::Builder;
-use futures_lite::StreamExt;
+use futures::StreamExt;
 
 use crate::{
     error::HyperbeeError,
@@ -14,7 +14,6 @@ use crate::{
 };
 
 pub static DEFAULT_PREFIXED_SEPERATOR: &[u8; 1] = b"\0";
-#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Builder, Debug, Clone)]
 #[builder(derive(Debug))]
 pub struct PrefixedConfig {
@@ -296,8 +295,8 @@ mod test {
         Ok(())
     }
 
-    use futures_lite::Stream;
-    use tokio_stream::StreamExt;
+    use futures::Stream;
+    use futures::StreamExt;
     #[tokio::test]
     async fn prefixed_traverse_basic() -> Result<(), Box<dyn std::error::Error>> {
         let hb = Hyperbee::from_ram().await?;

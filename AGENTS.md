@@ -20,8 +20,7 @@ application resources, sessions, notifications, and TCP/UDP tunnels.
 - `crates/centeral-android-bridge` — JNI facade over the same Rust provider and
   serialized SDK protocol.
 - `android/` — Jetpack Compose client using Material You and Google Code Scanner.
-- Hyperdrive is maintained separately at
-  `https://github.com/SmallThingz/hyperdrive` and consumed by pinned git revision.
+- `crates/hyperdrive` is the in-tree Hyperdrive implementation used by the workspace.
 
 ## Architecture invariants
 
@@ -55,15 +54,15 @@ application resources, sessions, notifications, and TCP/UDP tunnels.
 ## Validation
 
 ```bash
-rtk cargo test --workspace --all-targets
-rtk cargo clippy --workspace --all-targets -- -D warnings
-rtk cargo check -p centeral-sdk --target aarch64-linux-android
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo check -p centeral-sdk --target aarch64-linux-android
 ```
 
 Real public-HyperDHT tests are ignored in the offline default suite. Run them
 explicitly when network access is available:
 
 ```bash
-rtk cargo test two_peeroxide_instances_exchange_encrypted_frames -- --ignored
-rtk cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
+cargo test two_peeroxide_instances_exchange_encrypted_frames -- --ignored
+cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 ```

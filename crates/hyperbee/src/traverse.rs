@@ -9,8 +9,7 @@ use std::{
 };
 
 use derive_builder::Builder;
-use futures_lite::StreamExt;
-use tokio_stream::Stream;
+use futures::{Stream, StreamExt};
 
 use crate::{get_index_of_key, keys::InfiniteKeys, HyperbeeError, KeyValueData, SharedNode};
 

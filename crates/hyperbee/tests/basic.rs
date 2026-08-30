@@ -37,7 +37,7 @@ async fn no_key() -> Result<()> {
 
 #[tokio::test]
 async fn stream() -> Result<()> {
-    use tokio_stream::StreamExt;
+    use futures::StreamExt;
     require_js_data()?;
     let start = 0;
     let stop = 25;

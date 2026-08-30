@@ -1871,7 +1871,10 @@ impl GroupResourceMutationRollback {
 }
 
 struct TunnelTargetRollback {
-    entries: Vec<(usize, Vec<usize>)>,
+    // Keep one flat allocation for the sparse set of removed ACL positions.
+    // Positions are captured in tunnel/index order, so replaying them in the
+    // same order reconstructs the original vectors after retain-based removal.
+    entries: Vec<(usize, usize)>,
 }
 
 impl TunnelTargetRollback {
@@ -1880,14 +1883,14 @@ impl TunnelTargetRollback {
             .tunnels
             .iter()
             .enumerate()
-            .filter_map(|(tunnel_index, tunnel)| {
-                let positions = tunnel
+            .flat_map(|(tunnel_index, tunnel)| {
+                tunnel
                     .allowed
                     .iter()
                     .enumerate()
-                    .filter_map(|(index, allowed)| (allowed == target).then_some(index))
-                    .collect::<Vec<_>>();
-                (!positions.is_empty()).then_some((tunnel_index, positions))
+                    .filter_map(move |(position, allowed)| {
+                        (allowed == target).then_some((tunnel_index, position))
+                    })
             })
             .collect();
         Self { entries }
@@ -1898,13 +1901,13 @@ impl TunnelTargetRollback {
     }
 
     fn restore(self, state: &mut ServiceState, target: &Target) {
-        for (tunnel_index, positions) in self.entries {
+        for (tunnel_index, position) in self.entries {
             let Some(tunnel) = state.tunnels.get_mut(tunnel_index) else {
                 continue;
             };
-            for position in positions {
-                tunnel.allowed.insert(position.min(tunnel.allowed.len()), target.clone());
-            }
+            tunnel
+                .allowed
+                .insert(position.min(tunnel.allowed.len()), target.clone());
         }
     }
 }
@@ -3080,8 +3083,7 @@ impl CenteralService {
                     {
                         Ok(()) => {
                             let _ = self
-                                .send_transport_frame(
-                                    vec![peer],
+                                .send_transport_frame_to(&[peer],
                                     PeerFrame::SessionState {
                                         app_id,
                                         session_id,
@@ -3833,8 +3835,7 @@ impl CenteralService {
         };
         let Some(tunnel) = tunnel else {
             let _ = self
-                .send_transport_frame(
-                    vec![peer],
+                .send_transport_frame_to(&[peer],
                     PeerFrame::SessionState {
                         app_id: session.owner_app.clone(),
                         session_id: session.id.clone(),
@@ -3857,8 +3858,7 @@ impl CenteralService {
             Ok(request) => request,
             Err(_) => {
                 let _ = self
-                    .send_transport_frame(
-                        vec![peer],
+                    .send_transport_frame_to(&[peer],
                         PeerFrame::SessionState {
                             app_id: session.owner_app.clone(),
                             session_id: session.id.clone(),
@@ -3872,8 +3872,7 @@ impl CenteralService {
 
         if self.tunnel_inputs.lock().await.contains_key(&session.id) {
             let _ = self
-                .send_transport_frame(
-                    vec![peer],
+                .send_transport_frame_to(&[peer],
                     PeerFrame::SessionState {
                         app_id: session.owner_app.clone(),
                         session_id: session.id.clone(),
@@ -3887,8 +3886,7 @@ impl CenteralService {
             Ok(permit) => permit,
             Err(_) => {
                 let _ = self
-                    .send_transport_frame(
-                        vec![peer],
+                    .send_transport_frame_to(&[peer],
                         PeerFrame::SessionState {
                             app_id: session.owner_app.clone(),
                             session_id: session.id.clone(),
@@ -3920,7 +3918,7 @@ impl CenteralService {
                     Ok(socket) => socket,
                     Err(error) => {
                         tracing::debug!(%error, session_id = %session.id, "rejecting tunnel because local TCP service is unavailable");
-                        let _ = self.send_transport_frame(vec![peer], PeerFrame::SessionState {
+                        let _ = self.send_transport_frame_to(&[peer], PeerFrame::SessionState {
                             app_id: session.owner_app.clone(),
                             session_id: session.id.clone(),
                             status: SessionStatus::Rejected,
@@ -3988,7 +3986,7 @@ impl CenteralService {
                     Ok(socket) => socket,
                     Err(error) => {
                         tracing::debug!(%error, session_id = %session.id, "rejecting tunnel because UDP socket could not bind");
-                        let _ = self.send_transport_frame(vec![peer], PeerFrame::SessionState {
+                        let _ = self.send_transport_frame_to(&[peer], PeerFrame::SessionState {
                             app_id: session.owner_app.clone(), session_id: session.id.clone(), status: SessionStatus::Rejected,
                         }).await;
                         return;
@@ -3996,7 +3994,7 @@ impl CenteralService {
                 };
                 if let Err(error) = socket.connect((request.host.as_str(), request.port)).await {
                     tracing::debug!(%error, session_id = %session.id, "rejecting tunnel because UDP destination is unavailable");
-                    let _ = self.send_transport_frame(vec![peer], PeerFrame::SessionState {
+                    let _ = self.send_transport_frame_to(&[peer], PeerFrame::SessionState {
                         app_id: session.owner_app.clone(), session_id: session.id.clone(), status: SessionStatus::Rejected,
                     }).await;
                     return;
@@ -4057,8 +4055,7 @@ impl CenteralService {
         }
 
         let _ = self
-            .send_transport_frame(
-                vec![peer],
+            .send_transport_frame_to(&[peer],
                 PeerFrame::SessionState {
                     app_id: session.owner_app,
                     session_id: session.id,
@@ -4206,7 +4203,7 @@ impl CenteralService {
             return;
         };
         let _ = self
-            .send_account_frame(vec![account_key], PeerFrame::ConnectionDecision { accepted })
+            .send_single_account_frame(account_key, PeerFrame::ConnectionDecision { accepted })
             .await;
     }
 
@@ -4278,7 +4275,7 @@ impl CenteralService {
             return;
         };
         let _ = self
-            .send_account_frame(vec![account_key], PeerFrame::Disconnect { id })
+            .send_single_account_frame(account_key, PeerFrame::Disconnect { id })
             .await;
     }
 
@@ -4560,21 +4557,18 @@ impl CenteralService {
         owner_app: &str,
         tunnel_id: &str,
         force_close: bool,
-        rollback: Option<&mut SessionMutationRollback>,
+        mut rollback: Option<&mut SessionMutationRollback>,
     ) -> Vec<(String, String)> {
-        let tunnel = state
+        let tunnel_index = state
             .tunnels
             .iter()
-            .find(|tunnel| tunnel.owner_app == owner_app && tunnel.id == tunnel_id);
-        // Decide which sessions need closing before mutating state. This keeps the
-        // tunnel borrowed instead of cloning a potentially large ACL, and stores
-        // only compact vector indices rather than cloning every matching session ID.
-        let session_indices = state
-            .sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, session)| {
-                (session.owner_app == owner_app
+            .position(|tunnel| tunnel.owner_app == owner_app && tunnel.id == tunnel_id);
+        let mut closed = Vec::new();
+        for index in 0..state.sessions.len() {
+            let should_close = {
+                let session = &state.sessions[index];
+                let tunnel = tunnel_index.and_then(|index| state.tunnels.get(index));
+                session.owner_app == owner_app
                     && session.metadata.get("tunnel_id").is_some_and(|id| id == tunnel_id)
                     && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
                     && state
@@ -4592,12 +4586,47 @@ impl CenteralService {
                                         !Self::tunnel_route_allowed(state, tunnel, route)
                                     })
                                 })
-                        })))
-                    .then_some(index)
-            })
-            .collect::<Vec<_>>();
+                        }))
+            };
+            if !should_close {
+                continue;
+            }
+            closed.push(Self::close_tunnel_session_index(
+                state,
+                index,
+                rollback.as_deref_mut(),
+            ));
+        }
+        closed
+    }
 
-        Self::close_tunnel_session_indices(state, session_indices, rollback)
+    fn close_tunnel_session_index(
+        state: &mut ServiceState,
+        index: usize,
+        mut rollback: Option<&mut SessionMutationRollback>,
+    ) -> (String, String) {
+        if let Some(rollback) = rollback.as_deref_mut() {
+            rollback.snapshot_index(state, index);
+        }
+        let session_id = state.sessions[index].id.clone();
+        let owner_app = state.sessions[index].owner_app.clone();
+        state.sessions[index].status = SessionStatus::Closed;
+        let changed = state.sessions[index].clone();
+        if let Some(rollback) = rollback.as_deref_mut() {
+            rollback.events.push(push_event_with_rollback(
+                state,
+                &owner_app,
+                Event::SessionChanged(changed),
+            ));
+        } else {
+            push_event(state, &owner_app, Event::SessionChanged(changed));
+        }
+        if let Some(routes) = state.session_routes.get_mut(&session_id) {
+            for route in routes.iter_mut().filter(|route| !route.initiated_by_local) {
+                route.status = SessionStatus::Closed;
+            }
+        }
+        (session_id, owner_app)
     }
 
     fn close_tunnel_session_indices(
@@ -4607,30 +4636,17 @@ impl CenteralService {
     ) -> Vec<(String, String)> {
         let mut closed = Vec::with_capacity(session_indices.len());
         for index in session_indices {
-            if let Some(rollback) = rollback.as_deref_mut() {
-                rollback.snapshot_index(state, index);
-            }
-            let session_id = state.sessions[index].id.clone();
-            let owner_app = state.sessions[index].owner_app.clone();
-            state.sessions[index].status = SessionStatus::Closed;
-            let changed = state.sessions[index].clone();
-            if let Some(rollback) = rollback.as_deref_mut() {
-                rollback.events.push(push_event_with_rollback(
-                    state,
-                    &owner_app,
-                    Event::SessionChanged(changed),
-                ));
-            } else {
-                push_event(state, &owner_app, Event::SessionChanged(changed));
-            }
-            if let Some(routes) = state.session_routes.get_mut(&session_id) {
-                for route in routes.iter_mut().filter(|route| !route.initiated_by_local) {
-                    route.status = SessionStatus::Closed;
-                }
-            }
-            closed.push((session_id, owner_app));
+            closed.push(Self::close_tunnel_session_index(
+                state,
+                index,
+                rollback.as_deref_mut(),
+            ));
         }
         closed
+    }
+
+    fn target_is_group(target: &Target, group_id: &str) -> bool {
+        matches!(target, Target::Group { group_id: candidate } if candidate == group_id)
     }
 
     fn close_group_target_sessions(
@@ -4638,12 +4654,9 @@ impl CenteralService {
         group_id: &str,
         rollback: &mut SessionMutationRollback,
     ) -> Vec<(String, String)> {
-        let target = Target::Group {
-            group_id: group_id.to_string(),
-        };
         let mut closed = Vec::new();
         for index in 0..state.sessions.len() {
-            if state.sessions[index].target != target {
+            if !Self::target_is_group(&state.sessions[index].target, group_id) {
                 continue;
             }
             rollback.snapshot_index(state, index);
@@ -4664,9 +4677,6 @@ impl CenteralService {
         group_id: &str,
         rollback: Option<&mut SessionMutationRollback>,
     ) -> Vec<(String, String)> {
-        let target = Target::Group {
-            group_id: group_id.to_string(),
-        };
         let session_indices = {
             // A group can authorize thousands of tunnels. The old implementation
             // rescanned every durable session once per tunnel. Index the affected
@@ -4674,7 +4684,12 @@ impl CenteralService {
             let affected_tunnels = state
                 .tunnels
                 .iter()
-                .filter(|tunnel| tunnel.allowed.contains(&target))
+                .filter(|tunnel| {
+                    tunnel
+                        .allowed
+                        .iter()
+                        .any(|target| Self::target_is_group(target, group_id))
+                })
                 .map(|tunnel| ((tunnel.owner_app.as_str(), tunnel.id.as_str()), tunnel))
                 .collect::<HashMap<_, _>>();
             state
@@ -4736,19 +4751,16 @@ impl CenteralService {
         app_id: &str,
         mut rollback: Option<&mut SessionMutationRollback>,
     ) -> Vec<(String, String)> {
-        let session_indices = state
-            .sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, session)| {
-                (session.owner_app == app_id
-                    && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
+        let mut closed = Vec::new();
+        for index in 0..state.sessions.len() {
+            if state.sessions[index].owner_app != app_id
+                || !matches!(
+                    state.sessions[index].status,
+                    SessionStatus::Requested | SessionStatus::Open
                 )
-                .then_some(index)
-            })
-            .collect::<Vec<_>>();
-        let mut closed = Vec::with_capacity(session_indices.len());
-        for index in session_indices {
+            {
+                continue;
+            }
             if let Some(rollback) = rollback.as_deref_mut() {
                 rollback.snapshot_index(state, index);
             }
@@ -4939,15 +4951,11 @@ impl CenteralService {
         account_public_key: &str,
         mut rollback: Option<&mut SessionMutationRollback>,
     ) -> Vec<(String, String, bool)> {
-        let target = Target::Group {
-            group_id: group_id.to_string(),
-        };
-        let session_indices = state
-            .sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, session)| {
-                (session.target == target
+        let mut closed = Vec::new();
+        for index in 0..state.sessions.len() {
+            let matches_route = {
+                let session = &state.sessions[index];
+                Self::target_is_group(&session.target, group_id)
                     && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
                     && state.session_routes.get(&session.id).is_some_and(|routes| {
                         routes.iter().any(|route| {
@@ -4957,12 +4965,11 @@ impl CenteralService {
                                     SessionStatus::Requested | SessionStatus::Open
                                 )
                         })
-                    }))
-                .then_some(index)
-            })
-            .collect::<Vec<_>>();
-        let mut closed = Vec::with_capacity(session_indices.len());
-        for index in session_indices {
+                    })
+            };
+            if !matches_route {
+                continue;
+            }
             if let Some(rollback) = rollback.as_deref_mut() {
                 rollback.snapshot_index(state, index);
             }
@@ -5013,13 +5020,13 @@ impl CenteralService {
             if all_terminal {
                 self.tunnel_inputs.lock().await.remove(&session_id);
                 self.tunnel_status.lock().await.remove(&session_id);
-                }
+            }
             let Some(peer) = peer else {
                 continue;
             };
             if let Err(error) = self
-                .send_account_frame(
-                    vec![peer],
+                .send_single_account_frame(
+                    peer,
                     PeerFrame::SessionState {
                         app_id,
                         session_id: session_id.clone(),
@@ -5094,7 +5101,7 @@ impl CenteralService {
         enum SessionReplay {
             Request { index: usize, session_id: String },
             State {
-                app_id: String,
+                index: usize,
                 session_id: String,
                 status: SessionStatus,
             },
@@ -5132,7 +5139,7 @@ impl CenteralService {
                             SessionStatus::Open | SessionStatus::Rejected | SessionStatus::Closed
                         ))
                     .then(|| SessionReplay::State {
-                        app_id: session.owner_app.clone(),
+                        index,
                         session_id: session.id.clone(),
                         status: route.status,
                     })
@@ -5158,8 +5165,7 @@ impl CenteralService {
                     };
                     request.status = SessionStatus::Requested;
                     let _ = self
-                        .send_transport_frame(
-                            vec![peer],
+                        .send_transport_frame_to(&[peer],
                             PeerFrame::SessionRequest {
                                 app_id: request.owner_app.clone(),
                                 session: request,
@@ -5168,13 +5174,27 @@ impl CenteralService {
                         .await;
                 }
                 SessionReplay::State {
-                    app_id,
+                    index,
                     session_id,
                     status,
                 } => {
+                    let app_id = {
+                        let state = self.state.lock().await;
+                        state
+                            .sessions
+                            .get(index)
+                            .filter(|session| session.id == session_id)
+                            .or_else(|| {
+                                state.sessions.iter().find(|session| session.id == session_id)
+                            })
+                            .map(|session| session.owner_app.clone())
+                    };
+                    let Some(app_id) = app_id else {
+                        continue;
+                    };
                     let _ = self
-                        .send_transport_frame(
-                            vec![peer],
+                        .send_transport_frame_to(
+                            &[peer],
                             PeerFrame::SessionState {
                                 app_id,
                                 session_id,
@@ -6670,19 +6690,16 @@ impl CenteralService {
         drop(state);
 
         for app_id in removed_apps {
-            let forwards_to_abort = {
+            {
                 let mut forwards = self.local_forwards.lock().await;
-                let ids = forwards
-                    .iter()
-                    .filter(|(_, task)| task.app_id == app_id)
-                    .map(|(id, _)| id.clone())
-                    .collect::<Vec<_>>();
-                ids.into_iter()
-                    .filter_map(|id| forwards.remove(&id))
-                    .collect::<Vec<_>>()
-            };
-            for task in forwards_to_abort {
-                task.abort.abort();
+                forwards.retain(|_, task| {
+                    if task.app_id == app_id {
+                        task.abort.abort();
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
         }
         self.teardown_closed_tunnel_sessions(closed_app_sessions).await;
@@ -6722,7 +6739,7 @@ impl CenteralService {
             Self::encode_account_state_frame(&state).map(Arc::<[u8]>::from)
         };
         if let Ok(bytes) = bytes {
-            let _ = self.send_transport_bytes(vec![peer], bytes).await;
+            let _ = self.send_transport_bytes_to(&[peer], bytes).await;
         }
     }
 
@@ -6762,13 +6779,18 @@ impl CenteralService {
             .iter()
             .any(|device| device.id == sender_device && !device.revoked);
         let Some(group_index) = state.groups.iter().position(|group| group.id == group_id) else {
-            let target = Target::Group {
-                group_id: group_id.to_string(),
-            };
             let known_absent_group = state.group_revisions.contains_key(group_id)
                 || state.group_tombstones.contains_key(group_id)
-                || state.tunnels.iter().any(|tunnel| tunnel.allowed.contains(&target))
-                || state.sessions.iter().any(|session| session.target == target);
+                || state.tunnels.iter().any(|tunnel| {
+                    tunnel
+                        .allowed
+                        .iter()
+                        .any(|target| Self::target_is_group(target, group_id))
+                })
+                || state
+                    .sessions
+                    .iter()
+                    .any(|session| Self::target_is_group(&session.target, group_id));
             if !own_device
                 || !known_absent_group
                 || revision.is_empty()
@@ -6781,6 +6803,9 @@ impl CenteralService {
             {
                 return;
             }
+            let target = Target::Group {
+                group_id: group_id.to_string(),
+            };
             let mut rollback = GroupRemovalRollback::snapshot(&state, group_id, &target);
             let tunnel_acl_changed = rollback.tunnels.changed();
             let mut closed_tunnel_sessions = Self::close_group_authorized_tunnel_sessions(
@@ -7692,11 +7717,33 @@ impl CenteralService {
         self.resolve_account_transports_matching(account_keys, true)
     }
 
+    fn resolve_single_account_transports(&self, account_key: [u8; 32]) -> Vec<[u8; 32]> {
+        let Some(network) = self.network.as_ref() else {
+            return Vec::new();
+        };
+        let accounts = self
+            .peer_accounts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut transports = Vec::new();
+        if network.is_connected(&account_key) {
+            transports.push(account_key);
+        }
+        transports.extend(accounts.iter().filter_map(|(device, account)| {
+            (network.is_connected(device)
+                && decode_public_key(account).is_ok_and(|account| account == account_key))
+            .then_some(*device)
+        }));
+        transports.sort_unstable();
+        transports.dedup();
+        transports
+    }
+
     fn resolve_target_transports(&self, state: &ServiceState, target: &Target) -> Vec<[u8; 32]> {
         match target {
             Target::Account { public_key } => decode_public_key(public_key)
                 .ok()
-                .map(|account| self.resolve_account_transports([account]))
+                .map(|account| self.resolve_single_account_transports(account))
                 .unwrap_or_default(),
             Target::Group { group_id } => self.resolve_account_transports(
                 state
@@ -7725,17 +7772,16 @@ impl CenteralService {
         let Some(network) = &self.network else {
             return;
         };
-        let mapped = self
-            .peer_accounts
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .filter_map(|(transport, account)| {
-                (account == account_public_key).then_some(*transport)
-            })
-            .collect::<Vec<_>>();
-        for transport in mapped {
-            network.disconnect(transport);
+        {
+            let peer_accounts = self
+                .peer_accounts
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (transport, account) in peer_accounts.iter() {
+                if account == account_public_key {
+                    network.disconnect(*transport);
+                }
+            }
         }
         if let Ok(account) = decode_public_key(account_public_key) {
             // The first/default device may use the account key directly and may not
@@ -7776,10 +7822,18 @@ impl CenteralService {
         peers: Vec<[u8; 32]>,
         frame: PeerFrame,
     ) -> Result<(), String> {
+        self.send_transport_frame_to(&peers, frame).await
+    }
+
+    async fn send_transport_frame_to(
+        &self,
+        peers: &[[u8; 32]],
+        frame: PeerFrame,
+    ) -> Result<(), String> {
         let (bytes, _serialization_permit) = self
             .serialize_peer_value(&frame, "peer frame exceeds maximum size")
             .await?;
-        self.send_transport_bytes(peers, bytes).await
+        self.send_transport_bytes_to(peers, bytes).await
     }
 
     async fn send_transport_bytes(
@@ -7801,6 +7855,12 @@ impl CenteralService {
         let Some(network) = self.network.as_ref() else {
             return Err("network is unavailable".into());
         };
+        if let [peer] = peers {
+            if !network.is_connected(peer) {
+                return Err("no connected transport matched the requested target".into());
+            }
+            return network.send_shared(*peer, bytes).await;
+        }
         let mut resolved = peers
             .iter()
             .copied()
@@ -7835,12 +7895,12 @@ impl CenteralService {
         }
     }
 
-    async fn send_account_frame(
+    async fn send_single_account_frame(
         &self,
-        accounts: Vec<[u8; 32]>,
+        account: [u8; 32],
         frame: PeerFrame,
     ) -> Result<(), String> {
-        let transports = self.resolve_account_transports(accounts);
+        let transports = self.resolve_single_account_transports(account);
         self.send_transport_frame(transports, frame).await
     }
 
@@ -7945,7 +8005,7 @@ impl CenteralService {
 
     async fn send_resource_mutation_frame(
         &self,
-        peers: Vec<[u8; 32]>,
+        peers: &[[u8; 32]],
         group_id: &str,
         resource: &ResourceRecord,
         mutation_id: &str,
@@ -7982,7 +8042,7 @@ impl CenteralService {
                     "resource mutation exceeds the peer-frame limit",
                 )
                 .await?;
-            return self.send_transport_bytes(peers, bytes).await;
+            return self.send_transport_bytes_to(peers, bytes).await;
         };
         if payload.len() > MAX_RESOURCE_MUTATION_BYTES {
             return Err("resource mutation exceeds maximum replicated size".into());
@@ -8007,7 +8067,7 @@ impl CenteralService {
                     "resource mutation chunk exceeds the peer-frame limit",
                 )
                 .await?;
-            self.send_transport_bytes_to(&peers, bytes).await?;
+            self.send_transport_bytes_to(peers, bytes).await?;
         }
         Ok(())
     }
@@ -8049,7 +8109,7 @@ impl CenteralService {
         device_peers.sort_unstable();
         device_peers.dedup();
         let _ = self
-            .send_resource_mutation_frame(device_peers, "", resource, mutation_id, mutation)
+            .send_resource_mutation_frame(&device_peers, "", resource, mutation_id, mutation)
             .await;
         for (index, group_id) in groups {
             let accounts = {
@@ -8075,7 +8135,7 @@ impl CenteralService {
             peers.dedup();
             let _ = self
                 .send_resource_mutation_frame(
-                    peers,
+                    &peers,
                     &group_id,
                     resource,
                     mutation_id,
@@ -8138,7 +8198,7 @@ impl CenteralService {
         if own_device {
             if let Some(devices) = devices {
                 let _ = self
-                    .send_transport_frame(vec![peer], PeerFrame::DeviceSync { devices })
+                    .send_transport_frame_to(&[peer], PeerFrame::DeviceSync { devices })
                     .await;
             }
             self.send_account_state_to_peer(peer).await;
@@ -8177,7 +8237,7 @@ impl CenteralService {
                 Self::encode_group_sync_frame(&state, group).map(Arc::<[u8]>::from)
             };
             if let Ok(bytes) = bytes {
-                let _ = self.send_transport_bytes(vec![peer], bytes).await;
+                let _ = self.send_transport_bytes_to(&[peer], bytes).await;
             }
         }
 
@@ -8279,7 +8339,7 @@ impl CenteralService {
                                 let mutation = ResourceMutation::FilePut { path, bytes };
                                 let _ = self
                                     .send_resource_mutation_frame(
-                                        vec![peer],
+                                        std::slice::from_ref(&peer),
                                         &group_id,
                                         &resource,
                                         &mutation_id,
@@ -8352,7 +8412,7 @@ impl CenteralService {
                             let mutation = ResourceMutation::FileDelete { path };
                             let _ = self
                                 .send_resource_mutation_frame(
-                                    vec![peer],
+                                    std::slice::from_ref(&peer),
                                     &group_id,
                                     &resource,
                                     &mutation_id,
@@ -9441,7 +9501,7 @@ impl CenteralService {
                 let mutation = ResourceMutation::CoreBlock { block: payload };
                 let _ = self
                     .send_resource_mutation_frame(
-                        vec![peer],
+                        std::slice::from_ref(&peer),
                         group_id,
                         resource,
                         &mutation_id,
@@ -9823,22 +9883,27 @@ impl CenteralService {
         let locally_owned = owner
             .map(|owner| owner == &state.local_public_key)
             .unwrap_or(false);
-        let shared_groups = state
-            .groups
-            .iter()
-            .filter(|group| group.resources.contains(&resource.key))
-            .collect::<Vec<_>>();
-        if locally_owned && shared_groups.is_empty() {
-            return Ok(());
-        }
-        if shared_groups.iter().any(|group| {
-            group.members.iter().any(|member| {
+        let mut shared = false;
+        let mut writable = false;
+        for group in &state.groups {
+            if !group.resources.contains(&resource.key) {
+                continue;
+            }
+            shared = true;
+            if group.members.iter().any(|member| {
                 member.public_key == state.local_public_key && member.role.can_write()
-            })
-        }) {
+            }) {
+                writable = true;
+                break;
+            }
+        }
+        if locally_owned && !shared {
             return Ok(());
         }
-        if owner.is_none() && shared_groups.is_empty() {
+        if writable {
+            return Ok(());
+        }
+        if owner.is_none() && !shared {
             // Backward compatibility for a local resource created before ownership
             // metadata was introduced.
             return Ok(());
@@ -10418,18 +10483,13 @@ impl CenteralService {
         } else {
             MAX_TUNNEL_STREAM_CHUNK
         };
-        let ranges = if payload.is_empty() {
-            vec![(0, 0)]
-        } else {
-            (0..payload.len())
-                .step_by(chunk_size)
-                .map(|start| (start, (start + chunk_size).min(payload.len())))
-                .collect::<Vec<_>>()
-        };
+        let chunk_count = payload.len().max(1).div_ceil(chunk_size);
 
         if local_delivery {
             let mut state = self.state.lock().await;
-            for &(start, end) in &ranges {
+            for chunk_index in 0..chunk_count {
+                let start = (chunk_index * chunk_size).min(payload.len());
+                let end = (start + chunk_size).min(payload.len());
                 let chunk = payload[start..end].to_vec();
                 let event = if datagram {
                     Event::SessionDatagram {
@@ -10455,7 +10515,9 @@ impl CenteralService {
             }
             return rejected("network", "no accepted connected peer for session");
         }
-        for (start, end) in ranges {
+        for chunk_index in 0..chunk_count {
+            let start = (chunk_index * chunk_size).min(payload.len());
+            let end = (start + chunk_size).min(payload.len());
             let (bytes, _serialization_permit) = match self
                 .serialize_peer_value(
                     &SessionPayloadFrameRef {
@@ -10598,21 +10660,21 @@ impl Handler for CenteralService {
                 let mut group_rollbacks: Vec<GroupResourceRemovalRollback> = Vec::new();
                 let mut changed_group_ids = Vec::new();
                 for group_index in 0..state.groups.len() {
-                    let positions = state.groups[group_index]
+                    let removed_count = state.groups[group_index]
                         .resources
                         .iter()
-                        .enumerate()
-                        .filter_map(|(index, resource)| {
-                            (resource.app_id == app_id).then_some(index)
-                        })
-                        .collect::<Vec<_>>();
-                    if positions.is_empty() {
+                        .filter(|resource| resource.app_id == app_id)
+                        .count();
+                    if removed_count == 0 {
                         continue;
                     }
                     let group_id = state.groups[group_index].id.clone();
                     let revisions = GroupRevisionMetadata::snapshot(&state, &group_id);
-                    let mut removed = Vec::with_capacity(positions.len());
-                    for index in positions.into_iter().rev() {
+                    let mut removed = Vec::with_capacity(removed_count);
+                    for index in (0..state.groups[group_index].resources.len()).rev() {
+                        if state.groups[group_index].resources[index].app_id != app_id {
+                            continue;
+                        }
                         let resource = state.groups[group_index].resources.remove(index);
                         removed.push((index, resource));
                     }
@@ -10647,16 +10709,16 @@ impl Handler for CenteralService {
                 let mut account_revisions =
                     AccountRevisionRollback::snapshot(&state, account_revision_mask);
                 let removed_app = state.apps.remove(app_index);
-                let resource_indices = state
+                let resource_count = state
                     .resources
                     .iter()
-                    .enumerate()
-                    .filter_map(|(index, resource)| {
-                        (resource.key.app_id == app_id).then_some(index)
-                    })
-                    .collect::<Vec<_>>();
-                let mut resource_rollbacks = Vec::with_capacity(resource_indices.len());
-                for index in resource_indices.into_iter().rev() {
+                    .filter(|resource| resource.key.app_id == app_id)
+                    .count();
+                let mut resource_rollbacks = Vec::with_capacity(resource_count);
+                for index in (0..state.resources.len()).rev() {
+                    if state.resources[index].key.app_id != app_id {
+                        continue;
+                    }
                     let resource = state.resources.remove(index);
                     let owner = state.resource_owners.remove(&resource_entity_id(&resource.key));
                     resource_rollbacks.push(RemovedAppResourceRollback {
@@ -10667,14 +10729,16 @@ impl Handler for CenteralService {
                 }
                 resource_rollbacks.reverse();
 
-                let tunnel_indices = state
+                let tunnel_count = state
                     .tunnels
                     .iter()
-                    .enumerate()
-                    .filter_map(|(index, tunnel)| (tunnel.owner_app == app_id).then_some(index))
-                    .collect::<Vec<_>>();
-                let mut tunnel_rollbacks = Vec::with_capacity(tunnel_indices.len());
-                for index in tunnel_indices.into_iter().rev() {
+                    .filter(|tunnel| tunnel.owner_app == app_id)
+                    .count();
+                let mut tunnel_rollbacks = Vec::with_capacity(tunnel_count);
+                for index in (0..state.tunnels.len()).rev() {
+                    if state.tunnels[index].owner_app != app_id {
+                        continue;
+                    }
                     tunnel_rollbacks.push(RemovedTunnelRollback {
                         index,
                         tunnel: state.tunnels.remove(index),
@@ -10747,19 +10811,16 @@ impl Handler for CenteralService {
                 drop(account_revisions);
                 drop(state);
 
-                let forwards_to_abort = {
+                {
                     let mut forwards = self.local_forwards.lock().await;
-                    let ids = forwards
-                        .iter()
-                        .filter(|(_, task)| task.app_id == app_id)
-                        .map(|(id, _)| id.clone())
-                        .collect::<Vec<_>>();
-                    ids.into_iter()
-                        .filter_map(|id| forwards.remove(&id))
-                        .collect::<Vec<_>>()
-                };
-                for task in forwards_to_abort {
-                    task.abort.abort();
+                    forwards.retain(|_, task| {
+                        if task.app_id == app_id {
+                            task.abort.abort();
+                            false
+                        } else {
+                            true
+                        }
+                    });
                 }
                 for group_id in changed_group_ids {
                     self.broadcast_group(&group_id).await;
@@ -11004,8 +11065,8 @@ impl Handler for CenteralService {
                     self.send_pending_connection_decision_to_account(&public_key).await;
                 } else {
                     let _ = self
-                        .send_account_frame(
-                            vec![peer],
+                        .send_single_account_frame(
+                            peer,
                             PeerFrame::ConnectionRequest {
                                 message: request_message,
                             },
@@ -11113,7 +11174,7 @@ impl Handler for CenteralService {
                     return Response::Applied;
                 }
                 if accept {
-                    for transport in self.resolve_account_transports([peer]) {
+                    for transport in self.resolve_single_account_transports(peer) {
                         self.sync_peer(transport).await;
                     }
                 }
@@ -12529,6 +12590,7 @@ impl Drop for ServiceRuntime {
     }
 }
 
+#[cfg(feature = "local-account")]
 pub async fn start(
     base_path: PathBuf,
     network: Option<Arc<crate::net::Swarm>>,
@@ -12614,6 +12676,7 @@ pub async fn start_with_pairing_identity_at(
     })
 }
 
+#[cfg(feature = "local-account")]
 pub fn load_ui_snapshot(base_path: &Path) -> UiSnapshot {
     let state_key = crate::account::load_keypair().ok().flatten().map(|keypair| {
         let mut seed = [0u8; 32];
@@ -12801,6 +12864,7 @@ fn parse_pairing_invite(payload: &str) -> Result<ParsedPairingInvite, String> {
 /// pairing rendezvous. This intentionally does not use local IPC: the invite is
 /// owned by a remote device, while the joining installation has no authenticated
 /// local account yet.
+#[cfg(feature = "local-account")]
 pub async fn join_device_over_network(
     payload: &str,
     device_name: &str,
@@ -12862,7 +12926,7 @@ pub async fn request_device_pairing(
     }
 
     let mut temporary_seed = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut temporary_seed);
+    rand::rng().fill_bytes(&mut temporary_seed);
     let temporary = peeroxide::KeyPair::from_seed(temporary_seed);
     let swarm = crate::net::start(temporary).await?;
 
@@ -16495,7 +16559,7 @@ fn encode_file_mutation_intent(
     const TAG_BYTES: usize = 16;
     if let Some(key) = key {
         let mut nonce = [0u8; NONCE_BYTES];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let mut prefix = Vec::with_capacity(FILE_MUTATION_INTENT_MAGIC.len() + NONCE_BYTES);
         prefix.extend_from_slice(FILE_MUTATION_INTENT_MAGIC);
         prefix.extend_from_slice(&nonce);
@@ -17330,6 +17394,36 @@ mod tests {
             bounded_list_response(oversized.iter(), "test list"),
             Err(Response::Error { code, .. }) if code == "response_limit"
         ));
+    }
+
+    #[test]
+    fn tunnel_target_rollback_restores_duplicate_acl_positions() {
+        let target = Target::Group {
+            group_id: "group".into(),
+        };
+        let other = Target::Account {
+            public_key: "11".repeat(32),
+        };
+        let mut state = ServiceState::default();
+        state.tunnels.push(TunnelRecord {
+            owner_app: "app".into(),
+            id: "tunnel".into(),
+            display_name: "Tunnel".into(),
+            transport: TunnelTransport::Tcp,
+            host: "127.0.0.1".into(),
+            port: 1,
+            allowed: vec![target.clone(), other.clone(), target.clone(), other.clone()],
+        });
+
+        let rollback = TunnelTargetRollback::snapshot(&state, &target);
+        assert_eq!(rollback.entries, vec![(0, 0), (0, 2)]);
+        state.tunnels[0].allowed.retain(|item| item != &target);
+        rollback.restore(&mut state, &target);
+
+        assert_eq!(
+            state.tunnels[0].allowed,
+            vec![target.clone(), other.clone(), target, other]
+        );
     }
 
     #[test]

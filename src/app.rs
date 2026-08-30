@@ -6,8 +6,8 @@ use centeral_sdk::protocol::{
 };
 use futures::{SinkExt, StreamExt};
 use iced::widget::{
-    Space, button, column, container, mouse_area, opaque, responsive, row, rule, scrollable, stack,
-    svg, text, text_input,
+    Space, button, column, container, mouse_area, opaque, qr_code, responsive, row, rule, scrollable,
+    stack, text, text_input,
 };
 use iced::{
     Border, Color, Element, Length, Shadow, Subscription, Task, Theme, Vector, alignment,
@@ -79,6 +79,18 @@ pub struct SystemAppearance {
     accent: Color,
 }
 
+pub struct DeviceInvite {
+    payload: String,
+    qr: Option<qr_code::Data>,
+}
+
+impl DeviceInvite {
+    fn new(payload: String) -> Self {
+        let qr = qr_code::Data::new(payload.as_bytes()).ok();
+        Self { payload, qr }
+    }
+}
+
 pub struct State {
     pub screen: Screen,
     pub public_key: String,
@@ -116,7 +128,7 @@ pub struct State {
     pub device_name_input: String,
     pub invite_code_input: String,
     pub restore_seed_input: String,
-    pub current_invite: Option<String>,
+    pub current_invite: Option<DeviceInvite>,
     pub exported_secret: Option<String>,
 }
 
@@ -621,7 +633,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 Ok(message) => {
                     state.modal_error = None;
                     if let Some(code) = message.strip_prefix("INVITE:") {
-                        state.current_invite = Some(code.into());
+                        state.current_invite = Some(DeviceInvite::new(code.into()));
                     } else {
                         state.modal = None;
                     }
@@ -2379,9 +2391,9 @@ fn export_secret_modal(state: &State) -> Element<'_, Message> {
 }
 
 fn add_device_modal(state: &State) -> Element<'_, Message> {
-    if let Some(payload) = &state.current_invite {
-        let qr: Element<'_, Message> = match invite_qr(payload) {
-            Some(handle) => container(svg(handle).width(196).height(196))
+    if let Some(invite) = &state.current_invite {
+        let qr: Element<'_, Message> = match &invite.qr {
+            Some(data) => container(qr_code(data).total_size(196))
                 .padding(12)
                 .style(qr_style)
                 .into(),
@@ -2390,7 +2402,7 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
         column![
             container(qr).width(Length::Fill).center_x(Length::Fill),
             container(
-                text(invite_display_code(payload))
+                text(invite_display_code(&invite.payload))
                     .font(iced::Font::MONOSPACE)
                     .size(16)
             )
@@ -2413,15 +2425,6 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
         .spacing(10)
         .into()
     }
-}
-
-fn invite_qr(payload: &str) -> Option<svg::Handle> {
-    let code = qrcode::QrCode::new(payload.as_bytes()).ok()?;
-    let image = code
-        .render::<qrcode::render::svg::Color<'_>>()
-        .min_dimensions(320, 320)
-        .build();
-    Some(svg::Handle::from_memory(image.into_bytes()))
 }
 
 fn invite_display_code(payload: &str) -> String {
@@ -3252,8 +3255,8 @@ mod tests {
     }
 
     #[test]
-    fn pairing_qr_uses_supplied_theme_colors() {
-        assert!(invite_qr("CNT-TEST").is_some());
+    fn pairing_invite_precomputes_qr_data() {
+        assert!(DeviceInvite::new("CNT-TEST".into()).qr.is_some());
     }
 
     #[test]

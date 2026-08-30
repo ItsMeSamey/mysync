@@ -1,16 +1,5 @@
 use super::*;
 
-#[allow(dead_code)]
-fn encode_value(f: impl Fn(&mut State)) -> Vec<u8> {
-    let mut state = State::new();
-    let mut pre = State::new();
-    f(&mut pre);
-    state.end = pre.end;
-    state.alloc();
-    f(&mut state);
-    state.buffer
-}
-
 fn encode_value_with_pre(
     pre_fn: impl FnOnce(&mut State),
     enc_fn: impl FnOnce(&mut State),

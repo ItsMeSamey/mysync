@@ -1,20 +1,24 @@
 //! GUI adapter around the reusable account provider.
 
+#[cfg(feature = "local-account")]
 use centeral_core::AccountStore;
 use peeroxide::KeyPair;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "local-account")]
 fn account_path() -> PathBuf {
     directories::BaseDirs::new()
         .map(|dirs| dirs.config_dir().join("centeral").join("account.json"))
         .unwrap_or_else(|| PathBuf::from("./account.json"))
 }
 
+#[cfg(feature = "local-account")]
 fn store() -> AccountStore {
     AccountStore::new(account_path())
 }
 
+#[cfg(feature = "local-account")]
 pub fn create_account() -> Result<KeyPair, String> {
     store()
         .create()
@@ -22,6 +26,7 @@ pub fn create_account() -> Result<KeyPair, String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(feature = "local-account")]
 pub fn load_keypair() -> Result<Option<KeyPair>, String> {
     let store = store();
     if !store.exists() {
@@ -33,6 +38,7 @@ pub fn load_keypair() -> Result<Option<KeyPair>, String> {
         .map_err(|error| error.to_string())
 }
 
+#[cfg(feature = "local-account")]
 pub fn restore_from_seed_hex(value: &str) -> Result<KeyPair, String> {
     let bytes = hex::decode(value).map_err(|error| format!("secret seed must be hex: {error}"))?;
     let seed: [u8; 32] = bytes
@@ -48,6 +54,7 @@ pub fn public_key_hex(keypair: &KeyPair) -> String {
     hex::encode(keypair.public_key)
 }
 
+#[cfg(feature = "local-account")]
 pub fn export_seed_hex() -> Result<String, String> {
     let keypair = store().load().map_err(|error| error.to_string())?.keypair();
     Ok(hex::encode(&keypair.secret_key[..32]))
@@ -55,6 +62,7 @@ pub fn export_seed_hex() -> Result<String, String> {
 
 /// Removes only this device's persisted account credential. Provider data is
 /// retained so signing back in with the same account restores local state.
+#[cfg(feature = "local-account")]
 pub fn logout() -> Result<(), String> {
     store()
         .delete()

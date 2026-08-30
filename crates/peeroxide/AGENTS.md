@@ -9,14 +9,9 @@ This is the root of the peeroxide workspace — a Rust implementation of the Hyp
 | `peeroxide` | High-level swarm management and topic-based peer discovery | crates.io |
 | `peeroxide-dht` | HyperDHT: Kademlia routing, Noise handshakes, hole-punching, relay | crates.io |
 | `libudx` | UDX reliable UDP transport with BBR congestion control | crates.io |
-| `peeroxide-cli` | CLI toolkit (`peeroxide` binary): lookup, announce, ping, cp, dd, chat, init | crates.io + homebrew tap (`rightbracket/peeroxide`) |
 
-All four crates are published to crates.io; the `peeroxide` binary is additionally distributed as a prebuilt via the [`rightbracket/peeroxide` homebrew tap](https://github.com/Rightbracket/homebrew-peeroxide).
+The three library crates are published to crates.io upstream.
 
-## Key Files
-
-- `docs/` — mdBook documentation source (build: `mdbook build docs/`)
-- `.github/workflows/` — CI (`ci.yml`), release (`release.yml`), docs (`docs-site.yml`)
 
 ## Build
 
@@ -27,11 +22,7 @@ cargo build --workspace
 # Run all tests (unit + integration + Node.js interop)
 cargo test --workspace
 
-# Run live network tests (requires internet — public HyperDHT bootstrap nodes)
-cargo test -p peeroxide-cli --test live_commands -- --ignored
 
-# Build documentation site
-mdbook build docs/
 ```
 
 ## Architecture
@@ -70,27 +61,14 @@ Adding new "does NOT count as breaking" surface above is still not free of proce
 
 This check belongs in the same pass as writing the code, before it's ever proposed as done — treat it like running clippy, not like a separate audit someone else requests later.
 
-### The boundary that matters
-
-`peeroxide-cli` is a binary consumer. Constraints it places on how it uses library internals (e.g. needing to share a socket across tasks) must be solved **inside `peeroxide-cli` or by adding new non-breaking API**, never by altering existing library signatures.
-
-If you find yourself needing to change a library signature to satisfy a CLI feature, stop. Propose an additive solution (new method, wrapper type, trait impl) and wait for approval.
-
-### What to do when you hit this wall
-
-1. Stop. Do not implement the breaking change.
-2. Document the constraint you encountered and why it creates pressure toward a break.
-3. List at least two non-breaking alternatives (e.g. new method, wrapper type, `Arc` inside the type).
-4. Ask the human which approach to take.
 
 ## Test Completeness
 
-"All tests pass" means all three suites:
+"All tests pass" means the workspace suite:
 
 1. `cargo test --workspace` — unit tests, integration tests, and the Node.js local interop test (`hyperswarm_cross_language_connect`)
-2. `cargo test -p peeroxide-cli --test live_commands -- --ignored` — live public HyperDHT network tests (lookup, announce, cp, dd)
 
-Do not mark work complete until both suites are green.
+Do not mark work complete until the workspace suite is green.
 
 ## Task Artifacts
 
@@ -113,7 +91,7 @@ If such a file appears, verify with the human that its inclusion is intentional 
 
 The full checklist is in [CONTRIBUTING.md](./CONTRIBUTING.md). **Check it before opening a PR or merging.** Key gates:
 
-- Both test suites green (see Test Completeness above)
+- Workspace tests green (see Test Completeness above)
 - Clippy clean
 - No API breaking changes without explicit human approval
 - No task-artifact files in the branch (see Task Artifacts above)

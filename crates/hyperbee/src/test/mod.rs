@@ -1,22 +1,8 @@
-#![cfg(test)]
 //! utils used for tests
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::OnceCell;
-
 use crate::{min_keys, SharedNode, Tree, MAX_KEYS};
-
-#[allow(dead_code)]
-static INIT_LOG: OnceCell<()> = OnceCell::const_new();
-#[allow(dead_code)]
-pub async fn setup_logs() {
-    INIT_LOG
-        .get_or_init(|| async {
-            tracing_subscriber::fmt::init();
-        })
-        .await;
-}
 
 fn is_sorted(arr: &[Vec<u8>]) {
     for i in 0..arr.len() {
@@ -210,10 +196,5 @@ fn deterministic_rand_test() {
 }
 
 pub fn i32_key_vec(i: i32) -> Vec<u8> {
-    i.clone().to_string().as_bytes().to_vec()
-}
-
-#[allow(dead_code)]
-pub fn vec_key_to_i32(i: Vec<u8>) -> i32 {
-    String::from_utf8(i).unwrap().parse::<i32>().unwrap()
+    i.to_string().as_bytes().to_vec()
 }

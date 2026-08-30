@@ -4,7 +4,6 @@ members = [
     "libudx",
     "peeroxide-dht",
     "peeroxide",
-    "peeroxide-cli",
 ]
 
 [workspace.package]
@@ -14,7 +13,7 @@ rust-version = "1.85"
 repository = "https://github.com/Rightbracket/peeroxide"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"

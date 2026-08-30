@@ -877,32 +877,6 @@ impl Hypercore {
         options
     }
 
-    #[cfg(feature = "shared-core")]
-    async fn build_sparse_dependency(&mut self, storage: Storage) -> Result<Self, HypercoreError> {
-        self.ensure_open()?;
-        self.flush().await?;
-        let length = self.tree.length;
-        let fork = self.tree.fork;
-        let authenticated_head = self.header.tree.clone();
-
-        let mut branch = Self::new(storage, self.dependency_branch_options(false)).await?;
-        if length != 0 {
-            branch
-                .stage_sparse_dependency_from(self, length, fork)
-                .await?;
-        }
-        // `stage_sparse_dependency_from` reconstructs exactly the authenticated
-        // roots/byte length but intentionally does not manufacture a signature.
-        // Carry the already verified dependency head from the source session.
-        branch.header.tree = authenticated_head;
-        branch.header.key_pair = None;
-        branch.key_pair = None;
-        branch.writable = false;
-        branch.readonly = true;
-        branch.flush().await?;
-        Ok(branch)
-    }
-
     /// Create a copy-on-write dependency branch without copying block data,
     /// bitfield pages, marks, or historical tree pages.
     ///

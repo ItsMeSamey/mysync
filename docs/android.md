@@ -8,8 +8,9 @@ through `RustBridge.nativeRequest` without waiting for a Kotlin-specific API.
 
 ## Requirements
 
-- Android Studio with Android SDK 35 and NDK installed
+- Android Studio with Android SDK 37.1 and NDK installed
 - JDK 17
+- Gradle 9.5 or newer
 - Rust target: `rustup target add aarch64-linux-android x86_64-linux-android`
 - cargo-ndk: `cargo install cargo-ndk`
 
@@ -17,7 +18,7 @@ Set `ANDROID_HOME` and `ANDROID_NDK_HOME`, then build:
 
 ```bash
 cd android
-./gradlew assembleDebug
+gradle assembleDebug
 ```
 
 The Gradle `preBuild` task invokes cargo-ndk and places both ARM64 and x86_64

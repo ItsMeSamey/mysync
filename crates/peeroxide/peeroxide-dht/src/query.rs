@@ -4,7 +4,6 @@
 //! A `Query` is a state machine driven by the DHT node event loop.
 
 #![allow(missing_docs)]
-#![allow(dead_code)]
 #![deny(clippy::all)]
 
 use std::collections::HashMap;
@@ -66,10 +65,6 @@ pub struct QueryResult {
     pub replies: Vec<QueryReply>,
     /// Up to K closest nodes found, sorted by XOR distance to target.
     pub closest_replies: Vec<QueryReply>,
-    /// Number of successful replies received.
-    pub successes: u32,
-    /// Number of error / timeout replies.
-    pub errors: u32,
     /// For commit queries, whether at least one phase-2 commit completed
     /// successfully. Always true for non-commit queries.
     pub commit_ok: bool,
@@ -125,9 +120,6 @@ enum SeenState {
 /// - Check [`Query::is_finished`] after each call; if true, the result has been
 ///   sent via the oneshot channel and the query may be dropped.
 pub(crate) struct Query {
-    /// Unique query ID — used by the DhtNode to route TIDs.
-    #[allow(dead_code)]
-    pub id: u64,
     /// Query target (32-byte hash).
     pub target: NodeId,
     internal: bool,
@@ -175,7 +167,6 @@ impl Query {
     /// `add_from_table` path.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        id: u64,
         target: NodeId,
         internal: bool,
         command: u64,
@@ -187,7 +178,6 @@ impl Query {
         own_id: NodeId,
     ) -> Self {
         Self {
-            id,
             target,
             internal,
             command,
@@ -597,8 +587,6 @@ impl Query {
             let _ = tx.send(QueryResult {
                 replies: self.replies.clone(),
                 closest_replies: self.closest_replies.clone(),
-                successes: self.successes,
-                errors: self.errors,
                 commit_ok: !self.commit || self.commit_successes > 0,
             });
         }
@@ -780,20 +768,6 @@ pub(crate) fn parse_bootstrap_str(s: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
-/// Resolve bootstrap strings to `ip:port` form.
-///
-/// For each entry, tries the suggested IP (before `@`) first. If absent or
-/// not a valid IP, falls back to async DNS resolution of the hostname.
-pub(crate) async fn resolve_bootstrap_nodes(raw: &[String]) -> Vec<String> {
-    let mut resolved = Vec::with_capacity(raw.len());
-    for s in raw {
-        if let Some((host, port)) = resolve_one_bootstrap(s).await {
-            resolved.push(format!("{host}:{port}"));
-        }
-    }
-    resolved
-}
-
 /// Resolve bootstrap nodes while retaining a DNS fallback for entries in
 /// `suggestedIP@hostname:port` form. The suggested address remains the first
 /// address queried; callers can activate the fallback if that request times
@@ -889,7 +863,7 @@ mod tests {
     fn make_query_with_k(target: NodeId, k: usize) -> (Query, oneshot::Receiver<QueryResult>) {
         let (tx, rx) = oneshot::channel();
         let table = make_table();
-        let mut q = Query::new(1, target, true, 2, None, 3, false, tx, table, [0u8; 32]);
+        let mut q = Query::new(target, true, 2, None, 3, false, tx, table, [0u8; 32]);
         q.k = k;
         (q, rx)
     }
@@ -1122,7 +1096,6 @@ mod tests {
         let target = [0u8; 32];
         let (tx, mut rx) = oneshot::channel();
         let mut q = Query::new(
-            1,
             target,
             false,
             1,
@@ -1152,7 +1125,6 @@ mod tests {
         let target = [0u8; 32];
         let (tx, mut rx) = oneshot::channel();
         let mut q = Query::new(
-            1,
             target,
             false,
             1,
@@ -1340,7 +1312,7 @@ mod tests {
 
         let table_arc = Arc::new(Mutex::new(table));
         let mut q = Query::new(
-            1, target, true, 2, None, 10, false, tx, table_arc, [0u8; 32],
+            target, true, 2, None, 10, false, tx, table_arc, [0u8; 32],
         );
         assert!(q.pending.is_empty());
 
@@ -1373,18 +1345,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resolve_bootstrap_ip_passthrough() {
-        let result = resolve_bootstrap_nodes(&["1.2.3.4:1234".to_string()]).await;
-        assert_eq!(result, vec!["1.2.3.4:1234"]);
-    }
-
-    #[tokio::test]
-    async fn test_resolve_bootstrap_suggested_ip_preferred() {
-        let result = resolve_bootstrap_nodes(&["10.0.0.1@example.invalid:9999".to_string()]).await;
-        assert_eq!(result, vec!["10.0.0.1:9999"]);
-    }
-
-    #[tokio::test]
     async fn suggested_bootstrap_keeps_dns_fallback_for_timeout_recovery() {
         let (resolved, fallbacks) =
             resolve_bootstrap_nodes_with_fallbacks(&["192.0.2.10@localhost:9999".to_string()])
@@ -1396,15 +1356,4 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_resolve_bootstrap_hostname_only() {
-        let result = resolve_bootstrap_nodes(&["localhost:5555".to_string()]).await;
-        assert_eq!(result, vec!["127.0.0.1:5555"]);
-    }
-
-    #[tokio::test]
-    async fn test_resolve_bootstrap_bad_hostname_skipped() {
-        let result = resolve_bootstrap_nodes(&["doesnotexist.invalid:1234".to_string()]).await;
-        assert!(result.is_empty());
-    }
 }

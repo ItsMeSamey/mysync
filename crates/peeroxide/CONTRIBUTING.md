@@ -8,7 +8,6 @@ This project is a Rust implementation of the Hyperswarm stack, focusing on wire 
 | `libudx` | Reliable UDP transport with BBR congestion control | crates.io |
 | `peeroxide-dht` | Kademlia DHT, Noise handshakes, hole-punching, relay | crates.io |
 | `peeroxide` | High-level swarm and topic-based discovery | crates.io |
-| `peeroxide-cli` | CLI toolkit: lookup, announce, ping, cp, dd | crates.io (binary) |
 
 ## Development Requirements
 
@@ -23,14 +22,12 @@ cargo build --workspace
 
 ## Testing
 
-Two suites must pass before merging:
+The workspace suite must pass before merging:
 
 ```bash
 # Unit tests, integration tests, Node.js local interop
 cargo test --workspace
 
-# Live public HyperDHT network tests (requires internet)
-cargo test -p peeroxide-cli --test live_commands -- --ignored
 ```
 
 Before running tests, install the Node.js dependencies once:
@@ -63,7 +60,7 @@ For *new* public types/functions/modules, see [`VISIBILITY_POLICY.md`](./VISIBIL
 
 ### Before opening a PR
 
-- [ ] Both test suites pass locally (see Testing above)
+- [ ] Workspace tests pass locally (see Testing above)
 - [ ] Clippy clean
 - [ ] No public API breaking changes without maintainer approval
 - [ ] New/changed public API in `libudx`, `peeroxide-dht`, or `peeroxide` reviewed against `VISIBILITY_POLICY.md` (visibility + `#[non_exhaustive]` per the type-role taxonomy)
@@ -77,11 +74,6 @@ For *new* public types/functions/modules, see [`VISIBILITY_POLICY.md`](./VISIBIL
 - [ ] GitHub Actions CI is green (all checks pass)
 - [ ] PR has been reviewed and approved
 
-## Release Process
-
-Releases are managed by [release-plz](https://release-plz.eplr.dev/). On merge to `main`, release-plz opens a release PR with version bumps and changelog entries. Merging that PR publishes to crates.io automatically. Do not run `cargo publish` manually.
-
-For `peeroxide-cli` specifically, each `peeroxide-cli-v*` tag pushed by release-plz also triggers `.github/workflows/binary-release.yml`, which builds the `peeroxide` binary for four targets (macOS arm64, macOS x86_64, Linux x86_64, Linux aarch64) and attaches `.tar.gz` archives plus `.sha256` sidecars to the GitHub Release. The [Homebrew tap](https://github.com/Rightbracket/homebrew-peeroxide) polls those Release assets on its own schedule and opens same-repo bump PRs — no cross-repo automation runs from this side. Cutting a new `peeroxide-cli-v*` tag is the only step required to ship a new Homebrew release.
 
 ## Licensing
 

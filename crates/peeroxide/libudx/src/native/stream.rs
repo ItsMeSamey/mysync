@@ -1531,7 +1531,6 @@ pub struct UdxStream {
     incoming_rx: Mutex<Option<mpsc::Receiver<IncomingPacket>>>,
     pub(crate) read_rx: Option<mpsc::Receiver<StreamEvent>>,
     message_rx: Option<mpsc::Receiver<Vec<u8>>>,
-    #[allow(dead_code)]
     close_rx: Option<oneshot::Receiver<()>>,
     write_lock: tokio::sync::Mutex<()>,
 }

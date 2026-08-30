@@ -6,7 +6,99 @@
 
 #[allow(dead_code)]
 mod messages {
-    include!(concat!(env!("OUT_DIR"), "/_.rs"));
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct YoloIndex {
+        #[prost(message, repeated, tag = "1")]
+        pub levels: Vec<yolo_index::Level>,
+    }
+
+    pub mod yolo_index {
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct Level {
+            #[prost(uint64, repeated, packed = "true", tag = "1")]
+            pub keys: Vec<u64>,
+            #[prost(uint64, repeated, packed = "true", tag = "2")]
+            pub children: Vec<u64>,
+        }
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct Header {
+        #[prost(string, required, tag = "1")]
+        pub protocol: String,
+        #[prost(message, optional, tag = "2")]
+        pub metadata: Option<header::Metadata>,
+    }
+
+    pub mod header {
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct Metadata {
+            #[prost(bytes = "vec", optional, tag = "1")]
+            pub content_feed: Option<Vec<u8>>,
+            #[prost(bytes = "vec", optional, tag = "2")]
+            pub user_data: Option<Vec<u8>>,
+        }
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct Node {
+        #[prost(bytes = "vec", required, tag = "1")]
+        pub index: Vec<u8>,
+        #[prost(bytes = "vec", required, tag = "2")]
+        pub key: Vec<u8>,
+        #[prost(bytes = "vec", optional, tag = "3")]
+        pub value: Option<Vec<u8>>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct Extension {
+        #[prost(message, optional, tag = "1")]
+        pub cache: Option<extension::Cache>,
+        #[prost(message, optional, tag = "2")]
+        pub get: Option<extension::Get>,
+        #[prost(message, optional, tag = "3")]
+        pub iterator: Option<extension::Iterator>,
+    }
+
+    pub mod extension {
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct Get {
+            #[prost(uint64, optional, tag = "1")]
+            pub version: Option<u64>,
+            #[prost(bytes = "vec", optional, tag = "2")]
+            pub key: Option<Vec<u8>>,
+        }
+
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct Iterator {
+            #[prost(uint64, optional, tag = "1")]
+            pub version: Option<u64>,
+            #[prost(bytes = "vec", optional, tag = "2")]
+            pub gte: Option<Vec<u8>>,
+            #[prost(bytes = "vec", optional, tag = "3")]
+            pub gt: Option<Vec<u8>>,
+            #[prost(bytes = "vec", optional, tag = "4")]
+            pub lte: Option<Vec<u8>>,
+            #[prost(bytes = "vec", optional, tag = "5")]
+            pub lt: Option<Vec<u8>>,
+            #[prost(uint64, optional, tag = "6")]
+            pub limit: Option<u64>,
+            #[prost(bool, optional, tag = "7")]
+            pub reverse: Option<bool>,
+            #[prost(uint64, repeated, packed = "true", tag = "8")]
+            pub checkpoint: Vec<u64>,
+        }
+
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct Cache {
+            #[prost(uint64, required, tag = "1")]
+            pub start: u64,
+            #[prost(uint64, required, tag = "2")]
+            pub end: u64,
+            #[prost(uint64, repeated, packed = "true", tag = "3")]
+            pub blocks: Vec<u64>,
+        }
+    }
 }
 mod api;
 mod blocks;
@@ -14,18 +106,15 @@ mod changes;
 mod del;
 mod error;
 mod extension;
-#[cfg(feature = "ffi")]
-pub mod ffi;
 mod hb;
 mod keys;
 pub mod prefixed;
 mod put;
+#[cfg(test)]
 mod test;
 pub mod traverse;
 mod tree;
 
-#[cfg(feature = "clib")]
-mod external;
 
 use std::{
     fmt::Debug,
@@ -77,7 +166,6 @@ impl KeyValue {
     }
 }
 
-#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// Data related to a key value pair within the [`Hyperbee`].
 pub struct KeyValueData {
@@ -424,10 +512,3 @@ where
         current_node = next_node;
     }
 }
-
-#[cfg(feature = "ffi")]
-mod uniffi_scaffolding {
-    uniffi::setup_scaffolding!();
-}
-#[cfg(feature = "ffi")]
-pub use uniffi_scaffolding::*;

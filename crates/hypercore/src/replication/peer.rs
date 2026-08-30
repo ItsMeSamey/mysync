@@ -507,7 +507,7 @@ impl Peer {
             remote_requests: HashMap::new(),
             receiver_priority: Vec::new(),
             receiver_queue: VecDeque::new(),
-            rng: StdRng::from_entropy(),
+            rng: StdRng::from_rng(&mut rand::rng()),
             invalid_requests: 0,
             remote_fork: 0,
             remote_length: 0,
@@ -1010,7 +1010,7 @@ impl Peer {
                     end: seek.end,
                 });
                 let handle = self.want_handle(request);
-                let offset = seek.start + self.rng.gen_range(0..len);
+                let offset = seek.start + self.rng.random_range(0..len);
                 for step in 0..len {
                     // Preserve Hypercore 11.35.2's exact wrap condition. It is
                     // intentionally `>` rather than `>=`, so `end` itself can
@@ -1321,7 +1321,7 @@ impl Peer {
             return None;
         }
         let len = end - want.start;
-        let offset = want.start + self.rng.gen_range(0..len);
+        let offset = want.start + self.rng.random_range(0..len);
         let mut selected = None;
         for step in 0..len {
             let relative = ((offset - want.start) as u128 + step as u128) % len as u128;

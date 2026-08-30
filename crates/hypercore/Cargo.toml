@@ -22,21 +22,17 @@ edition = "2024"
 
 [dependencies]
 blake2 = "0.10"
-byteorder = "1"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-getrandom = { version = "0.2", features = ["js"] }
+ed25519-dalek = "2"
 thiserror = "1"
 tracing = "0.1"
 compact-encoding = "2"
 flat-tree = "6"
-merkle-tree-stream =  "0.12"
-pretty-hash = "0.4"
-rand = "0.8"
+rand = "0.9"
 random-access-memory = "3"
 random-access-storage = "5"
 sha2 = "0.10"
 salsa20 = "0.11"
-futures = "0.3"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 futures-timer = "3.0.4"
 async-trait = "0.1"
 crc32fast = "1"
@@ -67,7 +63,6 @@ tokio-test = "0.4"
 sha2 = "0.10"
 criterion = { version = "0.4", features = ["async_std", "async_tokio"] }
 test-log = { version = "0.2.11", default-features = false, features = ["trace"] }
-tracing-subscriber = { version = "0.3.16", features = ["env-filter", "fmt"] }
 
 [features]
 default = ["tokio", "sparse", "replication", "shared-core", "cache"]

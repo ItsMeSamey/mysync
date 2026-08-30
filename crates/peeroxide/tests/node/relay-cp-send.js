@@ -12,7 +12,7 @@
 // --relay-through forces every connection through the given blind-relay
 // pubkey via Hyperswarm's `relayThrough` option (a function that always
 // returns the pubkey, ignoring the `force` flag — the Node-side
-// equivalent of peeroxide-cli's unconditional `PEEROXIDE_FORCE_RELAY`),
+// equivalent of an unconditional forced-relay test mode),
 // so this only succeeds if the relay genuinely bridges the connection.
 
 const fs = require('fs')

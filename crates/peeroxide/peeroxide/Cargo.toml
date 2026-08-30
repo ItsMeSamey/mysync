@@ -23,7 +23,7 @@ thiserror = { workspace = true }
 rand = "0.9"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util", "signal"] }
+tokio = { workspace = true, features = ["test-util", "signal", "rt-multi-thread"] }
 tracing-subscriber = { workspace = true }
 hex = { workspace = true }
 serde_json = { workspace = true }

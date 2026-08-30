@@ -1656,9 +1656,10 @@ async fn commit_atomic_state(
         let prepared = src
             .storage
             .prepared_corestore_transaction()
-            .into_iter()
-            .collect::<Vec<_>>();
-        crate::storage::commit_prepared_corestore(&prepared)?;
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Corestore atom participant has no staged transaction".into(),
+            })?;
+        crate::storage::commit_prepared_corestore(std::slice::from_ref(&prepared))?;
         src.storage
             .finalize_corestore_transaction_after_external_commit()?;
         src.storage.begin_transaction()?;

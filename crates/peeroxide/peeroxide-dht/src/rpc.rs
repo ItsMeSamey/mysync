@@ -715,7 +715,6 @@ impl DhtHandle {
     /// from the puncher socket's own UDP binding, since the reflexive
     /// observation must reflect that socket's NAT mapping — not the
     /// main DHT socket's. No automatic retry.
-    #[allow(dead_code)] // wired by T6 (Nat::auto_sample)
     pub(crate) async fn ping_via_socket(
         &self,
         target: Ipv4Peer,
@@ -1242,7 +1241,6 @@ impl DhtNode {
         self.bootstrap_query_id = Some(query_id);
 
         let mut q = Query::new(
-            query_id,
             own_id,
             true,
             CMD_FIND_NODE,
@@ -2156,7 +2154,6 @@ impl DhtNode {
         let concurrency = (self.config.concurrency / 8).max(2);
 
         let mut q = Query::new(
-            query_id,
             target,
             true,
             CMD_FIND_NODE,
@@ -2596,7 +2593,6 @@ impl DhtNode {
         self.next_query_id += 1;
 
         let mut q = Query::new(
-            query_id,
             target,
             internal,
             command,

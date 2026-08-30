@@ -950,7 +950,10 @@ enum CorestoreOp {
 /// write without using the native FFI from this crate.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CorestoreBatch {
-    ops: Vec<CorestoreOp>,
+    // Overlay snapshots, prepared commits, and Corestore snapshots frequently
+    // need the same immutable logical operations at once. Share that operation
+    // list and copy it only if one of those views later diverges.
+    ops: Arc<Vec<CorestoreOp>>,
 }
 
 impl CorestoreBatch {
@@ -960,29 +963,29 @@ impl CorestoreBatch {
         key: K,
         value: V,
     ) {
-        self.ops.push(CorestoreOp::Put(
+        Arc::make_mut(&mut self.ops).push(CorestoreOp::Put(
             Arc::from(key.as_ref()),
             Arc::from(value.as_ref()),
         ));
     }
 
     fn delete_cf<K: AsRef<[u8]>>(&mut self, _cf: &rocksdb::ColumnFamily, key: K) {
-        self.ops.push(CorestoreOp::Delete(Arc::from(key.as_ref())));
+        Arc::make_mut(&mut self.ops).push(CorestoreOp::Delete(Arc::from(key.as_ref())));
     }
 
     fn delete_range_cf<K: AsRef<[u8]>>(&mut self, _cf: &rocksdb::ColumnFamily, from: K, to: K) {
-        self.ops.push(CorestoreOp::DeleteRange(
+        Arc::make_mut(&mut self.ops).push(CorestoreOp::DeleteRange(
             Arc::from(from.as_ref()),
             Arc::from(to.as_ref()),
         ));
     }
 
-    fn extend(&mut self, other: &Self) {
-        self.ops.extend(other.ops.iter().cloned());
-    }
-
-    fn append_owned(&mut self, mut other: Self) {
-        self.ops.append(&mut other.ops);
+    fn append_owned(&mut self, other: Self) {
+        let target = Arc::make_mut(&mut self.ops);
+        match Arc::try_unwrap(other.ops) {
+            Ok(mut source) => target.append(&mut source),
+            Err(source) => target.extend(source.iter().cloned()),
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -994,18 +997,13 @@ impl CorestoreBatch {
 /// owns one logical batch, while all atomized sessions in the same Corestore
 /// read through the union of those unflushed batches before falling back to
 /// RocksDB. This is the storage-level equivalent of hypercore-storage's View.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct CorestoreOverlayEntry {
     staged: CorestoreBatch,
     direct: CorestoreBatch,
 }
 
 impl CorestoreOverlayEntry {
-    fn append_to(&self, batch: &mut CorestoreBatch) {
-        batch.extend(&self.staged);
-        batch.extend(&self.direct);
-    }
-
     fn is_empty(&self) -> bool {
         self.staged.is_empty() && self.direct.is_empty()
     }
@@ -1085,7 +1083,23 @@ impl CorestoreOverlayReader {
     }
 
     fn append(&self, owner: u64, batch: CorestoreBatch) {
-        if batch.is_empty() {
+        match Arc::try_unwrap(batch.ops) {
+            Ok(ops) => self.append_ops(owner, ops),
+            Err(ops) => self.append_ops(owner, ops.iter().cloned()),
+        }
+    }
+
+    fn append_cloned(&self, owner: u64, batch: &CorestoreBatch) {
+        self.append_ops(owner, batch.ops.iter().cloned());
+    }
+
+    fn append_op(&self, owner: u64, op: CorestoreOp) {
+        self.append_ops(owner, std::iter::once(op));
+    }
+
+    fn append_ops(&self, owner: u64, ops: impl IntoIterator<Item = CorestoreOp>) {
+        let mut ops = ops.into_iter().peekable();
+        if ops.peek().is_none() {
             return;
         }
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
@@ -1098,7 +1112,7 @@ impl CorestoreOverlayReader {
             .insert(owner, sequence)
             .and_then(|previous| batches.by_sequence.remove(&previous))
             .map_or_else(CorestoreOverlayEntry::default, |(_, entry)| entry);
-        entry.direct.append_owned(batch);
+        Arc::make_mut(&mut entry.direct.ops).extend(ops);
         batches.by_sequence.insert(sequence, (owner, entry));
     }
 
@@ -1112,18 +1126,27 @@ impl CorestoreOverlayReader {
         }
     }
 
-    fn snapshot_batches(&self) -> Vec<(u64, CorestoreBatch)> {
-        self.batches
+    fn frozen(&self, base: Arc<dyn CorestoreReader>) -> Arc<Self> {
+        // CorestoreBatch operation lists are immutable/COW, so freezing an atom
+        // view only needs to clone the small sequence map and Arc handles. Avoid
+        // concatenating every staged/direct operation into scratch vectors.
+        let by_sequence = self
+            .batches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .by_sequence
-            .values()
-            .map(|(owner, entry)| {
-                let mut batch = CorestoreBatch::default();
-                entry.append_to(&mut batch);
-                (*owner, batch)
-            })
-            .collect()
+            .clone();
+        Arc::new(Self {
+            base,
+            batches: StdMutex::new(CorestoreOverlayState {
+                by_sequence,
+                // Frozen readers are never mutated, so an owner lookup index
+                // would only duplicate bookkeeping that reads do not consult.
+                owner_sequence: HashMap::new(),
+            }),
+            sequence: AtomicU64::new(0),
+            owners: AtomicU64::new(1),
+        })
     }
 }
 
@@ -1217,7 +1240,7 @@ impl CorestoreReader for CorestoreOverlayReader {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for (_, entry) in batches.by_sequence.values() {
-                for op in entry.staged.ops.iter().chain(&entry.direct.ops) {
+                for op in entry.staged.ops.iter().chain(entry.direct.ops.iter()) {
                     order = order.checked_add(1).ok_or_else(|| HypercoreError::InvalidOperation {
                         context: "Corestore overlay operation order overflow".into(),
                     })?;
@@ -1367,7 +1390,9 @@ struct CorestoreTransaction {
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedCorestoreCommit {
     db: Arc<CorestoreDb>,
-    batch: CorestoreBatch,
+    // Preserve staged-then-direct publication order without concatenating the
+    // two logical operation lists into another temporary Vec.
+    batches: [CorestoreBatch; 2],
 }
 
 #[derive(Debug)]
@@ -1838,7 +1863,7 @@ impl CorestoreDb {
         let cf = self.cf()?;
         let mut rocks = RocksWriteBatch::default();
         for batch in batches {
-            for op in &batch.ops {
+            for op in batch.ops.iter() {
                 match op {
                     CorestoreOp::Put(key, value) => {
                         rocks.put_cf(cf, key.as_ref(), value.as_ref())
@@ -2832,25 +2857,6 @@ fn tree_block_span_for_offset_lazy(
     Ok(None)
 }
 
-fn tree_block_for_offset_lazy(
-    reader: &dyn CorestoreReader,
-    data_pointer: u64,
-    dependencies: &[DependencyRecord],
-    cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
-    tree_length: u64,
-    offset: u64,
-) -> Result<Option<u64>, HypercoreError> {
-    Ok(tree_block_span_for_offset_lazy(
-        reader,
-        data_pointer,
-        dependencies,
-        cache,
-        tree_length,
-        offset,
-    )?
-    .map(|(index, _, _)| index))
-}
-
 fn for_each_data_span_lazy(
     reader: &dyn CorestoreReader,
     data_pointer: u64,
@@ -3196,10 +3202,6 @@ impl CorestoreRuntime {
         Ok(storage)
     }
 
-    pub(crate) fn is_default_view(&self) -> bool {
-        self.binding.as_ref().is_none_or(CoreBinding::is_default)
-    }
-
     pub(crate) fn dependency_length(&self) -> Option<u64> {
         self.binding
             .as_ref()?
@@ -3323,15 +3325,23 @@ impl CorestoreRuntime {
     }
 
     fn push_transaction_direct_op(&mut self, op: CorestoreOp) -> Result<(), HypercoreError> {
-        let transaction = self.transaction.as_mut().ok_or_else(|| {
-            HypercoreError::InvalidOperation {
+        if self.transaction.is_none() {
+            return Err(HypercoreError::InvalidOperation {
                 context: "No Corestore storage transaction is active".into(),
-            }
-        })?;
-        transaction.direct.ops.push(op.clone());
-        if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
-            view.append(owner, CorestoreBatch { ops: vec![op] });
+            });
         }
+        if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
+            view.append_op(owner, op.clone());
+        }
+        Arc::make_mut(
+            &mut self
+                .transaction
+                .as_mut()
+                .expect("transaction checked above")
+                .direct
+                .ops,
+        )
+        .push(op);
         Ok(())
     }
 
@@ -3345,16 +3355,6 @@ impl CorestoreRuntime {
         let data_pointer = find_block_dependency(&binding.dependencies, index)
             .map_or(binding.data_pointer, |dependency| dependency.data_pointer);
         self.reader.get(&key_block(data_pointer, index))
-    }
-
-    pub(crate) fn get_local(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
-        let binding = self
-            .binding
-            .as_ref()
-            .ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Cannot read Corestore local data before core initialization".into(),
-            })?;
-        self.reader.get(&key_local(binding.data_pointer, key)?)
     }
 
     pub(crate) fn get_user_data(&self, name: &str) -> Result<Option<Vec<u8>>, HypercoreError> {
@@ -3417,10 +3417,9 @@ impl CorestoreRuntime {
         let key = key_user_data(binding.data_pointer, name);
         let mut batch = CorestoreBatch::default();
         match value {
-            Some(value) => batch
-                .ops
+            Some(value) => Arc::make_mut(&mut batch.ops)
                 .push(CorestoreOp::Put(Arc::from(key), Arc::from(value))),
-            None => batch.ops.push(CorestoreOp::Delete(Arc::from(key))),
+            None => Arc::make_mut(&mut batch.ops).push(CorestoreOp::Delete(Arc::from(key))),
         }
         self.apply_direct_batch(batch)
     }
@@ -3437,63 +3436,8 @@ impl CorestoreRuntime {
         // next subspace as the exclusive end exactly like the JS range key.
         let end = key_parts(&[TL_DATA, binding.data_pointer, DATA_LOCAL]);
         let mut batch = CorestoreBatch::default();
-        batch
-            .ops
+        Arc::make_mut(&mut batch.ops)
             .push(CorestoreOp::DeleteRange(Arc::from(prefix), Arc::from(end)));
-        self.apply_direct_batch(batch)
-    }
-
-    pub(crate) fn put_local(&mut self, key: &[u8], value: &[u8]) -> Result<(), HypercoreError> {
-        let binding = self
-            .binding
-            .as_ref()
-            .ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Cannot write Corestore local data before core initialization".into(),
-            })?;
-        let mut batch = CorestoreBatch::default();
-        batch.ops.push(CorestoreOp::Put(
-            Arc::from(key_local(binding.data_pointer, key)?),
-            Arc::from(value),
-        ));
-        self.apply_direct_batch(batch)
-    }
-
-    pub(crate) fn delete_local(&mut self, key: &[u8]) -> Result<(), HypercoreError> {
-        let binding = self
-            .binding
-            .as_ref()
-            .ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Cannot delete Corestore local data before core initialization".into(),
-            })?;
-        let mut batch = CorestoreBatch::default();
-        batch
-            .ops
-            .push(CorestoreOp::Delete(Arc::from(key_local(
-                binding.data_pointer,
-                key,
-            )?)));
-        self.apply_direct_batch(batch)
-    }
-
-    pub(crate) fn delete_local_range(
-        &mut self,
-        start: &[u8],
-        end: Option<&[u8]>,
-    ) -> Result<(), HypercoreError> {
-        let binding = self
-            .binding
-            .as_ref()
-            .ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Cannot clear Corestore local data before core initialization".into(),
-            })?;
-        let mut batch = CorestoreBatch::default();
-        batch.ops.push(CorestoreOp::DeleteRange(
-            Arc::from(key_local(binding.data_pointer, start)?),
-            Arc::from(match end {
-                Some(end) => key_local(binding.data_pointer, end)?,
-                None => key_local_end(binding.data_pointer),
-            }),
-        ));
         self.apply_direct_batch(batch)
     }
 
@@ -3505,7 +3449,7 @@ impl CorestoreRuntime {
         }
         if let Some(transaction) = self.transaction.as_mut() {
             if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
-                view.append(owner, batch.clone());
+                view.append_cloned(owner, &batch);
             }
             transaction.direct.append_owned(batch);
             return Ok(());
@@ -3673,55 +3617,6 @@ impl CorestoreRuntime {
         open_runtime_storage(runtime).await
     }
 
-    pub(crate) fn delete_sessions(&self) -> Result<(), HypercoreError> {
-        if self.snapshotted {
-            return Err(HypercoreError::InvalidOperation {
-                context: "Cannot delete sessions through a Corestore snapshot".into(),
-            });
-        }
-        let parent = self
-            .binding
-            .as_ref()
-            .ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Cannot delete Corestore sessions before the core is initialized".into(),
-            })?;
-        let sessions = self
-            .db
-            .get(&key_core_sessions(parent.core_pointer))?
-            .map(|raw| decode_sessions(&raw))
-            .transpose()?
-            .unwrap_or_default();
-        let _guard = self
-            .db
-            .write_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cf = self.db.cf()?;
-        // JS publishes the empty CORE_SESSIONS list first, then removes each
-        // session namespace. A crash between these writes is observable and
-        // recoverable, so keep the same two-step lifecycle.
-        let mut detach = CorestoreBatch::default();
-        detach.put_cf(
-            cf,
-            key_core_sessions(parent.core_pointer),
-            encode_sessions(&[]),
-        );
-        self.db.write(&detach)?;
-        let mut batch = CorestoreBatch::default();
-        for session in sessions {
-            let end = session
-                .data_pointer
-                .checked_add(1)
-                .ok_or_else(|| overflow("data pointer"))?;
-            batch.delete_range_cf(
-                cf,
-                key_parts(&[TL_DATA, session.data_pointer]),
-                key_parts(&[TL_DATA, end]),
-            );
-        }
-        self.db.write(&batch)
-    }
-
     pub(crate) fn advance_named_dependency(
         &mut self,
         gc_start: u64,
@@ -3805,11 +3700,7 @@ impl CorestoreRuntime {
         // onto the snapshot base so later writes cannot leak in while staged
         // writes remain visible to the snapshot.
         let reader: Arc<dyn CorestoreReader> = if let Some(view) = self.atom_view.as_ref() {
-            let frozen = CorestoreOverlayReader::new(physical);
-            for (owner, batch) in view.snapshot_batches() {
-                frozen.replace(owner, batch);
-            }
-            frozen
+            view.frozen(physical)
         } else if let Some(staged) = self
             .transaction
             .as_ref()
@@ -4002,41 +3893,31 @@ impl CorestoreRuntime {
     }
 
     pub(crate) fn commit_transaction(&mut self) -> Result<(), HypercoreError> {
-        let mut transaction =
+        let transaction =
             self.transaction
                 .take()
                 .ok_or_else(|| HypercoreError::InvalidOperation {
                     context: "No Corestore storage transaction is active".into(),
                 })?;
 
-        // The ordinary single-core path owns the transaction. Move its operation
-        // arrays into the physical write rather than cloning every Arc-bearing op
-        // merely to keep a retry copy. RocksDB borrows the assembled batch, so on
-        // failure split it back into the staged/direct components before returning.
-        let mut batch = transaction
-            .staged
-            .as_mut()
-            .map_or_else(CorestoreBatch::default, |staged| {
-                std::mem::take(&mut staged.batch)
-            });
-        let staged_len = batch.ops.len();
-        batch.append_owned(std::mem::take(&mut transaction.direct));
-
-        if !batch.is_empty() {
+        let staged = transaction.staged.as_ref().map(|staged| &staged.batch);
+        let direct = &transaction.direct;
+        if staged.is_some_and(|batch| !batch.is_empty()) || !direct.is_empty() {
             let result = {
                 let _guard = self
                     .db
                     .write_lock
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                self.db.write(&batch)
+                match staged {
+                    Some(staged) if !staged.is_empty() && !direct.is_empty() => {
+                        self.db.write_batches([staged, direct])
+                    }
+                    Some(staged) if !staged.is_empty() => self.db.write(staged),
+                    _ => self.db.write(direct),
+                }
             };
             if let Err(error) = result {
-                let direct = batch.ops.split_off(staged_len);
-                transaction.direct.ops = direct;
-                if let Some(staged) = transaction.staged.as_mut() {
-                    staged.batch = batch;
-                }
                 self.transaction = Some(transaction);
                 return Err(error);
             }
@@ -4048,14 +3929,14 @@ impl CorestoreRuntime {
 
     pub(crate) fn prepared_transaction(&self) -> Option<PreparedCorestoreCommit> {
         let transaction = self.transaction.as_ref()?;
-        let mut batch = transaction
+        let staged = transaction
             .staged
             .as_ref()
             .map_or_else(CorestoreBatch::default, |staged| staged.batch.clone());
-        batch.extend(&transaction.direct);
-        (!batch.is_empty()).then(|| PreparedCorestoreCommit {
+        let direct = transaction.direct.clone();
+        (!staged.is_empty() || !direct.is_empty()).then(|| PreparedCorestoreCommit {
             db: self.db.clone(),
-            batch,
+            batches: [staged, direct],
         })
     }
 
@@ -4071,16 +3952,16 @@ impl CorestoreRuntime {
 
     pub(crate) fn take_prepared_transaction(&mut self) -> Option<PreparedCorestoreCommit> {
         let transaction = self.transaction.as_mut()?;
-        let mut batch = transaction
+        let staged = transaction
             .staged
             .as_mut()
             .map_or_else(CorestoreBatch::default, |staged| {
                 std::mem::take(&mut staged.batch)
             });
-        batch.append_owned(std::mem::take(&mut transaction.direct));
-        (!batch.is_empty()).then(|| PreparedCorestoreCommit {
+        let direct = std::mem::take(&mut transaction.direct);
+        (!staged.is_empty() || !direct.is_empty()).then(|| PreparedCorestoreCommit {
             db: self.db.clone(),
-            batch,
+            batches: [staged, direct],
         })
     }
 
@@ -4143,18 +4024,6 @@ impl CorestoreRuntime {
         }
         self.prune_tree_cache();
         Ok(())
-    }
-
-    fn remember_tree(&mut self, index: u64) {
-        let old = self
-            .tree
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&index)
-            .copied();
-        if let Some(transaction) = self.transaction.as_mut() {
-            transaction.tree_undo.entry(index).or_insert(old);
-        }
     }
 
     fn remove_tree_cache_range(&mut self, start: u64, end: Option<u64>) {
@@ -4659,7 +4528,7 @@ impl CorestoreRuntime {
             }
 
             let value: Arc<[u8]> = Arc::from(entry.value.as_slice());
-            batch.ops.push(CorestoreOp::Put(
+            Arc::make_mut(&mut batch.ops).push(CorestoreOp::Put(
                 Arc::from(key_user_data(binding.data_pointer, &entry.key)),
                 value.clone(),
             ));
@@ -5142,8 +5011,14 @@ pub(crate) fn commit_prepared(commits: &[PreparedCorestoreCommit]) -> Result<(),
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     // RocksDB can absorb every participant directly into one native WriteBatch.
-    // Do not clone the prepared logical op arrays into another combined Vec first.
-    first.db.write_batches(commits.iter().map(|commit| &commit.batch))
+    // Do not clone or concatenate prepared logical op arrays. Each participant
+    // publishes its staged batch first and its direct-operation suffix second.
+    first.db.write_batches(
+        commits
+            .iter()
+            .flat_map(|commit| commit.batches.iter())
+            .filter(|batch| !batch.is_empty()),
+    )
 }
 
 async fn block_available(storage: &mut Storage, index: u64) -> Result<bool, HypercoreError> {
@@ -6268,19 +6143,6 @@ fn key_user_data(data: u64, name: &str) -> Vec<u8> {
 fn key_user_data_prefix(data: u64) -> Vec<u8> {
     key_parts(&[TL_DATA, data, DATA_USER_DATA])
 }
-fn key_local(data: u64, bytes: &[u8]) -> Result<Vec<u8>, HypercoreError> {
-    if bytes.len() > 2048 {
-        return Err(HypercoreError::BadArgument {
-            context: "local keys has an upper limit of 2048 bytes atm".into(),
-        });
-    }
-    let mut key = key_parts(&[TL_DATA, data, DATA_LOCAL]);
-    key.extend_from_slice(bytes);
-    Ok(key)
-}
-fn key_local_end(data: u64) -> Vec<u8> {
-    key_parts(&[TL_DATA, data, DATA_LOCAL + 1])
-}
 fn key_group_by_topic(topic: &[u8; 32]) -> Vec<u8> {
     let mut k = key_parts(&[TL_GROUP_BY_TOPIC]);
     k.extend_from_slice(topic);
@@ -6824,6 +6686,22 @@ mod tests {
     }
 
     #[test]
+    fn corestore_batch_clone_shares_ops_until_mutation() {
+        let mut original = CorestoreBatch::default();
+        Arc::make_mut(&mut original.ops).push(CorestoreOp::Put(
+            Arc::from(&b"key"[..]),
+            Arc::from(&b"value"[..]),
+        ));
+        let snapshot = original.clone();
+        assert!(Arc::ptr_eq(&original.ops, &snapshot.ops));
+
+        Arc::make_mut(&mut original.ops).push(CorestoreOp::Delete(Arc::from(&b"key"[..])));
+        assert!(!Arc::ptr_eq(&original.ops, &snapshot.ops));
+        assert_eq!(snapshot.ops.len(), 1);
+        assert_eq!(original.ops.len(), 2);
+    }
+
+    #[test]
     fn overlay_prefix_iteration_preserves_operation_order() {
         let base = StaticCorestoreReader(BTreeMap::from([
             (b"aa".to_vec(), b"base-a".to_vec()),
@@ -6836,21 +6714,21 @@ mod tests {
         overlay.replace_staged(
             owner,
             CorestoreBatch {
-                ops: vec![
+                ops: Arc::new(vec![
                     CorestoreOp::Put(Arc::from(&b"aa"[..]), Arc::from(&b"staged-a"[..])),
                     CorestoreOp::DeleteRange(Arc::from(&b"ab"[..]), Arc::from(&b"ad"[..])),
                     CorestoreOp::Put(Arc::from(&b"ac"[..]), Arc::from(&b"restored-c"[..])),
-                ],
+                ]),
             },
         );
         overlay.append(
             owner,
             CorestoreBatch {
-                ops: vec![
+                ops: Arc::new(vec![
                     CorestoreOp::Put(Arc::from(&b"ab"[..]), Arc::from(&b"direct-b"[..])),
                     CorestoreOp::Delete(Arc::from(&b"aa"[..])),
                     CorestoreOp::Put(Arc::from(&b"ad"[..]), Arc::from(&b"direct-d"[..])),
-                ],
+                ]),
             },
         );
 
@@ -6890,10 +6768,10 @@ mod tests {
         overlay.append(
             owner,
             CorestoreBatch {
-                ops: vec![CorestoreOp::DeleteRange(
+                ops: Arc::new(vec![CorestoreOp::DeleteRange(
                     Arc::from(&b"a9"[..]),
                     Arc::from(&b"b1"[..]),
-                )],
+                )]),
             },
         );
 
@@ -6914,27 +6792,27 @@ mod tests {
         overlay.replace_staged(
             owner,
             CorestoreBatch {
-                ops: vec![CorestoreOp::Put(Arc::from(&b"staged"[..]), Arc::from(&b"old"[..]))],
+                ops: Arc::new(vec![CorestoreOp::Put(Arc::from(&b"staged"[..]), Arc::from(&b"old"[..]))]),
             },
         );
         overlay.append(
             owner,
             CorestoreBatch {
-                ops: vec![CorestoreOp::Put(Arc::from(&b"direct"[..]), Arc::from(&b"kept"[..]))],
+                ops: Arc::new(vec![CorestoreOp::Put(Arc::from(&b"direct"[..]), Arc::from(&b"kept"[..]))]),
             },
         );
+        let frozen = overlay.frozen(Arc::new(EmptyCorestoreReader));
         overlay.replace_staged(
             owner,
             CorestoreBatch {
-                ops: vec![CorestoreOp::Put(Arc::from(&b"staged"[..]), Arc::from(&b"new"[..]))],
+                ops: Arc::new(vec![CorestoreOp::Put(Arc::from(&b"staged"[..]), Arc::from(&b"new"[..]))]),
             },
         );
 
         assert_eq!(overlay.get(b"staged").unwrap().as_deref(), Some(&b"new"[..]));
         assert_eq!(overlay.get(b"direct").unwrap().as_deref(), Some(&b"kept"[..]));
-        let batches = overlay.snapshot_batches();
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].1.ops.len(), 2);
+        assert_eq!(frozen.get(b"staged").unwrap().as_deref(), Some(&b"old"[..]));
+        assert_eq!(frozen.get(b"direct").unwrap().as_deref(), Some(&b"kept"[..]));
     }
 
     #[test]

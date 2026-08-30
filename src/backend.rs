@@ -27,56 +27,72 @@ pub struct BackendWorker {
 
 struct QueuedCommand {
     command: Command,
-    _byte_permit: Arc<OwnedSemaphorePermit>,
+    byte_permit: OwnedSemaphorePermit,
+}
+
+struct BackendReply<T> {
+    result: Result<T, String>,
+    _byte_permit: OwnedSemaphorePermit,
+}
+
+fn send_backend_reply<T>(
+    reply: oneshot::Sender<BackendReply<T>>,
+    result: Result<T, String>,
+    byte_permit: OwnedSemaphorePermit,
+) {
+    let _ = reply.send(BackendReply {
+        result,
+        _byte_permit: byte_permit,
+    });
 }
 
 enum Command {
     Create {
         path: PathBuf,
         kind: ResourceKind,
-        reply: oneshot::Sender<Result<String, String>>,
+        reply: oneshot::Sender<BackendReply<String>>,
     },
     Append {
         path: PathBuf,
         block: Vec<u8>,
-        reply: oneshot::Sender<Result<u64, String>>,
+        reply: oneshot::Sender<BackendReply<u64>>,
     },
     Blocks {
         path: PathBuf,
         start: u64,
         limit: u32,
-        reply: oneshot::Sender<Result<Vec<Vec<u8>>, String>>,
+        reply: oneshot::Sender<BackendReply<Vec<Vec<u8>>>>,
     },
     File {
         path: PathBuf,
         operation: FileOperation,
-        reply: oneshot::Sender<Result<FileResult, String>>,
+        reply: oneshot::Sender<BackendReply<FileResult>>,
     },
     Files {
         path: PathBuf,
         prefix: String,
         max_entries: usize,
-        reply: oneshot::Sender<Result<Files, String>>,
+        reply: oneshot::Sender<BackendReply<Files>>,
     },
     FilePaths {
         path: PathBuf,
         max_entries: usize,
-        reply: oneshot::Sender<Result<FilePaths, String>>,
+        reply: oneshot::Sender<BackendReply<FilePaths>>,
     },
     ValidateFilePaths {
         path: PathBuf,
         max_entries: usize,
-        reply: oneshot::Sender<Result<usize, String>>,
+        reply: oneshot::Sender<BackendReply<usize>>,
     },
     FilePathsPage {
         path: PathBuf,
         after: Option<String>,
         max_entries: usize,
-        reply: oneshot::Sender<Result<FilePaths, String>>,
+        reply: oneshot::Sender<BackendReply<FilePaths>>,
     },
     Close {
         path: PathBuf,
-        reply: oneshot::Sender<Result<(), String>>,
+        reply: oneshot::Sender<BackendReply<()>>,
     },
 }
 
@@ -222,10 +238,7 @@ impl BackendWorker {
                 runtime.block_on(async move {
                     let mut backends = BackendPool::default();
                     while let Some(queued) = receiver.recv().await {
-                        let QueuedCommand {
-                            command,
-                            _byte_permit: byte_permit,
-                        } = queued;
+                        let QueuedCommand { command, byte_permit } = queued;
                         match command {
                             Command::Create { path, kind, reply } => {
                                 let result = ensure_backend(&mut backends, path, kind).await.map(
@@ -234,7 +247,7 @@ impl BackendWorker {
                                         Backend::Drive(drive) => hex::encode(drive.key()),
                                     },
                                 );
-                                let _ = reply.send(result);
+                                send_backend_reply(reply, result, byte_permit);
                             }
                             Command::Append { path, block, reply } => {
                                 let result = match ensure_backend(
@@ -250,7 +263,7 @@ impl BackendWorker {
                                     Ok(Backend::Drive(_)) => Err("resource is not a core".into()),
                                     Err(error) => Err(error),
                                 };
-                                let _ = reply.send(result);
+                                send_backend_reply(reply, result, byte_permit);
                             }
                             Command::Blocks {
                                 path,
@@ -259,7 +272,7 @@ impl BackendWorker {
                                 reply,
                             } => {
                                 let result = read_blocks(&mut backends, path, start, limit).await;
-                                let _ = reply.send(result);
+                                send_backend_reply(reply, result, byte_permit);
                             }
                             Command::File {
                                 path,
@@ -267,7 +280,7 @@ impl BackendWorker {
                                 reply,
                             } => {
                                 let result = file_operation(&mut backends, path, operation).await;
-                                let _ = reply.send(result);
+                                send_backend_reply(reply, result, byte_permit);
                             }
                             Command::Files {
                                 path,
@@ -276,7 +289,7 @@ impl BackendWorker {
                                 reply,
                             } => {
                                 let result = list_files(&mut backends, path, &prefix, max_entries).await;
-                                let _ = reply.send(result);
+                                send_backend_reply(reply, result, byte_permit);
                             }
                             Command::FilePaths {
                                 path,
@@ -284,7 +297,7 @@ impl BackendWorker {
                                 reply,
                             } => {
                                 let result = list_file_paths(&mut backends, path, max_entries).await;
-                                let _ = reply.send(result);
+                                send_backend_reply(reply, result, byte_permit);
                             }
                             Command::ValidateFilePaths {
                                 path,
@@ -292,7 +305,7 @@ impl BackendWorker {
                                 reply,
                             } => {
                                 let result = validate_file_paths(&mut backends, path, max_entries).await;
-                                let _ = reply.send(result);
+                                send_backend_reply(reply, result, byte_permit);
                             }
                             Command::FilePathsPage {
                                 path,
@@ -307,14 +320,13 @@ impl BackendWorker {
                                     max_entries,
                                 )
                                 .await;
-                                let _ = reply.send(result);
+                                send_backend_reply(reply, result, byte_permit);
                             }
                             Command::Close { path, reply } => {
                                 backends.close(&path);
-                                let _ = reply.send(Ok(()));
+                                send_backend_reply(reply, Ok(()), byte_permit);
                             }
                         }
-                        drop(byte_permit);
                     }
                 });
             })
@@ -435,36 +447,31 @@ impl BackendWorker {
     async fn call<T>(
         &self,
         queued_bytes: usize,
-        command: impl FnOnce(oneshot::Sender<Result<T, String>>) -> Command,
+        command: impl FnOnce(oneshot::Sender<BackendReply<T>>) -> Command,
     ) -> Result<T, String> {
         let permits = u32::try_from(queued_bytes.max(1))
             .map_err(|_| "storage command exceeds queue byte budget".to_string())?;
         if permits as usize > BACKEND_QUEUE_BYTES {
             return Err("storage command exceeds queue byte budget".into());
         }
-        let byte_permit = Arc::new(
-            self.queue_bytes
-                .clone()
-                .acquire_many_owned(permits)
-                .await
-                .map_err(|_| "storage worker stopped".to_string())?,
-        );
+        let byte_permit = self
+            .queue_bytes
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .map_err(|_| "storage worker stopped".to_string())?;
         let (reply, receive) = oneshot::channel();
         self.sender
             .send(QueuedCommand {
                 command: command(reply),
-                _byte_permit: byte_permit.clone(),
+                byte_permit,
             })
             .await
             .map_err(|_| "storage worker stopped".to_string())?;
-        let result = receive
+        let reply = receive
             .await
             .map_err(|_| "storage worker dropped its reply".to_string())?;
-        // Keep the byte reservation until the reply has been delivered. Large read
-        // responses therefore cannot bypass the queue budget simply because their
-        // command payload itself is tiny.
-        drop(byte_permit);
-        result
+        reply.result
     }
 }
 

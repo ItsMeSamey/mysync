@@ -16,8 +16,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Check repository hygiene
+        run: python scripts/check_repo_hygiene.py
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check Peeroxide formatting
+        run: cargo fmt --manifest-path crates/peeroxide/Cargo.toml --all -- --check
       # Hypercore, Hyperbee, Hyperdrive, and Peeroxide are imported upstream
       # histories. Keep them in the build/test graph, but do not make a new
       # Clippy release's advisory lints fatal to Centeral's CI.
@@ -29,9 +33,14 @@ jobs:
           -p centeral-sdk
           -p centeral-android-bridge
           --all-targets
+          --all-features
           --no-deps
           -- -D warnings
       - name: Check complete workspace
-        run: cargo check --workspace --all-targets
+        run: cargo check --workspace --all-targets --all-features
       - name: Test complete workspace
-        run: cargo test --workspace --all-targets
+        run: cargo test --workspace --all-targets --all-features
+      - name: Check Peeroxide fork
+        run: cargo check --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked
+      - name: Test Peeroxide fork
+        run: cargo test --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked

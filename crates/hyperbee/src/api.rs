@@ -6,7 +6,7 @@ use std::sync::{
 use std::time::Duration;
 
 use async_stream::try_stream;
-use futures_lite::{Stream, StreamExt};
+use futures::{Stream, StreamExt};
 use hypercore::replication::{ReadOptions, SessionOptions, SharedCore, UpdateOptions};
 use peeroxide::SwarmConnection;
 use prost::Message;
@@ -642,7 +642,7 @@ impl Hyperbee {
                 let current_version = bee.version().await?;
                 if current_version != previous_version {
                     let diff = bee.create_diff_stream(previous_version, range.clone()).await?;
-                    futures_lite::pin!(diff);
+                    futures::pin_mut!(diff);
                     if let Some(change) = diff.next().await { change?; yield WatchEvent { current: bee.checkout(current_version).await?, previous: bee.checkout(previous_version).await? }; }
                     previous_version = current_version;
                 }
@@ -808,8 +808,8 @@ async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, Hyp
             continue;
         }
         let index = load_batch_index(active, seq).await?;
-        let mut local = offsets.into_iter().collect::<Vec<_>>();
-        while let Some(offset) = local.pop() {
+        let mut local = offsets;
+        while let Some(offset) = local.pop_last() {
             if !reachable.entry(seq).or_default().insert(offset) {
                 continue;
             }
@@ -824,7 +824,7 @@ async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, Hyp
                     HyperbeeError::InvalidArgument(format!("batch child offset overflow: {error}"))
                 })?;
                 if child_seq == seq {
-                    local.push(child_offset);
+                    local.insert(child_offset);
                 } else if child_seq < active.start {
                     // Pre-batch blocks are immutable inputs. Hyperbee child
                     // pointers only reference the same or an older sequence,
@@ -991,7 +991,7 @@ mod tests {
 
         bee.del(b"a").await?;
         let history = bee.create_history_stream(HistoryOptions::default()).await?;
-        futures_lite::pin!(history);
+        futures::pin_mut!(history);
         let mut entries = Vec::new();
         while let Some(entry) = history.next().await {
             entries.push(entry?);
@@ -1000,7 +1000,7 @@ mod tests {
         assert_eq!(entries[2].change, ChangeType::Del);
 
         let diff = bee.create_diff_stream(3, TraverseConfig::default()).await?;
-        futures_lite::pin!(diff);
+        futures::pin_mut!(diff);
         let changes = diff.collect::<Vec<_>>().await;
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].as_ref().unwrap().left, None);
@@ -1062,7 +1062,7 @@ mod tests {
 
         async fn seqs(bee: &Hyperbee, options: HistoryOptions) -> Result<Vec<u64>, HyperbeeError> {
             let stream = bee.create_history_stream(options).await?;
-            futures_lite::pin!(stream);
+            futures::pin_mut!(stream);
             let mut result = Vec::new();
             while let Some(entry) = stream.next().await {
                 result.push(entry?.entry.seq);

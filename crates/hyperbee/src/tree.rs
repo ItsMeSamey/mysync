@@ -1,5 +1,5 @@
 use derive_builder::Builder;
-use futures_lite::{stream, StreamExt};
+use futures::{stream, StreamExt};
 #[cfg(feature = "corestore")]
 use hypercore::CorestoreHandle;
 use hypercore::{replication::SharedCore, AppendOutcome, HypercoreBuilder, Storage};

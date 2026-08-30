@@ -510,8 +510,6 @@ impl RefreshCache {
 // ── RouterEntry ───────────────────────────────────────────────────────────────
 
 struct RouterEntry {
-    #[allow(dead_code)]
-    relay: Ipv4Peer,
     record: Vec<u8>,
     inserted_at: Instant,
 }
@@ -617,7 +615,7 @@ impl Persistent {
             .collect();
     }
 
-    fn set_router(&mut self, key: String, relay: Ipv4Peer, record: Vec<u8>) {
+    fn set_router(&mut self, key: String, record: Vec<u8>) {
         self.gc_router();
         if self.router_max_size == 0 {
             self.router.remove(&key);
@@ -644,7 +642,6 @@ impl Persistent {
         self.router.insert(
             key.clone(),
             RouterEntry {
-                relay,
                 record,
                 inserted_at,
             },
@@ -749,7 +746,7 @@ impl Persistent {
         // The token is the preimage of the previously stored refresh key.
         if msg.peer.is_none() {
             return match msg.refresh {
-                Some(refresh) => self.on_refresh(&refresh, req),
+                Some(refresh) => self.on_refresh(&refresh),
                 None => HandlerReply::Silent,
             };
         }
@@ -787,7 +784,7 @@ impl Persistent {
         let target_key = to_hex(target);
         let announce_self = hash(&stored_peer.public_key) == target;
         if announce_self {
-            self.set_router(target_key.clone(), req.from.clone(), record.clone());
+            self.set_router(target_key.clone(), record.clone());
             self.records.remove(&target_key, &stored_peer.public_key);
         } else {
             let current_bump = self
@@ -829,7 +826,7 @@ impl Persistent {
         HandlerReply::ValueNoToken(None)
     }
 
-    fn on_refresh(&mut self, token: &[u8; 32], req: &IncomingHyperRequest) -> HandlerReply {
+    fn on_refresh(&mut self, token: &[u8; 32]) -> HandlerReply {
         let active_refresh = to_hex(hash(token));
         let Some(state) = self.refreshes.get(&active_refresh) else {
             return HandlerReply::Silent;
@@ -838,7 +835,6 @@ impl Persistent {
         if state.announce_self {
             self.set_router(
                 state.target_key.clone(),
-                req.from.clone(),
                 state.record.clone(),
             );
             self.records.remove(&state.target_key, &state.public_key);
@@ -1894,7 +1890,6 @@ mod tests {
         p.router.insert(
             key.clone(),
             RouterEntry {
-                relay: dummy_peer(),
                 record: vec![1, 2, 3],
                 inserted_at,
             },
@@ -1921,9 +1916,9 @@ mod tests {
         cfg.max_lru_size = 2;
         let mut p = Persistent::new(cfg);
 
-        p.set_router(to_hex([0x61; 32]), dummy_peer(), vec![1]);
-        p.set_router(to_hex([0x62; 32]), dummy_peer(), vec![2]);
-        p.set_router(to_hex([0x63; 32]), dummy_peer(), vec![3]);
+        p.set_router(to_hex([0x61; 32]), vec![1]);
+        p.set_router(to_hex([0x62; 32]), vec![2]);
+        p.set_router(to_hex([0x63; 32]), vec![3]);
 
         assert_eq!(p.router.len(), 2);
         assert!(!p.router.contains_key(&to_hex([0x61; 32])));
@@ -1939,7 +1934,7 @@ mod tests {
         let key = to_hex([0x64; 32]);
 
         for i in 0..(ROUTER_ORDER_STALE_SLACK * 3) {
-            p.set_router(key.clone(), dummy_peer(), i.to_le_bytes().to_vec());
+            p.set_router(key.clone(), i.to_le_bytes().to_vec());
         }
 
         assert_eq!(p.router.len(), 1);
@@ -1985,7 +1980,6 @@ mod tests {
         p.router.insert(
             to_hex(group_target),
             RouterEntry {
-                relay: dummy_peer(),
                 record: vec![1, 2, 3],
                 inserted_at: Instant::now(),
             },
@@ -2012,7 +2006,6 @@ mod tests {
         p.router.insert(
             to_hex(self_target),
             RouterEntry {
-                relay: dummy_peer(),
                 record: vec![4, 5, 6],
                 inserted_at: Instant::now(),
             },

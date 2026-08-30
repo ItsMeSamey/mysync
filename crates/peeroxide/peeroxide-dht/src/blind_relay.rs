@@ -26,7 +26,6 @@
 //! [`crate::blind_relay::BlindRelayServer::release_session`], which signal the
 //! transport layer to drop the bridged streams.
 
-#![allow(dead_code)]
 
 use crate::compact_encoding::{self as c, State};
 use crate::protomux::{self, Channel, ChannelEvent, Mux};

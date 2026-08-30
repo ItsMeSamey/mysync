@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::hyperdht_messages::{
     FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
 };
@@ -72,6 +70,7 @@ impl Nat {
         self.frozen = true;
     }
 
+    #[cfg(test)]
     pub fn unfreeze(&mut self) {
         self.frozen = false;
         self.update_firewall();
@@ -179,6 +178,7 @@ impl Nat {
     /// is bound by a ~2s wall-clock timeout (Node-default); on failure
     /// (timeout, decode error, channel closed) the sample is skipped and
     /// the function continues.
+    #[cfg(test)]
     pub(crate) async fn auto_sample(
         &mut self,
         dht: &DhtHandle,
@@ -386,7 +386,7 @@ impl Nat {
 
 /// Bridge raw `dht_reply_rx` datagrams from the puncher socket into the
 /// `DhtNode` actor via [`DhtHandle::forward_inbound_reply_bytes`]. Spawned
-/// for the duration of one [`Nat::auto_sample`] run; aborted on return.
+/// for the duration of one NAT auto-sampling run; aborted on return.
 fn spawn_dht_reply_forwarder(dht: DhtHandle, mut rx: DhtReplyRx) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(dgram) = rx.recv().await {
@@ -397,6 +397,7 @@ fn spawn_dht_reply_forwarder(dht: DhtHandle, mut rx: DhtReplyRx) -> tokio::task:
 
 enum DhtReplyRx {
     Bounded(mpsc::Receiver<Datagram>),
+    #[cfg(test)]
     Unbounded(mpsc::UnboundedReceiver<Datagram>),
 }
 
@@ -404,6 +405,7 @@ impl DhtReplyRx {
     async fn recv(&mut self) -> Option<Datagram> {
         match self {
             Self::Bounded(rx) => rx.recv().await,
+            #[cfg(test)]
             Self::Unbounded(rx) => rx.recv().await,
         }
     }

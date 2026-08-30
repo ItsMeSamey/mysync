@@ -52,10 +52,6 @@ impl WindowedMaxFilter {
         }
     }
 
-    /// Reset all entries to zero.
-    pub(crate) fn reset(&mut self) {
-        self.entries = [(0.0, 0); 3];
-    }
 }
 
 #[cfg(test)]
@@ -104,12 +100,4 @@ mod tests {
         assert_eq!(filter.get(), 8.0);
     }
 
-    #[test]
-    fn test_reset() {
-        let mut filter = WindowedMaxFilter::new();
-        filter.update(5.0, 0, 10);
-        filter.update(10.0, 1, 10);
-        filter.reset();
-        assert_eq!(filter.get(), 0.0);
-    }
 }

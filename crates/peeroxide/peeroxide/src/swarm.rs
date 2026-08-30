@@ -1035,7 +1035,6 @@ enum SwarmCommand {
     },
 }
 
-#[allow(dead_code)] // Fields read during leave/unannounce (future)
 struct TopicState {
     is_server: bool,
     is_client: bool,

@@ -40,15 +40,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Foreign Language Bindings
-
-We use [UniFFI](https://mozilla.github.io/uniffi-rs/) to generate libraries for other languages. To build the library for python run:
-```bash
-cargo build -F ffi && cargo run -F ffi --bin uniffi-bindgen generate --library target/debug/libhyperbee.so --language python --out-dir out
-```
-This generates a file `out/hyperbee.py`, which an be used. This file requires that `libhyperbee.so` be present alongside the `.py` file.
-Distributable python packages are still a work-in-progress. Currently only Python is tested. See [the tests](tests/python.rs) for example usage.
-
 ## Parity with JS Hyperbee
 
 The compatibility baseline is JavaScript Hyperbee **2.27.3** with Hypercore
@@ -78,27 +69,10 @@ checkouts, reverse and exclusive ranges, live appends, and reconnects.
 
 ## Future work
 
-- [x] Build FFI wrappers
 - [ ] configurable tree parameters
 
 ## Development
 
-Running the tests requires [`protoc`](https://docs.rs/prost-build/latest/prost_build/#sourcing-protoc) and [GNU Make](https://www.gnu.org/software/make/) be installed.
+Running the JavaScript interoperability tests requires [GNU Make](https://www.gnu.org/software/make/) to be installed.
 
 Each significant pull request should include an update the [`CHANGELOG.md`](CHANGELOG.md)
-
-## Release
-
-Releases are mostly handled with [`cargo release`](https://github.com/crate-ci/cargo-release).
-After each Rust release. We manually release a new python package. Building the python package is done with [`maturin`](https://github.com/PyO3/maturin) and it is released with [`twine`](https://pypi.org/project/twine/).
-```bash
-# create a virtualenv with the tools we need
-python -m venv venv && . venv/bin/activate
-pip install --upgrade twine maturin
-
-# build the wheels
-python -m maturin build --release
-
-# Upload the wheels to pypi. This uses my api token from ~/.pypirc
-python -m twine upload target/wheels/hyperbeepy-<target>.whl
-```

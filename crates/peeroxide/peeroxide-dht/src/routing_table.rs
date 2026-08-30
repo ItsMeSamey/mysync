@@ -282,7 +282,6 @@ impl RoutingTable {
     /// skipped; they are likely nodes engaged in current traffic and should
     /// not be re-used as NAT-sample ping targets.  Mirrors the candidate
     /// selection in `lib/nat.js:31-59` of the Node.js reference.
-    #[allow(dead_code)]
     pub(crate) fn recent(&self, limit: usize) -> Vec<&Node> {
         if limit == 0 {
             return Vec::new();

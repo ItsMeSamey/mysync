@@ -947,16 +947,6 @@ impl Storage {
     }
 
     #[cfg(feature = "shared-core")]
-    pub(crate) fn clear_journal_prefix(&mut self, count: usize) {
-        let Some(journal) = self.journal.as_ref() else {
-            return;
-        };
-        let mut journal = journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let count = count.min(journal.len());
-        journal.drain(..count);
-    }
-
-    #[cfg(feature = "shared-core")]
     pub(crate) fn begin_transaction(&mut self) -> Result<(), HypercoreError> {
         if self.transaction_undo.is_some() {
             return Err(HypercoreError::InvalidOperation {
@@ -1741,33 +1731,6 @@ impl Storage {
     }
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
-    pub(crate) fn corestore_get_local(
-        &self,
-        key: &[u8],
-    ) -> Result<Option<Vec<u8>>, HypercoreError> {
-        self.corestore
-            .as_ref()
-            .ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Local records require Corestore-backed storage".into(),
-            })?
-            .get_local(key)
-    }
-
-    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
-    pub(crate) fn corestore_put_local(
-        &mut self,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<(), HypercoreError> {
-        self.corestore
-            .as_mut()
-            .ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Local records require Corestore-backed storage".into(),
-            })?
-            .put_local(key, value)
-    }
-
-    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) fn corestore_get_user_data(
         &self,
         key: &str,
@@ -1840,13 +1803,6 @@ impl Storage {
     }
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
-    pub(crate) fn is_corestore_session_view(&self) -> bool {
-        self.corestore
-            .as_ref()
-            .is_some_and(|runtime| !runtime.is_default_view())
-    }
-
-    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) async fn resume_corestore_named_session(
         &mut self,
         name: &str,
@@ -1872,16 +1828,6 @@ impl Storage {
             })?
             .create_named_session(name)
             .await
-    }
-
-    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
-    pub(crate) fn delete_corestore_sessions(&self) -> Result<(), HypercoreError> {
-        self.corestore
-            .as_ref()
-            .ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Deleting Corestore sessions requires Corestore-backed storage".into(),
-            })?
-            .delete_sessions()
     }
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]

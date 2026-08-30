@@ -7,7 +7,7 @@
 # `cp send` / `cp recv` file transfer end-to-end. This is the only rig in
 # the repo that exercises the holepunch/relay code path against two
 # genuinely separate NATs; the `--ignored` live tests in
-# peeroxide-cli/tests/live_commands.rs run both peers on one host/NAT and
+# Same-host tests run both peers behind one NAT and
 # cannot prove this.
 #
 # Prerequisites: Docker with compose plugin, Linux containers

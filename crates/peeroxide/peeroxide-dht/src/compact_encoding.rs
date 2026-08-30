@@ -1,5 +1,4 @@
 #![allow(missing_docs)]
-#![allow(dead_code)]
 
 use thiserror::Error;
 
@@ -107,6 +106,7 @@ impl Default for State {
 }
 
 /// Pre-encodes a uint8 value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_uint8(state: &mut State, _val: u8) {
     state.end += 1;
 }
@@ -126,6 +126,7 @@ pub fn decode_uint8(state: &mut State) -> Result<u8> {
 }
 
 /// Pre-encodes a uint16 value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_uint16(state: &mut State, _val: u16) {
     state.end += 2;
 }
@@ -147,11 +148,13 @@ pub fn decode_uint16(state: &mut State) -> Result<u16> {
 }
 
 /// Pre-encodes a uint24 value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_uint24(state: &mut State, _val: u32) {
     state.end += 3;
 }
 
 /// Encodes a uint24 value into the state buffer
+#[cfg(test)]
 pub fn encode_uint24(state: &mut State, val: u32) {
     state.buffer[state.start] = val as u8;
     state.buffer[state.start + 1] = (val >> 8) as u8;
@@ -160,6 +163,7 @@ pub fn encode_uint24(state: &mut State, val: u32) {
 }
 
 /// Decodes a uint24 value from the state buffer
+#[cfg(test)]
 pub fn decode_uint24(state: &mut State) -> Result<u32> {
     state.check_remaining(3)?;
     let val = state.buffer[state.start] as u32
@@ -170,6 +174,7 @@ pub fn decode_uint24(state: &mut State) -> Result<u32> {
 }
 
 /// Pre-encodes a uint32 value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_uint32(state: &mut State, _val: u32) {
     state.end += 4;
 }
@@ -194,64 +199,8 @@ pub fn decode_uint32(state: &mut State) -> Result<u32> {
     Ok(val)
 }
 
-/// Pre-encodes a uint40 value, advancing the state cursor
-pub fn preencode_uint40(state: &mut State, _val: u64) {
-    state.end += 5;
-}
-
-/// Encodes a uint40 value into the state buffer
-pub fn encode_uint40(state: &mut State, val: u64) {
-    encode_uint8(state, val as u8);
-    encode_uint32(state, (val >> 8) as u32);
-}
-
-/// Decodes a uint40 value from the state buffer
-pub fn decode_uint40(state: &mut State) -> Result<u64> {
-    state.check_remaining(5)?;
-    let lo = decode_uint8(state)? as u64;
-    let hi = decode_uint32(state)? as u64;
-    Ok(lo | (hi << 8))
-}
-
-/// Pre-encodes a uint48 value, advancing the state cursor
-pub fn preencode_uint48(state: &mut State, _val: u64) {
-    state.end += 6;
-}
-
-/// Encodes a uint48 value into the state buffer
-pub fn encode_uint48(state: &mut State, val: u64) {
-    encode_uint16(state, val as u16);
-    encode_uint32(state, (val >> 16) as u32);
-}
-
-/// Decodes a uint48 value from the state buffer
-pub fn decode_uint48(state: &mut State) -> Result<u64> {
-    state.check_remaining(6)?;
-    let lo = decode_uint16(state)? as u64;
-    let hi = decode_uint32(state)? as u64;
-    Ok(lo | (hi << 16))
-}
-
-/// Pre-encodes a uint56 value, advancing the state cursor
-pub fn preencode_uint56(state: &mut State, _val: u64) {
-    state.end += 7;
-}
-
-/// Encodes a uint56 value into the state buffer
-pub fn encode_uint56(state: &mut State, val: u64) {
-    encode_uint24(state, val as u32 & 0xFFFFFF);
-    encode_uint32(state, (val >> 24) as u32);
-}
-
-/// Decodes a uint56 value from the state buffer
-pub fn decode_uint56(state: &mut State) -> Result<u64> {
-    state.check_remaining(7)?;
-    let lo = decode_uint24(state)? as u64;
-    let hi = decode_uint32(state)? as u64;
-    Ok(lo | (hi << 24))
-}
-
 /// Pre-encodes a uint64 value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_uint64(state: &mut State, _val: u64) {
     state.end += 8;
 }
@@ -319,99 +268,118 @@ pub fn decode_uint(state: &mut State) -> Result<u64> {
     decode_uint64(state)
 }
 
+#[cfg(test)]
 fn zigzag_encode(n: i64) -> u64 {
     ((n << 1) ^ (n >> 63)) as u64
 }
 
+#[cfg(test)]
 fn zigzag_decode(n: u64) -> i64 {
     ((n >> 1) as i64) ^ -((n & 1) as i64)
 }
 
 /// Pre-encodes an int value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_int(state: &mut State, n: i64) {
     preencode_uint(state, zigzag_encode(n));
 }
 
 /// Encodes an int value into the state buffer
+#[cfg(test)]
 pub fn encode_int(state: &mut State, n: i64) {
     encode_uint(state, zigzag_encode(n));
 }
 
 /// Decodes an int value from the state buffer
+#[cfg(test)]
 pub fn decode_int(state: &mut State) -> Result<i64> {
     Ok(zigzag_decode(decode_uint(state)?))
 }
 
 /// Pre-encodes an int8 value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_int8(state: &mut State, _val: i8) {
     state.end += 1;
 }
 
 /// Encodes an int8 value into the state buffer
+#[cfg(test)]
 pub fn encode_int8(state: &mut State, val: i8) {
     let z = zigzag_encode(val as i64);
     encode_uint8(state, z as u8);
 }
 
 /// Decodes an int8 value from the state buffer
+#[cfg(test)]
 pub fn decode_int8(state: &mut State) -> Result<i8> {
     Ok(zigzag_decode(decode_uint8(state)? as u64) as i8)
 }
 
 /// Pre-encodes an int16 value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_int16(state: &mut State, _val: i16) {
     state.end += 2;
 }
 
 /// Encodes an int16 value into the state buffer
+#[cfg(test)]
 pub fn encode_int16(state: &mut State, val: i16) {
     let z = zigzag_encode(val as i64);
     encode_uint16(state, z as u16);
 }
 
 /// Decodes an int16 value from the state buffer
+#[cfg(test)]
 pub fn decode_int16(state: &mut State) -> Result<i16> {
     Ok(zigzag_decode(decode_uint16(state)? as u64) as i16)
 }
 
 /// Pre-encodes an int32 value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_int32(state: &mut State, _val: i32) {
     state.end += 4;
 }
 
 /// Encodes an int32 value into the state buffer
+#[cfg(test)]
 pub fn encode_int32(state: &mut State, val: i32) {
     let z = zigzag_encode(val as i64);
     encode_uint32(state, z as u32);
 }
 
 /// Decodes an int32 value from the state buffer
+#[cfg(test)]
 pub fn decode_int32(state: &mut State) -> Result<i32> {
     Ok(zigzag_decode(decode_uint32(state)? as u64) as i32)
 }
 
 /// Pre-encodes an int64 value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_int64(state: &mut State, _val: i64) {
     state.end += 8;
 }
 
 /// Encodes an int64 value into the state buffer
+#[cfg(test)]
 pub fn encode_int64(state: &mut State, val: i64) {
     let z = zigzag_encode(val);
     encode_uint64(state, z);
 }
 
 /// Decodes an int64 value from the state buffer
+#[cfg(test)]
 pub fn decode_int64(state: &mut State) -> Result<i64> {
     Ok(zigzag_decode(decode_uint64(state)?))
 }
 
 /// Pre-encodes a float32 value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_float32(state: &mut State, _val: f32) {
     state.end += 4;
 }
 
 /// Encodes a float32 value into the state buffer
+#[cfg(test)]
 pub fn encode_float32(state: &mut State, val: f32) {
     let bytes = val.to_le_bytes();
     state.buffer[state.start..state.start + 4].copy_from_slice(&bytes);
@@ -419,6 +387,7 @@ pub fn encode_float32(state: &mut State, val: f32) {
 }
 
 /// Decodes a float32 value from the state buffer
+#[cfg(test)]
 pub fn decode_float32(state: &mut State) -> Result<f32> {
     state.check_remaining(4)?;
     let val = f32::from_le_bytes([
@@ -432,11 +401,13 @@ pub fn decode_float32(state: &mut State) -> Result<f32> {
 }
 
 /// Pre-encodes a float64 value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_float64(state: &mut State, _val: f64) {
     state.end += 8;
 }
 
 /// Encodes a float64 value into the state buffer
+#[cfg(test)]
 pub fn encode_float64(state: &mut State, val: f64) {
     let bytes = val.to_le_bytes();
     state.buffer[state.start..state.start + 8].copy_from_slice(&bytes);
@@ -444,6 +415,7 @@ pub fn encode_float64(state: &mut State, val: f64) {
 }
 
 /// Decodes a float64 value from the state buffer
+#[cfg(test)]
 pub fn decode_float64(state: &mut State) -> Result<f64> {
     state.check_remaining(8)?;
     let val = f64::from_le_bytes([
@@ -461,16 +433,19 @@ pub fn decode_float64(state: &mut State) -> Result<f64> {
 }
 
 /// Pre-encodes a bool value, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_bool(state: &mut State, _val: bool) {
     state.end += 1;
 }
 
 /// Encodes a bool value into the state buffer
+#[cfg(test)]
 pub fn encode_bool(state: &mut State, val: bool) {
     encode_uint8(state, if val { 1 } else { 0 });
 }
 
 /// Decodes a bool value from the state buffer
+#[cfg(test)]
 pub fn decode_bool(state: &mut State) -> Result<bool> {
     Ok(decode_uint8(state)? != 0)
 }
@@ -546,6 +521,7 @@ pub fn decode_string(state: &mut State) -> Result<String> {
 }
 
 /// Pre-encodes a fixed-length buffer, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_fixed(state: &mut State, n: usize, buf: &[u8]) -> Result<()> {
     if buf.len() != n {
         return Err(EncodingError::IncorrectBufferSize {
@@ -563,15 +539,8 @@ pub fn encode_fixed(state: &mut State, buf: &[u8]) {
     state.start += buf.len();
 }
 
-/// Decodes a fixed-length buffer from the state buffer
-pub fn decode_fixed(state: &mut State, n: usize) -> Result<Vec<u8>> {
-    state.check_remaining(n)?;
-    let val = state.buffer[state.start..state.start + n].to_vec();
-    state.start += n;
-    Ok(val)
-}
-
 /// Pre-encodes a 32-byte fixed buffer, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_fixed32(state: &mut State, buf: &[u8; 32]) -> Result<()> {
     preencode_fixed(state, 32, buf)
 }
@@ -591,6 +560,7 @@ pub fn decode_fixed32(state: &mut State) -> Result<[u8; 32]> {
 }
 
 /// Pre-encodes a 64-byte fixed buffer, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_fixed64(state: &mut State, buf: &[u8; 64]) -> Result<()> {
     preencode_fixed(state, 64, buf)
 }
@@ -645,6 +615,7 @@ pub fn decode_ipv4(state: &mut State) -> Result<String> {
 }
 
 /// Pre-encodes an IPv6 address, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_ipv6(state: &mut State, _addr: &str) {
     state.end += 16;
 }
@@ -670,10 +641,13 @@ pub fn decode_ipv6(state: &mut State) -> Result<String> {
     Ok(addr.to_string())
 }
 
+#[cfg(test)]
 const IP_FAMILY_V4: u8 = 4;
+#[cfg(test)]
 const IP_FAMILY_V6: u8 = 6;
 
 /// Pre-encodes an IP address, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_ip(state: &mut State, addr: &str) {
     if addr.contains(':') {
         preencode_uint8(state, IP_FAMILY_V6);
@@ -685,6 +659,7 @@ pub fn preencode_ip(state: &mut State, addr: &str) {
 }
 
 /// Encodes an IP address into the state buffer
+#[cfg(test)]
 pub fn encode_ip(state: &mut State, addr: &str) -> Result<()> {
     if addr.contains(':') {
         encode_uint8(state, IP_FAMILY_V6);
@@ -696,6 +671,7 @@ pub fn encode_ip(state: &mut State, addr: &str) -> Result<()> {
 }
 
 /// Decodes an IP address from the state buffer
+#[cfg(test)]
 pub fn decode_ip(state: &mut State) -> Result<String> {
     let family = decode_uint8(state)?;
     match family {
@@ -725,12 +701,6 @@ pub fn decode_ipv4_address(state: &mut State) -> Result<(String, u16)> {
     Ok((addr, port))
 }
 
-/// Pre-encodes an IPv6 address and port, advancing the state cursor
-pub fn preencode_ipv6_address(state: &mut State, addr: &str, _port: u16) {
-    preencode_ipv6(state, addr);
-    state.end += 2;
-}
-
 /// Encodes an IPv6 address and port into the state buffer
 pub fn encode_ipv6_address(state: &mut State, addr: &str, port: u16) -> Result<()> {
     encode_ipv6(state, addr)?;
@@ -745,8 +715,10 @@ pub fn decode_ipv6_address(state: &mut State) -> Result<(String, u16)> {
     Ok((addr, port))
 }
 
+#[cfg(test)]
 const MAX_ARRAY_LENGTH: usize = 0x100000;
 
+#[cfg(test)]
 fn decode_array_length(state: &mut State) -> Result<usize> {
     let raw_len = decode_uint(state)?;
     if raw_len > MAX_ARRAY_LENGTH as u64 {
@@ -758,6 +730,7 @@ fn decode_array_length(state: &mut State) -> Result<usize> {
 }
 
 /// Pre-encodes a uint array, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_uint_array(state: &mut State, arr: &[u64]) {
     preencode_uint(state, arr.len() as u64);
     for &val in arr {
@@ -766,6 +739,7 @@ pub fn preencode_uint_array(state: &mut State, arr: &[u64]) {
 }
 
 /// Encodes a uint array into the state buffer
+#[cfg(test)]
 pub fn encode_uint_array(state: &mut State, arr: &[u64]) {
     encode_uint(state, arr.len() as u64);
     for &val in arr {
@@ -774,6 +748,7 @@ pub fn encode_uint_array(state: &mut State, arr: &[u64]) {
 }
 
 /// Decodes a uint array from the state buffer
+#[cfg(test)]
 pub fn decode_uint_array(state: &mut State) -> Result<Vec<u64>> {
     let len = decode_array_length(state)?;
     // Every encoded uint consumes at least one byte. Reject impossible counts
@@ -786,35 +761,8 @@ pub fn decode_uint_array(state: &mut State) -> Result<Vec<u64>> {
     Ok(arr)
 }
 
-/// Pre-encodes a buffer array, advancing the state cursor
-pub fn preencode_buffer_array(state: &mut State, arr: &[Option<&[u8]>]) {
-    preencode_uint(state, arr.len() as u64);
-    for buf in arr {
-        preencode_buffer(state, *buf);
-    }
-}
-
-/// Encodes a buffer array into the state buffer
-pub fn encode_buffer_array(state: &mut State, arr: &[Option<&[u8]>]) {
-    encode_uint(state, arr.len() as u64);
-    for buf in arr {
-        encode_buffer(state, *buf);
-    }
-}
-
-/// Decodes a buffer array from the state buffer
-pub fn decode_buffer_array(state: &mut State) -> Result<Vec<Option<Vec<u8>>>> {
-    let len = decode_array_length(state)?;
-    // Every buffer has at least a one-byte length prefix.
-    state.check_remaining(len)?;
-    let mut arr = Vec::with_capacity(len);
-    for _ in 0..len {
-        arr.push(decode_buffer(state)?);
-    }
-    Ok(arr)
-}
-
 /// Pre-encodes a string array, advancing the state cursor
+#[cfg(test)]
 pub fn preencode_string_array(state: &mut State, arr: &[&str]) {
     preencode_uint(state, arr.len() as u64);
     for s in arr {
@@ -823,6 +771,7 @@ pub fn preencode_string_array(state: &mut State, arr: &[&str]) {
 }
 
 /// Encodes a string array into the state buffer
+#[cfg(test)]
 pub fn encode_string_array(state: &mut State, arr: &[&str]) {
     encode_uint(state, arr.len() as u64);
     for s in arr {
@@ -831,6 +780,7 @@ pub fn encode_string_array(state: &mut State, arr: &[&str]) {
 }
 
 /// Decodes a string array from the state buffer
+#[cfg(test)]
 pub fn decode_string_array(state: &mut State) -> Result<Vec<String>> {
     let len = decode_array_length(state)?;
     // Every string has at least a one-byte length prefix.

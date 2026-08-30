@@ -16,7 +16,6 @@ import re
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "centeral"
 TUI_APP_NAME = "centeral-tui"
-HAS_ANDROID_RUST = True
 ANDROID_PLATFORM = "37.1"
 ANDROID_BUILD_TOOLS = "36.0.0"
 BUILD_ARCH = "aarch64"
@@ -170,23 +169,22 @@ def build_android() -> Path:
     sdk = android_sdk()
     validate_android_packages(sdk)
     java_home = compatible_java_home()
-    if HAS_ANDROID_RUST:
-        configured_ndk = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT")
-        bundled_ndks = sdk / "ndk"
-        has_ndk = bool(configured_ndk and Path(configured_ndk).is_dir()) or (
-            bundled_ndks.is_dir() and any(path.is_dir() for path in bundled_ndks.iterdir())
-        ) or (sdk / "ndk-bundle").is_dir()
-        if not has_ndk:
-            fail("Android NDK not found; install it with Android SDK Manager or set ANDROID_NDK_HOME")
-        require("cargo", "Install Rust from https://rustup.rs")
-        result = subprocess.run(
-            ["cargo", "ndk", "--version"], capture_output=True, text=True
-        )
-        if result.returncode != 0:
-            fail("cargo-ndk is required; run: cargo install cargo-ndk")
-        for target in ("aarch64-linux-android", "x86_64-linux-android"):
-            ensure_rust_target(target)
-    wrapper = "gradlew.bat" if platform.system() == "Windows" else "./gradlew"
+    configured_ndk = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT")
+    bundled_ndks = sdk / "ndk"
+    has_ndk = bool(configured_ndk and Path(configured_ndk).is_dir()) or (
+        bundled_ndks.is_dir() and any(path.is_dir() for path in bundled_ndks.iterdir())
+    ) or (sdk / "ndk-bundle").is_dir()
+    if not has_ndk:
+        fail("Android NDK not found; install it with Android SDK Manager or set ANDROID_NDK_HOME")
+    require("cargo", "Install Rust from https://rustup.rs")
+    result = subprocess.run(
+        ["cargo", "ndk", "--version"], capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        fail("cargo-ndk is required; run: cargo install cargo-ndk")
+    android_target = {"aarch64": "aarch64-linux-android", "x86_64": "x86_64-linux-android"}[BUILD_ARCH]
+    ensure_rust_target(android_target)
+    gradle = require("gradle", "Install Gradle 9.5 or newer")
     gradle_env = os.environ.copy()
     gradle_env["ANDROID_HOME"] = str(sdk)
     gradle_env["ANDROID_SDK_ROOT"] = str(sdk)
@@ -197,7 +195,7 @@ def build_android() -> Path:
     print(f"Using Java {java_major(java_home / 'bin' / ('java.exe' if platform.system() == 'Windows' else 'java'))}: {java_home}")
     android_abi = {"aarch64": "arm64-v8a", "x86_64": "x86_64"}[BUILD_ARCH]
     run(
-        [wrapper, ":app:assembleDebug", "--no-daemon", f"-PcenteralAndroidAbi={android_abi}"],
+        [gradle, ":app:assembleDebug", "--no-daemon", f"-PcenteralAndroidAbi={android_abi}"],
         ROOT / "android",
         gradle_env,
     )
@@ -214,7 +212,24 @@ def build_desktop(os_name: str, arch: str) -> list[Path]:
     host_arch = "aarch64" if platform.machine() in {"aarch64", "arm64"} else "x86_64"
     if os_name == "linux" and arch != host_arch:
         build_env[f"CARGO_TARGET_{arch.upper()}_UNKNOWN_LINUX_GNU_LINKER"] = f"{arch}-linux-gnu-gcc"
-    run(["cargo", "build", "--target", target], env=build_env)
+    # Build each frontend with only its own feature graph. Keeping desktop and
+    # TUI in one Cargo invocation causes Iced/WGPU and Ratatui/Crossterm to be
+    # enabled for both binaries through package-level feature unification.
+    for binary, feature in ((APP_NAME, "desktop"), (TUI_APP_NAME, "tui")):
+        run(
+            [
+                "cargo",
+                "build",
+                "--target",
+                target,
+                "--no-default-features",
+                "--features",
+                feature,
+                "--bin",
+                binary,
+            ],
+            env=build_env,
+        )
     suffix = ".exe" if os_name == "windows" else ""
     output = ROOT / "target" / target / "debug"
     return [output / f"{APP_NAME}{suffix}", output / f"{TUI_APP_NAME}{suffix}"]
@@ -244,7 +259,7 @@ def main() -> None:
         "--arch",
         choices=("x86_64", "aarch64"),
         default="aarch64" if platform.machine() in {"aarch64", "arm64"} else "x86_64",
-        help="desktop CPU architecture (Android APKs include ARM64 and x86_64)",
+        help="desktop or Android CPU architecture",
     )
     args = parser.parse_args()
     global BUILD_ARCH

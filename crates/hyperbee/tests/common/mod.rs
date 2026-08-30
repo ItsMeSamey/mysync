@@ -14,14 +14,11 @@ use std::{
 
 use tokio::sync::OnceCell;
 
-pub mod c;
 pub mod js;
-pub mod python;
 
 pub type Result<T> = core::result::Result<T, Box<dyn std::error::Error>>;
 
 pub static PATH_TO_DATA_DIR: &str = "tests/common/js/data";
-pub static PATH_TO_C_LIB: &str = "target/debug/libhyperbee.so";
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -51,43 +48,11 @@ pub fn git_root() -> Result<String> {
     Ok(env!("CARGO_MANIFEST_DIR").to_owned())
 }
 
-pub fn path_to_c_lib() -> Result<PathBuf> {
-    Ok(target_debug_dir()?.join("libhyperbee.so"))
-}
-
-pub fn target_debug_dir() -> Result<PathBuf> {
-    if let Some(target) = env::var_os("CARGO_TARGET_DIR") {
-        return Ok(PathBuf::from(target).join("debug"));
-    }
-
-    let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for ancestor in crate_root.ancestors() {
-        let manifest = ancestor.join("Cargo.toml");
-        if std::fs::read_to_string(&manifest).is_ok_and(|contents| contents.contains("[workspace]"))
-        {
-            return Ok(ancestor.join("target/debug"));
-        }
-    }
-    for ancestor in crate_root.ancestors() {
-        let candidate = ancestor.join("target/debug");
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-
-    Ok(crate_root.join("target/debug"))
-}
 
 pub fn get_data_dir() -> Result<String> {
     Ok(join_paths!(git_root()?, &PATH_TO_DATA_DIR))
 }
 
-pub fn run_script_relative_to_git_root(script: &str) -> Result<Output> {
-    Ok(Command::new("sh")
-        .arg("-c")
-        .arg(format!("cd {} && {}", git_root()?, script))
-        .output()?)
-}
 
 pub fn build_whole_script(pre_code: &str, code: &str, post_code: &str) -> String {
     format!(
@@ -135,13 +100,7 @@ pub fn run_code(
 pub fn run_make_from_dir_with_arg(dir: &str, arg: &str) -> Result<Output> {
     let path = join_paths!(git_root()?, dir);
     let cmd = format!("cd {path} && flock make.lock make {arg} && rm -f make.lock ");
-    let out = check_cmd_output(
-        Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .env("TARGET_DEBUG_DIR", target_debug_dir()?)
-            .output()?,
-    )?;
+    let out = check_cmd_output(Command::new("sh").arg("-c").arg(cmd).output()?)?;
     Ok(out)
 }
 

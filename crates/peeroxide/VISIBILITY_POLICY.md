@@ -2,7 +2,7 @@
 
 How to decide whether a new type, function, or module in `libudx`, `peeroxide-dht`, or `peeroxide` should be `pub`, `pub(crate)`, or `#[non_exhaustive]`.
 
-`peeroxide-cli` is a binary consumer of these crates; it adapts to the library API, not the other way around.
+Centeral and other downstream applications consume these crates through their public library APIs.
 
 ## Why this exists
 

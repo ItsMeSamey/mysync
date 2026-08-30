@@ -15,7 +15,7 @@ launcher.
 
 Desktop builds accept `--arch x86_64` or `--arch aarch64`. The Android debug
 APK contains ARM64 and x86_64 native libraries. The script checks Rust targets,
-cross-linkers, Java, the Android SDK, and `cargo-ndk` before building.
+cross-linkers, Java, the Android SDK, Gradle, and `cargo-ndk` before building.
 
 Centeral is a cross-platform management app plus a reusable Rust provider crate
 for identity, P2P discovery, synchronized application data, sharing policy, and
@@ -100,11 +100,22 @@ which implements its Hyperbee `files` database and Hyperblobs content feed.
 ## Develop
 
 ```bash
-rtk cargo test --workspace --all-targets
-rtk cargo clippy --workspace --all-targets -- -D warnings
-rtk cargo run
+cargo test --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo run
+
+# TUI only, without pulling the desktop renderer stack
+cargo run --no-default-features --features tui --bin centeral-tui
 ```
 
 The CI matrix checks Linux, macOS, and Windows.
 
 Android build requirements and commands are in [docs/android.md](docs/android.md).
+
+
+## License
+
+Centeral is licensed under either of
+[Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+Imported forks retain their upstream copyright and license notices; see
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

@@ -242,7 +242,7 @@ pub struct IoStats {
 }
 
 /// Wire-byte counters shared between the IO layer and consumers (e.g. progress
-/// reporters in `peeroxide-cli`). Increments are `Relaxed` — these are
+/// diagnostic reporters). Increments are `Relaxed` — these are
 /// observability metrics, not synchronization primitives.
 ///
 /// The counters track every UDP datagram the IO layer hands to or receives

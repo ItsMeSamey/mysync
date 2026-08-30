@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use compact_encoding::CompactEncoding;
-use futures_lite::StreamExt;
+use futures::StreamExt;
 use hypercore::replication::{
     DownloadOptions, Extension as CoreExtension, ExtensionHandler, PeerId, SessionHook,
     SessionOptions,

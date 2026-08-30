@@ -1,7 +1,5 @@
 pub mod async_stream;
-#[allow(dead_code)]
 pub mod congestion;
-#[allow(dead_code)]
 pub mod header;
 pub mod runtime;
 pub mod socket;

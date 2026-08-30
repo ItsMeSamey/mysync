@@ -64,7 +64,6 @@ const CTRL_REJECT: u64 = 2;
 const CTRL_CLOSE: u64 = 3;
 
 /// Maximum size of a single batch frame (8 MiB, matching Node.js).
-#[allow(dead_code)]
 const MAX_BATCH: usize = 8 * 1024 * 1024;
 /// Maximum payload bytes buffered for remote channels that have opened but do
 /// not yet have a matching local channel. Matches Node Protomux.
@@ -744,12 +743,9 @@ impl Clone for Mux {
 
 // ── Mux actor state ──────────────────────────────────────────────────────────
 
-#[allow(dead_code)] // Fields used for channel matching in M7.3+
 struct LocalChannel {
     token: u64,
     status: Arc<ChannelStatus>,
-    protocol: String,
-    id: Option<Vec<u8>>,
     remote_id: Option<u32>,
     event_tx: mpsc::UnboundedSender<ChannelEvent>,
     /// Bytes already dispatched to this channel but not yet returned by
@@ -1019,8 +1015,6 @@ fn create_channel_internal(
     let ch = LocalChannel {
         token,
         status: Arc::clone(&status),
-        protocol: protocol.to_string(),
-        id: id.clone(),
         remote_id: None,
         event_tx: event_tx.clone(),
         buffered_bytes: 0,
@@ -2112,8 +2106,6 @@ mod tests {
         state.local.push(Some(LocalChannel {
             token: 1,
             status: Arc::new(ChannelStatus::default()),
-            protocol: "paired".into(),
-            id: None,
             remote_id: Some(1),
             event_tx,
             buffered_bytes: 0,
@@ -2144,8 +2136,6 @@ mod tests {
         state.local.push(Some(LocalChannel {
             token: 1,
             status: Arc::new(ChannelStatus::default()),
-            protocol: "test".into(),
-            id: None,
             remote_id: Some(1),
             event_tx,
             buffered_bytes: 0,

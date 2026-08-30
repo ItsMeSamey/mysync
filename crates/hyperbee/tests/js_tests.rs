@@ -1,7 +1,7 @@
 mod common;
 
 use common::{js::run_js, parse_json_result, write_range_to_hb, Result};
-use futures_lite::{Stream, StreamExt};
+use futures::{Stream, StreamExt};
 use hyperbee::{
     traverse::{KeyDataResult, TraverseConfig},
     Hyperbee,

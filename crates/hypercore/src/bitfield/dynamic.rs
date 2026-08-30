@@ -371,7 +371,6 @@ impl DynamicBitfield {
         Ok(value)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set(&mut self, index: u64, value: bool) -> Result<bool, HypercoreError> {
         let j = index & (DYNAMIC_BITFIELD_PAGE_SIZE as u64 - 1);
         let i = (index - j) / DYNAMIC_BITFIELD_PAGE_SIZE as u64;

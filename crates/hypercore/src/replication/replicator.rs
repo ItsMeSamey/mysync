@@ -618,13 +618,13 @@ impl Replicator {
 
     /// Create a scheduler with explicit policy.
     pub fn with_options(options: ReplicatorOptions) -> Self {
-        Self::with_rng(options, StdRng::from_entropy())
+        Self::with_rng(options, StdRng::from_rng(&mut rand::rng()))
     }
 
     fn with_rng(mut options: ReplicatorOptions, mut rng: StdRng) -> Self {
         let not_downloading_linger_ms = options
             .not_downloading_linger_ms
-            .unwrap_or_else(|| rng.gen_range(20_000..40_000));
+            .unwrap_or_else(|| rng.random_range(20_000..40_000));
         options.not_downloading_linger_ms = Some(not_downloading_linger_ms);
         Self {
             options,
@@ -839,7 +839,7 @@ impl Replicator {
             let first = if range.linear {
                 range.start
             } else {
-                self.rng.gen_range(range.start..end)
+                self.rng.random_range(range.start..end)
             };
             for (segment_start, segment_end) in [(first, end), (range.start, first)] {
                 let mut cursor = segment_start;

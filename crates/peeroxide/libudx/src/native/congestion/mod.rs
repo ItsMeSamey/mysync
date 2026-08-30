@@ -37,8 +37,6 @@ pub(crate) const BBR_FULL_BW_COUNT: u32 = 3;
 pub(crate) const BBR_EXTRA_ACKED_GAIN: f64 = 1.0;
 /// Window length for extra-acked accounting, in RTTs.
 pub(crate) const BBR_EXTRA_ACKED_WIN_RTTS: u32 = 5;
-/// Maximum extra-acked sample age, in milliseconds.
-pub(crate) const BBR_EXTRA_ACKED_MAX_MS: u64 = 100;
 
 #[inline]
 fn seq_at_or_after(a: u32, b: u32) -> bool {

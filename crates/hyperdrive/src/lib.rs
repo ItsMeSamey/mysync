@@ -15,7 +15,7 @@ pub use crypto::{content_manifest, discovery_key};
 pub use error::{Error, Result};
 pub use types::{BlobId, Entry, FileValue, ListOptions, PutOptions};
 
-use futures_lite::StreamExt;
+use futures::StreamExt;
 use hyperbee::prefixed::PrefixedConfig;
 use hyperbee::traverse::{InfiniteKeys, LimitValue, TraverseConfig};
 use hyperbee::{Hyperbee, Metadata};
@@ -599,10 +599,6 @@ impl Hyperdrive {
             self.content.append_batch(&blocks).await?;
         }
         Ok(id)
-    }
-
-    async fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>> {
-        self.get_blob_limited(id, usize::MAX).await
     }
 
     async fn get_blob_range(

@@ -22,7 +22,7 @@ pub struct Identity {
 impl Identity {
     pub fn generate() -> Self {
         let mut seed = [0; 32];
-        rand::rngs::OsRng.fill_bytes(&mut seed);
+        rand::rng().fill_bytes(&mut seed);
         Self::from_seed(seed)
     }
 

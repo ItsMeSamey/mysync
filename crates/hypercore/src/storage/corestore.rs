@@ -647,6 +647,17 @@ struct CorestoreDb {
 trait CorestoreReader: Send + Sync + fmt::Debug {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError>;
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError>;
+
+    fn for_each_prefix(
+        &self,
+        prefix: &[u8],
+        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError>,
+    ) -> Result<(), HypercoreError> {
+        for (key, value) in self.scan_prefix(prefix)? {
+            visitor(&key, &value)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -681,6 +692,38 @@ impl BitfieldPageProvider for CorestoreBitfieldProvider {
 
     fn load_all_pages(&self) -> Result<Vec<(u64, Vec<u8>)>, HypercoreError> {
         read_pages(self.reader.as_ref(), self.data_pointer, self.mark)
+    }
+
+    fn for_each_page(
+        &self,
+        visitor: &mut dyn FnMut(u64, &[u8]) -> Result<(), HypercoreError>,
+    ) -> Result<(), HypercoreError> {
+        let prefix = if self.mark {
+            key_mark_prefix(self.data_pointer)
+        } else {
+            key_bitfield_prefix(self.data_pointer)
+        };
+        self.reader.for_each_prefix(&prefix, &mut |key, value| {
+            let index = if self.mark {
+                decode_index_uint_tail(key, prefix.len())?
+            } else {
+                let (index, kind) = decode_two_index_uints_tail(key, prefix.len())?;
+                if kind != 0 {
+                    return Err(corrupt_key("unsupported bitfield page type"));
+                }
+                index
+            };
+            if value.len() != BITFIELD_PAGE_BYTES as usize {
+                return Err(HypercoreError::CorruptStorage {
+                    store: if self.mark { Store::Mark } else { Store::Bitfield },
+                    context: Some(format!(
+                        "Corestore page {index} has {} bytes",
+                        value.len()
+                    )),
+                });
+            }
+            visitor(index, value)
+        })
     }
 }
 
@@ -1655,6 +1698,25 @@ impl CorestoreReader for CorestoreDb {
 
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
         CorestoreDb::scan_prefix(self, prefix)
+    }
+
+    fn for_each_prefix(
+        &self,
+        prefix: &[u8],
+        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError>,
+    ) -> Result<(), HypercoreError> {
+        let cf = self.cf()?;
+        for row in self
+            .db
+            .iterator_cf(cf, IteratorMode::From(prefix, Direction::Forward))
+        {
+            let (key, value) = row.map_err(rocks_error)?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            visitor(&key, &value)?;
+        }
+        Ok(())
     }
 }
 

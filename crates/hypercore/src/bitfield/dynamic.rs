@@ -31,6 +31,16 @@ const PROVIDER_CLEAN_PAGE_CACHE_MAX: usize = 256;
 pub(crate) trait BitfieldPageProvider: Debug + Send + Sync {
     fn load_page(&self, page: u64) -> Result<Option<Vec<u8>>, HypercoreError>;
     fn load_all_pages(&self) -> Result<Vec<(u64, Vec<u8>)>, HypercoreError>;
+
+    fn for_each_page(
+        &self,
+        visitor: &mut dyn FnMut(u64, &[u8]) -> Result<(), HypercoreError>,
+    ) -> Result<(), HypercoreError> {
+        for (page, data) in self.load_all_pages()? {
+            visitor(page, &data)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -213,9 +223,8 @@ impl DynamicBitfield {
             self.provider_fully_loaded.set(true);
             return Ok(());
         };
-        let rows = provider.load_all_pages()?;
         let mut pages = self.pages.borrow_mut();
-        for (page, data) in rows {
+        provider.for_each_page(&mut |page, data| {
             if data.len() != FIXED_BITFIELD_BYTES_LENGTH {
                 return Err(HypercoreError::CorruptStorage {
                     store: self.store.clone(),
@@ -224,8 +233,9 @@ impl DynamicBitfield {
             }
             pages
                 .entry(page)
-                .or_insert_with(|| FixedBitfield::from_data(0, &data));
-        }
+                .or_insert_with(|| FixedBitfield::from_data(0, data));
+            Ok(())
+        })?;
         drop(pages);
         self.provider_fully_loaded.set(true);
         Ok(())

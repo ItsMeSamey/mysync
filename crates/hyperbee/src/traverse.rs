@@ -414,11 +414,15 @@ impl Stream for Traverse<'_> {
                     self.n_keys_and_children_fut =
                         Some(Box::pin(get_n_keys_and_children(self.root.clone())));
                 }
-                let poll = self
-                    .n_keys_and_children_fut
-                    .as_mut()
-                    .expect("count future was initialized")
-                    .poll(cx);
+                let Some(count_future) = self.n_keys_and_children_fut.as_mut() else {
+                    return Poll::Ready(Some((
+                        Err(HyperbeeError::CorruptTree(
+                            "traversal lost its node-count future".to_string(),
+                        )),
+                        self.root.clone(),
+                    )));
+                };
+                let poll = count_future.poll(cx);
                 match poll {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(counts) => {
@@ -438,11 +442,15 @@ impl Stream for Traverse<'_> {
                         n_children,
                     )));
                 }
-                let poll = self
-                    .iter_fut
-                    .as_mut()
-                    .expect("iterator future was initialized")
-                    .poll(cx);
+                let Some(iter_future) = self.iter_fut.as_mut() else {
+                    return Poll::Ready(Some((
+                        Err(HyperbeeError::CorruptTree(
+                            "traversal lost its iterator future".to_string(),
+                        )),
+                        self.root.clone(),
+                    )));
+                };
+                let poll = iter_future.poll(cx);
                 match poll {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok(iter)) => {

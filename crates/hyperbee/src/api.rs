@@ -559,13 +559,10 @@ impl Hyperbee {
             let mut right_entry = right.next().await.transpose()?;
             let mut emitted = 0usize;
             while emitted < limit && (left_entry.is_some() || right_entry.is_some()) {
-                match (left_entry.is_some(), right_entry.is_some()) {
-                    (true, true) => {
-                        let ordering = left_entry
-                            .as_ref()
-                            .unwrap()
-                            .key
-                            .cmp(&right_entry.as_ref().unwrap().key);
+                match (&left_entry, &right_entry) {
+                    (Some(left_value), Some(right_value)) => {
+                        let ordering = left_value.key.cmp(&right_value.key);
+                        let changed = left_value.seq != right_value.seq;
                         match ordering {
                             std::cmp::Ordering::Less => {
                                 let current = left_entry.take();
@@ -580,8 +577,6 @@ impl Hyperbee {
                                 yield DiffEntry { left: None, right: previous };
                             }
                             std::cmp::Ordering::Equal => {
-                                let changed = left_entry.as_ref().unwrap().seq
-                                    != right_entry.as_ref().unwrap().seq;
                                 let current = left_entry.take();
                                 let previous = right_entry.take();
                                 left_entry = left.next().await.transpose()?;

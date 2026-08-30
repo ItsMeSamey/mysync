@@ -56,6 +56,7 @@ const JS_MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
 const LEGACY_OPLOG_MAX_BYTES: u64 = 8_192 + MAX_OPLOG_ENTRIES_BYTE_SIZE;
 const MAX_DEVICE_FILE_BYTES: u64 = 1024 * 1024;
 const SNAPSHOT_COMMAND_QUEUE: usize = 64;
+const SNAPSHOT_PREFIX_PAGE_ROWS: usize = 256;
 
 const TL_HEAD: u64 = 0;
 const TL_CORE_BY_DKEY: u64 = 1;
@@ -737,6 +738,12 @@ enum SnapshotCommand {
         prefix: Vec<u8>,
         reply: mpsc::SyncSender<Result<Vec<(Vec<u8>, Vec<u8>)>, String>>,
     },
+    ScanPrefixPage {
+        prefix: Vec<u8>,
+        after: Option<Vec<u8>>,
+        limit: usize,
+        reply: mpsc::SyncSender<Result<Vec<(Vec<u8>, Vec<u8>)>, String>>,
+    },
     Stop,
 }
 
@@ -788,6 +795,42 @@ impl CorestoreSnapshotReader {
                                             break;
                                         }
                                         rows.push((key.into_vec(), value.into_vec()));
+                                    }
+                                    Err(error) => {
+                                        failed = Some(error.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = reply.send(failed.map_or_else(|| Ok(rows), Err));
+                        }
+                        SnapshotCommand::ScanPrefixPage {
+                            prefix,
+                            after,
+                            limit,
+                            reply,
+                        } => {
+                            let start = after.as_deref().unwrap_or(&prefix);
+                            let mut rows = Vec::with_capacity(limit);
+                            let mut failed = None;
+                            for row in snapshot
+                                .iterator_cf(cf, IteratorMode::From(start, Direction::Forward))
+                            {
+                                match row {
+                                    Ok((key, value)) => {
+                                        if !key.starts_with(&prefix) {
+                                            break;
+                                        }
+                                        if after
+                                            .as_deref()
+                                            .is_some_and(|previous| key.as_ref() <= previous)
+                                        {
+                                            continue;
+                                        }
+                                        rows.push((key.into_vec(), value.into_vec()));
+                                        if rows.len() == limit {
+                                            break;
+                                        }
                                     }
                                     Err(error) => {
                                         failed = Some(error.to_string());
@@ -849,6 +892,30 @@ impl CorestoreReader for CorestoreSnapshotReader {
             .into_iter()
             .map(|(key, value)| (key.into_boxed_slice(), value.into_boxed_slice()))
             .collect())
+    }
+
+    fn for_each_prefix(
+        &self,
+        prefix: &[u8],
+        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError>,
+    ) -> Result<(), HypercoreError> {
+        let mut after = None;
+        loop {
+            let page_after = after.take();
+            let rows = self.request(|reply| SnapshotCommand::ScanPrefixPage {
+                prefix: prefix.to_vec(),
+                after: page_after,
+                limit: SNAPSHOT_PREFIX_PAGE_ROWS,
+                reply,
+            })?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for (key, value) in rows {
+                visitor(&key, &value)?;
+                after = Some(key);
+            }
+        }
     }
 }
 

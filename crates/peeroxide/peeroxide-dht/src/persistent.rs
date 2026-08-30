@@ -744,14 +744,12 @@ impl Persistent {
 
         // HyperDHT refresh requests intentionally contain only a refresh token.
         // The token is the preimage of the previously stored refresh key.
-        if msg.peer.is_none() {
+        let Some(peer) = msg.peer.as_ref() else {
             return match msg.refresh {
                 Some(refresh) => self.on_refresh(&refresh),
                 None => HandlerReply::Silent,
             };
-        }
-
-        let peer = msg.peer.as_ref().expect("peer checked above");
+        };
         let signature = match msg.signature {
             Some(signature) => signature,
             None => return HandlerReply::Silent,

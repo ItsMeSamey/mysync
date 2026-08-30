@@ -2904,16 +2904,18 @@ impl SwarmActor {
         // genuinely firewalled receiver will then time out and retry via
         // discovery rather than getting stuck on a broken half-state.
         let holepunch_setup = if attempt_holepunch {
+            let Some(remote_udx) = remote_payload.udx.as_ref() else {
+                tracing::debug!(peer = ?remote_pk, "server handshake passed protocol validation without UDX metadata");
+                let _ = reply_tx.send(None);
+                return;
+            };
             match self
                 .server_engine
                 .stage_passive_holepunch_with_relay_fallback(
                     remote_pk,
                     remote_payload.firewall,
                     local_stream_id,
-                    remote_payload
-                        .udx
-                        .as_ref()
-                        .expect("reply_error validated UDX"),
+                    remote_udx,
                     relay_through_info.is_some() || remote_payload.relay_through.is_some(),
                     self.passive_hp_event_tx.clone(),
                 )
@@ -3090,9 +3092,13 @@ impl SwarmActor {
         let connection_event_tx = self.connection_event_tx.clone();
 
         if let Some(relay_request) = relay_request {
-            let establishment_permit = server_establishment_permit
-                .take()
-                .expect("non-holepunch handshake reserved establishment capacity");
+            let Some(establishment_permit) = server_establishment_permit.take() else {
+                tracing::warn!(
+                    peer = ?remote_pk,
+                    "server handshake reached relay establishment without reserved capacity"
+                );
+                return;
+            };
             let relay_fut = self.server_engine.establish_relay_connection(
                 relay_request.public_key,
                 relay_request.direct_address,
@@ -3157,9 +3163,13 @@ impl SwarmActor {
                 }
             });
         } else {
-            let establishment_permit = server_establishment_permit
-                .take()
-                .expect("non-holepunch handshake reserved establishment capacity");
+            let Some(establishment_permit) = server_establishment_permit.take() else {
+                tracing::warn!(
+                    peer = ?remote_pk,
+                    "server handshake reached relay establishment without reserved capacity"
+                );
+                return;
+            };
             let connection_event_tx = self.connection_event_tx.clone();
             let reusable_socket = self.config.reusable_socket && remote_udx.reusable_socket;
             let direct_fut: std::pin::Pin<

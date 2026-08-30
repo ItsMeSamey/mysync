@@ -347,7 +347,12 @@ impl StreamRegistration {
                     "UDX route candidate generation mismatch",
                 )));
             }
-            let (_, candidate) = state.candidate.take().expect("candidate checked above");
+            let Some((_, candidate)) = state.candidate.take() else {
+                return Err(UdxError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "UDX route candidate disappeared before commit",
+                )));
+            };
             let old = state.active.replace(candidate);
             let new_map = state.active.as_ref().map(|route| Arc::clone(&route.map));
             (old, new_map)
@@ -824,7 +829,7 @@ impl StreamInner {
         // queued packets once the hook fires and remote_addr is resolved.
         let remote_addr = self
             .remote_addr
-            .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
         let remote_id = self.remote_id;
 
         let max_payload = self.max_payload();
@@ -2288,8 +2293,7 @@ async fn process_incoming(
                                     guard.connected = true;
                                     // Patch any packets queued before the hook fired
                                     // (they were staged with the 0.0.0.0:0 sentinel).
-                                    let sentinel: std::net::SocketAddr =
-                                        "0.0.0.0:0".parse().unwrap();
+                                    let sentinel = SocketAddr::from(([0, 0, 0, 0], 0));
                                     for qp in &mut guard.send_queue {
                                         if qp.remote_addr == sentinel {
                                             qp.remote_addr = packet.addr;
@@ -3182,6 +3186,26 @@ async fn send_heartbeat(
             ack,
         };
         let _ = udp.send_to(&header.encode(), addr).await;
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn commit_missing_candidate_returns_not_found() {
+        let (incoming_tx, _incoming_rx) = mpsc::channel(1);
+        let registration = StreamRegistration::new(7, incoming_tx);
+
+        let error = registration
+            .commit_candidate(1)
+            .expect_err("missing route candidates must be reported");
+
+        assert!(matches!(
+            error,
+            UdxError::Io(ref error) if error.kind() == std::io::ErrorKind::NotFound
+        ));
     }
 }
 

@@ -819,6 +819,17 @@ impl BlindRelayServer {
             return PairOutcome::AlreadyPairing;
         }
 
+        let matched = pair.links[usize::from(!is_initiator)].as_ref().map(|other| {
+            (
+                MatchedSide {
+                    session_id: other.session_id,
+                    is_initiator: other.is_initiator,
+                    client_stream_id: other.client_stream_id,
+                    outbound_tx: other.outbound_tx.clone(),
+                },
+                outbound_tx.clone(),
+            )
+        });
         let link = PendingLink {
             session_id,
             is_initiator,
@@ -829,8 +840,7 @@ impl BlindRelayServer {
         pair.links[usize::from(is_initiator)] = Some(link);
         self.track_session_pairing(session_id, token);
 
-        let other = &pair.links[usize::from(!is_initiator)];
-        let Some(other_link) = other else {
+        let Some((first, second_outbound_tx)) = matched else {
             self.inner
                 .stats
                 .pairings_pending
@@ -840,21 +850,11 @@ impl BlindRelayServer {
 
         // Both sides present: matched. Take ownership of both links and
         // remove the pairing table entry.
-        let first = MatchedSide {
-            session_id: other_link.session_id,
-            is_initiator: other_link.is_initiator,
-            client_stream_id: other_link.client_stream_id,
-            outbound_tx: other_link.outbound_tx.clone(),
-        };
         let second = MatchedSide {
             session_id,
             is_initiator,
             client_stream_id,
-            outbound_tx: pair.links[usize::from(is_initiator)]
-                .as_ref()
-                .expect("just inserted")
-                .outbound_tx
-                .clone(),
+            outbound_tx: second_outbound_tx,
         };
         pairing.remove(&token);
 

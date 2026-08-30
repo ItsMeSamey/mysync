@@ -9,7 +9,7 @@ use std::{
 };
 
 use derive_builder::Builder;
-use futures_lite::{future::FutureExt, StreamExt};
+use futures_lite::StreamExt;
 use tokio_stream::Stream;
 
 use crate::{get_index_of_key, keys::InfiniteKeys, HyperbeeError, KeyValueData, SharedNode};
@@ -352,140 +352,140 @@ async fn get_child_stream<'a>(
 
 impl Stream for Traverse<'_> {
     type Item = TreeItem;
+
     #[tracing::instrument(skip(self, cx))]
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // await next key & value. yield if ready
-        if let Some(key_fut) = &mut self.next_key {
-            match key_fut.poll(cx) {
-                Poll::Ready(out) => {
-                    if let Ok(res) = &out {
-                        if !self.config.in_bounds(&res.key) {
+        loop {
+            // Await the next key/value if one is in flight.
+            if let Some(key_fut) = &mut self.next_key {
+                match key_fut.poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(out) => {
+                        self.next_key = None;
+                        if let Ok(res) = &out
+                            && !self.config.in_bounds(&res.key)
+                        {
                             return Poll::Ready(None);
                         }
+                        return Poll::Ready(Some((out, self.root.clone())));
                     }
-                    self.next_key = None;
-                    return Poll::Ready(Some((out, self.root.clone())));
                 }
-                Poll::Pending => return Poll::Pending,
             }
-        }
 
-        // if awaiting next child stream, and it is ready, set it up
-        if let Some(child_fut) = &mut self.next_child {
-            match child_fut.poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(out) => {
-                    self.next_child = None;
-                    match out {
-                        Ok(stream) => {
-                            self.child_stream = Some(Box::pin(stream));
-                            cx.waker().wake_by_ref();
-                            return Poll::Pending;
-                        }
-                        Err(e) => {
-                            // Push error into stream
-                            return Poll::Ready(Some((
-                                Err(HyperbeeError::GetChildInTraverseError(Box::new(e))),
-                                self.root.clone(),
-                            )));
+            // Resolve the next child, then immediately start polling that child
+            // in this same scheduler turn when it is already available.
+            if let Some(child_fut) = &mut self.next_child {
+                match child_fut.poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(out) => {
+                        self.next_child = None;
+                        match out {
+                            Ok(stream) => {
+                                self.child_stream = Some(Box::pin(stream));
+                                continue;
+                            }
+                            Err(e) => {
+                                return Poll::Ready(Some((
+                                    Err(HyperbeeError::GetChildInTraverseError(Box::new(e))),
+                                    self.root.clone(),
+                                )));
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // if we have an active child stream yield values from it if ready
-        if let Some(stream) = &mut self.child_stream {
-            if let Poll::Ready(out_opt) = stream.poll_next(cx) {
-                match out_opt {
-                    None => self.child_stream = None,
-                    Some(out) => return Poll::Ready(Some(out)),
+            if let Some(stream) = &mut self.child_stream {
+                match stream.poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(out)) => return Poll::Ready(Some(out)),
+                    Poll::Ready(None) => {
+                        self.child_stream = None;
+                        continue;
+                    }
                 }
             }
-            // waiting for next stream item to resolve
-            return Poll::Pending;
-        }
 
-        // get the number of keys and children in this node.
-        // This is needed to build the iterator over keys and children
-        let (n_keys, n_children) = match self.n_keys_and_children {
-            Some(x) => x,
-            None => match &mut self.n_keys_and_children_fut {
-                None => {
+            // Resolve the key/child counts once. Drop the completed boxed future
+            // immediately instead of retaining it for the node's full lifetime.
+            let (n_keys, n_children) = if let Some(counts) = self.n_keys_and_children {
+                counts
+            } else {
+                if self.n_keys_and_children_fut.is_none() {
                     self.n_keys_and_children_fut =
                         Some(Box::pin(get_n_keys_and_children(self.root.clone())));
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
                 }
-                Some(fut) => match fut.poll(cx) {
+                let poll = self
+                    .n_keys_and_children_fut
+                    .as_mut()
+                    .expect("count future was initialized")
+                    .poll(cx);
+                match poll {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(n_keys_and_children) => {
-                        self.n_keys_and_children = Some(n_keys_and_children);
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
+                    Poll::Ready(counts) => {
+                        self.n_keys_and_children_fut = None;
+                        self.n_keys_and_children = Some(counts);
+                        continue;
                     }
-                },
-            },
-        };
-
-        // Ensure we have the iterator over keys and children
-        match &self.iter {
-            Some(_) => (),
-            None => match &mut self.iter_fut {
-                None => {
-                    let conf = self.config.clone();
-                    let node = self.root.clone();
-                    let iter_fut = make_child_key_index_iter(conf, node, n_keys, n_children);
-                    self.iter_fut = Some(Box::pin(iter_fut));
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
                 }
-                Some(iter_fut) => match iter_fut.poll(cx) {
-                    Poll::Ready(iter_result) => match iter_result {
-                        Ok(iter) => {
-                            self.iter = Some(iter);
-                            cx.waker().wake_by_ref();
-                            return Poll::Pending;
-                        }
-                        Err(e) => {
-                            // Push error into stream
-                            return Poll::Ready(Some((
-                                Err(HyperbeeError::BuildIteratorInTraverseError(Box::new(e))),
-                                self.root.clone(),
-                            )));
-                        }
-                    },
-                    Poll::Pending => return Poll::Pending,
-                },
-            },
-        };
+            };
 
-        if let Some(iter) = &mut self.iter {
-            if let Some(index) = iter.next() {
-                if index % 2 == 0 {
-                    self.next_child = Some(Box::pin(get_child_stream(
-                        self.root.clone(),
-                        index >> 1,
+            if self.iter.is_none() {
+                if self.iter_fut.is_none() {
+                    self.iter_fut = Some(Box::pin(make_child_key_index_iter(
                         self.config.clone(),
+                        self.root.clone(),
+                        n_keys,
+                        n_children,
                     )));
-                } else {
-                    self.next_key =
-                        Some(Box::pin(get_key_and_value(self.root.clone(), index >> 1)));
                 }
-                cx.waker().wake_by_ref();
-                // start waiting for next_key or next_child
-                return Poll::Pending;
-            } else {
-                // This node is done!
+                let poll = self
+                    .iter_fut
+                    .as_mut()
+                    .expect("iterator future was initialized")
+                    .poll(cx);
+                match poll {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(iter)) => {
+                        self.iter_fut = None;
+                        self.iter = Some(iter);
+                        continue;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        self.iter_fut = None;
+                        return Poll::Ready(Some((
+                            Err(HyperbeeError::BuildIteratorInTraverseError(Box::new(e))),
+                            self.root.clone(),
+                        )));
+                    }
+                }
+            }
+
+            let Some(iter) = &mut self.iter else {
+                return Poll::Ready(Some((
+                    Err(HyperbeeError::CorruptTree(
+                        "traversal state lost its initialized iterator".to_string(),
+                    )),
+                    self.root.clone(),
+                )));
+            };
+            let Some(index) = iter.next() else {
                 return Poll::Ready(None);
+            };
+
+            if index % 2 == 0 {
+                self.next_child = Some(Box::pin(get_child_stream(
+                    self.root.clone(),
+                    index >> 1,
+                    self.config.clone(),
+                )));
+            } else {
+                self.next_key = Some(Box::pin(get_key_and_value(
+                    self.root.clone(),
+                    index >> 1,
+                )));
             }
         }
-        Poll::Ready(Some((
-            Err(HyperbeeError::CorruptTree(
-                "traversal state lost its initialized iterator".to_string(),
-            )),
-            self.root.clone(),
-        )))
     }
 }
 

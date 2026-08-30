@@ -3051,10 +3051,9 @@ impl Hypercore {
     /// Rebase core-wide/local metadata in a branch onto its live dependency
     /// without changing the branch's authenticated tree head.
     ///
-    /// Legacy RandomAccess parents are borrowed directly so a large user-data
-    /// header is not duplicated merely to publish an atom. Corestore still has
-    /// to materialize its keyed user-data records, but only that backend pays
-    /// for owned values.
+    /// Legacy RandomAccess parents are borrowed directly. Corestore reconciliation
+    /// keeps only key indexes and streams values so a large user-data namespace is
+    /// not duplicated merely to publish an atom.
     #[cfg(feature = "shared-core")]
     pub(crate) async fn sync_dependency_metadata_from_parent(
         &mut self,
@@ -3064,62 +3063,83 @@ impl Hypercore {
         recovering: u64,
     ) -> Result<(), HypercoreError> {
         #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
-        let parent_owned = if parent_core.storage.is_corestore() {
-            Some(parent_core.storage.corestore_user_data_entries()?)
+        let parent_owned_keys = if parent_core.storage.is_corestore() {
+            Some(parent_core.storage.corestore_user_data_keys()?)
         } else {
             None
         };
 
         #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
-        let parent: std::collections::HashMap<&str, &[u8]> =
-            if let Some(entries) = parent_owned.as_ref() {
-                entries
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_slice()))
-                    .collect()
+        let parent_keys: std::collections::HashSet<&str> =
+            if let Some(keys) = parent_owned_keys.as_ref() {
+                keys.iter().map(String::as_str).collect()
             } else {
                 parent_core
                     .header
                     .user_data
                     .iter()
-                    .map(|entry| (entry.key.as_str(), entry.value.as_slice()))
+                    .map(|entry| entry.key.as_str())
                     .collect()
             };
 
         #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
-        let parent: std::collections::HashMap<&str, &[u8]> = parent_core
+        let parent_keys: std::collections::HashSet<&str> = parent_core
             .header
             .user_data
             .iter()
-            .map(|entry| (entry.key.as_str(), entry.value.as_slice()))
+            .map(|entry| entry.key.as_str())
             .collect();
 
         #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
         if self.storage.is_corestore() {
-            let current = self.storage.corestore_user_data_entries()?;
-            let current: std::collections::HashMap<String, Vec<u8>> = current.into_iter().collect();
-            for key in current.keys() {
-                if !touched_user_data.contains(key) && !parent.contains_key(key.as_str()) {
+            // Keep only key indexes. Values can approach the 64 MiB external-header
+            // limit, so stream parent values and point-read touched/current values
+            // rather than materializing both namespaces at once.
+            let current_keys = self.storage.corestore_user_data_keys()?;
+            for key in &current_keys {
+                if !touched_user_data.contains(key) && !parent_keys.contains(key.as_str()) {
                     self.storage.corestore_set_user_data(key, None)?;
                 }
             }
-            for (&key, &value) in &parent {
-                if touched_user_data.contains(key) {
-                    continue;
-                }
-                if current.get(key).map(Vec::as_slice) != Some(value) {
-                    self.storage.corestore_set_user_data(key, Some(value))?;
+
+            if parent_core.storage.is_corestore() {
+                parent_core.storage.corestore_for_each_user_data(&mut |key, value| {
+                    if touched_user_data.contains(key) {
+                        return Ok(());
+                    }
+                    if self.storage.corestore_get_user_data(key)?.as_deref() != Some(value) {
+                        self.storage.corestore_set_user_data(key, Some(value))?;
+                    }
+                    Ok(())
+                })?;
+            } else {
+                for entry in &parent_core.header.user_data {
+                    if touched_user_data.contains(&entry.key) {
+                        continue;
+                    }
+                    if self.storage.corestore_get_user_data(&entry.key)?.as_deref()
+                        != Some(entry.value.as_slice())
+                    {
+                        self.storage
+                            .corestore_set_user_data(&entry.key, Some(&entry.value))?;
+                    }
                 }
             }
+
             // An explicit same-value branch write still has ordering semantics.
             // If the parent changed that key after the atom was created, replay
             // the branch's current value/deletion even though the isolated state
             // itself does not need another mutation.
             for key in touched_user_data {
-                let branch_value = current.get(key).map(Vec::as_slice);
-                let parent_value = parent.get(key.as_str()).copied();
-                if branch_value != parent_value {
-                    self.storage.corestore_set_user_data(key, branch_value)?;
+                let branch_value = self.storage.corestore_get_user_data(key)?;
+                let differs = if parent_core.storage.is_corestore() {
+                    branch_value != parent_core.storage.corestore_get_user_data(key)?
+                } else {
+                    branch_value.as_deref() != parent_core.header.user_data(key)
+                };
+                if differs {
+                    self.storage
+                        .corestore_set_user_data(key, branch_value.as_deref())?;
                 }
             }
             let mut changed = false;
@@ -3144,7 +3164,7 @@ impl Hypercore {
             .iter()
             .filter(|entry| {
                 !touched_user_data.contains(&entry.key)
-                    && !parent.contains_key(entry.key.as_str())
+                    && !parent_keys.contains(entry.key.as_str())
             })
             .map(|entry| entry.key.clone())
             .collect();
@@ -3152,17 +3172,56 @@ impl Hypercore {
             self.header.set_user_data(key, None);
             changed = true;
         }
-        for (&key, &value) in &parent {
-            if touched_user_data.contains(key) {
+
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        if parent_core.storage.is_corestore() {
+            parent_core.storage.corestore_for_each_user_data(&mut |key, value| {
+                if touched_user_data.contains(key) {
+                    return Ok(());
+                }
+                if self.header.user_data(key) != Some(value) {
+                    self.header.set_user_data(key.to_owned(), Some(value.to_vec()));
+                    changed = true;
+                }
+                Ok(())
+            })?;
+        } else {
+            for entry in &parent_core.header.user_data {
+                if touched_user_data.contains(&entry.key) {
+                    continue;
+                }
+                if self.header.user_data(&entry.key) != Some(entry.value.as_slice()) {
+                    self.header
+                        .set_user_data(entry.key.clone(), Some(entry.value.clone()));
+                    changed = true;
+                }
+            }
+        }
+
+        #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
+        for entry in &parent_core.header.user_data {
+            if touched_user_data.contains(&entry.key) {
                 continue;
             }
-            if self.header.user_data(key) != Some(value) {
-                self.header.set_user_data(key.to_owned(), Some(value.to_vec()));
+            if self.header.user_data(&entry.key) != Some(entry.value.as_slice()) {
+                self.header
+                    .set_user_data(entry.key.clone(), Some(entry.value.clone()));
                 changed = true;
             }
         }
+
         for key in touched_user_data {
-            if self.header.user_data(key) != parent.get(key.as_str()).copied() {
+            #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+            let differs = if parent_core.storage.is_corestore() {
+                let parent_value = parent_core.storage.corestore_get_user_data(key)?;
+                self.header.user_data(key) != parent_value.as_deref()
+            } else {
+                self.header.user_data(key) != parent_core.header.user_data(key)
+            };
+            #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
+            let differs = self.header.user_data(key) != parent_core.header.user_data(key);
+
+            if differs {
                 // The branch already contains the intended value. Marking the
                 // header dirty is enough to journal it and make the explicit
                 // write win over a newer parent value.

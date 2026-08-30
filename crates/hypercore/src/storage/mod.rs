@@ -1793,6 +1793,29 @@ impl Storage {
     }
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_user_data_keys(&self) -> Result<Vec<String>, HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "User-data records require Corestore-backed storage".into(),
+            })?
+            .user_data_keys()
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_for_each_user_data(
+        &self,
+        visitor: &mut dyn FnMut(&str, &[u8]) -> Result<(), HypercoreError>,
+    ) -> Result<(), HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "User-data records require Corestore-backed storage".into(),
+            })?
+            .for_each_user_data(visitor)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) fn corestore_set_user_data(
         &mut self,
         key: &str,

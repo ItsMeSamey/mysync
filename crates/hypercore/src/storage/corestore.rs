@@ -2726,6 +2726,32 @@ impl CorestoreRuntime {
         read_user_data(self.reader.as_ref(), binding.data_pointer)
     }
 
+    pub(crate) fn user_data_keys(&self) -> Result<Vec<String>, HypercoreError> {
+        let mut keys = Vec::new();
+        self.for_each_user_data(&mut |key, _| {
+            keys.push(key.to_owned());
+            Ok(())
+        })?;
+        Ok(keys)
+    }
+
+    pub(crate) fn for_each_user_data(
+        &self,
+        visitor: &mut dyn FnMut(&str, &[u8]) -> Result<(), HypercoreError>,
+    ) -> Result<(), HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Cannot enumerate Corestore user data before core initialization".into(),
+            })?;
+        let prefix = key_user_data_prefix(binding.data_pointer);
+        self.reader.for_each_prefix(&prefix, &mut |key, value| {
+            let name = decode_index_string_tail(key, prefix.len())?;
+            visitor(&name, value)
+        })
+    }
+
     pub(crate) fn set_user_data(
         &mut self,
         name: &str,

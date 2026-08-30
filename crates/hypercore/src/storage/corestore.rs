@@ -928,11 +928,30 @@ impl CorestoreBatch {
 /// read through the union of those unflushed batches before falling back to
 /// RocksDB. This is the storage-level equivalent of hypercore-storage's View.
 #[derive(Debug, Default)]
+struct CorestoreOverlayEntry {
+    staged: CorestoreBatch,
+    direct: CorestoreBatch,
+}
+
+impl CorestoreOverlayEntry {
+    fn append_to(&self, batch: &mut CorestoreBatch) {
+        batch.extend(&self.staged);
+        batch.extend(&self.direct);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.staged.is_empty() && self.direct.is_empty()
+    }
+}
+
+#[derive(Debug, Default)]
 struct CorestoreOverlayState {
     // Sequence order is the visibility order. Keep it as the primary index so
     // reads can walk newest-to-oldest without allocating and sorting a scratch
-    // vector on every lookup.
-    by_sequence: BTreeMap<u64, (u64, CorestoreBatch)>,
+    // vector on every lookup. Staged and direct operations are retained
+    // separately so refreshing a checkpoint does not clone an ever-growing
+    // direct-operation suffix.
+    by_sequence: BTreeMap<u64, (u64, CorestoreOverlayEntry)>,
     owner_sequence: HashMap<u64, u64>,
 }
 
@@ -967,7 +986,35 @@ impl CorestoreOverlayReader {
         if let Some(previous) = batches.owner_sequence.insert(owner, sequence) {
             batches.by_sequence.remove(&previous);
         }
-        batches.by_sequence.insert(sequence, (owner, batch));
+        batches.by_sequence.insert(
+            sequence,
+            (
+                owner,
+                CorestoreOverlayEntry {
+                    staged: batch,
+                    direct: CorestoreBatch::default(),
+                },
+            ),
+        );
+    }
+
+    fn replace_staged(&self, owner: u64, staged: CorestoreBatch) {
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let mut batches = self
+            .batches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let direct = batches
+            .owner_sequence
+            .insert(owner, sequence)
+            .and_then(|previous| batches.by_sequence.remove(&previous))
+            .map_or_else(CorestoreBatch::default, |(_, entry)| entry.direct);
+        let entry = CorestoreOverlayEntry { staged, direct };
+        if entry.is_empty() {
+            batches.owner_sequence.remove(&owner);
+        } else {
+            batches.by_sequence.insert(sequence, (owner, entry));
+        }
     }
 
     fn append(&self, owner: u64, batch: CorestoreBatch) {
@@ -979,13 +1026,13 @@ impl CorestoreOverlayReader {
             .batches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut combined = batches
+        let mut entry = batches
             .owner_sequence
             .insert(owner, sequence)
             .and_then(|previous| batches.by_sequence.remove(&previous))
-            .map_or_else(CorestoreBatch::default, |(_, batch)| batch);
-        combined.append_owned(batch);
-        batches.by_sequence.insert(sequence, (owner, combined));
+            .map_or_else(CorestoreOverlayEntry::default, |(_, entry)| entry);
+        entry.direct.append_owned(batch);
+        batches.by_sequence.insert(sequence, (owner, entry));
     }
 
     fn remove(&self, owner: u64) {
@@ -1004,7 +1051,11 @@ impl CorestoreOverlayReader {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .by_sequence
             .values()
-            .map(|(owner, batch)| (*owner, batch.clone()))
+            .map(|(owner, entry)| {
+                let mut batch = CorestoreBatch::default();
+                entry.append_to(&mut batch);
+                (*owner, batch)
+            })
             .collect()
     }
 }
@@ -1012,8 +1063,8 @@ impl CorestoreOverlayReader {
 impl CorestoreReader for CorestoreOverlayReader {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
         let batches = self.batches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (_, batch) in batches.by_sequence.values().rev() {
-            for op in batch.ops.iter().rev() {
+        for (_, entry) in batches.by_sequence.values().rev() {
+            for op in entry.direct.ops.iter().rev().chain(entry.staged.ops.iter().rev()) {
                 match op {
                     CorestoreOp::Put(candidate, value) if candidate.as_ref() == key => {
                         return Ok(Some(value.to_vec()));
@@ -1042,8 +1093,8 @@ impl CorestoreReader for CorestoreOverlayReader {
             .map(|(key, value)| (key.into_vec(), value.into_vec()))
             .collect::<BTreeMap<_, _>>();
         let batches = self.batches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (_, batch) in batches.by_sequence.values() {
-            for op in &batch.ops {
+        for (_, entry) in batches.by_sequence.values() {
+            for op in entry.staged.ops.iter().chain(&entry.direct.ops) {
                 match op {
                     CorestoreOp::Put(key, value) if key.starts_with(prefix) => {
                         rows.insert(key.to_vec(), value.to_vec());
@@ -2586,16 +2637,11 @@ impl CorestoreRuntime {
         else {
             return;
         };
-        let mut batch = transaction
+        let staged = transaction
             .staged
             .as_ref()
             .map_or_else(CorestoreBatch::default, |staged| staged.batch.clone());
-        batch.extend(&transaction.direct);
-        if batch.is_empty() {
-            view.remove(owner);
-        } else {
-            view.replace(owner, batch);
-        }
+        view.replace_staged(owner, staged);
     }
 
     pub(crate) fn stage_block_put(
@@ -6095,6 +6141,52 @@ fn decode_group(raw: &[u8]) -> Result<GroupRecord, HypercoreError> {
 mod tests {
     use super::*;
     use crate::HypercoreBuilder;
+
+    #[derive(Debug)]
+    struct EmptyCorestoreReader;
+
+    impl CorestoreReader for EmptyCorestoreReader {
+        fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
+            Ok(None)
+        }
+
+        fn scan_prefix(
+            &self,
+            _prefix: &[u8],
+        ) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn overlay_staged_refresh_preserves_direct_suffix() {
+        let overlay = CorestoreOverlayReader::new(Arc::new(EmptyCorestoreReader));
+        let owner = overlay.allocate_owner();
+        overlay.replace_staged(
+            owner,
+            CorestoreBatch {
+                ops: vec![CorestoreOp::Put(Arc::from(&b"staged"[..]), Arc::from(&b"old"[..]))],
+            },
+        );
+        overlay.append(
+            owner,
+            CorestoreBatch {
+                ops: vec![CorestoreOp::Put(Arc::from(&b"direct"[..]), Arc::from(&b"kept"[..]))],
+            },
+        );
+        overlay.replace_staged(
+            owner,
+            CorestoreBatch {
+                ops: vec![CorestoreOp::Put(Arc::from(&b"staged"[..]), Arc::from(&b"new"[..]))],
+            },
+        );
+
+        assert_eq!(overlay.get(b"staged").unwrap().as_deref(), Some(&b"new"[..]));
+        assert_eq!(overlay.get(b"direct").unwrap().as_deref(), Some(&b"kept"[..]));
+        let batches = overlay.snapshot_batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].1.ops.len(), 2);
+    }
 
     #[test]
     fn oversized_legacy_oplog_is_rejected_before_reading() {

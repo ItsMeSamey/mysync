@@ -758,25 +758,34 @@ fn canonical_level_order(
         return Ok((0..level_count).collect());
     }
 
-    let mut pending = (0..level_count)
-        .map(|offset| reachable.is_some_and(|owned| owned.contains(&offset)).then_some(offset))
-        .collect::<Vec<_>>();
-    if !pending.is_empty() {
-        pending[0] = None;
-    }
-    let mut compacted = Vec::new();
-    let mut cursor = 0;
-    while cursor < pending.len() {
-        if let Some(offset) = pending[cursor] {
-            compacted.push(offset);
+    // Hyperbee compacts holes by replacing each hole with the last remaining
+    // level. Reproduce that order with two cursors instead of materializing a
+    // full `Vec<Option<usize>>` for every level in the staged node.
+    let mut compacted = Vec::with_capacity(reachable.map_or(0, BTreeSet::len));
+    let mut cursor = 0usize;
+    let mut right = level_count;
+    while cursor < right {
+        if cursor != 0 && reachable.is_some_and(|owned| owned.contains(&cursor)) {
+            compacted.push(cursor);
             cursor += 1;
-        } else if cursor + 1 == pending.len() {
-            pending.pop();
-        } else {
-            let replacement = pending.pop().ok_or_else(|| {
-                HyperbeeError::CorruptTree("batch compaction lost a pending node".into())
-            })?;
-            pending[cursor] = replacement;
+            continue;
+        }
+
+        let mut filled = false;
+        while cursor < right {
+            right -= 1;
+            if right <= cursor {
+                break;
+            }
+            if right != 0 && reachable.is_some_and(|owned| owned.contains(&right)) {
+                compacted.push(right);
+                cursor += 1;
+                filled = true;
+                break;
+            }
+        }
+        if !filled && cursor >= right {
+            break;
         }
     }
     Ok(compacted)
@@ -923,6 +932,42 @@ async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, Hyp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_level_order_matches_swap_compaction() {
+        let cases = [
+            (0, vec![]),
+            (1, vec![]),
+            (6, vec![1, 2, 3, 4, 5]),
+            (6, vec![2, 5]),
+            (9, vec![1, 4, 7, 8]),
+            (12, vec![3, 5, 6, 11]),
+        ];
+        for (level_count, offsets) in cases {
+            let reachable = offsets.into_iter().collect::<BTreeSet<_>>();
+            let got = canonical_level_order(level_count, Some(&reachable), false).unwrap();
+
+            let mut pending = (0..level_count)
+                .map(|offset| reachable.contains(&offset).then_some(offset))
+                .collect::<Vec<_>>();
+            if !pending.is_empty() {
+                pending[0] = None;
+            }
+            let mut expected = Vec::new();
+            let mut cursor = 0;
+            while cursor < pending.len() {
+                if let Some(offset) = pending[cursor] {
+                    expected.push(offset);
+                    cursor += 1;
+                } else if cursor + 1 == pending.len() {
+                    pending.pop();
+                } else {
+                    pending[cursor] = pending.pop().unwrap();
+                }
+            }
+            assert_eq!(got, expected);
+        }
+    }
 
     #[tokio::test]
     async fn batch_checkout_history_and_diff() -> Result<(), HyperbeeError> {

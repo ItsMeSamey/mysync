@@ -19,6 +19,10 @@ const WORDS_PER_PAGE: usize = FIXED_BITFIELD_BYTES_LENGTH / 4;
 const WORDS_PER_SEGMENT: usize = WORDS_PER_PAGE * PAGES_PER_SEGMENT as usize;
 const INITIAL_WORDS_PER_SEGMENT: usize = 1024;
 const SEGMENT_GROWTH_FACTOR: usize = 4;
+// Provider-backed pages are a read cache. Dirty pages are authoritative and
+// are never evicted, but clean point/scan reads must not make a long-lived
+// Corestore handle retain an unbounded availability namespace.
+const PROVIDER_CLEAN_PAGE_CACHE_MAX: usize = 256;
 
 /// Dynamic sized bitfield, uses a map of `FixedBitfield` elements.
 /// See:
@@ -175,6 +179,32 @@ impl DynamicBitfield {
         Ok(())
     }
 
+    fn trim_provider_cache(&self, protected: Option<u64>) {
+        if self.provider.is_none() || self.provider_cleared.get() {
+            return;
+        }
+        let mut pages = self.pages.borrow_mut();
+        let clean = pages.values().filter(|page| !page.dirty).count();
+        if clean <= PROVIDER_CLEAN_PAGE_CACHE_MAX {
+            return;
+        }
+        let target_remove = clean - PROVIDER_CLEAN_PAGE_CACHE_MAX;
+        let mut remove = target_remove;
+        pages.retain(|&index, page| {
+            if remove != 0 && Some(index) != protected && !page.dirty {
+                remove -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        if remove != target_remove {
+            // Evicting any provider page means a later whole-bitfield scan must
+            // consult the backing store again rather than assuming the map is complete.
+            self.provider_fully_loaded.set(false);
+        }
+    }
+
     fn ensure_all_loaded(&self) -> Result<(), HypercoreError> {
         if self.provider_fully_loaded.get() || self.provider_cleared.get() {
             return Ok(());
@@ -313,18 +343,22 @@ impl DynamicBitfield {
         let page = word_index / WORDS_PER_PAGE;
         let offset = (word_index % WORDS_PER_PAGE) as usize;
         self.ensure_page_loaded(page)?;
-        Ok(self.pages.borrow().get(&page).map_or(0, |p| p.word(offset)))
+        let value = self.pages.borrow().get(&page).map_or(0, |p| p.word(offset));
+        self.trim_provider_cache(Some(page));
+        Ok(value)
     }
 
     pub(crate) fn get(&self, index: u64) -> Result<bool, HypercoreError> {
         let j = index & (DYNAMIC_BITFIELD_PAGE_SIZE as u64 - 1);
         let i = (index - j) / DYNAMIC_BITFIELD_PAGE_SIZE as u64;
         self.ensure_page_loaded(i)?;
-        Ok(self
+        let value = self
             .pages
             .borrow()
             .get(&i)
-            .is_some_and(|p| p.get(j as u32)))
+            .is_some_and(|p| p.get(j as u32));
+        self.trim_provider_cache(Some(i));
+        Ok(value)
     }
 
     #[allow(dead_code)]
@@ -351,6 +385,8 @@ impl DynamicBitfield {
             p.dirty = true;
             self.unflushed.push(i);
         }
+        drop(pages);
+        self.trim_provider_cache(Some(i));
         Ok(changed)
     }
 
@@ -404,15 +440,27 @@ impl DynamicBitfield {
                 self.unflushed.push(page);
             }
 
+            drop(pages);
             remaining -= chunk;
             offset = 0;
             page += 1;
+            self.trim_provider_cache(None);
         }
         Ok(())
     }
 
     /// Finds the first index of `value` at or after `position`.
     pub(crate) fn index_of(
+        &self,
+        value: bool,
+        position: u64,
+    ) -> Result<Option<u64>, HypercoreError> {
+        let result = self.index_of_untrimmed(value, position);
+        self.trim_provider_cache(None);
+        result
+    }
+
+    fn index_of_untrimmed(
         &self,
         value: bool,
         position: u64,
@@ -462,6 +510,16 @@ impl DynamicBitfield {
 
     /// Finds the last index of `value` at or before `position`.
     pub(crate) fn last_index_of(
+        &self,
+        value: bool,
+        position: u64,
+    ) -> Result<Option<u64>, HypercoreError> {
+        let result = self.last_index_of_untrimmed(value, position);
+        self.trim_provider_cache(None);
+        result
+    }
+
+    fn last_index_of_untrimmed(
         &self,
         value: bool,
         position: u64,
@@ -525,6 +583,12 @@ impl DynamicBitfield {
 
     /// Count locally available blocks in `[start, end)` without scanning absent pages.
     pub(crate) fn count(&self, start: u64, end: u64) -> Result<u64, HypercoreError> {
+        let result = self.count_untrimmed(start, end);
+        self.trim_provider_cache(None);
+        result
+    }
+
+    fn count_untrimmed(&self, start: u64, end: u64) -> Result<u64, HypercoreError> {
         if start >= end {
             return Ok(0);
         }
@@ -560,6 +624,56 @@ mod tests {
             Either::Left(_) => panic!("Could not open bitfield"),
             Either::Right(bitfield) => bitfield,
         }
+    }
+
+    #[derive(Debug)]
+    struct TestPageProvider {
+        pages: BTreeMap<u64, Vec<u8>>,
+    }
+
+    impl BitfieldPageProvider for TestPageProvider {
+        fn load_page(&self, page: u64) -> Result<Option<Vec<u8>>, HypercoreError> {
+            Ok(self.pages.get(&page).cloned())
+        }
+
+        fn load_all_pages(&self) -> Result<Vec<(u64, Vec<u8>)>, HypercoreError> {
+            Ok(self
+                .pages
+                .iter()
+                .map(|(&page, data)| (page, data.clone()))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn provider_read_cache_is_bounded_without_evicting_dirty_pages() {
+        let mut pages = BTreeMap::new();
+        for page in 0..(PROVIDER_CLEAN_PAGE_CACHE_MAX as u64 + 80) {
+            let mut data = vec![0; FIXED_BITFIELD_BYTES_LENGTH];
+            data[0] = 1;
+            pages.insert(page, data);
+        }
+        let provider = Arc::new(TestPageProvider { pages });
+        let mut bitfield = DynamicBitfield::with_provider(Store::Bitfield, provider);
+
+        for page in 0..(PROVIDER_CLEAN_PAGE_CACHE_MAX as u64 + 80) {
+            assert!(bitfield.get(page * DYNAMIC_BITFIELD_PAGE_SIZE as u64).unwrap());
+        }
+        assert!(bitfield.pages.borrow().len() <= PROVIDER_CLEAN_PAGE_CACHE_MAX);
+
+        let dirty_page = PROVIDER_CLEAN_PAGE_CACHE_MAX as u64 + 79;
+        assert!(bitfield
+            .set(dirty_page * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + 1, true)
+            .unwrap());
+        for page in 0..(PROVIDER_CLEAN_PAGE_CACHE_MAX as u64 + 80) {
+            let _ = bitfield.get(page * DYNAMIC_BITFIELD_PAGE_SIZE as u64).unwrap();
+        }
+        let cached = bitfield.pages.borrow();
+        assert!(cached.get(&dirty_page).is_some_and(|page| page.dirty));
+        assert!(
+            cached.values().filter(|page| !page.dirty).count()
+                <= PROVIDER_CLEAN_PAGE_CACHE_MAX
+        );
     }
 
     #[test]

@@ -362,10 +362,10 @@ impl Stream for Traverse<'_> {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(out) => {
                         self.next_key = None;
-                        if let Ok(res) = &out
-                            && !self.config.in_bounds(&res.key)
-                        {
-                            return Poll::Ready(None);
+                        if let Ok(res) = &out {
+                            if !self.config.in_bounds(&res.key) {
+                                return Poll::Ready(None);
+                            }
                         }
                         return Poll::Ready(Some((out, self.root.clone())));
                     }

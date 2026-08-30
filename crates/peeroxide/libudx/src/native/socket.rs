@@ -34,6 +34,9 @@ pub struct UdxSocketStats {
     pub packets_transmitted: u64,
     pub bytes_received: u64,
     pub packets_received: u64,
+    /// Kernel-reported receive drops when available. Current libudx exposes an
+    /// unknown `-1` sentinel; Rust represents the same state as `None`.
+    pub packets_dropped_by_kernel: Option<u64>,
     /// Packets dropped by bounded Rust ingress queues before stream processing.
     /// This is separate from libuv's platform-specific kernel-drop counter.
     pub packets_dropped_by_backpressure: u64,
@@ -78,6 +81,7 @@ impl SocketCounters {
             packets_transmitted: self.packets_tx.load(Ordering::Relaxed),
             bytes_received: self.bytes_rx.load(Ordering::Relaxed),
             packets_received: self.packets_rx.load(Ordering::Relaxed),
+            packets_dropped_by_kernel: None,
             packets_dropped_by_backpressure: self.backpressure_drops.load(Ordering::Relaxed),
         }
     }
@@ -486,6 +490,60 @@ impl UdxSocket {
         self.inner.counters.snapshot()
     }
 
+    /// Whether the socket currently owns a bound UDP handle.
+    pub fn bound(&self) -> bool {
+        !self.inner.closed.load(Ordering::Acquire)
+            && self
+                .inner
+                .udp
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+    }
+
+    /// Whether the socket has been explicitly closed.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+
+    /// Number of live UDX stream registrations currently using this socket.
+    pub fn stream_count(&self) -> usize {
+        self.inner
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|tx| !tx.is_closed())
+            .count()
+    }
+
+    /// Whether no live UDX streams currently use this socket.
+    pub fn idle(&self) -> bool {
+        self.stream_count() == 0
+    }
+
+    /// Whether at least one live UDX stream currently uses this socket.
+    pub fn busy(&self) -> bool {
+        !self.idle()
+    }
+
+    /// Return the bound local address, or `None` before bind/after close.
+    pub fn address(&self) -> Result<Option<SocketAddr>> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let udp = self
+            .inner
+            .udp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match udp {
+            Some(udp) => Ok(Some(udp.local_addr()?)),
+            None => Ok(None),
+        }
+    }
+
     /// Returns whether two handles refer to the same underlying UDP socket.
     ///
     /// `UdxSocket` is a cheap-clone handle, so cloned handles compare as the
@@ -755,7 +813,28 @@ impl UdxSocket {
         })
     }
 
-    /// Send an unreliable datagram to `addr`. Fire-and-forget.
+    /// Send an unreliable datagram and wait until the operating-system send
+    /// syscall accepts it. This is the typed Rust equivalent of
+    /// `udx-native` socket `send()`. An unbound socket is automatically bound
+    /// to an ephemeral wildcard address first.
+    pub async fn send(&self, data: &[u8], addr: SocketAddr, ttl: Option<u32>) -> Result<bool> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if !self.bound() {
+            self.bind_any(0).await?;
+        }
+        let sender = self.sender()?;
+        let sent = match ttl {
+            Some(ttl) => sender.send_to_with_ttl(data, addr, ttl).await?,
+            None => sender.send_to(data, addr).await?,
+        };
+        Ok(sent == data.len())
+    }
+
+    /// Send an unreliable datagram to `addr`. Fire-and-forget. This corresponds
+    /// to `udx-native` socket `trySend()`, with bounded-queue backpressure
+    /// reported as `WouldBlock` instead of silently growing memory.
     pub fn send_to(&self, data: &[u8], addr: SocketAddr) -> Result<()> {
         self.enqueue_unreliable(data, addr, None)
     }

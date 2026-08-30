@@ -28,6 +28,10 @@ pub struct UdxRuntimeStats {
     pub packets_transmitted: u64,
     pub bytes_received: u64,
     pub packets_received: u64,
+    /// Kernel-reported receive drops when available. Current libudx initializes
+    /// this statistic to an unknown sentinel (`-1`) and does not update it;
+    /// Rust represents that state explicitly as `None`.
+    pub packets_dropped_by_kernel: Option<u64>,
 }
 
 /// Owns and drives the UDX protocol runtime.
@@ -69,6 +73,7 @@ impl UdxRuntime {
             packets_transmitted: self.handle.packets_tx.load(Ordering::Relaxed),
             bytes_received: self.handle.bytes_rx.load(Ordering::Relaxed),
             packets_received: self.handle.packets_rx.load(Ordering::Relaxed),
+            packets_dropped_by_kernel: None,
         }
     }
 

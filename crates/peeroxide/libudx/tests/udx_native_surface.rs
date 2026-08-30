@@ -81,10 +81,17 @@ async fn socket_options_buffers_and_runtime_counters_work() {
             .await
             .expect("sender socket");
         assert_eq!(sender.options(), options);
+        assert!(!sender.bound());
+        assert!(sender.idle());
+        assert!(!sender.busy());
+        assert_eq!(sender.stream_count(), 0);
+        assert_eq!(sender.address().expect("unbound address"), None);
         sender
             .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .await
             .expect("sender bind");
+        assert!(sender.bound());
+        assert!(sender.address().expect("bound address").is_some());
 
         let receiver = runtime.create_socket().await.expect("receiver socket");
         receiver
@@ -108,7 +115,7 @@ async fn socket_options_buffers_and_runtime_counters_work() {
         assert!(sender.send_buffer_size().expect("send buffer after") > 0);
 
         let payload = b"udx-native surface counters";
-        sender.send_to(payload, receiver_addr).expect("queue send");
+        assert!(sender.send(payload, receiver_addr, None).await.expect("send"));
         let datagram = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .expect("receive timeout")
@@ -123,6 +130,9 @@ async fn socket_options_buffers_and_runtime_counters_work() {
         assert_eq!(sender_stats.bytes_transmitted, payload.len() as u64);
         assert_eq!(receiver_stats.packets_received, 1);
         assert_eq!(receiver_stats.bytes_received, payload.len() as u64);
+        assert_eq!(sender_stats.packets_dropped_by_kernel, None);
+        assert_eq!(receiver_stats.packets_dropped_by_kernel, None);
+        assert_eq!(runtime_stats.packets_dropped_by_kernel, None);
         assert!(runtime_stats.packets_transmitted >= 1);
         assert!(runtime_stats.packets_received >= 1);
         assert!(runtime_stats.bytes_transmitted >= payload.len() as u64);
@@ -188,6 +198,10 @@ async fn stream_transport_counters_include_udx_datagrams() {
         let (stream_a, mut stream_b, socket_a, socket_b) =
             common::create_connected_pair(&runtime).await;
         let payload = b"transport counters";
+        assert!(socket_a.busy());
+        assert!(socket_b.busy());
+        assert!(socket_a.stream_count() >= 1);
+        assert!(socket_b.stream_count() >= 1);
 
         stream_a.write(payload).await.expect("write");
         stream_a.flush().await.expect("flush");

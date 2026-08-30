@@ -5713,7 +5713,13 @@ impl CenteralService {
             let target = Target::Group {
                 group_id: group_id.clone(),
             };
-            let group_index = existing_index.expect("existing group checked above");
+            let Some(group_index) = existing_index else {
+                tracing::warn!(
+                    %group_id,
+                    "group membership removal lost its existing group before mutation"
+                );
+                return;
+            };
             let mut rollback = GroupRemovalRollback::snapshot(&state, &group_id, &target);
             let tunnel_acl_changed = rollback.tunnels.changed();
             let removed_group = state.groups.remove(group_index);
@@ -12657,14 +12663,19 @@ pub async fn start_with_pairing_identity_at(
     service = service.with_pairing_seed(pairing_seed);
     service.restore_device_invites().await;
     service.cleanup_pending_resource_deletions().await;
-    let mut tasks = Vec::new();
-    if service.network.is_some() {
-        tasks.push(tokio::spawn(service.clone().run_peer_events()));
-    }
+
+    // Do not spawn long-lived peer work until IPC binding is known to have
+    // succeeded. Dropping a JoinHandle detaches its task, so spawning before a
+    // fallible bind would leak a peer-event loop whenever startup failed.
+    let peer_service = service.network.is_some().then(|| service.clone());
     let server = Server::bind(endpoint_path.as_ref().to_path_buf(), service)
         .await
         .map_err(|error| error.to_string())?;
     let port = server.port().map_err(|error| error.to_string())?;
+    let mut tasks = Vec::new();
+    if let Some(peer_service) = peer_service {
+        tasks.push(tokio::spawn(peer_service.run_peer_events()));
+    }
     tasks.push(tokio::spawn(async move {
         if let Err(error) = server.run().await {
             tracing::error!("Centeral IPC server stopped: {error}");

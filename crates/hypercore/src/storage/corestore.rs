@@ -2587,6 +2587,30 @@ fn tree_node_size_lazy(
         .ok_or_else(|| overflow("tree size"))
 }
 
+fn for_each_full_root(
+    block_count: u64,
+    mut visitor: impl FnMut(u64) -> Result<(), HypercoreError>,
+) -> Result<(), HypercoreError> {
+    block_count
+        .checked_mul(2)
+        .ok_or_else(|| overflow("tree index"))?;
+    let mut remaining = block_count;
+    let mut leaf_offset = 0u64;
+    while remaining != 0 {
+        let span = 1u64 << (u64::BITS - 1 - remaining.leading_zeros());
+        let root = leaf_offset
+            .checked_mul(2)
+            .and_then(|offset| offset.checked_add(span - 1))
+            .ok_or_else(|| overflow("tree root"))?;
+        visitor(root)?;
+        leaf_offset = leaf_offset
+            .checked_add(span)
+            .ok_or_else(|| overflow("tree leaf offset"))?;
+        remaining -= span;
+    }
+    Ok(())
+}
+
 fn tree_prefix_byte_length_lazy(
     reader: &dyn CorestoreReader,
     data_pointer: u64,
@@ -2594,24 +2618,23 @@ fn tree_prefix_byte_length_lazy(
     cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
     block_index: u64,
 ) -> Result<u64, HypercoreError> {
-    if block_index == 0 {
-        return Ok(0);
-    }
-    let head = block_index
-        .checked_mul(2)
-        .ok_or_else(|| overflow("tree index"))?;
-    let mut roots = Vec::new();
-    flat_tree::full_roots(head, &mut roots);
-    roots.into_iter().try_fold(0u64, |sum, root| {
-        sum.checked_add(tree_node_size_lazy(
-            reader,
-            data_pointer,
-            dependencies,
-            cache,
-            root,
-        )?)
-        .ok_or_else(|| overflow("byte length"))
-    })
+    // `full_roots(block_index * 2)` is just the descending set bits of the
+    // leaf count. Walk those complete subtrees directly instead of allocating
+    // a temporary root vector for every prefix query.
+    let mut sum = 0u64;
+    for_each_full_root(block_index, |root| {
+        sum = sum
+            .checked_add(tree_node_size_lazy(
+                reader,
+                data_pointer,
+                dependencies,
+                cache,
+                root,
+            )?)
+            .ok_or_else(|| overflow("byte length"))?;
+        Ok(())
+    })?;
+    Ok(sum)
 }
 
 fn tree_block_span_for_offset_lazy(
@@ -6829,6 +6852,21 @@ mod tests {
         set_page_bit(&mut pages, 10);
         assert_eq!(contiguous_page_prefix(&pages, 11), 11);
         assert_eq!(contiguous_page_prefix(&BTreeMap::new(), 100), 0);
+    }
+
+    #[test]
+    fn allocation_free_full_roots_match_flat_tree() {
+        for block_count in 0u64..=4096 {
+            let mut expected = Vec::new();
+            flat_tree::full_roots(block_count * 2, &mut expected);
+            let mut actual = Vec::new();
+            for_each_full_root(block_count, |root| {
+                actual.push(root);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(actual, expected, "block count {block_count}");
+        }
     }
 
     #[test]

@@ -97,6 +97,8 @@ mod bitfield;
 mod builder;
 mod common;
 mod core;
+#[cfg(all(feature = "corestore", feature = "shared-core", not(target_arch = "wasm32")))]
+mod corestore_api;
 mod crypto;
 mod data;
 mod id;
@@ -108,6 +110,8 @@ mod tree;
 pub use crate::builder::CacheOptionsBuilder;
 pub use crate::builder::HypercoreBuilder;
 pub use crate::common::{HypercoreError, Store};
+#[cfg(all(feature = "corestore", feature = "shared-core", not(target_arch = "wasm32")))]
+pub use crate::corestore_api::{Corestore, CorestoreFindingPeers, CorestoreGetOptions};
 pub use crate::core::{
     AppendOptions, AppendOutcome, ClearOutcome, CompatibilityProfile, Hypercore, Info,
     MAX_SUGGESTED_BLOCK_SIZE, StorageUsage, TruncateOptions, VerifiedTree,
@@ -124,6 +128,7 @@ pub use crate::messages::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
 #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
 pub use crate::storage::{
     CorestoreAuth, CorestoreConfig, CorestoreHandle, CorestoreHead, CorestoreHints, CorestoreInfo,
+    derive_corestore_namespace,
 };
 pub use crate::storage::{Storage, StorageTraits};
 pub use ed25519_dalek::{

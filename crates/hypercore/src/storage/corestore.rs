@@ -7,6 +7,10 @@
 //! Blocks and Merkle nodes remain keyed records and are fetched lazily.
 
 use async_trait::async_trait;
+use blake2::{
+    Blake2bMac, Blake2bVar,
+    digest::{KeyInit, Mac, Update, VariableOutput, consts::U32},
+};
 use compact_encoding::CompactEncoding;
 use futures::future::Either;
 use rocksdb::{
@@ -516,6 +520,98 @@ impl CorestoreHandle {
         Ok(aliases)
     }
 
+    /// Return the persistent Corestore primary key, creating it on first use.
+    ///
+    /// This mirrors Corestore JS's `_getOrSetSeed`: all deterministic named-core
+    /// keypairs derive from this one 32-byte store secret.
+    pub fn primary_key(&self) -> Result<[u8; 32], HypercoreError> {
+        if let Some(seed) = self.seed()? {
+            return Ok(seed);
+        }
+        self.set_seed(rand::random(), false)
+    }
+
+    /// Derive the Ed25519 keypair used by Corestore JS for `{ namespace, name }`.
+    pub fn create_key_pair(
+        &self,
+        namespace: [u8; 32],
+        name: impl AsRef<[u8]>,
+    ) -> Result<PartialKeypair, HypercoreError> {
+        let seed = corestore_seed(&self.primary_key()?, &namespace, name.as_ref())?;
+        let secret = ed25519_dalek::SigningKey::from_bytes(&seed);
+        Ok(PartialKeypair {
+            public: secret.verifying_key(),
+            secret: Some(secret),
+        })
+    }
+
+    /// Persist a Corestore `{ namespace, name }` alias for an existing core.
+    ///
+    /// If `overwrite` is false, an existing alias wins and its discovery key is
+    /// returned. On success both the alias index and the core record's embedded
+    /// alias match HypercoreStorage's durable representation.
+    pub fn set_alias(
+        &self,
+        namespace: [u8; 32],
+        name: impl Into<String>,
+        discovery_key: [u8; 32],
+        overwrite: bool,
+    ) -> Result<[u8; 32], HypercoreError> {
+        let alias = CoreAlias {
+            name: name.into(),
+            namespace,
+        };
+        let _guard = lock_unpoison(&self.inner.write_lock);
+        let Some(mut record) = read_core_record(self.inner.as_ref(), &discovery_key)? else {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "Cannot alias missing Corestore core {}",
+                    hex_key(&discovery_key)
+                ),
+            });
+        };
+        let cf = self.inner.cf()?;
+        let mut batch = CorestoreBatch::default();
+        if let Some(existing) = self.inner.get(&key_core_by_alias(&alias))? {
+            let existing: [u8; 32] = existing
+                .as_slice()
+                .try_into()
+                .map_err(|_| corrupt_value("alias discovery key is not 32 bytes"))?;
+            if !overwrite && existing != discovery_key {
+                return Ok(existing);
+            }
+            if existing == discovery_key && record.alias.as_ref() == Some(&alias) {
+                return Ok(existing);
+            }
+            if existing != discovery_key
+                && let Some(mut old_record) = read_core_record(self.inner.as_ref(), &existing)?
+                && old_record.alias.as_ref() == Some(&alias)
+            {
+                old_record.alias = None;
+                batch.put_cf(cf, key_core_by_dkey(&existing), encode_core_record(&old_record));
+            }
+        }
+        record.alias = Some(alias.clone());
+        batch.put_cf(cf, key_core_by_alias(&alias), discovery_key.to_vec());
+        batch.put_cf(
+            cf,
+            key_core_by_dkey(&discovery_key),
+            encode_core_record(&record),
+        );
+        self.inner.write(&batch)?;
+        Ok(discovery_key)
+    }
+
+    /// Enumerate discovery keys belonging to one Corestore namespace.
+    pub fn list_namespace(&self, namespace: [u8; 32]) -> Result<Vec<[u8; 32]>, HypercoreError> {
+        let mut cursor = self.alias_cursor(namespace);
+        let mut keys = Vec::new();
+        while let Some((_, key)) = cursor.next()? {
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
     /// Mark every stored core as recovering with one shared timestamp.
     pub fn set_recovering(&self) -> Result<u64, HypercoreError> {
         let recovering = now_millis();
@@ -631,6 +727,64 @@ impl CorestoreHandle {
         self.inner.write(&batch)?;
         Ok(true)
     }
+}
+
+/// Derive a child Corestore namespace exactly like `corestore.namespace(name)`.
+pub fn derive_corestore_namespace(
+    namespace: [u8; 32],
+    name: impl AsRef<[u8]>,
+) -> Result<[u8; 32], HypercoreError> {
+    blake2b_256(&[&namespace, name.as_ref()])
+}
+
+fn corestore_seed(
+    primary_key: &[u8; 32],
+    namespace: &[u8; 32],
+    name: &[u8],
+) -> Result<[u8; 32], HypercoreError> {
+    let ns = corestore_key_namespace()?;
+    blake2b_256_keyed(primary_key, &[&ns, namespace, name])
+}
+
+fn corestore_key_namespace() -> Result<[u8; 32], HypercoreError> {
+    let first = blake2b_256(&[b"corestore"])?;
+    let mut namespaced = [0u8; 33];
+    namespaced[..32].copy_from_slice(&first);
+    // `hypercore-crypto.namespace('corestore', 1)` uses id 0.
+    namespaced[32] = 0;
+    blake2b_256(&[&namespaced])
+}
+
+fn blake2b_256(parts: &[&[u8]]) -> Result<[u8; 32], HypercoreError> {
+    let mut hasher = Blake2bVar::new(32).map_err(|_| HypercoreError::InvalidOperation {
+        context: "Unable to initialize 32-byte Blake2b".into(),
+    })?;
+    for part in parts {
+        Update::update(&mut hasher, part);
+    }
+    let mut out = [0u8; 32];
+    hasher
+        .finalize_variable(&mut out)
+        .map_err(|_| HypercoreError::InvalidOperation {
+            context: "Unable to finalize 32-byte Blake2b".into(),
+        })?;
+    Ok(out)
+}
+
+fn blake2b_256_keyed(key: &[u8], parts: &[&[u8]]) -> Result<[u8; 32], HypercoreError> {
+    type Blake2bMac256 = Blake2bMac<U32>;
+    let mut mac = <Blake2bMac256 as KeyInit>::new_from_slice(key).map_err(|_| {
+        HypercoreError::BadArgument {
+            context: "Invalid Corestore Blake2b key length".into(),
+        }
+    })?;
+    for part in parts {
+        Mac::update(&mut mac, part);
+    }
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
 }
 
 static DB_REGISTRY: OnceLock<StdMutex<HashMap<PathBuf, Weak<CorestoreDb>>>> = OnceLock::new();
@@ -6695,6 +6849,66 @@ mod tests {
                 })
                 .collect())
         }
+    }
+
+    #[test]
+    fn corestore_namespace_derivation_matches_holepunch_vector() {
+        assert_eq!(
+            derive_corestore_namespace([0; 32], b"app").unwrap(),
+            [
+                0xa8, 0xc7, 0x00, 0xf2, 0x2d, 0xe9, 0x33, 0x41, 0x62, 0xce, 0xa2, 0xd3, 0xe1,
+                0x2d, 0xee, 0x09, 0xef, 0xfb, 0x48, 0x97, 0x20, 0x74, 0x3f, 0x6e, 0x49, 0x8a,
+                0x3c, 0x16, 0xe9, 0x81, 0x4d, 0x8a,
+            ]
+        );
+    }
+
+    #[test]
+    fn corestore_named_keypair_derivation_matches_holepunch_vector() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = CorestoreHandle::open(directory.path()).unwrap();
+        handle.set_seed([0x11; 32], true).unwrap();
+        let pair = handle.create_key_pair([0; 32], b"alpha").unwrap();
+        assert_eq!(
+            pair.public.to_bytes(),
+            [
+                0x78, 0x76, 0x0b, 0xfd, 0x42, 0x92, 0xa0, 0xb1, 0x77, 0x7d, 0xea, 0x34, 0x64,
+                0xb6, 0x24, 0x23, 0x80, 0xce, 0xb9, 0x95, 0xf5, 0x6a, 0xf3, 0x3f, 0x0c, 0x90,
+                0xd3, 0x39, 0x23, 0x2c, 0x22, 0x41,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn corestore_alias_roundtrip_updates_both_indexes() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = CorestoreHandle::open(directory.path()).unwrap();
+        let storage = Storage::new_corestore(&handle, None).await.unwrap();
+        let mut core = HypercoreBuilder::new(storage).build().await.unwrap();
+        let discovery_key = core.discovery_key();
+        core.flush().await.unwrap();
+        handle
+            .set_alias([0x22; 32], "main", discovery_key, false)
+            .unwrap();
+        assert_eq!(
+            handle.get_alias([0x22; 32], "main").unwrap(),
+            Some(discovery_key)
+        );
+        assert_eq!(
+            handle.list_namespace([0x22; 32]).unwrap(),
+            vec![discovery_key]
+        );
+        let record = read_core_record(handle.inner.as_ref(), &discovery_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.alias,
+            Some(CoreAlias {
+                name: "main".into(),
+                namespace: [0x22; 32],
+            })
+        );
+        core.close().await.unwrap();
     }
 
     #[test]

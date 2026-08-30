@@ -5,8 +5,9 @@ use std::process::Command;
 pub fn cleanup() {}
 
 pub fn install() {
-    let bundled = Path::new("tests/js/node_modules/hypercore/package.json");
-    if bundled.exists() {
+    let hypercore = Path::new("tests/js/node_modules/hypercore/package.json");
+    let corestore = Path::new("tests/js/node_modules/corestore/package.json");
+    if hypercore.exists() && corestore.exists() {
         return;
     }
     let status = Command::new("npm")

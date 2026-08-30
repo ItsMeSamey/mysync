@@ -6,6 +6,7 @@ mod corestore;
 #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
 pub use corestore::{
     CorestoreAuth, CorestoreConfig, CorestoreHandle, CorestoreHead, CorestoreHints, CorestoreInfo,
+    derive_corestore_namespace,
 };
 
 #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]

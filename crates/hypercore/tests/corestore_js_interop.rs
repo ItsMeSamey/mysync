@@ -4,11 +4,13 @@
     not(target_arch = "wasm32")
 ))]
 
+mod js;
+
 use std::process::Command;
 
 use data_encoding::HEXLOWER;
 use hypercore::{
-    CorestoreHandle, HypercoreBuilder, Storage,
+    Corestore, CorestoreHandle, HypercoreBuilder, Storage,
     replication::{SessionOptions, SharedAtom, SharedCore},
 };
 
@@ -32,6 +34,104 @@ fn run_js(directory: &std::path::Path, mode: &str, key: Option<[u8; 32]>) -> Str
         .expect("UTF-8 JavaScript output")
         .trim()
         .to_owned()
+}
+
+
+#[tokio::test]
+async fn high_level_corestore_factory_roundtrips_with_corestore_7_12_2() {
+    js::install();
+    let directory = tempfile::tempdir().expect("temporary Corestore directory");
+    let created: serde_json::Value = serde_json::from_str(&js::run_script(
+        "corestore_api_interop.js",
+        &["create", directory.path().to_str().unwrap()],
+    ))
+    .expect("Corestore JS create JSON");
+    assert_eq!(created["version"], "7.12.2");
+
+    let store = Corestore::open(directory.path()).expect("open JS Corestore through Rust factory");
+    let root = store.get_by_name("main").await.expect("open JS named root");
+    let app = store.namespace("app").expect("derive JS-compatible namespace");
+    let namespaced = app
+        .get_by_name("main")
+        .await
+        .expect("open JS namespaced core");
+
+    assert_eq!(
+        HEXLOWER.encode(&root.key().await.unwrap()),
+        created["rootKey"].as_str().unwrap()
+    );
+    assert_eq!(
+        HEXLOWER.encode(&namespaced.key().await.unwrap()),
+        created["appKey"].as_str().unwrap()
+    );
+    assert_eq!(
+        HEXLOWER.encode(&app.namespace_key()),
+        created["appNamespace"].as_str().unwrap()
+    );
+    assert_eq!(root.get(0).await.unwrap(), Some(b"js-root-zero".to_vec()));
+    assert_eq!(
+        namespaced.get(0).await.unwrap(),
+        Some(b"js-app-zero".to_vec())
+    );
+
+    root.append(b"rust-root-one").await.unwrap();
+    namespaced.append(b"rust-app-one").await.unwrap();
+    let all = store.list().unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(all.contains(&root.discovery_key().await.unwrap()));
+    assert!(all.contains(&namespaced.discovery_key().await.unwrap()));
+    assert_eq!(
+        app.list_current_namespace().unwrap(),
+        vec![namespaced.discovery_key().await.unwrap()]
+    );
+    store.close().await.unwrap();
+
+    let verified: serde_json::Value = serde_json::from_str(&js::run_script(
+        "corestore_api_interop.js",
+        &["verify-rust", directory.path().to_str().unwrap()],
+    ))
+    .expect("Corestore JS verification JSON");
+    assert_eq!(verified["rootKey"], created["rootKey"]);
+    assert_eq!(verified["appKey"], created["appKey"]);
+    assert_eq!(
+        verified["rootValues"],
+        serde_json::json!(["js-root-zero", "rust-root-one"])
+    );
+    assert_eq!(
+        verified["appValues"],
+        serde_json::json!(["js-app-zero", "rust-app-one"])
+    );
+}
+
+#[tokio::test]
+async fn corestore_key_derivation_matches_live_js_vectors() {
+    js::install();
+    let directory = tempfile::tempdir().unwrap();
+    let vectors: serde_json::Value = serde_json::from_str(&js::run_script(
+        "corestore_api_interop.js",
+        &["vectors", directory.path().to_str().unwrap()],
+    ))
+    .unwrap();
+    assert_eq!(vectors["version"], "7.12.2");
+
+    let rust_directory = tempfile::tempdir().unwrap();
+    let handle = CorestoreHandle::open(rust_directory.path()).unwrap();
+    handle.set_seed([0x11; 32], true).unwrap();
+    let root = handle.create_key_pair([0; 32], b"alpha").unwrap();
+    let app_namespace = hypercore::derive_corestore_namespace([0; 32], b"app").unwrap();
+    let app = handle.create_key_pair(app_namespace, b"alpha").unwrap();
+    assert_eq!(
+        HEXLOWER.encode(&root.public.to_bytes()),
+        vectors["rootPublicKey"].as_str().unwrap()
+    );
+    assert_eq!(
+        HEXLOWER.encode(&app_namespace),
+        vectors["appNamespace"].as_str().unwrap()
+    );
+    assert_eq!(
+        HEXLOWER.encode(&app.public.to_bytes()),
+        vectors["appPublicKey"].as_str().unwrap()
+    );
 }
 
 fn create_v1_fixture(directory: &std::path::Path) -> [u8; 32] {

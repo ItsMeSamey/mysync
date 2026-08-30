@@ -3626,6 +3626,25 @@ impl CorestoreRuntime {
         }
     }
 
+    fn remove_tree_cache_range(&mut self, start: u64, end: Option<u64>) {
+        let mut tree = lock_unpoison(&self.tree);
+        let mut transaction = self.transaction.as_mut();
+        let mut remember = |index, node| {
+            if let Some(transaction) = transaction.as_deref_mut() {
+                transaction.tree_undo.entry(index).or_insert(Some(node));
+            }
+        };
+        if let Some(end) = end {
+            for (index, node) in tree.extract_if(start..end, |_, _| true) {
+                remember(index, node);
+            }
+        } else {
+            for (index, node) in tree.extract_if(start.., |_, _| true) {
+                remember(index, node);
+            }
+        }
+    }
+
     fn prune_tree_cache(&self) {
         let mut tree = lock_unpoison(&self.tree);
         while tree.len() > CORESTORE_TREE_CACHE_MAX_ENTRIES {
@@ -3961,20 +3980,26 @@ impl CorestoreRuntime {
                             context: Some("unaligned Corestore tree write".into()),
                         });
                     }
-                    for (slot, record) in data.chunks_exact(TREE_NODE_SIZE as usize).enumerate() {
-                        let slot = u64::try_from(slot).map_err(|_| overflow("tree write slot"))?;
-                        let index = (info.index / TREE_NODE_SIZE)
-                            .checked_add(slot)
+                    let base = info.index / TREE_NODE_SIZE;
+                    let slots = u64::try_from(data.len() / TREE_NODE_SIZE as usize)
+                        .map_err(|_| overflow("tree write slots"))?;
+                    if slots != 0 {
+                        base.checked_add(slots - 1)
                             .ok_or_else(|| overflow("tree write index"))?;
+                    }
+                    let mut tree = lock_unpoison(&self.tree);
+                    let mut transaction = self.transaction.as_mut();
+                    for (slot, record) in data.chunks_exact(TREE_NODE_SIZE as usize).enumerate() {
+                        let index = base + slot as u64;
                         let mut size_bytes = [0u8; 8];
                         size_bytes.copy_from_slice(&record[..8]);
                         let size = u64::from_le_bytes(size_bytes);
                         let mut hash = [0u8; 32];
                         hash.copy_from_slice(&record[8..40]);
-                        self.remember_tree(index);
-                        self.tree
-                            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .insert(index, TreeMeta { size, hash });
+                        let old = tree.insert(index, TreeMeta { size, hash });
+                        if let Some(transaction) = transaction.as_deref_mut() {
+                            transaction.tree_undo.entry(index).or_insert(old);
+                        }
                     }
                 }
                 StoreInfoType::Content => {
@@ -3985,33 +4010,11 @@ impl CorestoreRuntime {
                         .checked_add(length)
                         .ok_or_else(|| overflow("tree delete range"))?
                         .div_ceil(TREE_NODE_SIZE);
-                    let removed = self
-                        .tree
-                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .range(start..end)
-                        .map(|(index, _)| *index)
-                        .collect::<Vec<_>>();
-                    for index in removed {
-                        self.remember_tree(index);
-                        self.tree
-                            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .remove(&index);
-                    }
+                    self.remove_tree_cache_range(start, Some(end));
                 }
                 StoreInfoType::Size => {
                     let start = info.index.div_ceil(TREE_NODE_SIZE);
-                    let removed = self
-                        .tree
-                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .range(start..)
-                        .map(|(index, _)| *index)
-                        .collect::<Vec<_>>();
-                    for index in removed {
-                        self.remember_tree(index);
-                        self.tree
-                            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .remove(&index);
-                    }
+                    self.remove_tree_cache_range(start, None);
                 }
             }
         }

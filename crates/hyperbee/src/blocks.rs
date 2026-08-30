@@ -188,19 +188,18 @@ impl Blocks {
 /// Gets the references to the children for the provided `seq` from the given `node`.
 /// NB: we `.rev()` this because we're inserting these into a stack, and want children poped from
 /// the stack to be in order.
-async fn take_children_with_seq(node: &SharedNode, seq: u64) -> Vec<(SharedNode, usize)> {
-    node.read()
-        .await
-        .children
-        .children
-        .read()
-        .await
-        .iter()
-        .enumerate()
-        .filter(|(_i, c)| c.seq == seq)
-        .rev()
-        .map(|(i, _)| (node.clone(), i))
-        .collect()
+async fn push_children_with_seq(
+    node: &SharedNode,
+    seq: u64,
+    stack: &mut Vec<(SharedNode, usize)>,
+) {
+    let node_guard = node.read().await;
+    let children = node_guard.children.children.read().await;
+    for (index, child) in children.iter().enumerate().rev() {
+        if child.seq == seq {
+            stack.push((node.clone(), index));
+        }
+    }
 }
 
 /// To get the same on-disk binary data as JavaScript Hyperbee, we reorder the nodes.
@@ -216,7 +215,7 @@ async fn reorder_nodes(
     let mut child_stack = vec![];
     let mut out = vec![root.clone()];
 
-    child_stack.append(&mut take_children_with_seq(root, seq).await);
+    push_children_with_seq(root, seq, &mut child_stack).await;
 
     while let Some((node, child_index)) = child_stack.pop() {
         // Get the next child, update it's offset
@@ -248,10 +247,11 @@ async fn reorder_nodes(
                 nodes.len()
             ))
         })?.clone();
-        // Push the child's node into the output
-        out.push(childs_node.clone());
-        // stage the child's nodes children to be reordered
-        child_stack.append(&mut take_children_with_seq(&childs_node, seq).await);
+        // Stage the child's children before moving the node into the output.
+        // This avoids a temporary Vec per visited node and one redundant Arc
+        // clone for every child node in the reordered mutation.
+        push_children_with_seq(&childs_node, seq, &mut child_stack).await;
+        out.push(childs_node);
     }
     Ok(out)
 }

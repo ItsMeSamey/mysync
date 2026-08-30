@@ -5486,13 +5486,15 @@ fn read_user_data(
     data: u64,
 ) -> Result<Vec<(String, Vec<u8>)>, HypercoreError> {
     let prefix = key_user_data_prefix(data);
-    db.scan_prefix(&prefix)?
-        .into_iter()
-        .map(|(key, value)| {
-            let name = decode_index_string_tail(&key, prefix.len())?;
-            Ok((name, value.into_vec()))
-        })
-        .collect()
+    let mut rows = Vec::new();
+    db.for_each_prefix(&prefix, &mut |key, value| {
+        rows.push((
+            decode_index_string_tail(key, prefix.len())?,
+            value.to_vec(),
+        ));
+        Ok(())
+    })?;
+    Ok(rows)
 }
 
 fn read_pages(
@@ -5505,27 +5507,27 @@ fn read_pages(
     } else {
         key_bitfield_prefix(data)
     };
-    db.scan_prefix(&prefix)?
-        .into_iter()
-        .map(|(key, value)| {
-            let index = if mark {
-                decode_index_uint_tail(&key, prefix.len())?
-            } else {
-                let (index, kind) = decode_two_index_uints_tail(&key, prefix.len())?;
-                if kind != 0 {
-                    return Err(corrupt_key("unsupported bitfield page type"));
-                }
-                index
-            };
-            if value.len() != BITFIELD_PAGE_BYTES as usize {
-                return Err(HypercoreError::CorruptStorage {
-                    store: if mark { Store::Mark } else { Store::Bitfield },
-                    context: Some(format!("Corestore page {index} has {} bytes", value.len())),
-                });
+    let mut pages = Vec::new();
+    db.for_each_prefix(&prefix, &mut |key, value| {
+        let index = if mark {
+            decode_index_uint_tail(key, prefix.len())?
+        } else {
+            let (index, kind) = decode_two_index_uints_tail(key, prefix.len())?;
+            if kind != 0 {
+                return Err(corrupt_key("unsupported bitfield page type"));
             }
-            Ok((index, value.into_vec()))
-        })
-        .collect()
+            index
+        };
+        if value.len() != BITFIELD_PAGE_BYTES as usize {
+            return Err(HypercoreError::CorruptStorage {
+                store: if mark { Store::Mark } else { Store::Bitfield },
+                context: Some(format!("Corestore page {index} has {} bytes", value.len())),
+            });
+        }
+        pages.push((index, value.to_vec()));
+        Ok(())
+    })?;
+    Ok(pages)
 }
 
 fn ensure_group(

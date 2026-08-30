@@ -68,7 +68,7 @@ async function main () {
       ws.once('error', reject)
     })
     ws.write(Buffer.alloc(65535, 'a'))
-    ws.write(Buffer.from('bcdef'))
+    ws.write(Buffer.from('b'))
     ws.end()
     await streamClosed
 
@@ -77,6 +77,7 @@ async function main () {
       start: 65534,
       length: 5
     })) streamed.push(chunk)
+    const streamEntry = await drive.entry('/stream')
 
     await drive.put('/wait-local', Buffer.from('wait-local'))
     await drive.clear('/wait-local')
@@ -172,6 +173,7 @@ async function main () {
       batchPending: batchPending.toString(),
       batchAfter: batchAfter && batchAfter.toString(),
       stream: Buffer.concat(streamed).toString(),
+      streamBlockLength: streamEntry.value.blob.blockLength,
       nowaitError,
       ignoredList,
       hasBeforeClear,

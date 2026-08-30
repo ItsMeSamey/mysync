@@ -144,8 +144,8 @@ async fn current_javascript_feature_semantics_match_rust() {
         .await
         .unwrap();
     writer.write(&vec![b'a'; 65_535]).await.unwrap();
-    writer.write(b"bcdef").await.unwrap();
-    writer.finish().await.unwrap();
+    writer.write(b"b").await.unwrap();
+    let stream_entry = writer.finish().await.unwrap();
 
     let stream = drive
         .create_read_stream(
@@ -292,6 +292,7 @@ async fn current_javascript_feature_semantics_match_rust() {
         "batchPending": String::from_utf8(batch_pending.unwrap()).unwrap(),
         "batchAfter": String::from_utf8(batch_after.unwrap()).unwrap(),
         "stream": String::from_utf8(streamed).unwrap(),
+        "streamBlockLength": stream_entry.value.blob.as_ref().unwrap().block_length,
         "nowaitError": nowait_error,
         "ignoredList": ignored_list,
         "hasBeforeClear": has_before_clear,

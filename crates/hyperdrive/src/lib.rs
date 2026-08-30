@@ -88,7 +88,8 @@ pub struct Hyperblobs {
     drive: Hyperdrive,
 }
 
-/// Incremental Hyperdrive writer that keeps at most one partial Hyperblobs block in memory.
+/// Incremental Hyperdrive writer. Each non-empty `write` call is stored as one
+/// Hyperblobs content block, matching JavaScript `BlobWriteStream`.
 pub struct HyperdriveWriteStream {
     drive: Hyperdrive,
     name: String,
@@ -98,7 +99,6 @@ pub struct HyperdriveWriteStream {
     byte_offset: u64,
     block_length: u64,
     byte_length: u64,
-    pending: Vec<u8>,
 }
 
 impl Hyperblobs {
@@ -649,8 +649,8 @@ impl Hyperdrive {
         Ok(Some(stream))
     }
 
-    /// Create an incremental Hyperblobs writer. Full 64 KiB blocks are appended
-    /// as data arrives; only one partial block is retained in memory.
+    /// Create an incremental Hyperblobs writer. Each non-empty write is one
+    /// content block, matching JavaScript Hyperblobs stream boundaries.
     pub async fn create_write_stream(
         &self,
         name: impl Into<String>,
@@ -669,7 +669,6 @@ impl Hyperdrive {
             byte_offset,
             block_length: 0,
             byte_length: 0,
-            pending: Vec::with_capacity(BLOB_BLOCK_SIZE),
         })
     }
 
@@ -2341,50 +2340,26 @@ impl Hyperdrive {
 }
 
 impl HyperdriveWriteStream {
-    /// Append bytes to this file. The write is serialized against other blob
-    /// writers so one BlobId always references a contiguous block range.
-    pub async fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
+    /// Append bytes to this file. JavaScript Hyperblobs preserves every
+    /// non-empty `write(data)` as one Hypercore block, so this facade does too.
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<()> {
         self.byte_length = self
             .byte_length
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| Error::ResourceLimit("streamed file length overflows u64".into()))?;
-
-        if !self.pending.is_empty() {
-            let needed = BLOB_BLOCK_SIZE - self.pending.len();
-            let take = needed.min(bytes.len());
-            self.pending.extend_from_slice(&bytes[..take]);
-            bytes = &bytes[take..];
-            if self.pending.len() == BLOB_BLOCK_SIZE {
-                self.drive.content.append(&self.pending).await?;
-                self.block_length += 1;
-                self.pending.clear();
-            }
+        if bytes.is_empty() {
+            return Ok(());
         }
-
-        let full_len = (bytes.len() / BLOB_BLOCK_SIZE) * BLOB_BLOCK_SIZE;
-        if full_len != 0 {
-            let blocks: Vec<&[u8]> = bytes[..full_len].chunks(BLOB_BLOCK_SIZE).collect();
-            self.drive.content.append_batch(&blocks).await?;
-            self.block_length = self
-                .block_length
-                .checked_add(blocks.len() as u64)
-                .ok_or_else(|| Error::ResourceLimit("stream block count overflows u64".into()))?;
-            bytes = &bytes[full_len..];
-        }
-        self.pending.extend_from_slice(bytes);
+        self.drive.content.append(bytes).await?;
+        self.block_length = self
+            .block_length
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceLimit("stream block count overflows u64".into()))?;
         Ok(())
     }
 
-    /// Finalize the last partial content block and publish the file metadata.
+    /// Publish metadata for all content blocks appended by this writer.
     pub async fn finish(mut self) -> Result<Entry> {
-        if !self.pending.is_empty() {
-            self.drive.content.append(&self.pending).await?;
-            self.block_length = self
-                .block_length
-                .checked_add(1)
-                .ok_or_else(|| Error::ResourceLimit("stream block count overflows u64".into()))?;
-            self.pending.clear();
-        }
         let blob = BlobId {
             block_offset: self.block_offset,
             block_length: self.block_length,
@@ -4039,7 +4014,7 @@ mod tests {
             .await
             .unwrap();
         writer.write(&vec![b'a'; BLOB_BLOCK_SIZE - 1]).await.unwrap();
-        writer.write(b"bcdef").await.unwrap();
+        writer.write(b"b").await.unwrap();
         let entry = writer.finish().await.unwrap();
         assert_eq!(entry.value.blob.as_ref().unwrap().block_length, 2);
         assert!(entry.value.executable);
@@ -4062,7 +4037,7 @@ mod tests {
         for chunk in chunks {
             bytes.extend_from_slice(&chunk.unwrap());
         }
-        assert_eq!(bytes, b"abcde");
+        assert_eq!(bytes, b"ab");
     }
 
     #[tokio::test]

@@ -1982,6 +1982,20 @@ impl Storage {
     }
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn has_prepared_corestore_transaction(&self) -> bool {
+        self.corestore
+            .as_ref()
+            .is_some_and(corestore::CorestoreRuntime::has_prepared_transaction)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn take_prepared_corestore_transaction(&mut self) -> Option<PreparedCorestoreCommit> {
+        self.corestore
+            .as_mut()
+            .and_then(corestore::CorestoreRuntime::take_prepared_transaction)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) fn finalize_corestore_transaction_after_external_commit(
         &mut self,
     ) -> Result<(), HypercoreError> {

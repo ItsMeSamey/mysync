@@ -1047,14 +1047,20 @@ impl SharedAtom {
                 }
             }
 
+            if branches
+                .iter()
+                .any(|(core, _, _, _, _)| !core.storage.has_prepared_corestore_transaction())
+            {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Corestore atom participant has no staged transaction".into(),
+                });
+            }
             let mut prepared = Vec::with_capacity(branches.len());
-            for (core, _, _, _, _) in &branches {
-                let transaction =
-                    core.storage
-                        .prepared_corestore_transaction()
-                        .ok_or_else(|| HypercoreError::InvalidOperation {
-                            context: "Corestore atom participant has no staged transaction".into(),
-                        })?;
+            for (core, _, _, _, _) in &mut branches {
+                let transaction = core
+                    .storage
+                    .take_prepared_corestore_transaction()
+                    .expect("prepared transaction was preflighted");
                 prepared.push(transaction);
             }
             if let Err(error) = crate::storage::commit_prepared_corestore(&prepared) {

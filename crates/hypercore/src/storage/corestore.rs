@@ -3421,6 +3421,31 @@ impl CorestoreRuntime {
         })
     }
 
+    pub(crate) fn has_prepared_transaction(&self) -> bool {
+        self.transaction.as_ref().is_some_and(|transaction| {
+            transaction
+                .staged
+                .as_ref()
+                .is_some_and(|staged| !staged.batch.is_empty())
+                || !transaction.direct.is_empty()
+        })
+    }
+
+    pub(crate) fn take_prepared_transaction(&mut self) -> Option<PreparedCorestoreCommit> {
+        let transaction = self.transaction.as_mut()?;
+        let mut batch = transaction
+            .staged
+            .as_mut()
+            .map_or_else(CorestoreBatch::default, |staged| {
+                std::mem::take(&mut staged.batch)
+            });
+        batch.append_owned(std::mem::take(&mut transaction.direct));
+        (!batch.is_empty()).then(|| PreparedCorestoreCommit {
+            db: self.db.clone(),
+            batch,
+        })
+    }
+
     pub(crate) fn finalize_transaction_after_external_commit(
         &mut self,
     ) -> Result<(), HypercoreError> {

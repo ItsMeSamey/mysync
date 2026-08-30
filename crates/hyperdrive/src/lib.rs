@@ -1209,10 +1209,11 @@ async fn validate_block_map_available(content: &SharedCore, id: &BlobId) -> Resu
 }
 
 async fn clear_block_map_entries(content: &SharedCore, id: &BlobId) -> Result<()> {
-    let end = id.block_offset.checked_add(id.block_length).ok_or_else(|| {
+    let map_end = id.block_offset.checked_add(id.block_length).ok_or_else(|| {
         Error::InvalidBlockMap("block-map range overflows u64".into())
     })?;
-    for index in id.block_offset..end {
+    let mut pending_range: Option<(u64, u64)> = None;
+    for index in id.block_offset..map_end {
         let buffer = content
             .get_with_options(index, nowait())
             .await?
@@ -1225,8 +1226,30 @@ async fn clear_block_map_entries(content: &SharedCore, id: &BlobId) -> Result<()
             let mapped_end = mapped_index.checked_add(1).ok_or_else(|| {
                 Error::InvalidBlockMap("mapped block index overflows u64".into())
             })?;
-            content.clear(mapped_index, mapped_end).await?;
+
+            // Map blocks are cleared by the caller after the complete map has
+            // been consumed. Clearing one here can otherwise make a later map
+            // block disappear before this streaming pass reaches it.
+            if mapped_index >= id.block_offset && mapped_index < map_end {
+                continue;
+            }
+
+            match pending_range {
+                Some((start, end))
+                    if mapped_index <= end && mapped_end >= start =>
+                {
+                    pending_range = Some((start.min(mapped_index), end.max(mapped_end)));
+                }
+                Some((start, end)) => {
+                    content.clear(start, end).await?;
+                    pending_range = Some((mapped_index, mapped_end));
+                }
+                None => pending_range = Some((mapped_index, mapped_end)),
+            }
         }
+    }
+    if let Some((start, end)) = pending_range {
+        content.clear(start, end).await?;
     }
     Ok(())
 }
@@ -1780,6 +1803,42 @@ mod tests {
         assert!(matches!(
             drive.get("/dedup").await,
             Err(Error::BlockNotAvailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn block_map_clear_defers_map_block_references() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        // The first map block references the second map block itself. A streaming
+        // clear must not delete block 1 until it has read block 1's map payload.
+        drive.content.append(&[0, 1, 1, 1]).await.unwrap();
+        drive.content.append(&[0, 0]).await.unwrap();
+        drive
+            .put_entry(
+                "/self-map",
+                FileValue::file(
+                    BlobId {
+                        block_offset: 0,
+                        block_length: 2,
+                        byte_offset: 0,
+                        byte_length: 1,
+                        block_map: Some(true),
+                    },
+                    false,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert!(drive.clear("/self-map").await.unwrap());
+        assert!(matches!(
+            drive.content.get_with_options(0, nowait()).await.unwrap(),
+            None
+        ));
+        assert!(matches!(
+            drive.content.get_with_options(1, nowait()).await.unwrap(),
+            None
         ));
     }
 

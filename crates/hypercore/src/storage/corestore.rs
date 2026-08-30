@@ -1987,6 +1987,9 @@ impl CorestoreReader for CorestoreDb {
 enum DataPatch {
     Write { offset: u64, data: Box<[u8]> },
     Zero { start: u64, end: u64 },
+    // A fully shadowed patch whose payload can no longer affect the current
+    // overlay or any active rollback checkpoint.
+    Discarded,
 }
 
 #[derive(Debug)]
@@ -2001,6 +2004,8 @@ struct DataOverlay {
     // Union of all overlay ranges. Keeping it merged makes the hot
     // "is this persisted block completely shadowed?" test O(log n).
     coverage: BTreeMap<u64, u64>,
+    visible_segments: Vec<u32>,
+    protected_prefix: Option<usize>,
 }
 
 impl DataOverlay {
@@ -2011,17 +2016,26 @@ impl DataOverlay {
             patches: Vec::new(),
             segments: BTreeMap::new(),
             coverage: BTreeMap::new(),
+            visible_segments: Vec::new(),
+            protected_prefix: None,
         }
     }
 
-    fn checkpoint(&self) -> (usize, u64) {
-        (self.patches.len(), self.len)
+    fn checkpoint(&mut self) -> (usize, u64) {
+        let checkpoint = (self.patches.len(), self.len);
+        self.protected_prefix = Some(checkpoint.0);
+        checkpoint
     }
 
     fn restore(&mut self, checkpoint: (usize, u64)) {
         self.patches.truncate(checkpoint.0);
         self.len = checkpoint.1;
+        self.protected_prefix = None;
         self.rebuild_index();
+    }
+
+    fn release_checkpoint(&mut self) {
+        self.protected_prefix = None;
     }
 
     fn commit(&mut self, len: u64) {
@@ -2030,12 +2044,15 @@ impl DataOverlay {
         self.patches.clear();
         self.segments.clear();
         self.coverage.clear();
+        self.visible_segments.clear();
+        self.protected_prefix = None;
     }
 
     fn push(&mut self, patch: DataPatch) {
         let range = Self::patch_range(&patch);
         let patch_index = self.patches.len();
         self.patches.push(patch);
+        self.visible_segments.push(0);
         if let Some((start, end)) = range {
             self.index_patch(start, end, patch_index);
         }
@@ -2048,6 +2065,7 @@ impl DataOverlay {
                 offset.checked_add(data.len() as u64).unwrap_or(u64::MAX),
             ),
             DataPatch::Zero { start, end } => (*start, *end),
+            DataPatch::Discarded => return None,
         };
         (start < end).then_some((start, end))
     }
@@ -2055,6 +2073,8 @@ impl DataOverlay {
     fn rebuild_index(&mut self) {
         self.segments.clear();
         self.coverage.clear();
+        self.visible_segments.clear();
+        self.visible_segments.resize(self.patches.len(), 0);
         for patch_index in 0..self.patches.len() {
             if let Some((start, end)) = Self::patch_range(&self.patches[patch_index]) {
                 self.index_patch(start, end, patch_index);
@@ -2073,12 +2093,19 @@ impl DataOverlay {
         {
             if segment_end > start {
                 self.segments.remove(&segment_start);
-                if segment_start < start {
+                let keep_left = segment_start < start;
+                let keep_tail = segment_end > end;
+                if keep_left {
                     self.segments
                         .insert(segment_start, (start, segment_patch));
                 }
-                if segment_end > end {
+                if keep_tail {
                     trailing = Some((end, segment_end, segment_patch));
+                }
+                match (keep_left, keep_tail) {
+                    (false, false) => self.drop_visible_segment(segment_patch),
+                    (true, true) => self.visible_segments[segment_patch] += 1,
+                    _ => {}
                 }
             }
         }
@@ -2086,19 +2113,61 @@ impl DataOverlay {
         // Any segment starting inside the new range is hidden by this patch.
         // Only the last one can have a tail beyond `end` because segments are
         // disjoint.
+        let protected_prefix = self.protected_prefix;
+        let visible_segments = &mut self.visible_segments;
+        let patches = &mut self.patches;
         for (_, (segment_end, segment_patch)) in
             self.segments.extract_if(start..end, |_, _| true)
         {
             if segment_end > end {
+                // One visible segment is replaced by its right tail, so the
+                // patch's reference count is unchanged.
                 trailing = Some((end, segment_end, segment_patch));
+            } else {
+                Self::drop_visible_segment_parts(
+                    visible_segments,
+                    patches,
+                    protected_prefix,
+                    segment_patch,
+                );
             }
         }
 
         self.segments.insert(start, (end, patch_index));
+        self.visible_segments[patch_index] += 1;
         if let Some((tail_start, tail_end, tail_patch)) = trailing {
             self.segments.insert(tail_start, (tail_end, tail_patch));
         }
         self.add_coverage(start, end);
+    }
+
+    fn drop_visible_segment(&mut self, patch_index: usize) {
+        Self::drop_visible_segment_parts(
+            &mut self.visible_segments,
+            &mut self.patches,
+            self.protected_prefix,
+            patch_index,
+        );
+    }
+
+    fn drop_visible_segment_parts(
+        visible_segments: &mut [u32],
+        patches: &mut [DataPatch],
+        protected_prefix: Option<usize>,
+        patch_index: usize,
+    ) {
+        let count = &mut visible_segments[patch_index];
+        debug_assert!(*count != 0);
+        *count -= 1;
+        if *count != 0 {
+            return;
+        }
+        if protected_prefix.is_some_and(|protected_prefix| patch_index < protected_prefix) {
+            return;
+        }
+        if matches!(patches[patch_index], DataPatch::Write { .. }) {
+            patches[patch_index] = DataPatch::Discarded;
+        }
     }
 
     fn add_coverage(&mut self, mut start: u64, mut end: u64) {
@@ -2153,6 +2222,9 @@ impl DataOverlay {
                 bytes[dst..dst + amount].copy_from_slice(&data[src..src + amount]);
             }
             DataPatch::Zero { .. } => bytes[dst..dst + amount].fill(0),
+            DataPatch::Discarded => {
+                unreachable!("visible data overlay segment references a discarded patch")
+            }
         }
     }
 
@@ -3808,6 +3880,12 @@ impl CorestoreRuntime {
                 })?;
         if let Some(staged) = transaction.staged {
             self.apply_staged(staged);
+        }
+        if let Some(overlay) = &self.data_overlay {
+            overlay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .release_checkpoint();
         }
         if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
             view.remove(owner);
@@ -6742,6 +6820,7 @@ mod tests {
                             bytes[dst..dst + amount].fill(0);
                         }
                     }
+                    DataPatch::Discarded => {}
                 }
             }
         }
@@ -6813,6 +6892,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn data_overlay_reclaims_fully_shadowed_write_payloads() {
+        let mut overlay = DataOverlay::new(16);
+        overlay.push(DataPatch::Write {
+            offset: 0,
+            data: vec![1; 16].into_boxed_slice(),
+        });
+        overlay.push(DataPatch::Write {
+            offset: 0,
+            data: vec![2; 16].into_boxed_slice(),
+        });
+
+        assert!(matches!(overlay.patches[0], DataPatch::Discarded));
+        let mut bytes = vec![0; 16];
+        overlay.apply(0, &mut bytes);
+        assert_eq!(bytes, vec![2; 16]);
+    }
+
+    #[test]
+    fn data_overlay_keeps_pretransaction_payloads_for_rollback() {
+        let mut overlay = DataOverlay::new(16);
+        overlay.push(DataPatch::Write {
+            offset: 0,
+            data: vec![1; 16].into_boxed_slice(),
+        });
+        let checkpoint = overlay.checkpoint();
+        overlay.push(DataPatch::Write {
+            offset: 0,
+            data: vec![2; 16].into_boxed_slice(),
+        });
+
+        assert!(matches!(overlay.patches[0], DataPatch::Write { .. }));
+        overlay.restore(checkpoint);
+        let mut bytes = vec![0; 16];
+        overlay.apply(0, &mut bytes);
+        assert_eq!(bytes, vec![1; 16]);
     }
 
     #[test]

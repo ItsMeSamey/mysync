@@ -2766,30 +2766,70 @@ fn tree_block_span_for_offset_lazy(
     if tree_length == 0 {
         return Ok(None);
     }
-    let mut lo = 0;
-    let mut hi = tree_length;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let start = tree_prefix_byte_length_lazy(reader, data_pointer, dependencies, cache, mid)?;
-        let size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, mid * 2)?;
-        let block_end = start
-            .checked_add(size)
-            .ok_or_else(|| overflow("tree block end"))?;
-        if offset < start || (size != 0 && offset < block_end) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
+
+    // Full flat-tree roots cover consecutive power-of-two leaf spans. Find the
+    // one containing `offset`, then descend by subtree byte size. The previous
+    // implementation binary-searched block numbers and recomputed a complete
+    // Merkle prefix at every midpoint, making one seek O(log n * popcount(n))
+    // tree lookups. This is O(popcount(n) + log n) and carries the byte prefix
+    // forward instead of rebuilding it.
+    let mut remaining = tree_length;
+    let mut leaf_offset = 0u64;
+    let mut byte_offset = 0u64;
+    while remaining != 0 {
+        let span = 1u64 << (u64::BITS - 1 - remaining.leading_zeros());
+        let root = leaf_offset
+            .checked_mul(2)
+            .and_then(|base| base.checked_add(span - 1))
+            .ok_or_else(|| overflow("tree root"))?;
+        let root_size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, root)?;
+        let root_end = byte_offset
+            .checked_add(root_size)
+            .ok_or_else(|| overflow("tree byte offset"))?;
+
+        if offset < root_end {
+            let mut node = root;
+            let mut node_span = span;
+            let mut block_index = leaf_offset;
+            while node_span > 1 {
+                let half = node_span / 2;
+                let left = node
+                    .checked_sub(half)
+                    .ok_or_else(|| overflow("tree left child"))?;
+                let left_size =
+                    tree_node_size_lazy(reader, data_pointer, dependencies, cache, left)?;
+                let left_end = byte_offset
+                    .checked_add(left_size)
+                    .ok_or_else(|| overflow("tree byte offset"))?;
+                if offset < left_end {
+                    node = left;
+                } else {
+                    byte_offset = left_end;
+                    node = node
+                        .checked_add(half)
+                        .ok_or_else(|| overflow("tree right child"))?;
+                    block_index = block_index
+                        .checked_add(half)
+                        .ok_or_else(|| overflow("block index"))?;
+                }
+                node_span = half;
+            }
+
+            let size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, node)?;
+            let block_end = byte_offset
+                .checked_add(size)
+                .ok_or_else(|| overflow("tree block end"))?;
+            return Ok((size != 0 && offset >= byte_offset && offset < block_end)
+                .then_some((block_index, byte_offset, size)));
         }
+
+        byte_offset = root_end;
+        leaf_offset = leaf_offset
+            .checked_add(span)
+            .ok_or_else(|| overflow("tree leaf offset"))?;
+        remaining -= span;
     }
-    if lo >= tree_length {
-        return Ok(None);
-    }
-    let start = tree_prefix_byte_length_lazy(reader, data_pointer, dependencies, cache, lo)?;
-    let size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, lo * 2)?;
-    let block_end = start
-        .checked_add(size)
-        .ok_or_else(|| overflow("tree block end"))?;
-    Ok((size != 0 && offset >= start && offset < block_end).then_some((lo, start, size)))
+    Ok(None)
 }
 
 fn tree_block_for_offset_lazy(
@@ -6984,6 +7024,63 @@ mod tests {
             })
             .unwrap();
             assert_eq!(actual, expected, "block count {block_count}");
+        }
+    }
+
+    #[test]
+    fn direct_block_offset_descent_matches_linear_search() {
+        let reader = EmptyCorestoreReader;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+
+        for case in 0..4096 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let block_count = 1 + (seed as usize & 31);
+            let tree = Arc::new(StdMutex::new(BTreeMap::new()));
+            let mut sizes = Vec::with_capacity(block_count);
+            {
+                let mut tree = lock_unpoison(&tree);
+                for index in 0..block_count {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let size = (seed >> 60) & 7;
+                    sizes.push(size);
+                    tree.insert(
+                        index as u64 * 2,
+                        TreeMeta {
+                            size,
+                            hash: [0; 32],
+                        },
+                    );
+                }
+            }
+
+            let total: u64 = sizes.iter().sum();
+            for offset in 0..=total {
+                let actual = tree_block_span_for_offset_lazy(
+                    &reader,
+                    0,
+                    &[],
+                    &tree,
+                    block_count as u64,
+                    offset,
+                )
+                .unwrap();
+
+                let mut start = 0u64;
+                let mut expected = None;
+                for (index, &size) in sizes.iter().enumerate() {
+                    let end = start + size;
+                    if size != 0 && offset >= start && offset < end {
+                        expected = Some((index as u64, start, size));
+                        break;
+                    }
+                    start = end;
+                }
+                assert_eq!(actual, expected, "case {case}, offset {offset}, sizes {sizes:?}");
+            }
         }
     }
 

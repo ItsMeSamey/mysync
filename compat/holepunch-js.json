@@ -86,12 +86,12 @@
         "clearAll-truncate-purge": "implemented-unverified",
         "has-findingPeers-update-getBlobs": "implemented-unverified",
         "monitor-observability": "implemented-unverified",
-        "per-operation-wait-timeout-ignore-options": "gap",
+        "per-operation-wait-timeout-ignore-options": "implemented-unverified",
         "mirror-core-semantics": "implemented-unverified",
         "mirror-dedup-preload-progress": "gap"
       },
       "oracle": "crates/hyperdrive/tests/js_interop.rs::current_javascript_feature_semantics_match_rust",
-      "notes": "Pinned oracle targets Hyperdrive 13.3.3. Rust-only regression tests do not promote these rows to exact."
+      "notes": "Pinned oracle targets Hyperdrive 13.3.3. Rust now matches the documented default wait=true behavior and exposes operation-local wait/timeout controls plus list/entries ignore filtering; Rust-only regression tests do not promote these rows to exact."
     },
     {
       "rust": "peeroxide::libudx",

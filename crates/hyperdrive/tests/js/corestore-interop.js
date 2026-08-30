@@ -78,6 +78,20 @@ async function main () {
       length: 5
     })) streamed.push(chunk)
 
+    await drive.put('/wait-local', Buffer.from('wait-local'))
+    await drive.clear('/wait-local')
+    let nowaitError = null
+    try {
+      await drive.get('/wait-local', { wait: false })
+    } catch (err) {
+      nowaitError = err.code || err.message
+    }
+
+    await drive.put('/ignored/a', Buffer.from('ignored-a'))
+    await drive.put('/visible', Buffer.from('visible'))
+    const ignoredList = []
+    for await (const entry of drive.list('/', { ignore: 'ignored' })) ignoredList.push(entry.key)
+
     const batchAfter = await drive.get('/batch')
     const hasBeforeClear = await drive.has('/batch')
     await drive.clear('/batch')
@@ -158,6 +172,8 @@ async function main () {
       batchPending: batchPending.toString(),
       batchAfter: batchAfter && batchAfter.toString(),
       stream: Buffer.concat(streamed).toString(),
+      nowaitError,
+      ignoredList,
       hasBeforeClear,
       hasAfterClear,
       monitorInitial,

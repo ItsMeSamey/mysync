@@ -5,7 +5,7 @@ use std::{
 };
 
 use derive_builder::Builder;
-use hypercore::{replication::SharedCore, AppendOutcome};
+use hypercore::{replication::{ReadOptions, SharedCore}, AppendOutcome};
 use prost::{bytes::Buf, DecodeError, Message};
 use tokio::sync::RwLock;
 use tracing::trace;
@@ -84,6 +84,8 @@ pub struct Blocks {
     cache: Shared<BlockCache>,
     #[builder(setter(custom))]
     pub(crate) core: SharedCore,
+    #[builder(default)]
+    read_options: ReadOptions,
 }
 
 impl BlocksBuilder {
@@ -96,6 +98,14 @@ impl BlocksBuilder {
 impl Blocks {
     pub(crate) fn core(&self) -> SharedCore {
         self.core.clone()
+    }
+
+    pub(crate) fn with_read_options(&self, read_options: ReadOptions) -> Self {
+        Self {
+            cache: self.cache.clone(),
+            core: self.core.clone(),
+            read_options,
+        }
     }
 
     /// Get a BlockEntry for the given `seq`
@@ -129,7 +139,11 @@ impl Blocks {
         seq: &u64,
         blocks: Shared<Self>,
     ) -> Result<Option<(BlockEntry, usize)>, HyperbeeError> {
-        match self.core.get(*seq).await? {
+        match self
+            .core
+            .get_with_options(*seq, self.read_options.clone())
+            .await?
+        {
             Some(core_block) => {
                 let bytes = core_block.len();
                 let node = NodeSchema::decode(&core_block[..])?;

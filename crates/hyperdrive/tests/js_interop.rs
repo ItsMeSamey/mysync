@@ -73,7 +73,7 @@ async fn javascript_corestore_and_rust_are_bidirectionally_compatible() {
 #[tokio::test]
 async fn current_javascript_feature_semantics_match_rust() {
     use futures::StreamExt;
-    use hyperdrive_rs::{EntriesOptions, ListOptions, ReadStreamOptions};
+    use hyperdrive_rs::{EntriesOptions, ListOptions, ListReadOptions, ReadOptions, ReadStreamOptions};
 
     let Ok(reference) = std::env::var("HYPERDRIVE_JS_DIR") else {
         eprintln!("skipping: set HYPERDRIVE_JS_DIR to a Hyperdrive 13.3.3 checkout");
@@ -164,6 +164,48 @@ async fn current_javascript_feature_semantics_match_rust() {
         streamed.extend_from_slice(&chunk.unwrap());
     }
 
+    drive
+        .put("/wait-local", b"wait-local", PutOptions::default())
+        .await
+        .unwrap();
+    drive.clear("/wait-local").await.unwrap();
+    let nowait_error = match drive
+        .get_with_options(
+            "/wait-local",
+            ReadOptions {
+                wait: false,
+                timeout_ms: 0,
+            },
+        )
+        .await
+    {
+        Err(hyperdrive_rs::Error::BlockNotAvailable) => Some("BLOCK_NOT_AVAILABLE".to_string()),
+        Err(error) => Some(error.to_string()),
+        Ok(_) => None,
+    };
+
+    drive
+        .put("/ignored/a", b"ignored-a", PutOptions::default())
+        .await
+        .unwrap();
+    drive
+        .put("/visible", b"visible", PutOptions::default())
+        .await
+        .unwrap();
+    let ignored_list = drive
+        .list_with_options(
+            "/",
+            ListReadOptions {
+                ignore: vec!["ignored".into()],
+                ..ListReadOptions::default()
+            },
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.key)
+        .collect::<Vec<_>>();
+
     let batch_after = drive.get("/batch").await.unwrap();
     let has_before_clear = drive.has("/batch").await.unwrap();
     drive.clear("/batch").await.unwrap();
@@ -250,6 +292,8 @@ async fn current_javascript_feature_semantics_match_rust() {
         "batchPending": String::from_utf8(batch_pending.unwrap()).unwrap(),
         "batchAfter": String::from_utf8(batch_after.unwrap()).unwrap(),
         "stream": String::from_utf8(streamed).unwrap(),
+        "nowaitError": nowait_error,
+        "ignoredList": ignored_list,
         "hasBeforeClear": has_before_clear,
         "hasAfterClear": has_after_clear,
         "monitorInitial": monitor_json,

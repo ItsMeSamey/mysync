@@ -55,6 +55,60 @@ pub struct Entry {
     pub value: FileValue,
 }
 
+
+/// Missing-data policy used by Hyperdrive read operations.
+///
+/// JavaScript Hyperdrive defaults to waiting indefinitely for remote blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadOptions {
+    pub wait: bool,
+    /// Maximum wait in milliseconds. Zero means no timeout.
+    pub timeout_ms: u64,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        Self {
+            wait: true,
+            timeout_ms: 0,
+        }
+    }
+}
+
+/// Entry lookup controls matching `drive.entry(path, { follow, wait, timeout })`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntryOptions {
+    pub follow: bool,
+    pub read: ReadOptions,
+}
+
+/// List controls including JavaScript Hyperdrive's recursive ignore and wait policy.
+#[derive(Clone, Debug)]
+pub struct ListReadOptions {
+    pub recursive: bool,
+    pub ignore: Vec<String>,
+    pub read: ReadOptions,
+}
+
+impl Default for ListReadOptions {
+    fn default() -> Self {
+        Self {
+            recursive: true,
+            ignore: Vec::new(),
+            read: ReadOptions::default(),
+        }
+    }
+}
+
+/// Remote-head update controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpdateOptions {
+    /// `None` follows active `finding_peers` guards, like Hypercore/Hyperdrive JS.
+    pub wait: Option<bool>,
+    /// Maximum wait in milliseconds. Zero means no timeout.
+    pub timeout_ms: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PutOptions {
     pub executable: bool,
@@ -92,6 +146,14 @@ pub struct DiffEntry {
     pub right: Option<Entry>,
 }
 
+
+/// Combined range, missing-data and ignore controls for `drive.entries()`.
+#[derive(Clone, Debug, Default)]
+pub struct EntriesReadOptions {
+    pub range: EntriesOptions,
+    pub ignore: Vec<String>,
+    pub read: ReadOptions,
+}
 
 /// Inclusive byte-range options for a streaming file read.
 #[derive(Clone, Debug)]

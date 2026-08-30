@@ -14,9 +14,10 @@ mod types;
 pub use crypto::{content_manifest, discovery_key};
 pub use error::{Error, Result};
 pub use types::{
-    BlobId, DiffEntry, EntriesOptions, Entry, FileValue, ListOptions, MirrorChange, MirrorCounts,
-    HyperdriveMonitorSnapshot, MirrorOperation, MirrorOptions, MirrorReport, MirrorTransformer,
-    PutOptions, ReadStreamOptions, TransferStats,
+    BlobId, DiffEntry, EntriesOptions, EntriesReadOptions, Entry, EntryOptions, FileValue, HyperdriveMonitorSnapshot,
+    ListOptions, ListReadOptions, MirrorChange, MirrorCounts, MirrorOperation, MirrorOptions,
+    MirrorReport, MirrorTransformer, PutOptions, ReadOptions, ReadStreamOptions, TransferStats,
+    UpdateOptions,
 };
 
 use futures::{StreamExt, stream::{self, BoxStream}};
@@ -27,8 +28,8 @@ use hyperbee::{Hyperbee, Metadata};
 use hypercore::CorestoreHandle;
 use hypercore::replication::protomux::Frame;
 use hypercore::replication::{
-    Download as CoreDownload, DownloadOptions, FindingPeers, ReadOptions,
-    ReplicationTransferMonitor, ReplicationTransferStats, SharedCore,
+    Download as CoreDownload, DownloadOptions, FindingPeers, ReadOptions as CoreReadOptions,
+    ReplicationTransferMonitor, ReplicationTransferStats, SharedCore, UpdateOptions as CoreUpdateOptions,
 };
 use hypercore::{Hypercore, HypercoreBuilder, Manifest, Storage};
 use peeroxide::SwarmConnection;
@@ -114,7 +115,13 @@ impl Hyperblobs {
     }
 
     pub async fn get(&self, id: &BlobId) -> Result<Vec<u8>> {
-        self.drive.get_blob_limited(id, usize::MAX).await
+        self.get_with_options(id, ReadOptions::default()).await
+    }
+
+    pub async fn get_with_options(&self, id: &BlobId, options: ReadOptions) -> Result<Vec<u8>> {
+        self.drive
+            .get_blob_limited(id, usize::MAX, core_read_options(options))
+            .await
     }
 
     pub async fn has(&self, id: &BlobId) -> Result<bool> {
@@ -569,7 +576,27 @@ impl Hyperdrive {
         name: &str,
         options: ReadStreamOptions,
     ) -> Result<Option<BoxStream<'static, Result<Vec<u8>>>>> {
-        let Some(entry) = self.entry(name, false).await? else {
+        self.create_read_stream_with_options(name, options, ReadOptions::default())
+            .await
+    }
+
+    /// Stream a file with operation-local wait/timeout controls.
+    pub async fn create_read_stream_with_options(
+        &self,
+        name: &str,
+        options: ReadStreamOptions,
+        read: ReadOptions,
+    ) -> Result<Option<BoxStream<'static, Result<Vec<u8>>>>> {
+        let Some(entry) = self
+            .entry_with_options(
+                name,
+                EntryOptions {
+                    follow: false,
+                    read,
+                },
+            )
+            .await?
+        else {
             return Ok(None);
         };
         let Some(blob) = entry.value.blob else {
@@ -594,17 +621,30 @@ impl Hyperdrive {
             blob.byte_length
         };
         let end = requested_end.min(blob.byte_length).max(start);
-        let state = (self.clone(), blob, start, end, options.chunk_size as u64);
-        let stream = stream::try_unfold(state, |(drive, blob, cursor, end, chunk)| async move {
+        let state = (
+            self.clone(),
+            blob,
+            start,
+            end,
+            options.chunk_size as u64,
+            core_read_options(read),
+        );
+        let stream = stream::try_unfold(
+            state,
+            |(drive, blob, cursor, end, chunk, read_options)| async move {
             if cursor >= end {
                 return Ok(None);
             }
             let next = cursor.saturating_add(chunk).min(end);
             let bytes = drive
-                .get_blob_range(&blob, cursor, Some(next - 1))
+                .get_blob_range(&blob, cursor, Some(next - 1), read_options.clone())
                 .await?;
-            Ok(Some((bytes, (drive, blob, next, end, chunk))))
-        })
+            Ok(Some((
+                bytes,
+                (drive, blob, next, end, chunk, read_options),
+            )))
+        },
+        )
         .boxed();
         Ok(Some(stream))
     }
@@ -781,7 +821,19 @@ impl Hyperdrive {
 
     /// Ask peers for a newer authenticated Hyperdrive metadata head.
     pub async fn update(&self) -> Result<bool> {
-        Ok(self.db.update().await?)
+        self.update_with_options(UpdateOptions::default()).await
+    }
+
+    /// Ask peers for a newer authenticated metadata head with operation-local wait controls.
+    pub async fn update_with_options(&self, options: UpdateOptions) -> Result<bool> {
+        Ok(self
+            .db
+            .update_with_options(CoreUpdateOptions {
+                wait: options.wait,
+                timeout_ms: Some(options.timeout_ms),
+                ..CoreUpdateOptions::default()
+            })
+            .await?)
     }
 
     /// Hold peer discovery open for both Hyperdrive cores until this guard is dropped.
@@ -808,23 +860,62 @@ impl Hyperdrive {
         &self,
         options: EntriesOptions,
     ) -> Result<BoxStream<'static, Result<Entry>>> {
-        let config = entries_traverse_config(&options);
-        let stream = self.files().traverse(&config).await?;
+        self.entries_stream_with_read_options(options, ReadOptions::default())
+            .await
+    }
+
+    /// Stream sorted file entries with operation-local missing-data policy.
+    pub async fn entries_stream_with_read_options(
+        &self,
+        options: EntriesOptions,
+        read: ReadOptions,
+    ) -> Result<BoxStream<'static, Result<Entry>>> {
+        self.entries_stream_with_options(EntriesReadOptions {
+            range: options,
+            read,
+            ..EntriesReadOptions::default()
+        })
+        .await
+    }
+
+    /// Full JavaScript-compatible entries controls, including list-style ignore filtering.
+    pub async fn entries_stream_with_options(
+        &self,
+        options: EntriesReadOptions,
+    ) -> Result<BoxStream<'static, Result<Entry>>> {
+        let config = entries_traverse_config(&options.range);
+        let db = self
+            .db
+            .with_read_options(core_read_options(options.read))
+            .await?;
+        let ignored = std::sync::Arc::new(normalize_mirror_ignored(&options.ignore)?);
+        let stream = db
+            .sub(FILES_PREFIX, PrefixedConfig::default())
+            .traverse(&config)
+            .await?;
         Ok(stream
-            .filter_map(|item| async move {
-                match item {
-                    Err(error) => Some(Err(Error::from(error))),
-                    Ok(item) => {
-                        let value = item.value?;
-                        Some(
-                            String::from_utf8(item.key)
-                                .map_err(|error| Error::InvalidPath(error.to_string()))
-                                .and_then(|key| {
-                                    serde_json::from_slice(&value)
-                                        .map(|value| Entry { seq: item.seq, key, value })
-                                        .map_err(Error::from)
-                                }),
-                        )
+            .filter_map(move |item| {
+                let ignored = ignored.clone();
+                async move {
+                    match item {
+                        Err(error) => Some(Err(Error::from(error))),
+                        Ok(item) => {
+                            let value = item.value?;
+                            let key = match String::from_utf8(item.key) {
+                                Ok(key) => key,
+                                Err(error) => {
+                                    return Some(Err(Error::InvalidPath(error.to_string())));
+                                }
+                            };
+                            if mirror_ignored(&key, ignored.as_ref()) {
+                                return None;
+                            }
+                            Some(
+                                serde_json::from_slice(&value)
+                                    .map(|value| Entry { seq: item.seq, key, value })
+                                    .map_err(Error::from),
+                            )
+                        }
                     }
                 }
             })
@@ -833,7 +924,25 @@ impl Hyperdrive {
 
     /// Collect sorted file entries. Prefer `entries_stream` for unbounded trees.
     pub async fn entries(&self, options: EntriesOptions) -> Result<Vec<Entry>> {
-        let mut stream = self.entries_stream(options).await?;
+        self.entries_with_read_options(options, ReadOptions::default())
+            .await
+    }
+
+    pub async fn entries_with_read_options(
+        &self,
+        options: EntriesOptions,
+        read: ReadOptions,
+    ) -> Result<Vec<Entry>> {
+        self.entries_with_options(EntriesReadOptions {
+            range: options,
+            read,
+            ..EntriesReadOptions::default()
+        })
+        .await
+    }
+
+    pub async fn entries_with_options(&self, options: EntriesReadOptions) -> Result<Vec<Entry>> {
+        let mut stream = self.entries_stream_with_options(options).await?;
         let mut entries = Vec::new();
         while let Some(entry) = stream.next().await {
             entries.push(entry?);
@@ -847,9 +956,20 @@ impl Hyperdrive {
         version: u64,
         folder: &str,
     ) -> Result<BoxStream<'static, Result<DiffEntry>>> {
+        self.diff_stream_with_read_options(version, folder, ReadOptions::default())
+            .await
+    }
+
+    pub async fn diff_stream_with_read_options(
+        &self,
+        version: u64,
+        folder: &str,
+        read: ReadOptions,
+    ) -> Result<BoxStream<'static, Result<DiffEntry>>> {
         let folder = path::normalize(folder, true)?;
         let config = files_root_range(&folder);
-        let stream = self.db.create_diff_stream(version, config).await?;
+        let db = self.db.with_read_options(core_read_options(read)).await?;
+        let stream = db.create_diff_stream(version, config).await?;
         Ok(stream
             .map(|change| {
                 let change = change?;
@@ -863,7 +983,19 @@ impl Hyperdrive {
 
     /// Collect shallow file-tree changes. Prefer `diff_stream` for large drives.
     pub async fn diff(&self, version: u64, folder: &str) -> Result<Vec<DiffEntry>> {
-        let mut stream = self.diff_stream(version, folder).await?;
+        self.diff_with_read_options(version, folder, ReadOptions::default())
+            .await
+    }
+
+    pub async fn diff_with_read_options(
+        &self,
+        version: u64,
+        folder: &str,
+        read: ReadOptions,
+    ) -> Result<Vec<DiffEntry>> {
+        let mut stream = self
+            .diff_stream_with_read_options(version, folder, read)
+            .await?;
         let mut out = Vec::new();
         while let Some(change) = stream.next().await {
             out.push(change?);
@@ -961,16 +1093,40 @@ impl Hyperdrive {
     /// Download a file or every blob below a folder. Metadata required to enumerate
     /// the request is resolved before the cancellable handle is returned.
     pub async fn download(&self, name: &str, options: ListOptions) -> Result<HyperdriveDownload> {
+        self.download_with_options(
+            name,
+            ListReadOptions {
+                recursive: options.recursive,
+                ..ListReadOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn download_with_options(
+        &self,
+        name: &str,
+        options: ListReadOptions,
+    ) -> Result<HyperdriveDownload> {
         let mut plans = Vec::new();
         if !name.is_empty() && !name.ends_with('/') {
-            if let Some(entry) = self.entry(name, false).await? {
+            if let Some(entry) = self
+                .entry_with_options(
+                    name,
+                    EntryOptions {
+                        follow: false,
+                        read: options.read,
+                    },
+                )
+                .await?
+            {
                 if let Some(blob) = entry.value.blob {
                     plans.push(DownloadPlan::Blob(blob));
                 }
                 return Ok(self.make_download(plans));
             }
         }
-        for entry in self.list(name, options).await? {
+        for entry in self.list_with_options(name, options).await? {
             if let Some(blob) = entry.value.blob {
                 plans.push(DownloadPlan::Blob(blob));
             }
@@ -980,8 +1136,18 @@ impl Hyperdrive {
 
     /// Download blobs added or changed since `version` below `folder`.
     pub async fn download_diff(&self, version: u64, folder: &str) -> Result<HyperdriveDownload> {
+        self.download_diff_with_options(version, folder, ReadOptions::default())
+            .await
+    }
+
+    pub async fn download_diff_with_options(
+        &self,
+        version: u64,
+        folder: &str,
+        read: ReadOptions,
+    ) -> Result<HyperdriveDownload> {
         let mut plans = Vec::new();
-        for change in self.diff(version, folder).await? {
+        for change in self.diff_with_read_options(version, folder, read).await? {
             let Some(entry) = change.left else { continue };
             let Some(blob) = entry.value.blob else { continue };
             plans.push(DownloadPlan::Blob(blob));
@@ -1243,7 +1409,16 @@ impl Hyperdrive {
     }
 
     pub async fn get(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        self.get_limited(name, usize::MAX).await
+        self.get_with_options(name, ReadOptions::default()).await
+    }
+
+    /// Read a file with JavaScript Hyperdrive-compatible wait/timeout semantics.
+    pub async fn get_with_options(
+        &self,
+        name: &str,
+        options: ReadOptions,
+    ) -> Result<Option<Vec<u8>>> {
+        self.get_limited_with_options(name, usize::MAX, options).await
     }
 
     /// Read a file while refusing to materialize more than `max_bytes`.
@@ -1252,13 +1427,34 @@ impl Hyperdrive {
     /// blocks are read. Block-map blobs validate their mapped logical length
     /// before allocating the output buffer.
     pub async fn get_limited(&self, name: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
-        let Some(entry) = self.entry(name, false).await? else {
+        self.get_limited_with_options(name, max_bytes, ReadOptions::default())
+            .await
+    }
+
+    pub async fn get_limited_with_options(
+        &self,
+        name: &str,
+        max_bytes: usize,
+        options: ReadOptions,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(entry) = self
+            .entry_with_options(
+                name,
+                EntryOptions {
+                    follow: false,
+                    read: options,
+                },
+            )
+            .await?
+        else {
             return Ok(None);
         };
         let Some(blob) = entry.value.blob else {
             return Ok(None);
         };
-        self.get_blob_limited(&blob, max_bytes).await.map(Some)
+        self.get_blob_limited(&blob, max_bytes, core_read_options(options))
+            .await
+            .map(Some)
     }
 
     /// Reads an inclusive byte range, matching Hyperdrive's `start`/`end` API.
@@ -1270,19 +1466,61 @@ impl Hyperdrive {
         start: u64,
         end_inclusive: Option<u64>,
     ) -> Result<Option<Vec<u8>>> {
-        let Some(entry) = self.entry(name, false).await? else {
+        self.get_range_with_options(name, start, end_inclusive, ReadOptions::default())
+            .await
+    }
+
+    pub async fn get_range_with_options(
+        &self,
+        name: &str,
+        start: u64,
+        end_inclusive: Option<u64>,
+        options: ReadOptions,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(entry) = self
+            .entry_with_options(
+                name,
+                EntryOptions {
+                    follow: false,
+                    read: options,
+                },
+            )
+            .await?
+        else {
             return Ok(None);
         };
         let Some(blob) = entry.value.blob else {
             return Ok(None);
         };
-        self.get_blob_range(&blob, start, end_inclusive).await.map(Some)
+        self.get_blob_range(&blob, start, end_inclusive, core_read_options(options))
+            .await
+            .map(Some)
     }
 
     pub async fn entry(&self, name: &str, follow: bool) -> Result<Option<Entry>> {
-        if !follow {
+        self.entry_with_options(
+            name,
+            EntryOptions {
+                follow,
+                ..EntryOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn entry_with_options(
+        &self,
+        name: &str,
+        options: EntryOptions,
+    ) -> Result<Option<Entry>> {
+        let db = self
+            .db
+            .with_read_options(core_read_options(options.read))
+            .await?;
+        let files = db.sub(FILES_PREFIX, PrefixedConfig::default());
+        if !options.follow {
             let name = path::normalize(name, false)?;
-            return self.entry_normalized(&name).await;
+            return entry_normalized_from(&files, &name).await;
         }
 
         // Keep the fetch at the top of the loop, exactly like JavaScript
@@ -1291,7 +1529,7 @@ impl Hyperdrive {
         let mut name = name.to_string();
         for _ in 0..16 {
             let normalized = path::normalize(&name, false)?;
-            let Some(entry) = self.entry_normalized(&normalized).await? else {
+            let Some(entry) = entry_normalized_from(&files, &normalized).await? else {
                 return Ok(None);
             };
             let Some(linkname) = entry.value.linkname.as_deref() else {
@@ -1322,20 +1560,43 @@ impl Hyperdrive {
     }
 
     pub async fn list(&self, folder: &str, options: ListOptions) -> Result<Vec<Entry>> {
-        let folder = path::normalize(folder, true)?;
-        if options.recursive {
-            return self.entries_under_matching(&folder, None, None).await;
-        }
+        self.list_with_options(
+            folder,
+            ListReadOptions {
+                recursive: options.recursive,
+                ..ListReadOptions::default()
+            },
+        )
+        .await
+    }
 
-        // Reproduce `shallowReadStream`'s `peek(prefixRange(folder, prev))`
-        // cursor exactly. Stream descendants instead of materializing every
-        // recursive entry first; only the shallow result set remains resident.
-        Ok(self
-            .shallow_entries_under(&folder)
-            .await?
-            .into_iter()
-            .map(|(_, entry)| entry)
-            .collect())
+    /// List entries with operation-local wait/timeout and recursive ignore controls.
+    pub async fn list_with_options(
+        &self,
+        folder: &str,
+        options: ListReadOptions,
+    ) -> Result<Vec<Entry>> {
+        let db = self
+            .db
+            .with_read_options(core_read_options(options.read))
+            .await?;
+        let view = self.with_db(db);
+        let folder = path::normalize(folder, true)?;
+        let mut entries = if options.recursive {
+            view.entries_under_matching(&folder, None, None).await?
+        } else {
+            // Reproduce `shallowReadStream`'s `peek(prefixRange(folder, prev))` cursor exactly.
+            view.shallow_entries_under(&folder)
+                .await?
+                .into_iter()
+                .map(|(_, entry)| entry)
+                .collect()
+        };
+        if !options.ignore.is_empty() {
+            let ignored = normalize_mirror_ignored(&options.ignore)?;
+            entries.retain(|entry| !mirror_ignored(&entry.key, &ignored));
+        }
+        Ok(entries)
     }
 
     /// Recursively list at most `max_entries` live paths below a folder without
@@ -1413,8 +1674,18 @@ impl Hyperdrive {
     }
 
     pub async fn readdir(&self, folder: &str) -> Result<Vec<String>> {
+        self.readdir_with_options(folder, ReadOptions::default()).await
+    }
+
+    pub async fn readdir_with_options(
+        &self,
+        folder: &str,
+        options: ReadOptions,
+    ) -> Result<Vec<String>> {
+        let db = self.db.with_read_options(core_read_options(options)).await?;
+        let view = self.with_db(db);
         let folder = path::normalize(folder, true)?;
-        self.shallow_names_under(&folder).await
+        view.shallow_names_under(&folder).await
     }
 
     pub async fn clear(&self, name: &str) -> Result<bool> {
@@ -1479,6 +1750,7 @@ impl Hyperdrive {
         id: &BlobId,
         start: u64,
         end_inclusive: Option<u64>,
+        read_options: CoreReadOptions,
     ) -> Result<Vec<u8>> {
         validate_blob_id(id)?;
         if id.is_block_map() {
@@ -1500,7 +1772,7 @@ impl Hyperdrive {
             'map_blocks: for map_index in id.block_offset..map_end {
                 let buffer = self
                     .content
-                    .get_with_options(map_index, nowait())
+                    .get_with_options(map_index, read_options.clone())
                     .await?
                     .ok_or(Error::BlockNotAvailable)?;
                 let mut cursor = 0usize;
@@ -1533,7 +1805,7 @@ impl Hyperdrive {
                     }
                     let block = self
                         .content
-                        .get_with_options(mapped_index, nowait())
+                        .get_with_options(mapped_index, read_options.clone())
                         .await?
                         .ok_or(Error::BlockNotAvailable)?;
                     let declared = usize::try_from(byte_length).map_err(|_| {
@@ -1581,7 +1853,7 @@ impl Hyperdrive {
             })?;
             let block = self
                 .content
-                .get_with_options(index, nowait())
+                .get_with_options(index, read_options.clone())
                 .await?
                 .ok_or(Error::BlockNotAvailable)?;
             let consumed = block_number
@@ -1608,7 +1880,12 @@ impl Hyperdrive {
         Ok(output)
     }
 
-    async fn get_blob_limited(&self, id: &BlobId, max_bytes: usize) -> Result<Vec<u8>> {
+    async fn get_blob_limited(
+        &self,
+        id: &BlobId,
+        max_bytes: usize,
+        read_options: CoreReadOptions,
+    ) -> Result<Vec<u8>> {
         validate_blob_id(id)?;
         let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
         if !id.is_block_map() && id.byte_length > max_bytes_u64 {
@@ -1629,7 +1906,7 @@ impl Hyperdrive {
             for map_index in id.block_offset..map_end {
                 let buffer = self
                     .content
-                    .get_with_options(map_index, nowait())
+                    .get_with_options(map_index, read_options.clone())
                     .await?
                     .ok_or(Error::BlockNotAvailable)?;
                 let mut cursor = 0usize;
@@ -1669,7 +1946,7 @@ impl Hyperdrive {
             for map_index in id.block_offset..map_end {
                 let buffer = self
                     .content
-                    .get_with_options(map_index, nowait())
+                    .get_with_options(map_index, read_options.clone())
                     .await?
                     .ok_or(Error::BlockNotAvailable)?;
                 let mut cursor = 0usize;
@@ -1679,7 +1956,7 @@ impl Hyperdrive {
                     let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
                     let block = self
                         .content
-                        .get_with_options(mapped_index, nowait())
+                        .get_with_options(mapped_index, read_options.clone())
                         .await?
                         .ok_or(Error::BlockNotAvailable)?;
                     let length = usize::try_from(byte_length).map_err(|_| {
@@ -1705,7 +1982,7 @@ impl Hyperdrive {
         for index in id.block_offset..end {
             let block = self
                 .content
-                .get_with_options(index, nowait())
+                .get_with_options(index, read_options.clone())
                 .await?
                 .ok_or(Error::BlockNotAvailable)?;
             let block_number = index - id.block_offset;
@@ -1737,14 +2014,7 @@ impl Hyperdrive {
     }
 
     async fn entry_normalized(&self, name: &str) -> Result<Option<Entry>> {
-        let Some((seq, Some(value))) = self.files().get(name.as_bytes()).await? else {
-            return Ok(None);
-        };
-        Ok(Some(Entry {
-            seq,
-            key: name.to_string(),
-            value: serde_json::from_slice(&value)?,
-        }))
+        entry_normalized_from(&self.files(), name).await
     }
 
     async fn validate_paths_under_limits(
@@ -2318,7 +2588,7 @@ impl HyperdriveBatch {
         let Some(blob) = entry.value.blob else {
             return Ok(None);
         };
-        self.parent.get_blob_limited(&blob, usize::MAX).await.map(Some)
+        self.parent.get_blob_limited(&blob, usize::MAX, core_read_options(ReadOptions::default())).await.map(Some)
     }
 
     pub async fn entry(&self, name: &str, follow: bool) -> Result<Option<Entry>> {
@@ -2794,6 +3064,21 @@ fn decode_root_file_entry_optional(item: hyperbee::KeyValueData) -> Result<Optio
     }))
 }
 
+
+async fn entry_normalized_from(
+    files: &hyperbee::prefixed::Prefixed,
+    name: &str,
+) -> Result<Option<Entry>> {
+    let Some((seq, Some(value))) = files.get(name.as_bytes()).await? else {
+        return Ok(None);
+    };
+    Ok(Some(Entry {
+        seq,
+        key: name.to_string(),
+        value: serde_json::from_slice(&value)?,
+    }))
+}
+
 fn decode_root_file_entry(item: hyperbee::KeyValueData) -> Result<Entry> {
     decode_root_file_entry_optional(item)?.ok_or_else(|| {
         Error::InvalidPath("Hyperdrive diff contained a deleted raw tree entry".into())
@@ -2978,10 +3263,18 @@ fn validate_blob_id(id: &BlobId) -> Result<()> {
     Ok(())
 }
 
-fn nowait() -> ReadOptions {
-    ReadOptions {
+fn core_read_options(options: ReadOptions) -> CoreReadOptions {
+    CoreReadOptions {
+        wait: Some(options.wait),
+        timeout_ms: Some(options.timeout_ms),
+        ..CoreReadOptions::default()
+    }
+}
+
+fn nowait() -> CoreReadOptions {
+    CoreReadOptions {
         wait: Some(false),
-        ..ReadOptions::default()
+        ..CoreReadOptions::default()
     }
 }
 
@@ -3967,6 +4260,61 @@ mod tests {
         assert!(drive.content_core().length().await.unwrap() > before);
         batch.close().await.unwrap();
         assert_eq!(drive.get("/orphan").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn read_options_preserve_js_wait_defaults_and_support_nowait() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive
+            .put("/file", b"payload", PutOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            drive.get("/file").await.unwrap(),
+            Some(b"payload".to_vec())
+        );
+
+        assert!(drive.clear("/file").await.unwrap());
+        let error = drive
+            .get_with_options(
+                "/file",
+                ReadOptions {
+                    wait: false,
+                    timeout_ms: 0,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::BlockNotAvailable));
+    }
+
+    #[tokio::test]
+    async fn list_read_options_apply_recursive_ignore() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive.put("/keep", b"k", PutOptions::default()).await.unwrap();
+        drive
+            .put("/skip/a", b"a", PutOptions::default())
+            .await
+            .unwrap();
+        drive
+            .put("/skip/nested/b", b"b", PutOptions::default())
+            .await
+            .unwrap();
+
+        let entries = drive
+            .list_with_options(
+                "/",
+                ListReadOptions {
+                    ignore: vec!["skip".into()],
+                    ..ListReadOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            entries.into_iter().map(|entry| entry.key).collect::<Vec<_>>(),
+            vec!["/keep"]
+        );
     }
 
     #[tokio::test]

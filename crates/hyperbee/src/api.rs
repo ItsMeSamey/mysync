@@ -357,7 +357,30 @@ impl Hyperbee {
         self.core().await.readable()
     }
     pub async fn update(&self) -> Result<bool, HyperbeeError> {
-        Ok(self.core().await.update(UpdateOptions::default()).await?)
+        self.update_with_options(UpdateOptions::default()).await
+    }
+
+    /// Ask peers for a newer authenticated head with Hypercore-compatible wait/timeout controls.
+    pub async fn update_with_options(
+        &self,
+        options: UpdateOptions,
+    ) -> Result<bool, HyperbeeError> {
+        Ok(self.core().await.update(options).await?)
+    }
+
+    /// Create a lightweight view whose tree block reads use the supplied Hypercore read options.
+    ///
+    /// The view shares the same authenticated blocks, cache, checkout and write lock; only the
+    /// missing-data wait/timeout policy changes. This makes operation-local Hyperbee/Hyperdrive
+    /// read controls possible without creating or leaking a new Hypercore session.
+    pub async fn with_read_options(&self, options: ReadOptions) -> Result<Self, HyperbeeError> {
+        let tree = self.tree.read().await;
+        let blocks = tree.blocks.read().await.with_read_options(options);
+        Self::from_tree(Tree {
+            blocks: Arc::new(tokio::sync::RwLock::new(blocks)),
+            write_lock: tree.write_lock.clone(),
+            checkout: tree.checkout,
+        })
     }
     pub async fn close(&self) -> Result<(), HyperbeeError> {
         let (checkout, blocks) = {

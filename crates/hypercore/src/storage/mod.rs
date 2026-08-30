@@ -71,6 +71,8 @@ pub struct Storage {
     #[cfg(feature = "shared-core")]
     transaction_undo: Option<Vec<StorageUndoOp>>,
     #[cfg(feature = "shared-core")]
+    transaction_undo_memory_bytes: u64,
+    #[cfg(feature = "shared-core")]
     transaction_generation: Option<u64>,
     #[cfg(test)]
     fail_flush_after: Option<usize>,
@@ -92,6 +94,9 @@ impl Drop for Storage {
         }
     }
 }
+
+#[cfg(feature = "shared-core")]
+const MAX_MEMORY_UNDO_BYTES: u64 = 8 * 1024 * 1024;
 
 #[cfg(feature = "shared-core")]
 #[derive(Debug)]
@@ -117,6 +122,16 @@ enum StorageUndoOp {
 }
 
 #[cfg(feature = "shared-core")]
+impl StorageUndoOp {
+    fn memory_bytes(&self) -> u64 {
+        match self {
+            Self::Write { old, .. } | Self::Delete { old, .. } => old.memory_bytes(),
+            Self::Truncate { tail, .. } => tail.memory_bytes(),
+        }
+    }
+}
+
+#[cfg(feature = "shared-core")]
 #[derive(Debug)]
 enum UndoData {
     Memory(Box<[u8]>),
@@ -139,6 +154,14 @@ impl UndoData {
 
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    fn memory_bytes(&self) -> u64 {
+        match self {
+            Self::Memory(bytes) => bytes.len() as u64,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File { .. } => 0,
+        }
     }
 }
 
@@ -619,6 +642,8 @@ impl Storage {
             #[cfg(feature = "shared-core")]
             transaction_undo: None,
             #[cfg(feature = "shared-core")]
+            transaction_undo_memory_bytes: 0,
+            #[cfg(feature = "shared-core")]
             transaction_generation: None,
             #[cfg(test)]
             fail_flush_after: None,
@@ -767,7 +792,10 @@ impl Storage {
         for info in infos.iter() {
             #[cfg(feature = "shared-core")]
             let transaction_preimage = if self.transaction_undo.is_some() {
-                Some(self.capture_undo(info).await?)
+                Some(
+                    self.capture_undo(info, self.transaction_undo_memory_bytes)
+                        .await?,
+                )
             } else {
                 None
             };
@@ -829,6 +857,9 @@ impl Storage {
                         context: "Storage transaction disappeared while flushing".into(),
                     }
                 })?;
+                self.transaction_undo_memory_bytes = self
+                    .transaction_undo_memory_bytes
+                    .saturating_add(preimage.memory_bytes());
                 undo.push(preimage);
             }
             #[cfg(feature = "shared-core")]
@@ -937,6 +968,7 @@ impl Storage {
             runtime.begin_transaction()?;
         }
         self.transaction_undo = Some(Vec::new());
+        self.transaction_undo_memory_bytes = 0;
         self.transaction_generation = Some(self.generation);
         Ok(())
     }
@@ -972,6 +1004,7 @@ impl Storage {
             runtime.commit_transaction()?;
         }
         self.transaction_undo.take();
+        self.transaction_undo_memory_bytes = 0;
         self.transaction_generation = None;
         Ok(())
     }
@@ -990,6 +1023,7 @@ impl Storage {
             .transaction_generation
             .take()
             .unwrap_or(self.generation);
+        self.transaction_undo_memory_bytes = 0;
         Ok(StorageUndo { ops, generation })
     }
 
@@ -1001,6 +1035,7 @@ impl Storage {
                 .ok_or_else(|| HypercoreError::InvalidOperation {
                     context: "No storage transaction is active".into(),
                 })?;
+        self.transaction_undo_memory_bytes = 0;
         for op in undo.into_iter().rev() {
             self.restore_undo_op(op).await?;
         }
@@ -1022,15 +1057,19 @@ impl Storage {
         store: &Store,
         start: u64,
         length: u64,
+        memory_bytes: u64,
     ) -> Result<UndoData, HypercoreError> {
-        const MEMORY_UNDO_LIMIT: u64 = 8 * 1024 * 1024;
         const UNDO_CHUNK: u64 = 1024 * 1024;
         if length == 0 {
             return Ok(UndoData::Memory(Vec::<u8>::new().into_boxed_slice()));
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = memory_bytes;
 
         #[cfg(not(target_arch = "wasm32"))]
-        if length > MEMORY_UNDO_LIMIT {
+        if length > MAX_MEMORY_UNDO_BYTES
+            || memory_bytes.saturating_add(length) > MAX_MEMORY_UNDO_BYTES
+        {
             let root = self
                 .disk_dir
                 .as_ref()
@@ -1120,7 +1159,11 @@ impl Storage {
     }
 
     #[cfg(feature = "shared-core")]
-    async fn capture_undo(&mut self, info: &StoreInfo) -> Result<StorageUndoOp, HypercoreError> {
+    async fn capture_undo(
+        &mut self,
+        info: &StoreInfo,
+        memory_bytes: u64,
+    ) -> Result<StorageUndoOp, HypercoreError> {
         let old_len = self
             .get_random_access_mut(&info.store)
             .len()
@@ -1138,7 +1181,7 @@ impl Storage {
                     .min(old_len);
                 let amount = end.checked_sub(info.index).unwrap_or(0);
                 let old = self
-                    .capture_undo_data(&info.store, info.index, amount)
+                    .capture_undo_data(&info.store, info.index, amount, memory_bytes)
                     .await?;
                 Ok(StorageUndoOp::Write {
                     store: info.store.clone(),
@@ -1158,7 +1201,7 @@ impl Storage {
                     .min(old_len);
                 let amount = end.checked_sub(info.index).unwrap_or(0);
                 let old = self
-                    .capture_undo_data(&info.store, info.index, amount)
+                    .capture_undo_data(&info.store, info.index, amount, memory_bytes)
                     .await?;
                 Ok(StorageUndoOp::Delete {
                     store: info.store.clone(),
@@ -1171,7 +1214,7 @@ impl Storage {
                 let new_len = info.index;
                 let amount = old_len.checked_sub(new_len).unwrap_or(0);
                 let tail = self
-                    .capture_undo_data(&info.store, new_len, amount)
+                    .capture_undo_data(&info.store, new_len, amount, memory_bytes)
                     .await?;
                 Ok(StorageUndoOp::Truncate {
                     store: info.store.clone(),
@@ -1256,8 +1299,11 @@ impl Storage {
             ops: Vec::with_capacity(infos.len()),
             generation: self.generation,
         };
+        let mut memory_bytes = 0;
         for info in infos {
-            undo.ops.push(self.capture_undo(info).await?);
+            let op = self.capture_undo(info, memory_bytes).await?;
+            memory_bytes = memory_bytes.saturating_add(op.memory_bytes());
+            undo.ops.push(op);
         }
         if let Err(error) = self.flush_infos_inner(infos, false).await {
             let _ = self.rollback(undo).await;
@@ -1913,6 +1959,7 @@ impl Storage {
         // log is no longer needed either. Clear both layers together so the
         // branch can immediately begin its next atomic epoch.
         self.transaction_undo.take();
+        self.transaction_undo_memory_bytes = 0;
         self.transaction_generation.take();
         Ok(())
     }
@@ -2030,6 +2077,116 @@ mod tests {
             let _cleanup = RemoveDirOnDrop::new(staging.clone());
         }
         assert!(!staging.exists());
+    }
+
+    #[cfg(feature = "shared-core")]
+    #[tokio::test]
+    async fn transaction_undo_spills_after_aggregate_memory_budget() {
+        const CHUNK: usize = 3 * 1024 * 1024;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let mut storage = Storage::new_disk(&root, false).await.unwrap();
+
+        let original = vec![0x5au8; CHUNK * 3].into_boxed_slice();
+        storage
+            .flush_info(StoreInfo::new_content_owned(Store::Data, 0, original))
+            .await
+            .unwrap();
+
+        storage.begin_transaction().unwrap();
+        for index in 0..3 {
+            storage
+                .flush_info(StoreInfo::new_content_owned(
+                    Store::Data,
+                    (index * CHUNK) as u64,
+                    vec![index as u8; CHUNK].into_boxed_slice(),
+                ))
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(storage.transaction_undo_memory_bytes, (CHUNK * 2) as u64);
+        let undo = storage.transaction_undo.as_ref().unwrap();
+        assert_eq!(undo.len(), 3);
+        assert!(matches!(
+            undo[0],
+            StorageUndoOp::Write {
+                old: UndoData::Memory(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            undo[1],
+            StorageUndoOp::Write {
+                old: UndoData::Memory(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            undo[2],
+            StorageUndoOp::Write {
+                old: UndoData::File { .. },
+                ..
+            }
+        ));
+
+        storage.rollback_transaction().await.unwrap();
+        assert_eq!(storage.transaction_undo_memory_bytes, 0);
+        let restored = storage
+            .read_info(StoreInfoInstruction::new_content(
+                Store::Data,
+                0,
+                (CHUNK * 3) as u64,
+            ))
+            .await
+            .unwrap();
+        let restored = restored.data.unwrap();
+        assert_eq!(restored.len(), CHUNK * 3);
+        assert!(restored.iter().all(|byte| *byte == 0x5a));
+    }
+
+    #[cfg(feature = "shared-core")]
+    #[tokio::test]
+    async fn recoverable_undo_spills_after_aggregate_memory_budget() {
+        const CHUNK: usize = 3 * 1024 * 1024;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let mut storage = Storage::new_disk(&root, false).await.unwrap();
+
+        storage
+            .flush_info(StoreInfo::new_content_owned(
+                Store::Data,
+                0,
+                vec![0x6bu8; CHUNK * 3].into_boxed_slice(),
+            ))
+            .await
+            .unwrap();
+        let infos = (0..3)
+            .map(|index| {
+                StoreInfo::new_content_owned(
+                    Store::Data,
+                    (index * CHUNK) as u64,
+                    vec![index as u8; CHUNK].into_boxed_slice(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let undo = storage.apply_recoverable(&infos).await.unwrap();
+        assert_eq!(
+            undo.ops
+                .iter()
+                .map(StorageUndoOp::memory_bytes)
+                .sum::<u64>(),
+            (CHUNK * 2) as u64
+        );
+        assert!(matches!(
+            undo.ops[2],
+            StorageUndoOp::Write {
+                old: UndoData::File { .. },
+                ..
+            }
+        ));
+        storage.rollback(undo).await.unwrap();
     }
 
     #[tokio::test]

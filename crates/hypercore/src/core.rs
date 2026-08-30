@@ -1794,7 +1794,7 @@ impl Hypercore {
         let encryption_fork = self.header.tree.fork;
         let mut changeset = self.tree.changeset();
         for index in start..end {
-            let Some(plain) = source.get(index).await? else {
+            let Some(mut plain) = source.get(index).await? else {
                 return Err(HypercoreError::InvalidOperation {
                     context: format!("Named-session commit source is missing block {index}"),
                 });
@@ -1808,16 +1808,17 @@ impl Hypercore {
             }
 
             let encoded = if let Some(encryption) = self.encryption.as_ref() {
-                let encoded_len = plain
-                    .len()
+                let plain_len = plain.len();
+                let encoded_len = plain_len
                     .checked_add(DefaultEncryption::PADDING)
                     .ok_or_else(|| HypercoreError::BadArgument {
                         context: "Encrypted block length overflow".into(),
                     })?;
-                let mut encoded = vec![0u8; encoded_len];
-                encoded[DefaultEncryption::PADDING..].copy_from_slice(&plain);
-                encryption.encrypt(index, &mut encoded, encryption_fork)?;
-                encoded
+                plain.resize(encoded_len, 0);
+                plain.copy_within(0..plain_len, DefaultEncryption::PADDING);
+                plain[..DefaultEncryption::PADDING].fill(0);
+                encryption.encrypt(index, &mut plain, encryption_fork)?;
+                plain
             } else {
                 plain
             };

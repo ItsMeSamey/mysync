@@ -17,6 +17,44 @@ use crate::{Hyperbee, HyperbeeError, Tree};
 const FLUSH_BATCH: usize = 128;
 const MAX_ACTIVE_BATCH: usize = 2048 + FLUSH_BATCH;
 
+struct TraceCollector {
+    skip_remaining: usize,
+    unique: BTreeSet<u64>,
+    blocks: Vec<u64>,
+}
+
+impl TraceCollector {
+    fn new(skip: usize) -> Self {
+        Self {
+            skip_remaining: skip,
+            unique: BTreeSet::new(),
+            blocks: Vec::with_capacity(MAX_ACTIVE_BATCH),
+        }
+    }
+
+    fn record(&mut self, seq: u64) {
+        if self.skip_remaining > 0 {
+            self.skip_remaining -= 1;
+            return;
+        }
+        if self.blocks.len() >= MAX_ACTIVE_BATCH {
+            return;
+        }
+        if self.unique.insert(seq) {
+            self.blocks.push(seq);
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.blocks.len() >= MAX_ACTIVE_BATCH
+    }
+
+    fn take_blocks(&mut self) -> Vec<u64> {
+        self.unique.clear();
+        std::mem::take(&mut self.blocks)
+    }
+}
+
 impl Hyperbee {
     pub(crate) async fn register_extension(&self) -> Result<CoreExtension, HyperbeeError> {
         let tree = self.tree.read().await;
@@ -181,9 +219,10 @@ async fn handle_message(
 async fn tracing_bee(
     tree: Arc<RwLock<Tree>>,
     version: u64,
-) -> Result<(Hyperbee, Arc<Mutex<Vec<u64>>>), HyperbeeError> {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let hook_seen = seen.clone();
+    skip: usize,
+) -> Result<(Hyperbee, Arc<Mutex<TraceCollector>>), HyperbeeError> {
+    let trace = Arc::new(Mutex::new(TraceCollector::new(skip)));
+    let hook_trace = trace.clone();
     let core = tree
         .read()
         .await
@@ -194,8 +233,8 @@ async fn tracing_bee(
         .session(SessionOptions {
             wait: Some(false),
             onseq: Some(SessionHook::new(move |seq| {
-                if let Ok(mut seen) = hook_seen.lock() {
-                    seen.push(seq);
+                if let Ok(mut trace) = hook_trace.lock() {
+                    trace.record(seq);
                 }
             })),
             ..SessionOptions::default()
@@ -207,7 +246,7 @@ async fn tracing_bee(
     }
     .checkout(version)
     .await?;
-    Ok((bee, seen))
+    Ok((bee, trace))
 }
 
 async fn answer_get(
@@ -221,7 +260,7 @@ async fn answer_get(
     if version == 0 || version > current {
         return;
     }
-    let Ok((bee, seen)) = tracing_bee(tree, version).await else {
+    let Ok((bee, trace)) = tracing_bee(tree, version, 0).await else {
         return;
     };
     let _ = bee
@@ -230,7 +269,7 @@ async fn answer_get(
         .await
         .get(get.key.as_deref().unwrap_or_default())
         .await;
-    send_blocks(&outgoing, peer, take_unique(&seen, 0)).await;
+    send_blocks(&outgoing, peer, take_trace_blocks(&trace)).await;
 }
 
 async fn answer_iterator(
@@ -246,7 +285,7 @@ async fn answer_iterator(
     if version == 0 || version > current {
         return;
     }
-    let Ok((bee, seen)) = tracing_bee(tree, version).await else {
+    let Ok((bee, trace)) = tracing_bee(tree, version, iterator.checkpoint.len()).await else {
         return;
     };
     let (min_value, min_inclusive) = if let Some(gt) = iterator.gt {
@@ -282,41 +321,19 @@ async fn answer_iterator(
     };
     if let Ok(mut stream) = bee.tree.read().await.traverse(config).await {
         while stream.next().await.is_some() {
-            if unique_count_after(&seen, iterator.checkpoint.len()) >= MAX_ACTIVE_BATCH {
+            if trace.lock().is_ok_and(|trace| trace.is_full()) {
                 break;
             }
         }
     }
-    send_blocks(
-        &outgoing,
-        peer,
-        take_unique(&seen, iterator.checkpoint.len()),
-    )
-    .await;
+    send_blocks(&outgoing, peer, take_trace_blocks(&trace)).await;
 }
 
-fn unique_count_after(seen: &Mutex<Vec<u64>>, skip: usize) -> usize {
-    let Ok(seen) = seen.lock() else {
-        return 0;
-    };
-    seen.iter()
-        .skip(skip)
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .len()
-}
-
-fn take_unique(seen: &Mutex<Vec<u64>>, skip: usize) -> Vec<u64> {
-    let Ok(seen) = seen.lock() else {
-        return Vec::new();
-    };
-    let mut unique = BTreeSet::new();
-    seen.iter()
-        .skip(skip)
-        .copied()
-        .filter(|seq| unique.insert(*seq))
-        .take(MAX_ACTIVE_BATCH)
-        .collect()
+fn take_trace_blocks(trace: &Mutex<TraceCollector>) -> Vec<u64> {
+    trace
+        .lock()
+        .map(|mut trace| trace.take_blocks())
+        .unwrap_or_default()
 }
 
 async fn send_blocks(outgoing: &CoreExtension, peer: PeerId, blocks: Vec<u64>) {
@@ -361,6 +378,22 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::*;
+
+    #[test]
+    fn trace_collector_skips_deduplicates_and_bounds_storage() {
+        let mut trace = TraceCollector::new(1);
+        for seq in [99, 4, 4, 7, 8] {
+            trace.record(seq);
+        }
+        assert_eq!(trace.take_blocks(), vec![4, 7, 8]);
+
+        let mut trace = TraceCollector::new(0);
+        for seq in 0..(MAX_ACTIVE_BATCH as u64 + 32) {
+            trace.record(seq);
+        }
+        assert!(trace.is_full());
+        assert_eq!(trace.take_blocks().len(), MAX_ACTIVE_BATCH);
+    }
 
     struct JsPeer(Child);
 

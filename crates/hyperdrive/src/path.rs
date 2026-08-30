@@ -23,24 +23,37 @@ pub(crate) fn resolve(base: &str, target: &str) -> Result<String> {
 #[derive(Debug)]
 struct ParsedPath<'a> {
     absolute: bool,
-    names: Vec<&'a str>,
+    input: &'a str,
+    skip_names: usize,
+}
+
+impl<'a> ParsedPath<'a> {
+    fn names(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.input.split(['/', '\\']).skip(self.skip_names)
+    }
 }
 
 fn parse(input: &str) -> ParsedPath<'_> {
-    let mut names: Vec<&str> = input.split(['/', '\\']).collect();
-    let absolute = if names.len() > 1 && names[0].ends_with(':') {
-        if names[0].len() == 2 || names[0] == "file:" {
-            names = names.into_iter().skip(1).collect();
+    let mut names = input.split(['/', '\\']);
+    let first = names.next().unwrap_or("");
+    let has_more = names.next().is_some();
+    let (absolute, skip_names) = if has_more && first.ends_with(':') {
+        let skip = if first.len() == 2 || first == "file:" {
+            1
         } else {
             // Mirrors unix-path-resolve's handling of other URI schemes.
-            names = names.into_iter().skip(3).collect();
-        }
-        true
+            3
+        };
+        (true, skip)
     } else {
-        input.starts_with('/') || input.starts_with('\\')
+        (input.starts_with('/') || input.starts_with('\\'), 0)
     };
 
-    ParsedPath { absolute, names }
+    ParsedPath {
+        absolute,
+        input,
+        skip_names,
+    }
 }
 
 fn resolve_unix(base: &str, target: &str) -> Result<String> {
@@ -48,7 +61,7 @@ fn resolve_unix(base: &str, target: &str) -> Result<String> {
     let target = parse(target);
 
     if target.absolute {
-        return resolve_names("/".to_string(), &target.names);
+        return resolve_names("/".to_string(), target.names());
     }
     if !base.absolute {
         return Err(Error::InvalidPath(
@@ -56,13 +69,13 @@ fn resolve_unix(base: &str, target: &str) -> Result<String> {
         ));
     }
 
-    let path = resolve_names("/".to_string(), &base.names)?;
-    resolve_names(path, &target.names)
+    let path = resolve_names("/".to_string(), base.names())?;
+    resolve_names(path, target.names())
 }
 
-fn resolve_names(mut path: String, names: &[&str]) -> Result<String> {
+fn resolve_names<'a>(mut path: String, names: impl IntoIterator<Item = &'a str>) -> Result<String> {
     for name in names {
-        match *name {
+        match name {
             "" | "." => {}
             ".." => {
                 if path.len() == 1 {

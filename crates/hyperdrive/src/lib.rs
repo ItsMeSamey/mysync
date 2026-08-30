@@ -314,6 +314,14 @@ impl Hyperdrive {
         self.base_path.as_deref()
     }
 
+    /// Release decoded Hyperbee blocks retained only to accelerate metadata reads.
+    ///
+    /// Hyperdrive handles may remain open for reuse; this trims their inactive
+    /// metadata working set without closing either underlying Hypercore.
+    pub async fn clear_read_cache(&self) {
+        self.db.clear_read_cache().await;
+    }
+
     pub async fn version(&self) -> Result<u64> {
         Ok(self.db.version().await?)
     }
@@ -426,16 +434,16 @@ impl Hyperdrive {
 
     pub async fn list(&self, folder: &str, options: ListOptions) -> Result<Vec<Entry>> {
         let folder = path::normalize(folder, true)?;
-        let entries = self.entries_under_matching(&folder, None, None).await?;
         if options.recursive {
-            return Ok(entries);
+            return self.entries_under_matching(&folder, None, None).await;
         }
 
         // Reproduce `shallowReadStream`'s `peek(prefixRange(folder, prev))`
-        // cursor exactly. This is deliberately not ordinary grouping: the
-        // slash-to-`0` range bump can skip a sibling key such as `/a0` after
-        // visiting a nested `/a/...` key.
-        Ok(shallow_items(&folder, entries)?
+        // cursor exactly. Stream descendants instead of materializing every
+        // recursive entry first; only the shallow result set remains resident.
+        Ok(self
+            .shallow_entries_under(&folder)
+            .await?
             .into_iter()
             .map(|(_, entry)| entry)
             .collect())
@@ -517,8 +525,9 @@ impl Hyperdrive {
 
     pub async fn readdir(&self, folder: &str) -> Result<Vec<String>> {
         let folder = path::normalize(folder, true)?;
-        let entries = self.entries_under_matching(&folder, None, None).await?;
-        Ok(shallow_items(&folder, entries)?
+        Ok(self
+            .shallow_entries_under(&folder)
+            .await?
             .into_iter()
             .map(|(name, _)| name)
             .collect())
@@ -1039,6 +1048,67 @@ impl Hyperdrive {
         Ok(paths)
     }
 
+    async fn shallow_entries_under(&self, folder: &str) -> Result<Vec<(String, Entry)>> {
+        let folder_prefix = format!("{folder}/");
+        let max_value = lexicographic_prefix_end(folder_prefix.as_bytes())
+            .map(LimitValue::Finite)
+            .unwrap_or(LimitValue::Infinite(InfiniteKeys::Positive));
+        let config = TraverseConfig {
+            min_value: LimitValue::Finite(folder_prefix.as_bytes().to_vec()),
+            min_inclusive: true,
+            max_value,
+            max_inclusive: false,
+            reversed: false,
+            limit: None,
+        };
+        let mut stream = self.files().traverse(&config).await?;
+        let mut output = Vec::new();
+        let mut gt = format!("{folder}/");
+        let mut prev_name = String::new();
+
+        while let Some(item) = stream.next().await {
+            let item = item?;
+            let Some(value) = item.value else { continue };
+            let key = String::from_utf8(item.key).map_err(|e| Error::InvalidPath(e.to_string()))?;
+            if !key.starts_with(&folder_prefix) {
+                continue;
+            }
+            if key <= gt {
+                continue;
+            }
+
+            let suffix = key
+                .get(folder.len() + 1..)
+                .ok_or_else(|| Error::InvalidPath(key.clone()))?;
+            let (name, nested) = match suffix.find('/') {
+                Some(index) => (&suffix[..index], true),
+                None => (suffix, false),
+            };
+            let name = name.to_string();
+            gt.clear();
+            gt.push_str(folder);
+            gt.push('/');
+            gt.push_str(&name);
+            if nested {
+                gt.push('0');
+            }
+            if name == prev_name {
+                continue;
+            }
+            prev_name.clear();
+            prev_name.push_str(&name);
+            output.push((
+                name,
+                Entry {
+                    seq: item.seq,
+                    key,
+                    value: serde_json::from_slice(&value)?,
+                },
+            ));
+        }
+        Ok(output)
+    }
+
     async fn entries_under_matching(
         &self,
         folder: &str,
@@ -1102,43 +1172,6 @@ fn lexicographic_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
-}
-
-fn shallow_items(folder: &str, entries: Vec<Entry>) -> Result<Vec<(String, Entry)>> {
-    let mut output = Vec::new();
-    let mut prev = "/".to_string();
-    let mut prev_name = String::new();
-    let mut entries = entries.into_iter().peekable();
-
-    loop {
-        let gt = format!("{folder}{prev}");
-        while entries.peek().is_some_and(|entry| entry.key <= gt) {
-            entries.next();
-        }
-        let Some(entry) = entries.next() else {
-            break;
-        };
-
-        let suffix = entry
-            .key
-            .get(folder.len() + 1..)
-            .ok_or_else(|| Error::InvalidPath(entry.key.clone()))?;
-        let (name, nested) = match suffix.find('/') {
-            Some(index) => (&suffix[..index], true),
-            None => (suffix, false),
-        };
-        let name = name.to_string();
-
-        prev = format!("/{name}{}", if nested { "0" } else { "" });
-        if name == prev_name {
-            continue;
-        }
-        prev_name.clear();
-        prev_name.push_str(&name);
-        output.push((name, entry));
-    }
-
-    Ok(output)
 }
 
 async fn validate_block_map_available(content: &SharedCore, id: &BlobId) -> Result<bool> {

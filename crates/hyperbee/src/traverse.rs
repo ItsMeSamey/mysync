@@ -4,6 +4,7 @@ use std::{
     fmt::Debug,
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -33,7 +34,7 @@ use LimitValue::*;
 
 impl From<usize> for LimitValue {
     fn from(value: usize) -> Self {
-        Finite(value.to_string().clone().as_bytes().to_vec())
+        Finite(value.to_string().into_bytes())
     }
 }
 
@@ -145,7 +146,7 @@ impl Default for TraverseConfig {
 /// logic.
 #[allow(clippy::collapsible_else_if)]
 async fn make_child_key_index_iter(
-    conf: TraverseConfig,
+    conf: Arc<TraverseConfig>,
     node: SharedNode,
     n_keys: usize,
     n_children: usize,
@@ -161,12 +162,12 @@ async fn make_child_key_index_iter(
     let step_by = if is_leaf { 2 } else { 1 };
 
     let (starting_key, inclusive) = if conf.reversed {
-        (conf.max_value.clone(), conf.max_inclusive)
+        (&conf.max_value, conf.max_inclusive)
     } else {
-        (conf.min_value.clone(), conf.min_inclusive)
+        (&conf.min_value, conf.min_inclusive)
     };
 
-    let (matched, index) = get_index_of_key(node, &starting_key).await?;
+    let (matched, index) = get_index_of_key(node, starting_key).await?;
     let start = if matched.is_some() {
         let key_index = index
             .checked_mul(2)
@@ -242,8 +243,7 @@ async fn make_child_key_index_iter(
     let iter = (start..stop).step_by(step_by);
 
     if conf.reversed {
-        let x: Vec<usize> = iter.rev().collect();
-        Ok(Box::new(x.into_iter()))
+        Ok(Box::new(iter.rev()))
     } else {
         Ok(Box::new(iter))
     }
@@ -269,7 +269,7 @@ impl TraverseConfig {
 /// in the hypercore).
 pub(crate) struct Traverse<'a> {
     /// Configuration for the traversal
-    config: TraverseConfig,
+    config: Arc<TraverseConfig>,
     /// The current node
     root: SharedNode,
     /// Option holding (number_of_keys, number_of_children) for this node
@@ -298,6 +298,10 @@ impl Traverse<'_> {
     /// Create [`Traverse`] struct and to traverse the provided `node` based on the provided
     /// [`TraverseConfig`]
     pub fn new(note: SharedNode, config: TraverseConfig) -> Self {
+        Self::new_shared(note, Arc::new(config))
+    }
+
+    fn new_shared(note: SharedNode, config: Arc<TraverseConfig>) -> Self {
         Traverse {
             config,
             root: note,
@@ -328,10 +332,10 @@ async fn get_key_and_value(node: SharedNode, index: usize) -> KeyDataResult {
 async fn get_child_stream<'a>(
     node: SharedNode,
     index: usize,
-    config: TraverseConfig, // TODO should be reference
+    config: Arc<TraverseConfig>,
 ) -> Result<Traverse<'a>, HyperbeeError> {
     let child = node.read().await.get_child(index).await?;
-    Ok(Traverse::new(child, config))
+    Ok(Traverse::new_shared(child, config))
 }
 
 impl Stream for Traverse<'_> {
@@ -562,7 +566,7 @@ mod test {
     }
 
     fn to_limit(x: usize) -> LimitValue {
-        Finite(x.to_string().clone().as_bytes().to_vec())
+        Finite(x.to_string().into_bytes())
     }
 
     #[tokio::test]

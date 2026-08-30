@@ -85,6 +85,14 @@ enum Backend {
     Drive(Box<Hyperdrive>),
 }
 
+impl Backend {
+    async fn clear_inactive_read_cache(&mut self) {
+        if let Self::Drive(drive) = self {
+            drive.clear_read_cache().await;
+        }
+    }
+}
+
 struct BackendEntry {
     backend: Backend,
     last_used: u64,
@@ -94,6 +102,7 @@ struct BackendEntry {
 struct BackendPool {
     entries: HashMap<PathBuf, BackendEntry>,
     access_clock: u64,
+    active_path: Option<PathBuf>,
 }
 
 impl BackendPool {
@@ -124,6 +133,16 @@ impl BackendPool {
             );
         }
 
+        let switched = self.active_path.as_ref().is_none_or(|active| active != &path);
+        if switched {
+            if let Some(previous) = self.active_path.take()
+                && let Some(entry) = self.entries.get_mut(&previous)
+            {
+                entry.backend.clear_inactive_read_cache().await;
+            }
+            self.active_path = Some(path.clone());
+        }
+
         let entry = self
             .entries
             .get_mut(&path)
@@ -134,6 +153,9 @@ impl BackendPool {
 
     fn close(&mut self, path: &PathBuf) {
         self.entries.remove(path);
+        if self.active_path.as_ref() == Some(path) {
+            self.active_path = None;
+        }
     }
 
     fn evict_least_recently_used(&mut self) {
@@ -144,6 +166,9 @@ impl BackendPool {
             .map(|(path, _)| path.clone());
         if let Some(path) = candidate {
             self.entries.remove(&path);
+            if self.active_path.as_ref() == Some(&path) {
+                self.active_path = None;
+            }
         }
     }
 }

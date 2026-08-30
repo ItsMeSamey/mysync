@@ -395,28 +395,55 @@ impl Hyperbee {
         let version = tree.version().await?;
         let previous = version.checked_sub(1).unwrap_or(0);
         let end = options.lt.unwrap_or(previous).min(version);
-        let mut linked = BTreeSet::from([0, previous]);
+        // Only sequences inside the clear window can affect the decision below.
+        // A BTreeSet retained one allocation-heavy tree entry for every live key/child
+        // in the entire Hyperbee; a compact vector is materially smaller and lets the
+        // final clear pass advance linearly through the sorted live sequences.
+        let mut linked = Vec::new();
+        let in_clear_window = |seq: u64| seq >= options.gte && seq < end;
+        if in_clear_window(0) {
+            linked.push(0);
+        }
+        if in_clear_window(previous) {
+            linked.push(previous);
+        }
         if let Some(root) = tree.get_root(false).await? {
             let mut stack = vec![root];
             while let Some(node) = stack.pop() {
                 let node = node.read().await;
-                linked.extend(node.keys.iter().map(|key| key.seq));
+                linked.extend(
+                    node.keys
+                        .iter()
+                        .map(|key| key.seq)
+                        .filter(|seq| in_clear_window(*seq)),
+                );
                 for index in 0..node.n_children().await {
                     let child_ref = node.children.children.read().await[index].clone();
-                    linked.insert(child_ref.seq);
+                    if in_clear_window(child_ref.seq) {
+                        linked.push(child_ref.seq);
+                    }
                     stack.push(node.get_child(index).await?);
                 }
             }
         }
+        linked.sort_unstable();
+        linked.dedup();
+
         let core = tree.blocks.read().await.core();
         drop(tree);
+        let mut live = linked.into_iter().peekable();
         for seq in options.gte..end {
-            if !linked.contains(&seq) {
-                let end = seq.checked_add(1).ok_or_else(|| {
-                    HyperbeeError::CorruptTree("mutation sequence overflows u64".into())
-                })?;
-                core.clear(seq, end).await?;
+            while live.peek().is_some_and(|linked_seq| *linked_seq < seq) {
+                live.next();
             }
+            if live.peek().is_some_and(|linked_seq| *linked_seq == seq) {
+                live.next();
+                continue;
+            }
+            let end = seq.checked_add(1).ok_or_else(|| {
+                HyperbeeError::CorruptTree("mutation sequence overflows u64".into())
+            })?;
+            core.clear(seq, end).await?;
         }
         Ok(end)
     }

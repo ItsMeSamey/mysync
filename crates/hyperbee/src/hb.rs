@@ -132,6 +132,15 @@ impl Hyperbee {
         self.tree.read().await.traverse(conf).await
     }
 
+    /// Drop decoded mutation blocks retained only as a read cache.
+    ///
+    /// Tree structure and Hypercore state are unaffected, so callers that keep
+    /// many bees open can release inactive read working sets without closing them.
+    pub async fn clear_read_cache(&self) {
+        let blocks = self.tree.read().await.blocks.clone();
+        blocks.read().await.clear_cache().await;
+    }
+
     /// Create a [`Hyperbee`] from a storage directory
     /// # Panics
     /// when storage path is incorrect

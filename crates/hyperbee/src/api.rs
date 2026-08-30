@@ -360,15 +360,18 @@ impl Hyperbee {
         Ok(self.core().await.update(UpdateOptions::default()).await?)
     }
     pub async fn close(&self) -> Result<(), HyperbeeError> {
-        self.tree
-            .read()
-            .await
-            .blocks
-            .read()
-            .await
-            .clear_cache()
-            .await;
-        Ok(self.core().await.close().await?)
+        let (checkout, blocks) = {
+            let tree = self.tree.read().await;
+            (tree.checkout.is_some(), tree.blocks.clone())
+        };
+        blocks.read().await.clear_cache().await;
+        if checkout {
+            // Checkouts share the parent's Blocks/core and own no Hypercore
+            // session. Closing one must not tear down the live parent bee.
+            return Ok(());
+        }
+        let core = blocks.read().await.core();
+        Ok(core.close().await?)
     }
 
     /// Create a read-only view at a prior Hyperbee version.
@@ -999,6 +1002,20 @@ mod tests {
         let changes = diff.collect::<Vec<_>>().await;
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].as_ref().unwrap().left, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closing_checkout_keeps_parent_core_live() -> Result<(), HyperbeeError> {
+        let bee = Hyperbee::from_ram().await?;
+        bee.put(b"before", Some(b"one")).await?;
+        let checkout = bee.snapshot().await?;
+
+        checkout.close().await?;
+
+        assert_eq!(bee.get(b"before").await?.unwrap().value, Some(b"one".to_vec()));
+        bee.put(b"after", Some(b"two")).await?;
+        assert_eq!(bee.get(b"after").await?.unwrap().value, Some(b"two".to_vec()));
         Ok(())
     }
 

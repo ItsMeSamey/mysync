@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::mpsc;
 
 use crate::error::{Result, UdxError};
+use super::runtime::RuntimeHandle;
 
 // The socket receive loop sits in front of the stream processor's reliability
 // and receive-window logic. Keep the reliable-stream ingress queue finite so a
@@ -16,6 +17,71 @@ pub(crate) const MAX_FALLBACK_BACKLOG: usize = 1024;
 const MAX_UNRELIABLE_SEND_BACKLOG: usize = 4096;
 const MAX_STREAM_WATCH_BACKLOG: usize = 8;
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Socket creation/bind options corresponding to `udx-native`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UdxSocketOptions {
+    /// Set `IPV6_V6ONLY` when binding an IPv6 socket.
+    pub ipv6_only: bool,
+    /// Enable `SO_REUSEADDR` before bind.
+    pub reuse_address: bool,
+}
+
+/// Point-in-time UDP traffic counters for one UDX socket.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UdxSocketStats {
+    pub bytes_transmitted: u64,
+    pub packets_transmitted: u64,
+    pub bytes_received: u64,
+    pub packets_received: u64,
+    /// Packets dropped by bounded Rust ingress queues before stream processing.
+    /// This is separate from libuv's platform-specific kernel-drop counter.
+    pub packets_dropped_by_backpressure: u64,
+}
+
+struct SocketCounters {
+    bytes_tx: AtomicU64,
+    packets_tx: AtomicU64,
+    bytes_rx: AtomicU64,
+    packets_rx: AtomicU64,
+    backpressure_drops: AtomicU64,
+}
+
+impl SocketCounters {
+    fn new() -> Self {
+        Self {
+            bytes_tx: AtomicU64::new(0),
+            packets_tx: AtomicU64::new(0),
+            bytes_rx: AtomicU64::new(0),
+            packets_rx: AtomicU64::new(0),
+            backpressure_drops: AtomicU64::new(0),
+        }
+    }
+
+    fn record_send(&self, runtime: &RuntimeHandle, bytes: usize) {
+        self.bytes_tx.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.packets_tx.fetch_add(1, Ordering::Relaxed);
+        runtime.bytes_tx.fetch_add(bytes as u64, Ordering::Relaxed);
+        runtime.packets_tx.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_recv(&self, runtime: &RuntimeHandle, bytes: usize) {
+        self.bytes_rx.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.packets_rx.fetch_add(1, Ordering::Relaxed);
+        runtime.bytes_rx.fetch_add(bytes as u64, Ordering::Relaxed);
+        runtime.packets_rx.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> UdxSocketStats {
+        UdxSocketStats {
+            bytes_transmitted: self.bytes_tx.load(Ordering::Relaxed),
+            packets_transmitted: self.packets_tx.load(Ordering::Relaxed),
+            bytes_received: self.bytes_rx.load(Ordering::Relaxed),
+            packets_received: self.packets_rx.load(Ordering::Relaxed),
+            packets_dropped_by_backpressure: self.backpressure_drops.load(Ordering::Relaxed),
+        }
+    }
+}
 
 type StreamWatchers = Arc<Mutex<HashMap<u32, (u64, mpsc::Sender<Datagram>)>>>;
 
@@ -74,6 +140,9 @@ impl Drop for UdxStreamWatch {
 
 struct UdxSocketInner {
     id: u64,
+    options: UdxSocketOptions,
+    runtime: Arc<RuntimeHandle>,
+    counters: Arc<SocketCounters>,
     closed: AtomicBool,
     udp: Mutex<Option<Arc<tokio::net::UdpSocket>>>,
     send_lock: Arc<Mutex<()>>,
@@ -88,9 +157,12 @@ struct UdxSocketInner {
 }
 
 impl UdxSocketInner {
-    fn new() -> Self {
+    fn new(options: UdxSocketOptions, runtime: Arc<RuntimeHandle>) -> Self {
         Self {
             id: NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed),
+            options,
+            runtime,
+            counters: Arc::new(SocketCounters::new()),
             closed: AtomicBool::new(false),
             udp: Mutex::new(None),
             send_lock: Arc::new(Mutex::new(())),
@@ -128,10 +200,13 @@ impl UdxSocketInner {
         let stream_watchers = Arc::clone(&self.stream_watchers);
         let fallback_txs = Arc::clone(&self.fallback_txs);
         let bounded_fallback_txs = Arc::clone(&self.bounded_fallback_txs);
+        let counters = Arc::clone(&self.counters);
+        let runtime = Arc::clone(&self.runtime);
 
         let handle = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             while let Ok((len, addr)) = udp.recv_from(&mut buf).await {
+                counters.record_recv(&runtime, len);
                 let packet = buf[..len].to_vec();
 
                 if len >= super::header::HEADER_SIZE {
@@ -146,11 +221,16 @@ impl UdxSocketInner {
                             // is already behind. Drop this UDP packet rather
                             // than allowing an unbounded allocation; UDX will
                             // recover it through retransmission if needed.
-                            let _ = tx.try_send(super::stream::IncomingPacket {
-                                data: packet,
-                                addr,
-                                socket_id,
-                            });
+                            if matches!(
+                                tx.try_send(super::stream::IncomingPacket {
+                                    data: packet,
+                                    addr,
+                                    socket_id,
+                                }),
+                                Err(mpsc::error::TrySendError::Full(_))
+                            ) {
+                                counters.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+                            }
                             continue;
                         }
 
@@ -213,6 +293,8 @@ impl UdxSocketInner {
         let sender = SocketSender {
             udp: self.udp_arc()?,
             send_lock: Arc::clone(&self.send_lock),
+            counters: Arc::clone(&self.counters),
+            runtime: Arc::clone(&self.runtime),
             socket_id: self.id,
         };
         let (tx, mut rx) = mpsc::channel::<OutboundDatagram>(MAX_UNRELIABLE_SEND_BACKLOG);
@@ -279,13 +361,21 @@ impl UdxSocketInner {
 pub(crate) struct SocketSender {
     udp: Arc<tokio::net::UdpSocket>,
     send_lock: Arc<Mutex<()>>,
+    counters: Arc<SocketCounters>,
+    runtime: Arc<RuntimeHandle>,
     pub(crate) socket_id: u64,
 }
 
 impl SocketSender {
     pub(crate) fn try_send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
-        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.udp.try_send_to(data, addr)
+        let result = {
+            let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.udp.try_send_to(data, addr)
+        };
+        if let Ok(bytes) = result {
+            self.counters.record_send(&self.runtime, bytes);
+        }
+        result
     }
 
     pub(crate) async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
@@ -296,7 +386,11 @@ impl SocketSender {
             };
             match result {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.udp.writable().await?,
-                other => return other,
+                Ok(bytes) => {
+                    self.counters.record_send(&self.runtime, bytes);
+                    return Ok(bytes);
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -319,7 +413,11 @@ impl SocketSender {
             };
             match result {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.udp.writable().await?,
-                other => return other,
+                Ok(bytes) => {
+                    self.counters.record_send(&self.runtime, bytes);
+                    return Ok(bytes);
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -355,10 +453,20 @@ impl std::fmt::Debug for UdxSocket {
 }
 
 impl UdxSocket {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(options: UdxSocketOptions, runtime: Arc<RuntimeHandle>) -> Self {
         Self {
-            inner: Arc::new(UdxSocketInner::new()),
+            inner: Arc::new(UdxSocketInner::new(options, runtime)),
         }
+    }
+
+    /// Return this socket's pre-bind options.
+    pub fn options(&self) -> UdxSocketOptions {
+        self.inner.options
+    }
+
+    /// Return current UDP traffic counters for this socket.
+    pub fn stats(&self) -> UdxSocketStats {
+        self.inner.counters.snapshot()
     }
 
     /// Returns whether two handles refer to the same underlying UDP socket.
@@ -377,13 +485,48 @@ impl UdxSocket {
                 "socket closed",
             )));
         }
-        let socket = tokio::net::UdpSocket::bind(addr).await?;
         let mut udp = self.inner.udp.lock().unwrap_or_else(|e| e.into_inner());
         if udp.is_some() {
             return Err(UdxError::Io(std::io::Error::other("socket already bound")));
         }
+        if self.inner.options.ipv6_only && addr.is_ipv4() {
+            return Err(UdxError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ipv6_only socket cannot bind an IPv4 address",
+            )));
+        }
+
+        let domain = if addr.is_ipv6() {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+        if addr.is_ipv6() {
+            socket.set_only_v6(self.inner.options.ipv6_only)?;
+        }
+        if self.inner.options.reuse_address {
+            socket.set_reuse_address(true)?;
+        }
+        socket.set_nonblocking(true)?;
+        socket.bind(&socket2::SockAddr::from(addr))?;
+        let socket = tokio::net::UdpSocket::from_std(socket.into())?;
         *udp = Some(Arc::new(socket));
         Ok(())
+    }
+
+    /// Bind to an unspecified local address, preferring IPv6 and falling back
+    /// to IPv4 like `udx-native`'s `socket.bind(port)` with no host.
+    pub async fn bind_any(&self, port: u16) -> Result<()> {
+        match self.bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)).await {
+            Ok(()) => Ok(()),
+            Err(error) if !self.inner.options.ipv6_only => {
+                self.bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+                    .await
+                    .map_err(|_| error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Return the local address this socket is bound to.
@@ -420,10 +563,62 @@ impl UdxSocket {
         Ok(udp.ttl()?)
     }
 
+    /// Return the operating-system UDP receive buffer size.
+    pub fn recv_buffer_size(&self) -> Result<usize> {
+        let udp = self.inner.udp_arc()?;
+        Ok(socket2::SockRef::from(udp.as_ref()).recv_buffer_size()?)
+    }
+
+    /// Set the operating-system UDP receive buffer size. The kernel may round
+    /// or clamp the requested value; call [`Self::recv_buffer_size`] to read
+    /// the effective size.
+    pub fn set_recv_buffer_size(&self, size: usize) -> Result<()> {
+        let udp = self.inner.udp_arc()?;
+        Ok(socket2::SockRef::from(udp.as_ref()).set_recv_buffer_size(size)?)
+    }
+
+    /// Return the operating-system UDP send buffer size.
+    pub fn send_buffer_size(&self) -> Result<usize> {
+        let udp = self.inner.udp_arc()?;
+        Ok(socket2::SockRef::from(udp.as_ref()).send_buffer_size()?)
+    }
+
+    /// Set the operating-system UDP send buffer size.
+    pub fn set_send_buffer_size(&self, size: usize) -> Result<()> {
+        let udp = self.inner.udp_arc()?;
+        Ok(socket2::SockRef::from(udp.as_ref()).set_send_buffer_size(size)?)
+    }
+
+    /// Join an IPv4 multicast group.
+    pub fn add_membership_v4(&self, group: Ipv4Addr, interface: Ipv4Addr) -> Result<()> {
+        let udp = self.inner.udp_arc()?;
+        Ok(udp.join_multicast_v4(group, interface)?)
+    }
+
+    /// Leave an IPv4 multicast group.
+    pub fn drop_membership_v4(&self, group: Ipv4Addr, interface: Ipv4Addr) -> Result<()> {
+        let udp = self.inner.udp_arc()?;
+        Ok(udp.leave_multicast_v4(group, interface)?)
+    }
+
+    /// Join an IPv6 multicast group using an OS interface index.
+    pub fn add_membership_v6(&self, group: Ipv6Addr, interface: u32) -> Result<()> {
+        let udp = self.inner.udp_arc()?;
+        Ok(udp.join_multicast_v6(&group, interface)?)
+    }
+
+    /// Leave an IPv6 multicast group using an OS interface index.
+    pub fn drop_membership_v6(&self, group: Ipv6Addr, interface: u32) -> Result<()> {
+        let udp = self.inner.udp_arc()?;
+        Ok(udp.leave_multicast_v6(&group, interface)?)
+    }
+
     pub(crate) fn sender(&self) -> Result<SocketSender> {
         Ok(SocketSender {
             udp: self.inner.udp_arc()?,
             send_lock: Arc::clone(&self.inner.send_lock),
+            counters: Arc::clone(&self.inner.counters),
+            runtime: Arc::clone(&self.inner.runtime),
             socket_id: self.inner.id,
         })
     }

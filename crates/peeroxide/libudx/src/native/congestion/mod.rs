@@ -273,6 +273,14 @@ impl CongestionController {
 
     /// Returns whether sending is allowed given current inflight and remote receive window.
     /// Matches C: `send_window_in_packets = min(cwnd, send_rwnd / max_payload)`.
+    pub(crate) fn bbr_state(&self) -> u8 {
+        self.bbr.mode() as u8
+    }
+
+    pub(crate) fn bbr_bandwidth(&self) -> f64 {
+        self.bbr.bandwidth()
+    }
+
     pub(crate) fn can_send(&self, inflight: u32, send_rwnd: u32) -> bool {
         let rwnd_pkts = send_rwnd / self.mss;
         inflight < self.cwnd.min(rwnd_pkts)

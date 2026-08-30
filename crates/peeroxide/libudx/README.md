@@ -37,6 +37,10 @@ stream.write(b"hello").await?;
 - Stream relaying (`relay_to`)
 - MTU probing and path discovery
 - Heartbeat keepalive mechanism
+- `udx-native`-style IP helpers and family-constrained DNS lookup
+- Network-interface snapshots and resumable change watching
+- IPv6-only/reuse-address socket options, OS socket buffer controls, and multicast membership
+- Runtime/socket transfer counters and stream RTT/CWND/inflight/RTO/retransmit/BBR observability
 
 ## Protocol
 

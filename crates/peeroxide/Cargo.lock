@@ -286,9 +286,11 @@ checksum = "52ff2c0fe9bc6cb6b14a0592c2ff4fa9ceb83eea9db979b0487cd054946a2b8f"
 name = "libudx"
 version = "1.7.3"
 dependencies = [
+ "if-addrs",
  "rand",
  "serde_json",
  "sha2",
+ "socket2",
  "thiserror",
  "tokio",
  "tracing",

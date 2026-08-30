@@ -101,16 +101,27 @@
         "libudx"
       ],
       "wire_storage": "exact",
-      "feature_state": "gap",
+      "feature_state": "implemented-unverified",
       "known_gaps": [
-        "IP helper facade",
-        "ipv6Only/reuseAddress socket options",
-        "OS send/receive buffer controls",
-        "network-interface enumeration and change watching",
-        "DNS lookup",
-        "setInteractive parity",
-        "public RTT/cwnd/inflight observability"
-      ]
+        "runtime/socket packetsDroppedByKernel parity (Rust exposes bounded-ingress backpressure drops separately)",
+        "exact udx-native stream-level packet/transport-byte counters"
+      ],
+      "implemented": {
+        "ip-helper-facade": "implemented-unverified",
+        "dns-lookup": "implemented-unverified",
+        "network-interface-enumeration-watch": "implemented-unverified",
+        "ipv6Only-reuseAddress": "implemented-unverified",
+        "os-send-receive-buffer-controls": "implemented-unverified",
+        "multicast-membership": "implemented-unverified",
+        "runtime-socket-transfer-counters": "implemented-unverified",
+        "setInteractive-equivalent": "implemented-unverified",
+        "rtt-cwnd-inflight-rto-retransmit-bbr-observability": "implemented-unverified"
+      },
+      "stronger_equivalents": [
+        "bounded Rust ingress queues expose explicit backpressure-drop counters",
+        "typed SocketAddr/IpAddr APIs reject malformed endpoints before transport setup"
+      ],
+      "notes": "udx-native 1.21.1 wrapper/system surface was re-audited against current JS. Rust-only public-surface tests cover IP helpers, family-constrained lookup, interface watcher watch/unwatch/destroy lifecycle, socket bind flags/buffers, loopback transfer counters, IPv6-only validation, stream observability and interactive mode. Existing Node wire oracles remain unavailable in this VM because the udx-native npm package is not installed; these rows therefore remain implemented-unverified rather than exact."
     },
     {
       "rust": "peeroxide-dht",

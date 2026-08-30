@@ -61,6 +61,10 @@ pub use error::{Result, UdxError};
 mod native;
 
 pub use native::async_stream::{UdxAsyncStream, UdxRouteChange, UdxStreamControl};
-pub use native::runtime::{RuntimeHandle, UdxRuntime};
-pub use native::socket::{Datagram, UdxSocket, UdxStreamWatch};
-pub use native::stream::{UdxStream, UdxStreamHandoff};
+pub use native::network::{
+    IpFamily, LookupResult, NetworkInterface, NetworkInterfacesWatcher, is_ip, is_ipv4, is_ipv6,
+    network_interfaces,
+};
+pub use native::runtime::{RuntimeHandle, UdxRuntime, UdxRuntimeStats};
+pub use native::socket::{Datagram, UdxSocket, UdxSocketOptions, UdxSocketStats, UdxStreamWatch};
+pub use native::stream::{UdxStream, UdxStreamHandoff, UdxStreamStats};

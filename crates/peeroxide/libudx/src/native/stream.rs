@@ -497,6 +497,8 @@ pub(crate) struct StreamInner {
     rttvar: u32,
     rto: u32,
     rto_timeouts: u32,
+    retransmit_count: u64,
+    fast_recovery_count: u64,
 
     // ── RACK/TLP recovery state (RFC 8985, matching C libudx) ──
     rtt_min: u32,
@@ -1228,6 +1230,7 @@ impl StreamInner {
         // Record the recovery boundary: when all packets up to high_seq
         // are ACK'd, we can exit Recovery → Open.
         if was_open && self.congestion.ca_state == CaState::Recovery {
+            self.fast_recovery_count = self.fast_recovery_count.saturating_add(1);
             if let Some(max_seq) = self
                 .outgoing
                 .keys()
@@ -1387,6 +1390,9 @@ impl StreamInner {
                 self.mtu_probe_wanted = true;
             }
         }
+        self.retransmit_count = self
+            .retransmit_count
+            .saturating_add(retransmits.len() as u64);
         retransmits
     }
 
@@ -1425,6 +1431,9 @@ impl StreamInner {
                 self.mtu_probe_wanted = true;
             }
         }
+        self.retransmit_count = self
+            .retransmit_count
+            .saturating_add(retransmits.len() as u64);
         retransmits
     }
 
@@ -1447,6 +1456,7 @@ impl StreamInner {
         let pkt = self.outgoing.get_mut(&seq)?;
         refresh_piggyback_header(&mut pkt.packet, ack, recv_window);
         pkt.retransmit_count = pkt.retransmit_count.saturating_add(1);
+        self.retransmit_count = self.retransmit_count.saturating_add(1);
         pkt.time_sent = Instant::now();
         self.tlp_is_retrans = true;
         self.tlp_in_flight = true;
@@ -1521,6 +1531,24 @@ pub(crate) struct WritePrep {
 
 // ── UdxStream ────────────────────────────────────────────────────────────────
 
+/// Point-in-time transport/congestion statistics corresponding to the public
+/// observability fields exposed by `udx-native` streams.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UdxStreamStats {
+    pub mtu: usize,
+    pub rtt: u32,
+    pub cwnd: u32,
+    pub inflight: u32,
+    pub rto_count: u32,
+    pub retransmits: u64,
+    pub fast_recoveries: u64,
+    pub bbr_state: u8,
+    /// BBR bottleneck-bandwidth estimate in packets per millisecond.
+    pub bbr_bandwidth: f64,
+    pub raw_bytes_written: u64,
+    pub raw_bytes_read: u64,
+}
+
 /// A reliable, ordered, bidirectional byte stream over UDP.
 ///
 /// Implements the UDX protocol with BBR congestion control, SACK-based
@@ -1538,6 +1566,22 @@ pub struct UdxStream {
     message_rx: Option<mpsc::Receiver<Vec<u8>>>,
     close_rx: Option<oneshot::Receiver<()>>,
     write_lock: tokio::sync::Mutex<()>,
+}
+
+pub(crate) fn stream_stats(inner: &StreamInner) -> UdxStreamStats {
+    UdxStreamStats {
+        mtu: inner.mtu,
+        rtt: inner.srtt,
+        cwnd: inner.congestion.cwnd,
+        inflight: inner.inflight(),
+        rto_count: inner.rto_timeouts,
+        retransmits: inner.retransmit_count,
+        fast_recoveries: inner.fast_recovery_count,
+        bbr_state: inner.congestion.bbr_state(),
+        bbr_bandwidth: inner.congestion.bbr_bandwidth(),
+        raw_bytes_written: inner.raw_bytes_written,
+        raw_bytes_read: inner.raw_bytes_read,
+    }
 }
 
 impl UdxStream {
@@ -1568,6 +1612,8 @@ impl UdxStream {
             rttvar: 0,
             rto: INITIAL_RTO_MS,
             rto_timeouts: 0,
+            retransmit_count: 0,
+            fast_recovery_count: 0,
             rtt_min: u32::MAX,
             rtt_min_samples: VecDeque::new(),
             rack_rtt: 0,
@@ -1631,6 +1677,40 @@ impl UdxStream {
     /// peer route.
     pub fn id(&self) -> u32 {
         self.local_id
+    }
+
+    /// Return current transport and congestion-control statistics.
+    pub fn stats(&self) -> UdxStreamStats {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        stream_stats(&inner)
+    }
+
+    /// Current smoothed RTT in milliseconds.
+    pub fn rtt(&self) -> u32 {
+        self.stats().rtt
+    }
+
+    /// Current congestion window in packets.
+    pub fn cwnd(&self) -> u32 {
+        self.stats().cwnd
+    }
+
+    /// Current number of unacknowledged packets in flight.
+    pub fn inflight(&self) -> u32 {
+        self.stats().inflight
+    }
+
+    /// Select interactive versus framed/coalescing read behavior.
+    ///
+    /// This is the pure-Rust equivalent of `udx-native`'s `setInteractive`;
+    /// it changes only application read framing and never the UDX wire format.
+    pub fn set_interactive(&mut self, interactive: bool) {
+        self.framed = !interactive;
+    }
+
+    /// Whether application reads are currently in interactive (unframed) mode.
+    pub fn interactive(&self) -> bool {
+        !self.framed
     }
 
     /// Enable or disable udx-native compatible framed read coalescing.
@@ -3235,6 +3315,8 @@ mod mtu_tests {
             rttvar: 0,
             rto: INITIAL_RTO_MS,
             rto_timeouts: 0,
+            retransmit_count: 0,
+            fast_recovery_count: 0,
             rtt_min: u32::MAX,
             rtt_min_samples: VecDeque::new(),
             rack_rtt: 0,

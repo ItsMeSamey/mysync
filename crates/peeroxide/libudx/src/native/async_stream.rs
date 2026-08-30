@@ -116,6 +116,27 @@ impl UdxStreamControl {
         }
     }
 
+    /// Return current UDX transport/congestion statistics.
+    pub fn stats(&self) -> super::stream::UdxStreamStats {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        super::stream::stream_stats(&inner)
+    }
+
+    /// Current smoothed RTT in milliseconds.
+    pub fn rtt(&self) -> u32 {
+        self.stats().rtt
+    }
+
+    /// Current congestion window in packets.
+    pub fn cwnd(&self) -> u32 {
+        self.stats().cwnd
+    }
+
+    /// Current number of packets in flight.
+    pub fn inflight(&self) -> u32 {
+        self.stats().inflight
+    }
+
     /// Whether the underlying UDX stream still has an active connection.
     pub fn is_connected(&self) -> bool {
         self.inner
@@ -486,6 +507,11 @@ impl UdxAsyncStream {
             close_rx,
             fin_queued: false,
         }
+    }
+
+    /// Return current UDX transport/congestion statistics.
+    pub fn stats(&self) -> super::stream::UdxStreamStats {
+        self.control().stats()
     }
 
     /// Take the receiver that resolves when the transport closes.

@@ -91,6 +91,10 @@ impl BbrState {
         self.mode
     }
 
+    pub(crate) fn bandwidth(&self) -> f64 {
+        self.bw
+    }
+
     /// Main BBR update on ACK. Returns `(new_cwnd, new_pacing_bytes_per_ms)`.
     /// Corresponds to `bbr_main()` in C.
     #[allow(clippy::too_many_arguments)]

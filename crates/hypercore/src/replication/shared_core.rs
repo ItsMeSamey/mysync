@@ -2658,31 +2658,29 @@ impl SharedCore {
 
     /// Public Hypercore key.
     pub async fn key(&self) -> Result<[u8; 32], HypercoreError> {
-        self.ensure_open()?;
         Ok(*self.state.lock().await.key())
     }
 
     /// Discovery key used by replication discovery.
     pub async fn discovery_key(&self) -> Result<[u8; 32], HypercoreError> {
-        self.ensure_open()?;
         Ok(self.state.lock().await.discovery_key())
     }
 
     /// Current authentication manifest.
     pub async fn manifest(&self) -> Result<Option<crate::Manifest>, HypercoreError> {
-        self.ensure_open()?;
         Ok(self.state.lock().await.manifest().cloned())
     }
 
     /// Canonical encoded manifest bytes.
     pub async fn manifest_raw(&self) -> Result<Option<Vec<u8>>, HypercoreError> {
-        self.ensure_open()?;
         self.state.lock().await.manifest_raw()
     }
 
     /// Current authenticated fork.
     pub async fn fork(&self) -> Result<u64, HypercoreError> {
-        self.ensure_open()?;
+        if self.closed() {
+            return Ok(0);
+        }
         Ok(self.state.lock().await.fork())
     }
 
@@ -2815,7 +2813,11 @@ impl SharedCore {
             SessionEncryption::Inherit => Ok(self.state.lock().await.padding() as u64),
             SessionEncryption::Disabled => Ok(0),
             SessionEncryption::Builtin(_) => {
-                Ok(crate::crypto::DefaultEncryption::PADDING as u64)
+                if self.state.lock().await.manifest().is_none() {
+                    Ok(0)
+                } else {
+                    Ok(crate::crypto::DefaultEncryption::PADDING as u64)
+                }
             }
             SessionEncryption::Custom(provider) => {
                 let core = self.state.lock().await;
@@ -2834,7 +2836,9 @@ impl SharedCore {
 
     /// Contiguous local availability prefix.
     pub async fn contiguous_length(&self) -> Result<u64, HypercoreError> {
-        self.ensure_open()?;
+        if self.closed() {
+            return Ok(0);
+        }
         Ok(self.state.lock().await.contiguous_length())
     }
 
@@ -2863,6 +2867,9 @@ impl SharedCore {
 
     /// Currently attached replication peers.
     pub async fn peers(&self) -> Vec<PeerId> {
+        if self.closed() {
+            return Vec::new();
+        }
         self.family.replicator.lock().await.peer_ids()
     }
 
@@ -2982,6 +2989,16 @@ impl SharedCore {
         !self.closed()
             && !self.family.closing.load(Ordering::Acquire)
             && self.local.writable.load(Ordering::Acquire)
+    }
+
+    /// Return this session's current signing key pair. Sessions inherit the
+    /// parent's current key pair when they are created, but subsequent
+    /// `set_key_pair` calls remain session-local like Hypercore JS `keyPair`.
+    pub fn key_pair(&self) -> Option<PartialKeypair> {
+        self.local
+            .key_pair
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Replace this session's signing key pair without changing the shared core identity.
@@ -4201,6 +4218,15 @@ impl SharedCore {
         Ok(self.family.root.lock().await.recovering())
     }
 
+    /// Wait for HypercoreStorage recovery validation to complete.
+    ///
+    /// This is the public session facade corresponding to Hypercore JS
+    /// `recover()`. When the core is not recovering it returns immediately.
+    pub async fn recover(&self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        self.wait_for_recovery_if_needed().await
+    }
+
     /// Return the current logical byte length.
     pub async fn byte_length(&self) -> Result<i64, HypercoreError> {
         if self.closed() {
@@ -4332,6 +4358,14 @@ impl SharedCore {
             .await
             .create_proof(block, hash, seek, upgrade)
             .await
+    }
+
+    /// Return the number of Merkle nodes missing for a block proof at `index`.
+    /// Hypercore JS exposes this as `missingNodes(index)` and computes it
+    /// against the default authenticated state.
+    pub async fn missing_nodes(&self, index: u64) -> Result<u64, HypercoreError> {
+        self.ensure_open()?;
+        self.family.root.lock().await.missing_nodes(index).await
     }
 
     /// Authenticate and apply one incoming proof to the default replicated state.
@@ -6378,6 +6412,27 @@ mod tests {
     }
 
     #[async_std::test]
+    async fn session_key_pair_getter_tracks_local_override_and_child_inheritance() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let inherited = core.key_pair().expect("root key pair");
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(
+            child.key_pair().as_ref().map(|pair| pair.public),
+            Some(inherited.public)
+        );
+
+        child.set_key_pair(None).unwrap();
+        assert!(child.key_pair().is_none());
+        assert_eq!(
+            core.key_pair().as_ref().map(|pair| pair.public),
+            Some(inherited.public)
+        );
+
+        let grandchild = child.session(SessionOptions::default()).await.unwrap();
+        assert!(grandchild.key_pair().is_none());
+    }
+
+    #[async_std::test]
     async fn public_only_session_key_pair_stays_non_writable_and_does_not_stage_manifest() {
         let signing_key = generate_signing_key();
         let public = signing_key.verifying_key();
@@ -6440,6 +6495,10 @@ mod tests {
     async fn closed_session_keeps_javascript_readonly_query_semantics() {
         let core = SharedCore::from(core_with(&[b"abc", b"de"]).await);
         let child = core.session(SessionOptions::default()).await.unwrap();
+        let expected_key = child.key().await.unwrap();
+        let expected_discovery_key = child.discovery_key().await.unwrap();
+        let expected_manifest = child.manifest().await.unwrap();
+        let expected_key_pair = child.key_pair();
         child.close().await.unwrap();
 
         let info = child.info().await.unwrap();
@@ -6448,6 +6507,18 @@ mod tests {
         assert_eq!(info.contiguous_length, 0);
         assert_eq!(info.fork, 0);
         assert_eq!(info.padding, 0);
+        assert_eq!(child.length().await.unwrap(), 0);
+        assert_eq!(child.signed_length().await.unwrap(), 0);
+        assert_eq!(child.contiguous_length().await.unwrap(), 0);
+        assert_eq!(child.fork().await.unwrap(), 0);
+        assert!(child.peers().await.is_empty());
+        assert_eq!(child.key().await.unwrap(), expected_key);
+        assert_eq!(child.discovery_key().await.unwrap(), expected_discovery_key);
+        assert_eq!(child.manifest().await.unwrap(), expected_manifest);
+        assert_eq!(
+            child.key_pair().as_ref().map(|pair| pair.public),
+            expected_key_pair.as_ref().map(|pair| pair.public)
+        );
         assert!(info.storage.is_none());
         assert_eq!(child.length().await.unwrap(), 0);
         assert_eq!(child.signed_length().await.unwrap(), 0);

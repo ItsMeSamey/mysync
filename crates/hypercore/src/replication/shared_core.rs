@@ -4030,7 +4030,22 @@ impl SharedCore {
 
     /// Return the current session info.
     pub async fn info(&self) -> Result<Info, HypercoreError> {
-        let mut info = self.state.lock().await.info();
+        self.info_inner(false).await
+    }
+
+    /// Return session info including physical storage estimates when the backend supports them.
+    ///
+    /// This is the Rust equivalent of Hypercore JS `core.info({ storage: true })`.
+    pub async fn info_with_storage(&self) -> Result<Info, HypercoreError> {
+        self.info_inner(true).await
+    }
+
+    async fn info_inner(&self, include_storage: bool) -> Result<Info, HypercoreError> {
+        let mut info = if include_storage {
+            self.state.lock().await.info_with_storage().await
+        } else {
+            self.state.lock().await.info()
+        };
         if self.snapshotted() {
             info.length = self.snapshot_compat_length().unwrap_or(info.length).min(
                 self.snapshot_reorg_limit
@@ -5868,6 +5883,20 @@ mod tests {
             .unwrap();
         core.append_batch(values).await.unwrap();
         core
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_std::test]
+    async fn shared_info_can_include_storage_estimates() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Storage::new_disk(temp.path(), false).await.unwrap();
+        let mut raw = HypercoreBuilder::new(storage).build().await.unwrap();
+        raw.append(b"storage-info").await.unwrap();
+        let core = SharedCore::from(raw);
+
+        assert!(core.info().await.unwrap().storage.is_none());
+        let storage = core.info_with_storage().await.unwrap().storage.unwrap();
+        assert!(storage.oplog + storage.tree + storage.blocks + storage.bitfield > 0);
     }
 
     #[async_std::test]

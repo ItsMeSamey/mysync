@@ -737,6 +737,7 @@ struct SessionLocal {
     finding_peers: AtomicUsize,
     waits: AtomicU64,
     exclusive: AtomicBool,
+    snapshot_length: Option<u64>,
     marking: AtomicBool,
     closed: AtomicBool,
     active_requests: RequestContext,
@@ -1385,6 +1386,106 @@ impl SessionFamily {
         let _ = self.root.lock().await.close().await;
     }
 
+    async fn broadcast_transfer(
+        &self,
+        uploaded: bool,
+        index: u64,
+        encoded_bytes: u64,
+        peer: PeerId,
+    ) {
+        let handles = {
+            let mut handles = self
+                .handles
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut live = Vec::with_capacity(handles.len());
+            handles.retain(|weak| {
+                let Some(local) = weak.upgrade() else {
+                    return false;
+                };
+                if local.closed.load(Ordering::Acquire) {
+                    return false;
+                }
+                live.push(local);
+                true
+            });
+            live
+        };
+        if handles.is_empty() {
+            return;
+        }
+
+        let (key, compat, has_manifest) = {
+            let root = self.root.lock().await;
+            (*root.key(), root.compat(), root.manifest().is_some())
+        };
+        let context = EncryptionContext { key, compat };
+
+        for local in handles {
+            let encryption = local
+                .encryption
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let padding = match encryption {
+                SessionEncryption::Disabled => 0,
+                SessionEncryption::Builtin(_) => {
+                    if has_manifest {
+                        crate::crypto::DefaultEncryption::PADDING as u64
+                    } else {
+                        0
+                    }
+                }
+                SessionEncryption::Inherit => {
+                    let encrypted = local
+                        .event_state
+                        .upgrade()
+                        .map(|state| async move {
+                            state.lock().await.encryption_configuration().is_some()
+                        });
+                    let encrypted = match encrypted {
+                        Some(encrypted) => encrypted.await,
+                        None => false,
+                    };
+                    if encrypted && has_manifest {
+                        crate::crypto::DefaultEncryption::PADDING as u64
+                    } else {
+                        0
+                    }
+                }
+                SessionEncryption::Custom(provider) => {
+                    if !has_manifest {
+                        0
+                    } else {
+                        let length = match local.snapshot_length {
+                            Some(length) => length,
+                            None => match local.event_state.upgrade() {
+                                Some(state) => state.lock().await.length(),
+                                None => 0,
+                            },
+                        };
+                        provider.padding(context, length) as u64
+                    }
+                }
+            };
+            let event = if uploaded {
+                HypercoreEvent::Upload {
+                    index,
+                    byte_length: encoded_bytes.saturating_sub(padding),
+                    peer,
+                }
+            } else {
+                HypercoreEvent::Download {
+                    index,
+                    byte_length: encoded_bytes.saturating_sub(padding),
+                    peer,
+                }
+            };
+            let mut subscribers = local
+                .event_subscribers
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            subscribers.retain(|sender| sender.unbounded_send(event.clone()).is_ok());
+        }
+    }
+
     fn record_transfer(&self, uploaded: bool, index: u64, bytes: u64) {
         let (blocks, total_bytes) = if uploaded {
             (&self.transfer_uploaded_blocks, &self.transfer_uploaded_bytes)
@@ -2023,6 +2124,7 @@ impl From<Hypercore> for SharedCore {
             finding_peers: AtomicUsize::new(0),
             waits: AtomicU64::new(0),
             exclusive: AtomicBool::new(false),
+            snapshot_length: None,
             marking: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             active_requests: RequestContext::new(),
@@ -2444,26 +2546,27 @@ impl SharedCore {
         core.into()
     }
 
-    fn enqueue_replication(&self, messages: impl IntoIterator<Item = (PeerId, WireMessage)>) {
+    async fn enqueue_replication(
+        &self,
+        messages: impl IntoIterator<Item = (PeerId, WireMessage)>,
+    ) {
+        let messages = messages.into_iter().collect::<Vec<_>>();
+        for (peer, message) in &messages {
+            if let WireMessage::Data(data) = message
+                && let Some(block) = data.block.as_ref()
+                && let Some(value) = block.value.as_ref()
+            {
+                let byte_length = value.len() as u64;
+                self.family.record_transfer(true, block.index, byte_length);
+                self.family
+                    .broadcast_transfer(true, block.index, byte_length, *peer)
+                    .await;
+            }
+        }
         self.family
             .replication_outgoing
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .extend(messages);
-    }
-
-    fn record_outgoing_transfer(&self, peer: PeerId, message: &WireMessage) {
-        if let WireMessage::Data(data) = message
-            && let Some(block) = data.block.as_ref()
-            && let Some(value) = block.value.as_ref()
-        {
-            let byte_length = value.len() as u64;
-            self.family.record_transfer(true, block.index, byte_length);
-            self.family.broadcast_all(HypercoreEvent::Upload {
-                index: block.index,
-                byte_length,
-                peer,
-            });
-        }
     }
 
     async fn notify_default_append(&self, start: u64, length: u64) {
@@ -2476,7 +2579,7 @@ impl SharedCore {
         outgoing.extend(replicator.on_local_range(&root, start, length, false));
         drop(replicator);
         drop(root);
-        self.enqueue_replication(outgoing);
+        self.enqueue_replication(outgoing).await;
     }
 
     async fn notify_default_clear(&self, start: u64, length: u64) {
@@ -2491,7 +2594,7 @@ impl SharedCore {
             .await
             .on_local_range(&root, start, length, true);
         drop(root);
-        self.enqueue_replication(outgoing);
+        self.enqueue_replication(outgoing).await;
     }
 
     async fn notify_default_truncate(&self, new_length: u64, truncated: u64) {
@@ -2506,7 +2609,7 @@ impl SharedCore {
             .await
             .on_local_truncate(&root, new_length, truncated);
         drop(root);
-        self.enqueue_replication(outgoing);
+        self.enqueue_replication(outgoing).await;
     }
 
     async fn schedule_replication(&self) -> Result<(), HypercoreError> {
@@ -2515,7 +2618,7 @@ impl SharedCore {
         let outgoing = replicator.schedule(&mut root).await?;
         drop(replicator);
         drop(root);
-        self.enqueue_replication(outgoing);
+        self.enqueue_replication(outgoing).await;
         Ok(())
     }
 
@@ -2636,7 +2739,7 @@ impl SharedCore {
         outgoing.extend(replicator.schedule(&mut root).await?);
         drop(replicator);
         drop(root);
-        self.enqueue_replication(outgoing);
+        self.enqueue_replication(outgoing).await;
         Ok((id, handshake))
     }
 
@@ -2667,14 +2770,14 @@ impl SharedCore {
                 Vec::new()
             };
             drop(replicator);
-            self.enqueue_replication(opened.into_iter().map(|message| (peer, message)));
+            self.enqueue_replication(opened.into_iter().map(|message| (peer, message))).await;
             (newly_opened, repair_requests)
         };
         if newly_opened {
             self.family.configure_extension_peer(peer);
             self.family.broadcast_all(HypercoreEvent::PeerAdd { peer });
         }
-        self.enqueue_replication(repair_requests);
+        self.enqueue_replication(repair_requests).await;
         self.schedule_replication().await
     }
 
@@ -2768,7 +2871,7 @@ impl SharedCore {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
-            self.enqueue_replication(conflict_outgoing);
+            self.enqueue_replication(conflict_outgoing).await;
             self.family.broadcast_all(HypercoreEvent::Conflict {
                 length,
                 fork,
@@ -2810,11 +2913,9 @@ impl SharedCore {
                 .any(|event| matches!(event, PeerEvent::Data { applied: true, .. }))
         {
             self.family.record_transfer(false, index, bytes);
-            self.family.broadcast_all(HypercoreEvent::Download {
-                index,
-                byte_length: bytes,
-                peer,
-            });
+            self.family
+                .broadcast_transfer(false, index, bytes, peer)
+                .await;
         }
         if let Some((ancestors, _)) = step.reorg_truncate {
             self.family.broadcast_state(
@@ -2847,8 +2948,8 @@ impl SharedCore {
                 self.family.broadcast_all(HypercoreEvent::RepairFailed);
             }
         }
-        self.enqueue_replication(step.outgoing);
-        self.enqueue_replication(scheduled);
+        self.enqueue_replication(step.outgoing).await;
+        self.enqueue_replication(scheduled).await;
         for event in &step.events {
             let PeerEvent::Extension(extension) = event else {
                 continue;
@@ -2966,7 +3067,7 @@ impl SharedCore {
             .await
             .set_allow_push(&root, allow_push);
         drop(root);
-        self.enqueue_replication(outgoing);
+        self.enqueue_replication(outgoing).await;
         Ok(())
     }
 
@@ -2983,7 +3084,7 @@ impl SharedCore {
             .push(&mut root, index)
             .await?;
         drop(root);
-        self.enqueue_replication(outgoing);
+        self.enqueue_replication(outgoing).await;
         Ok(())
     }
 
@@ -2995,9 +3096,6 @@ impl SharedCore {
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .drain(..)
             .collect::<Vec<_>>();
-        for (peer, message) in &outgoing {
-            self.record_outgoing_transfer(*peer, message);
-        }
         outgoing
     }
 
@@ -3019,9 +3117,6 @@ impl SharedCore {
         }
         *queue = keep;
         drop(queue);
-        for message in &outgoing {
-            self.record_outgoing_transfer(peer, message);
-        }
         outgoing
     }
 
@@ -3433,7 +3528,7 @@ impl SharedCore {
             .await
             .update_activity(&root, active_sessions);
         drop(root);
-        self.enqueue_replication(outgoing);
+        self.enqueue_replication(outgoing).await;
     }
 
     /// Enable or disable this session's contribution to replication activity.
@@ -4068,6 +4163,7 @@ impl SharedCore {
             finding_peers: AtomicUsize::new(0),
             waits: AtomicU64::new(0),
             exclusive: AtomicBool::new(false),
+            snapshot_length,
             marking: AtomicBool::new(marking),
             closed: AtomicBool::new(false),
             active_requests: RequestContext::new(),
@@ -5027,7 +5123,7 @@ impl SharedCore {
             .lock()
             .await
             .repair_tree_node_requests(fork, length);
-        self.enqueue_replication(requests);
+        self.enqueue_replication(requests).await;
         Ok(())
     }
 
@@ -5561,7 +5657,7 @@ impl SharedCore {
             }
         };
         if let Some(((ancestors, _), fork, outgoing)) = pending_reorg {
-            self.enqueue_replication(outgoing);
+            self.enqueue_replication(outgoing).await;
             self.family.broadcast_state(
                 &self.family.root,
                 HypercoreEvent::Truncate { ancestors, fork },
@@ -10771,7 +10867,7 @@ mod tests {
     }
 
     #[async_std::test]
-    async fn upload_transfer_is_counted_when_payload_leaves_the_queue() {
+    async fn upload_transfer_is_counted_when_payload_is_queued_for_wire() {
         let core = SharedCore::from(core_with(&[]).await);
         core.enqueue_replication([(
             7,
@@ -10788,14 +10884,47 @@ mod tests {
                 upgrade: None,
                 manifest: None,
             }),
-        )]);
-        assert_eq!(core.replication_transfer_stats().uploaded_blocks, 0);
-
-        let outgoing = core.replication_outgoing_for(7);
-        assert_eq!(outgoing.len(), 1);
+        )])
+        .await;
         let stats = core.replication_transfer_stats();
         assert_eq!(stats.uploaded_blocks, 1);
         assert_eq!(stats.uploaded_bytes, 3);
+
+        let outgoing = core.replication_outgoing_for(7);
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(core.replication_transfer_stats(), stats);
+    }
+
+    #[async_std::test]
+    async fn transfer_events_subtract_each_session_padding() {
+        let core = SharedCore::from(core_with(&[b"a", b"b", b"c"]).await);
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        child
+            .set_encryption(Some(Arc::new(IndexPaddingEncryption)))
+            .unwrap();
+        let mut root_events = core.subscribe_events();
+        let mut child_events = child.subscribe_events();
+
+        core.family.record_transfer(false, 5, 10);
+        core.family.broadcast_transfer(false, 5, 10, 7).await;
+
+        assert_eq!(
+            root_events.recv().await,
+            Some(HypercoreEvent::Download {
+                index: 5,
+                byte_length: 10,
+                peer: 7,
+            })
+        );
+        assert_eq!(
+            child_events.recv().await,
+            Some(HypercoreEvent::Download {
+                index: 5,
+                byte_length: 7,
+                peer: 7,
+            })
+        );
+        assert_eq!(core.replication_transfer_stats().downloaded_bytes, 10);
     }
 
     #[async_std::test]

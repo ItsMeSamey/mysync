@@ -918,6 +918,10 @@ struct SessionFamily {
     active_sessions: AtomicUsize,
     finding_peers: AtomicUsize,
     recovery_peers: StdMutex<Option<BTreeSet<PeerId>>>,
+    /// Whether repair-mode `peer-add` should still trigger automatic request-0 probes.
+    /// JS removes that listener after the first successful `repaired` event while
+    /// keeping Core._repairMode itself enabled as a write-safety guard.
+    auto_repair_probes: AtomicBool,
     exclusive_sessions: Arc<Mutex<()>>,
 }
 
@@ -1724,6 +1728,7 @@ impl From<Hypercore> for SharedCore {
         let discovery_id = crate::encode_id(&core.discovery_key());
         let mut replicator_options = core.replicator_options();
         let small_wants = core.small_wants();
+        let auto_repair_probes = core.repair_mode();
         // Core open enters repair mode when the authenticated head exists but
         // its roots are missing. Hypercore JS immediately makes the shared
         // replicator push-only in that state.
@@ -1785,6 +1790,7 @@ impl From<Hypercore> for SharedCore {
             active_sessions: AtomicUsize::new(usize::from(active)),
             finding_peers: AtomicUsize::new(0),
             recovery_peers: StdMutex::new(None),
+            auto_repair_probes: AtomicBool::new(auto_repair_probes),
             exclusive_sessions: Arc::new(Mutex::new(())),
         });
         Self {
@@ -2338,7 +2344,10 @@ impl SharedCore {
             let was_open = replicator.peer_opened(peer);
             let opened = replicator.accept_handshake(&root, peer, handshake)?;
             let newly_opened = !was_open && replicator.peer_opened(peer);
-            let repair_requests = if newly_opened && root.repair_mode() {
+            let repair_requests = if newly_opened
+                && root.repair_mode()
+                && self.family.auto_repair_probes.load(Ordering::Acquire)
+            {
                 replicator.repair_tree_node_requests(repair_fork, repair_length)
             } else {
                 Vec::new()
@@ -2444,6 +2453,10 @@ impl SharedCore {
         }
         if let Some((proof, repaired)) = repair_outcome {
             if repaired {
+                // JS's repair-mode session installs a `peer-add` handler and removes
+                // it on `repaired`. Keep `_repairMode` semantics intact while preventing
+                // future peers from receiving redundant automatic repair probes.
+                self.family.auto_repair_probes.store(false, Ordering::Release);
                 self.family.broadcast_all(HypercoreEvent::Repaired { proof });
             } else {
                 self.family.broadcast_all(HypercoreEvent::RepairFailed);
@@ -6446,6 +6459,7 @@ mod tests {
             assert!(!root.storage.transaction_active());
             assert!(root.repair_mode());
         }
+        assert!(receiver.family.auto_repair_probes.load(Ordering::Acquire));
 
         receiver
             .replication_message(peer, WireMessage::Data(repair_data))
@@ -6462,6 +6476,32 @@ mod tests {
         assert!(Arc::ptr_eq(&repairing, &repaired));
         assert_eq!(repairing.as_ref(), &proof);
         assert!(receiver.family.root.lock().await.repair_mode());
+        assert!(!receiver.family.auto_repair_probes.load(Ordering::Acquire));
+
+        // The successful `repaired` event removes JS's automatic peer-add recovery
+        // listener. Repair mode itself stays set, so this specifically catches the
+        // subtle distinction between the safety guard and future auto-probing.
+        receiver.replication_outgoing();
+        let (later_peer, _) = receiver
+            .add_replication_peer(true, [0x52; 64])
+            .await
+            .unwrap();
+        let later_handshake = {
+            let mut remote = Replicator::new();
+            let (_, handshake, _) = remote.add_peer(&writer, false, [0x52; 64]);
+            handshake
+        };
+        receiver
+            .accept_replication_handshake(later_peer, &later_handshake)
+            .await
+            .unwrap();
+        let later_outgoing = receiver.replication_outgoing_for(later_peer);
+        assert!(!later_outgoing.iter().any(|message| {
+            matches!(
+                message,
+                WireMessage::Request(request) if request.id == 0 && request.upgrade.is_some()
+            )
+        }));
     }
 
     #[async_std::test]

@@ -31,6 +31,9 @@ pub struct Tree {
     pub(crate) write_lock: Arc<Mutex<()>>,
     #[builder(default)]
     pub(crate) checkout: Option<u64>,
+    /// Whether this tree owns the Hypercore session stored in `blocks` and should close it.
+    #[builder(default = "true")]
+    pub(crate) owns_core_session: bool,
 }
 
 impl Tree {
@@ -205,6 +208,7 @@ impl Clone for Tree {
             blocks: self.blocks.clone(),
             write_lock: self.write_lock.clone(),
             checkout: self.checkout,
+            owns_core_session: self.owns_core_session,
         }
     }
 }

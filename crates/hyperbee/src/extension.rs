@@ -81,6 +81,7 @@ impl Hyperbee {
                         blocks,
                         write_lock,
                         checkout: None,
+                        owns_core_session: false,
                     }));
                     handle_message(tree, outgoing, peer, message).await;
                 });

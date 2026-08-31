@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use async_stream::try_stream;
 use futures::{Stream, StreamExt};
-use hypercore::replication::{ReadOptions, SessionOptions, SharedCore, UpdateOptions};
+use hypercore::replication::{
+    Event as CoreEvent, EventReceiver, ReadOptions, ReplicationMethods, SessionOptions, SharedCore,
+    UpdateOptions,
+};
 use peeroxide::SwarmConnection;
 use prost::Message;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -240,12 +243,14 @@ impl Batch {
     }
 }
 
-/// Polling key watcher with the same sequence-based change semantics as JS Hyperbee.
+/// Event-driven key watcher with the same sequence/fork change semantics as JS Hyperbee.
 #[derive(Debug)]
 pub struct EntryWatcher {
     bee: Hyperbee,
     key: Vec<u8>,
     version: u64,
+    fork: u64,
+    events: EventReceiver,
     pub node: Option<KeyValueData>,
     closed: bool,
 }
@@ -253,28 +258,44 @@ pub struct EntryWatcher {
 impl EntryWatcher {
     pub async fn next(&mut self) -> Result<Option<KeyValueData>, HyperbeeError> {
         loop {
-            if self.closed {
+            if self.closed || !self.bee.readable().await {
                 return Ok(None);
             }
-            if !self.bee.readable().await {
+            if !wait_for_core_change(&mut self.events).await {
                 return Ok(None);
             }
+            let core = self.bee.core().await;
             let version = self.bee.version().await?;
-            if version != self.version {
-                self.version = version;
-                let next = self.bee.get_entry(&self.key).await?;
-                if next.as_ref().map(|entry| entry.seq) != self.node.as_ref().map(|entry| entry.seq)
-                {
-                    self.node = next.clone();
-                    return Ok(next);
-                }
+            let fork = core.fork().await?;
+            if version == self.version && fork == self.fork {
+                continue;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let force = fork != self.fork;
+            self.version = version;
+            self.fork = fork;
+            let next = self.bee.get_entry(&self.key).await?;
+            if force || next.as_ref().map(|entry| entry.seq) != self.node.as_ref().map(|entry| entry.seq)
+            {
+                self.node = next.clone();
+                return Ok(next);
+            }
         }
     }
 
     pub fn close(&mut self) {
         self.closed = true;
+    }
+}
+
+async fn wait_for_core_change(events: &mut EventReceiver) -> bool {
+    loop {
+        match events.recv().await {
+            Ok(CoreEvent::DataUpgrade(_) | CoreEvent::Have(_) | CoreEvent::GroupUpdate(_)) => {
+                return true;
+            }
+            Ok(_) => continue,
+            Err(_) => return false,
+        }
     }
 }
 
@@ -326,18 +347,37 @@ impl Hyperbee {
 
     /// Return and decode block zero.
     pub async fn get_header(&self) -> Result<Option<HyperbeeHeader>, HyperbeeError> {
-        let Some(raw) = self.core().await.get(0).await? else {
+        self.get_header_with_options(ReadOptions::default()).await
+    }
+
+    /// Return and decode block zero with Hypercore wait/timeout controls.
+    pub async fn get_header_with_options(
+        &self,
+        options: ReadOptions,
+    ) -> Result<Option<HyperbeeHeader>, HyperbeeError> {
+        let Some(raw) = self.core().await.get_with_options(0, options).await? else {
             return Ok(None);
         };
         Ok(Some(Header::decode(raw.as_slice())?))
     }
 
     /// Test whether a Hypercore's first block is a Hyperbee header.
+    ///
+    /// Like Hyperbee JS, an unavailable block zero is an error rather than a negative result.
     pub async fn is_hyperbee<T: Into<SharedCore>>(core: T) -> Result<bool, HyperbeeError> {
+        Self::is_hyperbee_with_options(core, ReadOptions::default()).await
+    }
+
+    /// Test a Hypercore header with Hypercore-compatible wait/timeout controls.
+    pub async fn is_hyperbee_with_options<T: Into<SharedCore>>(
+        core: T,
+        options: ReadOptions,
+    ) -> Result<bool, HyperbeeError> {
         let core = core.into();
-        let Some(raw) = core.get(0).await? else {
-            return Ok(false);
-        };
+        let raw = core
+            .get_with_options(0, options)
+            .await?
+            .ok_or(HyperbeeError::NoBlockAtSeqError(0))?;
         Ok(Header::decode(raw.as_slice()).is_ok_and(|header| header.protocol == "hyperbee"))
     }
 
@@ -380,35 +420,45 @@ impl Hyperbee {
             blocks: Arc::new(tokio::sync::RwLock::new(blocks)),
             write_lock: tree.write_lock.clone(),
             checkout: tree.checkout,
+            owns_core_session: false,
         })
     }
     pub async fn close(&self) -> Result<(), HyperbeeError> {
-        let (checkout, blocks) = {
+        let (owns_core_session, blocks) = {
             let tree = self.tree.read().await;
-            (tree.checkout.is_some(), tree.blocks.clone())
+            (tree.owns_core_session, tree.blocks.clone())
         };
         blocks.read().await.clear_cache().await;
-        if checkout {
-            // Checkouts share the parent's Blocks/core and own no Hypercore
-            // session. Closing one must not tear down the live parent bee.
+        if !owns_core_session {
             return Ok(());
         }
         let core = blocks.read().await.core();
         Ok(core.close().await?)
     }
 
-    /// Create a read-only view at a prior Hyperbee version.
+    /// Create a read-only view at a Hyperbee version.
+    ///
+    /// Versions beyond the current head are valid, matching Hyperbee JS: reads on the view
+    /// wait for the requested authenticated head according to the underlying Hypercore policy.
     pub async fn checkout(&self, version: u64) -> Result<Self, HyperbeeError> {
-        let tree = self.tree.read().await;
         let version = version.max(1);
-        if version > tree.blocks.read().await.info().await?.length.max(1) {
-            return Err(HyperbeeError::NoBlockAtSeqError(version - 1));
-        }
-        Self::from_tree(Tree {
-            blocks: tree.blocks.clone(),
-            write_lock: tree.write_lock.clone(),
-            checkout: Some(version),
-        })
+        let (core, write_lock) = {
+            let tree = self.tree.read().await;
+            (tree.blocks.read().await.core(), tree.write_lock.clone())
+        };
+        let current_length = core.info().await?.length;
+        let session = core
+            .session(SessionOptions {
+                writable: Some(false),
+                snapshot: version <= current_length || version <= 1,
+                ..SessionOptions::default()
+            })
+            .await?;
+        let mut tree = Tree::from_hypercore(session)?;
+        tree.write_lock = write_lock;
+        tree.checkout = Some(version);
+        tree.owns_core_session = true;
+        Self::from_tree(tree)
     }
 
     pub async fn snapshot(&self) -> Result<Self, HyperbeeError> {
@@ -570,6 +620,16 @@ impl Hyperbee {
     pub async fn create_diff_stream(
         &self,
         other_version: u64,
+        config: TraverseConfig,
+    ) -> Result<impl Stream<Item = Result<DiffEntry, HyperbeeError>> + use<>, HyperbeeError> {
+        let other = self.checkout(other_version).await?;
+        self.create_diff_stream_with(&other, config).await
+    }
+
+    /// Compute sorted shallow changes against another Hyperbee view.
+    pub async fn create_diff_stream_with(
+        &self,
+        other: &Hyperbee,
         mut config: TraverseConfig,
     ) -> Result<impl Stream<Item = Result<DiffEntry, HyperbeeError>> + use<>, HyperbeeError> {
         let limit = config.limit.take().unwrap_or(usize::MAX);
@@ -577,7 +637,7 @@ impl Hyperbee {
         // caller requests a reverse traversal. Normalize both inputs to that
         // canonical order so they can be merged without materializing either tree.
         config.reversed = false;
-        let other = self.checkout(other_version).await?;
+        let other = other.clone();
         let mut left = self.traverse(config.clone()).await?;
         let mut right = other.traverse(config).await?;
         let stream = try_stream! {
@@ -614,69 +674,104 @@ impl Hyperbee {
                             }
                         }
                     }
-                    (true, false) => {
+                    (Some(_), None) => {
                         let current = left_entry.take();
                         left_entry = left.next().await.transpose()?;
                         emitted += 1;
                         yield DiffEntry { left: current, right: None };
                     }
-                    (false, true) => {
+                    (None, Some(_)) => {
                         let previous = right_entry.take();
                         right_entry = right.next().await.transpose()?;
                         emitted += 1;
                         yield DiffEntry { left: None, right: previous };
                     }
-                    (false, false) => break,
+                    (None, None) => break,
                 }
             }
         };
         Ok(stream)
     }
 
-    /// Watch version transitions on the main bee.
+    /// Watch version/fork transitions on the main bee using Hypercore events.
     pub fn watch(&self) -> impl Stream<Item = Result<WatchEvent, HyperbeeError>> + use<> {
         let bee = self.clone();
         try_stream! {
+            if bee.tree.read().await.checkout.is_some() {
+                Err(HyperbeeError::InvalidArgument("Can only watch the main bee instance".into()))?;
+            }
+            let core = bee.core().await;
+            let mut events = ReplicationMethods::event_subscribe(&core).await;
             let mut previous_version = bee.version().await?;
+            let mut previous_fork = core.fork().await?;
+            let mut previous = bee.snapshot().await?;
             loop {
-                if !bee.readable().await { break; }
+                if !bee.readable().await || !wait_for_core_change(&mut events).await { break; }
                 let current_version = bee.version().await?;
-                if current_version != previous_version {
-                    yield WatchEvent { current: bee.checkout(current_version).await?, previous: bee.checkout(previous_version).await? };
-                    previous_version = current_version;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                let current_fork = core.fork().await?;
+                if current_version == previous_version && current_fork == previous_fork { continue; }
+                let current = bee.snapshot().await?;
+                let next_previous = current.clone();
+                yield WatchEvent { current, previous };
+                previous = next_previous;
+                previous_version = current_version;
+                previous_fork = current_fork;
             }
         }
     }
 
-    /// Watch only version transitions that change keys inside `range`.
+    /// Watch only version/fork transitions that change keys inside `range`.
     pub fn watch_range(
         &self,
         range: TraverseConfig,
     ) -> impl Stream<Item = Result<WatchEvent, HyperbeeError>> + use<> {
         let bee = self.clone();
         try_stream! {
+            if bee.tree.read().await.checkout.is_some() {
+                Err(HyperbeeError::InvalidArgument("Can only watch the main bee instance".into()))?;
+            }
+            let core = bee.core().await;
+            let mut events = ReplicationMethods::event_subscribe(&core).await;
             let mut previous_version = bee.version().await?;
+            let mut previous_fork = core.fork().await?;
+            let mut previous = bee.snapshot().await?;
             loop {
-                if !bee.readable().await { break; }
+                if !bee.readable().await || !wait_for_core_change(&mut events).await { break; }
                 let current_version = bee.version().await?;
-                if current_version != previous_version {
-                    let diff = bee.create_diff_stream(previous_version, range.clone()).await?;
-                    futures::pin_mut!(diff);
-                    if let Some(change) = diff.next().await { change?; yield WatchEvent { current: bee.checkout(current_version).await?, previous: bee.checkout(previous_version).await? }; }
-                    previous_version = current_version;
+                let current_fork = core.fork().await?;
+                if current_version == previous_version && current_fork == previous_fork { continue; }
+                let current = bee.snapshot().await?;
+                let diff = current.create_diff_stream_with(&previous, range.clone()).await?;
+                futures::pin_mut!(diff);
+                let changed = match diff.next().await {
+                    Some(change) => { change?; true }
+                    None => false,
+                };
+                let next_previous = current.clone();
+                if changed || current_fork != previous_fork {
+                    yield WatchEvent { current, previous };
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                previous = next_previous;
+                previous_version = current_version;
+                previous_fork = current_fork;
             }
         }
     }
 
     pub async fn get_and_watch(&self, key: &[u8]) -> Result<EntryWatcher, HyperbeeError> {
+        if self.tree.read().await.checkout.is_some() {
+            return Err(HyperbeeError::InvalidArgument(
+                "Can only watch the main bee instance".into(),
+            ));
+        }
+        let core = self.core().await;
+        let events = ReplicationMethods::event_subscribe(&core).await;
         Ok(EntryWatcher {
             bee: self.clone(),
             key: key.to_vec(),
             version: self.version().await?,
+            fork: core.fork().await?,
+            events,
             node: self.get_entry(key).await?,
             closed: false,
         })
@@ -1025,6 +1120,109 @@ mod tests {
         let changes = diff.collect::<Vec<_>>().await;
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].as_ref().unwrap().left, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn future_checkout_waits_for_requested_version() -> Result<(), HyperbeeError> {
+        let bee = Hyperbee::from_ram().await?;
+        let future = bee.checkout(2).await?;
+
+        let read = tokio::spawn(async move { future.get_entry(b"later").await });
+        tokio::task::yield_now().await;
+        bee.put(b"later", Some(b"value")).await?;
+
+        let entry = tokio::time::timeout(Duration::from_secs(2), read)
+            .await
+            .expect("future checkout should unblock")
+            .expect("future checkout task should not panic")?
+            .expect("future checkout should see requested version");
+        assert_eq!(entry.value, Some(b"value".to_vec()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn is_hyperbee_reports_unavailable_header() -> Result<(), HyperbeeError> {
+        let bee = Hyperbee::from_ram().await?;
+        let core = bee.core().await;
+        let result = Hyperbee::is_hyperbee_with_options(
+            core,
+            ReadOptions {
+                wait: Some(false),
+                ..ReadOptions::default()
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(HyperbeeError::NoBlockAtSeqError(0))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checkout_watchers_are_rejected() -> Result<(), HyperbeeError> {
+        let bee = Hyperbee::from_ram().await?;
+        bee.put(b"key", Some(b"value")).await?;
+        let checkout = bee.snapshot().await?;
+
+        let watch = checkout.watch();
+        futures::pin_mut!(watch);
+        assert!(matches!(
+            watch.next().await,
+            Some(Err(HyperbeeError::InvalidArgument(_)))
+        ));
+        assert!(matches!(
+            checkout.get_and_watch(b"key").await,
+            Err(HyperbeeError::InvalidArgument(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snapshot_keeps_old_fork_after_parent_truncates() -> Result<(), HyperbeeError> {
+        let bee = Hyperbee::from_ram().await?;
+        bee.put(b"a", Some(b"one")).await?;
+        bee.put(b"b", Some(b"old-fork")).await?;
+        let snapshot = bee.snapshot().await?;
+
+        bee.core().await.truncate(2, None).await?;
+        bee.clear_read_cache().await;
+        bee.put(b"c", Some(b"new-fork")).await?;
+
+        assert_eq!(
+            snapshot.get_entry(b"b").await?.unwrap().value,
+            Some(b"old-fork".to_vec())
+        );
+        assert!(snapshot.get_entry(b"c").await?.is_none());
+        assert!(bee.get_entry(b"b").await?.is_none());
+        assert_eq!(
+            bee.get_entry(b"c").await?.unwrap().value,
+            Some(b"new-fork".to_vec())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn watchers_follow_hypercore_events() -> Result<(), HyperbeeError> {
+        let bee = Hyperbee::from_ram().await?;
+        let watch = bee.watch();
+        futures::pin_mut!(watch);
+        let mut entry = bee.get_and_watch(b"key").await?;
+
+        let (watch_event, entry_event, put) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), watch.next()),
+            tokio::time::timeout(Duration::from_secs(2), entry.next()),
+            async {
+                tokio::task::yield_now().await;
+                bee.put(b"key", Some(b"value")).await
+            }
+        );
+        put?;
+        let watch_event = watch_event.expect("watch should receive append event").unwrap()?;
+        assert_eq!(watch_event.current.get_entry(b"key").await?.unwrap().value, Some(b"value".to_vec()));
+        assert!(watch_event.previous.get_entry(b"key").await?.is_none());
+        assert_eq!(
+            entry_event.expect("entry watcher should receive append event")?.unwrap().value,
+            Some(b"value".to_vec())
+        );
         Ok(())
     }
 

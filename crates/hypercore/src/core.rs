@@ -116,6 +116,8 @@ pub(crate) struct HypercoreOptions {
     pub(crate) encryption_key: Option<[u8; 32]>,
     pub(crate) encryption_is_block_key: bool,
     pub(crate) open: bool,
+    pub(crate) overwrite: bool,
+    pub(crate) force: bool,
     pub(crate) wait: bool,
     pub(crate) timeout_ms: u64,
     pub(crate) active: bool,
@@ -147,6 +149,8 @@ impl HypercoreOptions {
             encryption_key: None,
             encryption_is_block_key: false,
             open: false,
+            overwrite: false,
+            force: false,
             wait: true,
             timeout_ms: 0,
             active: true,
@@ -224,6 +228,9 @@ pub(crate) enum ConflictCheck {
     Invalid,
     /// The authenticated histories do not conflict at the requested prefix.
     NoConflict,
+    /// The remote proof is authentic and the local prefix is missing Merkle nodes.
+    /// The caller must publish `repairing` before invoking the repair write path.
+    RepairNeeded,
     /// Both histories authenticate but have different Merkle roots.
     Conflict,
 }
@@ -275,6 +282,24 @@ pub struct Info {
     pub storage: Option<StorageUsage>,
 }
 
+async fn existing_storage_key(storage: &mut Storage) -> Result<Option<[u8; 32]>, HypercoreError> {
+    let instructions = match Oplog::open(&None, &None, &None, false, false, true, None) {
+        Ok(Either::Left(instructions)) => instructions,
+        Ok(Either::Right(outcome)) => return Ok(Some(outcome.header.key)),
+        Err(HypercoreError::EmptyStorage { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let infos = storage.read_infos(&instructions).await?;
+    match Oplog::open(&None, &None, &None, false, false, true, Some(&infos)) {
+        Ok(Either::Right(outcome)) => Ok(Some(outcome.header.key)),
+        Ok(Either::Left(_)) => Err(HypercoreError::InvalidOperation {
+            context: "Could not inspect existing oplog".into(),
+        }),
+        Err(HypercoreError::EmptyStorage { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 impl Hypercore {
     /// Creates/opens new hypercore using given storage and options
     pub(crate) async fn new(
@@ -302,6 +327,35 @@ impl Hypercore {
                 secret: Some(signing_key),
             })
         };
+
+        // Hypercore JS treats overwrite as creation, not as an alternate way to open an
+        // existing core. `createIfMissing: false` therefore rejects overwrite even when
+        // storage currently contains a valid core.
+        if options.overwrite && options.open {
+            return Err(HypercoreError::EmptyStorage {
+                store: crate::Store::Oplog,
+            });
+        }
+
+        let force_overwrite = if options.force {
+            if let Some(expected_key) = options.key {
+                existing_storage_key(&mut storage)
+                    .await?
+                    .is_some_and(|stored_key| stored_key != expected_key)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if force_overwrite && options.open {
+            return Err(HypercoreError::EmptyStorage {
+                store: crate::Store::Oplog,
+            });
+        }
+        if options.overwrite || force_overwrite {
+            storage.reset_for_overwrite().await?;
+        }
 
         // Public Hypercore defaults to manifest-keyed identity. The JS wrapper passes
         // `compat: opts.compat === true` into Core, so legacy signer-key identity is opt-in.
@@ -2762,6 +2816,16 @@ impl Hypercore {
         }
     }
 
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn finish_recovery(&mut self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        if self.header.hints.recovering == 0 {
+            return Ok(());
+        }
+        self.header.hints.recovering = 0;
+        self.flush_bitfield_and_tree_and_oplog(false).await
+    }
+
     /// Whether the core opened with an incomplete Merkle root set and is restricted to repair operations.
     pub const fn repair_mode(&self) -> bool {
         self.repair_mode
@@ -2820,6 +2884,11 @@ impl Hypercore {
     /// Whether this core uses legacy public-key identity semantics.
     pub const fn compat(&self) -> bool {
         self.compat
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) const fn compatibility_profile(&self) -> CompatibilityProfile {
+        self.compatibility_profile
     }
 
     /// Current fork.
@@ -3874,15 +3943,24 @@ impl Hypercore {
         }
 
         // The reconstructed batch has now been authenticated by the core verifier.
-        // JS persists the upgrade nodes supplied by the proof, not every derived
-        // parent in the verification batch.
-        let tree_checkpoint = self.tree.clone();
-        for node in &upgrade.nodes {
-            self.tree.add_node(node.clone());
-        }
-        let infos = self.tree.flush()?;
+        // JS writes exactly `p.proof.upgrade.nodes` through one storage write batch.
+        // Do not route this through the ordinary Merkle flush: that would consume
+        // unrelated pending nodes and mutate in-memory tree state that JS leaves alone.
+        let infos = MerkleTree::repair_node_infos(&upgrade.nodes)?;
+        #[cfg(feature = "shared-core")]
+        self.storage.begin_transaction()?;
         if let Err(error) = self.storage.flush_infos(&infos).await {
-            self.tree = tree_checkpoint;
+            #[cfg(feature = "shared-core")]
+            if let Err(rollback_error) = self.storage.rollback_transaction().await {
+                return Err(rollback_error);
+            }
+            return Err(error);
+        }
+        #[cfg(feature = "shared-core")]
+        if let Err(error) = self.storage.commit_transaction() {
+            if let Err(rollback_error) = self.storage.rollback_transaction().await {
+                return Err(rollback_error);
+            }
             return Err(error);
         }
         drop(verified);
@@ -3910,7 +3988,7 @@ impl Hypercore {
     }
 
     #[cfg(feature = "replication")]
-    async fn repair_local_conflict_prefix(
+    pub(crate) async fn repair_local_conflict_prefix(
         &mut self,
         proof: &Proof,
     ) -> Result<bool, HypercoreError> {
@@ -3929,19 +4007,43 @@ impl Hypercore {
         // actual fork must never overwrite local Merkle history while merely
         // checking for a conflict.
         let tree_checkpoint = self.tree.clone();
-        let staged = self.tree.stage_repair_nodes(&upgrade.nodes);
+        self.tree.stage_repair_nodes(&upgrade.nodes);
         if self
             .authenticate_local_conflict_prefix(upgrade.length)
             .await
             .is_err()
         {
-            self.tree.rollback_repair_nodes(staged);
+            self.tree = tree_checkpoint;
             return Ok(false);
         }
 
-        let infos = self.tree.flush_nodes()?;
+        let infos = match MerkleTree::repair_node_infos(&upgrade.nodes) {
+            Ok(infos) => infos,
+            Err(error) => {
+                self.tree = tree_checkpoint;
+                return Err(error);
+            }
+        };
+        // The repair proof changes durable tree records only. Restore every
+        // pre-existing in-memory pending node before touching storage so a
+        // successful repair cannot accidentally consume an unrelated flush.
+        self.tree = tree_checkpoint.clone();
+        #[cfg(feature = "shared-core")]
+        if let Err(error) = self.storage.begin_transaction() {
+            return Err(error);
+        }
         if let Err(error) = self.storage.flush_infos(&infos).await {
-            self.tree = tree_checkpoint;
+            #[cfg(feature = "shared-core")]
+            if let Err(rollback_error) = self.storage.rollback_transaction().await {
+                return Err(rollback_error);
+            }
+            return Err(error);
+        }
+        #[cfg(feature = "shared-core")]
+        if let Err(error) = self.storage.commit_transaction() {
+            if let Err(rollback_error) = self.storage.rollback_transaction().await {
+                return Err(rollback_error);
+            }
             return Err(error);
         }
         Ok(true)
@@ -3979,11 +4081,7 @@ impl Hypercore {
         {
             Ok(()) => {}
             Err(HypercoreError::InvalidOperation { .. }) if self.repair_mode => {
-                return if self.repair_local_conflict_prefix(proof).await? {
-                    Ok(ConflictCheck::NoConflict)
-                } else {
-                    Ok(ConflictCheck::Invalid)
-                };
+                return Ok(ConflictCheck::RepairNeeded);
             }
             Err(_) => return Ok(ConflictCheck::Invalid),
         }
@@ -4664,6 +4762,162 @@ fn repair_contiguous_length(
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn empty_storage_uses_js_storage_empty_code() {
+        assert_eq!(
+            HypercoreError::EmptyStorage {
+                store: crate::Store::Oplog,
+            }
+            .code(),
+            "STORAGE_EMPTY"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_std::test]
+    async fn overwrite_replaces_existing_disk_core() -> Result<(), HypercoreError> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("overwrite-core");
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut original = crate::HypercoreBuilder::new(storage).build().await?;
+        original.append(b"old").await?;
+        let old_key = *original.key();
+        original.close().await?;
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut replacement = crate::HypercoreBuilder::new(storage)
+            .overwrite(true)
+            .build()
+            .await?;
+        assert_ne!(*replacement.key(), old_key);
+        assert_eq!(replacement.length(), 0);
+        assert_eq!(replacement.get(0).await?, None);
+        let replacement_key = *replacement.key();
+        replacement.close().await?;
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut reopened = crate::HypercoreBuilder::new(storage)
+            .key(replacement_key)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened.length(), 0);
+        assert_eq!(*reopened.key(), replacement_key);
+        reopened.close().await?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    #[async_std::test]
+    async fn overwrite_rebinds_corestore_to_replacement_discovery_key()
+    -> Result<(), HypercoreError> {
+        let temp = tempfile::tempdir()?;
+        let handle = crate::CorestoreHandle::open(temp.path())?;
+
+        let storage = Storage::new_corestore(&handle, None).await?;
+        let mut original = crate::HypercoreBuilder::new(storage).build().await?;
+        original.append(b"old-corestore").await?;
+        let old_discovery_key = original.discovery_key();
+        original.close().await?;
+
+        let storage = Storage::new_corestore(&handle, Some(old_discovery_key)).await?;
+        let mut replacement = crate::HypercoreBuilder::new(storage)
+            .overwrite(true)
+            .build()
+            .await?;
+        let replacement_key = *replacement.key();
+        let replacement_discovery_key = replacement.discovery_key();
+        assert_ne!(replacement_discovery_key, old_discovery_key);
+        assert_eq!(replacement.length(), 0);
+        replacement.close().await?;
+
+        assert!(!handle.has_core(old_discovery_key, false)?);
+        assert!(handle.has_core(replacement_discovery_key, false)?);
+        let storage = Storage::new_corestore(&handle, Some(replacement_discovery_key)).await?;
+        let mut reopened = crate::HypercoreBuilder::new(storage)
+            .key(replacement_key)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened.length(), 0);
+        reopened.close().await?;
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_std::test]
+    async fn force_only_overwrites_on_explicit_key_mismatch() -> Result<(), HypercoreError> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("force-core");
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut original = crate::HypercoreBuilder::new(storage).build().await?;
+        original.append(b"kept").await?;
+        let old_key = *original.key();
+        original.close().await?;
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut matching = crate::HypercoreBuilder::new(storage)
+            .key(old_key)
+            .force(true)
+            .build()
+            .await?;
+        assert_eq!(matching.length(), 1);
+        assert_eq!(matching.get(0).await?.as_deref(), Some(b"kept".as_slice()));
+        matching.close().await?;
+
+        let replacement_key = [0x5a; 32];
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut replacement = crate::HypercoreBuilder::new(storage)
+            .key(replacement_key)
+            .force(true)
+            .build()
+            .await?;
+        assert_eq!(*replacement.key(), replacement_key);
+        assert_eq!(replacement.length(), 0);
+        assert_eq!(replacement.get(0).await?, None);
+        replacement.close().await?;
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_std::test]
+    async fn overwrite_with_open_existing_is_non_destructive_storage_empty()
+    -> Result<(), HypercoreError> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("open-overwrite-core");
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut original = crate::HypercoreBuilder::new(storage).build().await?;
+        original.append(b"survives").await?;
+        let old_key = *original.key();
+        original.close().await?;
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let error = crate::HypercoreBuilder::new(storage)
+            .open(true)
+            .overwrite(true)
+            .build()
+            .await
+            .expect_err("createIfMissing=false plus overwrite must reject");
+        assert_eq!(error.code(), "STORAGE_EMPTY");
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut reopened = crate::HypercoreBuilder::new(storage)
+            .key(old_key)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened.length(), 1);
+        assert_eq!(
+            reopened.get(0).await?.as_deref(),
+            Some(b"survives".as_slice())
+        );
+        reopened.close().await?;
+        Ok(())
+    }
+
     #[async_std::test]
     async fn failed_oplog_append_write_restores_entry_offset_for_retry()
     -> Result<(), HypercoreError> {
@@ -5181,6 +5435,34 @@ pub(crate) mod tests {
             .build()
             .await?;
         assert_eq!(reopened_again.contiguous_length(), 3);
+        Ok(())
+    }
+
+    #[cfg(feature = "shared-core")]
+    #[async_std::test]
+    async fn finishing_recovery_clears_and_persists_the_recovery_hint()
+    -> Result<(), HypercoreError> {
+        let mut core = create_hypercore_with_data(2).await?;
+        core.header.hints.recovering = 1;
+        core.flush().await?;
+
+        let storage = std::mem::replace(&mut core.storage, Storage::new_memory().await?);
+        drop(core);
+        let mut reopened = crate::HypercoreBuilder::new(storage)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened.recovering(), 1);
+        reopened.finish_recovery().await?;
+        assert_eq!(reopened.recovering(), 0);
+
+        let storage = std::mem::replace(&mut reopened.storage, Storage::new_memory().await?);
+        drop(reopened);
+        let reopened_again = crate::HypercoreBuilder::new(storage)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened_again.recovering(), 0);
         Ok(())
     }
 
@@ -6135,7 +6417,25 @@ pub(crate) mod tests {
             },
         )
         .await?;
+
+        // JS writes only the proof's upgrade nodes through its recovery storage
+        // batch. An unrelated pending Merkle node must survive both a failed
+        // repair write and the successful retry.
+        const UNRELATED_INDEX: u64 = 10_000;
+        repair.tree.add_node(hypercore_schema::Node::new(
+            UNRELATED_INDEX,
+            vec![0xabu8; 32],
+            1,
+        ));
+        repair.storage.fail_flush_after_for_test(0);
+        assert!(repair.recover_from_remote_proof(&remote).await.is_err());
+        #[cfg(feature = "shared-core")]
+        assert!(!repair.storage.transaction_active());
+
         assert!(repair.recover_from_remote_proof(&remote).await?);
+        let pending = repair.tree.flush_nodes()?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].index, UNRELATED_INDEX * 40);
         Ok(())
     }
 
@@ -6163,6 +6463,81 @@ pub(crate) mod tests {
         .await?;
 
         assert!(repair.recover_from_remote_proof(&remote).await?);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "replication", feature = "shared-core"))]
+    #[async_std::test]
+    async fn conflict_repair_is_two_phase_atomic_and_retriable_after_storage_failure()
+    -> Result<(), HypercoreError> {
+        let signing_key = generate_signing_key();
+        let key_pair = PartialKeypair {
+            public: signing_key.verifying_key(),
+            secret: Some(signing_key),
+        };
+        let mut remote = create_hypercore_with_data_and_key_pair(30, key_pair.clone()).await?;
+        let mut local = create_hypercore_with_data_and_key_pair(30, key_pair).await?;
+
+        let proof = remote
+            .create_proof_with_manifest(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: remote.length(),
+                }),
+                true,
+            )
+            .await?
+            .expect("full-tree repair proof");
+
+        // Model the repair-mode open state: the authenticated head is retained,
+        // while the persisted roots needed to reproduce that head are absent.
+        let roots = local.tree.roots.clone();
+        let deletes = roots
+            .iter()
+            .map(|node| local.tree.clear_node(node.index, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        local.storage.flush_infos(&deletes).await?;
+        local.tree.roots.clear();
+        local.repair_mode = true;
+
+        // Conflict authentication must stop before mutation so the SharedCore
+        // facade can publish `repairing` at the same point as JS.
+        assert_eq!(
+            local.check_conflict(&proof).await?,
+            ConflictCheck::RepairNeeded
+        );
+
+        // Repair persistence must not consume unrelated pending Merkle writes.
+        const UNRELATED_INDEX: u64 = 10_000;
+        local.tree.add_node(hypercore_schema::Node::new(
+            UNRELATED_INDEX,
+            vec![0xabu8; 32],
+            1,
+        ));
+
+        local.storage.fail_flush_after_for_test(0);
+        assert!(local.repair_local_conflict_prefix(&proof).await.is_err());
+        assert!(!local.storage.transaction_active());
+
+        // A failed persistence attempt must restore the complete in-memory
+        // Merkle overlay; otherwise this would authenticate as already repaired.
+        assert_eq!(
+            local.check_conflict(&proof).await?,
+            ConflictCheck::RepairNeeded
+        );
+
+        assert!(local.repair_local_conflict_prefix(&proof).await?);
+        assert_eq!(
+            local.check_conflict(&proof).await?,
+            ConflictCheck::NoConflict
+        );
+        assert!(local.repair_mode());
+        let pending = local.tree.flush_nodes()?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].index, UNRELATED_INDEX * 40);
         Ok(())
     }
 

@@ -3,17 +3,19 @@
 use crate::messages::{Proof, RequestBlock, RequestSeek, RequestUpgrade, WireHandshake};
 use crate::{
     AppendOptions, AppendOutcome, Hypercore, HypercoreError, Info, PartialKeypair, TruncateOptions,
+    VerifiedTree,
 };
 use async_broadcast::{InactiveReceiver, Receiver, Sender, broadcast};
 use async_lock::{Mutex, MutexGuardArc};
 use async_trait::async_trait;
 use compact_encoding::CompactEncoding;
 use futures::{
-    FutureExt,
+    FutureExt, StreamExt,
+    channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
     future::{Either, select},
 };
 use futures_timer::Delay;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, Mutex as StdMutex, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -39,6 +41,19 @@ fn read_session_u64_metadata(path: &std::path::Path) -> Option<u64> {
     file.read_exact(&mut bytes).ok()?;
     Some(u64::from_le_bytes(bytes))
 }
+
+#[cfg(not(test))]
+const RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const RECOVERY_RETRY_DELAY: Duration = Duration::from_millis(1);
+#[cfg(not(test))]
+const RECOVERY_STABILITY_DELAY: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const RECOVERY_STABILITY_DELAY: Duration = Duration::from_millis(1);
+#[cfg(not(test))]
+const RECOVERY_STABILITY_CHECKS: usize = 32;
+#[cfg(test)]
+const RECOVERY_STABILITY_CHECKS: usize = 2;
 
 #[cfg(all(test, feature = "corestore", not(target_arch = "wasm32")))]
 static CORESTORE_ATOM_TEST_PAUSE: AtomicBool = AtomicBool::new(false);
@@ -254,6 +269,7 @@ pub trait EncryptionProvider: std::fmt::Debug + Send + Sync + 'static {
 enum SessionEncryption {
     Inherit,
     Disabled,
+    Builtin(Arc<StdMutex<crate::crypto::DefaultEncryption>>),
     Custom(Arc<dyn EncryptionProvider>),
 }
 
@@ -262,6 +278,7 @@ impl std::fmt::Debug for SessionEncryption {
         match self {
             Self::Inherit => f.write_str("SessionEncryption::Inherit"),
             Self::Disabled => f.write_str("SessionEncryption::Disabled"),
+            Self::Builtin(_) => f.write_str("SessionEncryption::Builtin(..)"),
             Self::Custom(_) => f.write_str("SessionEncryption::Custom(..)"),
         }
     }
@@ -317,6 +334,13 @@ enum SessionKind {
     Snapshot,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingAtomicTreeEvent {
+    truncated: bool,
+    start: u64,
+    appends: u64,
+}
+
 #[derive(Debug)]
 struct BranchState {
     core: Arc<Mutex<Hypercore>>,
@@ -331,6 +355,7 @@ struct BranchState {
     parent_generation: AtomicU64,
     dependency_parent: Option<Weak<Mutex<Hypercore>>>,
     pending_user_data: StdMutex<HashSet<String>>,
+    pending_tree_event: StdMutex<Option<PendingAtomicTreeEvent>>,
     cleared_ranges: StdMutex<Vec<(u64, u64)>>,
     #[cfg(not(target_arch = "wasm32"))]
     metadata_path: Option<std::path::PathBuf>,
@@ -477,6 +502,88 @@ impl BranchState {
             .clone()
     }
 
+    fn record_atomic_append(&self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let appends = end - start;
+        let mut pending = self
+            .pending_tree_event
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match pending.as_mut() {
+            None => {
+                *pending = Some(PendingAtomicTreeEvent {
+                    truncated: false,
+                    start,
+                    appends,
+                });
+            }
+            Some(event) if start == event.start.saturating_add(event.appends) => {
+                event.appends = event.appends.saturating_add(appends);
+            }
+            Some(event) => {
+                tracing::warn!(
+                    pending_start = event.start,
+                    pending_appends = event.appends,
+                    append_start = start,
+                    append_end = end,
+                    "Atomic session event journal became non-contiguous"
+                );
+                let merged_start = event.start.min(start);
+                event.truncated = true;
+                event.start = merged_start;
+                event.appends = end.saturating_sub(merged_start);
+            }
+        }
+    }
+
+    fn record_atomic_truncate(&self, start: u64, previous_end: u64) {
+        let mut pending = self
+            .pending_tree_event
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(event) = pending.as_ref() {
+            let expected_end = event.start.saturating_add(event.appends);
+            if previous_end != expected_end {
+                tracing::warn!(
+                    pending_start = event.start,
+                    pending_appends = event.appends,
+                    previous_end,
+                    truncate_start = start,
+                    "Atomic session truncate did not match pending event tail"
+                );
+            }
+        }
+
+        match pending.as_mut() {
+            None => {
+                *pending = Some(PendingAtomicTreeEvent {
+                    truncated: true,
+                    start,
+                    appends: 0,
+                });
+            }
+            Some(event) if start < event.start => {
+                *event = PendingAtomicTreeEvent {
+                    truncated: true,
+                    start,
+                    appends: 0,
+                };
+            }
+            Some(event) => {
+                event.appends = start.saturating_sub(event.start);
+                if event.appends == 0 && !event.truncated {
+                    *pending = None;
+                }
+            }
+        }
+    }
+
+    fn pending_atomic_tree_event(&self) -> Option<PendingAtomicTreeEvent> {
+        *self
+            .pending_tree_event
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     async fn finish_atomic_epoch(&self, length: u64, fork: u64, parent_generation: u64) {
         self.record_committed_head(length, fork);
         self.parent_generation
@@ -484,6 +591,9 @@ impl BranchState {
         self.pending_user_data
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        *self
+            .pending_tree_event
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.cleared_ranges
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
@@ -622,6 +732,8 @@ struct SessionLocal {
     active_requests: RequestContext,
     close_signal: Sender<()>,
     _close_guard: InactiveReceiver<()>,
+    event_state: Weak<Mutex<Hypercore>>,
+    event_subscribers: StdMutex<Vec<UnboundedSender<HypercoreEvent>>>,
     atom_registry: StdMutex<Option<Weak<StdMutex<Vec<AtomEntry>>>>>,
     onseq: Option<SessionHook>,
     onwait: Option<SessionHook>,
@@ -631,6 +743,16 @@ struct SessionLocal {
     extensions: StdMutex<HashMap<String, SessionExtensionState>>,
     next_extension_id: AtomicU64,
     exclusive_guard: StdMutex<Option<MutexGuardArc<()>>>,
+}
+
+impl SessionLocal {
+    fn close_event_streams(&self) {
+        let mut subscribers = self
+            .event_subscribers
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        subscribers.retain(|sender| sender.unbounded_send(HypercoreEvent::Close).is_ok());
+        subscribers.clear();
+    }
 }
 
 /// Raw Hypercore extension message callback.
@@ -792,7 +914,88 @@ struct SessionFamily {
     strong_sessions: AtomicUsize,
     active_sessions: AtomicUsize,
     finding_peers: AtomicUsize,
+    recovery_peers: StdMutex<Option<BTreeSet<PeerId>>>,
     exclusive_sessions: Arc<Mutex<()>>,
+}
+
+/// JS-visible Hypercore session/core event.
+///
+/// Append/truncate events are scoped to sessions sharing the changed SessionState, while
+/// peer and transfer events are emitted to every live session backed by the same core.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HypercoreEvent {
+    /// The session state gained a newer authenticated head.
+    Append,
+    /// The session state changed fork through a truncation/reorg.
+    Truncate {
+        /// Common-ancestor / new logical truncation point.
+        ancestors: u64,
+        /// New fork identifier.
+        fork: u64,
+    },
+    /// A replication peer completed the Hypercore channel handshake.
+    PeerAdd {
+        /// Stable attached-peer identifier.
+        peer: PeerId,
+    },
+    /// An opened replication peer detached.
+    PeerRemove {
+        /// Stable attached-peer identifier.
+        peer: PeerId,
+    },
+    /// One block payload was handed to the transport for this peer.
+    Upload {
+        /// Block index.
+        index: u64,
+        /// Encoded block byte length.
+        byte_length: u64,
+        /// Destination peer.
+        peer: PeerId,
+    },
+    /// One authenticated block payload was accepted from this peer.
+    Download {
+        /// Block index.
+        index: u64,
+        /// Encoded block byte length.
+        byte_length: u64,
+        /// Source peer.
+        peer: PeerId,
+    },
+    /// Maximum contiguous length advertised by a same-fork remote increased.
+    RemoteContiguousLength {
+        /// New maximum contiguous remote length.
+        length: u64,
+    },
+    /// The core learned its authentication manifest.
+    Manifest,
+    /// A remotely authenticated proof is being used to reconstruct missing local Merkle nodes.
+    Repairing {
+        /// The same proof object is retained for the matching `Repaired` event.
+        proof: Arc<Proof>,
+    },
+    /// Missing local Merkle nodes were reconstructed and durably committed.
+    Repaired {
+        /// The proof that reconstructed the missing nodes.
+        proof: Arc<Proof>,
+    },
+    /// An authenticated repair proof could not reconstruct a valid local tree.
+    RepairFailed,
+    /// This session handle closed.
+    Close,
+}
+
+/// Receiver for JS-visible [`HypercoreEvent`] notifications.
+#[derive(Debug)]
+pub struct HypercoreEventReceiver {
+    live: UnboundedReceiver<HypercoreEvent>,
+}
+
+impl HypercoreEventReceiver {
+    /// Receive the next event, or `None` after the session closes and its final
+    /// [`HypercoreEvent::Close`] event has been drained.
+    pub async fn recv(&mut self) -> Option<HypercoreEvent> {
+        self.live.next().await
+    }
 }
 
 /// Monotonic payload transfer counters for one shared Hypercore family.
@@ -834,6 +1037,75 @@ impl ReplicationTransferMonitor {
 }
 
 impl SessionFamily {
+    fn broadcast_all(&self, event: HypercoreEvent) {
+        let mut handles = self
+            .handles
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        handles.retain(|weak| {
+            let Some(local) = weak.upgrade() else {
+                return false;
+            };
+            if local.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            let mut subscribers = local
+                .event_subscribers
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            subscribers.retain(|sender| sender.unbounded_send(event.clone()).is_ok());
+            true
+        });
+    }
+
+    fn broadcast_state(&self, state: &Arc<Mutex<Hypercore>>, event: HypercoreEvent) {
+        let state = Arc::downgrade(state);
+        let mut handles = self
+            .handles
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        handles.retain(|weak| {
+            let Some(local) = weak.upgrade() else {
+                return false;
+            };
+            if local.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            if Weak::ptr_eq(&local.event_state, &state) {
+                let mut subscribers = local
+                    .event_subscribers
+                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                subscribers.retain(|sender| sender.unbounded_send(event.clone()).is_ok());
+            }
+            true
+        });
+    }
+
+    fn broadcast_atomic_publication(
+        &self,
+        state: &Arc<Mutex<Hypercore>>,
+        pending: Option<PendingAtomicTreeEvent>,
+        previous_length: u64,
+        fork: u64,
+    ) {
+        if let Some(event) = pending {
+            if event.truncated && event.start < previous_length {
+                self.broadcast_state(
+                    state,
+                    HypercoreEvent::Truncate {
+                        ancestors: event.start,
+                        fork,
+                    },
+                );
+                if event.appends == 0 {
+                    return;
+                }
+            }
+        }
+        // Hypercore's SessionState._oncommit emits append after every successful
+        // atomic publication unless a pure truncation returned above. The append
+        // notification is therefore meaningful even when the resulting length did
+        // not grow (for example, an atom overwriting a concurrently appended tail).
+        self.broadcast_state(state, HypercoreEvent::Append);
+    }
+
     fn record_transfer(&self, uploaded: bool, index: u64, bytes: u64) {
         let (blocks, total_bytes) = if uploaded {
             (&self.transfer_uploaded_blocks, &self.transfer_uploaded_bytes)
@@ -949,6 +1221,7 @@ struct AtomEntry {
     target: Arc<Mutex<Hypercore>>,
     branch: Arc<BranchState>,
     local: Weak<SessionLocal>,
+    family: Weak<SessionFamily>,
 }
 
 /// A reusable Hypercore-style storage atom.
@@ -1097,6 +1370,11 @@ impl SharedAtom {
             for target in &root_targets {
                 roots.push(target.clone().lock_arc().await);
             }
+            let previous_lengths = root_targets
+                .iter()
+                .zip(roots.iter())
+                .map(|(target, root)| (Arc::as_ptr(target) as usize, root.length()))
+                .collect::<HashMap<_, _>>();
 
             // The atomized Corestore Storage already has a transaction open.
             // Flushing it only seals native logical record operations into the
@@ -1111,6 +1389,8 @@ impl SharedAtom {
                     core,
                     entry.branch.clone(),
                     entry.target.clone(),
+                    entry.family.clone(),
+                    entry.branch.pending_atomic_tree_event(),
                     published_length,
                     published_fork,
                 ));
@@ -1126,14 +1406,14 @@ impl SharedAtom {
 
             if branches
                 .iter()
-                .any(|(core, _, _, _, _)| !core.storage.has_prepared_corestore_transaction())
+                .any(|(core, _, _, _, _, _, _)| !core.storage.has_prepared_corestore_transaction())
             {
                 return Err(HypercoreError::InvalidOperation {
                     context: "Corestore atom participant has no staged transaction".into(),
                 });
             }
             let mut prepared = Vec::with_capacity(branches.len());
-            for (core, _, _, _, _) in &branches {
+            for (core, _, _, _, _, _, _) in &branches {
                 let transaction = core
                     .storage
                     .prepared_corestore_transaction()
@@ -1143,7 +1423,7 @@ impl SharedAtom {
                 prepared.push(transaction);
             }
             if let Err(error) = crate::storage::commit_prepared_corestore(&prepared) {
-                for (core, _, _, _, _) in &mut branches {
+                for (core, _, _, _, _, _, _) in &mut branches {
                     if core.storage.transaction_active() {
                         let _ = core.storage.rollback_transaction().await;
                         let _ = core.storage.begin_transaction();
@@ -1156,11 +1436,27 @@ impl SharedAtom {
             // state and immediately open a fresh private transaction so the
             // same atomized session can continue to accumulate another epoch.
             let mut published = Vec::with_capacity(branches.len());
-            for (mut core, branch, target, published_length, published_fork) in branches {
+            for (
+                mut core,
+                branch,
+                target,
+                family,
+                pending,
+                published_length,
+                published_fork,
+            ) in branches
+            {
                 core.storage
                     .finalize_corestore_transaction_after_external_commit()?;
                 core.storage.begin_transaction()?;
-                published.push((branch, target, published_length, published_fork));
+                published.push((
+                    branch,
+                    target,
+                    family,
+                    pending,
+                    published_length,
+                    published_fork,
+                ));
             }
 
             // Root Hypercore objects are ordinary live readers of the same DB.
@@ -1173,17 +1469,44 @@ impl SharedAtom {
             }
             drop(roots);
 
-            for (branch, target, published_length, published_fork) in published {
+            let mut publications = Vec::with_capacity(published.len());
+            for (
+                branch,
+                target,
+                family,
+                pending,
+                published_length,
+                published_fork,
+            ) in published
+            {
+                let target_id = Arc::as_ptr(&target) as usize;
                 let parent_generation = parent_generations
-                    .get(&(Arc::as_ptr(&target) as usize))
+                    .get(&target_id)
                     .copied()
                     .ok_or_else(|| HypercoreError::InvalidOperation {
                         context: "Missing parent generation after Corestore atom publication"
                             .into(),
                     })?;
+                let previous_length = previous_lengths
+                    .get(&target_id)
+                    .copied()
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "Missing parent length after Corestore atom publication".into(),
+                    })?;
                 branch
                     .finish_atomic_epoch(published_length, published_fork, parent_generation)
                     .await;
+                publications.push((family, target, pending, previous_length, published_fork));
+            }
+            for (family, target, pending, previous_length, published_fork) in publications {
+                if let Some(family) = family.upgrade() {
+                    family.broadcast_atomic_publication(
+                        &target,
+                        pending,
+                        previous_length,
+                        published_fork,
+                    );
+                }
             }
             return Ok(());
         }
@@ -1191,15 +1514,30 @@ impl SharedAtom {
         // Keep every undo log until all participating cores have published. If a
         // later core fails, restore earlier cores in reverse order so `flush()`
         // has true all-or-nothing semantics across the shared atom.
-        let mut applied: Vec<(Arc<Mutex<Hypercore>>, Arc<BranchState>, AppliedAtomicState)> =
-            Vec::with_capacity(live.len());
+        let mut applied: Vec<(
+            Arc<Mutex<Hypercore>>,
+            Arc<BranchState>,
+            AppliedAtomicState,
+            Weak<SessionFamily>,
+            Option<PendingAtomicTreeEvent>,
+            u64,
+        )> = Vec::with_capacity(live.len());
         for (entry, key_pair) in live {
+            let previous_length = entry.target.lock().await.length();
+            let pending = entry.branch.pending_atomic_tree_event();
             match apply_atomic_storage_state(&entry.target, &entry.branch, key_pair.as_ref()).await
             {
-                Ok(state) => applied.push((entry.target.clone(), entry.branch.clone(), state)),
+                Ok(state) => applied.push((
+                    entry.target.clone(),
+                    entry.branch.clone(),
+                    state,
+                    entry.family.clone(),
+                    pending,
+                    previous_length,
+                )),
                 Err(error) => {
                     let mut rollback_error = None;
-                    for (target, branch, state) in applied.drain(..).rev() {
+                    for (target, branch, state, _, _, _) in applied.drain(..).rev() {
                         if let Err(err) = rollback_atomic_storage_state(&target, &branch, state).await
                             && rollback_error.is_none()
                         {
@@ -1217,14 +1555,27 @@ impl SharedAtom {
                 }
             }
         }
-        for (_, branch, state) in applied {
+        let mut publications = Vec::with_capacity(applied.len());
+        for (target, branch, state, family, pending, previous_length) in applied {
+            let published_fork = state.published_fork;
             branch
                 .finish_atomic_epoch(
                     state.published_length,
-                    state.published_fork,
+                    published_fork,
                     state.parent_generation,
                 )
                 .await;
+            publications.push((family, target, pending, previous_length, published_fork));
+        }
+        for (family, target, pending, previous_length, published_fork) in publications {
+            if let Some(family) = family.upgrade() {
+                family.broadcast_atomic_publication(
+                    &target,
+                    pending,
+                    previous_length,
+                    published_fork,
+                );
+            }
         }
         Ok(())
     }
@@ -1390,6 +1741,8 @@ impl From<Hypercore> for SharedCore {
             active_requests: RequestContext::new(),
             close_signal,
             _close_guard: close_guard,
+            event_state: Arc::downgrade(&state),
+            event_subscribers: StdMutex::new(Vec::new()),
             atom_registry: StdMutex::new(None),
             onseq: None,
             onwait: None,
@@ -1428,6 +1781,7 @@ impl From<Hypercore> for SharedCore {
             strong_sessions: AtomicUsize::new(1),
             active_sessions: AtomicUsize::new(usize::from(active)),
             finding_peers: AtomicUsize::new(0),
+            recovery_peers: StdMutex::new(None),
             exclusive_sessions: Arc::new(Mutex::new(())),
         });
         Self {
@@ -1799,13 +2153,18 @@ impl SharedCore {
             .extend(messages);
     }
 
-    fn record_outgoing_transfer(&self, message: &WireMessage) {
+    fn record_outgoing_transfer(&self, peer: PeerId, message: &WireMessage) {
         if let WireMessage::Data(data) = message
             && let Some(block) = data.block.as_ref()
             && let Some(value) = block.value.as_ref()
         {
-            self.family
-                .record_transfer(true, block.index, value.len() as u64);
+            let byte_length = value.len() as u64;
+            self.family.record_transfer(true, block.index, byte_length);
+            self.family.broadcast_all(HypercoreEvent::Upload {
+                index: block.index,
+                byte_length,
+                peer,
+            });
         }
     }
 
@@ -1966,16 +2325,29 @@ impl SharedCore {
         handshake: &WireHandshake,
     ) -> Result<(), HypercoreError> {
         self.ensure_open()?;
-        {
+        let (repair_fork, repair_length) = {
+            let state = self.state.lock().await;
+            (state.fork(), state.length())
+        };
+        let (newly_opened, repair_requests) = {
             let root = self.family.root.lock().await;
-            let opened = self
-                .family
-                .replicator
-                .lock()
-                .await
-                .accept_handshake(&root, peer, handshake)?;
+            let mut replicator = self.family.replicator.lock().await;
+            let was_open = replicator.peer_opened(peer);
+            let opened = replicator.accept_handshake(&root, peer, handshake)?;
+            let newly_opened = !was_open && replicator.peer_opened(peer);
+            let repair_requests = if newly_opened && root.repair_mode() {
+                replicator.repair_tree_node_requests(repair_fork, repair_length)
+            } else {
+                Vec::new()
+            };
+            drop(replicator);
             self.enqueue_replication(opened.into_iter().map(|message| (peer, message)));
+            (newly_opened, repair_requests)
+        };
+        if newly_opened {
+            self.family.broadcast_all(HypercoreEvent::PeerAdd { peer });
         }
+        self.enqueue_replication(repair_requests);
         self.schedule_replication().await
     }
 
@@ -2008,9 +2380,30 @@ impl SharedCore {
             _ => None,
         };
         let mut root = self.family.root.lock().await;
+        let before_length = root.length();
+        let before_remote_contiguous = root.remote_contiguous_length();
+        let had_manifest = root.manifest().is_some();
         let mut replicator = self.family.replicator.lock().await;
-        let step = replicator.on_message(&mut root, peer, message).await?;
+        let mut step = replicator.on_message(&mut root, peer, message).await?;
+        let repair_outcome = if let Some(proof) = step.repair.take() {
+            let proof = Arc::new(proof);
+            // Hypercore 11 emits `repairing` from Core._repairTreeNodes before
+            // verification or persistence starts. Keep the same proof allocation for
+            // the matching `repaired` event.
+            self.family.broadcast_all(HypercoreEvent::Repairing {
+                proof: Arc::clone(&proof),
+            });
+            let repaired = root.repair_local_conflict_prefix(&proof).await?;
+            replicator.finish_repair(repaired);
+            Some((proof, repaired))
+        } else {
+            None
+        };
         let scheduled = replicator.schedule(&mut root).await?;
+        let after_length = root.length();
+        let after_fork = root.fork();
+        let after_remote_contiguous = root.remote_contiguous_length();
+        let learned_manifest = !had_manifest && root.manifest().is_some();
         drop(replicator);
         drop(root);
         if let Some((index, bytes)) = received_payload
@@ -2020,6 +2413,38 @@ impl SharedCore {
                 .any(|event| matches!(event, PeerEvent::Data { applied: true, .. }))
         {
             self.family.record_transfer(false, index, bytes);
+            self.family.broadcast_all(HypercoreEvent::Download {
+                index,
+                byte_length: bytes,
+                peer,
+            });
+        }
+        if let Some((ancestors, _)) = step.reorg_truncate {
+            self.family.broadcast_state(
+                &self.family.root,
+                HypercoreEvent::Truncate {
+                    ancestors,
+                    fork: after_fork,
+                },
+            );
+        } else if after_length > before_length {
+            self.family
+                .broadcast_state(&self.family.root, HypercoreEvent::Append);
+        }
+        if after_remote_contiguous != before_remote_contiguous {
+            self.family.broadcast_all(HypercoreEvent::RemoteContiguousLength {
+                length: after_remote_contiguous,
+            });
+        }
+        if learned_manifest {
+            self.family.broadcast_all(HypercoreEvent::Manifest);
+        }
+        if let Some((proof, repaired)) = repair_outcome {
+            if repaired {
+                self.family.broadcast_all(HypercoreEvent::Repaired { proof });
+            } else {
+                self.family.broadcast_all(HypercoreEvent::RepairFailed);
+            }
         }
         self.enqueue_replication(step.outgoing);
         self.enqueue_replication(scheduled);
@@ -2106,8 +2531,15 @@ impl SharedCore {
     /// Remove an attached peer. Any logical request it owned remains pending
     /// and is reassigned to another peer when possible.
     pub async fn remove_replication_peer(&self, peer: PeerId) -> Result<bool, HypercoreError> {
-        let removed = self.family.replicator.lock().await.remove_peer(peer);
+        let (removed, was_open) = {
+            let mut replicator = self.family.replicator.lock().await;
+            let was_open = replicator.peer_opened(peer);
+            (replicator.remove_peer(peer), was_open)
+        };
         if removed {
+            if was_open {
+                self.family.broadcast_all(HypercoreEvent::PeerRemove { peer });
+            }
             self.schedule_replication().await?;
         }
         Ok(removed)
@@ -2184,8 +2616,8 @@ impl SharedCore {
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .drain(..)
             .collect::<Vec<_>>();
-        for (_, message) in &outgoing {
-            self.record_outgoing_transfer(message);
+        for (peer, message) in &outgoing {
+            self.record_outgoing_transfer(*peer, message);
         }
         outgoing
     }
@@ -2209,7 +2641,7 @@ impl SharedCore {
         *queue = keep;
         drop(queue);
         for message in &outgoing {
-            self.record_outgoing_transfer(message);
+            self.record_outgoing_transfer(peer, message);
         }
         outgoing
     }
@@ -2270,31 +2702,29 @@ impl SharedCore {
 
     /// Public Hypercore key.
     pub async fn key(&self) -> Result<[u8; 32], HypercoreError> {
-        self.ensure_open()?;
         Ok(*self.state.lock().await.key())
     }
 
     /// Discovery key used by replication discovery.
     pub async fn discovery_key(&self) -> Result<[u8; 32], HypercoreError> {
-        self.ensure_open()?;
         Ok(self.state.lock().await.discovery_key())
     }
 
     /// Current authentication manifest.
     pub async fn manifest(&self) -> Result<Option<crate::Manifest>, HypercoreError> {
-        self.ensure_open()?;
         Ok(self.state.lock().await.manifest().cloned())
     }
 
     /// Canonical encoded manifest bytes.
     pub async fn manifest_raw(&self) -> Result<Option<Vec<u8>>, HypercoreError> {
-        self.ensure_open()?;
         self.state.lock().await.manifest_raw()
     }
 
     /// Current authenticated fork.
     pub async fn fork(&self) -> Result<u64, HypercoreError> {
-        self.ensure_open()?;
+        if self.closed() {
+            return Ok(0);
+        }
         Ok(self.state.lock().await.fork())
     }
 
@@ -2314,6 +2744,20 @@ impl SharedCore {
             .clone()
     }
 
+    async fn builtin_encryption_snapshot(
+        &self,
+        encryption: &Arc<StdMutex<crate::crypto::DefaultEncryption>>,
+    ) -> crate::crypto::DefaultEncryption {
+        let (key, compat) = {
+            let core = self.state.lock().await;
+            (*core.key(), core.compat())
+        };
+        let mut encryption = encryption
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        encryption.reload(&key, compat);
+        encryption.clone()
+    }
+
     /// Replace this session's encryption provider. `None` explicitly disables
     /// inherited/default encryption for this session and its future children.
     pub fn set_encryption(
@@ -2328,6 +2772,45 @@ impl SharedCore {
             Some(provider) => SessionEncryption::Custom(provider),
             None => SessionEncryption::Disabled,
         };
+        Ok(())
+    }
+
+    /// Replace this session's encryption with Hypercore's built-in provider,
+    /// deriving the block key from an application encryption key. The provider
+    /// is session-local and inherited by future child sessions, matching
+    /// JavaScript `setEncryptionKey(key)`.
+    pub async fn set_encryption_key(&self, key: [u8; 32]) -> Result<(), HypercoreError> {
+        self.set_builtin_encryption_key(key, false).await
+    }
+
+    /// Replace this session's encryption with Hypercore's built-in provider
+    /// using an already-derived block key, matching
+    /// JavaScript `setEncryptionKey(key, { block: true })`.
+    pub async fn set_block_encryption_key(&self, key: [u8; 32]) -> Result<(), HypercoreError> {
+        self.set_builtin_encryption_key(key, true).await
+    }
+
+    async fn set_builtin_encryption_key(
+        &self,
+        key: [u8; 32],
+        direct_block_key: bool,
+    ) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        let encryption = {
+            let core = self.state.lock().await;
+            crate::crypto::DefaultEncryption::new(
+                key,
+                core.key(),
+                direct_block_key,
+                core.compat(),
+                core.compatibility_profile(),
+            )
+        };
+        *self
+            .local
+            .encryption
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            SessionEncryption::Builtin(Arc::new(StdMutex::new(encryption)));
         Ok(())
     }
 
@@ -2373,6 +2856,13 @@ impl SharedCore {
         match self.encryption_mode() {
             SessionEncryption::Inherit => Ok(self.state.lock().await.padding() as u64),
             SessionEncryption::Disabled => Ok(0),
+            SessionEncryption::Builtin(_) => {
+                if self.state.lock().await.manifest().is_none() {
+                    Ok(0)
+                } else {
+                    Ok(crate::crypto::DefaultEncryption::PADDING as u64)
+                }
+            }
             SessionEncryption::Custom(provider) => {
                 let core = self.state.lock().await;
                 if core.manifest().is_none() {
@@ -2390,7 +2880,9 @@ impl SharedCore {
 
     /// Contiguous local availability prefix.
     pub async fn contiguous_length(&self) -> Result<u64, HypercoreError> {
-        self.ensure_open()?;
+        if self.closed() {
+            return Ok(0);
+        }
         Ok(self.state.lock().await.contiguous_length())
     }
 
@@ -2401,9 +2893,50 @@ impl SharedCore {
         Ok(self.state.lock().await.contiguous_byte_length())
     }
 
+    /// Subscribe to JS-visible session/core events.
+    pub fn subscribe_events(&self) -> HypercoreEventReceiver {
+        let (sender, live) = unbounded();
+        let mut subscribers = self
+            .local
+            .event_subscribers
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.local.closed.load(Ordering::Acquire) {
+            let _ = sender.unbounded_send(HypercoreEvent::Close);
+        } else {
+            subscribers.push(sender);
+        }
+        drop(subscribers);
+        HypercoreEventReceiver { live }
+    }
+
     /// Currently attached replication peers.
     pub async fn peers(&self) -> Vec<PeerId> {
+        if self.closed() {
+            return Vec::new();
+        }
         self.family.replicator.lock().await.peer_ids()
+    }
+
+    /// Restrict HypercoreStorage recovery validation to the selected attached peers.
+    ///
+    /// This is the scoped Rust equivalent of `Hypercore.setRecoveryPeers()`. JS stores
+    /// transport public keys in process-global state; Rust uses this core's stable `PeerId`s
+    /// so unrelated Hypercores cannot accidentally change one another's recovery policy.
+    pub fn set_recovery_peers(&self, peers: impl IntoIterator<Item = PeerId>) {
+        *self
+            .family
+            .recovery_peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(peers.into_iter().collect());
+    }
+
+    /// Restore the default recovery policy where every attached peer participates.
+    pub fn clear_recovery_peers(&self) {
+        *self
+            .family
+            .recovery_peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     /// Return whether this session is weak and therefore does not keep the core alive.
@@ -2502,11 +3035,20 @@ impl SharedCore {
             && self.local.writable.load(Ordering::Acquire)
     }
 
+    /// Return this session's current signing key pair. New sessions first use
+    /// the core header key pair and only fall back to the parent's current
+    /// session-local key pair when the core has none, matching Hypercore JS.
+    pub fn key_pair(&self) -> Option<PartialKeypair> {
+        self.local
+            .key_pair
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Replace this session's signing key pair without changing the shared core identity.
     /// A matching key pair can promote a manifestless compat core on its next append,
     /// matching Hypercore JS `setKeyPair()`.
     pub fn set_key_pair(&self, key_pair: Option<PartialKeypair>) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
         *self
             .local
             .key_pair
@@ -2797,7 +3339,8 @@ impl SharedCore {
         let wait = self.wait && options.wait != Some(false);
         let timeout_ms = options.timeout_ms.unwrap_or(self.timeout_ms);
         let active = options.active.unwrap_or(!weak);
-        let key_pair = options.key_pair.or_else(|| {
+        let core_key_pair = self.family.root.lock().await.key_pair().cloned();
+        let key_pair = options.key_pair.or(core_key_pair).or_else(|| {
             self.local
                 .key_pair
                 .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2878,6 +3421,7 @@ impl SharedCore {
                     parent_generation: AtomicU64::new(parent.storage.generation()),
                     dependency_parent: Some(Arc::downgrade(&self.state)),
                     pending_user_data: StdMutex::new(HashSet::new()),
+                    pending_tree_event: StdMutex::new(None),
                     cleared_ranges: StdMutex::new(Vec::new()),
                     #[cfg(not(target_arch = "wasm32"))]
                     metadata_path: None,
@@ -3043,6 +3587,8 @@ impl SharedCore {
             active_requests: RequestContext::new(),
             close_signal,
             _close_guard: close_guard,
+            event_state: Arc::downgrade(&state),
+            event_subscribers: StdMutex::new(Vec::new()),
             atom_registry: StdMutex::new(inherited_atom_registry),
             onseq,
             onwait,
@@ -3143,6 +3689,7 @@ impl SharedCore {
                 target: self.state.clone(),
                 branch,
                 local: Arc::downgrade(&session.local),
+                family: Arc::downgrade(&self.family),
             });
         }
         Ok(session)
@@ -3222,6 +3769,13 @@ impl SharedCore {
         match encryption {
             SessionEncryption::Inherit => moved.inherit_encryption()?,
             SessionEncryption::Disabled => moved.set_encryption(None)?,
+            SessionEncryption::Builtin(provider) => {
+                *moved
+                    .local
+                    .encryption
+                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    SessionEncryption::Builtin(provider);
+            }
             SessionEncryption::Custom(provider) => moved.set_encryption(Some(provider))?,
         }
         // JS clears the old core's activeRequests only once the session has
@@ -3423,6 +3977,7 @@ impl SharedCore {
             parent_generation: AtomicU64::new(parent_generation),
             dependency_parent: Some(Arc::downgrade(&self.state)),
             pending_user_data: StdMutex::new(HashSet::new()),
+            pending_tree_event: StdMutex::new(None),
             // Hypercore JS keeps dependency clears in the live SessionState,
             // but they are not part of the persisted named-session dependency.
             // Reopening resolves those dependency blocks from the parent again.
@@ -3579,6 +4134,7 @@ impl SharedCore {
             parent_generation: AtomicU64::new(parent_generation),
             dependency_parent: Some(Arc::downgrade(&self.state)),
             pending_user_data: StdMutex::new(HashSet::new()),
+            pending_tree_event: StdMutex::new(None),
             cleared_ranges: StdMutex::new(Vec::new()),
             metadata_path: None,
             fork_metadata_path: None,
@@ -3600,7 +4156,22 @@ impl SharedCore {
 
     /// Return the current session info.
     pub async fn info(&self) -> Result<Info, HypercoreError> {
-        let mut info = self.state.lock().await.info();
+        self.info_inner(false).await
+    }
+
+    /// Return session info including physical storage estimates when the backend supports them.
+    ///
+    /// This is the Rust equivalent of Hypercore JS `core.info({ storage: true })`.
+    pub async fn info_with_storage(&self) -> Result<Info, HypercoreError> {
+        self.info_inner(true).await
+    }
+
+    async fn info_inner(&self, include_storage: bool) -> Result<Info, HypercoreError> {
+        let mut info = if include_storage {
+            self.state.lock().await.info_with_storage().await
+        } else {
+            self.state.lock().await.info()
+        };
         if self.snapshotted() {
             info.length = self.snapshot_compat_length().unwrap_or(info.length).min(
                 self.snapshot_reorg_limit
@@ -3689,6 +4260,18 @@ impl SharedCore {
             return Ok(0);
         }
         Ok(self.family.root.lock().await.recovering())
+    }
+
+    /// Wait until the configured recovery peers remain compatible with this
+    /// session's current length for Hypercore JS's recovery stability window.
+    ///
+    /// The public JS `recover()` calls `SessionState.waitForRecovery()` even
+    /// when the persisted `recovering` hint is already zero, so this remains a
+    /// manual peer-stability barrier rather than an "if recovering" helper.
+    pub async fn recover(&self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        let original_length = self.state.lock().await.length();
+        self.wait_for_recovery_length(original_length).await
     }
 
     /// Return the current logical byte length.
@@ -3807,7 +4390,10 @@ impl SharedCore {
         context.destroy();
     }
 
-    /// Build one Hypercore wire proof from the default replicated state.
+    /// Build one Hypercore wire proof from this session's authenticated state.
+    ///
+    /// Hypercore JS `proof()` reads `this.state.storage`; unlike `missingNodes()`,
+    /// named, atomic, and snapshot sessions therefore prove their own view.
     pub async fn create_proof(
         &self,
         block: Option<RequestBlock>,
@@ -3816,12 +4402,54 @@ impl SharedCore {
         upgrade: Option<RequestUpgrade>,
     ) -> Result<Option<Proof>, HypercoreError> {
         self.ensure_open()?;
-        self.family
-            .root
+        if let Some(mut effective) = self.effective_branch_state().await? {
+            return effective.create_proof(block, hash, seek, upgrade).await;
+        }
+        self.state
             .lock()
             .await
             .create_proof(block, hash, seek, upgrade)
             .await
+    }
+
+    /// Verify a proof without trusting local Merkle nodes, against this session view.
+    ///
+    /// This is the Rust facade for Hypercore JS `verifyFullyRemote(proof)`.
+    pub async fn verify_fully_remote(&self, proof: &Proof) -> Result<VerifiedTree, HypercoreError> {
+        self.ensure_open()?;
+        if let Some(effective) = self.effective_branch_state().await? {
+            return effective.verify_fully_remote(proof);
+        }
+        self.state.lock().await.verify_fully_remote(proof)
+    }
+
+    /// Generate Hypercore JS's serialized full-tree recovery proof for a tree node.
+    ///
+    /// Like JS `generateRemoteProofForTreeNode()`, this uses the calling session's
+    /// state rather than silently switching to the default shared state.
+    pub async fn generate_remote_proof_for_tree_node(
+        &self,
+        tree_node_index: u64,
+    ) -> Result<Vec<u8>, HypercoreError> {
+        self.ensure_open()?;
+        if let Some(mut effective) = self.effective_branch_state().await? {
+            return effective
+                .generate_remote_proof_for_tree_node(tree_node_index)
+                .await;
+        }
+        self.state
+            .lock()
+            .await
+            .generate_remote_proof_for_tree_node(tree_node_index)
+            .await
+    }
+
+    /// Return the number of Merkle nodes missing for a block proof at `index`.
+    /// Hypercore JS exposes this as `missingNodes(index)` and computes it
+    /// against the default authenticated state.
+    pub async fn missing_nodes(&self, index: u64) -> Result<u64, HypercoreError> {
+        self.ensure_open()?;
+        self.family.root.lock().await.missing_nodes(index).await
     }
 
     /// Authenticate and apply one incoming proof to the default replicated state.
@@ -3852,6 +4480,25 @@ impl SharedCore {
             self.family.replicator.lock().await.set_push_only(false);
         }
         Ok(recovered)
+    }
+
+    /// Ask every opened replication peer for a full-tree request-0 proof, matching
+    /// Hypercore JS `recoverTreeNodeFromPeers()`. The request is intentionally
+    /// untracked and may be called manually even outside automatic repair mode.
+    pub async fn recover_tree_node_from_peers(&self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        let (fork, length) = {
+            let state = self.state.lock().await;
+            (state.fork(), state.length())
+        };
+        let requests = self
+            .family
+            .replicator
+            .lock()
+            .await
+            .repair_tree_node_requests(fork, length);
+        self.enqueue_replication(requests);
+        Ok(())
     }
 
     /// Read a block using this session's default wait and timeout policy.
@@ -3895,6 +4542,32 @@ impl SharedCore {
                     )?)),
                     None => Ok(None),
                 };
+            }
+            SessionEncryption::Builtin(provider) => {
+                let mut block = match self
+                    .get_raw_with_options_inner(index, options.clone())
+                    .await?
+                {
+                    Some(block) => block,
+                    None => return Ok(None),
+                };
+                if block.len() < crate::crypto::DefaultEncryption::PADDING {
+                    block.clear();
+                    return Ok(Some(Self::decode_owned_value(
+                        value_encoding.as_ref(),
+                        block,
+                    )?));
+                }
+                if options.decrypt != Some(false) {
+                    let encryption = self.builtin_encryption_snapshot(&provider).await;
+                    encryption.decrypt(index, &mut block)?;
+                }
+                let padding = crate::crypto::DefaultEncryption::PADDING.min(block.len());
+                block.drain(..padding);
+                return Ok(Some(Self::decode_owned_value(
+                    value_encoding.as_ref(),
+                    block,
+                )?));
             }
             SessionEncryption::Custom(provider) => {
                 let mut block = match self
@@ -4550,6 +5223,78 @@ impl SharedCore {
         Ok(crate::ClearOutcome { blocks: 0 })
     }
 
+    async fn wait_for_recovery_if_needed(&self) -> Result<(), HypercoreError> {
+        if self.kind != SessionKind::Default {
+            return Ok(());
+        }
+        let original_length = {
+            let root = self.family.root.lock().await;
+            if root.recovering() == 0 {
+                return Ok(());
+            }
+            root.length()
+        };
+
+        self.wait_for_recovery_length(original_length).await
+    }
+
+    async fn wait_for_recovery_length(&self, original_length: u64) -> Result<(), HypercoreError> {
+
+        loop {
+            self.ensure_open()?;
+            let selected = self
+                .family
+                .recovery_peers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let ready = self
+                .family
+                .replicator
+                .lock()
+                .await
+                .recovery_peers_ready(original_length, selected.as_ref());
+            if !ready {
+                Delay::new(RECOVERY_RETRY_DELAY).await;
+                continue;
+            }
+
+            let mut stable = true;
+            for _ in 0..RECOVERY_STABILITY_CHECKS {
+                Delay::new(RECOVERY_STABILITY_DELAY).await;
+                self.ensure_open()?;
+                if self.state.lock().await.length() != original_length {
+                    return Err(HypercoreError::NotWritable);
+                }
+                let selected = self
+                    .family
+                    .recovery_peers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                if !self
+                    .family
+                    .replicator
+                    .lock()
+                    .await
+                    .recovery_peers_ready(original_length, selected.as_ref())
+                {
+                    stable = false;
+                    break;
+                }
+            }
+            if !stable {
+                continue;
+            }
+
+            if self.state.lock().await.length() != original_length {
+                return Err(HypercoreError::NotWritable);
+            }
+            let mut root = self.family.root.lock().await;
+            return root.finish_recovery().await;
+        }
+    }
+
     /// Append one block using this session's signing policy.
     pub async fn append(&self, data: &[u8]) -> Result<AppendOutcome, HypercoreError> {
         Box::pin(self.append_with_options(data, AppendOptions::default())).await
@@ -4591,6 +5336,7 @@ impl SharedCore {
         if self.readonly {
             return Err(HypercoreError::NotWritable);
         }
+        self.wait_for_recovery_if_needed().await?;
         self.rebase_branch_if_parent_changed().await?;
         let session_key_pair = self
             .local
@@ -4683,6 +5429,13 @@ impl SharedCore {
         };
         if let Some(branch) = self.branch.as_ref() {
             branch.record_available(append_start, outcome.length);
+            if self.kind == SessionKind::Atomic {
+                branch.record_atomic_append(append_start, outcome.length);
+            }
+        }
+        if outcome.length > append_start {
+            self.family
+                .broadcast_state(&self.state, HypercoreEvent::Append);
         }
         self.notify_default_append(append_start, outcome.length.saturating_sub(append_start))
             .await;
@@ -4710,6 +5463,28 @@ impl SharedCore {
                     .lock()
                     .await
                     .append_session_encoded(encoded, core_options)
+                    .await
+            }
+            SessionEncryption::Builtin(provider) => {
+                let encryption = self.builtin_encryption_snapshot(&provider).await;
+                let fork = encryption_fork.unwrap_or(self.state.lock().await.fork());
+                let mut encrypted = Vec::with_capacity(encoded.len());
+                for (offset, source) in encoded.iter().enumerate() {
+                    let source = source.as_ref();
+                    let length = crate::crypto::DefaultEncryption::PADDING
+                        .checked_add(source.len())
+                        .ok_or_else(|| HypercoreError::BadArgument {
+                            context: "Encrypted application block length overflow".into(),
+                        })?;
+                    let mut block = vec![0u8; length];
+                    block[crate::crypto::DefaultEncryption::PADDING..].copy_from_slice(source);
+                    encryption.encrypt(append_start + offset as u64, &mut block, fork)?;
+                    encrypted.push(block);
+                }
+                self.state
+                    .lock()
+                    .await
+                    .append_session_encoded(&encrypted, core_options)
                     .await
             }
             SessionEncryption::Custom(provider) => {
@@ -4798,6 +5573,9 @@ impl SharedCore {
         drop(core);
         self.lower_snapshot_compatibility(&self.state, length);
         if let Some(branch) = self.branch.as_ref() {
+            if self.kind == SessionKind::Atomic {
+                branch.record_atomic_truncate(length, old_length);
+            }
             if length < old_length {
                 // A detached SessionState truncation shadows the removed tail;
                 // otherwise atomic reads would incorrectly fall through to the
@@ -4809,6 +5587,13 @@ impl SharedCore {
                 branch.set_base_fork(new_fork)?;
             }
         }
+        self.family.broadcast_state(
+            &self.state,
+            HypercoreEvent::Truncate {
+                ancestors: length,
+                fork: new_fork,
+            },
+        );
         self.notify_default_truncate(length, old_length.saturating_sub(length))
             .await;
         Ok(outcome)
@@ -4923,6 +5708,7 @@ impl SharedCore {
         if self.readonly {
             return Err(HypercoreError::NotWritable);
         }
+        self.wait_for_recovery_if_needed().await?;
 
         let branch_state = branch.branch.as_ref().ok_or_else(|| {
             HypercoreError::InvalidOperation {
@@ -4944,7 +5730,29 @@ impl SharedCore {
                             .into(),
                 });
             }
-            return commit_atomic_state(&self.state, branch_state, key_pair, options.length).await;
+            let previous_length = self.state.lock().await.length();
+            let pending = options
+                .length
+                .is_none()
+                .then(|| branch_state.pending_atomic_tree_event())
+                .flatten();
+            let result =
+                commit_atomic_state(&self.state, branch_state, key_pair, options.length).await?;
+            if result.is_some() {
+                let fork = self.state.lock().await.fork();
+                if options.length.is_none() {
+                    self.family.broadcast_atomic_publication(
+                        &self.state,
+                        pending,
+                        previous_length,
+                        fork,
+                    );
+                } else {
+                    self.family
+                        .broadcast_state(&self.state, HypercoreEvent::Append);
+                }
+            }
+            return Ok(result);
         }
 
         let mut dst = self.state.lock().await;
@@ -4978,11 +5786,17 @@ impl SharedCore {
         }
 
         if dst.length() == target && tree_length >= dst.length() {
-            branch_state.finish_named_commit(target, dst.storage.generation());
-            return Ok(Some(AppendOutcome {
+            let parent_generation = dst.storage.generation();
+            let outcome = AppendOutcome {
                 length: dst.length(),
                 byte_length: dst.encoded_byte_length(),
-            }));
+            };
+            drop(src);
+            drop(dst);
+            branch_state.finish_named_commit(target, parent_generation);
+            self.family
+                .broadcast_state(&self.state, HypercoreEvent::Append);
+            return Ok(Some(outcome));
         }
 
         dst.storage.begin_transaction()?;
@@ -5020,7 +5834,12 @@ impl SharedCore {
                     src.storage
                         .advance_corestore_named_dependency(tree_length, target)?;
                 }
-                branch_state.finish_named_commit(target, dst.storage.generation());
+                let parent_generation = dst.storage.generation();
+                drop(src);
+                drop(dst);
+                branch_state.finish_named_commit(target, parent_generation);
+                self.family
+                    .broadcast_state(&self.state, HypercoreEvent::Append);
                 Ok(Some(outcome))
             }
             Err(error) => Err(rollback_transaction_error(&mut dst, error, "Named commit").await),
@@ -5108,6 +5927,7 @@ impl SharedCore {
                 local.active.store(false, Ordering::Release);
                 local.finding_peers.store(0, Ordering::Release);
                 local.active_requests.clear();
+                local.close_event_streams();
                 let _ = local.close_signal.try_broadcast(());
             }
         }
@@ -5138,6 +5958,7 @@ impl SharedCore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         self.local.active_requests.clear();
+        self.local.close_event_streams();
         let _ = self.local.close_signal.try_broadcast(());
         let (update_root_active, last_strong) = {
             let _lifecycle = self
@@ -5176,6 +5997,7 @@ impl SharedCore {
                         local.active.store(false, Ordering::Release);
                         local.finding_peers.store(0, Ordering::Release);
                         local.active_requests.clear();
+                        local.close_event_streams();
                         let _ = local.close_signal.try_broadcast(());
                     }
                 }
@@ -5316,6 +6138,283 @@ mod tests {
             .unwrap();
         core.append_batch(values).await.unwrap();
         core
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_std::test]
+    async fn shared_info_can_include_storage_estimates() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Storage::new_disk(temp.path(), false).await.unwrap();
+        let mut raw = HypercoreBuilder::new(storage).build().await.unwrap();
+        raw.append(b"storage-info").await.unwrap();
+        let core = SharedCore::from(raw);
+
+        assert!(core.info().await.unwrap().storage.is_none());
+        let storage = core.info_with_storage().await.unwrap().storage.unwrap();
+        assert!(storage.oplog + storage.tree + storage.blocks + storage.bitfield > 0);
+    }
+
+    #[async_std::test]
+    async fn public_events_follow_session_state_scope() {
+        let core = SharedCore::from(core_with(&[b"root"]).await);
+        let sibling = core.session(SessionOptions::default()).await.unwrap();
+        let named = core
+            .session(SessionOptions {
+                name: Some("events-branch".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        let mut root_events = core.subscribe_events();
+        let mut sibling_events = sibling.subscribe_events();
+        let mut named_events = named.subscribe_events();
+
+        core.append(b"default").await.unwrap();
+        assert_eq!(root_events.recv().await.unwrap(), HypercoreEvent::Append);
+        assert_eq!(sibling_events.recv().await.unwrap(), HypercoreEvent::Append);
+        assert!(async_std::future::timeout(std::time::Duration::from_millis(1), named_events.recv()).await.is_err());
+
+        named.append(b"named").await.unwrap();
+        assert_eq!(named_events.recv().await.unwrap(), HypercoreEvent::Append);
+        assert!(async_std::future::timeout(std::time::Duration::from_millis(1), root_events.recv()).await.is_err());
+        assert!(async_std::future::timeout(std::time::Duration::from_millis(1), sibling_events.recv()).await.is_err());
+
+        let fork = named.fork().await.unwrap() + 1;
+        named
+            .truncate_with_options(
+                1,
+                TruncateOptions {
+                    fork: Some(fork),
+                    ..TruncateOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            named_events.recv().await.unwrap(),
+            HypercoreEvent::Truncate { ancestors: 1, fork }
+        );
+        assert!(async_std::future::timeout(std::time::Duration::from_millis(1), root_events.recv()).await.is_err());
+
+        sibling.close().await.unwrap();
+        assert_eq!(sibling_events.recv().await.unwrap(), HypercoreEvent::Close);
+        assert_eq!(sibling_events.recv().await, None);
+        let mut late_events = sibling.subscribe_events();
+        assert_eq!(late_events.recv().await, Some(HypercoreEvent::Close));
+        assert_eq!(late_events.recv().await, None);
+    }
+
+    #[async_std::test]
+    async fn public_events_cover_opened_peer_lifecycle_and_remote_contiguous_length() {
+        let core = SharedCore::from(core_with(&[b"root"]).await);
+        let mut events = core.subscribe_events();
+        let handshake_hash = [0x31; 64];
+        let (peer, _) = core
+            .add_replication_peer(true, handshake_hash)
+            .await
+            .unwrap();
+        assert!(async_std::future::timeout(std::time::Duration::from_millis(1), events.recv()).await.is_err());
+
+        let remote_handshake = {
+            let root = core.family.root.lock().await;
+            let mut remote = Replicator::new();
+            let (_, handshake, _) = remote.add_peer(&root, false, handshake_hash);
+            handshake
+        };
+        core.accept_replication_handshake(peer, &remote_handshake)
+            .await
+            .unwrap();
+        assert_eq!(
+            events.recv().await.unwrap(),
+            HypercoreEvent::PeerAdd { peer }
+        );
+
+        core.replication_message(
+            peer,
+            WireMessage::Range(crate::messages::WireRange {
+                drop: false,
+                start: 0,
+                length: 3,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            events.recv().await.unwrap(),
+            HypercoreEvent::RemoteContiguousLength { length: 3 }
+        );
+
+        assert!(core.remove_replication_peer(peer).await.unwrap());
+        assert_eq!(
+            events.recv().await.unwrap(),
+            HypercoreEvent::PeerRemove { peer }
+        );
+    }
+
+    #[async_std::test]
+    async fn public_recover_is_a_peer_stability_barrier_even_without_recovering_hint() {
+        let core = SharedCore::from(core_with(&[b"root"]).await);
+        assert_eq!(core.recovering().await.unwrap(), 0);
+
+        assert!(
+            async_std::future::timeout(std::time::Duration::from_millis(5), core.recover())
+                .await
+                .is_err(),
+            "JS recover() waits for at least one qualifying recovery peer"
+        );
+
+        let handshake_hash = [0x32; 64];
+        let (peer, _) = core
+            .add_replication_peer(true, handshake_hash)
+            .await
+            .unwrap();
+        let remote_handshake = {
+            let root = core.family.root.lock().await;
+            let mut remote = Replicator::new();
+            let (_, handshake, _) = remote.add_peer(&root, false, handshake_hash);
+            handshake
+        };
+        core.accept_replication_handshake(peer, &remote_handshake)
+            .await
+            .unwrap();
+        let (fork, length) = {
+            let root = core.family.root.lock().await;
+            (root.fork(), root.length())
+        };
+        core.replication_message(
+            peer,
+            WireMessage::Sync(crate::messages::WireSync {
+                fork,
+                length,
+                remote_length: length,
+                can_upgrade: false,
+                uploading: true,
+                downloading: true,
+                has_manifest: true,
+                allow_push: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+        async_std::future::timeout(std::time::Duration::from_millis(50), core.recover())
+            .await
+            .expect("stable peer should satisfy recover barrier")
+            .unwrap();
+        assert_eq!(core.recovering().await.unwrap(), 0);
+    }
+
+    #[async_std::test]
+    async fn repair_events_start_before_persistence_and_reuse_the_same_proof() {
+        let signing_key = generate_signing_key();
+        let key_pair = PartialKeypair {
+            public: signing_key.verifying_key(),
+            secret: Some(signing_key),
+        };
+        let mut writer = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key_pair(key_pair)
+            .build()
+            .await
+            .unwrap();
+        for index in 0..30 {
+            writer.append(format!("i{index}").as_bytes()).await.unwrap();
+        }
+
+        let proof = writer
+            .create_proof_with_manifest(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: writer.length(),
+                }),
+                true,
+            )
+            .await
+            .unwrap()
+            .expect("full-tree repair proof");
+        let receiver_core = writer.branch_copy(None).await.unwrap();
+        let receiver = SharedCore::from(receiver_core);
+
+        // Delete every persisted head root and reopen the in-memory indexes so
+        // this is the same repair-mode shape produced by a damaged JS core.
+        {
+            let mut root = receiver.family.root.lock().await;
+            let roots = root.tree.roots.clone();
+            let deletes = roots
+                .iter()
+                .map(|node| root.tree.clear_node(node.index, None))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            root.storage.flush_infos(&deletes).await.unwrap();
+            root.tree.roots.clear();
+            root.reload_from_storage().await.unwrap();
+            assert!(root.repair_mode());
+        }
+
+        let handshake_hash = [0x41; 64];
+        let (peer, _) = receiver
+            .add_replication_peer(true, handshake_hash)
+            .await
+            .unwrap();
+        let remote_handshake = {
+            let mut remote = Replicator::new();
+            let (_, handshake, _) = remote.add_peer(&writer, false, handshake_hash);
+            handshake
+        };
+        receiver
+            .accept_replication_handshake(peer, &remote_handshake)
+            .await
+            .unwrap();
+
+        let mut events = receiver.subscribe_events();
+        receiver
+            .family
+            .root
+            .lock()
+            .await
+            .storage
+            .fail_flush_after_for_test(0);
+        let repair_data = WireData::from_proof(0, proof.clone());
+        assert!(
+            receiver
+                .replication_message(peer, WireMessage::Data(repair_data.clone()))
+                .await
+                .is_err()
+        );
+        let failed_attempt_proof = match events.recv().await.unwrap() {
+            HypercoreEvent::Repairing { proof } => proof,
+            event => panic!("expected repairing before failed persistence, got {event:?}"),
+        };
+        assert_eq!(failed_attempt_proof.as_ref(), &proof);
+        assert!(
+            async_std::future::timeout(std::time::Duration::from_millis(1), events.recv())
+                .await
+                .is_err()
+        );
+        {
+            let root = receiver.family.root.lock().await;
+            assert!(!root.storage.transaction_active());
+            assert!(root.repair_mode());
+        }
+
+        receiver
+            .replication_message(peer, WireMessage::Data(repair_data))
+            .await
+            .unwrap();
+        let repairing = match events.recv().await.unwrap() {
+            HypercoreEvent::Repairing { proof } => proof,
+            event => panic!("expected repairing, got {event:?}"),
+        };
+        let repaired = match events.recv().await.unwrap() {
+            HypercoreEvent::Repaired { proof } => proof,
+            event => panic!("expected repaired, got {event:?}"),
+        };
+        assert!(Arc::ptr_eq(&repairing, &repaired));
+        assert_eq!(repairing.as_ref(), &proof);
+        assert!(receiver.family.root.lock().await.repair_mode());
     }
 
     #[async_std::test]
@@ -5467,6 +6566,78 @@ mod tests {
     }
 
     #[async_std::test]
+    async fn set_encryption_key_is_session_local_and_inherited_by_children() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let encrypted = core.session(SessionOptions::default()).await.unwrap();
+        let sibling = core.session(SessionOptions::default()).await.unwrap();
+        let key = [61u8; 32];
+
+        encrypted.set_encryption_key(key).await.unwrap();
+        encrypted.append(b"secret").await.unwrap();
+
+        assert_eq!(encrypted.get(0).await.unwrap(), Some(b"secret".to_vec()));
+        let child = encrypted.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(child.get(0).await.unwrap(), Some(b"secret".to_vec()));
+
+        let sibling_value = sibling.get(0).await.unwrap().unwrap();
+        assert_ne!(sibling_value, b"secret".to_vec());
+        assert_eq!(
+            sibling_value.len(),
+            b"secret".len() + crate::crypto::DefaultEncryption::PADDING
+        );
+        assert_eq!(core.get(0).await.unwrap(), Some(sibling_value));
+    }
+
+    #[async_std::test]
+    async fn set_block_encryption_key_uses_direct_block_key() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let encrypted = core.session(SessionOptions::default()).await.unwrap();
+        let block_key = [73u8; 32];
+        encrypted.set_block_encryption_key(block_key).await.unwrap();
+        encrypted.append(b"x").await.unwrap();
+
+        let raw = encrypted
+            .get_raw_with_options(
+                0,
+                ReadOptions {
+                    wait: Some(false),
+                    raw: true,
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let (hypercore_key, fork, compat) = {
+            let state = core.state.lock().await;
+            (*state.key(), state.fork(), state.compat())
+        };
+        let encryption = crate::crypto::DefaultEncryption::new(
+            block_key,
+            &hypercore_key,
+            true,
+            compat,
+            crate::CompatibilityProfile::Js11_35_1Strict,
+        );
+        let mut expected = vec![0u8; crate::crypto::DefaultEncryption::PADDING + 1];
+        expected[crate::crypto::DefaultEncryption::PADDING] = b'x';
+        encryption.encrypt(0, &mut expected, fork).unwrap();
+        assert_eq!(raw, expected);
+        assert_eq!(encrypted.get(0).await.unwrap(), Some(b"x".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn set_encryption_key_after_short_plaintext_matches_js_padding_slice() {
+        let core = SharedCore::from(core_with(&[b"old"]).await);
+        let encrypted = core.session(SessionOptions::default()).await.unwrap();
+        encrypted.set_encryption_key([91u8; 32]).await.unwrap();
+
+        assert_eq!(encrypted.get(0).await.unwrap(), Some(Vec::new()));
+        encrypted.append(b"new").await.unwrap();
+        assert_eq!(encrypted.get(1).await.unwrap(), Some(b"new".to_vec()));
+    }
+
+    #[async_std::test]
     async fn readonly_session_can_write_local_user_data() {
         let core = SharedCore::from(core_with(&[b"a"]).await);
         let readonly = core
@@ -5514,6 +6685,58 @@ mod tests {
     }
 
     #[async_std::test]
+    async fn session_key_pair_getter_uses_header_before_parent_override() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let inherited = core.key_pair().expect("root key pair");
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(
+            child.key_pair().as_ref().map(|pair| pair.public),
+            Some(inherited.public)
+        );
+
+        child.set_key_pair(None).unwrap();
+        assert!(child.key_pair().is_none());
+        assert_eq!(
+            core.key_pair().as_ref().map(|pair| pair.public),
+            Some(inherited.public)
+        );
+
+        let grandchild = child.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(
+            grandchild.key_pair().as_ref().map(|pair| pair.public),
+            Some(inherited.public)
+        );
+    }
+
+    #[async_std::test]
+    async fn session_key_pair_falls_back_to_parent_when_core_header_has_none() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        assert!(state.key_pair().is_none());
+        let core = SharedCore::from(state);
+        core.set_key_pair(Some(PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        }))
+        .unwrap();
+
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(
+            child.key_pair().as_ref().map(|pair| pair.public),
+            Some(public)
+        );
+
+        child.set_key_pair(None).unwrap();
+        let grandchild = child.session(SessionOptions::default()).await.unwrap();
+        assert!(grandchild.key_pair().is_none());
+    }
+
+    #[async_std::test]
     async fn public_only_session_key_pair_stays_non_writable_and_does_not_stage_manifest() {
         let signing_key = generate_signing_key();
         let public = signing_key.verifying_key();
@@ -5551,6 +6774,28 @@ mod tests {
     }
 
     #[async_std::test]
+    async fn closed_session_set_key_pair_still_updates_javascript_property() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        child.close().await.unwrap();
+        child.set_key_pair(None).unwrap();
+        assert!(child.key_pair().is_none());
+
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        child
+            .set_key_pair(Some(PartialKeypair {
+                public,
+                secret: Some(signing_key),
+            }))
+            .unwrap();
+        assert_eq!(
+            child.key_pair().as_ref().map(|pair| pair.public),
+            Some(public)
+        );
+    }
+
+    #[async_std::test]
     async fn closed_encrypted_session_keeps_provider_padding() {
         let mut state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
             .encryption_key([3u8; 32])
@@ -5576,6 +6821,10 @@ mod tests {
     async fn closed_session_keeps_javascript_readonly_query_semantics() {
         let core = SharedCore::from(core_with(&[b"abc", b"de"]).await);
         let child = core.session(SessionOptions::default()).await.unwrap();
+        let expected_key = child.key().await.unwrap();
+        let expected_discovery_key = child.discovery_key().await.unwrap();
+        let expected_manifest = child.manifest().await.unwrap();
+        let expected_key_pair = child.key_pair();
         child.close().await.unwrap();
 
         let info = child.info().await.unwrap();
@@ -5584,6 +6833,18 @@ mod tests {
         assert_eq!(info.contiguous_length, 0);
         assert_eq!(info.fork, 0);
         assert_eq!(info.padding, 0);
+        assert_eq!(child.length().await.unwrap(), 0);
+        assert_eq!(child.signed_length().await.unwrap(), 0);
+        assert_eq!(child.contiguous_length().await.unwrap(), 0);
+        assert_eq!(child.fork().await.unwrap(), 0);
+        assert!(child.peers().await.is_empty());
+        assert_eq!(child.key().await.unwrap(), expected_key);
+        assert_eq!(child.discovery_key().await.unwrap(), expected_discovery_key);
+        assert_eq!(child.manifest().await.unwrap(), expected_manifest);
+        assert_eq!(
+            child.key_pair().as_ref().map(|pair| pair.public),
+            expected_key_pair.as_ref().map(|pair| pair.public)
+        );
         assert!(info.storage.is_none());
         assert_eq!(child.length().await.unwrap(), 0);
         assert_eq!(child.signed_length().await.unwrap(), 0);
@@ -6044,10 +7305,17 @@ mod tests {
             })
             .await
             .unwrap();
+        let mut events = core.subscribe_events();
         branch.append(b"c").await.unwrap();
         assert_eq!(core.length().await.unwrap(), 2);
         assert_eq!(branch.length().await.unwrap(), 3);
+        assert!(
+            async_std::future::timeout(std::time::Duration::from_millis(1), events.recv())
+                .await
+                .is_err()
+        );
         assert!(core.commit(&branch, None).await.unwrap().is_some());
+        assert_eq!(events.recv().await, Some(HypercoreEvent::Append));
         assert_eq!(core.get(2).await.unwrap(), Some(b"c".to_vec()));
     }
 
@@ -6452,6 +7720,63 @@ mod tests {
         atom.flush().await.unwrap();
         assert_eq!(core.length().await.unwrap(), 4);
         assert_eq!(core.get(3).await.unwrap(), Some(b"more".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn shared_atom_flush_replays_truncate_then_append_events_on_default_state() {
+        let core = SharedCore::from(core_with(&[b"hello", b"world"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        let mut events = core.subscribe_events();
+
+        atomic.truncate(1, None).await.unwrap();
+        atomic.append(b"replacement").await.unwrap();
+        assert!(
+            async_std::future::timeout(std::time::Duration::from_millis(1), events.recv())
+                .await
+                .is_err()
+        );
+
+        atom.flush().await.unwrap();
+        let fork = core.fork().await.unwrap();
+        assert_eq!(
+            events.recv().await,
+            Some(HypercoreEvent::Truncate { ancestors: 1, fork })
+        );
+        assert_eq!(events.recv().await, Some(HypercoreEvent::Append));
+    }
+
+    #[async_std::test]
+    async fn atomic_publication_over_concurrent_parent_tail_is_append_only() {
+        let core = SharedCore::from(core_with(&[b"block 1"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        let mut events = core.subscribe_events();
+
+        atomic.append(b"atom block 2").await.unwrap();
+        core.append(b"ordinary block 2").await.unwrap();
+        assert_eq!(events.recv().await, Some(HypercoreEvent::Append));
+
+        atom.flush().await.unwrap();
+        assert_eq!(events.recv().await, Some(HypercoreEvent::Append));
+        assert!(
+            async_std::future::timeout(std::time::Duration::from_millis(1), events.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(core.get(1).await.unwrap().as_deref(), Some(b"atom block 2".as_slice()));
     }
 
     #[async_std::test]
@@ -7777,11 +9102,14 @@ mod tests {
             .await
             .unwrap();
         let branch = weak_named.branch.as_ref().unwrap().clone();
+        let mut weak_events = weak_named.subscribe_events();
         assert!(!weak_named.closed());
         assert!(!branch.core.lock().await.closed());
 
         core.close().await.unwrap();
 
+        assert_eq!(weak_events.recv().await, Some(HypercoreEvent::Close));
+        assert_eq!(weak_events.recv().await, None);
         assert!(weak_named.closed());
         assert!(branch.core.lock().await.closed());
         assert!(matches!(
@@ -7807,6 +9135,7 @@ mod tests {
             parent_generation: AtomicU64::new(0),
             dependency_parent: None,
             pending_user_data: StdMutex::new(HashSet::new()),
+            pending_tree_event: StdMutex::new(None),
             cleared_ranges: StdMutex::new(Vec::new()),
             metadata_path: Some(invalid_target),
             fork_metadata_path: None,

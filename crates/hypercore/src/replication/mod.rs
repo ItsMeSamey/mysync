@@ -13,9 +13,9 @@ pub mod wire;
 #[cfg(feature = "shared-core")]
 pub use shared_core::{
     BatchEncoding, CommitOptions, EncryptionContext, EncryptionProvider, Extension,
-    ExtensionHandler, FindingPeers, ProtocolChannel, ReadOptions, RequestContext, SessionHook,
-    ReplicationTransferMonitor, ReplicationTransferStats, SessionOptions, SharedAtom, SharedCore,
-    SweepOptions, UpdateOptions, ValueEncoding,
+    ExtensionHandler, FindingPeers, HypercoreEvent, HypercoreEventReceiver, ProtocolChannel,
+    ReadOptions, ReplicationTransferMonitor, ReplicationTransferStats, RequestContext, SessionHook,
+    SessionOptions, SharedAtom, SharedCore, SweepOptions, UpdateOptions, ValueEncoding,
 };
 #[cfg(feature = "shared-core")]
 pub use streams::{ByteStreamOptions, Download, DownloadOptions, ReadStreamOptions, WriteStream};

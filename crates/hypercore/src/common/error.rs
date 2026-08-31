@@ -99,9 +99,8 @@ impl HypercoreError {
             Self::NotWritable => "SESSION_NOT_WRITABLE",
             Self::InvalidSignature { .. } => "INVALID_SIGNATURE",
             Self::InvalidChecksum { .. } => "INVALID_CHECKSUM",
-            Self::EmptyStorage { .. } | Self::CorruptStorage { .. } | Self::IO { .. } => {
-                "STORAGE_CONFLICT"
-            }
+            Self::EmptyStorage { .. } => "STORAGE_EMPTY",
+            Self::CorruptStorage { .. } | Self::IO { .. } => "STORAGE_CONFLICT",
             Self::InvalidOperation { .. } => "ASSERTION",
             Self::SessionClosed { .. } => "SESSION_CLOSED",
             Self::SessionMoved => "SESSION_MOVED",

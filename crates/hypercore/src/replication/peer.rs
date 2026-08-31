@@ -14,7 +14,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use crate::core::ConflictCheck;
 use crate::crypto::replicate_capability;
 use crate::messages::{
-    RequestBlock, RequestSeek, RequestUpgrade, WireCancel, WireExtension, WireHandshake,
+    Proof, RequestBlock, RequestSeek, RequestUpgrade, WireCancel, WireExtension, WireHandshake,
     WireNoData, WireRange, WireRequest, WireSync, WireWant,
 };
 use crate::tree::{MAX_TREE_INDEX, ReorgBatch};
@@ -75,6 +75,8 @@ pub struct PeerStep {
     /// A request-0 conflict proof authenticated the current fork without a
     /// conflict. Hypercore JS clears the peer pause in this exact case.
     pub(crate) conflict_cleared: bool,
+    /// Authenticated request-0 proof that needs local Merkle repair.
+    pub(crate) repair: Option<Proof>,
     /// A completed remote reorg truncated this local default tree from the
     /// common ancestor through the previous tree length. Core.ontruncate()
     /// publishes that drop to every attached peer before signalling upgrade.
@@ -1648,7 +1650,8 @@ impl Peer {
                         .as_ref()
                         .is_some_and(|upgrade| upgrade.start == 0)
                 {
-                    match core.check_conflict(&data.clone().into_proof()).await? {
+                    let proof = data.clone().into_proof();
+                    match core.check_conflict(&proof).await? {
                         ConflictCheck::Invalid => return Ok(step),
                         ConflictCheck::Conflict => {
                             let length = data.upgrade.as_ref().map_or(0, |upgrade| upgrade.length);
@@ -1660,6 +1663,10 @@ impl Peer {
                         }
                         ConflictCheck::NoConflict => {
                             step.conflict_cleared = true;
+                        }
+                        ConflictCheck::RepairNeeded => {
+                            step.repair = Some(proof);
+                            return Ok(step);
                         }
                     }
                 }

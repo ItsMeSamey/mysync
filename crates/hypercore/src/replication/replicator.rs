@@ -20,7 +20,7 @@ use super::{
     peer::{INVALID_REQUEST, NOT_AVAILABLE, Peer, PeerEvent},
     wire::WireMessage,
 };
-use crate::messages::WireHandshake;
+use crate::messages::{RequestUpgrade, WireHandshake, WireRequest};
 
 /// Default minimum number of locally-owned requests allowed in flight per peer.
 pub const DEFAULT_MIN_INFLIGHT: usize = 16;
@@ -520,6 +520,8 @@ pub struct ReplicatorStep {
     pub outgoing: Vec<(PeerId, WireMessage)>,
     /// Application-visible observations from the addressed peer.
     pub events: Vec<PeerEvent>,
+    pub(crate) repair: Option<crate::messages::Proof>,
+    pub(crate) reorg_truncate: Option<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -1000,6 +1002,17 @@ impl Replicator {
         Ok(outgoing)
     }
 
+    pub(crate) fn peer_opened(&self, id: PeerId) -> bool {
+        self.peers.get(&id).is_some_and(|peer| peer.opened)
+    }
+
+    pub(crate) fn finish_repair(&mut self, repaired: bool) {
+        if !repaired {
+            return;
+        }
+        self.set_push_only(false);
+    }
+
     /// Detach a peer. Requests owned by it remain pending and can be assigned to
     /// another peer on the next scheduling pass.
     pub fn remove_peer(&mut self, id: PeerId) -> bool {
@@ -1216,6 +1229,32 @@ impl Replicator {
         Ok(outgoing)
     }
 
+    /// Whether the selected recovery peers currently satisfy HypercoreStorage's
+    /// recovery barrier. At least one opened peer must participate; no selected peer
+    /// may be ahead of the local head, and zero-length peers must have completed an
+    /// authenticated Sync before they count as stable.
+    pub(crate) fn recovery_peers_ready(
+        &self,
+        local_length: u64,
+        selected: Option<&BTreeSet<PeerId>>,
+    ) -> bool {
+        let mut found = false;
+        for (id, attached) in &self.peers {
+            if !attached.opened || selected.is_some_and(|selected| !selected.contains(id)) {
+                continue;
+            }
+            found = true;
+            let peer = &attached.peer;
+            if peer.remote_length > local_length {
+                return false;
+            }
+            if peer.remote_length == 0 && !peer.remote_synced {
+                return false;
+            }
+        }
+        found
+    }
+
     /// Whether an attached `update()` request still has a JS-visible reason to
     /// wait. Hypercore resolves an upgrade request to `false` once peer
     /// discovery is exhausted, opened peers are synced, no compatible upgrade
@@ -1335,6 +1374,42 @@ impl Replicator {
             .collect()
     }
 
+    /// Build Hypercore JS `recoverTreeNodeFromPeers()` request-0 probes for
+    /// every opened peer. These are intentionally not allocated/tracked as
+    /// ordinary requests: request id zero is the protocol's unsolicited
+    /// conflict/repair channel.
+    pub(crate) fn repair_tree_node_requests(
+        &mut self,
+        fork: u64,
+        length: u64,
+    ) -> Vec<(PeerId, WireMessage)> {
+        // Hypercore JS makes this transition even when there are currently no peers.
+        self.set_push_only(true);
+        self.peers
+            .iter()
+            .filter_map(|(id, peer)| {
+                peer.opened.then(|| {
+                    (
+                        *id,
+                        WireMessage::Request(WireRequest {
+                            id: 0,
+                            fork,
+                            block: None,
+                            hash: None,
+                            seek: None,
+                            upgrade: Some(RequestUpgrade {
+                                start: 0,
+                                length,
+                            }),
+                            manifest: false,
+                            priority: 0,
+                        }),
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// Encode one extension frame through the addressed peer so repeated-name
     /// elision remains peer-local, exactly like Hypercore's Peer.extension().
     pub fn extension(
@@ -1427,6 +1502,8 @@ impl Replicator {
         self.invalid_requests = self.invalid_requests.saturating_add(invalid_uploads as u64);
         let uploads = uploads?;
         let reorg_truncate = peer_step.reorg_truncate;
+        step.reorg_truncate = reorg_truncate;
+        step.repair = peer_step.repair;
         step.outgoing
             .extend(peer_step.outgoing.into_iter().map(|message| (id, message)));
         step.events = peer_step.events;
@@ -1941,6 +2018,96 @@ mod tests {
         assert!(replicator.small_wants);
         replicator.set_small_wants(false).unwrap();
         assert!(!replicator.small_wants);
+    }
+
+    #[test]
+    fn recovery_peer_barrier_matches_javascript_rules() {
+        let mut replicator = Replicator::with_seed(ReplicatorOptions::default(), 1);
+        let peer = Peer::new(false, [0; 64]);
+        let mut attached = AttachedPeer::new(peer, DEFAULT_MIN_INFLIGHT);
+        attached.opened = true;
+        replicator.peers.insert(7, attached);
+
+        assert!(!replicator.recovery_peers_ready(4, None));
+        replicator.peers.get_mut(&7).unwrap().peer.remote_synced = true;
+        assert!(replicator.recovery_peers_ready(4, None));
+
+        replicator.peers.get_mut(&7).unwrap().peer.remote_length = 5;
+        assert!(!replicator.recovery_peers_ready(4, None));
+        replicator.peers.get_mut(&7).unwrap().peer.remote_length = 4;
+        assert!(replicator.recovery_peers_ready(4, None));
+
+        let selected = BTreeSet::from([8]);
+        assert!(!replicator.recovery_peers_ready(4, Some(&selected)));
+        let selected = BTreeSet::from([7]);
+        assert!(replicator.recovery_peers_ready(4, Some(&selected)));
+    }
+
+    #[test]
+    fn repair_requests_match_javascript_request_zero_fanout_and_push_only() {
+        let mut replicator = Replicator::with_seed(ReplicatorOptions::default(), 1);
+
+        let mut first = AttachedPeer::new(Peer::new(false, [1; 64]), DEFAULT_MIN_INFLIGHT);
+        first.opened = true;
+        replicator.peers.insert(7, first);
+
+        let mut second = AttachedPeer::new(Peer::new(true, [2; 64]), DEFAULT_MIN_INFLIGHT);
+        second.opened = true;
+        replicator.peers.insert(9, second);
+
+        // Attached but not channel-open peers are not part of Replicator.peers in JS.
+        replicator.peers.insert(
+            11,
+            AttachedPeer::new(Peer::new(false, [3; 64]), DEFAULT_MIN_INFLIGHT),
+        );
+
+        let requests = replicator.repair_tree_node_requests(7, 23);
+        assert!(replicator.options.push_only);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, 7);
+        assert_eq!(requests[1].0, 9);
+        for (_, message) in requests {
+            let WireMessage::Request(request) = message else {
+                panic!("repair probe must be a request");
+            };
+            assert_eq!(request.id, 0);
+            assert_eq!(request.fork, 7);
+            assert_eq!(request.block, None);
+            assert_eq!(request.hash, None);
+            assert_eq!(request.seek, None);
+            assert_eq!(
+                request.upgrade,
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: 23,
+                })
+            );
+            assert!(!request.manifest);
+            assert_eq!(request.priority, 0);
+        }
+    }
+
+    #[test]
+    fn repair_request_without_peers_still_enters_push_only() {
+        let mut replicator = Replicator::with_seed(ReplicatorOptions::default(), 1);
+        assert!(replicator.repair_tree_node_requests(3, 5).is_empty());
+        assert!(replicator.options.push_only);
+    }
+
+    #[test]
+    fn repair_completion_only_clears_push_only_after_success() {
+        let mut replicator = Replicator::with_seed(
+            ReplicatorOptions {
+                push_only: true,
+                ..ReplicatorOptions::default()
+            },
+            1,
+        );
+
+        replicator.finish_repair(false);
+        assert!(replicator.options.push_only);
+        replicator.finish_repair(true);
+        assert!(!replicator.options.push_only);
     }
 
     #[test]

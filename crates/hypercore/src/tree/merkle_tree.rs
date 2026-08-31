@@ -532,10 +532,8 @@ impl MerkleTree {
 
     /// Temporarily overlay authenticated remote roots while validating a repair.
     #[cfg(feature = "replication")]
-    pub(crate) fn stage_repair_nodes(&mut self, nodes: &[Node]) -> Vec<(u64, Option<Node>)> {
-        let mut staged = Vec::with_capacity(nodes.len());
+    pub(crate) fn stage_repair_nodes(&mut self, nodes: &[Node]) {
         for node in nodes {
-            staged.push((node.index, self.unflushed.get(node.index).cloned()));
             #[cfg(feature = "cache")]
             if let Some(cache) = &self.node_cache {
                 // The staged value must win over a cached storage node. On
@@ -544,22 +542,28 @@ impl MerkleTree {
             }
             self.unflushed.insert(node.index, node.clone());
         }
-        staged
     }
 
-    /// Restore the in-memory overlay created by [`Self::stage_repair_nodes`].
-    #[cfg(feature = "replication")]
-    pub(crate) fn rollback_repair_nodes(&mut self, staged: Vec<(u64, Option<Node>)>) {
-        for (index, previous) in staged.into_iter().rev() {
-            match previous {
-                Some(node) => {
-                    self.unflushed.insert(index, node);
+    /// Encode exactly the authenticated remote roots that JS stages in its repair atom.
+    /// Ordinary pending Merkle nodes must not be swept into the repair transaction.
+    pub(crate) fn repair_node_infos(nodes: &[Node]) -> Result<Vec<StoreInfo>, HypercoreError> {
+        let mut infos = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let buffer = (|| {
+                let hash = as_array::<32>(&node.hash)?;
+                Ok::<Box<[u8]>, EncodingError>(to_encoded_bytes!(
+                    node.length.as_fixed_width(),
+                    hash
+                ))
+            })()?;
+            let offset = node.index.checked_mul(NODE_SIZE).ok_or_else(|| {
+                HypercoreError::BadArgument {
+                    context: "Merkle tree repair offset overflow".into(),
                 }
-                None => {
-                    self.unflushed.remove(index);
-                }
-            }
+            })?;
+            infos.push(StoreInfo::new_content_owned(Store::Tree, offset, buffer));
         }
+        Ok(infos)
     }
 
     /// Forget a sparse Merkle node logically while retaining its byte length for the

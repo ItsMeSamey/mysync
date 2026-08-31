@@ -13,7 +13,7 @@ use std::{
 
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 
-use crate::{Hypercore, HypercoreError};
+use crate::{Hypercore, HypercoreError, tree::ReorgBatch};
 
 use super::{
     events::PendingRequest,
@@ -57,6 +57,7 @@ struct RequestRegistry {
 #[derive(Debug, Clone)]
 struct RangeEntry {
     origin_start: u64,
+    origin_end: Option<u64>,
     start: u64,
     end: Option<u64>,
     linear: bool,
@@ -64,13 +65,13 @@ struct RangeEntry {
 }
 
 #[derive(Debug, Default)]
-struct RangeRegistry {
+pub(crate) struct RangeRegistry {
     next_id: u64,
     ranges: BTreeMap<u64, RangeEntry>,
 }
 
 impl RangeRegistry {
-    fn attach(
+    pub(crate) fn attach(
         &mut self,
         start: u64,
         end: Option<u64>,
@@ -86,6 +87,7 @@ impl RangeRegistry {
             id,
             RangeEntry {
                 origin_start: start,
+                origin_end: end,
                 start,
                 end,
                 linear,
@@ -177,6 +179,21 @@ impl RangeRegistry {
         self.ranges
             .values()
             .any(|range| range.blocks.is_none() && range.end.is_none())
+    }
+
+    /// Hypercore JS resets every unresolved RangeRequest to its caller-visible
+    /// frame after applying a reorg because availability that was previously
+    /// clamped away may have disappeared on the new fork.
+    fn reset_after_reorg(&mut self) {
+        for range in self.ranges.values_mut() {
+            range.start = range.origin_start;
+            range.end = range.origin_end;
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.ranges.len()
     }
 }
 
@@ -438,7 +455,7 @@ pub(crate) struct RangeRef {
 }
 
 impl RangeRef {
-    fn new(id: u64, ranges: &Arc<StdMutex<RangeRegistry>>) -> Self {
+    pub(crate) fn new(id: u64, ranges: &Arc<StdMutex<RangeRegistry>>) -> Self {
         Self {
             lease: Arc::new(RangeLease {
                 id,
@@ -592,6 +609,7 @@ pub struct Replicator {
     // can retire the same request from all participating registries.
     by_wire: BTreeMap<(PeerId, u64), BTreeSet<PendingRequest>>,
     reorg_owner: Option<PeerId>,
+    pending_reorgs: BTreeMap<u64, ReorgBatch>,
     retries: u64,
     hotswaps: u64,
     invalid_data: u64,
@@ -639,6 +657,7 @@ impl Replicator {
             wanted: BTreeSet::new(),
             by_wire: BTreeMap::new(),
             reorg_owner: None,
+            pending_reorgs: BTreeMap::new(),
             retries: 0,
             hotswaps: 0,
             invalid_data: 0,
@@ -683,18 +702,8 @@ impl Replicator {
         self.request(PendingRequest::Upgrade, true)
     }
 
-    pub(crate) fn request_range(
-        &self,
-        start: u64,
-        end: Option<u64>,
-        linear: bool,
-        blocks: Option<Vec<u64>>,
-    ) -> RangeRef {
-        let id = self
-            .ranges
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-            .attach(start, end, linear, blocks);
-        RangeRef::new(id, &self.ranges)
+    pub(crate) fn range_registry(&self) -> Arc<StdMutex<RangeRegistry>> {
+        self.ranges.clone()
     }
 
     fn request(&self, request: PendingRequest, force: bool) -> RequestRef {
@@ -950,6 +959,7 @@ impl Replicator {
         // disabled here so Sync handling cannot allocate an untracked wire
         // request outside `assigned`/`by_wire`.
         peer.set_upgrade_policy(false, self.options.allow_fork);
+        peer.defer_reorg_apply(true);
         let handshake = peer.local_handshake(core);
         // JS `pushOnly` only suppresses outbound request selection. It does not
         // change the `downloading` bit advertised in Sync frames.
@@ -1366,6 +1376,72 @@ impl Replicator {
         outgoing
     }
 
+    fn should_apply_completed_reorg(&self) -> bool {
+        self.options.eager_upgrade
+            || self
+                .requests
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .explicit(PendingRequest::Upgrade)
+    }
+
+    pub(crate) fn stage_completed_reorg(&mut self, batch: ReorgBatch) {
+        let fork = batch.changeset.fork;
+        self.reorg_owner = None;
+        if self.pending_reorgs.range((fork.saturating_add(1))..).next().is_some() {
+            return;
+        }
+        self.pending_reorgs.retain(|pending_fork, _| *pending_fork >= fork);
+        self.pending_reorgs.insert(fork, batch);
+    }
+
+    async fn apply_reorg_batch(
+        &mut self,
+        core: &mut Hypercore,
+        batch: ReorgBatch,
+    ) -> Result<Option<(u64, u64)>, HypercoreError> {
+        let new_length = batch.changeset.ancestors;
+        let truncated = batch
+            .changeset
+            .original_tree_length
+            .checked_sub(new_length)
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "reorg ancestor exceeds original tree length".into(),
+            })?;
+
+        // JS clears all ForkRequests before Core.reorg() because their proof
+        // nodes belong to the old tree. Do the same even if persistence fails.
+        self.pending_reorgs.clear();
+        self.reorg_owner = None;
+        let applied = core.apply_reorg(batch).await?;
+        if !applied {
+            return Ok(None);
+        }
+        self.ranges
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reset_after_reorg();
+        Ok(Some((new_length, truncated)))
+    }
+
+    /// Apply the newest completed reorg that was deliberately left pending
+    /// because eager upgrades were disabled and no UpgradeRequest existed.
+    /// This mirrors Hypercore JS `Replicator.applyPendingReorg()`.
+    pub(crate) async fn apply_pending_reorg(
+        &mut self,
+        core: &mut Hypercore,
+    ) -> Result<Option<((u64, u64), Vec<(PeerId, WireMessage)>)>, HypercoreError> {
+        let Some(fork) = self.pending_reorgs.keys().next_back().copied() else {
+            return Ok(None);
+        };
+        let Some(batch) = self.pending_reorgs.remove(&fork) else {
+            return Ok(None);
+        };
+        let Some(truncate) = self.apply_reorg_batch(core, batch).await? else {
+            return Ok(None);
+        };
+        let outgoing = self.on_local_truncate(core, truncate.0, truncate.1);
+        Ok(Some((truncate, outgoing)))
+    }
+
     /// Attached peer ids in stable scheduler order.
     pub fn peer_ids(&self) -> Vec<PeerId> {
         self.peers
@@ -1465,7 +1541,7 @@ impl Replicator {
         if linger_expired {
             step.outgoing.extend(self.upgrade_sync_frames(core));
         }
-        let (peer_step, uploads, invalid_uploads, reorg_in_progress) = {
+        let (mut peer_step, uploads, invalid_uploads, reorg_in_progress) = {
             let peer = self.peer_mut(id)?;
             let peer_step = peer.peer.on_message(core, message).await?;
             if peer_step.conflict_cleared {
@@ -1501,7 +1577,23 @@ impl Replicator {
         };
         self.invalid_requests = self.invalid_requests.saturating_add(invalid_uploads as u64);
         let uploads = uploads?;
-        let reorg_truncate = peer_step.reorg_truncate;
+        let mut reorg_truncate = peer_step.reorg_truncate;
+        if let Some(batch) = peer_step.completed_reorg.take() {
+            if self.should_apply_completed_reorg() {
+                reorg_truncate = self.apply_reorg_batch(core, batch).await?;
+                if reorg_truncate.is_some() {
+                    for event in &mut peer_step.events {
+                        if let PeerEvent::Data { request, applied } = event
+                            && response_id.is_none_or(|wire| *request == wire)
+                        {
+                            *applied = true;
+                        }
+                    }
+                }
+            } else {
+                self.stage_completed_reorg(batch);
+            }
+        }
         step.reorg_truncate = reorg_truncate;
         step.repair = peer_step.repair;
         step.outgoing
@@ -2123,6 +2215,145 @@ mod tests {
             1,
         );
         assert_eq!(explicit.not_downloading_linger_ms, 0);
+    }
+
+    #[test]
+    fn range_frames_reset_after_reorg_like_javascript() {
+        let mut ranges = RangeRegistry::default();
+        let id = ranges.attach(5, Some(12), true, None);
+        let range = ranges.ranges.get_mut(&id).expect("range");
+        range.start = 8;
+        range.end = Some(10);
+
+        ranges.reset_after_reorg();
+        let range = ranges.ranges.get(&id).expect("range");
+        assert_eq!(range.start, 5);
+        assert_eq!(range.end, Some(12));
+    }
+
+    #[test]
+    fn completed_reorg_apply_policy_matches_eager_or_explicit_upgrade() {
+        let mut non_eager = Replicator::with_seed(
+            ReplicatorOptions {
+                eager_upgrade: false,
+                ..ReplicatorOptions::default()
+            },
+            1,
+        );
+        assert!(!non_eager.should_apply_completed_reorg());
+
+        let request = non_eager.request_upgrade();
+        assert!(non_eager.should_apply_completed_reorg());
+        drop(request);
+        assert!(!non_eager.should_apply_completed_reorg());
+
+        let eager = Replicator::with_seed(ReplicatorOptions::default(), 1);
+        assert!(eager.should_apply_completed_reorg());
+    }
+
+    #[async_std::test]
+    async fn pending_reorg_applies_only_when_explicitly_driven() -> Result<(), HypercoreError> {
+        use crate::{HypercoreBuilder, PartialKeypair, Storage, generate_signing_key};
+        use crate::messages::RequestBlock;
+
+        let signing_key = generate_signing_key();
+        let key_pair = PartialKeypair {
+            public: signing_key.verifying_key(),
+            secret: Some(signing_key),
+        };
+        let mut local = HypercoreBuilder::new(Storage::new_memory().await?)
+            .key_pair(key_pair.clone())
+            .build()
+            .await?;
+        let mut remote = HypercoreBuilder::new(Storage::new_memory().await?)
+            .key_pair(key_pair)
+            .build()
+            .await?;
+        for index in 0..5 {
+            let value = format!("#{index}");
+            local.append(value.as_bytes()).await?;
+            remote.append(value.as_bytes()).await?;
+        }
+        remote.truncate(4).await?;
+        remote.append(b"different").await?;
+
+        let initial = remote
+            .create_proof_with_manifest(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: remote.length(),
+                }),
+                true,
+            )
+            .await?
+            .expect("fork proof");
+        let mut batch = local.verify_reorg(&initial).await?;
+        while let Some(want) = batch.want {
+            let proof = remote
+                .create_proof(
+                    None,
+                    Some(RequestBlock {
+                        index: 2 * want.start,
+                        nodes: want.nodes,
+                    }),
+                    None,
+                    None,
+                )
+                .await?
+                .expect("reorg hash proof");
+            assert!(local.update_reorg(&mut batch, &proof).await?);
+        }
+        assert!(batch.finished());
+
+        let mut replicator = Replicator::with_seed(
+            ReplicatorOptions {
+                eager_upgrade: false,
+                ..ReplicatorOptions::default()
+            },
+            1,
+        );
+        replicator.stage_completed_reorg(batch);
+        assert_eq!((local.fork(), local.length()), (0, 5));
+        assert_eq!(replicator.pending_reorgs.len(), 1);
+
+        let applied = replicator
+            .apply_pending_reorg(&mut local)
+            .await?
+            .expect("pending reorg");
+        assert_eq!(applied.0, (4, 1));
+        assert_eq!((local.fork(), local.length()), (1, 5));
+        assert!(replicator.pending_reorgs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn staged_reorg_keeps_newest_verified_fork() {
+        fn batch(fork: u64) -> ReorgBatch {
+            let mut changeset = crate::tree::MerkleTreeChangeset::new(4, 0, fork, Vec::new());
+            changeset.original_tree_length = 4;
+            changeset.ancestors = 2;
+            ReorgBatch {
+                changeset,
+                diff: None,
+                want: None,
+            }
+        }
+
+        let mut replicator = Replicator::with_seed(
+            ReplicatorOptions {
+                eager_upgrade: false,
+                ..ReplicatorOptions::default()
+            },
+            1,
+        );
+        replicator.stage_completed_reorg(batch(2));
+        replicator.stage_completed_reorg(batch(1));
+        assert_eq!(replicator.pending_reorgs.keys().copied().collect::<Vec<_>>(), vec![2]);
+        replicator.stage_completed_reorg(batch(3));
+        assert_eq!(replicator.pending_reorgs.keys().copied().collect::<Vec<_>>(), vec![3]);
     }
 
     #[test]

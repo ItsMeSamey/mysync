@@ -139,6 +139,19 @@ pub struct Download {
 }
 
 impl Download {
+    /// Wait until the range is attached and the scheduler has observed it.
+    ///
+    /// Hypercore JS exposes the same `ready()` promise on Download. Rust can
+    /// attach an already-open session synchronously at construction, while the
+    /// scheduler reconciliation remains async and runtime-neutral.
+    pub async fn ready(&self) -> Result<(), HypercoreError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.ensure_range_registered().await?;
+        self.core.reschedule_replication().await
+    }
+
     /// Wait until all requested blocks are locally available.
     pub async fn done(&self) -> Result<bool, HypercoreError> {
         if let Some(settled) = *self
@@ -147,13 +160,7 @@ impl Download {
         {
             return Ok(settled);
         }
-        if self.cancelled.load(Ordering::Acquire) {
-            *self
-                .settled
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
-            return Ok(false);
-        }
-        if let Err(error) = self.ensure_range_registered().await {
+        if let Err(error) = self.ready().await {
             if matches!(error, HypercoreError::RequestCancelled) {
                 *self
                     .settled
@@ -161,6 +168,12 @@ impl Download {
                 return Ok(false);
             }
             return Err(error);
+        }
+        if self.cancelled.load(Ordering::Acquire) {
+            *self
+                .settled
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
+            return Ok(false);
         }
         let result = self.done_inner().await;
         self.range
@@ -226,24 +239,7 @@ impl Download {
         {
             return Ok(());
         }
-        let (start, end) = match self.options.blocks.as_ref() {
-            // JS addRange resets the frame to the block-array indexes when a
-            // blocks list is supplied, ignoring start/end/length entirely.
-            Some(blocks) => (0, Some(blocks.len() as u64)),
-            None => (
-                self.options.start,
-                match (self.options.length, self.options.end) {
-                    (Some(length), _) => {
-                        Some(self.options.start.checked_add(length).ok_or_else(|| {
-                            HypercoreError::BadArgument {
-                                context: "Download range overflows u64".into(),
-                            }
-                        })?)
-                    }
-                    (None, end) => end,
-                },
-            ),
-        };
+        let (start, end) = self.registration_frame()?;
         let range = self
             .core
             .register_download_range(
@@ -259,6 +255,55 @@ impl Download {
             *slot = Some(range);
         }
         Ok(())
+    }
+
+    fn registration_frame(&self) -> Result<(u64, Option<u64>), HypercoreError> {
+        match self.options.blocks.as_ref() {
+            // JS addRange resets the frame to block-array indexes when a blocks
+            // list is supplied, ignoring start/end/length entirely.
+            Some(blocks) => Ok((0, Some(blocks.len() as u64))),
+            None => Ok((
+                self.options.start,
+                match (self.options.length, self.options.end) {
+                    (Some(length), _) => Some(
+                        self.options
+                            .start
+                            .checked_add(length)
+                            .ok_or_else(|| HypercoreError::BadArgument {
+                                context: "Download range overflows u64".into(),
+                            })?,
+                    ),
+                    (None, end) => end,
+                },
+            )),
+        }
+    }
+
+    fn try_register_now(&self) {
+        if self.cancelled.load(Ordering::Acquire)
+            || self
+                .range
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some()
+        {
+            return;
+        }
+        let Ok((start, end)) = self.registration_frame() else {
+            return;
+        };
+        let Ok(range) = self.core.register_download_range_now(
+            start,
+            end,
+            self.options.linear,
+            self.options.blocks.clone(),
+            self.options.context.as_ref(),
+        ) else {
+            return;
+        };
+        let mut slot = self.range.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() {
+            *slot = Some(range);
+        }
     }
 
     async fn wait_for_range(&self, start: u64, end: u64) -> Result<(), HypercoreError> {
@@ -528,7 +573,7 @@ impl SharedCore {
     /// Create a cancellable range download.
     pub fn download(&self, options: DownloadOptions) -> Download {
         let (cancel_tx, cancel_rx) = async_broadcast::broadcast(1);
-        Download {
+        let download = Download {
             core: self.clone(),
             options,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -536,7 +581,12 @@ impl SharedCore {
             cancel_tx,
             cancel_rx: cancel_rx.deactivate(),
             range: Arc::new(StdMutex::new(None)),
-        }
+        };
+        // JS Download._open() calls addRange synchronously when the session is
+        // already open. Register ownership now; `ready()` performs the async
+        // scheduler reconciliation without assuming a Tokio/async-std runtime.
+        download.try_register_now();
+        download
     }
 
     /// Deprecated Hypercore JS `undownload(range)` compatibility helper.
@@ -709,6 +759,41 @@ mod tests {
         writer.close().await.unwrap();
         assert_eq!(core.get(4).await.unwrap(), Some(b"x".to_vec()));
         assert_eq!(core.get(5).await.unwrap(), Some(b"y".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn download_registers_immediately_and_destroy_detaches_like_js() {
+        let core = core().await;
+        assert_eq!(core.registered_download_ranges(), 0);
+
+        let download = core.download(DownloadOptions {
+            start: 1,
+            end: Some(4),
+            linear: true,
+            ..DownloadOptions::default()
+        });
+
+        assert!(download.range.lock().unwrap().is_some());
+        assert_eq!(core.registered_download_ranges(), 1);
+        download.destroy();
+        assert!(download.range.lock().unwrap().is_none());
+        assert_eq!(core.registered_download_ranges(), 0);
+        assert!(!download.done().await.unwrap());
+    }
+
+    #[async_std::test]
+    async fn download_ready_exposes_js_opening_barrier() {
+        let core = core().await;
+        let download = core.download(DownloadOptions {
+            start: 0,
+            end: Some(2),
+            ..DownloadOptions::default()
+        });
+
+        download.ready().await.unwrap();
+        assert_eq!(core.registered_download_ranges(), 1);
+        download.destroy();
+        assert_eq!(core.registered_download_ranges(), 0);
     }
 
     #[async_std::test]

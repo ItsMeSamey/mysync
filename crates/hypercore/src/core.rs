@@ -190,7 +190,7 @@ pub enum CompatibilityProfile {
 
 impl CompatibilityProfile {
     pub(crate) const fn js_11_35_2_strict(self) -> bool {
-        matches!(Self::Js11_35_2Strict | Self::Js11_35_1Strict)
+        matches!(self, Self::Js11_35_2Strict | Self::Js11_35_1Strict)
     }
 }
 

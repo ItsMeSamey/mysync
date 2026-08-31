@@ -22,7 +22,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use super::replicator::{RangeRef, RequestCancel, RequestRef};
+use super::replicator::{RangeRef, RangeRegistry, RequestCancel, RequestRef};
 use super::{
     CoreInfo, CoreMethods, CoreMethodsError, Event, PeerId, ReplicationMethods,
     ReplicationMethodsError, Replicator, ReplicatorStats,
@@ -898,6 +898,7 @@ struct SnapshotRegistration {
 struct SessionFamily {
     root: Arc<Mutex<Hypercore>>,
     replicator: Mutex<Replicator>,
+    ranges: Arc<StdMutex<RangeRegistry>>,
     replication_outgoing: StdMutex<VecDeque<(PeerId, WireMessage)>>,
     transfer_uploaded_blocks: AtomicU64,
     transfer_uploaded_bytes: AtomicU64,
@@ -1767,9 +1768,11 @@ impl From<Hypercore> for SharedCore {
         let mut replicator = Replicator::with_options(replicator_options);
         replicator.set_initial_small_wants(small_wants);
         replicator.set_initial_activity(usize::from(active));
+        let ranges = replicator.range_registry();
         let family = Arc::new(SessionFamily {
             root: state.clone(),
             replicator: Mutex::new(replicator),
+            ranges,
             replication_outgoing: StdMutex::new(VecDeque::new()),
             transfer_uploaded_blocks: AtomicU64::new(0),
             transfer_uploaded_bytes: AtomicU64::new(0),
@@ -2230,7 +2233,7 @@ impl SharedCore {
         Ok(())
     }
 
-    pub(crate) async fn register_download_range(
+    pub(crate) fn register_download_range_now(
         &self,
         start: u64,
         end: Option<u64>,
@@ -2239,15 +2242,31 @@ impl SharedCore {
         context: Option<&RequestContext>,
     ) -> Result<RangeRef, HypercoreError> {
         self.ensure_open()?;
-        let range = self
+        let id = self
             .family
-            .replicator
-            .lock()
-            .await
-            .request_range(start, end, linear, blocks);
-        context
+            .ranges
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .attach(start, end, linear, blocks);
+        let range = RangeRef::new(id, &self.family.ranges);
+        if let Err(error) = context
             .unwrap_or(&self.local.active_requests)
-            .track_range(&range)?;
+            .track_range(&range)
+        {
+            drop(range);
+            return Err(error);
+        }
+        Ok(range)
+    }
+
+    pub(crate) async fn register_download_range(
+        &self,
+        start: u64,
+        end: Option<u64>,
+        linear: bool,
+        blocks: Option<Vec<u64>>,
+        context: Option<&RequestContext>,
+    ) -> Result<RangeRef, HypercoreError> {
+        let range = self.register_download_range_now(start, end, linear, blocks, context)?;
         if let Err(error) = self.schedule_replication().await {
             drop(range);
             return Err(error);
@@ -2257,6 +2276,15 @@ impl SharedCore {
 
     pub(crate) async fn reschedule_replication(&self) -> Result<(), HypercoreError> {
         self.schedule_replication().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_download_ranges(&self) -> usize {
+        self.family
+            .ranges
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 
     /// Create and attach an owned Hypercore Protomux channel. The returned
@@ -5105,6 +5133,31 @@ impl SharedCore {
         if self.writable() && !options.force {
             return Ok(false);
         }
+
+        // Hypercore JS applies a fully-verified pending reorg before consulting
+        // the update wait policy. In particular, `update({ wait: false })` still
+        // returns true when a non-eager reorg was already staged by replication.
+        let pending_reorg = {
+            let mut root = self.family.root.lock().await;
+            let mut replicator = self.family.replicator.lock().await;
+            match replicator.apply_pending_reorg(&mut root).await? {
+                Some((truncate, mut outgoing)) => {
+                    outgoing.extend(replicator.schedule(&mut root).await?);
+                    let fork = root.fork();
+                    Some((truncate, fork, outgoing))
+                }
+                None => None,
+            }
+        };
+        if let Some(((ancestors, _), fork, outgoing)) = pending_reorg {
+            self.enqueue_replication(outgoing);
+            self.family.broadcast_state(
+                &self.family.root,
+                HypercoreEvent::Truncate { ancestors, fork },
+            );
+            return Ok(true);
+        }
+
         let wait = options
             .wait
             .unwrap_or_else(|| self.family.finding_peers.load(Ordering::Acquire) != 0);
@@ -9286,6 +9339,80 @@ mod tests {
             named.user_data("x").await.unwrap().as_deref(),
             Some(b"named".as_slice())
         );
+    }
+
+    #[async_std::test]
+    async fn update_wait_false_applies_already_staged_reorg() -> Result<(), HypercoreError> {
+        let signing_key = generate_signing_key();
+        let key_pair = PartialKeypair {
+            public: signing_key.verifying_key(),
+            secret: Some(signing_key),
+        };
+        let mut local = HypercoreBuilder::new(Storage::new_memory().await?)
+            .key_pair(key_pair.clone())
+            .eager_upgrade(false)
+            .build()
+            .await?;
+        let mut remote = HypercoreBuilder::new(Storage::new_memory().await?)
+            .key_pair(key_pair)
+            .build()
+            .await?;
+        for index in 0..5 {
+            let value = format!("#{index}");
+            local.append(value.as_bytes()).await?;
+            remote.append(value.as_bytes()).await?;
+        }
+        remote.truncate(4).await?;
+        remote.append(b"different").await?;
+
+        let initial = remote
+            .create_proof_with_manifest(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: remote.length(),
+                }),
+                true,
+            )
+            .await?
+            .expect("fork proof");
+        let mut batch = local.verify_reorg(&initial).await?;
+        while let Some(want) = batch.want {
+            let proof = remote
+                .create_proof(
+                    None,
+                    Some(RequestBlock {
+                        index: 2 * want.start,
+                        nodes: want.nodes,
+                    }),
+                    None,
+                    None,
+                )
+                .await?
+                .expect("reorg hash proof");
+            assert!(local.update_reorg(&mut batch, &proof).await?);
+        }
+
+        let core = SharedCore::from(local);
+        core.family
+            .replicator
+            .lock()
+            .await
+            .stage_completed_reorg(batch);
+        assert_eq!(core.fork().await?, 0);
+        assert!(
+            core.update(UpdateOptions {
+                force: true,
+                wait: Some(false),
+                timeout_ms: None,
+                context: None,
+            })
+            .await?
+        );
+        assert_eq!(core.fork().await?, 1);
+        Ok(())
     }
 
     #[async_std::test]

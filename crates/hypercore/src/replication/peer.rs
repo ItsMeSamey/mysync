@@ -77,9 +77,13 @@ pub struct PeerStep {
     pub(crate) conflict_cleared: bool,
     /// Authenticated request-0 proof that needs local Merkle repair.
     pub(crate) repair: Option<Proof>,
+    /// Completed authenticated reorg batch handed to Replicator for the
+    /// Hypercore JS eager-vs-pending apply decision. Standalone Peer users
+    /// retain the historical immediate-apply behavior.
+    pub(crate) completed_reorg: Option<ReorgBatch>,
     /// A completed remote reorg truncated this local default tree from the
-    /// common ancestor through the previous tree length. Core.ontruncate()
-    /// publishes that drop to every attached peer before signalling upgrade.
+    /// common ancestor through the previous tree length. Standalone Peer users
+    /// still populate this when immediate application is enabled.
     pub(crate) reorg_truncate: Option<(u64, u64)>,
 }
 
@@ -491,6 +495,7 @@ pub struct Peer {
     fully_downloaded_signaled: u64,
     pushed_length: u64,
     reorg: Option<ReorgBatch>,
+    defer_reorg_apply: bool,
     last_extension_sent: String,
     last_extension_recv: String,
 }
@@ -544,6 +549,7 @@ impl Peer {
             fully_downloaded_signaled: 0,
             pushed_length: 0,
             reorg: None,
+            defer_reorg_apply: false,
             last_extension_sent: String::new(),
             last_extension_recv: String::new(),
         }
@@ -553,6 +559,11 @@ impl Peer {
     pub fn set_upgrade_policy(&mut self, eager_upgrade: bool, allow_fork: bool) {
         self.eager_upgrade = eager_upgrade;
         self.allow_fork = allow_fork;
+    }
+
+    /// Let Replicator own the final eager-vs-pending reorg application decision.
+    pub(crate) fn defer_reorg_apply(&mut self, defer: bool) {
+        self.defer_reorg_apply = defer;
     }
 
     /// Contiguous remote prefix after applying authoritative bitfield corrections.
@@ -1742,20 +1753,24 @@ impl Peer {
                     if accepted && self.reorg.as_ref().is_some_and(ReorgBatch::finished) {
                         let Some(batch) = self.reorg.take() else {
                             return Err(HypercoreError::InvalidOperation {
-                                context: "reorg state disappeared before apply".into(),
+                                context: "reorg state disappeared before completion".into(),
                             });
                         };
-                        let new_length = batch.changeset.ancestors;
-                        let truncated = batch
-                            .changeset
-                            .original_tree_length
-                            .checked_sub(new_length)
-                            .ok_or_else(|| HypercoreError::InvalidOperation {
-                                context: "reorg ancestor exceeds original tree length".into(),
-                            })?;
-                        applied = core.apply_reorg(batch).await?;
-                        if applied {
-                            step.reorg_truncate = Some((new_length, truncated));
+                        if self.defer_reorg_apply {
+                            step.completed_reorg = Some(batch);
+                        } else {
+                            let new_length = batch.changeset.ancestors;
+                            let truncated = batch
+                                .changeset
+                                .original_tree_length
+                                .checked_sub(new_length)
+                                .ok_or_else(|| HypercoreError::InvalidOperation {
+                                    context: "reorg ancestor exceeds original tree length".into(),
+                                })?;
+                            applied = core.apply_reorg(batch).await?;
+                            if applied {
+                                step.reorg_truncate = Some((new_length, truncated));
+                            }
                         }
                     } else if accepted {
                         if let Some(next) = self.request_reorg_hash(core) {

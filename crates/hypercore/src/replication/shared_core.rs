@@ -921,6 +921,8 @@ struct SessionFamily {
     handles: StdMutex<Vec<Weak<SessionLocal>>>,
     shutdown: Sender<()>,
     _shutdown_guard: InactiveReceiver<()>,
+    finding_peers_changed: Sender<()>,
+    _finding_peers_changed_guard: InactiveReceiver<()>,
     strong_sessions: AtomicUsize,
     active_sessions: AtomicUsize,
     finding_peers: AtomicUsize,
@@ -1319,7 +1321,11 @@ impl FindingPeers {
             return;
         }
         let _ = decrement_nonzero(&local.finding_peers);
-        let _ = decrement_nonzero(&family.finding_peers);
+        if decrement_nonzero(&family.finding_peers) == Some(0) {
+            // Hypercore JS queueUpdateAll()s when the final findingPeers guard
+            // completes so an outstanding UpgradeRequest can resolve false.
+            let _ = family.finding_peers_changed.try_broadcast(());
+        }
     }
 }
 
@@ -1871,6 +1877,9 @@ impl From<Hypercore> for SharedCore {
         let (mut shutdown, shutdown_receiver) = broadcast(1);
         shutdown.set_await_active(false);
         let shutdown_guard = shutdown_receiver.deactivate();
+        let (mut finding_peers_changed, finding_peers_changed_receiver) = broadcast(1);
+        finding_peers_changed.set_await_active(false);
+        let finding_peers_changed_guard = finding_peers_changed_receiver.deactivate();
         let mut replicator = Replicator::with_options(replicator_options);
         replicator.set_initial_small_wants(small_wants);
         replicator.set_initial_activity(usize::from(active));
@@ -1896,6 +1905,8 @@ impl From<Hypercore> for SharedCore {
             handles: StdMutex::new(vec![Arc::downgrade(&local)]),
             shutdown,
             _shutdown_guard: shutdown_guard,
+            finding_peers_changed,
+            _finding_peers_changed_guard: finding_peers_changed_guard,
             strong_sessions: AtomicUsize::new(1),
             active_sessions: AtomicUsize::new(usize::from(active)),
             finding_peers: AtomicUsize::new(0),
@@ -5358,6 +5369,7 @@ impl SharedCore {
         let mut events = self.family.root.lock().await.event_subscribe();
         let mut closed = self.local.close_signal.new_receiver();
         let mut shutdown = self.family.shutdown.new_receiver();
+        let mut finding_peers_changed = self.family.finding_peers_changed.new_receiver();
         let deadline = Self::deadline(options.timeout_ms.unwrap_or(self.timeout_ms));
         loop {
             let request = self.family.replicator.lock().await.request_upgrade();
@@ -5386,7 +5398,13 @@ impl SharedCore {
                 return Ok(false);
             }
             let waited = self
-                .wait_for_replication(&mut events, &mut closed, &mut shutdown, deadline)
+                .wait_for_update_replication(
+                    &mut events,
+                    &mut closed,
+                    &mut shutdown,
+                    &mut finding_peers_changed,
+                    deadline,
+                )
                 .await;
             drop(request);
             self.schedule_replication().await?;
@@ -5403,6 +5421,49 @@ impl SharedCore {
             None
         } else {
             Instant::now().checked_add(Duration::from_millis(timeout_ms))
+        }
+    }
+
+    async fn wait_for_update_replication(
+        &self,
+        events: &mut super::events::EventReceiver,
+        closed: &mut Receiver<()>,
+        shutdown: &mut Receiver<()>,
+        finding_peers_changed: &mut Receiver<()>,
+        deadline: Option<Instant>,
+    ) -> Result<(), HypercoreError> {
+        let wait_change = async {
+            loop {
+                let event = events.recv().fuse();
+                let close = closed.recv().fuse();
+                let family_close = shutdown.recv().fuse();
+                let discovery = finding_peers_changed.recv().fuse();
+                futures::pin_mut!(event, close, family_close, discovery);
+                futures::select! {
+                    event = event => match event {
+                        Ok(Event::Have(_) | Event::DataUpgrade(_)) => return Ok(()),
+                        Ok(_) => continue,
+                        Err(_) => return Err(HypercoreError::SessionClosed { context: "Hypercore session closed while waiting".into() }),
+                    },
+                    _ = discovery => return Ok(()),
+                    _ = close => return Err(HypercoreError::SessionClosed { context: "Hypercore session closed while waiting".into() }),
+                    _ = family_close => return Err(HypercoreError::SessionClosed { context: "Hypercore session closed while waiting".into() }),
+                }
+            }
+        };
+        let Some(deadline) = deadline else {
+            return wait_change.await;
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HypercoreError::RequestTimeout);
+        }
+        futures::pin_mut!(wait_change);
+        let timeout = Delay::new(deadline - now);
+        futures::pin_mut!(timeout);
+        match select(wait_change, timeout).await {
+            Either::Left((result, _)) => result,
+            Either::Right(((), _)) => Err(HypercoreError::RequestTimeout),
         }
     }
 
@@ -10256,6 +10317,31 @@ mod tests {
         let mut finding = child.finding_peers();
         assert_eq!(core.family.finding_peers.load(Ordering::Acquire), 0);
         finding.done();
+        assert_eq!(core.family.finding_peers.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn finishing_last_finding_peers_guard_wakes_pending_update() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let mut finding = core.finding_peers();
+
+        let updated = async_std::future::timeout(std::time::Duration::from_secs(1), async {
+            let update = core.update(UpdateOptions {
+                force: true,
+                ..UpdateOptions::default()
+            });
+            let finish_discovery = async {
+                async_std::task::yield_now().await;
+                finding.done();
+            };
+            let (updated, ()) = futures::join!(update, finish_discovery);
+            updated
+        })
+        .await
+        .expect("update should wake when peer discovery finishes")
+        .unwrap();
+
+        assert!(!updated);
         assert_eq!(core.family.finding_peers.load(Ordering::Acquire), 0);
     }
 

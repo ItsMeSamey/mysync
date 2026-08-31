@@ -2826,7 +2826,7 @@ impl SharedCore {
         // Keep the same post-close mutability as JS `setEncryptionKey()`. The
         // authenticated key/compat mode remain readable from the retained state.
         let encryption = {
-            let core = self.state.lock().await;
+            let core = self.family.root.lock().await;
             crate::crypto::DefaultEncryption::new(
                 key,
                 core.key(),
@@ -6818,7 +6818,7 @@ mod tests {
             &hypercore_key,
             true,
             compat,
-            crate::CompatibilityProfile::Js11_35_1Strict,
+            crate::CompatibilityProfile::Js11_35_2Strict,
         );
         let mut expected = vec![0u8; crate::crypto::DefaultEncryption::PADDING + 1];
         expected[crate::crypto::DefaultEncryption::PADDING] = b'x';
@@ -7019,6 +7019,40 @@ mod tests {
             named.padding().await.unwrap(),
             crate::crypto::DefaultEncryption::PADDING as u64
         );
+    }
+
+    #[async_std::test]
+    async fn named_set_encryption_key_uses_shared_compat_after_late_manifest() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        assert!(!state.compat());
+        let core = SharedCore::from(state);
+        let named = core
+            .session(SessionOptions {
+                name: Some("late-encryption-compat".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(!named.state.lock().await.compat());
+
+        core.set_key_pair(Some(PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        }))
+        .unwrap();
+        core.append(b"root").await.unwrap();
+        assert!(core.family.root.lock().await.compat());
+        assert!(!named.state.lock().await.compat());
+
+        named.set_encryption_key([9u8; 32]).await.unwrap();
+        named.append(b"branch").await.unwrap();
+        assert_eq!(named.get(1).await.unwrap().as_deref(), Some(b"branch".as_slice()));
     }
 
     #[async_std::test]

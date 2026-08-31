@@ -167,7 +167,7 @@ impl HypercoreOptions {
             not_downloading_linger_ms: None,
             min_inflight: 16,
             max_inflight: 512,
-            compatibility_profile: CompatibilityProfile::Js11_35_1Strict,
+            compatibility_profile: CompatibilityProfile::Js11_35_2Strict,
             #[cfg(feature = "cache")]
             node_cache_options: None,
         }
@@ -177,12 +177,21 @@ impl HypercoreOptions {
 /// Behavioral compatibility profile for observable Hypercore quirks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompatibilityProfile {
-    /// Reproduce observable Hypercore JS 11.35.2 behavior, excluding upstream defects.
-    /// reference defects. This is the default compatibility target.
+    /// Reproduce observable Hypercore JS 11.35.2 behavior, excluding explicitly
+    /// documented upstream defects. This is the default compatibility target.
     #[default]
+    Js11_35_2Strict,
+    /// Legacy spelling retained for source compatibility. It has exactly the
+    /// same behavior as [`CompatibilityProfile::Js11_35_2Strict`].
     Js11_35_1Strict,
     /// Keep corrected Rust behavior where the pinned JS release has a known bug.
     Corrected,
+}
+
+impl CompatibilityProfile {
+    pub(crate) const fn js_11_35_2_strict(self) -> bool {
+        matches!(Self::Js11_35_2Strict | Self::Js11_35_1Strict)
+    }
 }
 
 /// Hypercore is an append-only log structure.
@@ -4791,6 +4800,17 @@ fn repair_contiguous_length(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn compatibility_profile_defaults_to_pinned_11_35_2_and_keeps_legacy_alias() {
+        assert_eq!(
+            CompatibilityProfile::default(),
+            CompatibilityProfile::Js11_35_2Strict
+        );
+        assert!(CompatibilityProfile::Js11_35_2Strict.js_11_35_2_strict());
+        assert!(CompatibilityProfile::Js11_35_1Strict.js_11_35_2_strict());
+        assert!(!CompatibilityProfile::Corrected.js_11_35_2_strict());
+    }
 
     #[test]
     fn empty_storage_uses_js_storage_empty_code() {

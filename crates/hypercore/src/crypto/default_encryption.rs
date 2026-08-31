@@ -63,7 +63,7 @@ impl DefaultEncryption {
         if self.compat == compat {
             return;
         }
-        if self.profile == CompatibilityProfile::Js11_35_1Strict {
+        if self.profile.js_11_35_2_strict() {
             // Hypercore 11.35.2 `_reload()` destructures `{ block, blinding }`
             // but assigns `keys.blockKey`/`keys.blindingKey`. Those properties
             // are undefined, so the provider becomes unusable on the next

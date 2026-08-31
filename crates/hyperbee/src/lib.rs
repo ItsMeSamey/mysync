@@ -132,7 +132,7 @@ use tree::Tree;
 
 pub use api::{
     Batch, ChangeType, ClearOptions, DiffEntry, EntryWatcher, HistoryEntry, HistoryOptions,
-    ReplicationTask, WatchEvent,
+    ReplicationTask, WatchEvent, WatchOptions,
 };
 pub use error::HyperbeeError;
 pub use hb::Hyperbee;

@@ -83,21 +83,22 @@
         "clearUnlinked": "implemented-unverified",
         "update-replicate": "implemented-unverified",
         "constructor-metadata": "superior-equivalent",
-        "alwaysDuplicate-false": "superior-equivalent"
+        "alwaysDuplicate-false": "superior-equivalent",
+        "watch-eager": "implemented-unverified"
       },
       "stronger_equivalents": [
         "header metadata is explicit through create_header(metadata), avoiding constructor-time implicit mutation",
-        "generic compare-and-swap can suppress duplicate writes and enforce policies beyond alwaysDuplicate=false"
+        "generic compare-and-swap can suppress duplicate writes and enforce policies beyond alwaysDuplicate=false",
+        "Rust Hyperbee is byte-native: typed/JSON/string key and value codecs stay at the caller serialization boundary instead of being embedded as JavaScript codec-name dispatch in the tree",
+        "dropping a Rust read/history/diff/watch stream cancels consumption directly; no AbortSignal-shaped wrapper is required",
+        "futures Stream/StreamExt composition provides watcher mapping, custom filtering/differ behavior, and onchange side effects without embedding JavaScript callbacks in Hyperbee",
+        "the shared decoded-block cache is hard-bounded (256 blocks / 1 MiB), replacing JavaScript batch maxBlocksCached and clearUnlinked batchSize cache-pressure knobs with a stronger global bound",
+        "clearUnlinked wait/timeout behavior is selected through Hyperbee::with_read_options(ReadOptions), reusing the same typed Hypercore read policy as other reads"
       ],
       "known_gaps": [
-        "built-in JavaScript key/value codec names and operation-specific encoding overrides; Rust remains byte-native and caller-codec driven",
-        "AbortSignal-shaped stream cancellation API",
-        "watch map/differ/eager/onchange callback options",
-        "batch checkout/update/maxBlocksCached option facade",
-        "clearUnlinked batchSize/wait tuning facade",
         "sub-database full Hyperbee-shaped batch/history/diff/checkout facade"
       ],
-      "notes": "Current audit targets Hyperbee 2.27.3. Rust checkouts now use owned Hypercore sessions: frozen snapshot sessions for current/historical versions and live read-only sessions for future versions. Watchers consume Hypercore append/truncate events and track forks instead of polling only length. Rust-only tests do not promote rows to exact; the pinned Node oracle remains unavailable in this VM until hyperbee dependencies are installed."
+      "notes": "Current audit targets Hyperbee 2.27.3. Rust checkouts use owned Hypercore sessions: frozen snapshot sessions for current/historical versions and live read-only sessions for future versions. Watchers consume Hypercore append/truncate events and track forks instead of polling only length; the in-progress watcher tranche adds eager initial-diff semantics and JS-style auto-closing of yielded snapshot pairs before the next value. Hyperbee 2.27.3 documents db.batch() without an options facade; checkout/update/maxBlocksCached are Batch constructor internals used by JS maintenance code, so they are mapped to Rust checkout/update/read-policy and bounded-cache primitives rather than exposed as inert compatibility fields. Rust-only or isolated harness tests do not promote rows to exact; the pinned Node oracle and full Rust Hyperbee suite remain unavailable in this VM until the missing registry dependency graph is present."
     },
     {
       "rust": "hyperdrive",

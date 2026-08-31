@@ -62,6 +62,18 @@ pub struct ClearOptions {
     pub lt: Option<u64>,
 }
 
+/// Options controlling [`Hyperbee::watch_with_options`] and
+/// [`Hyperbee::watch_range_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WatchOptions {
+    /// Start from Hyperbee version 1 so existing shallow state is yielded immediately.
+    ///
+    /// This matches Hyperbee JS `watch(..., { eager: true })`. If the current
+    /// state is shallowly equal to version 1, the watcher still waits for a
+    /// meaningful change.
+    pub eager: bool,
+}
+
 /// A version transition yielded by [`Hyperbee::watch`].
 #[derive(Clone, Debug)]
 pub struct WatchEvent {
@@ -695,6 +707,14 @@ impl Hyperbee {
 
     /// Watch version/fork transitions on the main bee using Hypercore events.
     pub fn watch(&self) -> impl Stream<Item = Result<WatchEvent, HyperbeeError>> + use<> {
+        self.watch_with_options(WatchOptions::default())
+    }
+
+    /// Watch version/fork transitions with Hyperbee JS-compatible watcher options.
+    pub fn watch_with_options(
+        &self,
+        options: WatchOptions,
+    ) -> impl Stream<Item = Result<WatchEvent, HyperbeeError>> + use<> {
         let bee = self.clone();
         try_stream! {
             if bee.tree.read().await.checkout.is_some() {
@@ -702,17 +722,44 @@ impl Hyperbee {
             }
             let core = bee.core().await;
             let mut events = ReplicationMethods::event_subscribe(&core).await;
-            let mut previous_version = bee.version().await?;
+            let mut previous_version = if options.eager { 1 } else { bee.version().await? };
             let mut previous_fork = core.fork().await?;
-            let mut previous = bee.snapshot().await?;
+            let mut previous = if options.eager { bee.checkout(1).await? } else { bee.snapshot().await? };
+            let mut eager = options.eager;
             loop {
-                if !bee.readable().await || !wait_for_core_change(&mut events).await { break; }
+                if eager {
+                    eager = false;
+                } else if !bee.readable().await || !wait_for_core_change(&mut events).await {
+                    let _ = previous.close().await;
+                    break;
+                }
                 let current_version = bee.version().await?;
                 let current_fork = core.fork().await?;
                 if current_version == previous_version && current_fork == previous_fork { continue; }
                 let current = bee.snapshot().await?;
-                let next_previous = current.clone();
+                if options.eager && previous_version == 1 && current_fork == previous_fork {
+                    let diff = current
+                        .create_diff_stream_with(&previous, TraverseConfig::default())
+                        .await?;
+                    futures::pin_mut!(diff);
+                    let changed = match diff.next().await {
+                        Some(change) => { change?; true }
+                        None => false,
+                    };
+                    if !changed {
+                        previous.close().await?;
+                        previous = current;
+                        previous_version = current_version;
+                        previous_fork = current_fork;
+                        continue;
+                    }
+                }
+                let next_previous = current.snapshot().await?;
+                let close_current = current.clone();
+                let close_previous = previous.clone();
                 yield WatchEvent { current, previous };
+                close_current.close().await?;
+                close_previous.close().await?;
                 previous = next_previous;
                 previous_version = current_version;
                 previous_fork = current_fork;
@@ -725,6 +772,15 @@ impl Hyperbee {
         &self,
         range: TraverseConfig,
     ) -> impl Stream<Item = Result<WatchEvent, HyperbeeError>> + use<> {
+        self.watch_range_with_options(range, WatchOptions::default())
+    }
+
+    /// Watch a key range with Hyperbee JS-compatible watcher options.
+    pub fn watch_range_with_options(
+        &self,
+        range: TraverseConfig,
+        options: WatchOptions,
+    ) -> impl Stream<Item = Result<WatchEvent, HyperbeeError>> + use<> {
         let bee = self.clone();
         try_stream! {
             if bee.tree.read().await.checkout.is_some() {
@@ -732,11 +788,17 @@ impl Hyperbee {
             }
             let core = bee.core().await;
             let mut events = ReplicationMethods::event_subscribe(&core).await;
-            let mut previous_version = bee.version().await?;
+            let mut previous_version = if options.eager { 1 } else { bee.version().await? };
             let mut previous_fork = core.fork().await?;
-            let mut previous = bee.snapshot().await?;
+            let mut previous = if options.eager { bee.checkout(1).await? } else { bee.snapshot().await? };
+            let mut eager = options.eager;
             loop {
-                if !bee.readable().await || !wait_for_core_change(&mut events).await { break; }
+                if eager {
+                    eager = false;
+                } else if !bee.readable().await || !wait_for_core_change(&mut events).await {
+                    let _ = previous.close().await;
+                    break;
+                }
                 let current_version = bee.version().await?;
                 let current_fork = core.fork().await?;
                 if current_version == previous_version && current_fork == previous_fork { continue; }
@@ -747,11 +809,18 @@ impl Hyperbee {
                     Some(change) => { change?; true }
                     None => false,
                 };
-                let next_previous = current.clone();
                 if changed || current_fork != previous_fork {
+                    let next_previous = current.snapshot().await?;
+                    let close_current = current.clone();
+                    let close_previous = previous.clone();
                     yield WatchEvent { current, previous };
+                    close_current.close().await?;
+                    close_previous.close().await?;
+                    previous = next_previous;
+                } else {
+                    previous.close().await?;
+                    previous = current;
                 }
-                previous = next_previous;
                 previous_version = current_version;
                 previous_fork = current_fork;
             }
@@ -1222,6 +1291,132 @@ mod tests {
         assert_eq!(
             entry_event.expect("entry watcher should receive append event")?.unwrap().value,
             Some(b"value".to_vec())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn watch_auto_closes_previous_snapshot_pair_on_next_value() -> Result<(), HyperbeeError> {
+        let bee = Hyperbee::from_ram().await?;
+        let watch = bee.watch();
+        futures::pin_mut!(watch);
+
+        let (first, put) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), watch.next()),
+            async {
+                tokio::task::yield_now().await;
+                bee.put(b"first", Some(b"one")).await
+            }
+        );
+        put?;
+        let first = first
+            .expect("first watch event should arrive")
+            .expect("first watch event should be present")?;
+        let old_current = first.current.clone();
+        let old_previous = first.previous.clone();
+
+        let (second, put) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), watch.next()),
+            async {
+                tokio::task::yield_now().await;
+                bee.put(b"second", Some(b"two")).await
+            }
+        );
+        put?;
+        let second = second
+            .expect("second watch event should arrive")
+            .expect("second watch event should be present")?;
+
+        assert!(second.current.get_entry(b"second").await?.is_some());
+        assert!(!old_current.readable().await);
+        assert!(!old_previous.readable().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn eager_watch_yields_existing_shallow_state() -> Result<(), HyperbeeError> {
+        let bee = Hyperbee::from_ram().await?;
+        bee.put(b"existing", Some(b"value")).await?;
+
+        let watch = bee.watch_with_options(WatchOptions { eager: true });
+        futures::pin_mut!(watch);
+        let event = tokio::time::timeout(Duration::from_secs(2), watch.next())
+            .await
+            .expect("eager watcher should not wait for a new append")
+            .expect("eager watcher should yield")?;
+
+        assert_eq!(event.current.version().await?, bee.version().await?);
+        assert_eq!(event.previous.version().await?, 1);
+        assert_eq!(
+            event.current.get_entry(b"existing").await?.unwrap().value,
+            Some(b"value".to_vec())
+        );
+        assert!(event.previous.get_entry(b"existing").await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn eager_watch_skips_shallowly_empty_history() -> Result<(), HyperbeeError> {
+        let bee = Hyperbee::from_ram().await?;
+        bee.put(b"gone", Some(b"value")).await?;
+        bee.del(b"gone").await?;
+
+        let watch = bee.watch_with_options(WatchOptions { eager: true });
+        futures::pin_mut!(watch);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), watch.next())
+                .await
+                .is_err()
+        );
+
+        let next = tokio::time::timeout(Duration::from_secs(2), watch.next());
+        tokio::pin!(next);
+        tokio::task::yield_now().await;
+        bee.put(b"visible", Some(b"now")).await?;
+        let event = next
+            .await
+            .expect("eager watcher should resume on a shallow change")
+            .expect("watcher should yield after a shallow change")?;
+        assert_eq!(
+            event.current.get_entry(b"visible").await?.unwrap().value,
+            Some(b"now".to_vec())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn eager_range_watch_ignores_existing_keys_outside_range() -> Result<(), HyperbeeError> {
+        let bee = Hyperbee::from_ram().await?;
+        bee.put(b"outside", Some(b"old")).await?;
+
+        let watch = bee.watch_range_with_options(
+            TraverseConfig {
+                min_value: crate::traverse::LimitValue::Finite(b"target".to_vec()),
+                min_inclusive: true,
+                max_value: crate::traverse::LimitValue::Finite(b"target\xff".to_vec()),
+                max_inclusive: false,
+                ..TraverseConfig::default()
+            },
+            WatchOptions { eager: true },
+        );
+        futures::pin_mut!(watch);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), watch.next())
+                .await
+                .is_err()
+        );
+
+        let next = tokio::time::timeout(Duration::from_secs(2), watch.next());
+        tokio::pin!(next);
+        tokio::task::yield_now().await;
+        bee.put(b"target-a", Some(b"new")).await?;
+        let event = next
+            .await
+            .expect("range watcher should resume on an in-range change")
+            .expect("range watcher should yield after an in-range change")?;
+        assert_eq!(
+            event.current.get_entry(b"target-a").await?.unwrap().value,
+            Some(b"new".to_vec())
         );
         Ok(())
     }

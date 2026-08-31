@@ -122,6 +122,8 @@ pub(crate) struct HypercoreOptions {
     pub(crate) group: Option<[u8; 32]>,
     pub(crate) eager_upgrade: bool,
     pub(crate) allow_fork: bool,
+    #[cfg(feature = "shared-core")]
+    pub(crate) small_wants: bool,
     pub(crate) allow_push: bool,
     pub(crate) push_only: bool,
     pub(crate) always_latest_block: bool,
@@ -151,6 +153,8 @@ impl HypercoreOptions {
             group: None,
             eager_upgrade: true,
             allow_fork: true,
+            #[cfg(feature = "shared-core")]
+            small_wants: false,
             allow_push: false,
             push_only: false,
             always_latest_block: false,
@@ -203,6 +207,8 @@ pub struct Hypercore {
     group: Option<[u8; 32]>,
     #[cfg(feature = "shared-core")]
     replicator_options: crate::replication::ReplicatorOptions,
+    #[cfg(feature = "shared-core")]
+    small_wants: bool,
     skip_flush_count: u8, // autoFlush in Javascript
     header: Header,
     #[cfg(feature = "replication")]
@@ -628,6 +634,8 @@ impl Hypercore {
             wait: options.wait,
             timeout_ms: options.timeout_ms,
             #[cfg(feature = "shared-core")]
+            small_wants: options.small_wants,
+            #[cfg(feature = "shared-core")]
             replicator_options: crate::replication::ReplicatorOptions {
                 min_inflight: options.min_inflight,
                 max_inflight: options.max_inflight,
@@ -748,6 +756,11 @@ impl Hypercore {
         self.replicator_options.clone()
     }
 
+    #[cfg(feature = "shared-core")]
+    pub(crate) const fn small_wants(&self) -> bool {
+        self.small_wants
+    }
+
     /// Flush pending state and close this core. Calling close more than once is harmless.
     pub async fn close(&mut self) -> Result<(), HypercoreError> {
         if self.closed {
@@ -811,6 +824,7 @@ impl Hypercore {
             options.max_inflight = self.replicator_options.max_inflight;
             options.eager_upgrade = self.replicator_options.eager_upgrade;
             options.allow_fork = self.replicator_options.allow_fork;
+            options.small_wants = self.small_wants;
             options.allow_push = self.replicator_options.allow_push;
             options.push_only = self.replicator_options.push_only;
             options.always_latest_block = self.replicator_options.always_latest_block;

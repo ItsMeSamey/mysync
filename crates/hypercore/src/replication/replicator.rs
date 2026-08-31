@@ -600,6 +600,7 @@ pub struct Replicator {
     downloading: bool,
     not_downloading_linger_ms: u64,
     not_downloading_until: Option<Instant>,
+    small_wants: bool,
     requests: Arc<StdMutex<RequestRegistry>>,
     ranges: Arc<StdMutex<RangeRegistry>>,
 }
@@ -646,6 +647,7 @@ impl Replicator {
             downloading: false,
             not_downloading_linger_ms,
             not_downloading_until: None,
+            small_wants: false,
             requests: Arc::new(StdMutex::new(RequestRegistry::default())),
             ranges: Arc::new(StdMutex::new(RangeRegistry::default())),
         }
@@ -908,6 +910,25 @@ impl Replicator {
         Ok(best)
     }
 
+    pub(crate) fn set_initial_small_wants(&mut self, small_wants: bool) {
+        debug_assert!(self.peers.is_empty());
+        self.small_wants = small_wants;
+    }
+
+    /// Select Hypercore's small want batches for peers attached after this call.
+    ///
+    /// The mode cannot change after peer attachment because want identifiers are
+    /// indexed in units of the selected batch width.
+    pub fn set_small_wants(&mut self, small_wants: bool) -> Result<(), HypercoreError> {
+        if !self.peers.is_empty() && self.small_wants != small_wants {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot change SMALL_WANTS mode after peers are attached".into(),
+            });
+        }
+        self.small_wants = small_wants;
+        Ok(())
+    }
+
     /// Attach one transport channel and return its local handshake. The peer is
     /// not scheduler-visible until [`Self::accept_handshake`] authenticates the
     /// remote capability, matching Hypercore's `Peer.onopen` ordering.
@@ -922,7 +943,7 @@ impl Replicator {
             id = id.checked_add(1).unwrap_or(1);
         }
         self.next_peer = id.checked_add(1).unwrap_or(1);
-        let mut peer = Peer::new(is_initiator, handshake_hash);
+        let mut peer = Peer::new_with_small_wants(is_initiator, handshake_hash, self.small_wants);
         // Replicator owns eager upgrade/reorg scheduling. Keep Peer policy
         // disabled here so Sync handling cannot allocate an untracked wire
         // request outside `assigned`/`by_wire`.
@@ -1911,6 +1932,15 @@ mod tests {
         replicator.set_inflight_range(32, 7);
         assert_eq!(replicator.options.min_inflight, 32);
         assert_eq!(replicator.options.max_inflight, 7);
+    }
+
+    #[test]
+    fn small_wants_mode_is_configurable_before_peer_attachment() {
+        let mut replicator = Replicator::with_seed(ReplicatorOptions::default(), 1);
+        replicator.set_small_wants(true).unwrap();
+        assert!(replicator.small_wants);
+        replicator.set_small_wants(false).unwrap();
+        assert!(!replicator.small_wants);
     }
 
     #[test]

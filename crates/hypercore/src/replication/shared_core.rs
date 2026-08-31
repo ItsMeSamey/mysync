@@ -5,7 +5,7 @@ use crate::{
     AppendOptions, AppendOutcome, Hypercore, HypercoreError, Info, PartialKeypair, TruncateOptions,
 };
 use async_broadcast::{InactiveReceiver, Receiver, Sender, broadcast};
-use async_lock::Mutex;
+use async_lock::{Mutex, MutexGuardArc};
 use async_trait::async_trait;
 use compact_encoding::CompactEncoding;
 use futures::{
@@ -630,6 +630,7 @@ struct SessionLocal {
     encryption: StdMutex<SessionEncryption>,
     extensions: StdMutex<HashMap<String, SessionExtensionState>>,
     next_extension_id: AtomicU64,
+    exclusive_guard: StdMutex<Option<MutexGuardArc<()>>>,
 }
 
 /// Raw Hypercore extension message callback.
@@ -791,6 +792,7 @@ struct SessionFamily {
     strong_sessions: AtomicUsize,
     active_sessions: AtomicUsize,
     finding_peers: AtomicUsize,
+    exclusive_sessions: Arc<Mutex<()>>,
 }
 
 /// Monotonic payload transfer counters for one shared Hypercore family.
@@ -1367,6 +1369,7 @@ impl From<Hypercore> for SharedCore {
         let active = core.active();
         let discovery_id = crate::encode_id(&core.discovery_key());
         let mut replicator_options = core.replicator_options();
+        let small_wants = core.small_wants();
         // Core open enters repair mode when the authenticated head exists but
         // its roots are missing. Hypercore JS immediately makes the shared
         // replicator push-only in that state.
@@ -1395,11 +1398,13 @@ impl From<Hypercore> for SharedCore {
             encryption: StdMutex::new(SessionEncryption::Inherit),
             extensions: StdMutex::new(HashMap::new()),
             next_extension_id: AtomicU64::new(1),
+            exclusive_guard: StdMutex::new(None),
         });
         let (mut shutdown, shutdown_receiver) = broadcast(1);
         shutdown.set_await_active(false);
         let shutdown_guard = shutdown_receiver.deactivate();
         let mut replicator = Replicator::with_options(replicator_options);
+        replicator.set_initial_small_wants(small_wants);
         replicator.set_initial_activity(usize::from(active));
         let family = Arc::new(SessionFamily {
             root: state.clone(),
@@ -1423,6 +1428,7 @@ impl From<Hypercore> for SharedCore {
             strong_sessions: AtomicUsize::new(1),
             active_sessions: AtomicUsize::new(usize::from(active)),
             finding_peers: AtomicUsize::new(0),
+            exclusive_sessions: Arc::new(Mutex::new(())),
         });
         Self {
             state,
@@ -2711,6 +2717,36 @@ impl SharedCore {
         Box::pin(self.session_inner(options)).await
     }
 
+    /// Create a session serialized against other exclusive sessions in this core family.
+    ///
+    /// Hypercore JS exposes this as `core.session({ exclusive: true })`. Rust keeps
+    /// [`SessionOptions`] source-compatible by making exclusivity an explicit
+    /// constructor instead of adding another required public struct field. Ordinary
+    /// sessions remain available while an exclusive session is open; only other
+    /// exclusive sessions wait for the guard to be released.
+    pub async fn exclusive_session(
+        &self,
+        options: SessionOptions,
+    ) -> Result<Self, HypercoreError> {
+        self.ensure_open()?;
+        // Hypercore JS only enters Core.lockExclusive() when the effective
+        // child session is not explicitly read-only. `session()` inherits the
+        // parent's readonly capability when `writable` is omitted, so mirror
+        // that resolution before taking the family-wide exclusive lease.
+        let readonly = options.writable.map_or(self.readonly, |writable| !writable);
+        if readonly {
+            return self.session(options).await;
+        }
+        let exclusive_guard = self.family.exclusive_sessions.clone().lock_arc().await;
+        let session = self.session(options).await?;
+        *session
+            .local
+            .exclusive_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(exclusive_guard);
+        Ok(session)
+    }
+
     async fn session_inner(&self, options: SessionOptions) -> Result<Self, HypercoreError> {
         self.ensure_open()?;
         if options.push_only {
@@ -3015,6 +3051,7 @@ impl SharedCore {
             encryption: StdMutex::new(session_encryption),
             extensions: StdMutex::new(HashMap::new()),
             next_extension_id: AtomicU64::new(1),
+            exclusive_guard: StdMutex::new(None),
         });
         let activate_root = {
             let _lifecycle = self
@@ -5063,6 +5100,11 @@ impl SharedCore {
         {
             if let Some(local) = handle.upgrade() {
                 local.closed.store(true, Ordering::Release);
+                local
+                    .exclusive_guard
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
                 local.active.store(false, Ordering::Release);
                 local.finding_peers.store(0, Ordering::Release);
                 local.active_requests.clear();
@@ -5090,6 +5132,11 @@ impl SharedCore {
         if self.local.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        self.local
+            .exclusive_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         self.local.active_requests.clear();
         let _ = self.local.close_signal.try_broadcast(());
         let (update_root_active, last_strong) = {
@@ -5121,6 +5168,11 @@ impl SharedCore {
                 for handle in handles.iter() {
                     if let Some(local) = handle.upgrade() {
                         local.closed.store(true, Ordering::Release);
+                        local
+                            .exclusive_guard
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
                         local.active.store(false, Ordering::Release);
                         local.finding_peers.store(0, Ordering::Release);
                         local.active_requests.clear();
@@ -5627,6 +5679,94 @@ mod tests {
         assert_eq!(core.get(1).await.unwrap(), Some(b"b".to_vec()));
         session.close().await.unwrap();
         assert!(!core.closed());
+    }
+
+    #[async_std::test]
+    async fn exclusive_sessions_serialize_without_blocking_ordinary_sessions() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let first = core
+            .exclusive_session(SessionOptions::default())
+            .await
+            .unwrap();
+
+        let acquired = Arc::new(AtomicBool::new(false));
+        let acquired_second = acquired.clone();
+        let second_core = core.clone();
+        let second = async_std::task::spawn(async move {
+            let session = second_core
+                .exclusive_session(SessionOptions::default())
+                .await
+                .unwrap();
+            acquired_second.store(true, Ordering::Release);
+            session
+        });
+
+        async_std::task::sleep(Duration::from_millis(50)).await;
+        assert!(!acquired.load(Ordering::Acquire));
+
+        let ordinary = core.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(ordinary.length().await.unwrap(), 1);
+        ordinary.close().await.unwrap();
+
+        first.close().await.unwrap();
+        let second = async_std::future::timeout(Duration::from_secs(1), second)
+            .await
+            .expect("second exclusive session should acquire after close");
+        assert!(acquired.load(Ordering::Acquire));
+        second.close().await.unwrap();
+        core.close().await.unwrap();
+    }
+
+    #[async_std::test]
+    async fn readonly_exclusive_sessions_do_not_enter_the_exclusive_queue() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let first = core
+            .exclusive_session(SessionOptions::default())
+            .await
+            .unwrap();
+
+        let readonly = async_std::future::timeout(
+            Duration::from_secs(1),
+            core.exclusive_session(SessionOptions {
+                writable: Some(false),
+                ..SessionOptions::default()
+            }),
+        )
+        .await
+        .expect("read-only exclusive session must not wait on writable exclusive sessions")
+        .unwrap();
+        assert!(!readonly.writable());
+
+        readonly.close().await.unwrap();
+        first.close().await.unwrap();
+        core.close().await.unwrap();
+    }
+
+    #[async_std::test]
+    async fn closing_exclusive_session_clone_releases_exclusive_queue() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let first = core
+            .exclusive_session(SessionOptions::default())
+            .await
+            .unwrap();
+        let first_clone = first.clone();
+
+        let second_core = core.clone();
+        let second = async_std::task::spawn(async move {
+            second_core
+                .exclusive_session(SessionOptions::default())
+                .await
+                .unwrap()
+        });
+
+        async_std::task::sleep(Duration::from_millis(50)).await;
+        first_clone.close().await.unwrap();
+        let second = async_std::future::timeout(Duration::from_secs(1), second)
+            .await
+            .expect("closing any clone should release the session-local exclusive guard");
+        assert!(first.closed());
+        second.close().await.unwrap();
+        core.close().await.unwrap();
     }
 
     #[async_std::test]

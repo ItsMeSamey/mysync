@@ -153,6 +153,16 @@ impl HypercoreBuilder {
         self
     }
 
+    #[cfg(feature = "shared-core")]
+    /// Use Hypercore's `SMALL_WANTS` request batching for newly attached peers.
+    ///
+    /// This is the typed Rust equivalent of `Hypercore.enable(Hypercore.SMALL_WANTS)`,
+    /// scoped to this core instead of mutating process-global protocol state.
+    pub fn small_wants(mut self, small_wants: bool) -> Self {
+        self.options.small_wants = small_wants;
+        self
+    }
+
     /// Accept and advertise unsolicited proof pushes.
     pub fn allow_push(mut self, allow_push: bool) -> Self {
         self.options.allow_push = allow_push;

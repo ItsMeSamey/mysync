@@ -496,6 +496,14 @@ pub struct Peer {
 impl Peer {
     /// Create state for one Hypercore replication channel.
     pub fn new(is_initiator: bool, handshake_hash: [u8; 64]) -> Self {
+        Self::new_with_small_wants(is_initiator, handshake_hash, false)
+    }
+
+    pub(crate) fn new_with_small_wants(
+        is_initiator: bool,
+        handshake_hash: [u8; 64],
+        small_wants: bool,
+    ) -> Self {
         Self {
             is_initiator,
             handshake_hash,
@@ -527,7 +535,7 @@ impl Peer {
             last_upgradable_length: 0,
             last_upgradable_fork: 0,
             availability: RemoteAvailability::default(),
-            wants: LocalWants::default(),
+            wants: LocalWants::new(small_wants),
             next_want_handle: 1,
             want_handles: BTreeMap::new(),
             remote_wants: RemoteWants::default(),
@@ -2034,6 +2042,14 @@ fn invalid_request_backoff(times: usize) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_small_wants_mode_selects_js_small_batch_width() {
+        let compat = Peer::new(false, [0u8; 64]);
+        let small = Peer::new_with_small_wants(false, [0u8; 64], true);
+        assert_eq!(compat.wants.batch_bits(), 2_097_152);
+        assert_eq!(small.wants.batch_bits(), 4_096);
+    }
 
     async fn compatible_writer_and_reader() -> (Hypercore, Hypercore) {
         let writer = crate::HypercoreBuilder::new(crate::Storage::new_memory().await.unwrap())

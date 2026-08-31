@@ -736,6 +736,7 @@ struct SessionLocal {
     active: AtomicBool,
     finding_peers: AtomicUsize,
     waits: AtomicU64,
+    exclusive: AtomicBool,
     marking: AtomicBool,
     closed: AtomicBool,
     active_requests: RequestContext,
@@ -2021,6 +2022,7 @@ impl From<Hypercore> for SharedCore {
             active: AtomicBool::new(active),
             finding_peers: AtomicUsize::new(0),
             waits: AtomicU64::new(0),
+            exclusive: AtomicBool::new(false),
             marking: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             active_requests: RequestContext::new(),
@@ -3079,6 +3081,14 @@ impl SharedCore {
         self.local.waits.load(Ordering::Acquire)
     }
 
+    /// Whether this session was opened as a writable exclusive session.
+    ///
+    /// Hypercore JS retains the public `exclusive` flag after close. Explicitly
+    /// read-only sessions never enter the exclusive queue and keep this false.
+    pub fn exclusive(&self) -> bool {
+        self.local.exclusive.load(Ordering::Acquire)
+    }
+
     /// Wait for initial opening to complete.
     ///
     /// `SharedCore` is only constructed from an already-open `Hypercore`, so this
@@ -3745,6 +3755,7 @@ impl SharedCore {
             .exclusive_guard
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(exclusive_guard);
+        session.local.exclusive.store(true, Ordering::Release);
         Ok(session)
     }
 
@@ -4056,6 +4067,7 @@ impl SharedCore {
             active: AtomicBool::new(active),
             finding_peers: AtomicUsize::new(0),
             waits: AtomicU64::new(0),
+            exclusive: AtomicBool::new(false),
             marking: AtomicBool::new(marking),
             closed: AtomicBool::new(false),
             active_requests: RequestContext::new(),
@@ -4212,6 +4224,7 @@ impl SharedCore {
         }
 
         let encryption = self.encryption_mode();
+        let exclusive = self.exclusive();
         let value_encoding = self
             .local
             .value_encoding
@@ -4255,6 +4268,7 @@ impl SharedCore {
             encode_batch,
         };
         let moved = destination.session(options).await?;
+        moved.local.exclusive.store(exclusive, Ordering::Release);
         match encryption {
             SessionEncryption::Inherit => moved.inherit_encryption()?,
             SessionEncryption::Disabled => moved.set_encryption(None)?,
@@ -5769,11 +5783,11 @@ impl SharedCore {
         options: SweepOptions,
     ) -> Result<crate::ClearOutcome, HypercoreError> {
         self.ensure_open()?;
-        if options.batch_size == 0 {
-            return Err(HypercoreError::BadArgument {
-                context: "sweep batchSize must be greater than zero".into(),
-            });
-        }
+        // Hypercore JS does not reject batchSize=0. Its `clearing.length >=
+        // batchSize` check simply flushes every queued clear immediately. The
+        // Rust storage engine serializes the same mutations, so zero is a valid
+        // compatibility value even though batching is otherwise an execution hint.
+        let _batch_size = options.batch_size;
         if self.snapshotted() {
             return Err(HypercoreError::InvalidOperation {
                 context: "Cannot sweep a snapshot".into(),
@@ -8484,6 +8498,7 @@ mod tests {
             .exclusive_session(SessionOptions::default())
             .await
             .unwrap();
+        assert!(first.exclusive());
 
         let acquired = Arc::new(AtomicBool::new(false));
         let acquired_second = acquired.clone();
@@ -8501,10 +8516,12 @@ mod tests {
         assert!(!acquired.load(Ordering::Acquire));
 
         let ordinary = core.session(SessionOptions::default()).await.unwrap();
+        assert!(!ordinary.exclusive());
         assert_eq!(ordinary.length().await.unwrap(), 1);
         ordinary.close().await.unwrap();
 
         first.close().await.unwrap();
+        assert!(first.exclusive(), "JS retains the exclusive property after close");
         let second = async_std::future::timeout(Duration::from_secs(1), second)
             .await
             .expect("second exclusive session should acquire after close");
@@ -8532,6 +8549,7 @@ mod tests {
         .expect("read-only exclusive session must not wait on writable exclusive sessions")
         .unwrap();
         assert!(!readonly.writable());
+        assert!(!readonly.exclusive());
 
         readonly.close().await.unwrap();
         first.close().await.unwrap();
@@ -10065,6 +10083,20 @@ mod tests {
         assert!(!core.marking());
         assert!(!core.has(0).await.unwrap());
         assert!(!core.has(1).await.unwrap());
+    }
+
+    #[async_std::test]
+    async fn sweep_accepts_zero_batch_size_like_javascript() {
+        let core = SharedCore::from(core_with(&[b"a", b"b", b"c"]).await);
+        core.start_marking().await.unwrap();
+        core.mark_block(1, 2).await.unwrap();
+        core.sweep_with_options(SweepOptions { batch_size: 0 })
+            .await
+            .unwrap();
+
+        assert!(!core.has(0).await.unwrap());
+        assert!(core.has(1).await.unwrap());
+        assert!(!core.has(2).await.unwrap());
     }
 
     #[async_std::test]

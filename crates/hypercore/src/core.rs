@@ -116,6 +116,8 @@ pub(crate) struct HypercoreOptions {
     pub(crate) encryption_key: Option<[u8; 32]>,
     pub(crate) encryption_is_block_key: bool,
     pub(crate) open: bool,
+    pub(crate) overwrite: bool,
+    pub(crate) force: bool,
     pub(crate) wait: bool,
     pub(crate) timeout_ms: u64,
     pub(crate) active: bool,
@@ -147,6 +149,8 @@ impl HypercoreOptions {
             encryption_key: None,
             encryption_is_block_key: false,
             open: false,
+            overwrite: false,
+            force: false,
             wait: true,
             timeout_ms: 0,
             active: true,
@@ -275,6 +279,24 @@ pub struct Info {
     pub storage: Option<StorageUsage>,
 }
 
+async fn existing_storage_key(storage: &mut Storage) -> Result<Option<[u8; 32]>, HypercoreError> {
+    let instructions = match Oplog::open(&None, &None, &None, false, false, true, None) {
+        Ok(Either::Left(instructions)) => instructions,
+        Ok(Either::Right(outcome)) => return Ok(Some(outcome.header.key)),
+        Err(HypercoreError::EmptyStorage { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let infos = storage.read_infos(&instructions).await?;
+    match Oplog::open(&None, &None, &None, false, false, true, Some(&infos)) {
+        Ok(Either::Right(outcome)) => Ok(Some(outcome.header.key)),
+        Ok(Either::Left(_)) => Err(HypercoreError::InvalidOperation {
+            context: "Could not inspect existing oplog".into(),
+        }),
+        Err(HypercoreError::EmptyStorage { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 impl Hypercore {
     /// Creates/opens new hypercore using given storage and options
     pub(crate) async fn new(
@@ -302,6 +324,35 @@ impl Hypercore {
                 secret: Some(signing_key),
             })
         };
+
+        // Hypercore JS treats overwrite as creation, not as an alternate way to open an
+        // existing core. `createIfMissing: false` therefore rejects overwrite even when
+        // storage currently contains a valid core.
+        if options.overwrite && options.open {
+            return Err(HypercoreError::EmptyStorage {
+                store: crate::Store::Oplog,
+            });
+        }
+
+        let force_overwrite = if options.force {
+            if let Some(expected_key) = options.key {
+                existing_storage_key(&mut storage)
+                    .await?
+                    .is_some_and(|stored_key| stored_key != expected_key)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if force_overwrite && options.open {
+            return Err(HypercoreError::EmptyStorage {
+                store: crate::Store::Oplog,
+            });
+        }
+        if options.overwrite || force_overwrite {
+            storage.reset_for_overwrite().await?;
+        }
 
         // Public Hypercore defaults to manifest-keyed identity. The JS wrapper passes
         // `compat: opts.compat === true` into Core, so legacy signer-key identity is opt-in.
@@ -2762,6 +2813,16 @@ impl Hypercore {
         }
     }
 
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn finish_recovery(&mut self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        if self.header.hints.recovering == 0 {
+            return Ok(());
+        }
+        self.header.hints.recovering = 0;
+        self.flush_bitfield_and_tree_and_oplog(false).await
+    }
+
     /// Whether the core opened with an incomplete Merkle root set and is restricted to repair operations.
     pub const fn repair_mode(&self) -> bool {
         self.repair_mode
@@ -4664,6 +4725,162 @@ fn repair_contiguous_length(
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn empty_storage_uses_js_storage_empty_code() {
+        assert_eq!(
+            HypercoreError::EmptyStorage {
+                store: crate::Store::Oplog,
+            }
+            .code(),
+            "STORAGE_EMPTY"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_std::test]
+    async fn overwrite_replaces_existing_disk_core() -> Result<(), HypercoreError> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("overwrite-core");
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut original = crate::HypercoreBuilder::new(storage).build().await?;
+        original.append(b"old").await?;
+        let old_key = *original.key();
+        original.close().await?;
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut replacement = crate::HypercoreBuilder::new(storage)
+            .overwrite(true)
+            .build()
+            .await?;
+        assert_ne!(*replacement.key(), old_key);
+        assert_eq!(replacement.length(), 0);
+        assert_eq!(replacement.get(0).await?, None);
+        let replacement_key = *replacement.key();
+        replacement.close().await?;
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut reopened = crate::HypercoreBuilder::new(storage)
+            .key(replacement_key)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened.length(), 0);
+        assert_eq!(*reopened.key(), replacement_key);
+        reopened.close().await?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    #[async_std::test]
+    async fn overwrite_rebinds_corestore_to_replacement_discovery_key()
+    -> Result<(), HypercoreError> {
+        let temp = tempfile::tempdir()?;
+        let handle = crate::CorestoreHandle::open(temp.path())?;
+
+        let storage = Storage::new_corestore(&handle, None).await?;
+        let mut original = crate::HypercoreBuilder::new(storage).build().await?;
+        original.append(b"old-corestore").await?;
+        let old_discovery_key = original.discovery_key();
+        original.close().await?;
+
+        let storage = Storage::new_corestore(&handle, Some(old_discovery_key)).await?;
+        let mut replacement = crate::HypercoreBuilder::new(storage)
+            .overwrite(true)
+            .build()
+            .await?;
+        let replacement_key = *replacement.key();
+        let replacement_discovery_key = replacement.discovery_key();
+        assert_ne!(replacement_discovery_key, old_discovery_key);
+        assert_eq!(replacement.length(), 0);
+        replacement.close().await?;
+
+        assert!(!handle.has_core(old_discovery_key, false)?);
+        assert!(handle.has_core(replacement_discovery_key, false)?);
+        let storage = Storage::new_corestore(&handle, Some(replacement_discovery_key)).await?;
+        let mut reopened = crate::HypercoreBuilder::new(storage)
+            .key(replacement_key)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened.length(), 0);
+        reopened.close().await?;
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_std::test]
+    async fn force_only_overwrites_on_explicit_key_mismatch() -> Result<(), HypercoreError> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("force-core");
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut original = crate::HypercoreBuilder::new(storage).build().await?;
+        original.append(b"kept").await?;
+        let old_key = *original.key();
+        original.close().await?;
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut matching = crate::HypercoreBuilder::new(storage)
+            .key(old_key)
+            .force(true)
+            .build()
+            .await?;
+        assert_eq!(matching.length(), 1);
+        assert_eq!(matching.get(0).await?.as_deref(), Some(b"kept".as_slice()));
+        matching.close().await?;
+
+        let replacement_key = [0x5a; 32];
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut replacement = crate::HypercoreBuilder::new(storage)
+            .key(replacement_key)
+            .force(true)
+            .build()
+            .await?;
+        assert_eq!(*replacement.key(), replacement_key);
+        assert_eq!(replacement.length(), 0);
+        assert_eq!(replacement.get(0).await?, None);
+        replacement.close().await?;
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_std::test]
+    async fn overwrite_with_open_existing_is_non_destructive_storage_empty()
+    -> Result<(), HypercoreError> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("open-overwrite-core");
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut original = crate::HypercoreBuilder::new(storage).build().await?;
+        original.append(b"survives").await?;
+        let old_key = *original.key();
+        original.close().await?;
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let error = crate::HypercoreBuilder::new(storage)
+            .open(true)
+            .overwrite(true)
+            .build()
+            .await
+            .expect_err("createIfMissing=false plus overwrite must reject");
+        assert_eq!(error.code(), "STORAGE_EMPTY");
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut reopened = crate::HypercoreBuilder::new(storage)
+            .key(old_key)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened.length(), 1);
+        assert_eq!(
+            reopened.get(0).await?.as_deref(),
+            Some(b"survives".as_slice())
+        );
+        reopened.close().await?;
+        Ok(())
+    }
+
     #[async_std::test]
     async fn failed_oplog_append_write_restores_entry_offset_for_retry()
     -> Result<(), HypercoreError> {
@@ -5181,6 +5398,34 @@ pub(crate) mod tests {
             .build()
             .await?;
         assert_eq!(reopened_again.contiguous_length(), 3);
+        Ok(())
+    }
+
+    #[cfg(feature = "shared-core")]
+    #[async_std::test]
+    async fn finishing_recovery_clears_and_persists_the_recovery_hint()
+    -> Result<(), HypercoreError> {
+        let mut core = create_hypercore_with_data(2).await?;
+        core.header.hints.recovering = 1;
+        core.flush().await?;
+
+        let storage = std::mem::replace(&mut core.storage, Storage::new_memory().await?);
+        drop(core);
+        let mut reopened = crate::HypercoreBuilder::new(storage)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened.recovering(), 1);
+        reopened.finish_recovery().await?;
+        assert_eq!(reopened.recovering(), 0);
+
+        let storage = std::mem::replace(&mut reopened.storage, Storage::new_memory().await?);
+        drop(reopened);
+        let reopened_again = crate::HypercoreBuilder::new(storage)
+            .open(true)
+            .build()
+            .await?;
+        assert_eq!(reopened_again.recovering(), 0);
         Ok(())
     }
 

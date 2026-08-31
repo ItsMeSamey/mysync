@@ -520,6 +520,7 @@ pub struct ReplicatorStep {
     pub outgoing: Vec<(PeerId, WireMessage)>,
     /// Application-visible observations from the addressed peer.
     pub events: Vec<PeerEvent>,
+    pub(crate) reorg_truncate: Option<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -1000,6 +1001,10 @@ impl Replicator {
         Ok(outgoing)
     }
 
+    pub(crate) fn peer_opened(&self, id: PeerId) -> bool {
+        self.peers.get(&id).is_some_and(|peer| peer.opened)
+    }
+
     /// Detach a peer. Requests owned by it remain pending and can be assigned to
     /// another peer on the next scheduling pass.
     pub fn remove_peer(&mut self, id: PeerId) -> bool {
@@ -1216,6 +1221,32 @@ impl Replicator {
         Ok(outgoing)
     }
 
+    /// Whether the selected recovery peers currently satisfy HypercoreStorage's
+    /// recovery barrier. At least one opened peer must participate; no selected peer
+    /// may be ahead of the local head, and zero-length peers must have completed an
+    /// authenticated Sync before they count as stable.
+    pub(crate) fn recovery_peers_ready(
+        &self,
+        local_length: u64,
+        selected: Option<&BTreeSet<PeerId>>,
+    ) -> bool {
+        let mut found = false;
+        for (id, attached) in &self.peers {
+            if !attached.opened || selected.is_some_and(|selected| !selected.contains(id)) {
+                continue;
+            }
+            found = true;
+            let peer = &attached.peer;
+            if peer.remote_length > local_length {
+                return false;
+            }
+            if peer.remote_length == 0 && !peer.remote_synced {
+                return false;
+            }
+        }
+        found
+    }
+
     /// Whether an attached `update()` request still has a JS-visible reason to
     /// wait. Hypercore resolves an upgrade request to `false` once peer
     /// discovery is exhausted, opened peers are synced, no compatible upgrade
@@ -1427,6 +1458,7 @@ impl Replicator {
         self.invalid_requests = self.invalid_requests.saturating_add(invalid_uploads as u64);
         let uploads = uploads?;
         let reorg_truncate = peer_step.reorg_truncate;
+        step.reorg_truncate = reorg_truncate;
         step.outgoing
             .extend(peer_step.outgoing.into_iter().map(|message| (id, message)));
         step.events = peer_step.events;
@@ -1941,6 +1973,29 @@ mod tests {
         assert!(replicator.small_wants);
         replicator.set_small_wants(false).unwrap();
         assert!(!replicator.small_wants);
+    }
+
+    #[test]
+    fn recovery_peer_barrier_matches_javascript_rules() {
+        let mut replicator = Replicator::with_seed(ReplicatorOptions::default(), 1);
+        let peer = Peer::new(false, [0; 64]);
+        let mut attached = AttachedPeer::new(peer, DEFAULT_MIN_INFLIGHT);
+        attached.opened = true;
+        replicator.peers.insert(7, attached);
+
+        assert!(!replicator.recovery_peers_ready(4, None));
+        replicator.peers.get_mut(&7).unwrap().peer.remote_synced = true;
+        assert!(replicator.recovery_peers_ready(4, None));
+
+        replicator.peers.get_mut(&7).unwrap().peer.remote_length = 5;
+        assert!(!replicator.recovery_peers_ready(4, None));
+        replicator.peers.get_mut(&7).unwrap().peer.remote_length = 4;
+        assert!(replicator.recovery_peers_ready(4, None));
+
+        let selected = BTreeSet::from([8]);
+        assert!(!replicator.recovery_peers_ready(4, Some(&selected)));
+        let selected = BTreeSet::from([7]);
+        assert!(replicator.recovery_peers_ready(4, Some(&selected)));
     }
 
     #[test]

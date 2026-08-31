@@ -1502,6 +1502,9 @@ impl Replicator {
         &mut self,
         core: &mut Hypercore,
     ) -> Result<Vec<(PeerId, WireMessage)>, HypercoreError> {
+        if core.frozen() {
+            return Ok(Vec::new());
+        }
         let linger_expired = self.expire_downloading_linger();
         let mut outgoing = if linger_expired {
             self.upgrade_sync_frames(core)
@@ -1547,6 +1550,21 @@ impl Replicator {
             if peer_step.conflict_cleared {
                 peer.paused = false;
             }
+            if peer_step
+                .events
+                .iter()
+                .any(|event| matches!(event, PeerEvent::Conflict { .. }))
+            {
+                // Core.checkConflict freezes before this event in Hypercore JS.
+                // Do not service queued uploads or schedule fresh work after the
+                // authenticated conflict; SharedCore will publish the conflict
+                // and close the whole family.
+                for attached in self.peers.values_mut() {
+                    attached.paused = true;
+                }
+                step.events = peer_step.events;
+                return Ok(step);
+            }
             let invalid_before = peer.peer.invalid_requests();
             let active = !peer.paused;
             let uploads = peer
@@ -1576,7 +1594,8 @@ impl Replicator {
             Vec::new()
         };
         self.invalid_requests = self.invalid_requests.saturating_add(invalid_uploads as u64);
-        let uploads = uploads?;
+        let (uploads, invalid_request_events) = uploads?;
+        peer_step.events.extend(invalid_request_events);
         let mut reorg_truncate = peer_step.reorg_truncate;
         if let Some(batch) = peer_step.completed_reorg.take() {
             if self.should_apply_completed_reorg() {

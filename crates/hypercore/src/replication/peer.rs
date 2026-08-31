@@ -53,12 +53,22 @@ pub enum PeerEvent {
         length: u64,
         /// Fork on which the conflict was detected.
         fork: u64,
+        /// Authenticated remote proof that established the conflict.
+        proof: Proof,
     },
     /// Remote proof data failed protocol/authentication verification.
     InvalidData {
         /// Request identifier associated with the invalid proof.
         request: u64,
         /// Verification error description.
+        error: String,
+    },
+    /// Remote sent a malformed or unsupported request.
+    InvalidRequest {
+        /// The offending wire request, after the same push-range normalization
+        /// Hypercore JS applies before proof construction.
+        request: WireRequest,
+        /// Validation error description.
         error: String,
     },
     /// Legacy Hypercore extension message.
@@ -1428,7 +1438,9 @@ impl Peer {
         core: &mut Hypercore,
         max: usize,
     ) -> Result<Vec<WireMessage>, HypercoreError> {
-        self.drain_uploads_active(core, max, true).await
+        self.drain_uploads_active(core, max, true)
+            .await
+            .map(|(messages, _)| messages)
     }
 
     pub(crate) async fn drain_uploads_active(
@@ -1436,7 +1448,7 @@ impl Peer {
         core: &mut Hypercore,
         max: usize,
         active: bool,
-    ) -> Result<Vec<WireMessage>, HypercoreError> {
+    ) -> Result<(Vec<WireMessage>, Vec<PeerEvent>), HypercoreError> {
         if core.repair_mode() {
             // Hypercore JS drops outstanding uploads without replying once tree
             // repair mode is active. Keeping them queued would retain stale
@@ -1444,13 +1456,14 @@ impl Peer {
             self.remote_requests.clear();
             self.receiver_priority.clear();
             self.receiver_queue.clear();
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         if max == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         let mut outgoing = Vec::new();
+        let mut events = Vec::new();
         for _ in 0..max {
             let Some(request) = self.next_remote_request() else {
                 break;
@@ -1516,6 +1529,10 @@ impl Peer {
                             .invalid_requests
                             .checked_add(1)
                             .unwrap_or(MAX_INVALID_REQUESTS);
+                        events.push(PeerEvent::InvalidRequest {
+                            request: request.clone(),
+                            error: err.to_string(),
+                        });
                         if self.invalid_requests >= MAX_INVALID_REQUESTS {
                             return Err(err);
                         }
@@ -1543,7 +1560,7 @@ impl Peer {
                 }
             }
         }
-        Ok(outgoing)
+        Ok((outgoing, events))
     }
 
     /// Number of live inbound requests waiting for fulfilment.
@@ -1669,6 +1686,7 @@ impl Peer {
                             step.events.push(PeerEvent::Conflict {
                                 length,
                                 fork: data.fork,
+                                proof,
                             });
                             return Ok(step);
                         }

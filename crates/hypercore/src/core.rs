@@ -215,6 +215,9 @@ pub struct Hypercore {
     marks: Bitfield,
     marking: bool,
     repair_mode: bool,
+    // Hypercore 11 conflict freeze is process-local. hypercore-storage 3.2.0
+    // has no persisted auth field for it, so reopening intentionally clears it.
+    frozen: bool,
     closed: bool,
     active: bool,
     wait: bool,
@@ -695,6 +698,7 @@ impl Hypercore {
             marks,
             marking: false,
             repair_mode,
+            frozen: false,
             closed: false,
             active: options.active,
             wait: options.wait,
@@ -1216,6 +1220,7 @@ impl Hypercore {
         self.block_store = BlockStore::default();
         self.group = group;
         self.repair_mode = repair_mode;
+        self.frozen = false;
         self.skip_flush_count = 0;
         if let Some(encryption) = self.encryption.as_mut() {
             encryption.reload(&self.key, compat);
@@ -2847,6 +2852,14 @@ impl Hypercore {
         self.repair_mode
     }
 
+    /// Whether an authenticated same-fork conflict froze this in-memory core.
+    /// The flag deliberately does not survive reopen, matching Hypercore 11.35.2
+    /// with hypercore-storage 3.2.0.
+    #[cfg(feature = "replication")]
+    pub(crate) const fn frozen(&self) -> bool {
+        self.frozen
+    }
+
     #[cfg(feature = "replication")]
     pub(crate) async fn update_remote_contiguous_length(
         &mut self,
@@ -4132,11 +4145,15 @@ impl Hypercore {
             .map_err(|_| HypercoreError::InvalidChecksum {
                 context: "Remote tree hash was not 32 bytes".into(),
             })?;
-        Ok(if local_hash == remote_hash {
-            ConflictCheck::NoConflict
+        if local_hash == remote_hash {
+            Ok(ConflictCheck::NoConflict)
         } else {
-            ConflictCheck::Conflict
-        })
+            // Hypercore 11 freezes the live Core before publishing `conflict`.
+            // Its pinned storage schema drops the attempted `frozen` auth field,
+            // therefore this is intentionally process-local.
+            self.frozen = true;
+            Ok(ConflictCheck::Conflict)
+        }
     }
 
     /// Verify the signed head of a newer fork and initialize common-ancestor discovery.

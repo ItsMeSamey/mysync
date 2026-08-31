@@ -1,6 +1,8 @@
 //! Shared Hypercore sessions with Hypercore 11-style branch, snapshot, and commit semantics.
 
-use crate::messages::{Proof, RequestBlock, RequestSeek, RequestUpgrade, WireHandshake};
+use crate::messages::{
+    Proof, RequestBlock, RequestSeek, RequestUpgrade, WireData, WireHandshake, WireRequest,
+};
 use crate::{
     AppendOptions, AppendOutcome, Hypercore, HypercoreError, Info, PartialKeypair, TruncateOptions,
     VerifiedTree,
@@ -992,6 +994,36 @@ pub enum HypercoreEvent {
     },
     /// An authenticated repair proof could not reconstruct a valid local tree.
     RepairFailed,
+    /// Two authenticated histories on the same fork disagree. Hypercore 11
+    /// publishes this before closing every session in the family.
+    Conflict {
+        /// Conflicting authenticated length.
+        length: u64,
+        /// Fork on which the conflict was detected.
+        fork: u64,
+        /// The authenticated remote proof that established the conflict.
+        proof: Arc<Proof>,
+    },
+    /// Remote proof data failed protocol/authentication verification.
+    VerificationError {
+        /// Verification error description.
+        error: String,
+        /// Wire request identifier associated with the response.
+        request: u64,
+        /// Raw response that failed verification.
+        response: WireData,
+        /// Source peer.
+        peer: PeerId,
+    },
+    /// Remote sent a malformed or unsupported request.
+    InvalidRequest {
+        /// Validation error description.
+        error: String,
+        /// Offending request after push-range normalization.
+        request: WireRequest,
+        /// Source peer.
+        peer: PeerId,
+    },
     /// This session handle closed.
     Close,
 }
@@ -1116,6 +1148,80 @@ impl SessionFamily {
         // notification is therefore meaningful even when the resulting length did
         // not grow (for example, an atom overwriting a concurrently appended tail).
         self.broadcast_state(state, HypercoreEvent::Append);
+    }
+
+    async fn close_after_conflict(&self) {
+        {
+            let _lifecycle = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.closing.store(true, Ordering::Release);
+            self.finding_peers.store(0, Ordering::Release);
+            self.strong_sessions.store(0, Ordering::Release);
+            self.active_sessions.store(0, Ordering::Release);
+        }
+
+        {
+            let mut replicator = self.replicator.lock().await;
+            for peer in replicator.peer_ids() {
+                replicator.remove_peer(peer);
+            }
+        }
+        self.replication_outgoing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+
+        let branches: Vec<Arc<BranchState>> = self
+            .branches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for branch in branches {
+            let _ = branch.core.lock().await.close().await;
+        }
+        self.named
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.branches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+
+        let mut handles = self
+            .handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for handle in handles.iter() {
+            if let Some(local) = handle.upgrade() {
+                local.closed.store(true, Ordering::Release);
+                local
+                    .exclusive_guard
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                local.active.store(false, Ordering::Release);
+                local.finding_peers.store(0, Ordering::Release);
+                local.active_requests.clear();
+                // Conflict has already been published. Closing the streams here
+                // preserves JS event order: `conflict` then `close`.
+                local.close_event_streams();
+                let _ = local.close_signal.try_broadcast(());
+            }
+        }
+        handles.clear();
+        drop(handles);
+
+        let _ = self.shutdown.try_broadcast(());
+        let _ = self.root.lock().await.close().await;
     }
 
     fn record_transfer(&self, uploaded: bool, index: u64, bytes: u64) {
@@ -2416,6 +2522,10 @@ impl SharedCore {
             return Ok(Vec::new());
         }
         self.ensure_open()?;
+        let received_data = match &message {
+            WireMessage::Data(data) => Some(data.clone()),
+            _ => None,
+        };
         let received_payload = match &message {
             WireMessage::Data(data) => data.block.as_ref().and_then(|block| {
                 block
@@ -2452,6 +2562,47 @@ impl SharedCore {
         let learned_manifest = !had_manifest && root.manifest().is_some();
         drop(replicator);
         drop(root);
+
+        let conflict = step.events.iter().find_map(|event| match event {
+            PeerEvent::Conflict {
+                length,
+                fork,
+                proof,
+            } => Some((*length, *fork, Arc::new(proof.clone()))),
+            _ => None,
+        });
+        if let Some((length, fork, proof)) = conflict {
+            self.family.broadcast_all(HypercoreEvent::Conflict {
+                length,
+                fork,
+                proof,
+            });
+            self.family.close_after_conflict().await;
+            return Ok(step.events);
+        }
+
+        if let Some(response) = received_data {
+            for event in &step.events {
+                if let PeerEvent::InvalidData { request, error } = event {
+                    self.family.broadcast_all(HypercoreEvent::VerificationError {
+                        error: error.clone(),
+                        request: *request,
+                        response: response.clone(),
+                        peer,
+                    });
+                }
+            }
+        }
+        for event in &step.events {
+            if let PeerEvent::InvalidRequest { request, error } = event {
+                self.family.broadcast_all(HypercoreEvent::InvalidRequest {
+                    error: error.clone(),
+                    request: request.clone(),
+                    peer,
+                });
+            }
+        }
+
         if let Some((index, bytes)) = received_payload
             && step
                 .events
@@ -6362,6 +6513,170 @@ mod tests {
             _context: EncryptionContext,
         ) -> Result<(), HypercoreError> {
             Ok(())
+        }
+    }
+
+    #[async_std::test]
+    async fn authenticated_conflict_emits_before_close_and_freezes_family() {
+        let signing_key = generate_signing_key();
+        let pair = PartialKeypair {
+            public: signing_key.verifying_key(),
+            secret: Some(signing_key),
+        };
+        let mut local = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key_pair(pair.clone())
+            .build()
+            .await
+            .unwrap();
+        let mut remote = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key_pair(pair)
+            .build()
+            .await
+            .unwrap();
+        local.append(b"local").await.unwrap();
+        remote.append(b"remote").await.unwrap();
+        let proof = remote
+            .create_replication_proof_with_manifest(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade { start: 0, length: 1 }),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let core = SharedCore::from(local);
+        let sibling = core.session(SessionOptions::default()).await.unwrap();
+        let mut root_events = core.subscribe_events();
+        let mut sibling_events = sibling.subscribe_events();
+        let (peer, _) = core.add_replication_peer(false, [7; 64]).await.unwrap();
+
+        let observations = core
+            .replication_message(
+                peer,
+                WireMessage::Data(WireData::from_proof(0, proof.clone())),
+            )
+            .await
+            .unwrap();
+        assert!(observations.iter().any(|event| matches!(
+            event,
+            PeerEvent::Conflict { length: 1, fork: 0, proof: seen } if seen == &proof
+        )));
+        assert!(core.family.root.lock().await.frozen());
+        assert!(core.closed());
+        assert!(sibling.closed());
+        assert!(core.peers().await.is_empty());
+
+        let root_conflict = root_events.recv().await.unwrap();
+        let sibling_conflict = sibling_events.recv().await.unwrap();
+        let (root_proof, sibling_proof) = match (root_conflict, sibling_conflict) {
+            (
+                HypercoreEvent::Conflict { length: 1, fork: 0, proof: a },
+                HypercoreEvent::Conflict { length: 1, fork: 0, proof: b },
+            ) => (a, b),
+            other => panic!("expected matching conflict events, got {other:?}"),
+        };
+        assert!(Arc::ptr_eq(&root_proof, &sibling_proof));
+        assert_eq!(root_proof.as_ref(), &proof);
+        assert_eq!(root_events.recv().await, Some(HypercoreEvent::Close));
+        assert_eq!(sibling_events.recv().await, Some(HypercoreEvent::Close));
+    }
+
+    #[async_std::test]
+    async fn invalid_remote_request_is_published_with_offending_wire_request() {
+        let core = SharedCore::from(core_with(&[b"data"]).await);
+        let mut events = core.subscribe_events();
+        let (peer, _) = core.add_replication_peer(false, [8; 64]).await.unwrap();
+        let request = WireRequest {
+            id: 17,
+            fork: 0,
+            block: Some(RequestBlock { index: 0, nodes: 0 }),
+            hash: None,
+            seek: Some(RequestSeek { bytes: 1, padding: 1 }),
+            upgrade: Some(RequestUpgrade { start: 0, length: 1 }),
+            manifest: false,
+            priority: 0,
+        };
+
+        let observations = core
+            .replication_message(peer, WireMessage::Request(request.clone()))
+            .await
+            .unwrap();
+        assert!(observations.iter().any(|event| matches!(
+            event,
+            PeerEvent::InvalidRequest { request: seen, .. } if seen == &request
+        )));
+        match events.recv().await.unwrap() {
+            HypercoreEvent::InvalidRequest { request: seen, peer: source, .. } => {
+                assert_eq!(seen, request);
+                assert_eq!(source, peer);
+            }
+            event => panic!("expected invalid-request event, got {event:?}"),
+        }
+    }
+
+    #[async_std::test]
+    async fn invalid_remote_proof_is_published_as_verification_error() {
+        let signing_key = generate_signing_key();
+        let pair = PartialKeypair {
+            public: signing_key.verifying_key(),
+            secret: Some(signing_key),
+        };
+        let local = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key_pair(pair.clone())
+            .allow_push(true)
+            .build()
+            .await
+            .unwrap();
+        let mut remote = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key_pair(pair)
+            .build()
+            .await
+            .unwrap();
+        remote.append(b"remote").await.unwrap();
+        let mut proof = remote
+            .create_replication_proof_with_manifest(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade { start: 0, length: 1 }),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let signature = proof
+            .upgrade
+            .as_mut()
+            .and_then(|upgrade| upgrade.signature.as_mut())
+            .expect("signed upgrade proof");
+        signature[0] ^= 0xff;
+        let response = WireData::from_proof(0, proof);
+
+        let core = SharedCore::from(local);
+        let mut events = core.subscribe_events();
+        let (peer, _) = core.add_replication_peer(false, [9; 64]).await.unwrap();
+        let observations = core
+            .replication_message(peer, WireMessage::Data(response.clone()))
+            .await
+            .unwrap();
+        assert!(observations.iter().any(|event| matches!(
+            event,
+            PeerEvent::InvalidData { request: 0, .. }
+        )));
+        match events.recv().await.unwrap() {
+            HypercoreEvent::VerificationError {
+                request: 0,
+                response: seen,
+                peer: source,
+                ..
+            } => {
+                assert_eq!(seen, response);
+                assert_eq!(source, peer);
+            }
+            event => panic!("expected verification-error event, got {event:?}"),
         }
     }
 

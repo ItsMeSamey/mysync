@@ -486,6 +486,27 @@ impl Oplog {
         self.append_entries(&[entry], false)
     }
 
+    /// Writes a fresh logical header checkpoint without consuming pending oplog entries.
+    ///
+    /// This is used for header/auth durability barriers whose semantics must not
+    /// publish or discard unrelated journal entries. The generated oplog truncate
+    /// keeps the complete current entry suffix intact.
+    pub(crate) fn checkpoint_header(
+        &mut self,
+        header: &Header,
+    ) -> Result<Box<[StoreInfo]>, HypercoreError> {
+        let (new_header_bits, infos, external_header_length) = Self::insert_header(
+            header,
+            self.entries_byte_length,
+            self.header_bits,
+            false,
+            self.external_header_length,
+        )?;
+        self.header_bits = new_header_bits;
+        self.external_header_length = external_header_length;
+        Ok(infos)
+    }
+
     /// Flushes pending changes, returns infos to write to storage.
     pub(crate) fn flush(
         &mut self,
@@ -842,6 +863,27 @@ fn encode_with_leader<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_checkpoint_preserves_pending_oplog_suffix() {
+        let header = Header::new(Some([7; 32]), None, None, false, false).unwrap();
+        let mut oplog = Oplog {
+            header_bits: INITIAL_HEADER_BITS,
+            entries_length: 3,
+            entries_byte_length: 123,
+            external_header_length: 0,
+        };
+
+        let infos = oplog.checkpoint_header(&header).unwrap();
+
+        assert_eq!(oplog.entries_length, 3);
+        assert_eq!(oplog.entries_byte_length, 123);
+        assert!(infos.iter().any(|info| {
+            info.store == Store::Oplog
+                && info.info_type == StoreInfoType::Size
+                && info.index == OplogSlot::Entries as u64 + 123
+        }));
+    }
 
     #[test]
     fn leader_decode_clamps_state_to_declared_record() {

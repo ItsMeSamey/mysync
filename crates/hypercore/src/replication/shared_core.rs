@@ -6624,6 +6624,100 @@ mod tests {
     }
 
     #[async_std::test]
+    async fn conflict_header_barrier_failure_freezes_without_publishing_then_retries() {
+        let signing_key = generate_signing_key();
+        let pair = PartialKeypair {
+            public: signing_key.verifying_key(),
+            secret: Some(signing_key),
+        };
+        let mut local = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key_pair(pair.clone())
+            .build()
+            .await
+            .unwrap();
+        let mut remote = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key_pair(pair)
+            .build()
+            .await
+            .unwrap();
+        local.append(b"local").await.unwrap();
+        remote.append(b"remote").await.unwrap();
+        let proof = remote
+            .create_replication_proof_with_manifest(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade { start: 0, length: 1 }),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let core = SharedCore::from(local);
+        let sibling = core.session(SessionOptions::default()).await.unwrap();
+        let handshake_hash = [17; 64];
+        let (peer, _) = core
+            .add_replication_peer(true, handshake_hash)
+            .await
+            .unwrap();
+        let remote_handshake = {
+            let root = core.family.root.lock().await;
+            let mut remote_replicator = Replicator::new();
+            let (_, handshake, _) = remote_replicator.add_peer(&root, false, handshake_hash);
+            handshake
+        };
+        core.accept_replication_handshake(peer, &remote_handshake)
+            .await
+            .unwrap();
+        core.replication_outgoing();
+        let mut root_events = core.subscribe_events();
+        let mut sibling_events = sibling.subscribe_events();
+        {
+            let mut root = core.family.root.lock().await;
+            root.storage.fail_flush_after_for_test(0);
+        }
+
+        assert!(core
+            .replication_message(
+                peer,
+                WireMessage::Data(WireData::from_proof(0, proof.clone())),
+            )
+            .await
+            .is_err());
+        assert!(core.family.root.lock().await.frozen());
+        assert!(!core.closed());
+        assert!(!sibling.closed());
+        assert!(root_events.recv().now_or_never().is_none());
+        assert!(sibling_events.recv().now_or_never().is_none());
+        assert!(core.replication_outgoing_for(peer).is_empty());
+
+        let observations = core
+            .replication_message(
+                peer,
+                WireMessage::Data(WireData::from_proof(0, proof.clone())),
+            )
+            .await
+            .unwrap();
+        assert!(observations.iter().any(|event| matches!(
+            event,
+            PeerEvent::Conflict { length: 1, fork: 0, proof: seen } if seen == &proof
+        )));
+        assert!(core.closed());
+        assert!(sibling.closed());
+        assert!(matches!(
+            root_events.recv().await,
+            Some(HypercoreEvent::Conflict { length: 1, fork: 0, .. })
+        ));
+        assert!(matches!(
+            sibling_events.recv().await,
+            Some(HypercoreEvent::Conflict { length: 1, fork: 0, .. })
+        ));
+        assert_eq!(root_events.recv().await, Some(HypercoreEvent::Close));
+        assert_eq!(sibling_events.recv().await, Some(HypercoreEvent::Close));
+    }
+
+    #[async_std::test]
     async fn invalid_remote_request_is_published_with_offending_wire_request() {
         let core = SharedCore::from(core_with(&[b"data"]).await);
         let mut events = core.subscribe_events();

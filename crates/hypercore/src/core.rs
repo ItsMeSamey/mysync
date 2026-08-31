@@ -4148,10 +4148,15 @@ impl Hypercore {
         if local_hash == remote_hash {
             Ok(ConflictCheck::NoConflict)
         } else {
-            // Hypercore 11 freezes the live Core before publishing `conflict`.
-            // Its pinned storage schema drops the attempted `frozen` auth field,
-            // therefore this is intentionally process-local.
+            // Hypercore 11 freezes the live Core before awaiting the auth-write
+            // durability barrier that precedes `conflict`. Its pinned storage
+            // schema drops the attempted `frozen` auth field, so the flag itself
+            // is intentionally process-local, but the write still has observable
+            // failure/ordering semantics.
             self.frozen = true;
+            let checkpoint = self.oplog.clone();
+            let infos = self.oplog.checkpoint_header(&self.header)?;
+            self.persist_oplog_infos(checkpoint, &infos).await?;
             Ok(ConflictCheck::Conflict)
         }
     }
@@ -6574,6 +6579,46 @@ pub(crate) mod tests {
         .await?;
 
         assert!(repair.recover_from_remote_proof(&remote).await?);
+        Ok(())
+    }
+
+    #[cfg(feature = "replication")]
+    #[async_std::test]
+    async fn conflict_freezes_before_header_barrier_and_retries_after_storage_failure()
+    -> Result<(), HypercoreError> {
+        let signing_key = generate_signing_key();
+        let key_pair = PartialKeypair {
+            public: signing_key.verifying_key(),
+            secret: Some(signing_key),
+        };
+        let mut local = create_hypercore_with_data_and_key_pair(0, key_pair.clone()).await?;
+        let mut remote = create_hypercore_with_data_and_key_pair(0, key_pair).await?;
+        local.append(b"local").await?;
+        remote.append(b"remote").await?;
+        let proof = remote
+            .create_proof_with_manifest(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade { start: 0, length: 1 }),
+                true,
+            )
+            .await?
+            .expect("conflict proof");
+
+        local.storage.fail_flush_after_for_test(0);
+        assert!(local.check_conflict(&proof).await.is_err());
+        // Pinned JS sets header.frozen before awaiting tx.flush and does not
+        // roll it back when that durability barrier fails.
+        assert!(local.frozen());
+
+        // The injected failure is one-shot. A retry must rotate the same
+        // logical header checkpoint successfully and only then report conflict.
+        assert_eq!(
+            local.check_conflict(&proof).await?,
+            ConflictCheck::Conflict
+        );
+        assert!(local.frozen());
         Ok(())
     }
 

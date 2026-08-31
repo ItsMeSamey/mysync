@@ -353,6 +353,9 @@ struct BranchState {
     /// Number of live named-session handles sharing this SessionState. Atomic
     /// branches are owned by their atom/session and leave this at zero.
     open_handles: AtomicUsize,
+    /// Whether this atomized branch descends from the default SessionState.
+    /// Hypercore JS treats such states as default for `signedLength()`.
+    atomic_default: bool,
     base_length: AtomicU64,
     base_fork: AtomicU64,
     parent_generation: AtomicU64,
@@ -905,6 +908,7 @@ struct SessionFamily {
     transfer_downloaded_blocks: AtomicU64,
     transfer_downloaded_bytes: AtomicU64,
     transfer_monitors: StdMutex<Vec<Weak<TransferMonitorCounters>>>,
+    core_id: String,
     discovery_id: String,
     lifecycle: StdMutex<()>,
     closing: AtomicBool,
@@ -1726,6 +1730,7 @@ impl From<Hypercore> for SharedCore {
         let wait = core.wait();
         let timeout_ms = core.timeout();
         let active = core.active();
+        let core_id = crate::encode_id(core.key());
         let discovery_id = crate::encode_id(&core.discovery_key());
         let mut replicator_options = core.replicator_options();
         let small_wants = core.small_wants();
@@ -1779,6 +1784,7 @@ impl From<Hypercore> for SharedCore {
             transfer_downloaded_blocks: AtomicU64::new(0),
             transfer_downloaded_bytes: AtomicU64::new(0),
             transfer_monitors: StdMutex::new(Vec::new()),
+            core_id,
             discovery_id,
             lifecycle: StdMutex::new(()),
             closing: AtomicBool::new(false),
@@ -2743,9 +2749,9 @@ impl SharedCore {
         Ok(())
     }
 
-    /// Stable z-base32-style id for this Hypercore discovery key.
+    /// Stable z-base32-style id for this Hypercore public key.
     pub fn id(&self) -> &str {
-        &self.family.discovery_id
+        &self.family.core_id
     }
 
     /// Whether this session can still be read.
@@ -3509,6 +3515,9 @@ impl SharedCore {
                     None,
                 )
             } else {
+                let atomic_default = self.kind == SessionKind::Default
+                    || (self.kind == SessionKind::Atomic
+                        && self.branch.as_ref().is_some_and(|branch| branch.atomic_default));
                 let mut parent = self.state.lock().await;
                 let base_length = parent.length();
                 #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
@@ -3535,6 +3544,7 @@ impl SharedCore {
                     core: Arc::new(Mutex::new(copy)),
                     native_corestore,
                     open_handles: AtomicUsize::new(0),
+                    atomic_default,
                     base_length: AtomicU64::new(base_length),
                     base_fork: AtomicU64::new(parent.fork()),
                     parent_generation: AtomicU64::new(parent.storage.generation()),
@@ -4096,6 +4106,7 @@ impl SharedCore {
             core: Arc::new(Mutex::new(core)),
             native_corestore: false,
             open_handles: AtomicUsize::new(0),
+            atomic_default: false,
             // An existing named branch without readable dependency metadata must not
             // inherit the parent's current length. The parent may have advanced on a
             // different tail since the branch was created, and treating that newer
@@ -4263,6 +4274,7 @@ impl SharedCore {
             core: Arc::new(Mutex::new(core)),
             native_corestore: true,
             open_handles: AtomicUsize::new(0),
+            atomic_default: false,
             base_length: AtomicU64::new(base_length),
             base_fork: AtomicU64::new(base_fork),
             parent_generation: AtomicU64::new(parent_generation),
@@ -4356,6 +4368,12 @@ impl SharedCore {
         }
         if let Some(branch) = self.branch.as_ref() {
             let state_length = self.state.lock().await.length();
+            if self.kind == SessionKind::Atomic && branch.atomic_default {
+                // SessionState.isAtomicDefault() participates in the same
+                // `flushedLength() = this.length` path as the default state.
+                // Do not cap it at the atom's creation-time dependency length.
+                return Ok(state_length.min(self.family.root.lock().await.length()));
+            }
             let dependency_length =
                 if let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade) {
                     parent.lock().await.length()
@@ -7364,6 +7382,21 @@ mod tests {
     }
 
     #[async_std::test]
+    async fn id_encodes_public_key_not_discovery_key() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let key = core.key().await.unwrap();
+        let discovery_key = core.discovery_key().await.unwrap();
+
+        assert_eq!(core.id(), crate::encode_id(&key));
+        assert_ne!(core.id(), crate::encode_id(&discovery_key));
+
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(child.id(), core.id());
+        child.close().await.unwrap();
+        assert_eq!(child.id(), core.id());
+    }
+
+    #[async_std::test]
     async fn closed_session_keeps_javascript_readonly_query_semantics() {
         let core = SharedCore::from(core_with(&[b"abc", b"de"]).await);
         let child = core.session(SessionOptions::default()).await.unwrap();
@@ -8273,6 +8306,28 @@ mod tests {
         assert_eq!(core.length().await.unwrap(), 2);
         assert_eq!(core.get(0).await.unwrap(), Some(b"hello".to_vec()));
         assert_eq!(core.get(1).await.unwrap(), Some(b"edits!".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn atomic_default_signed_length_tracks_shared_default_head_like_js() {
+        let core = SharedCore::from(core_with(&[b"block 1"]).await);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(atomic.signed_length().await.unwrap(), 1);
+        atomic.append(b"atom block 2").await.unwrap();
+        assert_eq!(atomic.length().await.unwrap(), 2);
+        assert_eq!(atomic.signed_length().await.unwrap(), 1);
+
+        core.append(b"ordinary block 2").await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(atomic.signed_length().await.unwrap(), 2);
     }
 
     #[async_std::test]
@@ -9835,6 +9890,7 @@ mod tests {
             core: Arc::new(Mutex::new(async_std::task::block_on(core_with(&[])))),
             native_corestore: false,
             open_handles: AtomicUsize::new(0),
+            atomic_default: false,
             base_length: AtomicU64::new(3),
             base_fork: AtomicU64::new(0),
             parent_generation: AtomicU64::new(0),

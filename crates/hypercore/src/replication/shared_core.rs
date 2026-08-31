@@ -2969,11 +2969,8 @@ impl SharedCore {
     ) -> Result<Extension, HypercoreError> {
         self.ensure_open()?;
         let name = name.into();
-        if name.is_empty() {
-            return Err(HypercoreError::BadArgument {
-                context: "Extension name cannot be empty".into(),
-            });
-        }
+        // JS accepts the empty string as an extension Map key. On a fresh peer
+        // an empty wire name resolves through the initial lastExtensionRecv="".
         let callback = on_message;
         let mut extensions = self
             .local
@@ -6219,6 +6216,17 @@ impl SharedCore {
                     .await
             }
             SessionEncryption::Custom(provider) => {
+                // JS still enters SessionState.append for an empty batch, but its
+                // preappend encryption loop has no iterations. Do not invoke a
+                // custom provider's padding/encrypt hooks when there is no block.
+                if encoded.is_empty() {
+                    return self
+                        .state
+                        .lock()
+                        .await
+                        .append_session_encoded(encoded, core_options)
+                        .await;
+                }
                 let context = self.encryption_context().await?;
                 let fork = encryption_fork.unwrap_or(self.state.lock().await.fork());
                 // Hypercore encodes the whole batch before preappend; padding is
@@ -6911,6 +6919,52 @@ mod tests {
         ) -> Result<(), HypercoreError> {
             Ok(())
         }
+    }
+
+    #[derive(Debug)]
+    struct CountingPaddingEncryption(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl EncryptionProvider for CountingPaddingEncryption {
+        fn padding(&self, _context: EncryptionContext, _index: u64) -> usize {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            0
+        }
+
+        async fn encrypt(
+            &self,
+            _index: u64,
+            _block: &mut [u8],
+            _fork: u64,
+            _context: EncryptionContext,
+        ) -> Result<(), HypercoreError> {
+            Ok(())
+        }
+
+        async fn decrypt(
+            &self,
+            _index: u64,
+            _block: &mut [u8],
+            _context: EncryptionContext,
+        ) -> Result<(), HypercoreError> {
+            Ok(())
+        }
+    }
+
+    #[async_std::test]
+    async fn empty_append_skips_custom_encryption_hooks_like_javascript() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let padding_calls = Arc::new(AtomicUsize::new(0));
+        core.set_encryption(Some(Arc::new(CountingPaddingEncryption(Arc::clone(
+            &padding_calls,
+        )))))
+        .unwrap();
+
+        let empty: Vec<Vec<u8>> = Vec::new();
+        let before = core.length().await.unwrap();
+        let outcome = core.append_batch(&empty).await.unwrap();
+        assert_eq!(outcome.length, before);
+        assert_eq!(padding_calls.load(Ordering::Acquire), 0);
     }
 
     #[async_std::test]
@@ -8505,6 +8559,47 @@ mod tests {
         .unwrap();
         assert_eq!(root_calls.load(Ordering::Acquire), 1);
         assert_eq!(sibling_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[async_std::test]
+    async fn empty_extension_name_routes_on_a_fresh_peer_like_javascript() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler = {
+            let calls = Arc::clone(&calls);
+            ExtensionHandler::new(move |message, _peer| {
+                assert_eq!(message, b"empty".to_vec());
+                calls.fetch_add(1, Ordering::AcqRel);
+            })
+        };
+        let _extension = core.register_extension("", Some(handler)).unwrap();
+
+        let handshake_hash = [29; 64];
+        let (peer, _) = core
+            .add_replication_peer(true, handshake_hash)
+            .await
+            .unwrap();
+        let remote_handshake = {
+            let root = core.family.root.lock().await;
+            let mut remote_replicator = Replicator::new();
+            let (_, handshake, _) = remote_replicator.add_peer(&root, false, handshake_hash);
+            handshake
+        };
+        core.accept_replication_handshake(peer, &remote_handshake)
+            .await
+            .unwrap();
+        core.replication_outgoing();
+
+        core.replication_message(
+            peer,
+            WireMessage::Extension(crate::messages::WireExtension {
+                name: String::new(),
+                message: b"empty".to_vec(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), 1);
     }
 
     #[async_std::test]

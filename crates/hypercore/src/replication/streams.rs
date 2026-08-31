@@ -376,7 +376,7 @@ impl SharedCore {
         if options.end.is_none() {
             self.update(UpdateOptions::default()).await?;
         } else {
-            self.info().await?;
+            self.ready().await?;
         }
         let live = options.end.is_none() && options.live;
         let fixed_end = if let Some(end) = options.end {

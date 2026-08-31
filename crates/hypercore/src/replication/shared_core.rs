@@ -2735,14 +2735,15 @@ impl SharedCore {
         Ok(self.state.lock().await.discovery_key())
     }
 
-    /// Current authentication manifest.
+    /// Current authentication manifest. Hypercore JS exposes `this.core.manifest`,
+    /// so every session reads the shared default Core rather than a branch copy.
     pub async fn manifest(&self) -> Result<Option<crate::Manifest>, HypercoreError> {
-        Ok(self.state.lock().await.manifest().cloned())
+        Ok(self.family.root.lock().await.manifest().cloned())
     }
 
-    /// Canonical encoded manifest bytes.
+    /// Canonical encoded manifest bytes from the shared default Core.
     pub async fn manifest_raw(&self) -> Result<Option<Vec<u8>>, HypercoreError> {
-        self.state.lock().await.manifest_raw()
+        self.family.root.lock().await.manifest_raw()
     }
 
     /// Current authenticated fork.
@@ -2755,7 +2756,7 @@ impl SharedCore {
 
     async fn encryption_context(&self) -> Result<EncryptionContext, HypercoreError> {
         self.ensure_open()?;
-        let core = self.state.lock().await;
+        let core = self.family.root.lock().await;
         Ok(EncryptionContext {
             key: *core.key(),
             compat: core.compat(),
@@ -2774,7 +2775,7 @@ impl SharedCore {
         encryption: &Arc<StdMutex<crate::crypto::DefaultEncryption>>,
     ) -> crate::crypto::DefaultEncryption {
         let (key, compat) = {
-            let core = self.state.lock().await;
+            let core = self.family.root.lock().await;
             (*core.key(), core.compat())
         };
         let mut encryption = encryption
@@ -2903,25 +2904,38 @@ impl SharedCore {
     /// Per-block encryption padding for this session state.
     pub async fn padding(&self) -> Result<u64, HypercoreError> {
         match self.encryption_mode() {
-            SessionEncryption::Inherit => Ok(self.state.lock().await.padding() as u64),
+            SessionEncryption::Inherit => {
+                let encrypted = self.state.lock().await.encryption_configuration().is_some();
+                let has_manifest = self.family.root.lock().await.manifest().is_some();
+                Ok(if encrypted && has_manifest {
+                    crate::crypto::DefaultEncryption::PADDING as u64
+                } else {
+                    0
+                })
+            }
             SessionEncryption::Disabled => Ok(0),
             SessionEncryption::Builtin(_) => {
-                if self.state.lock().await.manifest().is_none() {
+                if self.family.root.lock().await.manifest().is_none() {
                     Ok(0)
                 } else {
                     Ok(crate::crypto::DefaultEncryption::PADDING as u64)
                 }
             }
             SessionEncryption::Custom(provider) => {
-                let core = self.state.lock().await;
-                if core.manifest().is_none() {
-                    return Ok(0);
-                }
-                let context = EncryptionContext {
-                    key: *core.key(),
-                    compat: core.compat(),
+                let context = {
+                    let core = self.family.root.lock().await;
+                    if core.manifest().is_none() {
+                        return Ok(0);
+                    }
+                    EncryptionContext {
+                        key: *core.key(),
+                        compat: core.compat(),
+                    }
                 };
-                let index = core.length();
+                // JS passes the session's public `length` to padding(). Named
+                // snapshot handles therefore keep using their frozen length even
+                // while the backing named SessionState continues to advance.
+                let index = self.length().await?;
                 Ok(provider.padding(context, index) as u64)
             }
         }
@@ -2939,11 +2953,10 @@ impl SharedCore {
         Ok(self.family.root.lock().await.contiguous_length())
     }
 
-    /// Contiguous local logical byte length. Hypercore JS exposes this as a
-    /// cached getter; Rust computes it from the authenticated tree/storage.
+    /// Hypercore 11.35.2 currently exposes `contiguousByteLength` as a
+    /// placeholder getter that always returns zero, including after close.
     pub async fn contiguous_byte_length(&self) -> Result<u64, HypercoreError> {
-        self.ensure_open()?;
-        Ok(self.state.lock().await.contiguous_byte_length())
+        Ok(0)
     }
 
     /// Subscribe to JS-visible session/core events.
@@ -3210,12 +3223,22 @@ impl SharedCore {
         let Some(branch) = self.branch.as_ref() else {
             return Ok(());
         };
-        if branch.native_corestore {
-            return Ok(());
-        }
         let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade) else {
             return Ok(());
         };
+
+        // SessionState owns tree/storage state in JS, but authentication lives
+        // on the shared Core. A branch created before the root learns its
+        // manifest must therefore acquire the shared verifier before its next
+        // local operation, even when no tree rebase is required.
+        {
+            let parent_core = parent.lock().await;
+            let mut branch_core = branch.core.lock().await;
+            branch_core.sync_manifest_from_parent(&parent_core).await?;
+        }
+        if branch.native_corestore {
+            return Ok(());
+        }
 
         if self.kind == SessionKind::Atomic {
             let key_pair = self
@@ -4258,11 +4281,12 @@ impl SharedCore {
             info.storage = self.family.root.lock().await.info_with_storage().await.storage;
         }
         if self.snapshotted() {
-            info.length = self.snapshot_compat_length().unwrap_or(info.length).min(
-                self.snapshot_reorg_limit
-                    .as_ref()
-                    .map_or(u64::MAX, |limit| limit.load(Ordering::Acquire)),
-            );
+            // `_snapshot.length` is a public frozen-head value in JS.
+            // `snapshotCompatLength` only limits sparse fallback reads after
+            // truncation/reorg and must not leak into `info().length`.
+            if let Some(length) = self.snapshot_length {
+                info.length = length;
+            }
             if let Some(byte_length) = self.snapshot_byte_length {
                 info.byte_length = byte_length;
             }
@@ -4276,7 +4300,7 @@ impl SharedCore {
             info.byte_length = 0;
             info.contiguous_length = 0;
             info.fork = 0;
-        } else {
+        } else if !self.snapshotted() {
             let logical = i128::from(info.byte_length)
                 + i128::from(self.state.lock().await.padding() as u64) * i128::from(info.length)
                 - i128::from(info.padding) * i128::from(info.length);
@@ -4364,8 +4388,9 @@ impl SharedCore {
         }
         if self.snapshotted()
             && let Some(byte_length) = self.snapshot_byte_length
-            && matches!(self.encryption_mode(), SessionEncryption::Inherit)
         {
+            // JS returns `_snapshot.byteLength` directly. Session-local
+            // encryption changes after snapshot creation only affect `padding`.
             return Ok(byte_length);
         }
         let core = self.state.lock().await;
@@ -6240,6 +6265,35 @@ mod tests {
         core
     }
 
+    #[derive(Debug)]
+    struct IndexPaddingEncryption;
+
+    #[async_trait::async_trait]
+    impl EncryptionProvider for IndexPaddingEncryption {
+        fn padding(&self, _context: EncryptionContext, index: u64) -> usize {
+            index as usize
+        }
+
+        async fn encrypt(
+            &self,
+            _index: u64,
+            _block: &mut [u8],
+            _fork: u64,
+            _context: EncryptionContext,
+        ) -> Result<(), HypercoreError> {
+            Ok(())
+        }
+
+        async fn decrypt(
+            &self,
+            _index: u64,
+            _block: &mut [u8],
+            _context: EncryptionContext,
+        ) -> Result<(), HypercoreError> {
+            Ok(())
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[async_std::test]
     async fn shared_info_can_include_storage_estimates() {
@@ -6847,6 +6901,127 @@ mod tests {
     }
 
     #[async_std::test]
+    async fn snapshot_byte_length_stays_frozen_when_session_encryption_changes() {
+        let core = SharedCore::from(core_with(&[b"abc"]).await);
+        let snapshot = core.snapshot().await.unwrap();
+        assert_eq!(snapshot.byte_length().await.unwrap(), 3);
+
+        snapshot
+            .set_encryption(Some(Arc::new(IndexPaddingEncryption)))
+            .unwrap();
+
+        assert_eq!(snapshot.padding().await.unwrap(), 1);
+        assert_eq!(snapshot.byte_length().await.unwrap(), 3);
+        let info = snapshot.info().await.unwrap();
+        assert_eq!(info.byte_length, 3);
+        assert_eq!(info.padding, 1);
+    }
+
+    #[async_std::test]
+    async fn named_snapshot_custom_padding_uses_frozen_public_length() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let named = core
+            .session(SessionOptions {
+                name: Some("padding-snapshot".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        let snapshot = named.snapshot().await.unwrap();
+        snapshot
+            .set_encryption(Some(Arc::new(IndexPaddingEncryption)))
+            .unwrap();
+
+        assert_eq!(snapshot.length().await.unwrap(), 1);
+        assert_eq!(snapshot.padding().await.unwrap(), 1);
+
+        named.append(b"b").await.unwrap();
+        assert_eq!(named.length().await.unwrap(), 2);
+        assert_eq!(snapshot.length().await.unwrap(), 1);
+        assert_eq!(snapshot.padding().await.unwrap(), 1);
+    }
+
+    #[async_std::test]
+    async fn named_branch_syncs_noncompat_verifier_when_root_learns_manifest_late() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let manifest = crate::crypto::default_signer_manifest(public.to_bytes());
+        let key = crate::crypto::manifest_hash(&manifest).unwrap();
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(key)
+            .build()
+            .await
+            .unwrap();
+        assert!(state.manifest().is_none());
+        let core = SharedCore::from(state);
+        let named = core
+            .session(SessionOptions {
+                name: Some("late-auth".into()),
+                key_pair: Some(PartialKeypair {
+                    public,
+                    secret: Some(signing_key),
+                }),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(named.state.lock().await.manifest().is_none());
+
+        core.family
+            .root
+            .lock()
+            .await
+            .set_manifest(manifest.clone())
+            .await
+            .unwrap();
+        assert_eq!(named.manifest().await.unwrap(), Some(manifest));
+
+        named.append(b"branch").await.unwrap();
+        assert!(named.state.lock().await.manifest().is_some());
+        assert_eq!(named.get(0).await.unwrap().as_deref(), Some(b"branch".as_slice()));
+    }
+
+    #[async_std::test]
+    async fn named_session_reads_shared_manifest_and_padding_after_root_learns_manifest() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(public.to_bytes())
+            .encryption_key([7u8; 32])
+            .build()
+            .await
+            .unwrap();
+        assert!(state.manifest().is_none());
+        let core = SharedCore::from(state);
+        let named = core
+            .session(SessionOptions {
+                name: Some("manifest-late".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        assert!(named.manifest().await.unwrap().is_none());
+        assert_eq!(named.padding().await.unwrap(), 0);
+
+        core.set_key_pair(Some(PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        }))
+        .unwrap();
+        core.append(b"root").await.unwrap();
+
+        let manifest = core.manifest().await.unwrap();
+        assert!(manifest.is_some());
+        assert_eq!(named.manifest().await.unwrap(), manifest);
+        assert_eq!(named.manifest_raw().await.unwrap(), core.manifest_raw().await.unwrap());
+        assert_eq!(
+            named.padding().await.unwrap(),
+            crate::crypto::DefaultEncryption::PADDING as u64
+        );
+    }
+
+    #[async_std::test]
     async fn session_set_key_pair_promotes_manifestless_compat_core_on_append() {
         let signing_key = generate_signing_key();
         let public = signing_key.verifying_key();
@@ -7369,6 +7544,7 @@ mod tests {
 
         core.truncate(2, None).await.unwrap();
         assert_eq!(snapshot.length().await.unwrap(), 3);
+        assert_eq!(snapshot.info().await.unwrap().length, 3);
         assert_eq!(snapshot.signed_length().await.unwrap(), 2);
         assert_eq!(snapshot.get(2).await.unwrap(), Some(b"c".to_vec()));
 
@@ -8882,6 +9058,16 @@ mod tests {
         assert!(core.has(1).await.unwrap());
         assert!(!core.has(2).await.unwrap());
         assert!(core.has(3).await.unwrap());
+    }
+
+    #[async_std::test]
+    async fn contiguous_byte_length_matches_javascript_placeholder_getter() {
+        let core = SharedCore::from(core_with(&[b"abc", b"def"]).await);
+        assert_eq!(core.contiguous_byte_length().await.unwrap(), 0);
+
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        child.close().await.unwrap();
+        assert_eq!(child.contiguous_byte_length().await.unwrap(), 0);
     }
 
     #[async_std::test]

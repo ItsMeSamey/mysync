@@ -51,12 +51,13 @@ pub struct ManifestPrologue {
 
 /// Hypercore authentication manifest, binary-compatible with Hypercore JS 11.
 ///
-/// Versions 0, 1 and 2 are supported. Blake2b and Ed25519 are the only
-/// algorithms accepted by Hypercore 11. Version 2 adds `linked` and
-/// `user_data` fields.
+/// Versions 0, 1 and 2 are understood by the wire decoder. Structured
+/// manifests may carry a future positive version, matching Hypercore JS
+/// `createManifest`; versions 1+ use the current manifest envelope. Version 2
+/// introduced `linked` and `user_data` fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
-    /// Manifest encoding version (0, 1, or 2).
+    /// Manifest encoding version. Raw decoding currently recognizes 0, 1, and 2.
     pub version: u64,
     /// Allow multisig proofs to authenticate a patched tree.
     pub allow_patch: bool,
@@ -83,11 +84,9 @@ impl Manifest {
 
     /// Canonicalize and validate a manifest before hashing or use.
     pub fn validate(&self) -> Result<(), HypercoreError> {
-        if self.version > 2 {
-            return Err(HypercoreError::BadArgument {
-                context: format!("Unsupported manifest version: {}", self.version),
-            });
-        }
+        // Hypercore JS only rejects unknown versions while *decoding* a raw
+        // manifest. `Verifier.createManifest()` preserves an explicitly
+        // supplied future version and hashes/encodes it with the v1+ envelope.
         if self.quorum > self.signers.len() as u64 {
             return Err(HypercoreError::BadArgument {
                 context: "Quorum should not be higher than the number of signers".into(),

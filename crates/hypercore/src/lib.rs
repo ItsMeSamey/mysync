@@ -183,17 +183,53 @@ pub fn parse_manifest(
     Ok(manifest)
 }
 
-/// Compute a non-compat Hypercore key directly from a canonical encoded manifest.
+/// Options for [`hypercore_key_from_encoded_with_options`].
 ///
-/// This is the Rust equivalent of `Hypercore.key(rawManifest)`.
-pub fn hypercore_key_from_encoded(encoded: &[u8]) -> Result<[u8; 32], HypercoreError> {
+/// `version` and `namespace` only affect the 32-byte signer-key shorthand,
+/// matching Hypercore JS `Hypercore.key(key, { version, namespace })`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HypercoreKeyOptions {
+    /// Return the first signer public key instead of the manifest hash.
+    pub compat: bool,
+    /// Manifest version used by the 32-byte signer-key shorthand. Defaults to 1.
+    pub version: Option<u64>,
+    /// Signer namespace used by the 32-byte shorthand. Defaults to Hypercore's namespace.
+    pub namespace: Option<[u8; 32]>,
+}
+
+/// Compute a Hypercore key from an encoded manifest or 32-byte signer key.
+///
+/// This is the Rust equivalent of `Hypercore.key(input, options)`. Raw encoded
+/// manifests are decoded first; `version` and `namespace` are only used when
+/// `input` is exactly 32 bytes.
+pub fn hypercore_key_from_encoded_with_options(
+    encoded: &[u8],
+    options: HypercoreKeyOptions,
+) -> Result<[u8; 32], HypercoreError> {
     if encoded.len() == 32 {
         let mut public_key = [0u8; 32];
         public_key.copy_from_slice(encoded);
-        return default_signer_manifest(public_key).key(false);
+        if options.compat {
+            return Ok(public_key);
+        }
+        let mut manifest = default_signer_manifest(public_key);
+        if let Some(version) = options.version {
+            manifest.version = version;
+        }
+        if let Some(namespace) = options.namespace {
+            manifest.signers[0].namespace = namespace;
+        }
+        return manifest.key(false);
     }
     let manifest = parse_manifest(encoded, None)?;
-    manifest.key(false)
+    manifest.key(options.compat)
+}
+
+/// Compute a non-compat Hypercore key directly from a canonical encoded manifest.
+///
+/// This is the Rust equivalent of `Hypercore.key(rawManifest)` with default options.
+pub fn hypercore_key_from_encoded(encoded: &[u8]) -> Result<[u8; 32], HypercoreError> {
+    hypercore_key_from_encoded_with_options(encoded, HypercoreKeyOptions::default())
 }
 
 #[cfg(test)]
@@ -263,6 +299,14 @@ mod manifest_api_tests {
     }
 
     #[test]
+    fn raw_manifest_decoder_rejects_future_versions_like_js() {
+        let mut manifest = default_signer_manifest([8; 32]);
+        manifest.version = 99;
+        let encoded = encode_manifest(&manifest).unwrap();
+        assert!(parse_manifest(&encoded, None).is_err());
+    }
+
+    #[test]
     fn structured_empty_linked_list_is_canonicalized_like_js() {
         let mut manifest = default_signer_manifest([9; 32]);
         manifest.linked = Some(Vec::new());
@@ -275,6 +319,51 @@ mod manifest_api_tests {
         assert_eq!(
             hypercore_key(&manifest, false).unwrap(),
             hypercore_key(&canonical, false).unwrap()
+        );
+    }
+
+    #[test]
+    fn key_from_public_key_honors_js_version_namespace_and_compat_options() {
+        let public_key = [7; 32];
+        let namespace = [3; 32];
+        let options = HypercoreKeyOptions {
+            compat: false,
+            version: Some(0),
+            namespace: Some(namespace),
+        };
+        let mut manifest = default_signer_manifest(public_key);
+        manifest.version = 0;
+        manifest.signers[0].namespace = namespace;
+
+        assert_eq!(
+            hypercore_key_from_encoded_with_options(&public_key, options).unwrap(),
+            manifest.key(false).unwrap()
+        );
+        assert_eq!(
+            hypercore_key_from_encoded_with_options(
+                &public_key,
+                HypercoreKeyOptions { compat: true, ..options }
+            )
+            .unwrap(),
+            public_key
+        );
+    }
+
+    #[test]
+    fn key_from_encoded_manifest_honors_compat_without_reinterpreting_options() {
+        let manifest = default_signer_manifest([5; 32]);
+        let encoded = encode_manifest(&manifest).unwrap();
+        assert_eq!(
+            hypercore_key_from_encoded_with_options(
+                &encoded,
+                HypercoreKeyOptions {
+                    compat: true,
+                    version: Some(99),
+                    namespace: Some([4; 32]),
+                },
+            )
+            .unwrap(),
+            [5; 32]
         );
     }
 }

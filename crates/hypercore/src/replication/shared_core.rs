@@ -2545,6 +2545,7 @@ impl SharedCore {
         } else {
             Vec::new()
         };
+        let terminal_error = step.terminal_error.take();
         let repair_outcome = if let Some(proof) = step.repair.take() {
             let proof = Arc::new(proof);
             // Hypercore 11 emits `repairing` from Core._repairTreeNodes before
@@ -2559,7 +2560,11 @@ impl SharedCore {
         } else {
             None
         };
-        let scheduled = replicator.schedule(&mut root).await?;
+        let scheduled = if terminal_error.is_none() {
+            replicator.schedule(&mut root).await?
+        } else {
+            Vec::new()
+        };
         let after_length = root.length();
         let after_fork = root.fork();
         let after_remote_contiguous = root.remote_contiguous_length();
@@ -2613,6 +2618,9 @@ impl SharedCore {
                     peer,
                 });
             }
+        }
+        if let Some(error) = terminal_error {
+            return Err(error);
         }
 
         if let Some((index, bytes)) = received_payload
@@ -6748,6 +6756,49 @@ mod tests {
             }
             event => panic!("expected invalid-request event, got {event:?}"),
         }
+    }
+
+    #[async_std::test]
+    async fn threshold_invalid_request_is_published_before_terminal_error() {
+        let core = SharedCore::from(core_with(&[b"data"]).await);
+        let mut events = core.subscribe_events();
+        let (peer, _) = core.add_replication_peer(false, [18; 64]).await.unwrap();
+        core.replication_outgoing();
+        {
+            let mut replicator = core.family.replicator.lock().await;
+            replicator
+                .set_peer_invalid_requests_for_test(
+                    peer,
+                    crate::replication::replicator::MAX_INVALID_REQUESTS - 1,
+                )
+                .unwrap();
+        }
+        let request = WireRequest {
+            id: 64,
+            fork: 0,
+            block: Some(RequestBlock { index: 0, nodes: 0 }),
+            hash: None,
+            seek: Some(RequestSeek { bytes: 1, padding: 1 }),
+            upgrade: Some(RequestUpgrade { start: 0, length: 1 }),
+            manifest: false,
+            priority: 0,
+        };
+
+        assert!(core
+            .replication_message(peer, WireMessage::Request(request.clone()))
+            .await
+            .is_err());
+        match events.recv().await.unwrap() {
+            HypercoreEvent::InvalidRequest { request: seen, peer: source, .. } => {
+                assert_eq!(seen, request);
+                assert_eq!(source, peer);
+            }
+            event => panic!("expected threshold invalid-request event, got {event:?}"),
+        }
+        // `_getProof` throws at the threshold, so JS never reaches the
+        // caller's INVALID_REQUEST noData fallback.
+        assert!(core.replication_outgoing_for(peer).is_empty());
+        assert!(!core.closed());
     }
 
     #[async_std::test]

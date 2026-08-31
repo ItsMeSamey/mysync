@@ -1438,9 +1438,11 @@ impl Peer {
         core: &mut Hypercore,
         max: usize,
     ) -> Result<Vec<WireMessage>, HypercoreError> {
-        self.drain_uploads_active(core, max, true)
-            .await
-            .map(|(messages, _)| messages)
+        let (messages, _, terminal_error) = self.drain_uploads_active(core, max, true).await?;
+        if let Some(error) = terminal_error {
+            return Err(error);
+        }
+        Ok(messages)
     }
 
     pub(crate) async fn drain_uploads_active(
@@ -1448,7 +1450,7 @@ impl Peer {
         core: &mut Hypercore,
         max: usize,
         active: bool,
-    ) -> Result<(Vec<WireMessage>, Vec<PeerEvent>), HypercoreError> {
+    ) -> Result<(Vec<WireMessage>, Vec<PeerEvent>, Option<HypercoreError>), HypercoreError> {
         if core.repair_mode() {
             // Hypercore JS drops outstanding uploads without replying once tree
             // repair mode is active. Keeping them queued would retain stale
@@ -1456,15 +1458,16 @@ impl Peer {
             self.remote_requests.clear();
             self.receiver_priority.clear();
             self.receiver_queue.clear();
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), None));
         }
         if max == 0 {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), None));
         }
 
         let mut outgoing = Vec::new();
         let mut events = Vec::new();
-        for _ in 0..max {
+        let mut terminal_error = None;
+        'requests: for _ in 0..max {
             let Some(request) = self.next_remote_request() else {
                 break;
             };
@@ -1534,7 +1537,12 @@ impl Peer {
                             error: err.to_string(),
                         });
                         if self.invalid_requests >= MAX_INVALID_REQUESTS {
-                            return Err(err);
+                            // Pinned JS emits `invalid-request` before `_getProof`
+                            // rethrows at the threshold. Preserve both outcomes so
+                            // the facade can publish the event before propagating
+                            // the terminal error.
+                            terminal_error = Some(err);
+                            break 'requests;
                         }
                         Delay::new(invalid_request_backoff(self.invalid_requests)).await;
                         WireMessage::NoData(WireNoData {
@@ -1560,7 +1568,12 @@ impl Peer {
                 }
             }
         }
-        Ok((outgoing, events))
+        Ok((outgoing, events, terminal_error))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_invalid_requests_for_test(&mut self, count: usize) {
+        self.invalid_requests = count;
     }
 
     /// Number of live inbound requests waiting for fulfilment.

@@ -539,6 +539,7 @@ pub struct ReplicatorStep {
     pub events: Vec<PeerEvent>,
     pub(crate) repair: Option<crate::messages::Proof>,
     pub(crate) reorg_truncate: Option<(u64, u64)>,
+    pub(crate) terminal_error: Option<HypercoreError>,
 }
 
 #[derive(Debug)]
@@ -1524,6 +1525,18 @@ impl Replicator {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_peer_invalid_requests_for_test(
+        &mut self,
+        id: PeerId,
+        count: usize,
+    ) -> Result<(), HypercoreError> {
+        let peer = self.peer_mut(id)?;
+        peer.peer.set_invalid_requests_for_test(count);
+        peer.invalid_requests = count;
+        Ok(())
+    }
+
     /// Encode one extension frame through the addressed peer so repeated-name
     /// elision remains peer-local, exactly like Hypercore's Peer.extension().
     pub fn extension(
@@ -1608,9 +1621,12 @@ impl Replicator {
             let uploads = peer
                 .peer
                 .drain_uploads_active(core, MAX_RANGES, active)
-                .await;
+                .await?;
             let invalid_after = peer.peer.invalid_requests();
             peer.invalid_requests = invalid_after;
+            if uploads.2.as_ref().is_some() {
+                peer.paused = true;
+            }
             let reorg_in_progress = peer.peer.reorg_in_progress();
             (
                 peer_step,
@@ -1632,8 +1648,13 @@ impl Replicator {
             Vec::new()
         };
         self.invalid_requests = self.invalid_requests.saturating_add(invalid_uploads as u64);
-        let (uploads, invalid_request_events) = uploads?;
+        let (uploads, invalid_request_events, terminal_error) = uploads;
         peer_step.events.extend(invalid_request_events);
+        if let Some(error) = terminal_error {
+            step.events = peer_step.events;
+            step.terminal_error = Some(error);
+            return Ok(step);
+        }
         let mut reorg_truncate = peer_step.reorg_truncate;
         if let Some(batch) = peer_step.completed_reorg.take() {
             if self.should_apply_completed_reorg() {

@@ -1168,11 +1168,6 @@ impl SessionFamily {
                 replicator.remove_peer(peer);
             }
         }
-        self.replication_outgoing
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-
         let branches: Vec<Arc<BranchState>> = self
             .branches
             .lock()
@@ -2541,6 +2536,15 @@ impl SharedCore {
         let had_manifest = root.manifest().is_some();
         let mut replicator = self.family.replicator.lock().await;
         let mut step = replicator.on_message(&mut root, peer, message).await?;
+        let conflict_outgoing = if step
+            .events
+            .iter()
+            .any(|event| matches!(event, PeerEvent::Conflict { .. }))
+        {
+            replicator.conflict_responses(&mut root).await?
+        } else {
+            Vec::new()
+        };
         let repair_outcome = if let Some(proof) = step.repair.take() {
             let proof = Arc::new(proof);
             // Hypercore 11 emits `repairing` from Core._repairTreeNodes before
@@ -2572,6 +2576,14 @@ impl SharedCore {
             _ => None,
         });
         if let Some((length, fork, proof)) = conflict {
+            // Drop ordinary scheduler traffic; pinned Hypercore sends only the
+            // final local request-id-zero conflict proof before closing channels.
+            self.family
+                .replication_outgoing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            self.enqueue_replication(conflict_outgoing);
             self.family.broadcast_all(HypercoreEvent::Conflict {
                 length,
                 fork,
@@ -6549,9 +6561,23 @@ mod tests {
 
         let core = SharedCore::from(local);
         let sibling = core.session(SessionOptions::default()).await.unwrap();
+        let handshake_hash = [7; 64];
+        let (peer, _) = core
+            .add_replication_peer(true, handshake_hash)
+            .await
+            .unwrap();
+        let remote_handshake = {
+            let root = core.family.root.lock().await;
+            let mut remote_replicator = Replicator::new();
+            let (_, handshake, _) = remote_replicator.add_peer(&root, false, handshake_hash);
+            handshake
+        };
+        core.accept_replication_handshake(peer, &remote_handshake)
+            .await
+            .unwrap();
+        core.replication_outgoing();
         let mut root_events = core.subscribe_events();
         let mut sibling_events = sibling.subscribe_events();
-        let (peer, _) = core.add_replication_peer(false, [7; 64]).await.unwrap();
 
         let observations = core
             .replication_message(
@@ -6568,6 +6594,19 @@ mod tests {
         assert!(core.closed());
         assert!(sibling.closed());
         assert!(core.peers().await.is_empty());
+        let final_outgoing = core.replication_outgoing_for(peer);
+        assert_eq!(final_outgoing.len(), 1);
+        match &final_outgoing[0] {
+            WireMessage::Data(data) => {
+                assert_eq!(data.request, 0);
+                assert_eq!(data.fork, 0);
+                assert_eq!(
+                    data.upgrade.as_ref().map(|upgrade| (upgrade.start, upgrade.length)),
+                    Some((0, 1))
+                );
+            }
+            message => panic!("expected final request-0 conflict proof, got {message:?}"),
+        }
 
         let root_conflict = root_events.recv().await.unwrap();
         let sibling_conflict = sibling_events.recv().await.unwrap();

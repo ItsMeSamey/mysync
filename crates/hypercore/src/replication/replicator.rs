@@ -20,7 +20,7 @@ use super::{
     peer::{INVALID_REQUEST, NOT_AVAILABLE, Peer, PeerEvent},
     wire::WireMessage,
 };
-use crate::messages::{RequestUpgrade, WireHandshake, WireRequest};
+use crate::messages::{RequestUpgrade, WireData, WireHandshake, WireRequest};
 
 /// Default minimum number of locally-owned requests allowed in flight per peer.
 pub const DEFAULT_MIN_INFLIGHT: usize = 16;
@@ -1021,6 +1021,44 @@ impl Replicator {
             return;
         }
         self.set_push_only(false);
+    }
+
+    /// Build the final request-id-zero conflict responses Hypercore 11 sends
+    /// before closing every opened conflicting channel.
+    pub(crate) async fn conflict_responses(
+        &mut self,
+        core: &mut Hypercore,
+    ) -> Result<Vec<(PeerId, WireMessage)>, HypercoreError> {
+        let fork = core.fork();
+        let local_length = core.length();
+        let targets = self
+            .peers
+            .iter()
+            .filter_map(|(id, peer)| {
+                (peer.opened && peer.peer.remote_length > 0 && peer.peer.remote_fork == fork)
+                    .then_some((*id, local_length.min(peer.peer.remote_length)))
+            })
+            .collect::<Vec<_>>();
+        let mut outgoing = Vec::with_capacity(targets.len());
+        for (peer, length) in targets {
+            let Some(proof) = core
+                .create_replication_proof_with_manifest(
+                    None,
+                    None,
+                    None,
+                    Some(RequestUpgrade { start: 0, length }),
+                    false,
+                )
+                .await?
+            else {
+                continue;
+            };
+            outgoing.push((
+                peer,
+                WireMessage::Data(WireData::from_proof(0, proof)),
+            ));
+        }
+        Ok(outgoing)
     }
 
     /// Detach a peer. Requests owned by it remain pending and can be assigned to

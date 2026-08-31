@@ -1587,38 +1587,6 @@ impl Storage {
         Ok(())
     }
 
-    /// Clear the current core so the same storage handle can create a replacement core.
-    ///
-    /// Unlike [`Storage::purge`], disk-backed storage is reopened after deletion so the
-    /// replacement remains durable. Corestore deliberately stays attached to the same
-    /// database with an unbound runtime; the next header flush allocates a fresh core/data
-    /// binding exactly like HypercoreStorage overwrite.
-    pub(crate) async fn reset_for_overwrite(&mut self) -> Result<(), HypercoreError> {
-        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
-        if self.corestore.is_some() {
-            return self.purge().await;
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(dir) = self.disk_dir.clone() {
-            self.replace_handles_with_memory();
-            if dir.exists() {
-                for entry in std::fs::read_dir(&dir)? {
-                    let path = entry?.path();
-                    if path.is_dir() {
-                        std::fs::remove_dir_all(path)?;
-                    } else {
-                        std::fs::remove_file(path)?;
-                    }
-                }
-            }
-            *self = Self::new_disk(&dir, false).await?;
-            return Ok(());
-        }
-
-        self.purge().await
-    }
-
     /// Destroy every persisted store while keeping the configured root directory usable.
     pub async fn purge(&mut self) -> Result<(), HypercoreError> {
         #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]

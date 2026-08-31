@@ -207,24 +207,6 @@ impl HypercoreBuilder {
         self
     }
 
-    /// Replace an existing stored core when opening.
-    ///
-    /// This matches Hypercore JS `overwrite: true`: existing authenticated storage is
-    /// discarded and a fresh core is created from the supplied key/manifest/key pair.
-    pub fn overwrite(mut self, overwrite: bool) -> Self {
-        self.options.overwrite = overwrite;
-        self
-    }
-
-    /// Permit a requested key mismatch to replace the stored core.
-    ///
-    /// Hypercore JS `force: true` only promotes a key mismatch into overwrite; matching
-    /// keys and calls without an explicit key keep the existing storage intact.
-    pub fn force(mut self, force: bool) -> Self {
-        self.options.force = force;
-        self
-    }
-
     /// Set node cache options.
     #[cfg(feature = "cache")]
     pub fn node_cache_options(mut self, builder: CacheOptionsBuilder) -> Self {

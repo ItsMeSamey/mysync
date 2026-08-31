@@ -103,7 +103,7 @@
       "wire_storage": "exact",
       "feature_state": "implemented-unverified",
       "known_gaps": [
-        "MTU/MSS accounting still treats UDX datagram bytes as the path MTU; current libudx subtracts outer IP+UDP headers before deriving stream payload MSS"
+        "OS route-MTU pre-cap is not exposed through the safe Rust dependency surface; current libudx uses raw IP_MTU/IPV6_MTU getsockopt before active probing"
       ],
       "implemented": {
         "ip-helper-facade": "implemented-unverified",
@@ -117,14 +117,15 @@
         "rtt-cwnd-inflight-rto-retransmit-bbr-observability": "implemented-unverified",
         "stream-transport-byte-packet-counters": "implemented-unverified",
         "kernel-drop-unknown-sentinel": "superior-equivalent",
-        "socket-state-and-send-completion": "implemented-unverified"
+        "socket-state-and-send-completion": "implemented-unverified",
+        "outer-header-aware-path-mtu-mss": "implemented-unverified"
       },
       "stronger_equivalents": [
         "bounded Rust ingress queues expose explicit backpressure-drop counters",
         "typed SocketAddr/IpAddr APIs reject malformed endpoints before transport setup",
         "typed unknown kernel-drop state (None) instead of libudx current -1 sentinel"
       ],
-      "notes": "udx-native 1.21.1 wrapper/system surface was re-audited against current JS and libudx a9af5de. Rust-only public-surface tests cover IP helpers, family-constrained lookup, interface watcher lifecycle, socket bind/state/buffers, async send completion, loopback runtime/socket transfer counters, IPv6-only validation, full-UDX-datagram stream byte/packet counters, stream observability and interactive mode. Current libudx initializes packets_dropped_by_kernel to -1 and has no update path in the audited source; Rust exposes that unknown state as None and separately reports real bounded-ingress backpressure drops. bbrBandwidth follows udx_stream_get_bw payload-bytes/second units. Node wire oracles remain unavailable in this VM because the udx-native npm package is not installed. The remaining audited semantic gap is outer-header-aware MTU/MSS accounting."
+      "notes": "udx-native 1.21.1 wrapper/system surface was re-audited against current JS and libudx a9af5de. Rust-only public-surface tests cover IP helpers, family-constrained lookup, interface watcher lifecycle, socket bind/state/buffers, async send completion, loopback runtime/socket transfer counters, IPv6-only validation, full-UDX-datagram stream byte/packet counters, stream observability and interactive mode. Current libudx initializes packets_dropped_by_kernel to -1 and has no update path in the audited source; Rust exposes that unknown state as None and separately reports real bounded-ingress backpressure drops. bbrBandwidth follows udx_stream_get_bw payload-bytes/second units. Path MTU now uses full IP-packet semantics with 1152-byte IPv4 and 1132-byte IPv6 base payload MSS, ACK-gated active probing, outer-header-aware probe padding, route-family reset on migration, and packet-count CWND stability. Node wire oracles remain unavailable in this VM because the udx-native npm package is not installed. The remaining audited delta is libudx's OS route-MTU pre-cap, which requires raw getsockopt on the current platforms; this crate keeps forbid(unsafe_code) and relies on active PMTU probing instead."
     },
     {
       "rust": "peeroxide-dht",

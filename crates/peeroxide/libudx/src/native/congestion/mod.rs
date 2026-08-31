@@ -133,6 +133,11 @@ impl CongestionController {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn mss(&self) -> u32 {
+        self.mss
+    }
+
     /// Records a packet send and returns the associated rate info.
     pub(crate) fn on_packet_sent(
         &mut self,
@@ -306,12 +311,10 @@ impl CongestionController {
         queued_bytes < self.mss as usize && inflight < self.cwnd && !retransmit_pending
     }
 
-    /// Scale congestion window after an MTU change (matches C libudx).
-    pub(crate) fn on_mtu_change(&mut self, old_mtu: usize, new_mtu: usize) {
-        if old_mtu > 0 {
-            self.cwnd = self.cwnd * new_mtu as u32 / old_mtu as u32;
-        }
-        self.mss = (new_mtu - crate::native::header::HEADER_SIZE) as u32;
+    /// Update the effective payload MSS after a path-MTU or route-family change.
+    /// libudx keeps CWND in packets, so changing MTU must not rescale `cwnd`.
+    pub(crate) fn on_mtu_change(&mut self, new_mss: usize) {
+        self.mss = new_mss as u32;
     }
 
     /// Update app-limited state before each packet send (C: `udx__rate_check_app_limited`).

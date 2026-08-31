@@ -20,8 +20,18 @@ use crate::error::{Result, UdxError};
 /// Default receive window size (4 MB, matches C libudx).
 pub(crate) const DEFAULT_RWND: u32 = 4_194_304;
 
-/// Maximum payload per UDP packet (1200 - 20 byte header).
-pub(crate) const MAX_PAYLOAD: usize = 1200 - HEADER_SIZE;
+/// IPv4 and UDP header sizes used by libudx path-MTU accounting.
+const IPV4_HEADER_SIZE: usize = 20;
+const IPV6_HEADER_SIZE: usize = 40;
+const UDP_HEADER_SIZE: usize = 8;
+
+/// Baseline IPv4 application payload at `MTU_BASE`.
+///
+/// libudx treats MTU as the full path MTU, so the payload excludes IP, UDP,
+/// and UDX headers. IPv6 is smaller still and is computed dynamically.
+pub(crate) const MAX_PAYLOAD: usize =
+    MTU_BASE - IPV4_HEADER_SIZE - UDP_HEADER_SIZE - HEADER_SIZE;
+const IPV6_BASE_PAYLOAD: usize = MTU_BASE - IPV6_HEADER_SIZE - UDP_HEADER_SIZE - HEADER_SIZE;
 
 /// Starting MTU (bytes) — matches C libudx `UDX_MTU_BASE`.
 pub(crate) const MTU_BASE: usize = 1200;
@@ -57,7 +67,7 @@ const MAX_SACK_RANGES: usize = 50;
 /// can send zero-length DATA/END packets, so a byte-only bound would still let
 /// an authenticated remote grow `recv_buf` without limit. This is the largest
 /// packet count a conforming sender can have in flight at the base MSS.
-const MAX_RECV_WINDOW_PACKETS: u32 = DEFAULT_RWND / MAX_PAYLOAD as u32;
+const MAX_RECV_WINDOW_PACKETS: u32 = DEFAULT_RWND / IPV6_BASE_PAYLOAD as u32;
 const MAX_APP_READ_EVENTS: usize = MAX_RECV_WINDOW_PACKETS as usize + 2;
 const MAX_MESSAGE_EVENTS: usize = 256;
 /// Maximum UDX MESSAGE payload that fits in a portable UDP datagram:
@@ -563,6 +573,10 @@ pub(crate) struct StreamInner {
     pub(crate) mtu_probe_count: u32,
     pub(crate) mtu_probe_wanted: bool,
     pub(crate) mtu_max: usize,
+    /// Whether the active socket path uses IPv6 outer headers. libudx stores
+    /// IPv4 destinations as v4-mapped IPv6 when a dual-stack IPv6 socket is
+    /// used, so this follows the socket path rather than only the destination.
+    pub(crate) route_ipv6: bool,
 
     // ── IO ──
     pub(crate) udp: Option<super::socket::SocketSender>,
@@ -660,9 +674,11 @@ impl StreamInner {
             return Err(UdxError::StreamClosed);
         }
 
+        let route_ipv6 = udp.is_ipv6();
         self.udp = Some(udp);
         self.remote_id = remote_id;
         self.remote_addr = Some(remote_addr);
+        self.reset_mtu_for_route(route_ipv6);
         self.firewall_hook = None;
         self.firewall_socket = None;
 
@@ -762,8 +778,25 @@ impl StreamInner {
 
     // ── MTU ──────────────────────────────────────────────────────────────────
 
+    fn outer_header_size(&self) -> usize {
+        UDP_HEADER_SIZE + if self.route_ipv6 { IPV6_HEADER_SIZE } else { IPV4_HEADER_SIZE }
+    }
+
     pub(crate) fn max_payload(&self) -> usize {
-        self.mtu - HEADER_SIZE
+        self.mtu
+            .saturating_sub(self.outer_header_size() + HEADER_SIZE)
+    }
+
+    fn reset_mtu_for_route(&mut self, route_ipv6: bool) {
+        self.route_ipv6 = route_ipv6;
+        self.mtu_state = MtuState::Base;
+        self.mtu = MTU_BASE;
+        self.mtu_probe_size = (MTU_BASE + MTU_STEP).min(MTU_MAX);
+        self.mtu_probe_count = 0;
+        self.mtu_probe_wanted = false;
+        self.mtu_max = MTU_MAX;
+        let new_mss = self.max_payload();
+        self.congestion.on_mtu_change(new_mss);
     }
 
     pub(crate) fn write_capacity_payload(&self) -> usize {
@@ -799,11 +832,12 @@ impl StreamInner {
             return false;
         }
         let target_size = self.mtu_probe_size;
-        if target_size <= packet.len() {
+        let current_path_size = packet.len().saturating_add(self.outer_header_size());
+        if target_size <= current_path_size {
             return false;
         }
 
-        let padding = target_size - packet.len();
+        let padding = target_size - current_path_size;
         // data_offset is u8 — can only pad up to 255 bytes.
         // This naturally limits probing to nearly-full packets (matching C libudx).
         if padding > 255 {
@@ -824,7 +858,6 @@ impl StreamInner {
     }
 
     fn on_mtu_probe_acked(&mut self) {
-        let old_mtu = self.mtu;
         self.mtu = self.mtu_probe_size;
         self.mtu_probe_count = 0;
         self.mtu_probe_size += MTU_STEP;
@@ -839,8 +872,9 @@ impl StreamInner {
             self.mtu_probe_wanted = true;
         }
 
-        self.congestion.on_mtu_change(old_mtu, self.mtu);
-        tracing::debug!(old_mtu, new_mtu = self.mtu, state = ?self.mtu_state, "mtu: probe acked");
+        let new_mss = self.max_payload();
+        self.congestion.on_mtu_change(new_mss);
+        tracing::debug!(new_mtu = self.mtu, new_mss, state = ?self.mtu_state, "mtu: probe acked");
     }
 
     // ── Write preparation ────────────────────────────────────────────────────
@@ -1030,6 +1064,7 @@ impl StreamInner {
         self.remote_acked = ack;
 
         let mut rtt_measured = false;
+        let mut acked_any = false;
         let mut acked_rate_info = Vec::new();
         let acked_seqs: Vec<u32> = self
             .outgoing
@@ -1041,6 +1076,7 @@ impl StreamInner {
             let Some(pkt) = self.outgoing.remove(&seq) else {
                 continue;
             };
+            acked_any = true;
             if pkt.sacked {
                 self.sacks = self.sacks.saturating_sub(1);
             } else {
@@ -1059,6 +1095,13 @@ impl StreamInner {
             if pkt.is_mtu_probe && self.mtu_state == MtuState::Search {
                 self.on_mtu_probe_acked();
             }
+        }
+
+        // Current libudx enters PMTU search only after a real packet has been
+        // acknowledged. The first flight therefore remains at MTU_BASE.
+        if acked_any && self.mtu_state == MtuState::Base {
+            self.mtu_state = MtuState::Search;
+            self.mtu_probe_wanted = true;
         }
 
         if self.send_buffer_bytes < MAX_SEND_BUFFER_BYTES {
@@ -1698,6 +1741,7 @@ impl UdxStream {
             mtu_probe_count: 0,
             mtu_probe_wanted: false,
             mtu_max: MTU_MAX,
+            route_ipv6: false,
             udp: None,
             candidate_route: None,
             next_route_generation: 1,
@@ -1706,7 +1750,7 @@ impl UdxStream {
             close_tx: Some(close_tx),
             notify_tx: None,
             congestion: super::congestion::CongestionController::new(
-                crate::native::stream::MAX_PAYLOAD as u32,
+                MAX_PAYLOAD as u32,
                 INITIAL_RTO_MS,
             ),
             send_queue: VecDeque::new(),
@@ -1929,10 +1973,12 @@ impl UdxStream {
         }
 
         {
+            let route_ipv6 = udp.is_ipv6();
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.remote_id = remote_id;
             inner.remote_addr = Some(remote_addr);
             inner.udp = Some(udp);
+            inner.reset_mtu_for_route(route_ipv6);
             inner.connected = true;
             inner.notify_tx = Some(notify_tx);
         }
@@ -2191,9 +2237,11 @@ impl UdxStream {
         }
 
         {
+            let route_ipv6 = udp.is_ipv6();
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.remote_id = remote_id;
             inner.udp = Some(udp);
+            inner.reset_mtu_for_route(route_ipv6);
             inner.notify_tx = Some(notify_tx);
             inner.firewall_hook = Some(Box::new(hook));
             inner.firewall_socket = Some(socket.clone());
@@ -2921,11 +2969,6 @@ async fn process_incoming(
                         );
 
                         let is_data = packet.len() >= HEADER_SIZE && packet[2] & FLAG_DATA != 0;
-                        if is_data && guard.mtu_state == MtuState::Base {
-                            guard.mtu_state = MtuState::Search;
-                            guard.mtu_probe_wanted = true;
-                        }
-
                         let is_mtu_probe = if is_data
                             && guard.mtu_state == MtuState::Search
                             && guard.mtu_probe_wanted
@@ -3406,6 +3449,7 @@ mod mtu_tests {
             mtu_probe_count: 0,
             mtu_probe_wanted: false,
             mtu_max: MTU_MAX,
+            route_ipv6: false,
             udp: None,
             candidate_route: None,
             next_route_generation: 1,
@@ -3817,6 +3861,42 @@ mod mtu_tests {
         assert_eq!(inner.mtu_max, MTU_MAX);
     }
 
+    #[test]
+    fn mtu_payload_accounts_for_ip_udp_and_udx_headers() {
+        let mut inner = make_stream_inner();
+        inner.reset_mtu_for_route(false);
+        assert_eq!(inner.max_payload(), 1152);
+        assert_eq!(inner.congestion.mss(), 1152);
+
+        inner.reset_mtu_for_route(true);
+        assert_eq!(inner.max_payload(), 1132);
+        assert_eq!(inner.congestion.mss(), 1132);
+    }
+
+    #[test]
+    fn mtu_search_starts_only_after_first_real_ack() {
+        let mut inner = make_stream_inner();
+        let packet = build_data_packet(0, 0, 0, &[0x55; 16]);
+        inner.register_sent(0, packet, false);
+
+        assert_eq!(inner.mtu_state, MtuState::Base);
+        assert!(!inner.mtu_probe_wanted);
+
+        let _ = inner.on_cumulative_ack(1);
+        assert_eq!(inner.mtu_state, MtuState::Search);
+        assert!(inner.mtu_probe_wanted);
+    }
+
+    #[test]
+    fn mtu_growth_keeps_cwnd_in_packets() {
+        let mut inner = make_stream_inner();
+        inner.mtu_state = MtuState::Search;
+        let cwnd = inner.congestion.cwnd;
+        inner.on_mtu_probe_acked();
+        assert_eq!(inner.congestion.cwnd, cwnd);
+        assert_eq!(inner.congestion.mss(), 1184); // 1232 - IPv4/UDP/UDX headers
+    }
+
     // T5: MTU probe failure falls back gracefully — retransmit strips padding and increments failure count
     #[test]
     fn mtu_probe_failure_fallback() {
@@ -3824,7 +3904,7 @@ mod mtu_tests {
         inner.mtu_state = MtuState::Search;
         inner.mtu = MTU_BASE;
 
-        let payload = vec![0xABu8; MTU_BASE - HEADER_SIZE];
+        let payload = vec![0xABu8; MAX_PAYLOAD];
         let packet = build_data_packet(0, 0, 0, &payload);
         inner.outgoing.insert(
             0,
@@ -3868,17 +3948,17 @@ mod mtu_tests {
         inner.mtu_state = MtuState::Search;
         inner.mtu_probe_size = MTU_BASE + MTU_STEP;
 
-        let payload = vec![0xCDu8; MTU_BASE - HEADER_SIZE];
+        let payload = vec![0xCDu8; MAX_PAYLOAD];
         let mut packet = build_data_packet(0, 0, 0, &payload);
         let original_len = packet.len();
-        assert_eq!(original_len, MTU_BASE);
+        assert_eq!(original_len + IPV4_HEADER_SIZE + UDP_HEADER_SIZE, MTU_BASE);
 
         let ok = inner.mtu_probeify_packet(&mut packet);
         assert!(ok, "probeify should succeed for nearly-full packet");
         assert_eq!(
-            packet.len(),
+            packet.len() + IPV4_HEADER_SIZE + UDP_HEADER_SIZE,
             MTU_BASE + MTU_STEP,
-            "packet should be inflated to probe size"
+            "full path packet should be inflated to probe size"
         );
         assert_eq!(
             packet[3] as usize, MTU_STEP,
@@ -3893,7 +3973,7 @@ mod mtu_tests {
         );
     }
 
-    // T7: Probe ACK advances MTU and scales congestion window
+    // T7: Probe ACK advances MTU without rescaling packet-count CWND
     #[test]
     fn mtu_probe_ack_advances_mtu() {
         let mut inner = make_stream_inner();
@@ -3922,7 +4002,7 @@ mod mtu_tests {
         inner.mtu = MTU_BASE + MTU_STEP;
 
         for i in 0..MTU_MAX_PROBES {
-            let payload = vec![0xEFu8; MTU_BASE - HEADER_SIZE];
+            let payload = vec![0xEFu8; MAX_PAYLOAD];
             let packet = build_data_packet(0, i, 0, &payload);
             inner.outgoing.insert(
                 i,

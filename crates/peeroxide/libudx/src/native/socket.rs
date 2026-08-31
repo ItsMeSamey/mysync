@@ -373,6 +373,10 @@ pub(crate) struct SocketSender {
 }
 
 impl SocketSender {
+    pub(crate) fn is_ipv6(&self) -> bool {
+        self.udp.local_addr().is_ok_and(|addr| addr.is_ipv6())
+    }
+
     pub(crate) fn with_stream_counters(
         mut self,
         counters: Arc<super::stream::StreamTrafficCounters>,

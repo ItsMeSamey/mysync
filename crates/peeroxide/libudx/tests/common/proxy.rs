@@ -150,7 +150,9 @@ async fn forward_loop(
         }
 
         if let Some(max_size) = config.max_packet_size {
-            if packet.len() > max_size {
+            // These proxy sockets are IPv4. `max_packet_size` models the full
+            // path MTU, matching libudx, so include IPv4 + UDP outer headers.
+            if packet.len().saturating_add(20 + 8) > max_size {
                 continue;
             }
         }

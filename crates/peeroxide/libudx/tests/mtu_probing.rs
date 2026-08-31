@@ -16,7 +16,7 @@ async fn mtu_baseline_payload_transfer() {
         let runtime = create_runtime();
         let (stream_a, mut stream_b, _sa, _sb) = create_connected_pair(&runtime).await;
 
-        let payload = random_payload(1180); // MTU_BASE(1200) - HEADER_SIZE(20)
+        let payload = random_payload(1152); // 1200 - IPv4(20) - UDP(8) - UDX(20)
         stream_a.write(&payload).await.expect("write failed");
 
         let mut received = Vec::new();

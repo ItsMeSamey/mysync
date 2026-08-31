@@ -128,8 +128,10 @@ UDX probes the path MTU by sending progressively larger packets.
 
 State machine: `BASE --> SEARCH --> SEARCH_COMPLETE`.
 
-Probes reuse the `data_offset` byte to indicate padding size. The payload
-scales from 1180 bytes (MTU_BASE - header) up to 1480 bytes (MTU_MAX - header).
+Probes reuse the `data_offset` byte to indicate padding size. MTU values are
+full path-MTU sizes, as in libudx: application payload therefore subtracts the
+IP, UDP, and UDX headers. At MTU_BASE this is 1152 bytes on IPv4 and 1132 bytes
+on IPv6; at MTU_MAX it is 1452 bytes on IPv4 and 1432 bytes on IPv6.
 
 ## Rate Sampling and Pacing
 

@@ -735,6 +735,7 @@ struct SessionLocal {
     writable: AtomicBool,
     active: AtomicBool,
     finding_peers: AtomicUsize,
+    waits: AtomicU64,
     marking: AtomicBool,
     closed: AtomicBool,
     active_requests: RequestContext,
@@ -1867,6 +1868,7 @@ impl From<Hypercore> for SharedCore {
             writable: AtomicBool::new(writable),
             active: AtomicBool::new(active),
             finding_peers: AtomicUsize::new(0),
+            waits: AtomicU64::new(0),
             marking: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             active_requests: RequestContext::new(),
@@ -2932,6 +2934,18 @@ impl SharedCore {
         self.local.closed.load(Ordering::Acquire)
     }
 
+    /// Hypercore JS `opened` property. `SharedCore` instances are born ready,
+    /// so this remains true until this particular session is closed.
+    pub fn opened(&self) -> bool {
+        !self.closed()
+    }
+
+    /// Number of `get()` calls on this session that actually entered remote
+    /// waiting. Hypercore JS exposes this as a monotonic public counter.
+    pub fn waits(&self) -> u64 {
+        self.local.waits.load(Ordering::Acquire)
+    }
+
     /// Wait for initial opening to complete.
     ///
     /// `SharedCore` is only constructed from an already-open `Hypercore`, so this
@@ -3389,7 +3403,9 @@ impl SharedCore {
             .map(|length| length.load(Ordering::Acquire))
     }
 
-    fn snapshotted(&self) -> bool {
+    /// Whether this session was opened with snapshot semantics. Like the JS
+    /// `snapshotted` property, this remains true after the handle closes.
+    pub fn snapshotted(&self) -> bool {
         self.snapshot_compat_length.is_some()
     }
 
@@ -3903,6 +3919,7 @@ impl SharedCore {
             writable: AtomicBool::new(session_writable),
             active: AtomicBool::new(active),
             finding_peers: AtomicUsize::new(0),
+            waits: AtomicU64::new(0),
             marking: AtomicBool::new(marking),
             closed: AtomicBool::new(false),
             active_requests: RequestContext::new(),
@@ -4983,6 +5000,7 @@ impl SharedCore {
         let mut closed = self.local.close_signal.new_receiver();
         let mut shutdown = self.family.shutdown.new_receiver();
         let deadline = Self::deadline(timeout_ms);
+        let mut counted_wait = false;
         loop {
             self.ensure_open()?;
             if self.local.marking.load(Ordering::Acquire) {
@@ -5039,6 +5057,10 @@ impl SharedCore {
             }
             if !wait {
                 return Ok(None);
+            }
+            if !counted_wait {
+                self.local.waits.fetch_add(1, Ordering::AcqRel);
+                counted_wait = true;
             }
             if let Some(onwait) = options.onwait.as_ref() {
                 onwait.call(index);
@@ -5130,6 +5152,7 @@ impl SharedCore {
         let mut closed = self.local.close_signal.new_receiver();
         let mut shutdown = self.family.shutdown.new_receiver();
         let deadline = Self::deadline(timeout_ms);
+        let mut counted_wait = false;
         loop {
             self.ensure_open()?;
             if self.local.marking.load(Ordering::Acquire) {
@@ -5171,6 +5194,10 @@ impl SharedCore {
             }
             if !wait {
                 return Ok(None);
+            }
+            if !counted_wait {
+                self.local.waits.fetch_add(1, Ordering::AcqRel);
+                counted_wait = true;
             }
             if let Some(onwait) = options.onwait.as_ref() {
                 onwait.call(index);
@@ -8135,6 +8162,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value, None);
+    }
+
+    #[async_std::test]
+    async fn opened_snapshotted_and_waits_match_javascript_properties() {
+        let core = SharedCore::from(core_with(&[]).await);
+        assert!(core.opened());
+        assert!(!core.closed());
+        assert!(!core.snapshotted());
+        assert_eq!(core.waits(), 0);
+
+        assert_eq!(
+            core.get_with_options(
+                0,
+                ReadOptions {
+                    wait: Some(false),
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(core.waits(), 0);
+
+        let error = core
+            .get_with_options(
+                0,
+                ReadOptions {
+                    wait: Some(true),
+                    timeout_ms: Some(1),
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HypercoreError::RequestTimeout));
+        assert_eq!(core.waits(), 1);
+
+        let snapshot = core.snapshot().await.unwrap();
+        assert!(snapshot.opened());
+        assert!(snapshot.snapshotted());
+        snapshot.close().await.unwrap();
+        assert!(!snapshot.opened());
+        assert!(snapshot.closed());
+        assert!(snapshot.snapshotted());
+
+        core.close().await.unwrap();
+        assert!(!core.opened());
     }
 
     #[async_std::test]

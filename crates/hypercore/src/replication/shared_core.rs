@@ -800,6 +800,12 @@ impl std::fmt::Debug for SessionExtensionState {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ExtensionRoute {
+    local: Weak<SessionLocal>,
+    id: u64,
+}
+
 /// Session-owned Hypercore extension registration.
 #[derive(Debug, Clone)]
 pub struct Extension {
@@ -882,14 +888,24 @@ impl Extension {
         let Some(local) = self.local.upgrade() else {
             return;
         };
-        let mut extensions = local
-            .extensions
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if extensions
-            .get(&self.name)
-            .is_some_and(|state| state.id == self.id)
+        let removed = {
+            let mut extensions = local
+                .extensions
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if extensions
+                .get(&self.name)
+                .is_some_and(|state| state.id == self.id)
+            {
+                extensions.remove(&self.name);
+                true
+            } else {
+                false
+            }
+        };
+        if removed
+            && let Some(family) = self.family.upgrade()
         {
-            extensions.remove(&self.name);
+            family.remove_extension_route(&local, &self.name, self.id);
         }
     }
 }
@@ -920,6 +936,8 @@ struct SessionFamily {
     branches: StdMutex<Vec<Weak<BranchState>>>,
     snapshots: StdMutex<Vec<SnapshotRegistration>>,
     handles: StdMutex<Vec<Weak<SessionLocal>>>,
+    extension_monitors: StdMutex<Vec<Weak<SessionLocal>>>,
+    extension_routes: StdMutex<HashMap<PeerId, HashMap<String, ExtensionRoute>>>,
     shutdown: Sender<()>,
     _shutdown_guard: InactiveReceiver<()>,
     finding_peers_changed: Sender<()>,
@@ -1094,6 +1112,137 @@ impl ReplicationTransferMonitor {
 }
 
 impl SessionFamily {
+    fn ensure_extension_monitor(&self, local: &Arc<SessionLocal>) {
+        if local.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut monitors = self
+            .extension_monitors
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        monitors.retain(|weak| weak.upgrade().is_some_and(|candidate| {
+            !candidate.closed.load(Ordering::Acquire)
+        }));
+        if monitors.iter().any(|weak| {
+            weak.upgrade()
+                .is_some_and(|candidate| Arc::ptr_eq(&candidate, local))
+        }) {
+            return;
+        }
+        monitors.push(Arc::downgrade(local));
+    }
+
+    fn configure_extension_peer(&self, peer: PeerId) {
+        let monitors = self
+            .extension_monitors
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut peer_routes = HashMap::new();
+        // JS `_onpeerupdate(true, peer)` walks monitors newest-to-oldest and
+        // repeatedly assigns `peer.extensions.set(name, ext)`. The oldest
+        // monitor that owns a name therefore wins for a newly opened peer.
+        for weak in monitors.iter().rev() {
+            let Some(local) = weak.upgrade() else {
+                continue;
+            };
+            if local.closed.load(Ordering::Acquire) {
+                continue;
+            }
+            let extensions = local
+                .extensions
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (name, state) in extensions.iter() {
+                peer_routes.insert(
+                    name.clone(),
+                    ExtensionRoute {
+                        local: Arc::downgrade(&local),
+                        id: state.id,
+                    },
+                );
+            }
+        }
+        self.extension_routes
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(peer, peer_routes);
+    }
+
+    fn update_extension_route(
+        &self,
+        local: &Arc<SessionLocal>,
+        name: &str,
+        id: u64,
+    ) {
+        self.ensure_extension_monitor(local);
+        let route = ExtensionRoute {
+            local: Arc::downgrade(local),
+            id,
+        };
+        for peer in self
+            .extension_routes
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values_mut()
+        {
+            peer.insert(name.to_owned(), route.clone());
+        }
+    }
+
+    fn remove_extension_route(&self, local: &Arc<SessionLocal>, name: &str, id: u64) {
+        let mut routes = self
+            .extension_routes
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for peer in routes.values_mut() {
+            let remove = peer.get(name).is_some_and(|route| {
+                route.id == id
+                    && route
+                        .local
+                        .upgrade()
+                        .is_some_and(|owner| Arc::ptr_eq(&owner, local))
+            });
+            if remove {
+                peer.remove(name);
+            }
+        }
+    }
+
+    fn retire_extension_local(&self, local: &Arc<SessionLocal>) {
+        let mut routes = self
+            .extension_routes
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for peer in routes.values_mut() {
+            peer.retain(|_, route| {
+                route
+                    .local
+                    .upgrade()
+                    .is_some_and(|owner| !Arc::ptr_eq(&owner, local))
+            });
+        }
+    }
+
+    fn remove_extension_peer(&self, peer: PeerId) {
+        self.extension_routes
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&peer);
+    }
+
+    fn extension_callback(&self, peer: PeerId, name: &str) -> Option<ExtensionHandler> {
+        let route = self
+            .extension_routes
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&peer)
+            .and_then(|routes| routes.get(name))
+            .cloned()?;
+        let local = route.local.upgrade()?;
+        if local.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let callback = local
+            .extensions
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .filter(|state| state.id == route.id)
+            .and_then(|state| state.on_message.clone());
+        callback
+    }
+
     fn broadcast_all(&self, event: HypercoreEvent) {
         let mut handles = self
             .handles
@@ -1227,6 +1376,9 @@ impl SessionFamily {
         }
         handles.clear();
         drop(handles);
+        self.extension_routes
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
 
         let _ = self.shutdown.try_broadcast(());
         let _ = self.root.lock().await.close().await;
@@ -1915,6 +2067,8 @@ impl From<Hypercore> for SharedCore {
             branches: StdMutex::new(Vec::new()),
             snapshots: StdMutex::new(Vec::new()),
             handles: StdMutex::new(vec![Arc::downgrade(&local)]),
+            extension_monitors: StdMutex::new(Vec::new()),
+            extension_routes: StdMutex::new(HashMap::new()),
             shutdown,
             _shutdown_guard: shutdown_guard,
             finding_peers_changed,
@@ -2515,6 +2669,7 @@ impl SharedCore {
             (newly_opened, repair_requests)
         };
         if newly_opened {
+            self.family.configure_extension_peer(peer);
             self.family.broadcast_all(HypercoreEvent::PeerAdd { peer });
         }
         self.enqueue_replication(repair_requests);
@@ -2696,32 +2851,7 @@ impl SharedCore {
             let PeerEvent::Extension(extension) = event else {
                 continue;
             };
-            let callbacks = {
-                let mut handles = self
-                    .family
-                    .handles
-                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let mut callbacks = Vec::new();
-                handles.retain(|weak| {
-                    let Some(local) = weak.upgrade() else {
-                        return false;
-                    };
-                    if local.closed.load(Ordering::Acquire) {
-                        return false;
-                    }
-                    if let Some(callback) = local
-                        .extensions
-                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .get(&extension.name)
-                        .and_then(|state| state.on_message.clone())
-                    {
-                        callbacks.push(callback);
-                    }
-                    true
-                });
-                callbacks
-            };
-            for callback in callbacks {
+            if let Some(callback) = self.family.extension_callback(peer, &extension.name) {
                 callback.call(extension.message.clone(), peer);
             }
         }
@@ -2764,6 +2894,8 @@ impl SharedCore {
             );
             id
         };
+        drop(extensions);
+        self.family.update_extension_route(&self.local, &name, id);
         Ok(Extension {
             family: Arc::downgrade(&self.family),
             local: Arc::downgrade(&self.local),
@@ -2781,6 +2913,7 @@ impl SharedCore {
             (replicator.remove_peer(peer), was_open)
         };
         if removed {
+            self.family.remove_extension_peer(peer);
             if was_open {
                 self.family.broadcast_all(HypercoreEvent::PeerRemove { peer });
             }
@@ -3201,6 +3334,9 @@ impl SharedCore {
 
     /// Subscribe to JS-visible session/core events.
     pub fn subscribe_events(&self) -> HypercoreEventReceiver {
+        if !self.closed() {
+            self.family.ensure_extension_monitor(&self.local);
+        }
         let (sender, live) = unbounded();
         let mut subscribers = self
             .local
@@ -6424,6 +6560,10 @@ impl SharedCore {
             .handles
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.family
+            .extension_routes
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         {
             let _lifecycle = self
                 .family
@@ -6441,6 +6581,7 @@ impl SharedCore {
         if self.local.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        self.family.retire_extension_local(&self.local);
         self.local
             .exclusive_guard
             .lock()
@@ -6512,6 +6653,10 @@ impl SharedCore {
             });
         }
         if last_strong {
+            self.family
+                .extension_routes
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
             let branches: Vec<Arc<BranchState>> = self
                 .family
                 .branches
@@ -8162,6 +8307,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value, None);
+    }
+
+    #[async_std::test]
+    async fn extension_routes_match_javascript_single_owner_semantics() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let sibling = core.session(SessionOptions::default()).await.unwrap();
+        let root_calls = Arc::new(AtomicUsize::new(0));
+        let sibling_calls = Arc::new(AtomicUsize::new(0));
+
+        let root_handler = {
+            let calls = Arc::clone(&root_calls);
+            ExtensionHandler::new(move |_message, _peer| {
+                calls.fetch_add(1, Ordering::AcqRel);
+            })
+        };
+        let sibling_handler = {
+            let calls = Arc::clone(&sibling_calls);
+            ExtensionHandler::new(move |_message, _peer| {
+                calls.fetch_add(1, Ordering::AcqRel);
+            })
+        };
+        let _root_extension = core
+            .register_extension("routing", Some(root_handler))
+            .unwrap();
+        let sibling_extension = sibling
+            .register_extension("routing", Some(sibling_handler.clone()))
+            .unwrap();
+
+        let handshake_hash = [23; 64];
+        let (peer, _) = core
+            .add_replication_peer(true, handshake_hash)
+            .await
+            .unwrap();
+        let remote_handshake = {
+            let root = core.family.root.lock().await;
+            let mut remote_replicator = Replicator::new();
+            let (_, handshake, _) = remote_replicator.add_peer(&root, false, handshake_hash);
+            handshake
+        };
+        core.accept_replication_handshake(peer, &remote_handshake)
+            .await
+            .unwrap();
+        core.replication_outgoing();
+
+        // A newly opened peer is populated by walking monitors newest-to-oldest;
+        // repeated Map.set calls leave the oldest monitor as the owner.
+        core.replication_message(
+            peer,
+            WireMessage::Extension(crate::messages::WireExtension {
+                name: "routing".into(),
+                message: b"first".to_vec(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(root_calls.load(Ordering::Acquire), 1);
+        assert_eq!(sibling_calls.load(Ordering::Acquire), 0);
+
+        // Registering on an already-open peer replaces that peer's mapping.
+        sibling
+            .register_extension("routing", Some(sibling_handler))
+            .unwrap();
+        core.replication_message(
+            peer,
+            WireMessage::Extension(crate::messages::WireExtension {
+                name: "routing".into(),
+                message: b"second".to_vec(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(root_calls.load(Ordering::Acquire), 1);
+        assert_eq!(sibling_calls.load(Ordering::Acquire), 1);
+
+        // Destroy removes the peer mapping only when it still points at this
+        // extension; JS does not fall back to another session's same-name ext.
+        sibling_extension.destroy();
+        core.replication_message(
+            peer,
+            WireMessage::Extension(crate::messages::WireExtension {
+                name: "routing".into(),
+                message: b"third".to_vec(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(root_calls.load(Ordering::Acquire), 1);
+        assert_eq!(sibling_calls.load(Ordering::Acquire), 1);
     }
 
     #[async_std::test]

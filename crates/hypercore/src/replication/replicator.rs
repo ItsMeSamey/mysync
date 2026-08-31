@@ -17,10 +17,10 @@ use crate::{Hypercore, HypercoreError};
 
 use super::{
     events::PendingRequest,
-    peer::{INVALID_REQUEST, NOT_AVAILABLE, Peer, PeerEvent},
+    peer::{INVALID_REQUEST, NOT_AVAILABLE, Peer, PeerEvent, PeerRepair},
     wire::WireMessage,
 };
-use crate::messages::WireHandshake;
+use crate::messages::{RequestUpgrade, WireHandshake, WireRequest};
 
 /// Default minimum number of locally-owned requests allowed in flight per peer.
 pub const DEFAULT_MIN_INFLIGHT: usize = 16;
@@ -520,6 +520,7 @@ pub struct ReplicatorStep {
     pub outgoing: Vec<(PeerId, WireMessage)>,
     /// Application-visible observations from the addressed peer.
     pub events: Vec<PeerEvent>,
+    pub(crate) repair: Option<PeerRepair>,
     pub(crate) reorg_truncate: Option<(u64, u64)>,
 }
 
@@ -1366,6 +1367,39 @@ impl Replicator {
             .collect()
     }
 
+    /// Build Hypercore JS `recoverTreeNodeFromPeers()` request-0 probes for
+    /// every opened peer. These are intentionally not allocated/tracked as
+    /// ordinary requests: request id zero is the protocol's unsolicited
+    /// conflict/repair channel.
+    pub(crate) fn repair_tree_node_requests(
+        &self,
+        core: &Hypercore,
+    ) -> Vec<(PeerId, WireMessage)> {
+        self.peers
+            .iter()
+            .filter_map(|(id, peer)| {
+                peer.opened.then(|| {
+                    (
+                        *id,
+                        WireMessage::Request(WireRequest {
+                            id: 0,
+                            fork: core.fork(),
+                            block: None,
+                            hash: None,
+                            seek: None,
+                            upgrade: Some(RequestUpgrade {
+                                start: 0,
+                                length: core.length(),
+                            }),
+                            manifest: false,
+                            priority: 0,
+                        }),
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// Encode one extension frame through the addressed peer so repeated-name
     /// elision remains peer-local, exactly like Hypercore's Peer.extension().
     pub fn extension(
@@ -1459,6 +1493,10 @@ impl Replicator {
         let uploads = uploads?;
         let reorg_truncate = peer_step.reorg_truncate;
         step.reorg_truncate = reorg_truncate;
+        step.repair = peer_step.repair;
+        if matches!(step.repair, Some(PeerRepair::Repaired(_))) {
+            self.set_push_only(false);
+        }
         step.outgoing
             .extend(peer_step.outgoing.into_iter().map(|message| (id, message)));
         step.events = peer_step.events;

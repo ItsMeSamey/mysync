@@ -228,6 +228,10 @@ pub(crate) enum ConflictCheck {
     Invalid,
     /// The authenticated histories do not conflict at the requested prefix.
     NoConflict,
+    /// Missing local Merkle nodes were reconstructed from this authenticated proof.
+    Repaired,
+    /// An authenticated repair proof could not reconstruct a valid local prefix.
+    RepairFailed,
     /// Both histories authenticate but have different Merkle roots.
     Conflict,
 }
@@ -4006,8 +4010,22 @@ impl Hypercore {
         }
 
         let infos = self.tree.flush_nodes()?;
+        #[cfg(feature = "shared-core")]
+        self.storage.begin_transaction()?;
         if let Err(error) = self.storage.flush_infos(&infos).await {
             self.tree = tree_checkpoint;
+            #[cfg(feature = "shared-core")]
+            if let Err(rollback_error) = self.storage.rollback_transaction().await {
+                return Err(rollback_error);
+            }
+            return Err(error);
+        }
+        #[cfg(feature = "shared-core")]
+        if let Err(error) = self.storage.commit_transaction() {
+            self.tree = tree_checkpoint;
+            if let Err(rollback_error) = self.storage.rollback_transaction().await {
+                return Err(rollback_error);
+            }
             return Err(error);
         }
         Ok(true)
@@ -4046,9 +4064,9 @@ impl Hypercore {
             Ok(()) => {}
             Err(HypercoreError::InvalidOperation { .. }) if self.repair_mode => {
                 return if self.repair_local_conflict_prefix(proof).await? {
-                    Ok(ConflictCheck::NoConflict)
+                    Ok(ConflictCheck::Repaired)
                 } else {
-                    Ok(ConflictCheck::Invalid)
+                    Ok(ConflictCheck::RepairFailed)
                 };
             }
             Err(_) => return Ok(ConflictCheck::Invalid),

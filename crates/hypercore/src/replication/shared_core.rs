@@ -26,7 +26,11 @@ use super::{
     CoreInfo, CoreMethods, CoreMethodsError, Event, PeerId, ReplicationMethods,
     ReplicationMethodsError, Replicator, ReplicatorStats,
 };
-use super::{peer::PeerEvent, protomux::Frame, wire::WireMessage};
+use super::{
+    peer::{PeerEvent, PeerRepair},
+    protomux::Frame,
+    wire::WireMessage,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn read_session_u64_metadata(path: &std::path::Path) -> Option<u64> {
@@ -921,7 +925,7 @@ struct SessionFamily {
 ///
 /// Append/truncate events are scoped to sessions sharing the changed SessionState, while
 /// peer and transfer events are emitted to every live session backed by the same core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum HypercoreEvent {
     /// The session state gained a newer authenticated head.
     Append,
@@ -967,6 +971,18 @@ pub enum HypercoreEvent {
     },
     /// The core learned its authentication manifest.
     Manifest,
+    /// A remotely authenticated proof is being used to reconstruct missing local Merkle nodes.
+    Repairing {
+        /// The same proof object is retained for the matching `Repaired` event.
+        proof: Arc<Proof>,
+    },
+    /// Missing local Merkle nodes were reconstructed and durably committed.
+    Repaired {
+        /// The proof that reconstructed the missing nodes.
+        proof: Arc<Proof>,
+    },
+    /// An authenticated repair proof could not reconstruct a valid local tree.
+    RepairFailed,
     /// This session handle closed.
     Close,
 }
@@ -1038,7 +1054,7 @@ impl SessionFamily {
             let mut subscribers = local
                 .event_subscribers
                 .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            subscribers.retain(|sender| sender.unbounded_send(event).is_ok());
+            subscribers.retain(|sender| sender.unbounded_send(event.clone()).is_ok());
             true
         });
     }
@@ -1059,7 +1075,7 @@ impl SessionFamily {
                 let mut subscribers = local
                     .event_subscribers
                     .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                subscribers.retain(|sender| sender.unbounded_send(event).is_ok());
+                subscribers.retain(|sender| sender.unbounded_send(event.clone()).is_ok());
             }
             true
         });
@@ -2312,19 +2328,25 @@ impl SharedCore {
         handshake: &WireHandshake,
     ) -> Result<(), HypercoreError> {
         self.ensure_open()?;
-        let newly_opened = {
+        let (newly_opened, repair_requests) = {
             let root = self.family.root.lock().await;
             let mut replicator = self.family.replicator.lock().await;
             let was_open = replicator.peer_opened(peer);
             let opened = replicator.accept_handshake(&root, peer, handshake)?;
             let newly_opened = !was_open && replicator.peer_opened(peer);
+            let repair_requests = if newly_opened && root.repair_mode() {
+                replicator.repair_tree_node_requests(&root)
+            } else {
+                Vec::new()
+            };
             drop(replicator);
             self.enqueue_replication(opened.into_iter().map(|message| (peer, message)));
-            newly_opened
+            (newly_opened, repair_requests)
         };
         if newly_opened {
             self.family.broadcast_all(HypercoreEvent::PeerAdd { peer });
         }
+        self.enqueue_replication(repair_requests);
         self.schedule_replication().await
     }
 
@@ -2401,6 +2423,22 @@ impl SharedCore {
         }
         if learned_manifest {
             self.family.broadcast_all(HypercoreEvent::Manifest);
+        }
+        if let Some(repair) = &step.repair {
+            let proof = Arc::new(match repair {
+                PeerRepair::Repaired(proof) | PeerRepair::Failed(proof) => proof.clone(),
+            });
+            self.family.broadcast_all(HypercoreEvent::Repairing {
+                proof: Arc::clone(&proof),
+            });
+            match repair {
+                PeerRepair::Repaired(_) => {
+                    self.family.broadcast_all(HypercoreEvent::Repaired { proof });
+                }
+                PeerRepair::Failed(_) => {
+                    self.family.broadcast_all(HypercoreEvent::RepairFailed);
+                }
+            }
         }
         self.enqueue_replication(step.outgoing);
         self.enqueue_replication(scheduled);
@@ -4224,7 +4262,11 @@ impl SharedCore {
     /// `recover()`. When the core is not recovering it returns immediately.
     pub async fn recover(&self) -> Result<(), HypercoreError> {
         self.ensure_open()?;
-        self.wait_for_recovery_if_needed().await
+        if self.family.root.lock().await.recovering() == 0 {
+            return Ok(());
+        }
+        let original_length = self.state.lock().await.length();
+        self.wait_for_recovery_length(original_length).await
     }
 
     /// Return the current logical byte length.
@@ -4396,6 +4438,23 @@ impl SharedCore {
             self.family.replicator.lock().await.set_push_only(false);
         }
         Ok(recovered)
+    }
+
+    /// Ask every opened replication peer for a full-tree request-0 proof, matching
+    /// Hypercore JS `recoverTreeNodeFromPeers()`. The request is intentionally
+    /// untracked and may be called manually even outside automatic repair mode.
+    pub async fn recover_tree_node_from_peers(&self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        let requests = {
+            let root = self.family.root.lock().await;
+            self.family
+                .replicator
+                .lock()
+                .await
+                .repair_tree_node_requests(&root)
+        };
+        self.enqueue_replication(requests);
+        Ok(())
     }
 
     /// Read a block using this session's default wait and timeout policy.
@@ -5132,6 +5191,11 @@ impl SharedCore {
             root.length()
         };
 
+        self.wait_for_recovery_length(original_length).await
+    }
+
+    async fn wait_for_recovery_length(&self, original_length: u64) -> Result<(), HypercoreError> {
+
         loop {
             self.ensure_open()?;
             let selected = self
@@ -5155,7 +5219,7 @@ impl SharedCore {
             for _ in 0..RECOVERY_STABILITY_CHECKS {
                 Delay::new(RECOVERY_STABILITY_DELAY).await;
                 self.ensure_open()?;
-                if self.family.root.lock().await.length() != original_length {
+                if self.state.lock().await.length() != original_length {
                     return Err(HypercoreError::NotWritable);
                 }
                 let selected = self
@@ -5179,10 +5243,10 @@ impl SharedCore {
                 continue;
             }
 
-            let mut root = self.family.root.lock().await;
-            if root.length() != original_length {
+            if self.state.lock().await.length() != original_length {
                 return Err(HypercoreError::NotWritable);
             }
+            let mut root = self.family.root.lock().await;
             return root.finish_recovery().await;
         }
     }

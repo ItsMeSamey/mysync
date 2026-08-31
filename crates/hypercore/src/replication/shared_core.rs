@@ -268,6 +268,7 @@ pub trait EncryptionProvider: std::fmt::Debug + Send + Sync + 'static {
 enum SessionEncryption {
     Inherit,
     Disabled,
+    Builtin(Arc<StdMutex<crate::crypto::DefaultEncryption>>),
     Custom(Arc<dyn EncryptionProvider>),
 }
 
@@ -276,6 +277,7 @@ impl std::fmt::Debug for SessionEncryption {
         match self {
             Self::Inherit => f.write_str("SessionEncryption::Inherit"),
             Self::Disabled => f.write_str("SessionEncryption::Disabled"),
+            Self::Builtin(_) => f.write_str("SessionEncryption::Builtin(..)"),
             Self::Custom(_) => f.write_str("SessionEncryption::Custom(..)"),
         }
     }
@@ -2700,6 +2702,20 @@ impl SharedCore {
             .clone()
     }
 
+    async fn builtin_encryption_snapshot(
+        &self,
+        encryption: &Arc<StdMutex<crate::crypto::DefaultEncryption>>,
+    ) -> crate::crypto::DefaultEncryption {
+        let (key, compat) = {
+            let core = self.state.lock().await;
+            (*core.key(), core.compat())
+        };
+        let mut encryption = encryption
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        encryption.reload(&key, compat);
+        encryption.clone()
+    }
+
     /// Replace this session's encryption provider. `None` explicitly disables
     /// inherited/default encryption for this session and its future children.
     pub fn set_encryption(
@@ -2714,6 +2730,45 @@ impl SharedCore {
             Some(provider) => SessionEncryption::Custom(provider),
             None => SessionEncryption::Disabled,
         };
+        Ok(())
+    }
+
+    /// Replace this session's encryption with Hypercore's built-in provider,
+    /// deriving the block key from an application encryption key. The provider
+    /// is session-local and inherited by future child sessions, matching
+    /// JavaScript `setEncryptionKey(key)`.
+    pub async fn set_encryption_key(&self, key: [u8; 32]) -> Result<(), HypercoreError> {
+        self.set_builtin_encryption_key(key, false).await
+    }
+
+    /// Replace this session's encryption with Hypercore's built-in provider
+    /// using an already-derived block key, matching
+    /// JavaScript `setEncryptionKey(key, { block: true })`.
+    pub async fn set_block_encryption_key(&self, key: [u8; 32]) -> Result<(), HypercoreError> {
+        self.set_builtin_encryption_key(key, true).await
+    }
+
+    async fn set_builtin_encryption_key(
+        &self,
+        key: [u8; 32],
+        direct_block_key: bool,
+    ) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        let encryption = {
+            let core = self.state.lock().await;
+            crate::crypto::DefaultEncryption::new(
+                key,
+                core.key(),
+                direct_block_key,
+                core.compat(),
+                core.compatibility_profile(),
+            )
+        };
+        *self
+            .local
+            .encryption
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            SessionEncryption::Builtin(Arc::new(StdMutex::new(encryption)));
         Ok(())
     }
 
@@ -2759,6 +2814,9 @@ impl SharedCore {
         match self.encryption_mode() {
             SessionEncryption::Inherit => Ok(self.state.lock().await.padding() as u64),
             SessionEncryption::Disabled => Ok(0),
+            SessionEncryption::Builtin(_) => {
+                Ok(crate::crypto::DefaultEncryption::PADDING as u64)
+            }
             SessionEncryption::Custom(provider) => {
                 let core = self.state.lock().await;
                 if core.manifest().is_none() {
@@ -3650,6 +3708,13 @@ impl SharedCore {
         match encryption {
             SessionEncryption::Inherit => moved.inherit_encryption()?,
             SessionEncryption::Disabled => moved.set_encryption(None)?,
+            SessionEncryption::Builtin(provider) => {
+                *moved
+                    .local
+                    .encryption
+                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    SessionEncryption::Builtin(provider);
+            }
             SessionEncryption::Custom(provider) => moved.set_encryption(Some(provider))?,
         }
         // JS clears the old core's activeRequests only once the session has
@@ -4340,6 +4405,32 @@ impl SharedCore {
                     )?)),
                     None => Ok(None),
                 };
+            }
+            SessionEncryption::Builtin(provider) => {
+                let mut block = match self
+                    .get_raw_with_options_inner(index, options.clone())
+                    .await?
+                {
+                    Some(block) => block,
+                    None => return Ok(None),
+                };
+                if block.len() < crate::crypto::DefaultEncryption::PADDING {
+                    block.clear();
+                    return Ok(Some(Self::decode_owned_value(
+                        value_encoding.as_ref(),
+                        block,
+                    )?));
+                }
+                if options.decrypt != Some(false) {
+                    let encryption = self.builtin_encryption_snapshot(&provider).await;
+                    encryption.decrypt(index, &mut block)?;
+                }
+                let padding = crate::crypto::DefaultEncryption::PADDING.min(block.len());
+                block.drain(..padding);
+                return Ok(Some(Self::decode_owned_value(
+                    value_encoding.as_ref(),
+                    block,
+                )?));
             }
             SessionEncryption::Custom(provider) => {
                 let mut block = match self
@@ -5230,6 +5321,28 @@ impl SharedCore {
                     .lock()
                     .await
                     .append_session_encoded(encoded, core_options)
+                    .await
+            }
+            SessionEncryption::Builtin(provider) => {
+                let encryption = self.builtin_encryption_snapshot(&provider).await;
+                let fork = encryption_fork.unwrap_or(self.state.lock().await.fork());
+                let mut encrypted = Vec::with_capacity(encoded.len());
+                for (offset, source) in encoded.iter().enumerate() {
+                    let source = source.as_ref();
+                    let length = crate::crypto::DefaultEncryption::PADDING
+                        .checked_add(source.len())
+                        .ok_or_else(|| HypercoreError::BadArgument {
+                            context: "Encrypted application block length overflow".into(),
+                        })?;
+                    let mut block = vec![0u8; length];
+                    block[crate::crypto::DefaultEncryption::PADDING..].copy_from_slice(source);
+                    encryption.encrypt(append_start + offset as u64, &mut block, fork)?;
+                    encrypted.push(block);
+                }
+                self.state
+                    .lock()
+                    .await
+                    .append_session_encoded(&encrypted, core_options)
                     .await
             }
             SessionEncryption::Custom(provider) => {
@@ -6143,6 +6256,78 @@ mod tests {
         );
         assert_ne!(encoded.as_slice(), b"hello");
         assert_eq!(core.get(0).await.unwrap(), Some(b"hello".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn set_encryption_key_is_session_local_and_inherited_by_children() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let encrypted = core.session(SessionOptions::default()).await.unwrap();
+        let sibling = core.session(SessionOptions::default()).await.unwrap();
+        let key = [61u8; 32];
+
+        encrypted.set_encryption_key(key).await.unwrap();
+        encrypted.append(b"secret").await.unwrap();
+
+        assert_eq!(encrypted.get(0).await.unwrap(), Some(b"secret".to_vec()));
+        let child = encrypted.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(child.get(0).await.unwrap(), Some(b"secret".to_vec()));
+
+        let sibling_value = sibling.get(0).await.unwrap().unwrap();
+        assert_ne!(sibling_value, b"secret".to_vec());
+        assert_eq!(
+            sibling_value.len(),
+            b"secret".len() + crate::crypto::DefaultEncryption::PADDING
+        );
+        assert_eq!(core.get(0).await.unwrap(), Some(sibling_value));
+    }
+
+    #[async_std::test]
+    async fn set_block_encryption_key_uses_direct_block_key() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let encrypted = core.session(SessionOptions::default()).await.unwrap();
+        let block_key = [73u8; 32];
+        encrypted.set_block_encryption_key(block_key).await.unwrap();
+        encrypted.append(b"x").await.unwrap();
+
+        let raw = encrypted
+            .get_raw_with_options(
+                0,
+                ReadOptions {
+                    wait: Some(false),
+                    raw: true,
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let (hypercore_key, fork, compat) = {
+            let state = core.state.lock().await;
+            (*state.key(), state.fork(), state.compat())
+        };
+        let encryption = crate::crypto::DefaultEncryption::new(
+            block_key,
+            &hypercore_key,
+            true,
+            compat,
+            crate::CompatibilityProfile::Js11_35_1Strict,
+        );
+        let mut expected = vec![0u8; crate::crypto::DefaultEncryption::PADDING + 1];
+        expected[crate::crypto::DefaultEncryption::PADDING] = b'x';
+        encryption.encrypt(0, &mut expected, fork).unwrap();
+        assert_eq!(raw, expected);
+        assert_eq!(encrypted.get(0).await.unwrap(), Some(b"x".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn set_encryption_key_after_short_plaintext_matches_js_padding_slice() {
+        let core = SharedCore::from(core_with(&[b"old"]).await);
+        let encrypted = core.session(SessionOptions::default()).await.unwrap();
+        encrypted.set_encryption_key([91u8; 32]).await.unwrap();
+
+        assert_eq!(encrypted.get(0).await.unwrap(), Some(Vec::new()));
+        encrypted.append(b"new").await.unwrap();
+        assert_eq!(encrypted.get(1).await.unwrap(), Some(b"new".to_vec()));
     }
 
     #[async_std::test]

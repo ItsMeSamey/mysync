@@ -2883,6 +2883,11 @@ impl Hypercore {
         self.compat
     }
 
+    #[cfg(feature = "shared-core")]
+    pub(crate) const fn compatibility_profile(&self) -> CompatibilityProfile {
+        self.compatibility_profile
+    }
+
     /// Current fork.
     pub const fn fork(&self) -> u64 {
         if self.closed { 0 } else { self.tree.fork }

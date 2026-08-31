@@ -93,6 +93,9 @@ pub struct SessionOptions {
     pub atomic: bool,
     /// Shared transaction whose writes become visible when [`SharedAtom::flush`] is called.
     pub atom: Option<SharedAtom>,
+    /// Local user-data entries to write while opening this session, matching
+    /// Hypercore JS `session({ userData })`.
+    pub user_data: Vec<(String, Vec<u8>)>,
     /// Checkout length for a named or atomic branch.
     pub checkout: Option<u64>,
     /// Callback invoked once when a block read starts, before storage lookup.
@@ -2690,6 +2693,15 @@ impl SharedCore {
         self.local.closed.load(Ordering::Acquire)
     }
 
+    /// Wait for initial opening to complete.
+    ///
+    /// `SharedCore` is only constructed from an already-open `Hypercore`, so this
+    /// is an immediately-ready compatibility facade for Hypercore JS `ready()`.
+    /// Like the JS opening promise, it remains successfully awaitable after close.
+    pub async fn ready(&self) -> Result<(), HypercoreError> {
+        Ok(())
+    }
+
     /// Stable z-base32-style id for this Hypercore discovery key.
     pub fn id(&self) -> &str {
         &self.family.discovery_id
@@ -2764,7 +2776,9 @@ impl SharedCore {
         &self,
         provider: Option<Arc<dyn EncryptionProvider>>,
     ) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
+        // Hypercore JS keeps encryption as session-local configuration and permits
+        // changing it after close; `setEncryption()` only awaits the already-settled
+        // opening promise and does not reject a closed session.
         *self
             .local
             .encryption
@@ -2795,7 +2809,8 @@ impl SharedCore {
         key: [u8; 32],
         direct_block_key: bool,
     ) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
+        // Keep the same post-close mutability as JS `setEncryptionKey()`. The
+        // authenticated key/compat mode remain readable from the retained state.
         let encryption = {
             let core = self.state.lock().await;
             crate::crypto::DefaultEncryption::new(
@@ -2878,12 +2893,16 @@ impl SharedCore {
         }
     }
 
-    /// Contiguous local availability prefix.
+    /// Contiguous local availability prefix for the default shared core.
+    ///
+    /// Hypercore JS deliberately reads `this.core.state` here rather than the
+    /// calling session state, so named, atomic, and snapshot sessions expose
+    /// the same contiguous prefix as the default core.
     pub async fn contiguous_length(&self) -> Result<u64, HypercoreError> {
         if self.closed() {
             return Ok(0);
         }
-        Ok(self.state.lock().await.contiguous_length())
+        Ok(self.family.root.lock().await.contiguous_length())
     }
 
     /// Contiguous local logical byte length. Hypercore JS exposes this as a
@@ -2991,7 +3010,11 @@ impl SharedCore {
                 .family
                 .lifecycle
                 .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.ensure_open()?;
+            // JS `setActive()` is a no-op once closing has started rather than a
+            // SESSION_CLOSED error. Preserve the previous local active bit too.
+            if self.closed() || self.family.closing.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let previous = self.local.active.swap(active, Ordering::AcqRel);
             if previous == active {
                 return Ok(());
@@ -3067,7 +3090,8 @@ impl SharedCore {
     /// Group membership is core-wide in Hypercore JS, so named, atomic and
     /// snapshot handles all route this operation to the default/root state.
     pub async fn set_group(&self, group: [u8; 32]) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
+        // JS only waits for initial opening here. A closed child can still route
+        // the mutation through a live shared Core retained by another session.
         self.family.root.lock().await.set_group(group).await
     }
 
@@ -3675,6 +3699,12 @@ impl SharedCore {
             weak,
             local,
         };
+        for (key, value) in options.user_data {
+            if let Err(error) = session.set_user_data(key, Some(value)).await {
+                let _ = session.close().await;
+                return Err(error);
+            }
+        }
         if let Some(atom) = atom {
             let branch = session.branch.as_ref().ok_or_else(|| {
                 HypercoreError::InvalidOperation {
@@ -4167,11 +4197,13 @@ impl SharedCore {
     }
 
     async fn info_inner(&self, include_storage: bool) -> Result<Info, HypercoreError> {
-        let mut info = if include_storage {
-            self.state.lock().await.info_with_storage().await
-        } else {
-            self.state.lock().await.info()
-        };
+        // JS `Info.from(session)` reads logical fields from the calling session,
+        // but `Info.storage(session)` measures the underlying shared Core. Keep
+        // branch/snapshot heads session-local while rooting physical allocation.
+        let mut info = self.state.lock().await.info();
+        if include_storage {
+            info.storage = self.family.root.lock().await.info_with_storage().await.storage;
+        }
         if self.snapshotted() {
             info.length = self.snapshot_compat_length().unwrap_or(info.length).min(
                 self.snapshot_reorg_limit
@@ -4185,14 +4217,13 @@ impl SharedCore {
         if self.kind != SessionKind::Default && !self.closed() {
             info.contiguous_length = self.family.root.lock().await.info().contiguous_length;
         }
+        info.padding = self.padding().await?;
         if self.closed() {
             info.length = 0;
             info.byte_length = 0;
             info.contiguous_length = 0;
             info.fork = 0;
-            info.storage = None;
         } else {
-            info.padding = self.padding().await?;
             let logical = i128::from(info.byte_length)
                 + i128::from(self.state.lock().await.padding() as u64) * i128::from(info.length)
                 - i128::from(info.padding) * i128::from(info.length);
@@ -4269,7 +4300,6 @@ impl SharedCore {
     /// when the persisted `recovering` hint is already zero, so this remains a
     /// manual peer-stability barrier rather than an "if recovering" helper.
     pub async fn recover(&self) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
         let original_length = self.state.lock().await.length();
         self.wait_for_recovery_length(original_length).await
     }
@@ -4401,7 +4431,6 @@ impl SharedCore {
         seek: Option<RequestSeek>,
         upgrade: Option<RequestUpgrade>,
     ) -> Result<Option<Proof>, HypercoreError> {
-        self.ensure_open()?;
         if let Some(mut effective) = self.effective_branch_state().await? {
             return effective.create_proof(block, hash, seek, upgrade).await;
         }
@@ -4416,7 +4445,6 @@ impl SharedCore {
     ///
     /// This is the Rust facade for Hypercore JS `verifyFullyRemote(proof)`.
     pub async fn verify_fully_remote(&self, proof: &Proof) -> Result<VerifiedTree, HypercoreError> {
-        self.ensure_open()?;
         if let Some(effective) = self.effective_branch_state().await? {
             return effective.verify_fully_remote(proof);
         }
@@ -4431,7 +4459,6 @@ impl SharedCore {
         &self,
         tree_node_index: u64,
     ) -> Result<Vec<u8>, HypercoreError> {
-        self.ensure_open()?;
         if let Some(mut effective) = self.effective_branch_state().await? {
             return effective
                 .generate_remote_proof_for_tree_node(tree_node_index)
@@ -4448,13 +4475,11 @@ impl SharedCore {
     /// Hypercore JS exposes this as `missingNodes(index)` and computes it
     /// against the default authenticated state.
     pub async fn missing_nodes(&self, index: u64) -> Result<u64, HypercoreError> {
-        self.ensure_open()?;
         self.family.root.lock().await.missing_nodes(index).await
     }
 
     /// Authenticate and apply one incoming proof to the default replicated state.
     pub async fn verify_and_apply_proof(&self, proof: &Proof) -> Result<bool, HypercoreError> {
-        self.ensure_open()?;
         self.family
             .root
             .lock()
@@ -4467,7 +4492,6 @@ impl SharedCore {
     /// dedicated repair path. The buffer includes the 32-byte discovery key,
     /// matching `Hypercore.recoverFromRemoteProof()`.
     pub async fn recover_from_remote_proof(&self, proof: &[u8]) -> Result<bool, HypercoreError> {
-        self.ensure_open()?;
         self.family.replicator.lock().await.set_push_only(true);
         let recovered = self
             .family
@@ -4486,7 +4510,6 @@ impl SharedCore {
     /// Hypercore JS `recoverTreeNodeFromPeers()`. The request is intentionally
     /// untracked and may be called manually even outside automatic repair mode.
     pub async fn recover_tree_node_from_peers(&self) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
         let (fork, length) = {
             let state = self.state.lock().await;
             (state.fork(), state.length())
@@ -4827,7 +4850,6 @@ impl SharedCore {
     /// drives replication so the Merkle nodes required by `getRoots()` are
     /// available before the hash is calculated.
     pub async fn tree_hash(&self, length: u64) -> Result<[u8; 32], HypercoreError> {
-        self.ensure_open()?;
         if length > crate::encoding::JS_MAX_SAFE_UINT {
             return Err(HypercoreError::BadArgument {
                 context: format!("Invalid tree length {length}"),
@@ -4855,7 +4877,6 @@ impl SharedCore {
 
     /// Return the exact bytes signed by Hypercore for the tree at `length`/`fork`.
     pub async fn signable(&self, length: u64, fork: u64) -> Result<Box<[u8]>, HypercoreError> {
-        self.ensure_open()?;
         if let Some(branch) = self.branch.as_ref()
             && let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade)
         {
@@ -5093,7 +5114,8 @@ impl SharedCore {
     /// Persist GC marks for `[start, end)` in this session's storage.
     /// Snapshot marks intentionally target the parent storage, matching Hypercore JS.
     pub async fn mark_block(&self, start: u64, end: u64) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
+        // `markBlock()` awaits opening but does not reject merely because this
+        // session handle has closed; retained live storage decides the outcome.
         if self.snapshotted() {
             self.family.root.lock().await.mark_block(start, end).await
         } else {
@@ -5103,7 +5125,7 @@ impl SharedCore {
 
     /// Clear persisted GC markings for this session's storage.
     pub async fn clear_markings(&self) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
+        // Match JS `clearMarkings()` post-close behavior for shared live state.
         if self.snapshotted() {
             self.family.root.lock().await.clear_markings().await
         } else {
@@ -5113,7 +5135,8 @@ impl SharedCore {
 
     /// Enable automatic mark-on-read for this session.
     pub async fn start_marking(&self) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
+        // JS performs its named/atomic checks and then uses the retained storage;
+        // closing one child does not by itself invalidate a still-live shared Core.
         if self.local.marking.load(Ordering::Acquire) {
             return Err(HypercoreError::InvalidOperation {
                 context: "Hypercore cannot be gc'ed when already in gc mode".into(),
@@ -5601,7 +5624,8 @@ impl SharedCore {
 
     /// Read a user-data value from this session state.
     pub async fn user_data(&self, key: &str) -> Result<Option<Vec<u8>>, HypercoreError> {
-        self.ensure_open()?;
+        // JS `getUserData()` only waits for initial opening. A closed child that
+        // still references an open shared SessionState can therefore keep reading it.
         if self.kind == SessionKind::Atomic
             && let Some(branch) = self.branch.as_ref()
         {
@@ -5625,7 +5649,8 @@ impl SharedCore {
         key: impl Into<String>,
         value: Option<Vec<u8>>,
     ) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
+        // As in JS `setUserData()`, close itself is not an admission check; the
+        // retained session storage decides whether the write is still possible.
         if self.kind == SessionKind::Snapshot {
             return Err(HypercoreError::InvalidOperation {
                 context: "Cannot set user data on a storage snapshot".into(),
@@ -5848,7 +5873,9 @@ impl SharedCore {
 
     /// Compact the root and every live branch state in this Hypercore family.
     pub async fn compact(&self) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
+        // `core.compact()` is routed directly to the underlying Core in JS.
+        // Let the retained shared storage, rather than this handle's close bit,
+        // determine whether compaction is still possible.
         self.family.root.lock().await.compact().await?;
         let branches: Vec<Arc<BranchState>> = {
             let mut registry = self
@@ -6151,6 +6178,26 @@ mod tests {
 
         assert!(core.info().await.unwrap().storage.is_none());
         let storage = core.info_with_storage().await.unwrap().storage.unwrap();
+        assert!(storage.oplog + storage.tree + storage.blocks + storage.bitfield > 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_std::test]
+    async fn closed_child_info_keeps_shared_storage_estimates() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Storage::new_disk(temp.path(), false).await.unwrap();
+        let mut raw = HypercoreBuilder::new(storage).build().await.unwrap();
+        raw.append(b"storage-info").await.unwrap();
+        let core = SharedCore::from(raw);
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        child.close().await.unwrap();
+
+        let info = child.info_with_storage().await.unwrap();
+        assert_eq!(info.length, 0);
+        assert_eq!(info.byte_length, 0);
+        assert_eq!(info.contiguous_length, 0);
+        assert_eq!(info.fork, 0);
+        let storage = info.storage.expect("shared root storage remains open");
         assert!(storage.oplog + storage.tree + storage.blocks + storage.bitfield > 0);
     }
 
@@ -6638,6 +6685,46 @@ mod tests {
     }
 
     #[async_std::test]
+    async fn session_user_data_option_uses_session_state_scope() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let child = core
+            .session(SessionOptions {
+                user_data: vec![("shared".into(), b"child".to_vec())],
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(child.user_data("shared").await.unwrap().as_deref(), Some(b"child".as_slice()));
+        assert_eq!(core.user_data("shared").await.unwrap().as_deref(), Some(b"child".as_slice()));
+
+        let named = core
+            .session(SessionOptions {
+                name: Some("initial-user-data".into()),
+                user_data: vec![("local".into(), b"named".to_vec())],
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(named.user_data("local").await.unwrap().as_deref(), Some(b"named".as_slice()));
+        assert_eq!(core.user_data("local").await.unwrap(), None);
+    }
+
+    #[async_std::test]
+    async fn rejected_snapshot_user_data_does_not_leak_session_lifecycle() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let before = core.active_sessions();
+        let result = core
+            .session(SessionOptions {
+                snapshot: true,
+                user_data: vec![("x".into(), b"nope".to_vec())],
+                ..SessionOptions::default()
+            })
+            .await;
+        assert!(matches!(result, Err(HypercoreError::InvalidOperation { .. })));
+        assert_eq!(core.active_sessions(), before);
+    }
+
+    #[async_std::test]
     async fn readonly_session_can_write_local_user_data() {
         let core = SharedCore::from(core_with(&[b"a"]).await);
         let readonly = core
@@ -6796,6 +6883,103 @@ mod tests {
     }
 
     #[async_std::test]
+    async fn contiguous_length_uses_default_core_state_for_nondefault_sessions() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        let named = core
+            .session(SessionOptions {
+                name: Some("contiguous".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        named.append(b"named-only").await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 2);
+        assert_eq!(named.length().await.unwrap(), 3);
+        assert_eq!(core.contiguous_length().await.unwrap(), 2);
+        assert_eq!(named.contiguous_length().await.unwrap(), 2);
+        assert_eq!(named.info().await.unwrap().contiguous_length, 2);
+
+        let snapshot = core.snapshot().await.unwrap();
+        core.append(b"root-only").await.unwrap();
+        assert_eq!(snapshot.length().await.unwrap(), 2);
+        assert_eq!(core.contiguous_length().await.unwrap(), 3);
+        assert_eq!(snapshot.contiguous_length().await.unwrap(), 3);
+    }
+
+    #[async_std::test]
+    async fn closed_session_encryption_setters_remain_mutable_like_javascript() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        child.close().await.unwrap();
+
+        child.set_encryption_key([7; 32]).await.unwrap();
+        assert_eq!(
+            child.padding().await.unwrap(),
+            crate::crypto::DefaultEncryption::PADDING as u64
+        );
+        assert_eq!(
+            child.info().await.unwrap().padding,
+            crate::crypto::DefaultEncryption::PADDING as u64
+        );
+
+        child.set_encryption(None).unwrap();
+        assert_eq!(child.padding().await.unwrap(), 0);
+    }
+
+    #[async_std::test]
+    async fn closed_child_can_set_group_and_manage_marks_on_live_shared_core() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        child.close().await.unwrap();
+
+        let group = [0x42; 32];
+        child.set_group(group).await.unwrap();
+        assert_eq!(core.group().await.unwrap(), Some(group));
+
+        child.mark_block(1, 2).await.unwrap();
+        child.clear_markings().await.unwrap();
+        child.start_marking().await.unwrap();
+        assert!(child.marking());
+        child.clear_markings().await.unwrap();
+        child.compact().await.unwrap();
+    }
+
+    #[async_std::test]
+    async fn set_active_is_a_noop_after_close_like_javascript() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        child.close().await.unwrap();
+
+        assert!(!child.active());
+        child.set_active(true).await.unwrap();
+        assert!(!child.active());
+    }
+
+    #[async_std::test]
+    async fn closed_child_can_still_access_shared_user_data_like_javascript() {
+        let core = SharedCore::from(core_with(&[]).await);
+        core.set_user_data("before", Some(b"one".to_vec()))
+            .await
+            .unwrap();
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        child.close().await.unwrap();
+
+        assert_eq!(
+            child.user_data("before").await.unwrap().as_deref(),
+            Some(b"one".as_slice())
+        );
+        child
+            .set_user_data("after", Some(b"two".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(
+            core.user_data("after").await.unwrap().as_deref(),
+            Some(b"two".as_slice())
+        );
+    }
+
+    #[async_std::test]
     async fn closed_encrypted_session_keeps_provider_padding() {
         let mut state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
             .encryption_key([3u8; 32])
@@ -6825,8 +7009,23 @@ mod tests {
         let expected_discovery_key = child.discovery_key().await.unwrap();
         let expected_manifest = child.manifest().await.unwrap();
         let expected_key_pair = child.key_pair();
+        let expected_tree_hash = child.tree_hash(2).await.unwrap();
+        let expected_signable = child.signable(2, child.fork().await.unwrap()).await.unwrap();
+        let proof = child
+            .create_proof(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade { start: 0, length: 2 }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let expected_verified = child.verify_fully_remote(&proof).await.unwrap();
+        let expected_missing = child.missing_nodes(0).await.unwrap();
         child.close().await.unwrap();
 
+        child.ready().await.unwrap();
         let info = child.info().await.unwrap();
         assert_eq!(info.length, 0);
         assert_eq!(info.byte_length, 0);
@@ -6841,6 +7040,24 @@ mod tests {
         assert_eq!(child.key().await.unwrap(), expected_key);
         assert_eq!(child.discovery_key().await.unwrap(), expected_discovery_key);
         assert_eq!(child.manifest().await.unwrap(), expected_manifest);
+        assert_eq!(child.tree_hash(2).await.unwrap(), expected_tree_hash);
+        assert_eq!(
+            child.signable(2, 0).await.unwrap().as_ref(),
+            expected_signable.as_ref()
+        );
+        let closed_proof = child
+            .create_proof(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade { start: 0, length: 2 }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed_proof, proof);
+        assert_eq!(child.verify_fully_remote(&proof).await.unwrap(), expected_verified);
+        assert_eq!(child.missing_nodes(0).await.unwrap(), expected_missing);
         assert_eq!(
             child.key_pair().as_ref().map(|pair| pair.public),
             expected_key_pair.as_ref().map(|pair| pair.public)

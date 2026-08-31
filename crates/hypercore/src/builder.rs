@@ -201,6 +201,17 @@ impl HypercoreBuilder {
         self
     }
 
+    /// Persist one local user-data entry while opening the core.
+    ///
+    /// This is the Rust builder equivalent of Hypercore JS constructor
+    /// `options.userData`. Entries are local metadata and are not replicated.
+    pub fn user_data(mut self, key: impl Into<String>, value: impl AsRef<[u8]>) -> Self {
+        self.options
+            .user_data
+            .push((key.into(), value.as_ref().to_vec()));
+        self
+    }
+
     /// Require an existing core instead of creating on empty storage.
     pub fn open(mut self, open: bool) -> Self {
         self.options.open = open;

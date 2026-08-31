@@ -122,6 +122,7 @@ pub(crate) struct HypercoreOptions {
     pub(crate) timeout_ms: u64,
     pub(crate) active: bool,
     pub(crate) group: Option<[u8; 32]>,
+    pub(crate) user_data: Vec<(String, Vec<u8>)>,
     pub(crate) eager_upgrade: bool,
     pub(crate) allow_fork: bool,
     #[cfg(feature = "shared-core")]
@@ -155,6 +156,7 @@ impl HypercoreOptions {
             timeout_ms: 0,
             active: true,
             group: None,
+            user_data: Vec::new(),
             eager_upgrade: true,
             allow_fork: true,
             #[cfg(feature = "shared-core")]
@@ -643,6 +645,7 @@ impl Hypercore {
         };
 
         let repair_mode = oplog_open_outcome.header.tree.length > 0 && tree.roots.is_empty();
+        let initial_user_data = std::mem::take(&mut options.user_data);
         let oplog = oplog_open_outcome.oplog;
         let header = oplog_open_outcome.header;
         let key = header.key;
@@ -655,7 +658,7 @@ impl Hypercore {
                 .and_then(|key_pair| key_pair.secret.as_ref())
                 .is_some();
 
-        Ok(Hypercore {
+        let mut core = Hypercore {
             key,
             manifest,
             key_pair,
@@ -706,7 +709,11 @@ impl Hypercore {
             events: crate::replication::events::Events::new(),
             #[cfg(feature = "shared-core")]
             snapshot_reorg_limits: StdMutex::new(Vec::new()),
-        })
+        };
+        for (key, value) in initial_user_data {
+            core.set_user_data(key, Some(value)).await?;
+        }
+        Ok(core)
     }
 
     #[cfg(feature = "shared-core")]
@@ -4771,6 +4778,50 @@ pub(crate) mod tests {
             .code(),
             "STORAGE_EMPTY"
         );
+    }
+
+    #[async_std::test]
+    async fn builder_user_data_matches_constructor_option_and_last_write_wins()
+    -> Result<(), HypercoreError> {
+        let storage = Storage::new_memory().await?;
+        let mut core = crate::HypercoreBuilder::new(storage)
+            .user_data("one", b"first")
+            .user_data("one", b"second")
+            .user_data("two", b"other")
+            .build()
+            .await?;
+
+        assert_eq!(core.get_user_data("one").await?.as_deref(), Some(b"second".as_slice()));
+        assert_eq!(core.get_user_data("two").await?.as_deref(), Some(b"other".as_slice()));
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_std::test]
+    async fn builder_user_data_merges_with_persisted_entries_on_reopen()
+    -> Result<(), HypercoreError> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("constructor-user-data");
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut first = crate::HypercoreBuilder::new(storage)
+            .user_data("hello", b"world")
+            .build()
+            .await?;
+        let key = *first.key();
+        first.close().await?;
+
+        let storage = Storage::new_disk(&path, false).await?;
+        let mut reopened = crate::HypercoreBuilder::new(storage)
+            .key(key)
+            .open(true)
+            .user_data("other", b"another")
+            .build()
+            .await?;
+        assert_eq!(reopened.get_user_data("hello").await?.as_deref(), Some(b"world".as_slice()));
+        assert_eq!(reopened.get_user_data("other").await?.as_deref(), Some(b"another".as_slice()));
+        reopened.close().await?;
+        Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]

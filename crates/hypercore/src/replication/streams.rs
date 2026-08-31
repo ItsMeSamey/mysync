@@ -433,7 +433,10 @@ impl SharedCore {
         };
         let read = ReadOptions {
             wait: options.wait,
-            timeout_ms: options.timeout_ms,
+            // Hypercore JS uses `opts.timeout || core.timeout` here rather
+            // than the general per-call timeout semantics. An explicit zero
+            // therefore falls back to the session timeout instead of disabling it.
+            timeout_ms: options.timeout_ms.filter(|timeout| *timeout != 0),
             ..ReadOptions::default()
         };
         let state = (self.clone(), options.start, fixed_end, live, read);
@@ -486,13 +489,21 @@ impl SharedCore {
         if remaining == 0 {
             return Ok(stream::empty().boxed());
         }
-        let Some((next_index, first_offset)) = self.seek(options.byte_offset).await? else {
-            return Err(HypercoreError::InvalidOperation {
-                context: format!(
-                    "Byte-stream offset {} is outside the available byte range",
-                    options.byte_offset
-                ),
-            });
+        let (next_index, first_offset) = if options.byte_offset == 0 {
+            // Hypercore JS starts ByteStream at block zero directly. It only
+            // calls seek() when `_byteOffset > 0`, which preserves leading
+            // zero-length blocks in the stream.
+            (0, 0)
+        } else {
+            let Some(position) = self.seek(options.byte_offset).await? else {
+                return Err(HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Byte-stream offset {} is outside the available byte range",
+                        options.byte_offset
+                    ),
+                });
+            };
+            position
         };
         let state = ByteState {
             core: self.clone(),
@@ -629,6 +640,60 @@ mod tests {
                 b"hi".to_vec()
             ]
         );
+    }
+
+    #[async_std::test]
+    async fn read_stream_zero_timeout_falls_back_to_session_timeout_like_javascript() {
+        let inner = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .timeout(10)
+            .build()
+            .await
+            .unwrap();
+        let core = SharedCore::from(inner);
+        let stream = core
+            .create_read_stream(ReadStreamOptions {
+                start: 0,
+                end: Some(1),
+                live: false,
+                snapshot: true,
+                wait: Some(true),
+                timeout_ms: Some(0),
+            })
+            .await
+            .unwrap();
+
+        let error = async_std::future::timeout(
+            std::time::Duration::from_millis(250),
+            stream.try_collect::<Vec<Vec<u8>>>(),
+        )
+        .await
+        .expect("stream timeout 0 must fall back to the session timeout")
+        .unwrap_err();
+        assert!(matches!(error, HypercoreError::RequestTimeout));
+    }
+
+    #[async_std::test]
+    async fn byte_stream_zero_offset_preserves_leading_empty_block() {
+        let mut inner = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .build()
+            .await
+            .unwrap();
+        inner
+            .append_batch([b"".as_slice(), b"abc".as_slice()])
+            .await
+            .unwrap();
+        let core = SharedCore::from(inner);
+        let stream = core
+            .create_byte_stream(ByteStreamOptions {
+                byte_offset: 0,
+                byte_length: Some(3),
+                prefetch: 0,
+            })
+            .await
+            .unwrap();
+
+        let chunks: Vec<Vec<u8>> = stream.try_collect().await.unwrap();
+        assert_eq!(chunks, vec![Vec::new(), b"abc".to_vec()]);
     }
 
     #[async_std::test]

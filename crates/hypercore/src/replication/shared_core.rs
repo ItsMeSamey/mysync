@@ -1026,6 +1026,16 @@ pub enum HypercoreEvent {
         /// Source peer.
         peer: PeerId,
     },
+    /// This session was transferred to another shared Hypercore family.
+    ///
+    /// Hypercore JS emits `migrate` on the same session object after swapping
+    /// its underlying Core. Rust returns a new ownership-safe handle instead,
+    /// so event subscribers are transferred to that handle before this event
+    /// is emitted.
+    Migrate {
+        /// Public key of the destination core.
+        key: [u8; 32],
+    },
     /// This session handle closed.
     Close,
 }
@@ -4108,6 +4118,30 @@ impl SharedCore {
         // actually switched cores. Keep the same failure boundary here: a
         // destination-open/configuration error must not cancel source work.
         self.local.active_requests.clear();
+
+        // `transferSession()` keeps the same EventEmitter in JS. Preserve that
+        // observable lifetime by moving the subscribers to the returned Rust
+        // handle before closing the source handle, then emit `migrate` with the
+        // destination public key. The source close therefore cannot inject a
+        // synthetic `close` into a successfully migrated event stream.
+        let migrated_key = *moved.family.root.lock().await.key();
+        {
+            let mut source = self
+                .local
+                .event_subscribers
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut destination = moved
+                .local
+                .event_subscribers
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            destination.extend(source.drain(..));
+            destination.retain(|sender| {
+                sender
+                    .unbounded_send(HypercoreEvent::Migrate { key: migrated_key })
+                    .is_ok()
+            });
+        }
+
         self.close().await?;
         Ok(moved)
     }
@@ -8101,6 +8135,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value, None);
+    }
+
+    #[async_std::test]
+    async fn transfer_session_preserves_event_stream_and_emits_migrate() {
+        let source = SharedCore::from(core_with(&[]).await);
+        let destination = SharedCore::from(core_with(&[]).await);
+        let destination_key = destination.key().await.unwrap();
+        let mut events = source.subscribe_events();
+
+        let moved = source.transfer_session(&destination).await.unwrap();
+
+        assert_eq!(moved.key().await.unwrap(), destination_key);
+        assert_eq!(
+            events.recv().await,
+            Some(HypercoreEvent::Migrate {
+                key: destination_key
+            })
+        );
+
+        moved.close().await.unwrap();
+        assert_eq!(events.recv().await, Some(HypercoreEvent::Close));
     }
 
     #[async_std::test]

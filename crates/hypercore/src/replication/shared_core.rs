@@ -738,8 +738,8 @@ struct SessionLocal {
     event_state: Weak<Mutex<Hypercore>>,
     event_subscribers: StdMutex<Vec<UnboundedSender<HypercoreEvent>>>,
     atom_registry: StdMutex<Option<Weak<StdMutex<Vec<AtomEntry>>>>>,
-    onseq: Option<SessionHook>,
-    onwait: Option<SessionHook>,
+    onseq: StdMutex<Option<SessionHook>>,
+    onwait: StdMutex<Option<SessionHook>>,
     value_encoding: StdMutex<Option<Arc<dyn ValueEncoding>>>,
     encode_batch: StdMutex<Option<Arc<dyn BatchEncoding>>>,
     encryption: StdMutex<SessionEncryption>,
@@ -1752,8 +1752,8 @@ impl From<Hypercore> for SharedCore {
             event_state: Arc::downgrade(&state),
             event_subscribers: StdMutex::new(Vec::new()),
             atom_registry: StdMutex::new(None),
-            onseq: None,
-            onwait: None,
+            onseq: StdMutex::new(None),
+            onwait: StdMutex::new(None),
             value_encoding: StdMutex::new(None),
             encode_batch: StdMutex::new(None),
             encryption: StdMutex::new(SessionEncryption::Inherit),
@@ -2852,6 +2852,27 @@ impl SharedCore {
         Ok(())
     }
 
+    /// Replace or clear the session-level read-sequence callback.
+    ///
+    /// This makes Hypercore JS's documented constructor/session `onseq` hook
+    /// configurable on an already-created Rust root as well as child sessions.
+    /// Future child sessions inherit the current hook.
+    pub fn set_onseq(&self, hook: Option<SessionHook>) {
+        *self
+            .local
+            .onseq
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    /// Replace or clear the session-level missing-data wait callback.
+    /// Future child sessions inherit the current hook.
+    pub fn set_onwait(&self, hook: Option<SessionHook>) {
+        *self
+            .local
+            .onwait
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
     /// Replace or clear this session's value codec. Child sessions inherit the
     /// current codec unless they provide their own `SessionOptions::value_encoding`.
     pub fn set_value_encoding(
@@ -3384,8 +3405,18 @@ impl SharedCore {
                 .clone()
         });
         let marking = self.local.marking.load(Ordering::Acquire);
-        let onseq = options.onseq.or_else(|| self.local.onseq.clone());
-        let onwait = options.onwait.or_else(|| self.local.onwait.clone());
+        let onseq = options.onseq.or_else(|| {
+            self.local
+                .onseq
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        });
+        let onwait = options.onwait.or_else(|| {
+            self.local
+                .onwait
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        });
         let value_encoding = options.value_encoding.or_else(|| {
             self.local
                 .value_encoding
@@ -3627,8 +3658,8 @@ impl SharedCore {
             event_state: Arc::downgrade(&state),
             event_subscribers: StdMutex::new(Vec::new()),
             atom_registry: StdMutex::new(inherited_atom_registry),
-            onseq,
-            onwait,
+            onseq: StdMutex::new(onseq),
+            onwait: StdMutex::new(onwait),
             value_encoding: StdMutex::new(value_encoding),
             encode_batch: StdMutex::new(encode_batch),
             encryption: StdMutex::new(session_encryption),
@@ -3802,9 +3833,18 @@ impl SharedCore {
             overwrite: false,
             atomic: false,
             atom: None,
+            user_data: Vec::new(),
             checkout: None,
-            onseq: self.local.onseq.clone(),
-            onwait: self.local.onwait.clone(),
+            onseq: self
+                .local
+                .onseq
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+            onwait: self
+                .local
+                .onwait
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
             value_encoding,
             encode_batch,
         };
@@ -4557,7 +4597,12 @@ impl SharedCore {
         options: ReadOptions,
     ) -> Result<Option<Vec<u8>>, HypercoreError> {
         self.rebase_branch_if_parent_changed().await?;
-        if let Some(onseq) = self.local.onseq.as_ref() {
+        let onseq = self
+            .local
+            .onseq
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(onseq) = onseq {
             onseq.call(index);
         }
         if options.raw {
@@ -4711,7 +4756,12 @@ impl SharedCore {
             if let Some(onwait) = options.onwait.as_ref() {
                 onwait.call(index);
             }
-            if let Some(onwait) = self.local.onwait.as_ref() {
+            let onwait = self
+                .local
+                .onwait
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(onwait) = onwait {
                 onwait.call(index);
             }
             if let Some(parent) = dependency_parent.as_ref() {
@@ -4762,7 +4812,12 @@ impl SharedCore {
         index: u64,
         options: ReadOptions,
     ) -> Result<Option<Vec<u8>>, HypercoreError> {
-        if let Some(onseq) = self.local.onseq.as_ref() {
+        let onseq = self
+            .local
+            .onseq
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(onseq) = onseq {
             onseq.call(index);
         }
         Box::pin(self.get_raw_with_options_inner(index, options)).await
@@ -4833,7 +4888,12 @@ impl SharedCore {
             if let Some(onwait) = options.onwait.as_ref() {
                 onwait.call(index);
             }
-            if let Some(onwait) = self.local.onwait.as_ref() {
+            let onwait = self
+                .local
+                .onwait
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(onwait) = onwait {
                 onwait.call(index);
             }
             let request = self
@@ -8842,6 +8902,47 @@ mod tests {
         assert!(weak.active());
         weak.set_active(false).await.unwrap();
         assert!(!weak.active());
+    }
+
+    #[async_std::test]
+    async fn root_session_hooks_are_configurable_and_inherited() {
+        let core = SharedCore::from(core_with(&[b"a"]).await);
+        let seq_calls = Arc::new(AtomicUsize::new(0));
+        let wait_calls = Arc::new(AtomicUsize::new(0));
+
+        let seq_counter = Arc::clone(&seq_calls);
+        core.set_onseq(Some(SessionHook::new(move |index| {
+            assert_eq!(index, 0);
+            seq_counter.fetch_add(1, Ordering::AcqRel);
+        })));
+        let wait_counter = Arc::clone(&wait_calls);
+        core.set_onwait(Some(SessionHook::new(move |index| {
+            assert_eq!(index, 1);
+            wait_counter.fetch_add(1, Ordering::AcqRel);
+        })));
+
+        assert_eq!(core.get(0).await.unwrap().as_deref(), Some(b"a".as_slice()));
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(child.get(0).await.unwrap().as_deref(), Some(b"a".as_slice()));
+        let _ = child
+            .get_with_options(
+                1,
+                ReadOptions {
+                    wait: Some(true),
+                    timeout_ms: Some(1),
+                    ..ReadOptions::default()
+                },
+            )
+            .await;
+
+        assert_eq!(seq_calls.load(Ordering::Acquire), 3);
+        assert_eq!(wait_calls.load(Ordering::Acquire), 1);
+
+        core.set_onseq(None);
+        core.set_onwait(None);
+        let no_hooks = core.session(SessionOptions::default()).await.unwrap();
+        assert_eq!(no_hooks.get(0).await.unwrap().as_deref(), Some(b"a".as_slice()));
+        assert_eq!(seq_calls.load(Ordering::Acquire), 3);
     }
 
     #[async_std::test]

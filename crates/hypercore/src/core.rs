@@ -3036,29 +3036,6 @@ impl Hypercore {
         self.install_manifest(manifest, false).await
     }
 
-    /// Synchronize immutable authentication metadata from the shared parent
-    /// into an already-materialized dependency session. The parent has already
-    /// authenticated this manifest, so compat identity is preserved exactly
-    /// instead of re-validating it as a strict manifest-hash key.
-    #[cfg(feature = "shared-core")]
-    pub(crate) async fn sync_manifest_from_parent(
-        &mut self,
-        parent: &Hypercore,
-    ) -> Result<bool, HypercoreError> {
-        if self.manifest.is_some() {
-            return Ok(false);
-        }
-        let Some(manifest) = parent.manifest.clone() else {
-            return Ok(false);
-        };
-        if self.key != parent.key {
-            return Err(HypercoreError::InvalidOperation {
-                context: "Cannot synchronize a manifest across different Hypercore keys".into(),
-            });
-        }
-        self.install_manifest(manifest, parent.compat).await
-    }
-
     /// Stage immutable authentication metadata from the shared Core without
     /// persisting this detached SessionState. Named and atomized states have
     /// private tree/data storage, but Hypercore JS keeps authentication on the

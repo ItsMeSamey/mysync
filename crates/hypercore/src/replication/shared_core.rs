@@ -3714,7 +3714,7 @@ impl SharedCore {
         {
             let parent_core = parent.lock().await;
             let mut branch_core = branch.core.lock().await;
-            branch_core.sync_manifest_from_parent(&parent_core).await?;
+            branch_core.stage_manifest_from_parent(&parent_core)?;
         }
         if branch.native_corestore {
             return Ok(());

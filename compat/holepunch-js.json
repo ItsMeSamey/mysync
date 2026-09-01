@@ -44,7 +44,8 @@
         "closed-session-download": "implemented-unverified",
         "closed-session-replication-attach": "implemented-unverified",
         "append-postappend-hook": "implemented-unverified",
-        "constructor-preload": "superior-equivalent"
+        "constructor-preload": "superior-equivalent",
+        "deprecated-cancel-noop": "implemented-unverified"
       },
       "public_surface_audit": {
         "static": {
@@ -255,9 +256,8 @@
             "rust": "undownload"
           },
           "cancel": {
-            "status": "gap",
-            "rust": null,
-            "note": "Pinned JS method is deprecated and intentionally a no-op."
+            "status": "implemented-unverified",
+            "rust": "SharedCore::cancel"
           },
           "truncate": {
             "status": "implemented-unverified",

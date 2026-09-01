@@ -604,6 +604,13 @@ impl SharedCore {
     pub fn undownload(&self, download: &Download) {
         download.destroy();
     }
+
+    /// Deprecated Hypercore JS `cancel(request)` compatibility helper.
+    ///
+    /// Pinned 11.35.2 intentionally does nothing here. Keep the argument generic
+    /// so callers can preserve old control flow without granting this shim any
+    /// ownership or cancellation semantics.
+    pub fn cancel<T: ?Sized>(&self, _request: &T) {}
 }
 
 #[cfg(test)]
@@ -824,6 +831,18 @@ mod tests {
         writer.close().await.unwrap();
         assert_eq!(core.get(4).await.unwrap(), Some(b"x".to_vec()));
         assert_eq!(core.get(5).await.unwrap(), Some(b"y".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn deprecated_cancel_is_a_noop_like_javascript() {
+        let core = core().await;
+        let download = core.download(DownloadOptions {
+            start: 0,
+            end: Some(1),
+            ..DownloadOptions::default()
+        });
+        core.cancel(&download);
+        assert!(download.done().await.unwrap());
     }
 
     #[async_std::test]

@@ -45,7 +45,10 @@
         "closed-session-replication-attach": "implemented-unverified",
         "append-postappend-hook": "implemented-unverified",
         "constructor-preload": "superior-equivalent",
-        "deprecated-cancel-noop": "implemented-unverified"
+        "deprecated-cancel-noop": "implemented-unverified",
+        "global-cache-opaque-core-property": "implemented-unverified",
+        "constructor-ongc-session-removal-hook": "superior-equivalent",
+        "constructor-preopen-barrier": "implemented-unverified"
       },
       "public_surface_audit": {
         "static": {
@@ -308,9 +311,8 @@
             "rust": "register_extension"
           },
           "globalCache": {
-            "status": "gap",
-            "rust": null,
-            "note": "Pinned JS stores and exposes the opaque Core globalCache object."
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::global_cache / Hypercore::global_cache / SharedCore::global_cache"
           }
         },
         "constructor_options": {
@@ -407,9 +409,9 @@
             "rust": "HypercoreBuilder::build_with_preload"
           },
           "ongc": {
-            "status": "gap",
-            "rust": null,
-            "note": "Pinned JS invokes the inherited callback from _removeSession during explicit session removal."
+            "status": "superior-equivalent",
+            "rust": "HypercoreBuilder::ongc / SessionOptions::ongc / SessionGcHook",
+            "note": "Inherited removal callback matches pinned lifecycle; Rust uses a typed zero-argument closure instead of passing a dynamic session object."
           },
           "group": {
             "status": "implemented-unverified",
@@ -428,9 +430,9 @@
             "rust": "HypercoreBuilder::eager_upgrade"
           },
           "preopen": {
-            "status": "gap",
-            "rust": null,
-            "note": "Pinned Core awaits this exclusive-access hook before resume/create storage work."
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::preopen",
+            "note": "Awaited before manifest normalization and any storage resume/create access, matching pinned Core _tryOpen ordering."
           }
         }
       }

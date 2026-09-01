@@ -10,6 +10,8 @@ use crate::{
     Hypercore, HypercoreError, Manifest, PartialKeypair, Storage,
     core::{CompatibilityProfile, GlobalCache, HypercoreOptions, PreopenFuture},
 };
+#[cfg(feature = "shared-core")]
+use crate::replication::SessionGcHook;
 
 /// Build CacheOptions.
 #[cfg(feature = "cache")]
@@ -226,6 +228,16 @@ impl HypercoreBuilder {
         self
     }
 
+    #[cfg(feature = "shared-core")]
+    /// Register the inherited session-removal callback used by Hypercore JS `ongc`.
+    ///
+    /// Rust uses a zero-argument callback: capture any typed state needed by the
+    /// callback rather than receiving a dynamically typed session object.
+    pub fn ongc(mut self, callback: impl Fn() + Send + Sync + 'static) -> Self {
+        self.options.ongc = Some(SessionGcHook::new(callback));
+        self
+    }
+
     /// Persist one local user-data entry while opening the core.
     ///
     /// This is the Rust builder equivalent of Hypercore JS constructor
@@ -296,6 +308,86 @@ impl HypercoreBuilder {
 mod preload_tests {
     use super::*;
     use crate::generate_signing_key;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[async_std::test]
+    async fn preopen_barrier_runs_before_open_completes() {
+        let seen = Arc::new(AtomicBool::new(false));
+        let marker = seen.clone();
+        let storage = Storage::new_memory().await.unwrap();
+
+        let core = HypercoreBuilder::new(storage)
+            .preopen(async move {
+                marker.store(true, Ordering::Release);
+                Ok(())
+            })
+            .build()
+            .await
+            .unwrap();
+
+        assert!(seen.load(Ordering::Acquire));
+        assert_eq!(core.length(), 0);
+    }
+
+    #[async_std::test]
+    async fn preopen_rejection_aborts_open() {
+        let storage = Storage::new_memory().await.unwrap();
+        let error = HypercoreBuilder::new(storage)
+            .preopen(async {
+                Err(HypercoreError::BadArgument {
+                    context: "preopen rejected".into(),
+                })
+            })
+            .build()
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            HypercoreError::BadArgument { ref context } if context == "preopen rejected"
+        ));
+    }
+
+    #[cfg(feature = "shared-core")]
+    #[async_std::test]
+    async fn ongc_fires_for_raw_builder_core_close() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called = count.clone();
+        let storage = Storage::new_memory().await.unwrap();
+        let mut core = HypercoreBuilder::new(storage)
+            .ongc(move || {
+                called.fetch_add(1, Ordering::AcqRel);
+            })
+            .build()
+            .await
+            .unwrap();
+
+        core.close().await.unwrap();
+        core.close().await.unwrap();
+        assert_eq!(count.load(Ordering::Acquire), 1);
+    }
+
+    #[async_std::test]
+    async fn global_cache_is_opaque_and_disappears_after_close() {
+        let storage = Storage::new_memory().await.unwrap();
+        let mut core = HypercoreBuilder::new(storage)
+            .global_cache(String::from("cache"))
+            .build()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            core.global_cache()
+                .and_then(|cache| cache.downcast_ref::<String>())
+                .map(String::as_str),
+            Some("cache")
+        );
+        core.close().await.unwrap();
+        assert!(core.global_cache().is_none());
+    }
 
     #[async_std::test]
     async fn preload_can_install_keypair_before_open_like_javascript() {

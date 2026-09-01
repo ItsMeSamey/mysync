@@ -184,6 +184,8 @@ pub(crate) struct HypercoreOptions {
     pub(crate) user_data: Vec<(String, Vec<u8>)>,
     pub(crate) global_cache: Option<GlobalCache>,
     pub(crate) preopen: Option<PreopenFuture>,
+    #[cfg(feature = "shared-core")]
+    pub(crate) ongc: Option<crate::replication::SessionGcHook>,
     pub(crate) eager_upgrade: bool,
     pub(crate) allow_fork: bool,
     #[cfg(feature = "shared-core")]
@@ -220,6 +222,8 @@ impl HypercoreOptions {
             user_data: Vec::new(),
             global_cache: None,
             preopen: None,
+            #[cfg(feature = "shared-core")]
+            ongc: None,
             eager_upgrade: true,
             allow_fork: true,
             #[cfg(feature = "shared-core")]
@@ -287,6 +291,8 @@ pub struct Hypercore {
     timeout_ms: u64,
     group: Option<[u8; 32]>,
     global_cache: Option<GlobalCache>,
+    #[cfg(feature = "shared-core")]
+    ongc: Option<crate::replication::SessionGcHook>,
     #[cfg(feature = "shared-core")]
     replicator_options: crate::replication::ReplicatorOptions,
     #[cfg(feature = "shared-core")]
@@ -744,6 +750,8 @@ impl Hypercore {
             key_pair,
             group,
             global_cache: options.global_cache.take(),
+            #[cfg(feature = "shared-core")]
+            ongc: options.ongc.take(),
             verifier,
             writable,
             readonly,
@@ -817,6 +825,11 @@ impl Hypercore {
             limit.fetch_min(length, Ordering::AcqRel);
             true
         });
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn take_ongc(&mut self) -> Option<crate::replication::SessionGcHook> {
+        self.ongc.take()
     }
 
     /// Return the opaque application cache attached to this Core.
@@ -924,6 +937,10 @@ impl Hypercore {
         self.active = false;
         self.closed = true;
         self.storage.release_disk_handles();
+        #[cfg(feature = "shared-core")]
+        if let Some(ongc) = self.ongc.take() {
+            ongc.call();
+        }
         Ok(())
     }
 

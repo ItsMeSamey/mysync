@@ -15,7 +15,8 @@ pub use shared_core::{
     BatchEncoding, CommitOptions, EncryptionContext, EncryptionProvider, Extension,
     ExtensionHandler, FindingPeers, HypercoreEvent, HypercoreEventReceiver, ProtocolChannel,
     PostAppendHook, ReadOptions, ReplicationTransferMonitor, ReplicationTransferStats,
-    RequestContext, SessionHook, SessionOptions, SharedAtom, SharedCore, SweepOptions, UpdateOptions,
+    RequestContext, SessionGcHook, SessionHook, SessionOptions, SharedAtom, SharedCore, SweepOptions,
+    UpdateOptions,
     ValueEncoding,
     clear_recovery_peers, set_recovery_peers, tree_hash_from_storage,
 };

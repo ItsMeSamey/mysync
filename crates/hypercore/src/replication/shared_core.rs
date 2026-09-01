@@ -146,6 +146,9 @@ pub struct SessionOptions {
     pub manifest: Option<crate::Manifest>,
     /// Checkout length for a named or atomic branch.
     pub checkout: Option<u64>,
+    /// Callback invoked when this session is removed, matching inherited JS `ongc`.
+    /// `None` inherits the parent callback.
+    pub ongc: Option<SessionGcHook>,
     /// Callback invoked once when a block read starts, before storage lookup.
     pub onseq: Option<SessionHook>,
     /// Callback invoked immediately before a missing block is attached to the
@@ -290,6 +293,31 @@ impl SessionHook {
 
     fn call(&self, index: u64) {
         (self.0)(index);
+    }
+}
+
+/// Inherited callback invoked when a session is removed from its Core family.
+///
+/// Hypercore JS passes the dynamic session object to `ongc`. Rust keeps the same
+/// lifecycle signal as a typed zero-argument closure so callers can capture only
+/// the state they actually need.
+#[derive(Clone)]
+pub struct SessionGcHook(Arc<dyn Fn() + Send + Sync + 'static>);
+
+impl std::fmt::Debug for SessionGcHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionGcHook").finish_non_exhaustive()
+    }
+}
+
+impl SessionGcHook {
+    /// Wrap a synchronous session-removal callback.
+    pub fn new(callback: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(callback))
+    }
+
+    pub(crate) fn call(&self) {
+        (self.0)();
     }
 }
 
@@ -833,6 +861,8 @@ struct SessionLocal {
     event_state: Weak<Mutex<Hypercore>>,
     event_subscribers: StdMutex<Vec<UnboundedSender<HypercoreEvent>>>,
     atom_registry: StdMutex<Option<Weak<StdMutex<Vec<AtomEntry>>>>>,
+    ongc: Option<SessionGcHook>,
+    ongc_fired: AtomicBool,
     onseq: StdMutex<Option<SessionHook>>,
     onwait: StdMutex<Option<SessionHook>>,
     value_encoding: StdMutex<Option<Arc<dyn ValueEncoding>>>,
@@ -844,6 +874,15 @@ struct SessionLocal {
 }
 
 impl SessionLocal {
+    fn fire_ongc(&self) {
+        if self.ongc_fired.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(ongc) = self.ongc.as_ref() {
+            ongc.call();
+        }
+    }
+
     fn close_event_streams(&self) {
         let mut subscribers = self
             .event_subscribers
@@ -1458,6 +1497,7 @@ impl SessionFamily {
                 local.active.store(false, Ordering::Release);
                 local.finding_peers.store(0, Ordering::Release);
                 local.active_requests.clear();
+                local.fire_ongc();
                 // Conflict has already been published. Closing the streams here
                 // preserves JS event order: `conflict` then `close`.
                 local.close_event_streams();
@@ -2183,7 +2223,7 @@ pub struct SharedCore {
 }
 
 impl From<Hypercore> for SharedCore {
-    fn from(core: Hypercore) -> Self {
+    fn from(mut core: Hypercore) -> Self {
         let key_pair = core.key_pair().cloned();
         let writable = core.writable();
         let readonly = core.readonly();
@@ -2193,6 +2233,7 @@ impl From<Hypercore> for SharedCore {
         let core_id = crate::encode_id(core.key());
         let discovery_id = crate::encode_id(&core.discovery_key());
         let global_cache = core.global_cache().cloned();
+        let ongc = core.take_ongc();
         let mut replicator_options = core.replicator_options();
         let small_wants = core.small_wants();
         let auto_repair_probes = core.repair_mode();
@@ -2222,6 +2263,8 @@ impl From<Hypercore> for SharedCore {
             event_state: Arc::downgrade(&state),
             event_subscribers: StdMutex::new(Vec::new()),
             atom_registry: StdMutex::new(None),
+            ongc,
+            ongc_fired: AtomicBool::new(false),
             onseq: StdMutex::new(None),
             onwait: StdMutex::new(None),
             value_encoding: StdMutex::new(None),
@@ -4053,6 +4096,7 @@ impl SharedCore {
                 .clone()
         });
         let marking = self.local.marking.load(Ordering::Acquire);
+        let ongc = options.ongc.or_else(|| self.local.ongc.clone());
         let onseq = options.onseq.or_else(|| {
             self.local
                 .onseq
@@ -4341,6 +4385,8 @@ impl SharedCore {
             event_state: Arc::downgrade(&state),
             event_subscribers: StdMutex::new(Vec::new()),
             atom_registry: StdMutex::new(inherited_atom_registry),
+            ongc,
+            ongc_fired: AtomicBool::new(false),
             onseq: StdMutex::new(onseq),
             onwait: StdMutex::new(onwait),
             value_encoding: StdMutex::new(value_encoding),
@@ -4531,6 +4577,7 @@ impl SharedCore {
             user_data: Vec::new(),
             manifest: None,
             checkout: None,
+            ongc: self.local.ongc.clone(),
             onseq: self
                 .local
                 .onseq
@@ -4543,6 +4590,9 @@ impl SharedCore {
                 .clone(),
             value_encoding,
             encode_batch,
+            encryption: None,
+            encryption_key: None,
+            is_block_key: false,
         };
         let moved = destination.session(options).await?;
         moved.local.exclusive.store(exclusive, Ordering::Release);
@@ -4586,6 +4636,10 @@ impl SharedCore {
             });
         }
 
+        // JS moves the same session object and therefore does not call `_removeSession`
+        // or `ongc` during transfer. Suppress the source-handle removal callback; the
+        // transferred handle inherited it above and will fire it on its eventual close.
+        self.local.ongc_fired.store(true, Ordering::Release);
         self.close().await?;
         Ok(moved)
     }
@@ -7301,6 +7355,7 @@ impl SharedCore {
                 local.active.store(false, Ordering::Release);
                 local.finding_peers.store(0, Ordering::Release);
                 local.active_requests.clear();
+                local.fire_ongc();
                 local.close_event_streams();
                 let _ = local.close_signal.try_broadcast(());
             }
@@ -7337,6 +7392,7 @@ impl SharedCore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         self.local.active_requests.clear();
+        self.local.fire_ongc();
         self.local.close_event_streams();
         let _ = self.local.close_signal.try_broadcast(());
         let (update_root_active, last_strong) = {
@@ -7376,6 +7432,7 @@ impl SharedCore {
                         local.active.store(false, Ordering::Release);
                         local.finding_peers.store(0, Ordering::Release);
                         local.active_requests.clear();
+                        local.fire_ongc();
                         local.close_event_streams();
                         let _ = local.close_signal.try_broadcast(());
                     }
@@ -7521,6 +7578,71 @@ mod tests {
             .unwrap();
         core.append_batch(values).await.unwrap();
         core
+    }
+
+    #[async_std::test]
+    async fn global_cache_is_shared_across_sessions_but_hidden_after_close() {
+        let root: SharedCore = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .global_cache(String::from("shared-cache"))
+            .build()
+            .await
+            .unwrap()
+            .into();
+        let child = root.session(SessionOptions::default()).await.unwrap();
+
+        let root_cache = root.global_cache().unwrap();
+        let child_cache = child.global_cache().unwrap();
+        assert!(root_cache.ptr_eq(&child_cache));
+        assert_eq!(
+            child_cache.downcast_ref::<String>().map(String::as_str),
+            Some("shared-cache")
+        );
+
+        child.close().await.unwrap();
+        assert!(child.global_cache().is_none());
+        assert_eq!(
+            root.global_cache()
+                .and_then(|cache| cache.downcast_ref::<String>().cloned())
+                .as_deref(),
+            Some("shared-cache")
+        );
+    }
+
+    #[async_std::test]
+    async fn ongc_is_inherited_overridden_and_fires_once_per_removed_session() {
+        let inherited = Arc::new(AtomicUsize::new(0));
+        let inherited_count = inherited.clone();
+        let root: SharedCore = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .ongc(move || {
+                inherited_count.fetch_add(1, Ordering::AcqRel);
+            })
+            .build()
+            .await
+            .unwrap()
+            .into();
+
+        let inherited_child = root.session(SessionOptions::default()).await.unwrap();
+        inherited_child.close().await.unwrap();
+        inherited_child.close().await.unwrap();
+        assert_eq!(inherited.load(Ordering::Acquire), 1);
+
+        let overridden = Arc::new(AtomicUsize::new(0));
+        let overridden_count = overridden.clone();
+        let overridden_child = root
+            .session(SessionOptions {
+                ongc: Some(SessionGcHook::new(move || {
+                    overridden_count.fetch_add(1, Ordering::AcqRel);
+                })),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        overridden_child.close().await.unwrap();
+        assert_eq!(overridden.load(Ordering::Acquire), 1);
+        assert_eq!(inherited.load(Ordering::Acquire), 1);
+
+        root.close().await.unwrap();
+        assert_eq!(inherited.load(Ordering::Acquire), 2);
     }
 
     #[derive(Debug)]

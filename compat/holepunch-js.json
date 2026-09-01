@@ -543,7 +543,8 @@
           },
           "get": {
             "status": "implemented-unverified",
-            "rust": "Corestore::get / CorestoreGetOptions"
+            "rust": "Corestore::get / CorestoreGetOptions",
+            "note": "Rust mirrors pinned Corestore `_auth` selector precedence for overlapping name/key/discoveryKey inputs instead of rejecting combinations. Discovery-only opens retain the pinned physical `hasCore` preload check, while consistent discoveryKey+key/manifest inputs may create the missing core. Named Core authentication derives its deterministic keyPair independently from the session-level explicit keyPair. New-core creation still rejects an explicit discovery key that does not match the authenticated key because Rust Corestore storage enforces that invariant; executable differential validation is pending."
           },
           "createKeyPair": {
             "status": "implemented-unverified",

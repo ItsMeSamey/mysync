@@ -1092,8 +1092,7 @@ impl Corestore {
             .create_static_core(core_pointer, data_pointer, manifest)?;
         debug_assert_eq!(static_discovery_key, discovery_key(&key));
 
-        options.name = None;
-        options.discovery_key = None;
+        // JS forwards `{ ...opts, key }`: key is overwritten, every other selector stays.
         options.key = Some(key);
         self.get(options).await
     }
@@ -1204,14 +1203,6 @@ impl Corestore {
     /// Open or create a Hypercore managed by this store.
     pub async fn get(&self, mut options: CorestoreGetOptions) -> Result<SharedCore, HypercoreError> {
         self.ensure_open()?;
-        let selectors = usize::from(options.name.is_some())
-            + usize::from(options.key.is_some())
-            + usize::from(options.discovery_key.is_some());
-        if selectors > 1 {
-            return Err(HypercoreError::BadArgument {
-                context: "Corestore get accepts only one of name, key, or discovery key".into(),
-            });
-        }
         if options.writable.is_none() && self.read_only {
             options.writable = Some(false);
         }
@@ -1220,58 +1211,103 @@ impl Corestore {
         self.ensure_open()?;
         self.collect_expired_roots();
 
+        // Corestore's `_auth(discoveryKey, opts)` deliberately allows overlapping
+        // selectors. A name-resolved alias wins first; otherwise `opts.discoveryKey`
+        // wins over the key/manifest-derived discovery key. Keep the session's explicit
+        // keyPair separate because named Core authentication always derives its own
+        // deterministic keyPair while the returned Hypercore session still receives
+        // `opts.keyPair` unchanged.
+        let session_key_pair = options.key_pair.clone();
+        let mut core_key_pair = options.key_pair.clone();
+        let mut core_manifest = options.manifest.clone();
         let mut selected = None;
-        if let Some(name) = options.name.as_deref() {
-            selected = self.inner.storage.get_alias(self.namespace, name)?;
-            if selected.is_none() && !options.create_if_missing {
-                return Err(HypercoreError::InvalidOperation {
-                    context: format!("No Hypercore named {name:?} is stored here"),
-                });
-            }
-            if options.key_pair.is_none() {
-                options.key_pair = Some(self.inner.storage.create_key_pair(self.namespace, name)?);
-            }
-        } else if let Some(key) = options.key {
-            let dkey = discovery_key(&key);
-            // Corestore resolves keyed gets through its live CoreTracker before
-            // HypercoreStorage. This matters after destructive audit deletes the
-            // physical core while an already-open family is still tracked: keyed
-            // sessions keep reusing that family until ordinary tracker GC retires it.
-            let tracked = self
-                .inner
-                .registry
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .roots
-                .contains_key(&dkey);
-            if tracked || self.inner.storage.has_core(dkey, false)? {
-                selected = Some(dkey);
-            } else if !options.create_if_missing {
-                return Err(HypercoreError::InvalidOperation {
-                    context: "No Hypercore is stored here".into(),
-                });
-            }
-        } else if let Some(dkey) = options.discovery_key {
+        let mut alias_exists = false;
+        let discovery_only_preload = options.name.is_none()
+            && options.discovery_key.is_some()
+            && options.key.is_none()
+            && options.manifest.is_none();
+
+        if discovery_only_preload {
+            let dkey = options.discovery_key.expect("checked above");
+            // Pinned `_preloadCheckIfExists` consults physical HypercoreStorage before
+            // `_openCore`, so a tracker-only family deleted by audit still fails here.
             if !self.inner.storage.has_core(dkey, false)? {
                 return Err(HypercoreError::InvalidOperation {
                     context: "No Hypercore is stored here".into(),
                 });
             }
-            selected = Some(dkey);
         }
 
-        let generated_manifest = if selected.is_none() && options.manifest.is_none() {
-            options.key_pair.as_ref().map(|key_pair| {
-                let mut manifest = default_signer_manifest(key_pair.public.to_bytes());
+        if let Some(name) = options.name.as_deref() {
+            selected = self.inner.storage.get_alias(self.namespace, name)?;
+            alias_exists = selected.is_some();
+            core_key_pair = Some(self.inner.storage.create_key_pair(self.namespace, name)?);
+            if selected.is_none() && core_manifest.is_none() {
+                let mut manifest = default_signer_manifest(
+                    core_key_pair
+                        .as_ref()
+                        .expect("named Corestore auth always has a key pair")
+                        .public
+                        .to_bytes(),
+                );
                 manifest.version = self.manifest_version();
-                manifest
-            })
-        } else {
-            None
+                core_manifest = Some(manifest);
+            }
+        } else if core_manifest.is_none()
+            && let Some(key_pair) = core_key_pair.as_ref()
+        {
+            let mut manifest = default_signer_manifest(key_pair.public.to_bytes());
+            manifest.version = self.manifest_version();
+            core_manifest = Some(manifest);
+        }
+
+        let auth_key = match options.key {
+            Some(key) => Some(key),
+            None => core_manifest
+                .as_ref()
+                .map(|manifest| manifest.key(false))
+                .transpose()?,
         };
+        let desired_discovery_key = selected
+            .or(options.discovery_key)
+            .or_else(|| auth_key.as_ref().map(discovery_key))
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Could not derive discovery from input".into(),
+            })?;
+
+        let tracked = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .roots
+            .contains_key(&desired_discovery_key);
+        let physically_stored = self.inner.storage.has_core(desired_discovery_key, false)?;
+        if tracked || physically_stored {
+            selected = Some(desired_discovery_key);
+        } else {
+            if !options.create_if_missing {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "No Hypercore is stored here".into(),
+                });
+            }
+            let Some(key) = auth_key else {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Could not derive discovery from input".into(),
+                });
+            };
+            if discovery_key(&key) != desired_discovery_key {
+                return Err(HypercoreError::BadArgument {
+                    context: "Cannot create a Corestore core whose explicit discovery key does not match its key or manifest".into(),
+                });
+            }
+            // An unbound Corestore runtime lets Hypercore create the new mapping from
+            // the authenticated key. `ensure_binding` will allocate the pointer pair.
+            selected = None;
+        }
 
         let mut session_options = SessionOptions {
-            key_pair: options.key_pair.clone(),
+            key_pair: session_key_pair,
             writable: options.writable,
             wait: options.wait,
             timeout_ms: options.timeout_ms,
@@ -1312,13 +1348,13 @@ impl Corestore {
 
         let storage = Storage::new_corestore(&self.inner.storage, selected).await?;
         let mut builder = HypercoreBuilder::new(storage);
-        if let Some(key) = options.key {
+        if let Some(key) = auth_key {
             builder = builder.key(key);
         }
-        if let Some(key_pair) = options.key_pair {
+        if let Some(key_pair) = core_key_pair {
             builder = builder.key_pair(key_pair);
         }
-        if let Some(manifest) = options.manifest.or(generated_manifest) {
+        if let Some(manifest) = core_manifest {
             builder = builder.manifest(manifest);
         }
         // Corestore JS tracks an underlying `Core` separately from the Hypercore
@@ -1358,7 +1394,10 @@ impl Corestore {
         })))
         .await;
         let dkey = root.discovery_key().await?;
-        if let Some(name) = options.name {
+        if let Some(name) = options.name
+            && !alias_exists
+            && !physically_stored
+        {
             let aliased = self
                 .inner
                 .storage
@@ -1893,6 +1932,88 @@ mod tests {
         writable.append(b"allowed").await.unwrap();
         assert_eq!(writable.length().await.unwrap(), 1);
 
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_get_accepts_discovery_key_with_key_and_manifest_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let secret = crate::generate_signing_key();
+        let manifest = default_signer_manifest(secret.verifying_key().to_bytes());
+        let key = manifest.key(false).unwrap();
+        let dkey = discovery_key(&key);
+
+        let missing = store
+            .get(CorestoreGetOptions {
+                discovery_key: Some(dkey),
+                ..CorestoreGetOptions::default()
+            })
+            .await;
+        assert!(missing.is_err());
+
+        let created = store
+            .get(CorestoreGetOptions {
+                key: Some(key),
+                discovery_key: Some(dkey),
+                manifest: Some(manifest.clone()),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.key().await.unwrap(), key);
+        assert_eq!(created.discovery_key().await.unwrap(), dkey);
+        assert_eq!(created.manifest().await.unwrap(), Some(manifest));
+
+        let reopened = store
+            .get(CorestoreGetOptions {
+                discovery_key: Some(dkey),
+                create_if_missing: false,
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(reopened.key().await.unwrap(), key);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_named_auth_derives_core_keypair_but_preserves_session_keypair() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let explicit_secret = crate::generate_signing_key();
+        let explicit = PartialKeypair {
+            public: explicit_secret.verifying_key(),
+            secret: Some(explicit_secret),
+        };
+        let derived = store.create_key_pair("named-auth").unwrap();
+        assert_ne!(explicit.public.to_bytes(), derived.public.to_bytes());
+
+        let core = store
+            .get(CorestoreGetOptions {
+                name: Some("named-auth".into()),
+                key_pair: Some(explicit.clone()),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        let mut expected_manifest = default_signer_manifest(derived.public.to_bytes());
+        expected_manifest.version = store.manifest_version();
+        assert_eq!(core.key().await.unwrap(), expected_manifest.key(false).unwrap());
+        assert_eq!(
+            core.key_pair().unwrap().public.to_bytes(),
+            explicit.public.to_bytes()
+        );
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_get_without_identity_rejects_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let error = store.get(CorestoreGetOptions::default()).await.unwrap_err();
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
         store.close().await.unwrap();
     }
 

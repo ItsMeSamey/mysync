@@ -2732,6 +2732,19 @@ impl Hypercore {
         Ok(())
     }
 
+    /// Return whether a sweep would need to invoke `clear` for any logical range.
+    ///
+    /// Hypercore JS builds clear promises from gaps in the mark bitfield before it
+    /// awaits them. Shared-session close compatibility uses this to distinguish a
+    /// no-op closed sweep from one that would hit `clear()`'s closed-session guard.
+    pub(crate) fn sweep_requires_clear(&self) -> Result<bool, HypercoreError> {
+        let length = self.tree.length;
+        if length == 0 {
+            return Ok(false);
+        }
+        Ok(self.marks.count(0, length)? < length)
+    }
+
     /// Clear every locally stored, unmarked block and finish the mark-and-sweep pass.
     pub async fn sweep(&mut self) -> Result<ClearOutcome, HypercoreError> {
         self.ensure_open()?;

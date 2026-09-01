@@ -6168,17 +6168,39 @@ impl SharedCore {
         &self,
         options: SweepOptions,
     ) -> Result<crate::ClearOutcome, HypercoreError> {
-        self.ensure_open()?;
         // Hypercore JS does not reject batchSize=0. Its `clearing.length >=
         // batchSize` check simply flushes every queued clear immediately. The
         // Rust storage engine serializes the same mutations, so zero is a valid
         // compatibility value even though batching is otherwise an execution hint.
         let _batch_size = options.batch_size;
+
+        // JS asserts snapshot status after awaiting the already-settled opening
+        // promise, so a closed snapshot still fails as a snapshot rather than as a
+        // generic closed session.
         if self.snapshotted() {
             return Err(HypercoreError::InvalidOperation {
                 context: "Cannot sweep a snapshot".into(),
             });
         }
+
+        if self.closed() {
+            if self.family.closing.load(Ordering::Acquire) {
+                return Err(HypercoreError::SessionClosed {
+                    context: "Hypercore session is closed".into(),
+                });
+            }
+            // Pinned JS can finish a closed sweep when every logical block is
+            // marked, because it never calls `clear()` in that case. Any mark gap
+            // creates a `clear()` promise, which then rejects on `this.closing`.
+            if self.state.lock().await.sweep_requires_clear()? {
+                return Err(HypercoreError::SessionClosed {
+                    context: "cannot clear on a closed session".into(),
+                });
+            }
+        } else {
+            self.ensure_open()?;
+        }
+
         let outcome = self.state.lock().await.sweep().await?;
         self.local.marking.store(false, Ordering::Release);
         Ok(outcome)
@@ -12103,6 +12125,38 @@ mod tests {
         assert!(!core.marking());
         assert!(!core.has(0).await.unwrap());
         assert!(!core.has(1).await.unwrap());
+    }
+
+    #[async_std::test]
+    async fn closed_session_sweep_matches_javascript_clear_guard_ordering() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+
+        let fully_marked = core.session(SessionOptions::default()).await.unwrap();
+        fully_marked.start_marking().await.unwrap();
+        fully_marked.mark_block(0, 2).await.unwrap();
+        fully_marked.close().await.unwrap();
+        let outcome = fully_marked.sweep().await.unwrap();
+        assert_eq!(outcome.blocks, 0);
+        assert!(!fully_marked.marking());
+        assert!(core.has_range(0, 2).await.unwrap());
+
+        let with_gap = core.session(SessionOptions::default()).await.unwrap();
+        with_gap.start_marking().await.unwrap();
+        with_gap.mark_block(0, 1).await.unwrap();
+        with_gap.close().await.unwrap();
+        assert!(matches!(
+            with_gap.sweep().await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
+        assert!(with_gap.marking());
+        assert!(core.has_range(0, 2).await.unwrap());
+
+        let snapshot = core.snapshot().await.unwrap();
+        snapshot.close().await.unwrap();
+        assert!(matches!(
+            snapshot.sweep().await,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
     }
 
     #[async_std::test]

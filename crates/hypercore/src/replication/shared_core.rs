@@ -98,6 +98,10 @@ pub struct SessionOptions {
     /// Local user-data entries to write while opening this session, matching
     /// Hypercore JS `session({ userData })`.
     pub user_data: Vec<(String, Vec<u8>)>,
+    /// Authentication manifest to install on the shared Core while opening this
+    /// session, matching Hypercore JS `session({ manifest })`. The manifest is
+    /// ignored when shared authentication is already present.
+    pub manifest: Option<crate::Manifest>,
     /// Checkout length for a named or atomic branch.
     pub checkout: Option<u64>,
     /// Callback invoked once when a block read starts, before storage lookup.
@@ -4301,6 +4305,17 @@ impl SharedCore {
                 return Err(error);
             }
         }
+        if let Some(manifest) = options.manifest {
+            let installed = session.family.root.lock().await.set_manifest(manifest).await;
+            match installed {
+                Ok(true) => session.family.broadcast_all(HypercoreEvent::Manifest),
+                Ok(false) => {}
+                Err(error) => {
+                    let _ = session.close().await;
+                    return Err(error);
+                }
+            }
+        }
         if let Some(atom) = atom {
             let branch = session.branch.as_ref().ok_or_else(|| {
                 HypercoreError::InvalidOperation {
@@ -4387,6 +4402,7 @@ impl SharedCore {
             atomic: false,
             atom: None,
             user_data: Vec::new(),
+            manifest: None,
             checkout: None,
             onseq: self
                 .local
@@ -8937,6 +8953,64 @@ mod tests {
             .unwrap();
         assert_eq!(named.length().await.unwrap(), 1);
         assert_eq!(named.get(0).await.unwrap().as_deref(), Some(b"branch".as_slice()));
+    }
+
+    #[async_std::test]
+    async fn session_constructor_manifest_installs_shared_auth_and_emits_manifest() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let manifest = crate::crypto::default_signer_manifest(public.to_bytes());
+        let key = crate::crypto::manifest_hash(&manifest).unwrap();
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(key)
+            .build()
+            .await
+            .unwrap();
+        assert!(state.manifest().is_none());
+        let core = SharedCore::from(state);
+        let mut events = core.subscribe_events();
+
+        let child = core
+            .session(SessionOptions {
+                manifest: Some(manifest.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(events.recv().await, Some(HypercoreEvent::Manifest));
+        assert_eq!(core.manifest().await.unwrap(), Some(manifest.clone()));
+        assert_eq!(child.manifest().await.unwrap(), Some(manifest));
+    }
+
+    #[async_std::test]
+    async fn session_constructor_manifest_runs_after_user_data_like_javascript() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let manifest = crate::crypto::default_signer_manifest(public.to_bytes());
+        let key = crate::crypto::manifest_hash(&manifest).unwrap();
+        let wrong_manifest = crate::crypto::default_signer_manifest([41; 32]);
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(key)
+            .build()
+            .await
+            .unwrap();
+        let core = SharedCore::from(state);
+
+        let opened = core
+            .session(SessionOptions {
+                user_data: vec![("before-manifest".into(), b"persisted".to_vec())],
+                manifest: Some(wrong_manifest),
+                ..SessionOptions::default()
+            })
+            .await;
+
+        assert!(opened.is_err());
+        assert!(core.manifest().await.unwrap().is_none());
+        assert_eq!(
+            core.user_data("before-manifest").await.unwrap().as_deref(),
+            Some(b"persisted".as_slice())
+        );
     }
 
     #[async_std::test]

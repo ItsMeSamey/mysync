@@ -633,9 +633,11 @@ impl Corestore {
         if let Some(timeout_ms) = options.timeout_ms {
             builder = builder.timeout(timeout_ms);
         }
-        if let Some(active) = options.active {
-            builder = builder.active(active);
-        }
+        // Corestore JS tracks an underlying `Core` separately from the Hypercore
+        // sessions returned by `get()`. The Core itself does not contribute to
+        // `Replicator.updateActivity`; only returned sessions do. Keep this hidden
+        // Rust ownership root strong for the GC grace window, but never active.
+        builder = builder.active(false);
         if let Some(group) = options.group {
             builder = builder.group(group);
         }
@@ -1153,6 +1155,40 @@ mod tests {
             1
         );
         root.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hidden_corestore_root_does_not_count_as_replication_activity() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+
+        let first = store.get_by_name("activity").await.unwrap();
+        assert!(first.active());
+        assert_eq!(first.active_sessions(), 1);
+
+        let inactive = store
+            .get(CorestoreGetOptions {
+                name: Some("inactive".into()),
+                active: Some(false),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(!inactive.active());
+        assert_eq!(inactive.active_sessions(), 0);
+
+        let explicit_active = store
+            .get(CorestoreGetOptions {
+                name: Some("explicit-active".into()),
+                active: Some(true),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(explicit_active.active());
+        assert_eq!(explicit_active.active_sessions(), 1);
+
+        store.close().await.unwrap();
     }
 
     #[tokio::test]

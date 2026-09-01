@@ -4816,7 +4816,11 @@ impl SharedCore {
         }
         info.padding = self.padding().await?;
         if self.closed() {
-            info.length = 0;
+            // Hypercore JS checks `_snapshot` before `opened` for `length`,
+            // but `byteLength`, fork, and contiguous getters collapse after close.
+            if !self.snapshotted() {
+                info.length = 0;
+            }
             info.byte_length = 0;
             info.contiguous_length = 0;
             info.fork = 0;
@@ -4832,11 +4836,12 @@ impl SharedCore {
 
     /// Return the current block length.
     pub async fn length(&self) -> Result<u64, HypercoreError> {
-        if self.closed() {
-            return Ok(0);
-        }
+        // JS returns the frozen `_snapshot.length` even after the session closes.
         if let Some(length) = self.snapshot_length {
             return Ok(length);
+        }
+        if self.closed() {
+            return Ok(0);
         }
         Ok(self.state.lock().await.length())
     }
@@ -5114,10 +5119,11 @@ impl SharedCore {
     /// Hypercore JS `recoverTreeNodeFromPeers()`. The request is intentionally
     /// untracked and may be called manually even outside automatic repair mode.
     pub async fn recover_tree_node_from_peers(&self) -> Result<(), HypercoreError> {
-        let (fork, length) = {
-            let state = self.state.lock().await;
-            (state.fork(), state.length())
-        };
+        // Pinned JS builds request-0 from the public `this.fork`/`this.length`
+        // getters. This matters after close: fork becomes zero while a snapshot
+        // retains its frozen public length.
+        let fork = self.fork().await?;
+        let length = self.length().await?;
         let requests = self
             .family
             .replicator
@@ -9550,16 +9556,84 @@ mod tests {
         assert!(matches!(error, HypercoreError::RequestTimeout));
         assert_eq!(core.waits(), 1);
 
+        core.append(b"snapshot").await.unwrap();
         let snapshot = core.snapshot().await.unwrap();
         assert!(snapshot.opened());
         assert!(snapshot.snapshotted());
+        assert_eq!(snapshot.length().await.unwrap(), 1);
         snapshot.close().await.unwrap();
         assert!(!snapshot.opened());
         assert!(snapshot.closed());
         assert!(snapshot.snapshotted());
+        assert_eq!(snapshot.length().await.unwrap(), 1);
+        assert_eq!(snapshot.fork().await.unwrap(), 0);
+        let snapshot_info = snapshot.info().await.unwrap();
+        assert_eq!(snapshot_info.length, 1);
+        assert_eq!(snapshot_info.byte_length, 0);
+        assert_eq!(snapshot_info.fork, 0);
+        assert_eq!(snapshot_info.contiguous_length, 0);
 
         core.close().await.unwrap();
         assert!(!core.opened());
+    }
+
+    #[async_std::test]
+    async fn closed_recovery_request_zero_uses_public_fork_and_length_getters() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        let snapshot = core.snapshot().await.unwrap();
+        let ordinary = core.session(SessionOptions::default()).await.unwrap();
+
+        let handshake_hash = [0x71; 64];
+        let (peer, _) = core
+            .add_replication_peer(true, handshake_hash)
+            .await
+            .unwrap();
+        let remote_handshake = {
+            let root = core.family.root.lock().await;
+            let mut remote = Replicator::new();
+            let (_, handshake, _) = remote.add_peer(&root, false, handshake_hash);
+            handshake
+        };
+        core.accept_replication_handshake(peer, &remote_handshake)
+            .await
+            .unwrap();
+        core.replication_outgoing();
+
+        snapshot.close().await.unwrap();
+        assert_eq!(snapshot.length().await.unwrap(), 2);
+        assert_eq!(snapshot.fork().await.unwrap(), 0);
+        snapshot.recover_tree_node_from_peers().await.unwrap();
+        let snapshot_request = core
+            .replication_outgoing_for(peer)
+            .into_iter()
+            .find_map(|message| match message {
+                WireMessage::Request(request) if request.id == 0 => Some(request),
+                _ => None,
+            })
+            .expect("closed snapshot should send request zero");
+        assert_eq!(snapshot_request.fork, 0);
+        assert_eq!(
+            snapshot_request.upgrade.unwrap(),
+            RequestUpgrade { start: 0, length: 2 }
+        );
+
+        ordinary.close().await.unwrap();
+        assert_eq!(ordinary.length().await.unwrap(), 0);
+        assert_eq!(ordinary.fork().await.unwrap(), 0);
+        ordinary.recover_tree_node_from_peers().await.unwrap();
+        let ordinary_request = core
+            .replication_outgoing_for(peer)
+            .into_iter()
+            .find_map(|message| match message {
+                WireMessage::Request(request) if request.id == 0 => Some(request),
+                _ => None,
+            })
+            .expect("closed ordinary session should send request zero");
+        assert_eq!(ordinary_request.fork, 0);
+        assert_eq!(
+            ordinary_request.upgrade.unwrap(),
+            RequestUpgrade { start: 0, length: 0 }
+        );
     }
 
     #[async_std::test]

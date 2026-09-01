@@ -126,7 +126,7 @@ pub(crate) struct HypercoreOptions {
     pub(crate) eager_upgrade: bool,
     pub(crate) allow_fork: bool,
     #[cfg(feature = "shared-core")]
-    pub(crate) small_wants: bool,
+    pub(crate) small_wants: Option<bool>,
     pub(crate) allow_push: bool,
     pub(crate) push_only: bool,
     pub(crate) always_latest_block: bool,
@@ -160,7 +160,7 @@ impl HypercoreOptions {
             eager_upgrade: true,
             allow_fork: true,
             #[cfg(feature = "shared-core")]
-            small_wants: false,
+            small_wants: None,
             allow_push: false,
             push_only: false,
             always_latest_block: false,
@@ -226,7 +226,7 @@ pub struct Hypercore {
     #[cfg(feature = "shared-core")]
     replicator_options: crate::replication::ReplicatorOptions,
     #[cfg(feature = "shared-core")]
-    small_wants: bool,
+    small_wants: Option<bool>,
     skip_flush_count: u8, // autoFlush in Javascript
     header: Header,
     #[cfg(feature = "replication")]
@@ -831,7 +831,7 @@ impl Hypercore {
     }
 
     #[cfg(feature = "shared-core")]
-    pub(crate) const fn small_wants(&self) -> bool {
+    pub(crate) const fn small_wants(&self) -> Option<bool> {
         self.small_wants
     }
 

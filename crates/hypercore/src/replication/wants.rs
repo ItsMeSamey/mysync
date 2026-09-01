@@ -5,8 +5,26 @@
 //! feature flag switches new local want sets to 4,096-bit batches.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::messages::WireWant;
+
+/// Public feature bit accepted by [`enable`], matching Hypercore JS `SMALL_WANTS`.
+pub const SMALL_WANTS: u32 = 1;
+
+static SMALL_WANTS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enable Hypercore process-global feature flags for subsequently created want trackers.
+///
+/// Pinned Hypercore 11.35.2 currently defines only [`SMALL_WANTS`]. Passing a
+/// value without that bit restores the historical compatibility batch width.
+pub fn enable(flag: u32) {
+    SMALL_WANTS_ENABLED.store(flag & SMALL_WANTS != 0, Ordering::Release);
+}
+
+pub(crate) fn default_small_wants() -> bool {
+    SMALL_WANTS_ENABLED.load(Ordering::Acquire)
+}
 
 const COMPAT_BATCH_BITS: u64 = 65_536 * 4 * 8;
 const SMALL_BATCH_BITS: u64 = 128 * 4 * 8;
@@ -262,7 +280,7 @@ impl LocalWants {
 
 impl Default for LocalWants {
     fn default() -> Self {
-        Self::new(false)
+        Self::new(default_small_wants())
     }
 }
 

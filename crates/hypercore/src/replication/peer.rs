@@ -513,7 +513,11 @@ pub struct Peer {
 impl Peer {
     /// Create state for one Hypercore replication channel.
     pub fn new(is_initiator: bool, handshake_hash: [u8; 64]) -> Self {
-        Self::new_with_small_wants(is_initiator, handshake_hash, false)
+        Self::new_with_small_wants(
+            is_initiator,
+            handshake_hash,
+            crate::replication::wants::default_small_wants(),
+        )
     }
 
     pub(crate) fn new_with_small_wants(

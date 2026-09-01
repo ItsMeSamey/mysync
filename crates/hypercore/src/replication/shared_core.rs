@@ -4465,11 +4465,21 @@ impl SharedCore {
 
     /// Create an isolated read-only snapshot session.
     pub async fn snapshot(&self) -> Result<Self, HypercoreError> {
-        self.session(SessionOptions {
-            snapshot: true,
-            ..SessionOptions::default()
-        })
-        .await
+        self.snapshot_with_options(SessionOptions::default()).await
+    }
+
+    /// Create a snapshot while forwarding session options.
+    ///
+    /// Hypercore JS implements `snapshot(opts)` as
+    /// `session({ ...opts, snapshot: true })`, so an explicit `snapshot` value
+    /// in `options` is always overridden while the remaining session options
+    /// keep their ordinary constructor semantics.
+    pub async fn snapshot_with_options(
+        &self,
+        mut options: SessionOptions,
+    ) -> Result<Self, HypercoreError> {
+        options.snapshot = true;
+        self.session(options).await
     }
 
     async fn named_branch(
@@ -9945,6 +9955,32 @@ mod tests {
         core.append(b"c").await.unwrap();
         assert_eq!(snapshot.length().await.unwrap(), 2);
         assert_eq!(snapshot.get(1).await.unwrap(), Some(b"b".to_vec()));
+        assert!(matches!(
+            snapshot.append(b"x").await,
+            Err(HypercoreError::NotWritable)
+        ));
+    }
+
+    #[async_std::test]
+    async fn snapshot_with_options_forwards_session_options_and_forces_snapshot() {
+        let core = SharedCore::from(core_with(&[b"a", b"b"]).await);
+        let snapshot = core
+            .snapshot_with_options(SessionOptions {
+                snapshot: false,
+                wait: Some(false),
+                timeout_ms: Some(17),
+                weak: Some(true),
+                active: Some(true),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        assert!(snapshot.snapshotted());
+        assert!(!snapshot.wait);
+        assert_eq!(snapshot.timeout_ms, 17);
+        assert!(snapshot.weak);
+        assert!(snapshot.active());
         assert!(matches!(
             snapshot.append(b"x").await,
             Err(HypercoreError::NotWritable)

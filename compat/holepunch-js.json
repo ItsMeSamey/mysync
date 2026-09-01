@@ -31,9 +31,10 @@
       ],
       "wire_storage": "exact",
       "feature_state": "implemented-unverified",
-      "notes": "Existing compat/ledger.json covers storage, sessions and live replication. The pinned 11.35.2 public-surface audit now includes session-constructor manifest installation on the shared Core, with JS ordering relative to userData preserved. Public API behavior still needs exhaustive current-upstream enumeration before package-level parity can be claimed.",
+      "notes": "Existing compat/ledger.json covers storage, sessions and live replication. The pinned 11.35.2 public-surface audit now includes session-constructor manifest installation on the shared Core with JS ordering relative to userData preserved, plus snapshot(opts) option forwarding with snapshot forced true. Public API behavior still needs exhaustive current-upstream enumeration before package-level parity can be claimed.",
       "features": {
-        "session-constructor-manifest": "implemented-unverified"
+        "session-constructor-manifest": "implemented-unverified",
+        "snapshot-options": "implemented-unverified"
       }
     },
     {

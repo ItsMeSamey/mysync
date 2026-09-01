@@ -1755,7 +1755,7 @@ impl Hypercore {
                 byte_length: self.tree.byte_length,
             });
         }
-        self.stage_append_manifest_for_key_pair(effective_key_pair)?;
+        let _ = self.stage_append_manifest_for_key_pair(effective_key_pair)?;
         if batch.is_empty() {
             self.flush().await?;
             return Ok(AppendOutcome {
@@ -2139,7 +2139,7 @@ impl Hypercore {
             });
         }
 
-        self.stage_append_manifest_for_key_pair(effective_key_pair)?;
+        let _ = self.stage_append_manifest_for_key_pair(effective_key_pair)?;
 
         if batch.is_empty() {
             self.flush().await?;
@@ -3101,11 +3101,11 @@ impl Hypercore {
     pub(crate) fn stage_append_manifest_for_key_pair(
         &mut self,
         effective_key_pair: Option<&PartialKeypair>,
-    ) -> Result<(), HypercoreError> {
-        if self.verifier.is_none()
+    ) -> Result<bool, HypercoreError> {
+        let learned = self.verifier.is_none()
             && effective_key_pair.is_some_and(|key_pair| key_pair.public.to_bytes() == self.key)
-            && self.stage_manifest(crate::crypto::default_signer_manifest(self.key), true)?
-        {
+            && self.stage_manifest(crate::crypto::default_signer_manifest(self.key), true)?;
+        if learned {
             #[cfg(feature = "replication")]
             {
                 // Hypercore JS calls replicator.onupgrade() as soon as _setManifest
@@ -3113,7 +3113,7 @@ impl Hypercore {
                 let _ = self.events.send(crate::replication::events::DataUpgrade {});
             }
         }
-        Ok(())
+        Ok(learned)
     }
 
     fn stage_manifest(&mut self, manifest: Manifest, compat: bool) -> Result<bool, HypercoreError> {

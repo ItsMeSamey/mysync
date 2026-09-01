@@ -984,7 +984,7 @@ pub enum HypercoreEvent {
     Upload {
         /// Block index.
         index: u64,
-        /// Encoded block byte length.
+        /// Session-visible block byte length after subtracting this handle's padding.
         byte_length: u64,
         /// Destination peer.
         peer: PeerId,
@@ -993,7 +993,7 @@ pub enum HypercoreEvent {
     Download {
         /// Block index.
         index: u64,
-        /// Encoded block byte length.
+        /// Session-visible block byte length after subtracting this handle's padding.
         byte_length: u64,
         /// Source peer.
         peer: PeerId,
@@ -6303,10 +6303,16 @@ impl SharedCore {
         // encryption provider. This matters when _encode observed manifest=null:
         // the already prepared buffers remain unpadded even though preappend now
         // runs with the newly installed manifest/verifier.
-        self.state
+        let learned_manifest = self
+            .state
             .lock()
             .await
             .stage_append_manifest_for_key_pair(core_options.key_pair)?;
+        if learned_manifest {
+            // Core._setManifest emits synchronously before preappend encryption
+            // and before the SessionState write batch flushes.
+            self.family.broadcast_all(HypercoreEvent::Manifest);
+        }
 
         let append_options = AppendOptions {
             max_length: None,
@@ -6480,6 +6486,14 @@ impl SharedCore {
             });
         }
         let key = key.into();
+        // Hypercore JS avoids a write when both the existing and replacement
+        // values are Buffers with identical bytes. Rust's user-data value type
+        // is already byte-only, so the same fast path applies to `Some(Vec)`.
+        if let Some(value) = value.as_ref()
+            && self.user_data(&key).await?.as_deref() == Some(value.as_slice())
+        {
+            return Ok(());
+        }
         self.state
             .lock()
             .await
@@ -8186,6 +8200,27 @@ mod tests {
     }
 
     #[async_std::test]
+    async fn identical_user_data_buffer_skips_storage_write() {
+        let core = SharedCore::from(core_with(&[]).await);
+        core.set_user_data("same", Some(b"value".to_vec()))
+            .await
+            .unwrap();
+        {
+            let mut root = core.family.root.lock().await;
+            root.storage.fail_flush_after_for_test(0);
+        }
+
+        core.set_user_data("same", Some(b"value".to_vec()))
+            .await
+            .unwrap();
+        assert!(core
+            .set_user_data("same", Some(b"different".to_vec()))
+            .await
+            .is_err());
+        assert_eq!(core.user_data("same").await.unwrap(), Some(b"value".to_vec()));
+    }
+
+    #[async_std::test]
     async fn session_user_data_option_uses_session_state_scope() {
         let core = SharedCore::from(core_with(&[]).await);
         let child = core
@@ -8400,6 +8435,31 @@ mod tests {
         named.set_encryption_key([9u8; 32]).await.unwrap();
         named.append(b"branch").await.unwrap();
         assert_eq!(named.get(1).await.unwrap().as_deref(), Some(b"branch".as_slice()));
+    }
+
+    #[async_std::test]
+    async fn local_manifest_event_precedes_preappend_encryption_failure() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        assert!(state.manifest().is_none());
+        let core = SharedCore::from(state);
+        core.set_key_pair(Some(PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        }))
+        .unwrap();
+        core.set_encryption_key([93u8; 32]).await.unwrap();
+        let mut events = core.subscribe_events();
+
+        assert!(core.append(b"x").await.is_err());
+        assert_eq!(events.recv().await, Some(HypercoreEvent::Manifest));
+        assert!(core.family.root.lock().await.manifest().is_some());
+        assert_eq!(core.length().await.unwrap(), 0);
     }
 
     #[async_std::test]

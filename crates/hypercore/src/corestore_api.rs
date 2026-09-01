@@ -1053,20 +1053,26 @@ impl Corestore {
     ///
     /// This matches Corestore 7.12.2 `staticify(core, opts)`: no blocks or tree nodes are
     /// copied. The new key is a zero-quorum manifest whose prologue authenticates the
-    /// source head, and the new Corestore record reuses the source state pointer pair.
+    /// source storage head, and the new Corestore record reuses the source state pointer pair.
+    /// The head/auth read is taken from one locked logical Corestore view, so sparse blocks are
+    /// never fetched merely to construct the prologue.
     pub async fn staticify(
         &self,
         core: &SharedCore,
         mut options: CorestoreGetOptions,
     ) -> Result<SharedCore, HypercoreError> {
         self.ensure_open()?;
-        let length = core.length().await?;
+        let (core_pointer, data_pointer, head) = core.corestore_staticify_source().await?;
+        let Some((length, root_hash)) = head else {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Core must have data".into(),
+            });
+        };
         if length == 0 {
             return Err(HypercoreError::InvalidOperation {
                 context: "Core must have data".into(),
             });
         }
-        let root_hash = core.tree_hash(length).await?;
         let manifest = Manifest {
             version: 1,
             allow_patch: false,
@@ -1080,7 +1086,6 @@ impl Corestore {
             user_data: None,
         };
         let key = manifest.key(false)?;
-        let (core_pointer, data_pointer) = core.corestore_storage_pointers().await?;
         let static_discovery_key = self
             .inner
             .storage
@@ -2217,6 +2222,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reopened.get(1).await.unwrap().as_deref(), Some(&b"two"[..]));
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_staticify_reads_sparse_storage_head_without_fetching_blocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let source = store.get_by_name("sparse-static-source").await.unwrap();
+        source.append(b"one").await.unwrap();
+        source.append(b"two").await.unwrap();
+        let source_info = store
+            .inner
+            .storage
+            .get_info(source.discovery_key().await.unwrap())
+            .unwrap()
+            .unwrap();
+        let head = source_info.head.expect("persisted source head");
+
+        source.clear(1, 2).await.unwrap();
+        assert!(!source.has(1).await.unwrap());
+        assert_eq!(source.waits(), 0);
+
+        let static_core = store
+            .staticify(&source, CorestoreGetOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(source.waits(), 0);
+        let manifest = static_core.manifest().await.unwrap().unwrap();
+        assert_eq!(
+            manifest.prologue,
+            Some(ManifestPrologue {
+                hash: head.root_hash,
+                length: head.length,
+            })
+        );
+
         store.close().await.unwrap();
     }
 

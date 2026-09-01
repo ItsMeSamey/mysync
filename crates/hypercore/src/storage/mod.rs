@@ -1924,10 +1924,13 @@ impl Storage {
     }
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
-    pub(crate) fn corestore_storage_pointers(&self) -> Option<(u64, u64)> {
+    pub(crate) fn corestore_staticify_source(
+        &self,
+    ) -> Result<Option<(u64, u64, Option<(u64, [u8; 32])>)>, HypercoreError> {
         self.corestore
             .as_ref()
-            .and_then(corestore::CorestoreRuntime::storage_pointers)
+            .map(corestore::CorestoreRuntime::staticify_source)
+            .transpose()
     }
 
     /// Stable identity for the open Corestore database backing this storage.

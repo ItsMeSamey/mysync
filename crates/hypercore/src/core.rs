@@ -1172,10 +1172,12 @@ impl Hypercore {
         feature = "corestore",
         not(target_arch = "wasm32")
     ))]
-    pub(crate) fn corestore_storage_pointers(&self) -> Result<(u64, u64), HypercoreError> {
+    pub(crate) fn corestore_staticify_source(
+        &self,
+    ) -> Result<(u64, u64, Option<(u64, [u8; 32])>), HypercoreError> {
         self.ensure_open()?;
         self.storage
-            .corestore_storage_pointers()
+            .corestore_staticify_source()?
             .ok_or_else(|| HypercoreError::InvalidOperation {
                 context: "Staticify requires Corestore-backed source storage".into(),
             })

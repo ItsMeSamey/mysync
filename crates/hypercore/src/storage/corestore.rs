@@ -4357,10 +4357,21 @@ impl CorestoreRuntime {
         })
     }
 
-    pub(crate) fn storage_pointers(&self) -> Option<(u64, u64)> {
-        self.binding
-            .as_ref()
-            .map(|binding| (binding.core_pointer, binding.data_pointer))
+    pub(crate) fn staticify_source(
+        &self,
+    ) -> Result<(u64, u64, Option<(u64, [u8; 32])>), HypercoreError> {
+        let binding = self.binding.as_ref().ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "Staticify requires an opened Corestore binding".into(),
+        })?;
+        let auth = read_auth(self.reader.as_ref(), binding)?;
+        if auth.manifest.is_none() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Staticify requires source manifest authentication".into(),
+            });
+        }
+        let head = read_head(self.reader.as_ref(), binding)?
+            .map(|head| (head.length, head.root_hash));
+        Ok((binding.core_pointer, binding.data_pointer, head))
     }
 
     pub(crate) fn database_identity(&self) -> usize {

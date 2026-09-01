@@ -7477,10 +7477,12 @@ impl SharedCore {
         }
     }
 
-    /// Compact the root and every live branch state in this Hypercore family.
+    /// Read the logical Corestore head/auth source used by Corestore `staticify()`.
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
-    pub(crate) async fn corestore_storage_pointers(&self) -> Result<(u64, u64), HypercoreError> {
-        self.state.lock().await.corestore_storage_pointers()
+    pub(crate) async fn corestore_staticify_source(
+        &self,
+    ) -> Result<(u64, u64, Option<(u64, [u8; 32])>), HypercoreError> {
+        self.state.lock().await.corestore_staticify_source()
     }
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]

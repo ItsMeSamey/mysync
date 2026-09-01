@@ -2682,7 +2682,15 @@ impl SharedCore {
         blocks: Option<Vec<u64>>,
         context: Option<&RequestContext>,
     ) -> Result<RangeRef, HypercoreError> {
-        self.ensure_open()?;
+        // Hypercore JS Download._open() only waits for the session's original
+        // opening promise, then attaches the range through the retained shared
+        // Core replicator. Closing one child does not prevent creating a new
+        // range while another strong session keeps that Core alive.
+        if self.family.closing.load(Ordering::Acquire) {
+            return Err(HypercoreError::SessionClosed {
+                context: "Hypercore session is closed".into(),
+            });
+        }
         let id = self
             .family
             .ranges

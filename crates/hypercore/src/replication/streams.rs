@@ -847,6 +847,35 @@ mod tests {
     }
 
     #[async_std::test]
+    async fn closed_session_download_uses_retained_live_core_like_javascript() {
+        let core = core().await;
+        let child = core.session(crate::SessionOptions::default()).await.unwrap();
+        child.close().await.unwrap();
+
+        let download = child.download(DownloadOptions {
+            start: 1,
+            end: Some(4),
+            linear: true,
+            ..DownloadOptions::default()
+        });
+
+        assert!(download.range.lock().unwrap().is_some());
+        download.ready().await.unwrap();
+        assert!(download.done().await.unwrap());
+
+        core.close().await.unwrap();
+        let after_family_close = child.download(DownloadOptions {
+            start: 0,
+            end: Some(1),
+            ..DownloadOptions::default()
+        });
+        assert!(matches!(
+            after_family_close.ready().await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
+    }
+
+    #[async_std::test]
     async fn download_ready_exposes_js_opening_barrier() {
         let core = core().await;
         let download = core.download(DownloadOptions {

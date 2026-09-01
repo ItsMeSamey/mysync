@@ -861,7 +861,7 @@ struct SessionLocal {
     event_state: Weak<Mutex<Hypercore>>,
     event_subscribers: StdMutex<Vec<UnboundedSender<HypercoreEvent>>>,
     atom_registry: StdMutex<Option<Weak<StdMutex<Vec<AtomEntry>>>>>,
-    ongc: Option<SessionGcHook>,
+    ongc: StdMutex<Option<SessionGcHook>>,
     ongc_fired: AtomicBool,
     onseq: StdMutex<Option<SessionHook>>,
     onwait: StdMutex<Option<SessionHook>>,
@@ -878,7 +878,11 @@ impl SessionLocal {
         if self.ongc_fired.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(ongc) = self.ongc.as_ref() {
+        let ongc = self
+            .ongc
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(ongc) = ongc {
             ongc.call();
         }
     }
@@ -2263,7 +2267,7 @@ impl From<Hypercore> for SharedCore {
             event_state: Arc::downgrade(&state),
             event_subscribers: StdMutex::new(Vec::new()),
             atom_registry: StdMutex::new(None),
-            ongc,
+            ongc: StdMutex::new(ongc),
             ongc_fired: AtomicBool::new(false),
             onseq: StdMutex::new(None),
             onwait: StdMutex::new(None),
@@ -4110,7 +4114,12 @@ impl SharedCore {
                 .clone()
         });
         let marking = self.local.marking.load(Ordering::Acquire);
-        let ongc = options.ongc.or_else(|| self.local.ongc.clone());
+        let ongc = options.ongc.or_else(|| {
+            self.local
+                .ongc
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        });
         let onseq = options.onseq.or_else(|| {
             self.local
                 .onseq
@@ -4392,7 +4401,7 @@ impl SharedCore {
             event_state: Arc::downgrade(&state),
             event_subscribers: StdMutex::new(Vec::new()),
             atom_registry: StdMutex::new(inherited_atom_registry),
-            ongc,
+            ongc: StdMutex::new(ongc),
             ongc_fired: AtomicBool::new(false),
             onseq: StdMutex::new(onseq),
             onwait: StdMutex::new(onwait),
@@ -4554,6 +4563,28 @@ impl SharedCore {
 
         let encryption = self.encryption_mode();
         let exclusive = self.exclusive();
+        let key_pair = self
+            .local
+            .key_pair
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let writable = self.local.writable.load(Ordering::Acquire);
+        let waits = self.local.waits.load(Ordering::Acquire);
+        let ongc = self
+            .local
+            .ongc
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let onseq = self
+            .local
+            .onseq
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let onwait = self
+            .local
+            .onwait
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let value_encoding = self
             .local
             .value_encoding
@@ -4564,12 +4595,24 @@ impl SharedCore {
             .encode_batch
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        // `session()` treats `None` hooks as inheritance. transferSession is a
+        // mutation of an existing JS object, so use temporary no-op sentinels
+        // during destination admission when the source property is explicitly empty.
+        // The exact `None` values are restored immediately after admission.
+        let admission_ongc = Some(
+            ongc.clone()
+                .unwrap_or_else(|| SessionGcHook::new(|| {})),
+        );
+        let admission_onseq = Some(
+            onseq.clone()
+                .unwrap_or_else(|| SessionHook::new(|_| {})),
+        );
+        let admission_onwait = Some(
+            onwait.clone()
+                .unwrap_or_else(|| SessionHook::new(|_| {})),
+        );
         let options = SessionOptions {
-            key_pair: self
-                .local
-                .key_pair
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone(),
+            key_pair: key_pair.clone(),
             writable: Some(!self.readonly),
             wait: Some(self.wait),
             timeout_ms: Some(self.timeout_ms),
@@ -4584,24 +4627,43 @@ impl SharedCore {
             user_data: Vec::new(),
             manifest: None,
             checkout: None,
-            ongc: self.local.ongc.clone(),
-            onseq: self
-                .local
-                .onseq
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone(),
-            onwait: self
-                .local
-                .onwait
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone(),
+            ongc: admission_ongc,
+            onseq: admission_onseq,
+            onwait: admission_onwait,
             value_encoding,
             encode_batch,
             encryption: None,
             encryption_key: None,
             is_block_key: false,
         };
-        let moved = destination.session(options).await?;
+        let mut moved = destination.session(options).await?;
+        // `transferSession()` mutates the same JS session object. Destination
+        // constructor inheritance must therefore not replace any local property
+        // that already belonged to the source handle. Reapply exact source-local
+        // values after destination admission, including explicit `None` hooks and
+        // keyPair plus the monotonic public `waits` counter.
+        moved.wait = self.wait;
+        moved.timeout_ms = self.timeout_ms;
+        moved.readonly = self.readonly;
+        moved.weak = self.weak;
+        *moved
+            .local
+            .key_pair
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = key_pair;
+        moved.local.writable.store(writable, Ordering::Release);
+        moved.local.waits.store(waits, Ordering::Release);
+        *moved
+            .local
+            .ongc
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = ongc;
+        *moved
+            .local
+            .onseq
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = onseq;
+        *moved
+            .local
+            .onwait
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = onwait;
         moved.local.exclusive.store(exclusive, Ordering::Release);
         match encryption {
             SessionEncryption::Inherit => moved.inherit_encryption()?,
@@ -10504,6 +10566,76 @@ mod tests {
 
         moved.close().await.unwrap();
         assert_eq!(events.recv().await, Some(HypercoreEvent::Close));
+    }
+
+    #[async_std::test]
+    async fn transfer_session_preserves_exact_source_local_properties() {
+        let source: SharedCore = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .wait(true)
+            .timeout(777)
+            .build()
+            .await
+            .unwrap()
+            .into();
+        // JS `setKeyPair()` does not recompute the public writable snapshot. Keep
+        // this deliberately odd state across migration: keyPair=null, writable=true.
+        source.set_key_pair(None).unwrap();
+        assert!(source.key_pair().is_none());
+        assert!(source.writable());
+        source.local.waits.store(9, Ordering::Release);
+
+        let destination_ongc = Arc::new(AtomicUsize::new(0));
+        let destination_ongc_count = Arc::clone(&destination_ongc);
+        let destination: SharedCore = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .wait(false)
+            .timeout(123)
+            .ongc(move || {
+                destination_ongc_count.fetch_add(1, Ordering::AcqRel);
+            })
+            .build()
+            .await
+            .unwrap()
+            .into();
+        destination.set_onseq(Some(SessionHook::new(|_| {
+            panic!("destination onseq must not leak into transferred session")
+        })));
+        destination.set_onwait(Some(SessionHook::new(|_| {
+            panic!("destination onwait must not leak into transferred session")
+        })));
+
+        let moved = source.transfer_session(&destination).await.unwrap();
+
+        assert!(moved.wait());
+        assert_eq!(moved.timeout(), 777);
+        assert!(moved.key_pair().is_none());
+        assert!(moved.writable());
+        assert_eq!(moved.waits(), 9);
+        assert!(
+            moved
+                .local
+                .ongc
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
+        assert!(
+            moved
+                .local
+                .onseq
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
+        assert!(
+            moved
+                .local
+                .onwait
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
+
+        moved.close().await.unwrap();
+        assert_eq!(destination_ongc.load(Ordering::Acquire), 0);
+        destination.close().await.unwrap();
+        assert_eq!(destination_ongc.load(Ordering::Acquire), 1);
     }
 
     #[async_std::test]

@@ -6307,7 +6307,7 @@ impl SharedCore {
                 .root
                 .lock()
                 .await
-                .stage_append_manifest_for_key_pair(core_options.key_pair)?
+                .stage_append_manifest_for_key_pair_volatile(core_options.key_pair)?
         } else {
             let mut root = self.family.root.lock().await;
             let learned = if self.kind == SessionKind::Atomic {
@@ -6322,6 +6322,15 @@ impl SharedCore {
             // Core._setManifest emits synchronously before preappend encryption
             // and before the SessionState write batch flushes.
             self.family.broadcast_all(HypercoreEvent::Manifest);
+        }
+
+        // The default SessionState writes a newly learned auth record and its
+        // append in one storage batch in Hypercore JS. Keep the Rust default
+        // state recoverable until both the append and the staged-auth checkpoint
+        // have committed.
+        let default_auth_transaction = learned_manifest && self.kind == SessionKind::Default;
+        if default_auth_transaction {
+            self.state.lock().await.storage.begin_transaction()?;
         }
 
         // A legacy named branch is backed by separate seven-file storage. Keep
@@ -6398,11 +6407,40 @@ impl SharedCore {
 
         let outcome = match append_result {
             Ok(outcome) => outcome,
+            Err(error) if default_auth_transaction => {
+                return Err(
+                    self.rollback_default_append_transaction(
+                        error,
+                        core_options.key_pair,
+                    )
+                    .await,
+                );
+            }
             Err(error) if legacy_named_auth_transaction => {
                 return Err(self.rollback_named_append_transaction(error).await);
             }
             Err(error) => return Err(error),
         };
+
+        if default_auth_transaction {
+            let checkpoint_result = async {
+                let mut state = self.state.lock().await;
+                state.write_staged_auth_checkpoint().await?;
+                state.storage.commit_transaction()?;
+                state.mark_staged_auth_checkpoint_durable();
+                Ok::<(), HypercoreError>(())
+            }
+            .await;
+            if let Err(error) = checkpoint_result {
+                return Err(
+                    self.rollback_default_append_transaction(
+                        error,
+                        core_options.key_pair,
+                    )
+                    .await,
+                );
+            }
+        }
 
         if legacy_named_auth_transaction {
             let persist_result = self
@@ -6419,6 +6457,48 @@ impl SharedCore {
         }
 
         Ok(outcome)
+    }
+
+    async fn rollback_default_append_transaction(
+        &self,
+        error: HypercoreError,
+        key_pair: Option<&PartialKeypair>,
+    ) -> HypercoreError {
+        let (manifest, compat) = {
+            let state = self.state.lock().await;
+            (state.manifest().cloned(), state.compat())
+        };
+        {
+            let mut state = self.state.lock().await;
+            if state.storage.transaction_active()
+                && let Err(rollback) = state.storage.rollback_transaction().await
+            {
+                return HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Default append failed ({error}) and storage rollback failed ({rollback})"
+                    ),
+                };
+            }
+            if let Err(reload) = state.reload_from_storage().await {
+                return HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Default append failed ({error}); storage rolled back but live-state reload failed ({reload})"
+                    ),
+                };
+            }
+            let restage = match manifest {
+                Some(manifest) => state.stage_manifest_volatile(manifest, compat),
+                None => state.stage_append_manifest_for_key_pair_volatile(key_pair),
+            };
+            if let Err(restage) = restage {
+                return HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Default append failed ({error}); rollback succeeded but shared auth restaging failed ({restage})"
+                    ),
+                };
+            }
+        }
+        error
     }
 
     async fn rollback_named_append_transaction(
@@ -8407,6 +8487,97 @@ mod tests {
         assert_eq!(named.length().await.unwrap(), 2);
         assert_eq!(snapshot.length().await.unwrap(), 1);
         assert_eq!(snapshot.padding().await.unwrap(), 1);
+    }
+
+    #[async_std::test]
+    async fn default_manifest_write_is_atomic_with_first_append() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let pair = PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        };
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        let core = SharedCore::from(state);
+        core.set_encryption_key([91u8; 32]).await.unwrap();
+        let mut events = core.subscribe_events();
+
+        // The manifest becomes visible before preappend, but the short
+        // manifestless encrypted buffer makes preappend fail. No auth or tree
+        // mutation may become durable from the failed write batch.
+        assert!(
+            core.append_with_options(
+                b"x",
+                AppendOptions {
+                    key_pair: Some(&pair),
+                    ..AppendOptions::default()
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(events.recv().await, Some(HypercoreEvent::Manifest));
+        let manifest = core.manifest().await.unwrap().expect("staged manifest");
+        assert_eq!(core.length().await.unwrap(), 0);
+
+        // An unrelated header mutation after the failure must not accidentally
+        // publish the failed append's auth record.
+        core.set_user_data("touch", Some(b"root".to_vec()))
+            .await
+            .unwrap();
+        let durable_failed = core
+            .family
+            .root
+            .lock()
+            .await
+            .storage
+            .clone_memory()
+            .await
+            .unwrap();
+        let reopened_failed = HypercoreBuilder::new(durable_failed)
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        assert!(reopened_failed.manifest().is_none());
+        assert_eq!(reopened_failed.length(), 0);
+
+        core.set_encryption(None).unwrap();
+        core.append_with_options(
+            b"ok",
+            AppendOptions {
+                key_pair: Some(&pair),
+                ..AppendOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(core.length().await.unwrap(), 1);
+
+        let durable_success = core
+            .family
+            .root
+            .lock()
+            .await
+            .storage
+            .clone_memory()
+            .await
+            .unwrap();
+        let mut reopened_success = HypercoreBuilder::new(durable_success)
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(reopened_success.manifest(), Some(&manifest));
+        assert_eq!(reopened_success.length(), 1);
+        assert_eq!(
+            reopened_success.get(0).await.unwrap().as_deref(),
+            Some(b"ok".as_slice())
+        );
     }
 
     #[async_std::test]

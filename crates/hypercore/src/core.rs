@@ -3059,6 +3059,19 @@ impl Hypercore {
         self.stage_manifest(manifest, parent.compat)
     }
 
+    /// Restore logical shared authentication without making it serializable.
+    /// Used after rolling back a failed SharedCore append: Hypercore JS keeps
+    /// `Core.header.manifest` live even though the failed write batch did not
+    /// make its auth record durable.
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn stage_manifest_volatile(
+        &mut self,
+        manifest: Manifest,
+        compat: bool,
+    ) -> Result<bool, HypercoreError> {
+        self.stage_manifest_inner(manifest, compat, false)
+    }
+
     /// Persist only the currently staged authentication/header checkpoint.
     ///
     /// This deliberately preserves unrelated pending oplog entries. It is used
@@ -3070,8 +3083,7 @@ impl Hypercore {
         let oplog_checkpoint = self.oplog.clone();
         self.storage.begin_transaction()?;
         let result = async {
-            let infos = self.oplog.checkpoint_header(&self.header)?;
-            self.storage.flush_infos(&infos).await?;
+            self.write_staged_auth_checkpoint().await?;
             self.storage.commit_transaction()?;
             Ok(())
         }
@@ -3090,7 +3102,25 @@ impl Hypercore {
             }
             return Err(error);
         }
+        self.mark_staged_auth_checkpoint_durable();
         Ok(())
+    }
+
+    /// Write the logical shared manifest into the current storage transaction
+    /// without opening or committing that transaction.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn write_staged_auth_checkpoint(&mut self) -> Result<(), HypercoreError> {
+        let mut durable_header = self.header.clone();
+        durable_header.manifest = self.manifest.clone();
+        let infos = self.oplog.checkpoint_header(&durable_header)?;
+        self.storage.flush_infos(&infos).await
+    }
+
+    /// Mark the live serializable header as matching a successfully committed
+    /// staged-auth checkpoint.
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn mark_staged_auth_checkpoint_durable(&mut self) {
+        self.header.manifest = self.manifest.clone();
     }
 
     async fn install_manifest(

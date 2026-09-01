@@ -3537,8 +3537,9 @@ impl SharedCore {
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
     }
 
-    /// Replace or clear this session's value codec. Child sessions inherit the
-    /// current codec unless they provide their own `SessionOptions::value_encoding`.
+    /// Replace or clear this session's value codec. Like pinned Hypercore JS,
+    /// child sessions start with the constructor default unless they explicitly
+    /// provide `SessionOptions::value_encoding`.
     pub fn set_value_encoding(
         &self,
         encoding: Option<Arc<dyn ValueEncoding>>,

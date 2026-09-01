@@ -2788,7 +2788,14 @@ impl SharedCore {
         is_initiator: bool,
         handshake_hash: [u8; 64],
     ) -> Result<(PeerId, WireHandshake), HypercoreError> {
-        self.ensure_open()?;
+        // JS `replicate()` attaches directly to `this.core.replicator` after the
+        // session's original opening promise settles. A closed child can thus
+        // attach transport while another strong session keeps the Core alive.
+        if self.family.closing.load(Ordering::Acquire) {
+            return Err(HypercoreError::SessionClosed {
+                context: "Hypercore session is closed".into(),
+            });
+        }
         let mut root = self.family.root.lock().await;
         let mut replicator = self.family.replicator.lock().await;
         let (id, handshake, sync) = replicator.add_peer(&root, is_initiator, handshake_hash);
@@ -2810,7 +2817,11 @@ impl SharedCore {
         peer: PeerId,
         handshake: &WireHandshake,
     ) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
+        if self.family.closing.load(Ordering::Acquire) {
+            return Err(HypercoreError::SessionClosed {
+                context: "Hypercore session is closed".into(),
+            });
+        }
         let (repair_fork, repair_length) = {
             let state = self.state.lock().await;
             (state.fork(), state.length())
@@ -2859,7 +2870,9 @@ impl SharedCore {
         if self.family.closing.load(Ordering::Acquire) {
             return Ok(Vec::new());
         }
-        self.ensure_open()?;
+        // Transport belongs to the retained Core replicator, not to the
+        // session-local opened bit. This permits a channel attached through a
+        // now-closed child to keep driving the still-live family, as in JS.
         let received_data = match &message {
             WireMessage::Data(data) => Some(data.clone()),
             _ => None,
@@ -8211,6 +8224,47 @@ mod tests {
         let mut late_events = sibling.subscribe_events();
         assert_eq!(late_events.recv().await, Some(HypercoreEvent::Close));
         assert_eq!(late_events.recv().await, None);
+    }
+
+    #[async_std::test]
+    async fn closed_session_can_attach_to_retained_core_replicator_like_javascript() {
+        let core = SharedCore::from(core_with(&[b"root"]).await);
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        child.close().await.unwrap();
+
+        let handshake_hash = [0x63; 64];
+        let (peer, _) = child
+            .add_replication_peer(true, handshake_hash)
+            .await
+            .unwrap();
+        let remote_handshake = {
+            let root = core.family.root.lock().await;
+            let mut remote = Replicator::new();
+            let (_, handshake, _) = remote.add_peer(&root, false, handshake_hash);
+            handshake
+        };
+        child
+            .accept_replication_handshake(peer, &remote_handshake)
+            .await
+            .unwrap();
+        child
+            .replication_message(
+                peer,
+                WireMessage::Range(crate::messages::WireRange {
+                    drop: false,
+                    start: 0,
+                    length: 1,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(core.peers().await.len(), 1);
+
+        core.close().await.unwrap();
+        assert!(matches!(
+            child.add_replication_peer(true, handshake_hash).await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
     }
 
     #[async_std::test]

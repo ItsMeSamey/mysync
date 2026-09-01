@@ -3714,7 +3714,11 @@ impl SharedCore {
         {
             let parent_core = parent.lock().await;
             let mut branch_core = branch.core.lock().await;
-            branch_core.stage_manifest_from_parent(&parent_core)?;
+            if self.kind == SessionKind::Atomic {
+                branch_core.stage_manifest_from_parent(&parent_core)?;
+            } else {
+                branch_core.stage_manifest_from_parent_volatile(&parent_core)?;
+            }
         }
         if branch.native_corestore {
             return Ok(());
@@ -6310,12 +6314,14 @@ impl SharedCore {
                 .stage_append_manifest_for_key_pair_volatile(core_options.key_pair)?
         } else {
             let mut root = self.family.root.lock().await;
-            let learned = if self.kind == SessionKind::Atomic {
-                root.stage_append_manifest_for_key_pair_volatile(core_options.key_pair)?
+            let learned =
+                root.stage_append_manifest_for_key_pair_volatile(core_options.key_pair)?;
+            let mut state = self.state.lock().await;
+            if self.kind == SessionKind::Atomic || (self.kind == SessionKind::Named && learned) {
+                state.stage_manifest_from_parent(&root)?;
             } else {
-                root.stage_append_manifest_for_key_pair(core_options.key_pair)?
-            };
-            self.state.lock().await.stage_manifest_from_parent(&root)?;
+                state.stage_manifest_from_parent_volatile(&root)?;
+            }
             learned
         };
         if learned_manifest {
@@ -6333,18 +6339,13 @@ impl SharedCore {
             self.state.lock().await.storage.begin_transaction()?;
         }
 
-        // A legacy named branch is backed by separate seven-file storage. Keep
-        // its append recoverable until the newly learned shared Core auth has
-        // reached the root storage. Native Corestore named states already write
-        // auth through their shared core pointer, while atoms intentionally defer
-        // durability until atom publication.
-        let legacy_named_auth_transaction = learned_manifest
-            && self.kind == SessionKind::Named
-            && self
-                .branch
-                .as_ref()
-                .is_some_and(|branch| !branch.native_corestore);
-        if legacy_named_auth_transaction {
+        // The named SessionState owns the one `_setManifest(tx, ...)` write that
+        // installed shared auth for this append. Keep its entire append in one
+        // recoverable storage transaction. Native Corestore branches can publish
+        // auth/head/data together; the legacy seven-file emulation additionally
+        // persists the shared root auth before releasing its branch undo log.
+        let named_auth_transaction = learned_manifest && self.kind == SessionKind::Named;
+        if named_auth_transaction {
             self.state.lock().await.storage.begin_transaction()?;
         }
 
@@ -6416,7 +6417,7 @@ impl SharedCore {
                     .await,
                 );
             }
-            Err(error) if legacy_named_auth_transaction => {
+            Err(error) if named_auth_transaction => {
                 return Err(self.rollback_named_append_transaction(error).await);
             }
             Err(error) => return Err(error),
@@ -6442,18 +6443,45 @@ impl SharedCore {
             }
         }
 
-        if legacy_named_auth_transaction {
-            let persist_result = self
-                .family
-                .root
-                .lock()
-                .await
-                .persist_staged_auth_checkpoint()
-                .await;
-            if let Err(error) = persist_result {
+        if named_auth_transaction {
+            let native_corestore = self
+                .branch
+                .as_ref()
+                .is_some_and(|branch| branch.native_corestore);
+
+            // Force one final named-state header checkpoint into the same
+            // transaction as the append. This is what makes Corestore publish
+            // auth/head/data as one database batch instead of leaving the auth
+            // only in the live branch header.
+            if let Err(error) = self.state.lock().await.write_staged_auth_checkpoint().await {
                 return Err(self.rollback_named_append_transaction(error).await);
             }
-            self.state.lock().await.storage.commit_transaction()?;
+
+            if native_corestore {
+                let commit = self.state.lock().await.storage.commit_transaction();
+                if let Err(error) = commit {
+                    return Err(self.rollback_named_append_transaction(error).await);
+                }
+                self.family
+                    .root
+                    .lock()
+                    .await
+                    .mark_staged_auth_checkpoint_durable();
+            } else {
+                let persist_result = self
+                    .family
+                    .root
+                    .lock()
+                    .await
+                    .persist_staged_auth_checkpoint()
+                    .await;
+                if let Err(error) = persist_result {
+                    return Err(self.rollback_named_append_transaction(error).await);
+                }
+                if let Err(error) = self.state.lock().await.storage.commit_transaction() {
+                    return Err(self.rollback_named_append_transaction(error).await);
+                }
+            }
         }
 
         Ok(outcome)
@@ -6524,7 +6552,12 @@ impl SharedCore {
         }
         if !Arc::ptr_eq(&self.state, &self.family.root) {
             let root = self.family.root.lock().await;
-            if let Err(sync) = self.state.lock().await.stage_manifest_from_parent(&root) {
+            if let Err(sync) = self
+                .state
+                .lock()
+                .await
+                .stage_manifest_from_parent_volatile(&root)
+            {
                 return HypercoreError::InvalidOperation {
                     context: format!(
                         "Named append failed ({error}); rollback succeeded but shared auth restaging failed ({sync})"
@@ -8665,10 +8698,72 @@ mod tests {
         );
 
         assert_eq!(events.recv().await, Some(HypercoreEvent::Manifest));
-        assert!(core.family.root.lock().await.manifest().is_some());
+        let manifest = core
+            .family
+            .root
+            .lock()
+            .await
+            .manifest()
+            .cloned()
+            .expect("staged manifest");
         assert!(named.state.lock().await.manifest().is_some());
         assert_eq!(named.length().await.unwrap(), 0);
         assert!(!named.state.lock().await.storage.transaction_active());
+
+        // Neither the shared root nor the detached named storage may turn the
+        // abandoned `_setManifest` write into durable auth later.
+        core.set_user_data("root-touch", Some(b"x".to_vec()))
+            .await
+            .unwrap();
+        named
+            .set_user_data("named-touch", Some(b"y".to_vec()))
+            .await
+            .unwrap();
+        let durable_root = core
+            .family
+            .root
+            .lock()
+            .await
+            .storage
+            .clone_memory()
+            .await
+            .unwrap();
+        let reopened_root = HypercoreBuilder::new(durable_root)
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        assert!(reopened_root.manifest().is_none());
+
+        named.set_encryption(None).unwrap();
+        named
+            .append_with_options(
+                b"retry",
+                AppendOptions {
+                    key_pair: Some(&pair),
+                    ..AppendOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(core.manifest().await.unwrap(), Some(manifest));
+        // `_setManifest` is one-shot: the retry does not manufacture a new auth
+        // write after the first named write batch was abandoned.
+        let durable_retry = core
+            .family
+            .root
+            .lock()
+            .await
+            .storage
+            .clone_memory()
+            .await
+            .unwrap();
+        let reopened_retry = HypercoreBuilder::new(durable_retry)
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        assert!(reopened_retry.manifest().is_none());
     }
 
     #[async_std::test]

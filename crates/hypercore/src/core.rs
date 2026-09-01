@@ -3059,6 +3059,30 @@ impl Hypercore {
         self.stage_manifest(manifest, parent.compat)
     }
 
+    /// Synchronize shared authentication for a detached SessionState without
+    /// making that detached state's private header an independent durability
+    /// source. Named sessions use this when they merely observe auth learned by
+    /// another session; atomic sessions instead retain the original write in
+    /// their atom transaction.
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn stage_manifest_from_parent_volatile(
+        &mut self,
+        parent: &Hypercore,
+    ) -> Result<bool, HypercoreError> {
+        if self.manifest.is_some() {
+            return Ok(false);
+        }
+        let Some(manifest) = parent.manifest.clone() else {
+            return Ok(false);
+        };
+        if self.key != parent.key {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot synchronize a manifest across different Hypercore keys".into(),
+            });
+        }
+        self.stage_manifest_inner(manifest, parent.compat, false)
+    }
+
     /// Restore logical shared authentication without making it serializable.
     /// Used after rolling back a failed SharedCore append: Hypercore JS keeps
     /// `Core.header.manifest` live even though the failed write batch did not

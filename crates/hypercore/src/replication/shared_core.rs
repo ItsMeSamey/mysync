@@ -917,10 +917,17 @@ impl ExtensionHandler {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ExtensionBinding {
+    family: Weak<SessionFamily>,
+    local: Weak<SessionLocal>,
+}
+
 #[derive(Clone)]
 struct SessionExtensionState {
     id: u64,
     on_message: Option<ExtensionHandler>,
+    binding: Arc<StdMutex<ExtensionBinding>>,
 }
 
 impl std::fmt::Debug for SessionExtensionState {
@@ -941,21 +948,24 @@ struct ExtensionRoute {
 /// Session-owned Hypercore extension registration.
 #[derive(Debug, Clone)]
 pub struct Extension {
-    family: Weak<SessionFamily>,
-    local: Weak<SessionLocal>,
+    binding: Arc<StdMutex<ExtensionBinding>>,
     name: String,
     id: u64,
 }
 
 impl Extension {
     fn live(&self) -> Result<(Arc<SessionFamily>, Arc<SessionLocal>), HypercoreError> {
-        let family = self
+        let binding = self
+            .binding
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let family = binding
             .family
             .upgrade()
             .ok_or_else(|| HypercoreError::SessionClosed {
                 context: "Hypercore extension session is closed".into(),
             })?;
-        let local = self
+        let local = binding
             .local
             .upgrade()
             .ok_or_else(|| HypercoreError::SessionClosed {
@@ -1017,7 +1027,11 @@ impl Extension {
     /// Remove this registration. A newer registration with the same name is
     /// left intact.
     pub fn destroy(&self) {
-        let Some(local) = self.local.upgrade() else {
+        let binding = self
+            .binding
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(local) = binding.local.upgrade() else {
             return;
         };
         let removed = {
@@ -1035,7 +1049,7 @@ impl Extension {
             }
         };
         if removed
-            && let Some(family) = self.family.upgrade()
+            && let Some(family) = binding.family.upgrade()
         {
             family.remove_extension_route(&local, &self.name, self.id);
         }
@@ -3134,29 +3148,33 @@ impl SharedCore {
             .local
             .extensions
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let id = if let Some(existing) = extensions.get_mut(&name) {
+        let (id, binding) = if let Some(existing) = extensions.get_mut(&name) {
             existing.on_message = callback;
-            existing.id
+            (existing.id, Arc::clone(&existing.binding))
         } else {
             let id = self
                 .local
                 .next_extension_id
                 .fetch_add(1, Ordering::AcqRel)
                 .max(1);
+            let binding = Arc::new(StdMutex::new(ExtensionBinding {
+                family: Arc::downgrade(&self.family),
+                local: Arc::downgrade(&self.local),
+            }));
             extensions.insert(
                 name.clone(),
                 SessionExtensionState {
                     id,
                     on_message: callback,
+                    binding: Arc::clone(&binding),
                 },
             );
-            id
+            (id, binding)
         };
         drop(extensions);
         self.family.update_extension_route(&self.local, &name, id);
         Ok(Extension {
-            family: Arc::downgrade(&self.family),
-            local: Arc::downgrade(&self.local),
+            binding,
             name,
             id,
         })
@@ -4595,6 +4613,12 @@ impl SharedCore {
             .encode_batch
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let extensions = self
+            .local
+            .extensions
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let next_extension_id = self.local.next_extension_id.load(Ordering::Acquire);
         // `session()` treats `None` hooks as inheritance. transferSession is a
         // mutation of an existing JS object, so use temporary no-op sentinels
         // during destination admission when the source property is explicitly empty.
@@ -4664,6 +4688,28 @@ impl SharedCore {
             .local
             .onwait
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = onwait;
+        moved
+            .local
+            .next_extension_id
+            .store(next_extension_id, Ordering::Release);
+        {
+            let mut destination_extensions = moved
+                .local
+                .extensions
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *destination_extensions = extensions.clone();
+        }
+        for (name, state) in &extensions {
+            *state
+                .binding
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = ExtensionBinding {
+                family: Arc::downgrade(&moved.family),
+                local: Arc::downgrade(&moved.local),
+            };
+            moved
+                .family
+                .update_extension_route(&moved.local, name, state.id);
+        }
         moved.local.exclusive.store(exclusive, Ordering::Release);
         match encryption {
             SessionEncryption::Inherit => moved.inherit_encryption()?,
@@ -10636,6 +10682,40 @@ mod tests {
         assert_eq!(destination_ongc.load(Ordering::Acquire), 0);
         destination.close().await.unwrap();
         assert_eq!(destination_ongc.load(Ordering::Acquire), 1);
+    }
+
+    #[async_std::test]
+    async fn transfer_session_keeps_registered_extension_handles_live() {
+        let source = SharedCore::from(core_with(&[]).await);
+        let extension = source.register_extension("migrated", None).unwrap();
+        let original_id = extension.id;
+        let destination = SharedCore::from(core_with(&[]).await);
+
+        let moved = source.transfer_session(&destination).await.unwrap();
+        let (family, local) = extension.live().unwrap();
+        assert!(Arc::ptr_eq(&family, &moved.family));
+        assert!(Arc::ptr_eq(&local, &moved.local));
+        assert!(
+            moved
+                .local
+                .extensions
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key("migrated")
+        );
+
+        let later = moved.register_extension("later", None).unwrap();
+        assert!(later.id > original_id);
+        extension.destroy();
+        assert!(
+            !moved
+                .local
+                .extensions
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key("migrated")
+        );
+
+        moved.close().await.unwrap();
+        destination.close().await.unwrap();
     }
 
     #[async_std::test]

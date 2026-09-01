@@ -18,6 +18,8 @@ use futures::{
 };
 use futures_timer::Delay;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{
     Arc, Mutex as StdMutex, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -287,6 +289,38 @@ impl SessionHook {
 
     fn call(&self, index: u64) {
         (self.0)(index);
+    }
+}
+
+type PostAppendFuture = Pin<Box<dyn Future<Output = Result<(), HypercoreError>> + Send + 'static>>;
+
+/// Async callback run after append storage/state publication but before the
+/// session's public append event, matching Hypercore JS `append({ postappend })`.
+#[derive(Clone)]
+pub struct PostAppendHook(
+    Arc<dyn Fn(Vec<Vec<u8>>) -> PostAppendFuture + Send + Sync + 'static>,
+);
+
+impl std::fmt::Debug for PostAppendHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostAppendHook").finish_non_exhaustive()
+    }
+}
+
+impl PostAppendHook {
+    /// Wrap an async callback. Values are the exact encoded/encrypted block
+    /// bytes passed to the storage append, copied after publication so callback
+    /// mutation cannot rewrite already committed storage.
+    pub fn new<F, Fut>(callback: F) -> Self
+    where
+        F: Fn(Vec<Vec<u8>>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), HypercoreError>> + Send + 'static,
+    {
+        Self(Arc::new(move |values| Box::pin(callback(values))))
+    }
+
+    async fn call(&self, values: Vec<Vec<u8>>) -> Result<(), HypercoreError> {
+        (self.0)(values).await
     }
 }
 
@@ -6274,13 +6308,34 @@ impl SharedCore {
         batch: B,
         options: AppendOptions<'_>,
     ) -> Result<AppendOutcome, HypercoreError> {
-        Box::pin(self.append_batch_with_options_inner(batch, options)).await
+        Box::pin(self.append_batch_with_options_inner(batch, options, None)).await
+    }
+
+    /// Append one block with Hypercore JS's async `postappend` hook.
+    pub async fn append_with_postappend(
+        &self,
+        data: &[u8],
+        options: AppendOptions<'_>,
+        postappend: PostAppendHook,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        Box::pin(self.append_batch_with_options_inner([data], options, Some(postappend))).await
+    }
+
+    /// Append a batch with Hypercore JS's async `postappend` hook.
+    pub async fn append_batch_with_postappend<A: AsRef<[u8]>, B: AsRef<[A]>>(
+        &self,
+        batch: B,
+        options: AppendOptions<'_>,
+        postappend: PostAppendHook,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        Box::pin(self.append_batch_with_options_inner(batch, options, Some(postappend))).await
     }
 
     async fn append_batch_with_options_inner<A: AsRef<[u8]>, B: AsRef<[A]>>(
         &self,
         batch: B,
         options: AppendOptions<'_>,
+        postappend: Option<PostAppendHook>,
     ) -> Result<AppendOutcome, HypercoreError> {
         self.ensure_open()?;
         if self.readonly {
@@ -6334,7 +6389,8 @@ impl SharedCore {
             .clone();
         let mode = self.encryption_mode();
         let append_start = self.state.lock().await.length();
-        let outcome = if let Some(encoder) = encoder {
+        let capture_postappend = postappend.is_some();
+        let (outcome, postappend_values) = if let Some(encoder) = encoder {
             // Batch encoders own their API input, so this is the one path where
             // an input copy is unavoidable before application encoding.
             let values: Vec<Vec<u8>> = batch
@@ -6349,6 +6405,7 @@ impl SharedCore {
                 mode,
                 append_start,
                 false,
+                capture_postappend,
             )
             .await?
         } else if let Some(encoding) = value_encoding {
@@ -6379,6 +6436,7 @@ impl SharedCore {
                 mode,
                 append_start,
                 false,
+                capture_postappend,
             )
             .await?
         } else {
@@ -6391,6 +6449,7 @@ impl SharedCore {
                 mode,
                 append_start,
                 true,
+                capture_postappend,
             )
             .await?
         };
@@ -6401,6 +6460,9 @@ impl SharedCore {
             }
         }
         if outcome.length > append_start {
+            if let Some(postappend) = postappend {
+                postappend.call(postappend_values.unwrap_or_default()).await?;
+            }
             self.family
                 .broadcast_state(&self.state, HypercoreEvent::Append);
         }
@@ -6417,7 +6479,8 @@ impl SharedCore {
         mode: SessionEncryption,
         append_start: u64,
         apply_session_padding: bool,
-    ) -> Result<AppendOutcome, HypercoreError> {
+        capture_postappend: bool,
+    ) -> Result<(AppendOutcome, Option<Vec<Vec<u8>>>), HypercoreError> {
         let manifest_known = self.family.root.lock().await.manifest().is_some();
         let inherited_encryption = match &mode {
             SessionEncryption::Inherit => self.state.lock().await.encryption_configuration().is_some(),
@@ -6515,10 +6578,13 @@ impl SharedCore {
             }
         })?;
         if core_options.max_length.is_some_and(|max| new_length > max) {
-            return Ok(AppendOutcome {
-                length: append_start,
-                byte_length: self.state.lock().await.encoded_byte_length(),
-            });
+            return Ok((
+                AppendOutcome {
+                    length: append_start,
+                    byte_length: self.state.lock().await.encoded_byte_length(),
+                },
+                None,
+            ));
         }
 
         // JS stages auth on the single shared Core before preappend encryption.
@@ -6702,7 +6768,16 @@ impl SharedCore {
             }
         }
 
-        Ok(outcome)
+        let postappend_values = if capture_postappend {
+            Some(match owned.as_ref() {
+                Some(blocks) => blocks.clone(),
+                None => encoded.iter().map(|block| block.as_ref().to_vec()).collect(),
+            })
+        } else {
+            None
+        };
+
+        Ok((outcome, postappend_values))
     }
 
     async fn rollback_default_append_transaction(
@@ -7676,6 +7751,69 @@ mod tests {
         let outcome = core.append_batch(&empty).await.unwrap();
         assert_eq!(outcome.length, before);
         assert_eq!(padding_calls.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn postappend_runs_after_storage_but_before_append_event_like_javascript() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let events = Arc::new(StdMutex::new(core.subscribe_events()));
+        let seen = Arc::new(StdMutex::new(Vec::<Vec<u8>>::new()));
+        let callback_events = Arc::clone(&events);
+        let callback_seen = Arc::clone(&seen);
+        let hook = PostAppendHook::new(move |values| {
+            assert!(callback_events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv()
+                .now_or_never()
+                .is_none());
+            *callback_seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = values;
+            async { Ok(()) }
+        });
+
+        let outcome = core
+            .append_batch_with_postappend(
+                [b"a".as_slice(), b"bc".as_slice()],
+                AppendOptions::default(),
+                hook,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.length, 2);
+        assert_eq!(
+            *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec![b"a".to_vec(), b"bc".to_vec()]
+        );
+        assert_eq!(
+            events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv()
+                .now_or_never(),
+            Some(Some(HypercoreEvent::Append))
+        );
+    }
+
+    #[async_std::test]
+    async fn postappend_error_rejects_after_commit_without_append_event_like_javascript() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let mut events = core.subscribe_events();
+        let hook = PostAppendHook::new(|_| async {
+            Err(HypercoreError::InvalidOperation {
+                context: "postappend failed".into(),
+            })
+        });
+
+        assert!(matches!(
+            core.append_with_postappend(b"committed", AppendOptions::default(), hook)
+                .await,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+        assert_eq!(core.length().await.unwrap(), 1);
+        assert_eq!(core.get(0).await.unwrap(), Some(b"committed".to_vec()));
+        assert!(events.recv().now_or_never().is_none());
     }
 
     #[async_std::test]

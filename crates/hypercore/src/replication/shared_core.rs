@@ -3999,6 +3999,20 @@ impl SharedCore {
         });
     }
 
+    fn validate_session_entry(&self, options: &SessionOptions) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        let atomic = options.atomic || options.atom.is_some();
+        if options.checkout.is_some() && options.name.is_none() && !atomic {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "Checkouts are only supported on atoms or named sessions ({})",
+                    self.family.discovery_id
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Create a child session.
     pub async fn session(&self, options: SessionOptions) -> Result<Self, HypercoreError> {
         // Native Corestore session creation includes resume/create/atom/snapshot
@@ -4018,7 +4032,10 @@ impl SharedCore {
         &self,
         options: SessionOptions,
     ) -> Result<Self, HypercoreError> {
-        self.ensure_open()?;
+        // `session()` performs its synchronous checkout admission before the child
+        // exists. Preserve that ordering here as well, before either pushOnly or
+        // exclusive-lock side effects.
+        self.validate_session_entry(&options)?;
         // Hypercore JS only enters Core.lockExclusive() when the effective
         // child session is not explicitly read-only. `session()` inherits the
         // parent's readonly capability when `writable` is omitted, so mirror
@@ -4026,6 +4043,12 @@ impl SharedCore {
         let readonly = options.writable.map_or(self.readonly, |writable| !writable);
         if readonly {
             return self.session(options).await;
+        }
+        // In pinned `_openSession()`, pushOnly is core-wide and is set before
+        // `lockExclusive()` is awaited. A blocked exclusive child therefore changes
+        // replication policy immediately rather than only after acquiring the lease.
+        if options.push_only {
+            self.family.replicator.lock().await.set_push_only(true);
         }
         let exclusive_guard = self.family.exclusive_sessions.clone().lock_arc().await;
         let session = self.session(options).await?;
@@ -4039,21 +4062,9 @@ impl SharedCore {
     }
 
     async fn session_inner(&self, options: SessionOptions) -> Result<Self, HypercoreError> {
-        self.ensure_open()?;
+        self.validate_session_entry(&options)?;
         let atom = options.atom.clone();
         let atomic = options.atomic || atom.is_some();
-
-        // Hypercore.session() rejects a checkout without name/atom synchronously,
-        // before constructing the child. `_openSession()` can only apply the
-        // core-wide pushOnly side effect after that admission check has passed.
-        if options.checkout.is_some() && options.name.is_none() && !atomic {
-            return Err(HypercoreError::InvalidOperation {
-                context: format!(
-                    "Checkouts are only supported on atoms or named sessions ({})",
-                    self.family.discovery_id
-                ),
-            });
-        }
         if options.push_only {
             self.family.replicator.lock().await.set_push_only(true);
         }
@@ -7998,6 +8009,41 @@ mod tests {
         assert_eq!(outcome.length, 0);
         assert_eq!(padding_calls.load(Ordering::Acquire), 2);
         assert_eq!(encrypt_calls.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn blocked_exclusive_session_publishes_push_only_before_lock_like_javascript() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let first = core
+            .exclusive_session(SessionOptions::default())
+            .await
+            .unwrap();
+
+        let contender_core = core.clone();
+        let contender = async_std::task::spawn(async move {
+            contender_core
+                .exclusive_session(SessionOptions {
+                    push_only: true,
+                    ..SessionOptions::default()
+                })
+                .await
+        });
+
+        for _ in 0..32 {
+            if core.family.replicator.lock().await.push_only() {
+                break;
+            }
+            async_std::task::yield_now().await;
+        }
+        assert!(
+            core.family.replicator.lock().await.push_only(),
+            "blocked exclusive child must publish pushOnly before acquiring the lease"
+        );
+
+        first.close().await.unwrap();
+        let second = contender.await.unwrap();
+        assert!(second.exclusive());
+        second.close().await.unwrap();
     }
 
     #[async_std::test]

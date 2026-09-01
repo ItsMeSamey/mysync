@@ -79,6 +79,16 @@ pub fn clear_recovery_peers() {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
+/// Compute a session tree hash directly from its current storage view.
+///
+/// This mirrors Hypercore JS `Hypercore.treeHashFromStorage(session, length)`.
+pub async fn tree_hash_from_storage(
+    session: &SharedCore,
+    length: Option<u64>,
+) -> Result<[u8; 32], HypercoreError> {
+    session.tree_hash_from_storage(length).await
+}
+
 fn recovery_peer_public_keys() -> Option<BTreeSet<[u8; 32]>> {
     RECOVERY_PEER_PUBLIC_KEYS
         .lock()
@@ -5607,6 +5617,31 @@ impl SharedCore {
         if length > 0 && !self.has(length - 1).await? {
             let _ = self.get(length - 1).await?;
         }
+        self.tree_hash_from_state(length).await
+    }
+
+    /// Return the authenticated tree hash using only the session's current storage view.
+    ///
+    /// This is Hypercore 11.35.2's static `Hypercore.treeHashFromStorage(session, length)`
+    /// surface. Unlike [`SharedCore::tree_hash`], it does not fetch `length - 1` first and
+    /// therefore never turns a sparse tree-hash query into a replication request.
+    pub async fn tree_hash_from_storage(
+        &self,
+        length: Option<u64>,
+    ) -> Result<[u8; 32], HypercoreError> {
+        let length = match length {
+            Some(length) => length,
+            None => self.length().await?,
+        };
+        if length > crate::encoding::JS_MAX_SAFE_UINT {
+            return Err(HypercoreError::BadArgument {
+                context: format!("Invalid tree length {length}"),
+            });
+        }
+        self.tree_hash_from_state(length).await
+    }
+
+    async fn tree_hash_from_state(&self, length: u64) -> Result<[u8; 32], HypercoreError> {
         if let Some(branch) = self.branch.as_ref()
             && let Some(parent) = branch.dependency_parent.as_ref().and_then(Weak::upgrade)
         {
@@ -8474,6 +8509,21 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(pending.await.unwrap(), expected);
+    }
+
+    #[async_std::test]
+    async fn tree_hash_from_storage_does_not_fetch_sparse_blocks() {
+        let mut source = core_with(&[b"a"]).await;
+        let expected = source.tree_hash(1).await.unwrap();
+        let mut sparse_state = source.branch_copy(None).await.unwrap();
+        sparse_state.clear(0, 1).await.unwrap();
+        let sparse = SharedCore::from(sparse_state);
+
+        assert_eq!(
+            sparse.tree_hash_from_storage(None).await.unwrap(),
+            expected
+        );
+        assert_eq!(sparse.waits(), 0);
     }
 
     #[async_std::test]

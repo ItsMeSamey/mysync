@@ -112,6 +112,15 @@ pub struct SessionOptions {
     /// Optional whole-batch encoder. When present this takes precedence over
     /// `value_encoding` for append batches, matching JS `encodeBatch`.
     pub encode_batch: Option<Arc<dyn BatchEncoding>>,
+    /// Session-constructor custom encryption provider, matching `opts.encryption`.
+    /// Pinned Hypercore gives an already-encrypted parent precedence over this option.
+    pub encryption: Option<Arc<dyn EncryptionProvider>>,
+    /// Legacy session-constructor encryption key, matching `opts.encryptionKey`.
+    /// When both this and `encryption` are supplied, the legacy key wins like JS.
+    pub encryption_key: Option<[u8; 32]>,
+    /// Interpret `encryption_key` as an already-derived block key, matching
+    /// Hypercore's legacy `isBlockKey` option.
+    pub is_block_key: bool,
 }
 
 /// Group of active remote request leases owned by one caller/session operation.
@@ -3937,11 +3946,39 @@ impl SharedCore {
                 .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         });
-        let session_encryption = self
+        let inherited_session_encryption = self
             .local
             .encryption
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let parent_has_encryption = match &inherited_session_encryption {
+            SessionEncryption::Builtin(_) | SessionEncryption::Custom(_) => true,
+            SessionEncryption::Disabled => false,
+            SessionEncryption::Inherit => {
+                self.state.lock().await.encryption_configuration().is_some()
+            }
+        };
+        // `_openSession()` copies an existing parent encryption provider before it
+        // examines the child's encryption options. Only a plain parent can use the
+        // child's legacy `encryptionKey` / `encryption` constructor options.
+        let session_encryption = if parent_has_encryption {
+            inherited_session_encryption
+        } else if let Some(key) = options.encryption_key {
+            let core = self.family.root.lock().await;
+            SessionEncryption::Builtin(Arc::new(StdMutex::new(
+                crate::crypto::DefaultEncryption::new(
+                    key,
+                    core.key(),
+                    options.is_block_key,
+                    core.compat(),
+                    core.compatibility_profile(),
+                ),
+            )))
+        } else if let Some(provider) = options.encryption.clone() {
+            SessionEncryption::Custom(provider)
+        } else {
+            inherited_session_encryption
+        };
 
         // Hypercore JS gives an explicit storage atom precedence over `name` and
         // `snapshot`. Reusing the same atom must share the already atomized state
@@ -7384,6 +7421,73 @@ mod tests {
         ) -> Result<(), HypercoreError> {
             Ok(())
         }
+    }
+
+    #[async_std::test]
+    async fn session_constructor_encryption_options_match_javascript_precedence() {
+        let core = SharedCore::from(core_with(&[b"manifest"]).await);
+
+        let custom_padding_calls = Arc::new(AtomicUsize::new(0));
+        let custom = Arc::new(CountingAppendEncryption {
+            padding_calls: Arc::clone(&custom_padding_calls),
+            encrypt_calls: Arc::new(AtomicUsize::new(0)),
+            padding: 3,
+        });
+        let custom_child = core
+            .session(SessionOptions {
+                encryption: Some(custom),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(custom_child.padding().await.unwrap(), 3);
+        assert_eq!(custom_padding_calls.load(Ordering::Acquire), 1);
+
+        let ignored_custom_calls = Arc::new(AtomicUsize::new(0));
+        let ignored_custom = Arc::new(CountingAppendEncryption {
+            padding_calls: Arc::clone(&ignored_custom_calls),
+            encrypt_calls: Arc::new(AtomicUsize::new(0)),
+            padding: 5,
+        });
+        let keyed_child = core
+            .session(SessionOptions {
+                encryption: Some(ignored_custom),
+                encryption_key: Some([0x33; 32]),
+                is_block_key: true,
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            keyed_child.padding().await.unwrap(),
+            crate::crypto::DefaultEncryption::PADDING as u64
+        );
+        assert_eq!(ignored_custom_calls.load(Ordering::Acquire), 0);
+
+        let parent_padding_calls = Arc::new(AtomicUsize::new(0));
+        core.set_encryption(Some(Arc::new(CountingAppendEncryption {
+            padding_calls: Arc::clone(&parent_padding_calls),
+            encrypt_calls: Arc::new(AtomicUsize::new(0)),
+            padding: 2,
+        })))
+        .unwrap();
+        let child_option_calls = Arc::new(AtomicUsize::new(0));
+        let child = core
+            .session(SessionOptions {
+                encryption: Some(Arc::new(CountingAppendEncryption {
+                    padding_calls: Arc::clone(&child_option_calls),
+                    encrypt_calls: Arc::new(AtomicUsize::new(0)),
+                    padding: 7,
+                })),
+                encryption_key: Some([0x44; 32]),
+                is_block_key: true,
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(child.padding().await.unwrap(), 2);
+        assert_eq!(parent_padding_calls.load(Ordering::Acquire), 1);
+        assert_eq!(child_option_calls.load(Ordering::Acquire), 0);
     }
 
     #[async_std::test]

@@ -2074,6 +2074,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn corestore_physical_read_only_can_coexist_with_writable_root_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let writable = Corestore::open(directory.path()).unwrap();
+
+        let readonly = Corestore::open_with_options(
+            directory.path(),
+            CorestoreOptions {
+                read_only: true,
+                ..CorestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!writable.inner.storage.is_closed());
+        assert!(!readonly.inner.storage.is_closed());
+        assert!(readonly.read_only());
+        assert_ne!(
+            writable.inner.storage.test_allocation_identity(),
+            readonly.inner.storage.test_allocation_identity()
+        );
+        assert_eq!(writable.inner.storage.path(), readonly.inner.storage.path());
+        let secondary_path = readonly
+            .inner
+            .storage
+            .test_secondary_path()
+            .expect("concurrent read-only root should use RocksDB secondary mode");
+        assert!(!secondary_path.starts_with(directory.path()));
+
+        readonly.suspend().await.unwrap();
+        readonly.resume().await.unwrap();
+        assert!(!writable.inner.storage.is_closed());
+
+        readonly.close().await.unwrap();
+        assert!(!secondary_path.exists());
+        assert!(!writable.inner.storage.is_closed());
+        writable.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn corestore_physical_read_only_reopens_existing_storage_without_device_lock() {
         let directory = tempfile::tempdir().unwrap();
         {
@@ -2092,6 +2130,7 @@ mod tests {
         )
         .unwrap();
         assert!(readonly.read_only());
+        assert!(readonly.inner.storage.test_secondary_path().is_none());
         let core = readonly.get_by_name("physical-readonly").await.unwrap();
         assert!(!core.writable());
         assert_eq!(core.get(0).await.unwrap(), Some(b"persisted".to_vec()));

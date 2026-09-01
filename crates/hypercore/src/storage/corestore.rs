@@ -349,16 +349,41 @@ impl CorestoreHandle {
         } else {
             std::fs::create_dir_all(&root)?;
         }
+        let registry_key = CorestoreDbRegistryKey {
+            root: root.clone(),
+            read_only: config.read_only,
+        };
         let registry = DB_REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()));
         let mut registry = lock_unpoison(registry);
         registry.retain(|_, weak| weak.strong_count() != 0);
-        if let Some(existing) = registry.get(&root).and_then(Weak::upgrade) {
+        let concurrent_primary = config.read_only
+            && registry
+                .get(&CorestoreDbRegistryKey {
+                    root: root.clone(),
+                    read_only: false,
+                })
+                .and_then(Weak::upgrade)
+                .is_some_and(|db| !db.is_closed());
+        if !config.read_only
+            && registry
+                .get(&CorestoreDbRegistryKey {
+                    root: root.clone(),
+                    read_only: true,
+                })
+                .and_then(Weak::upgrade)
+                .is_some_and(|db| !db.is_closed() && db.secondary_path.is_none())
+        {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot safely open writable Corestore while a standalone RocksDB read-only allocation is active".into(),
+            });
+        }
+        if let Some(existing) = registry.get(&registry_key).and_then(Weak::upgrade) {
             if existing.is_closed() {
                 // `is_closed` includes the Closing phase. Wait until the old native
-                // DB and DeviceFile are actually released before reopening this path;
-                // otherwise a concurrent reopen could race RocksDB/DeviceFile locks.
+                // DB and DeviceFile are actually released before reopening this exact
+                // physical mode; otherwise a concurrent reopen could race its locks.
                 existing.wait_closed();
-                registry.remove(&root);
+                registry.remove(&registry_key);
             } else {
                 if existing.sync != config.sync
                     || existing.blob_file_size != config.blob_file_size
@@ -376,8 +401,12 @@ impl CorestoreHandle {
                 return Ok(Self { inner: existing });
             }
         }
-        let db = Arc::new(CorestoreDb::open(root.clone(), &config)?);
-        registry.insert(root, Arc::downgrade(&db));
+        // Pinned Corestore 7.12.2 permits a physical read-only root alongside an
+        // already-open writable root for the same directory. Keep those allocations
+        // distinct. Standard RocksDB documents Open + OpenForReadOnly as undefined,
+        // so that concurrent case uses a supported secondary instance instead.
+        let db = Arc::new(CorestoreDb::open(root.clone(), &config, concurrent_primary)?);
+        registry.insert(registry_key, Arc::downgrade(&db));
         Ok(Self { inner: db })
     }
 
@@ -492,6 +521,16 @@ impl CorestoreHandle {
             return Ok(false);
         };
         Ok(!if_migrated || record.version != 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_allocation_identity(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_secondary_path(&self) -> Option<PathBuf> {
+        self.inner.secondary_path.clone()
     }
 
     #[cfg(test)]
@@ -1165,7 +1204,15 @@ fn blake2b_256_keyed(key: &[u8], parts: &[&[u8]]) -> Result<[u8; 32], HypercoreE
     Ok(out)
 }
 
-static DB_REGISTRY: OnceLock<StdMutex<HashMap<PathBuf, Weak<CorestoreDb>>>> = OnceLock::new();
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CorestoreDbRegistryKey {
+    root: PathBuf,
+    read_only: bool,
+}
+
+static DB_REGISTRY: OnceLock<
+    StdMutex<HashMap<CorestoreDbRegistryKey, Weak<CorestoreDb>>>,
+> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CorestoreIoPhase {
@@ -1370,11 +1417,28 @@ struct CorestoreDb {
     id: Option<String>,
     allow_backup: bool,
     read_only: bool,
+    secondary_path: Option<PathBuf>,
     device_file: StdMutex<Option<CorestoreDeviceFile>>,
     tree_cache: Arc<CorestoreTreeCache>,
     snapshots: StdMutex<Vec<Weak<CorestoreSnapshotReader>>>,
     io: CorestoreIoGate,
     write_lock: StdMutex<()>,
+}
+
+impl Drop for CorestoreDb {
+    fn drop(&mut self) {
+        // Explicit root close normally handles this. This fallback also cleans
+        // secondary-instance scratch state when open fails after RocksDB starts
+        // or a low-level owner is dropped without calling close().
+        let slot = self
+            .db
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(slot.take());
+        if let Some(secondary_path) = self.secondary_path.as_ref() {
+            let _ = std::fs::remove_dir_all(secondary_path);
+        }
+    }
 }
 
 struct CorestoreDbAccess<'a> {
@@ -2416,6 +2480,14 @@ fn system_time_millis(time: SystemTime) -> Option<u64> {
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
 }
 
+fn corestore_secondary_path() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "centeral-corestore-secondary-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ))
+}
+
 impl fmt::Debug for CorestoreDb {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CorestoreDb")
@@ -2426,7 +2498,11 @@ impl fmt::Debug for CorestoreDb {
 }
 
 impl CorestoreDb {
-    fn open(root: PathBuf, config: &CorestoreConfig) -> Result<Self, HypercoreError> {
+    fn open(
+        root: PathBuf,
+        config: &CorestoreConfig,
+        concurrent_primary: bool,
+    ) -> Result<Self, HypercoreError> {
         if config.read_only {
             if !root.exists() {
                 return Err(HypercoreError::InvalidOperation {
@@ -2464,14 +2540,35 @@ impl CorestoreDb {
             ColumnFamilyDescriptor::new("default", default_cf_options),
             ColumnFamilyDescriptor::new(COLUMN_FAMILY, cf_options),
         ];
-        let db = match if config.read_only {
-            DB::open_cf_descriptors_read_only(&db_options, &db_path, descriptors, false)
+        // RocksDB explicitly documents simultaneous Open + OpenForReadOnly as
+        // undefined behavior. Corestore 7.12.2, however, permits a physical
+        // read-only root beside an active writable root. Model that safely with
+        // a RocksDB secondary, which is designed for concurrent read-only access
+        // to a primary and never writes into the primary DB directory.
+        let secondary_path = if config.read_only && concurrent_primary {
+            db_options.set_max_open_files(-1);
+            Some(corestore_secondary_path())
         } else {
-            DB::open_cf_descriptors(&db_options, &db_path, descriptors)
-        } {
+            None
+        };
+        let opened = match secondary_path.as_ref() {
+            Some(secondary_path) => DB::open_cf_descriptors_as_secondary(
+                &db_options,
+                &db_path,
+                secondary_path,
+                descriptors,
+            ),
+            None if config.read_only => {
+                DB::open_cf_descriptors_read_only(&db_options, &db_path, descriptors, false)
+            }
+            None => DB::open_cf_descriptors(&db_options, &db_path, descriptors),
+        };
+        let db = match opened {
             Ok(db) => db,
             Err(error) => {
-                if !config.read_only {
+                if let Some(secondary_path) = secondary_path.as_ref() {
+                    let _ = std::fs::remove_dir_all(secondary_path);
+                } else if !config.read_only {
                     maybe_recover_later(&db_path, &error.to_string(), config.always_recover)?;
                 }
                 return Err(rocks_error(error));
@@ -2485,6 +2582,7 @@ impl CorestoreDb {
             id: config.id.clone(),
             allow_backup: config.allow_backup,
             read_only: config.read_only,
+            secondary_path,
             device_file: StdMutex::new(device_file),
             tree_cache: CorestoreTreeCache::new(
                 config.tree_cache_max_size,
@@ -2755,6 +2853,9 @@ impl CorestoreDb {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         drop(db);
+        if let Some(secondary_path) = self.secondary_path.as_ref() {
+            let _ = std::fs::remove_dir_all(secondary_path);
+        }
         // hypercore-storage 3.2.0 destroys the store-wide Xache after closing
         // RocksDB and closes DeviceFile last.
         self.tree_cache.destroy();
@@ -2769,6 +2870,11 @@ impl CorestoreDb {
         }
 
         let result = (|| {
+            if self.read_only {
+                // Read-only and secondary RocksDB instances run no flush/compaction
+                // work that needs pausing. The I/O gate itself still blocks callers.
+                return Ok(());
+            }
             let db = self.access()?;
             db.pause_background_work().map_err(rocks_error)?;
             let device_file = lock_unpoison(&self.device_file);
@@ -2791,6 +2897,12 @@ impl CorestoreDb {
 
         let result = (|| {
             let db = self.access()?;
+            if self.read_only {
+                if self.secondary_path.is_some() {
+                    db.try_catch_up_with_primary().map_err(rocks_error)?;
+                }
+                return Ok(());
+            }
             let device_file = lock_unpoison(&self.device_file);
             if let Some(device_file) = device_file.as_ref() {
                 device_file.resume()?;

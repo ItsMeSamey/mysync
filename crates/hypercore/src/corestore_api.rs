@@ -3,7 +3,7 @@
 use async_lock::Mutex;
 use std::future::Future;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
         Arc, Mutex as StdMutex, Weak,
@@ -124,6 +124,7 @@ struct CorestoreRegistry {
 struct CorestoreSessionRegistry {
     handles: Vec<SharedCore>,
     finding: HashMap<u64, Vec<FindingPeers>>,
+    watch_ids: HashSet<u64>,
 }
 
 #[derive(Debug)]
@@ -131,7 +132,72 @@ struct CorestoreInner {
     storage: CorestoreHandle,
     registry: StdMutex<CorestoreRegistry>,
     opening: Mutex<()>,
+    watchers: StdMutex<HashMap<u64, CorestoreWatchHook>>,
+    next_watcher: AtomicU64,
     closed: AtomicBool,
+}
+
+/// Callback invoked when a new underlying Hypercore enters the shared Corestore tracker.
+#[derive(Clone)]
+pub struct CorestoreWatchHook(Arc<dyn Fn(SharedCore) + Send + Sync + 'static>);
+
+impl std::fmt::Debug for CorestoreWatchHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CorestoreWatchHook").finish_non_exhaustive()
+    }
+}
+
+impl CorestoreWatchHook {
+    /// Create a typed Corestore watch callback.
+    pub fn new(callback: impl Fn(SharedCore) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(callback))
+    }
+
+    fn call(&self, core: SharedCore) {
+        (self.0)(core);
+    }
+}
+
+/// Active registration returned by [`Corestore::watch`].
+///
+/// Dropping the handle is equivalent to Corestore JS `unwatch(fn)` and avoids
+/// depending on dynamic function identity in Rust.
+#[derive(Debug)]
+pub struct CorestoreWatchHandle {
+    inner: Weak<CorestoreInner>,
+    session_registry: Weak<StdMutex<CorestoreSessionRegistry>>,
+    id: u64,
+    active: bool,
+}
+
+impl CorestoreWatchHandle {
+    /// Remove this watcher. Repeated calls are harmless.
+    pub fn unwatch(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(inner) = self.inner.upgrade() {
+            inner
+                .watchers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.id);
+        }
+        if let Some(registry) = self.session_registry.upgrade() {
+            registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .watch_ids
+                .remove(&self.id);
+        }
+    }
+}
+
+impl Drop for CorestoreWatchHandle {
+    fn drop(&mut self) {
+        self.unwatch();
+    }
 }
 
 /// High-level Corestore factory and session.
@@ -160,6 +226,8 @@ impl Corestore {
                 storage,
                 registry: StdMutex::new(CorestoreRegistry::default()),
                 opening: Mutex::new(()),
+                watchers: StdMutex::new(HashMap::new()),
+                next_watcher: AtomicU64::new(1),
                 closed: AtomicBool::new(false),
             }),
             namespace: DEFAULT_NAMESPACE,
@@ -173,6 +241,40 @@ impl Corestore {
     /// Return the current 32-byte namespace.
     pub fn namespace_key(&self) -> [u8; 32] {
         self.namespace
+    }
+
+
+    /// Watch for newly opened underlying cores in this shared Corestore.
+    ///
+    /// Existing tracked cores are not replayed, and opening another session for an
+    /// already-tracked core does not fire the callback, matching Corestore 7.12.2.
+    pub fn watch(
+        &self,
+        callback: CorestoreWatchHook,
+    ) -> Result<CorestoreWatchHandle, HypercoreError> {
+        self.ensure_open()?;
+        let id = self.inner.next_watcher.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, callback);
+        self.session_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .watch_ids
+            .insert(id);
+        Ok(CorestoreWatchHandle {
+            inner: Arc::downgrade(&self.inner),
+            session_registry: Arc::downgrade(&self.session_registry),
+            id,
+            active: true,
+        })
+    }
+
+    /// Explicitly remove a watcher returned by [`Corestore::watch`].
+    pub fn unwatch(&self, handle: &mut CorestoreWatchHandle) {
+        handle.unwatch();
     }
 
     /// Create a new Corestore session in the same namespace.
@@ -421,6 +523,7 @@ impl Corestore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .roots
             .insert(dkey, root.clone());
+        self.notify_watchers(&root);
         let session = if options.exclusive {
             root.exclusive_session(session_options).await?
         } else {
@@ -469,6 +572,14 @@ impl Corestore {
             self.inner.closed.store(true, Ordering::Release);
         }
         let _opening = self.inner.opening.lock().await;
+        self.clear_session_watchers();
+        if self.root_session {
+            self.inner
+                .watchers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
         let handles = {
             let mut registry = self
                 .session_registry
@@ -505,6 +616,41 @@ impl Corestore {
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
+        }
+    }
+
+    fn notify_watchers(&self, core: &SharedCore) {
+        let callbacks = self
+            .inner
+            .watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for callback in callbacks {
+            callback.call(core.clone());
+        }
+    }
+
+    fn clear_session_watchers(&self) {
+        let ids = {
+            let mut registry = self
+                .session_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut registry.watch_ids)
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let mut watchers = self
+            .inner
+            .watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in ids {
+            watchers.remove(&id);
         }
     }
 
@@ -584,6 +730,88 @@ mod tests {
                 }),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn watch_only_observes_new_underlying_cores_and_unwatch_stops_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let seen = Arc::new(StdMutex::new(Vec::<SharedCore>::new()));
+        let seen_for_hook = Arc::clone(&seen);
+        let mut watcher = store
+            .watch(CorestoreWatchHook::new(move |core| {
+                seen_for_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(core);
+            }))
+            .unwrap();
+
+        let first = store.get_by_name("first").await.unwrap();
+        let _same = store.get_by_name("first").await.unwrap();
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1
+        );
+        let watched_first = seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())[0]
+            .clone();
+        assert_eq!(
+            watched_first.discovery_key().await.unwrap(),
+            first.discovery_key().await.unwrap()
+        );
+
+        let _second = store.get_by_name("second").await.unwrap();
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            2
+        );
+
+        store.unwatch(&mut watcher);
+        let _third = store.get_by_name("third").await.unwrap();
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            2
+        );
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_corestore_session_removes_its_watchers() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Corestore::open(directory.path()).unwrap();
+        let child = root.session().unwrap();
+        let seen = Arc::new(StdMutex::new(0usize));
+        let seen_for_hook = Arc::clone(&seen);
+        let _watcher = child
+            .watch(CorestoreWatchHook::new(move |_| {
+                *seen_for_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+            }))
+            .unwrap();
+
+        let _first = root.get_by_name("first").await.unwrap();
+        assert_eq!(
+            *seen.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            1
+        );
+        child.close().await.unwrap();
+        let _second = root.get_by_name("second").await.unwrap();
+        assert_eq!(
+            *seen.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            1
+        );
+        root.close().await.unwrap();
     }
 
     #[tokio::test]

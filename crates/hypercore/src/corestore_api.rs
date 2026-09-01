@@ -43,6 +43,11 @@ pub struct CorestoreOptions {
     pub allow_backup: bool,
     /// Wait for the DeviceFile lock instead of failing fast.
     pub wait: bool,
+    /// Open physical Corestore storage read-only.
+    pub read_only: bool,
+    /// Override the Corestore-level default Hypercore writability. `Some(false)`
+    /// marks the Corestore logically read-only without changing physical storage mode.
+    pub writable: Option<bool>,
     /// Initial Corestore namespace.
     pub namespace: [u8; 32],
     /// Manifest version used for newly created named cores.
@@ -63,6 +68,8 @@ impl Default for CorestoreOptions {
             id: None,
             allow_backup: false,
             wait: false,
+            read_only: false,
+            writable: None,
             namespace: DEFAULT_NAMESPACE,
             manifest_version: 1,
             global_cache: None,
@@ -80,6 +87,10 @@ pub struct CorestoreSessionOptions {
     pub namespace: Option<[u8; 32]>,
     /// Override the inherited manifest version.
     pub manifest_version: Option<u64>,
+    /// Mark this Corestore session logically read-only.
+    pub read_only: bool,
+    /// Override logical Corestore writability. `Some(false)` marks it read-only.
+    pub writable: Option<bool>,
     /// Override Corestore-level aggregate replication activity. Omitted defaults to true.
     pub active: Option<bool>,
     /// Override whether `suspend()` is enabled for this Corestore session.
@@ -596,6 +607,7 @@ pub struct Corestore {
     namespace: [u8; 32],
     manifest_version: AtomicU64,
     global_cache: Option<GlobalCache>,
+    read_only: bool,
     should_suspend: bool,
     active: Arc<AtomicBool>,
     session_registry: Arc<StdMutex<CorestoreSessionRegistry>>,
@@ -625,6 +637,7 @@ impl Corestore {
             CorestoreConfig {
                 id: options.id.clone(),
                 wait: options.wait,
+                read_only: options.read_only,
                 allow_backup: options.allow_backup,
                 ..CorestoreConfig::default()
             },
@@ -662,6 +675,7 @@ impl Corestore {
             namespace: options.namespace,
             manifest_version: AtomicU64::new(options.manifest_version),
             global_cache: options.global_cache,
+            read_only: options.read_only || options.writable == Some(false),
             should_suspend: options.suspend,
             active: Arc::new(AtomicBool::new(options.active)),
             session_registry: Arc::new(StdMutex::new(CorestoreSessionRegistry::default())),
@@ -699,6 +713,11 @@ impl Corestore {
     /// Corestore-level opaque cache inherited by newly opened underlying Hypercores.
     pub fn global_cache(&self) -> Option<GlobalCache> {
         self.global_cache.clone()
+    }
+
+    /// Whether this Corestore session defaults returned Hypercores to read-only.
+    pub fn read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Whether this Corestore session honors `suspend()`.
@@ -820,6 +839,7 @@ impl Corestore {
                 options.manifest_version.unwrap_or_else(|| self.manifest_version()),
             ),
             global_cache: self.global_cache.clone(),
+            read_only: options.read_only || options.writable == Some(false),
             should_suspend: options
                 .suspend
                 .unwrap_or(!cfg!(target_os = "android")),
@@ -980,6 +1000,9 @@ impl Corestore {
                 context: "Corestore get accepts only one of name, key, or discovery key".into(),
             });
         }
+        if options.writable.is_none() && self.read_only {
+            options.writable = Some(false);
+        }
 
         let _opening = self.inner.opening.lock().await;
         self.ensure_open()?;
@@ -1074,15 +1097,6 @@ impl Corestore {
         }
         if let Some(manifest) = options.manifest.or(generated_manifest) {
             builder = builder.manifest(manifest);
-        }
-        if let Some(writable) = options.writable {
-            builder = builder.writable(writable);
-        }
-        if let Some(wait) = options.wait {
-            builder = builder.wait(wait);
-        }
-        if let Some(timeout_ms) = options.timeout_ms {
-            builder = builder.timeout(timeout_ms);
         }
         // Corestore JS tracks an underlying `Core` separately from the Hypercore
         // sessions returned by `get()`. The Core itself does not contribute to
@@ -1591,6 +1605,87 @@ mod tests {
                 }),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn corestore_writable_false_is_session_policy_not_physical_storage_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open_with_options(
+            directory.path(),
+            CorestoreOptions {
+                writable: Some(false),
+                ..CorestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(store.read_only());
+
+        let readonly = store.get_by_name("logical-readonly").await.unwrap();
+        assert!(!readonly.writable());
+        assert!(readonly.append(b"blocked").await.is_err());
+
+        let writable = store
+            .get(CorestoreGetOptions {
+                name: Some("logical-readonly".into()),
+                writable: Some(true),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(writable.writable());
+        writable.append(b"allowed").await.unwrap();
+        assert_eq!(writable.length().await.unwrap(), 1);
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_physical_read_only_reopens_existing_storage_without_device_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        {
+            let store = Corestore::open(directory.path()).unwrap();
+            let core = store.get_by_name("physical-readonly").await.unwrap();
+            core.append(b"persisted").await.unwrap();
+            store.close().await.unwrap();
+        }
+
+        let readonly = Corestore::open_with_options(
+            directory.path(),
+            CorestoreOptions {
+                read_only: true,
+                ..CorestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(readonly.read_only());
+        let core = readonly.get_by_name("physical-readonly").await.unwrap();
+        assert!(!core.writable());
+        assert_eq!(core.get(0).await.unwrap(), Some(b"persisted".to_vec()));
+        assert!(core.append(b"blocked").await.is_err());
+        readonly.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_session_read_only_policy_is_local_and_defaults_independently() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let child = store
+            .session_with_options(CorestoreSessionOptions {
+                read_only: true,
+                ..CorestoreSessionOptions::default()
+            })
+            .unwrap();
+        assert!(!store.read_only());
+        assert!(child.read_only());
+
+        let child_core = child.get_by_name("session-policy").await.unwrap();
+        assert!(!child_core.writable());
+        let root_core = store.get_by_name("session-policy").await.unwrap();
+        assert!(root_core.writable());
+        root_core.append(b"root-write").await.unwrap();
+
+        child.close().await.unwrap();
+        store.close().await.unwrap();
     }
 
     #[tokio::test]

@@ -482,7 +482,8 @@
         "get-preload": "implemented-unverified",
         "getAuth": "implemented-unverified",
         "retained-storage-after-child-close": "implemented-unverified",
-        "constructor-session-options": "implemented-unverified"
+        "constructor-session-options": "implemented-unverified",
+        "readOnly-writable": "implemented-unverified"
       },
       "public_surface_audit": {
         "instance": {
@@ -515,9 +516,9 @@
             "rust": "Corestore::resume"
           },
           "session": {
-            "status": "partial",
+            "status": "implemented-unverified",
             "rust": "Corestore::session / Corestore::session_with_options",
-            "note": "Pinned manifestVersion/namespace/active/suspend session constructor behavior is modeled; readOnly/writable Corestore-session policy remains unimplemented."
+            "note": "Effectful child constructor policy is modeled: manifestVersion inheritance, namespace reset/override, readOnly/writable, active, and suspend."
           },
           "namespace": {
             "status": "implemented-unverified",
@@ -573,7 +574,9 @@
             "rust": "Corestore::manifest_version / set_manifest_version"
           },
           "readOnly": {
-            "status": "gap"
+            "status": "implemented-unverified",
+            "rust": "Corestore::read_only",
+            "note": "Root readOnly opens RocksDB read-only; writable:false is a logical Corestore session policy only, matching pinned constructor separation."
           },
           "globalCache": {
             "status": "implemented-unverified",
@@ -590,7 +593,7 @@
           "primaryKey-unsafe": "implemented-unverified",
           "id": "implemented-unverified",
           "allowBackup": "implemented-unverified",
-          "readOnly-writable": "gap",
+          "readOnly-writable": "implemented-unverified",
           "wait": "implemented-unverified",
           "treeCache": "gap",
           "globalCache": "implemented-unverified",

@@ -101,6 +101,8 @@ pub struct CorestoreConfig {
     pub id: Option<String>,
     /// Wait for the `CORESTORE` DeviceFile lock instead of failing fast.
     pub wait: bool,
+    /// Open the physical RocksDB database read-only.
+    pub read_only: bool,
     /// Skip DeviceFile validation/locking for an explicitly backup-safe open.
     pub allow_backup: bool,
     /// Create a recovery marker for any RocksDB open error, not only backwards
@@ -175,6 +177,7 @@ impl Default for CorestoreConfig {
             blob_file_size: 256 * 1024 * 1024,
             id: None,
             wait: false,
+            read_only: false,
             allow_backup: false,
             always_recover: false,
         }
@@ -310,7 +313,15 @@ impl CorestoreHandle {
         config: CorestoreConfig,
     ) -> Result<Self, HypercoreError> {
         let root = absolute_path(path.as_ref())?;
-        std::fs::create_dir_all(&root)?;
+        if config.read_only {
+            if !root.exists() {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Read-only Corestore storage does not exist".into(),
+                });
+            }
+        } else {
+            std::fs::create_dir_all(&root)?;
+        }
         let registry = DB_REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()));
         let mut registry = lock_unpoison(registry);
         registry.retain(|_, weak| weak.strong_count() != 0);
@@ -318,6 +329,7 @@ impl CorestoreHandle {
             if existing.sync != config.sync
                 || existing.blob_file_size != config.blob_file_size
                 || existing.id != config.id
+                || existing.read_only != config.read_only
                 || existing.allow_backup != config.allow_backup
             {
                 return Err(HypercoreError::InvalidOperation {
@@ -946,6 +958,7 @@ struct CorestoreDb {
     blob_file_size: u64,
     id: Option<String>,
     allow_backup: bool,
+    read_only: bool,
     device_file: Option<CorestoreDeviceFile>,
     io: CorestoreIoGate,
     write_lock: StdMutex<()>,
@@ -1728,7 +1741,7 @@ impl CorestoreDeviceFile {
         // is not explicitly waiting. `wait + allowBackup` still opens/locks the
         // DeviceFile in HypercoreStorage, so preserve that observable blocking
         // behavior here.
-        if config.allow_backup && !config.wait {
+        if (config.allow_backup || config.read_only) && !config.wait {
             return Ok(None);
         }
         let path = root.join("CORESTORE");
@@ -1935,7 +1948,15 @@ impl fmt::Debug for CorestoreDb {
 
 impl CorestoreDb {
     fn open(root: PathBuf, config: &CorestoreConfig) -> Result<Self, HypercoreError> {
-        std::fs::create_dir_all(&root)?;
+        if config.read_only {
+            if !root.exists() {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Read-only Corestore storage does not exist".into(),
+                });
+            }
+        } else {
+            std::fs::create_dir_all(&root)?;
+        }
         let device_file = CorestoreDeviceFile::open(&root, config)?;
         let db_path = root.join("db");
 
@@ -1964,10 +1985,16 @@ impl CorestoreDb {
             ColumnFamilyDescriptor::new("default", default_cf_options),
             ColumnFamilyDescriptor::new(COLUMN_FAMILY, cf_options),
         ];
-        let db = match DB::open_cf_descriptors(&db_options, &db_path, descriptors) {
+        let db = match if config.read_only {
+            DB::open_cf_descriptors_read_only(&db_options, &db_path, descriptors, false)
+        } else {
+            DB::open_cf_descriptors(&db_options, &db_path, descriptors)
+        } {
             Ok(db) => db,
             Err(error) => {
-                maybe_recover_later(&db_path, &error.to_string(), config.always_recover)?;
+                if !config.read_only {
+                    maybe_recover_later(&db_path, &error.to_string(), config.always_recover)?;
+                }
                 return Err(rocks_error(error));
             }
         };
@@ -1978,19 +2005,28 @@ impl CorestoreDb {
             blob_file_size: config.blob_file_size,
             id: config.id.clone(),
             allow_backup: config.allow_backup,
+            read_only: config.read_only,
             device_file,
             io: CorestoreIoGate::new(),
             write_lock: StdMutex::new(()),
         };
-        // Recovery is entered before migration in HypercoreStorage. This
-        // ordering matters for crash recovery markers and old-schema stores.
-        this.maybe_recover()?;
+        if config.read_only {
+            if this.root.join("db").join("RECOVERING").exists() {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Read-only Corestore cannot perform pending recovery".into(),
+                });
+            }
+        } else {
+            // Recovery is entered before migration in HypercoreStorage. This
+            // ordering matters for crash recovery markers and old-schema stores.
+            this.maybe_recover()?;
 
-        // hypercore-storage migration 0 is intentionally split in two. Store
-        // open migrates only the legacy oplog metadata and leaves each core at
-        // record version 0. The potentially large tree/bitfield/data files are
-        // migrated lazily when that core is resumed below.
-        this.migrate_legacy_store_v0()?;
+            // hypercore-storage migration 0 is intentionally split in two. Store
+            // open migrates only the legacy oplog metadata and leaves each core at
+            // record version 0. The potentially large tree/bitfield/data files are
+            // migrated lazily when that core is resumed below.
+            this.migrate_legacy_store_v0()?;
+        }
         if let Some(head) = this.read_store_head()? {
             if head.version != SCHEMA_VERSION {
                 return Err(HypercoreError::InvalidOperation {
@@ -2249,6 +2285,11 @@ impl CorestoreDb {
         &self,
         batches: impl IntoIterator<Item = &'a CorestoreBatch>,
     ) -> Result<(), HypercoreError> {
+        if self.read_only {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Corestore storage is read-only".into(),
+            });
+        }
         let _io = self.enter_io();
         let cf = self.cf()?;
         let mut rocks = RocksWriteBatch::default();
@@ -2271,6 +2312,11 @@ impl CorestoreDb {
     }
 
     fn compact_range(&self, start: &[u8], end: &[u8]) -> Result<(), HypercoreError> {
+        if self.read_only {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Corestore storage is read-only".into(),
+            });
+        }
         let _io = self.enter_io();
         let cf = self.cf()?;
         self.db.compact_range_cf(cf, Some(start), Some(end));
@@ -2283,6 +2329,7 @@ impl CorestoreDb {
             blob_file_size: self.blob_file_size,
             id: self.id.clone(),
             wait: false,
+            read_only: self.read_only,
             allow_backup: self.allow_backup,
             always_recover: false,
         }

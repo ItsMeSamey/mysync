@@ -4040,11 +4040,23 @@ impl SharedCore {
 
     async fn session_inner(&self, options: SessionOptions) -> Result<Self, HypercoreError> {
         self.ensure_open()?;
+        let atom = options.atom.clone();
+        let atomic = options.atomic || atom.is_some();
+
+        // Hypercore.session() rejects a checkout without name/atom synchronously,
+        // before constructing the child. `_openSession()` can only apply the
+        // core-wide pushOnly side effect after that admission check has passed.
+        if options.checkout.is_some() && options.name.is_none() && !atomic {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "Checkouts are only supported on atoms or named sessions ({})",
+                    self.family.discovery_id
+                ),
+            });
+        }
         if options.push_only {
             self.family.replicator.lock().await.set_push_only(true);
         }
-        let atom = options.atom.clone();
-        let atomic = options.atomic || atom.is_some();
         let inherited_atom = self
             .local
             .atom_registry
@@ -4063,15 +4075,6 @@ impl SharedCore {
             .zip(inherited_atom.as_ref())
             .is_some_and(|(atom, existing)| Arc::ptr_eq(&atom.entries, existing));
         let register_snapshot = options.snapshot && self.kind != SessionKind::Snapshot;
-        if options.checkout.is_some() && options.name.is_none() && !atomic {
-            return Err(HypercoreError::InvalidOperation {
-                context: format!(
-                    "Checkouts are only supported on atoms or named sessions ({})",
-                    self.family.discovery_id
-                ),
-            });
-        }
-
         let weak = options.weak.unwrap_or(self.weak);
         let inherited_readonly = if self.kind == SessionKind::Snapshot && !options.snapshot {
             // JS does not inherit the snapshot handle capability through an
@@ -7995,6 +7998,26 @@ mod tests {
         assert_eq!(outcome.length, 0);
         assert_eq!(padding_calls.load(Ordering::Acquire), 2);
         assert_eq!(encrypt_calls.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn invalid_checkout_does_not_enable_push_only_like_javascript() {
+        let core = SharedCore::from(core_with(&[]).await);
+        assert!(!core.family.replicator.lock().await.push_only());
+
+        let error = core
+            .session(SessionOptions {
+                checkout: Some(0),
+                push_only: true,
+                ..SessionOptions::default()
+            })
+            .await
+            .expect_err("checkout without name/atom must fail before child opening");
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
+        assert!(
+            !core.family.replicator.lock().await.push_only(),
+            "rejected session must not leak the child pushOnly side effect"
+        );
     }
 
     #[async_std::test]

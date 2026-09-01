@@ -1227,6 +1227,10 @@ impl Replicator {
         self.options.push_only = push_only;
     }
 
+    pub(crate) fn push_only(&self) -> bool {
+        self.options.push_only
+    }
+
     /// Change the default per-peer inflight range at runtime.
     ///
     /// Hypercore JS deliberately stores the supplied pair verbatim. Existing

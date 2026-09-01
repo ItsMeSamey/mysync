@@ -909,6 +909,10 @@ impl CorestoreHandle {
 
     /// Register a prologue-only static Hypercore that reuses an existing Corestore
     /// core/data pointer pair, matching HypercoreStorage `createCore({ core: ptrs })`.
+    ///
+    /// Pinned hypercore-storage deliberately reuses `ptrs.corePointer` as well as
+    /// `ptrs.dataPointer`, so the new static auth replaces the auth stored at that
+    /// shared core pointer. Do not allocate a fresh core pointer here.
     pub(crate) fn create_static_core(
         &self,
         core_pointer: u64,

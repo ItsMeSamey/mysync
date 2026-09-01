@@ -539,7 +539,7 @@
           "staticify": {
             "status": "implemented-unverified",
             "rust": "Corestore::staticify",
-            "note": "Creates a zero-quorum v1 prologue manifest and registers a second discovery key over the source Corestore core/data pointers without copying blocks, matching pinned Corestore 7.12.2 storage aliasing; executable JS differential validation is pending."
+            "note": "Creates a zero-quorum v1 prologue manifest and registers a second discovery key over the source Corestore core/data pointers without copying blocks. Pinned hypercore-storage reuses both pointers and overwrites the auth record at the shared core pointer with the static auth; Rust now documents and regression-tests that exact low-level aliasing side effect. Executable JS differential validation is still pending."
           },
           "get": {
             "status": "implemented-unverified",

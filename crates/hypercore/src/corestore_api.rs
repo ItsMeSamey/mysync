@@ -2038,6 +2038,13 @@ mod tests {
         source.append(b"one").await.unwrap();
         source.append(b"two").await.unwrap();
         let source_key = source.key().await.unwrap();
+        let source_discovery_key = source.discovery_key().await.unwrap();
+        let source_info = store
+            .inner
+            .storage
+            .get_info(source_discovery_key)
+            .unwrap()
+            .unwrap();
         let expected_hash = source.tree_hash(2).await.unwrap();
 
         let static_core = store
@@ -2045,7 +2052,29 @@ mod tests {
             .await
             .unwrap();
         let static_key = static_core.key().await.unwrap();
+        let static_discovery_key = static_core.discovery_key().await.unwrap();
         assert_ne!(static_key, source_key);
+        let static_info = store
+            .inner
+            .storage
+            .get_info(static_discovery_key)
+            .unwrap()
+            .unwrap();
+        let source_info_after = store
+            .inner
+            .storage
+            .get_info(source_discovery_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(static_info.core_pointer, source_info.core_pointer);
+        assert_eq!(static_info.data_pointer, source_info.data_pointer);
+        assert_eq!(source_info_after.core_pointer, source_info.core_pointer);
+        assert_eq!(source_info_after.data_pointer, source_info.data_pointer);
+        assert_eq!(source_info_after.auth, static_info.auth);
+        assert_eq!(
+            source_info_after.auth.as_ref().unwrap().discovery_key,
+            static_discovery_key
+        );
         let manifest = static_core.manifest().await.unwrap().unwrap();
         assert_eq!(manifest.version, 1);
         assert_eq!(manifest.quorum, 0);
@@ -2059,6 +2088,9 @@ mod tests {
         );
         assert_eq!(static_core.get(0).await.unwrap().as_deref(), Some(&b"one"[..]));
         assert_eq!(static_core.get(1).await.unwrap().as_deref(), Some(&b"two"[..]));
+        // The already-open source family remains usable even though the durable auth slot
+        // at its shared core pointer now contains the static manifest.
+        assert_eq!(source.get(1).await.unwrap().as_deref(), Some(&b"two"[..]));
 
         static_core.close().await.unwrap();
         source.close().await.unwrap();

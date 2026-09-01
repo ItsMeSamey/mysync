@@ -31,7 +31,7 @@ use std::{
         mpsc,
     },
     thread::JoinHandle,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -110,8 +110,11 @@ pub struct CorestoreConfig {
     /// Create a recovery marker for any RocksDB open error, not only backwards
     /// sequence-number errors.
     pub always_recover: bool,
-    /// Store-wide Merkle node cache capacity. Pinned HypercoreStorage defaults to 8192.
+    /// Store-wide Merkle-node Xache generation threshold. Pinned HypercoreStorage defaults to 8192.
     pub tree_cache_max_size: usize,
+    /// Store-wide Merkle-node Xache `maxAge` in milliseconds. Zero disables
+    /// Xache's timed two-generation rotation.
+    pub tree_cache_max_age_ms: u64,
 }
 
 /// Authentication metadata stored by HypercoreStorage for one core.
@@ -207,6 +210,7 @@ impl Default for CorestoreConfig {
             allow_backup: false,
             always_recover: false,
             tree_cache_max_size: DEFAULT_CORESTORE_TREE_CACHE_MAX_SIZE,
+            tree_cache_max_age_ms: 0,
         }
     }
 }
@@ -362,6 +366,7 @@ impl CorestoreHandle {
                     || existing.read_only != config.read_only
                     || existing.allow_backup != config.allow_backup
                     || existing.tree_cache.max_size() != config.tree_cache_max_size
+                    || existing.tree_cache.max_age_ms() != config.tree_cache_max_age_ms
                 {
                     return Err(HypercoreError::InvalidOperation {
                         context: "Corestore path is already open with different RocksDB settings"
@@ -492,6 +497,11 @@ impl CorestoreHandle {
     #[cfg(test)]
     pub(crate) fn test_tree_cache_max_size(&self) -> usize {
         self.inner.tree_cache.max_size()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_tree_cache_max_age_ms(&self) -> u64 {
+        self.inner.tree_cache.max_age_ms()
     }
 
     #[cfg(test)]
@@ -2476,7 +2486,10 @@ impl CorestoreDb {
             allow_backup: config.allow_backup,
             read_only: config.read_only,
             device_file: StdMutex::new(device_file),
-            tree_cache: Arc::new(CorestoreTreeCache::new(config.tree_cache_max_size)),
+            tree_cache: CorestoreTreeCache::new(
+                config.tree_cache_max_size,
+                config.tree_cache_max_age_ms,
+            ),
             snapshots: StdMutex::new(Vec::new()),
             io: CorestoreIoGate::new(),
             write_lock: StdMutex::new(()),
@@ -2744,7 +2757,7 @@ impl CorestoreDb {
         drop(db);
         // hypercore-storage 3.2.0 destroys the store-wide Xache after closing
         // RocksDB and closes DeviceFile last.
-        self.tree_cache.clear();
+        self.tree_cache.destroy();
         drop(lock_unpoison(&self.device_file).take());
         self.io.finish_close();
         Ok(())
@@ -2887,6 +2900,7 @@ impl CorestoreDb {
             allow_backup: self.allow_backup,
             always_recover: false,
             tree_cache_max_size: self.tree_cache.max_size(),
+            tree_cache_max_age_ms: self.tree_cache.max_age_ms(),
         }
     }
 
@@ -4051,24 +4065,21 @@ struct TreeMeta {
     hash: [u8; 32],
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TreeCacheEntry {
-    node: TreeMeta,
-    touched: u64,
-}
-
 #[derive(Debug, Default)]
 struct CorestoreTreeCacheState {
-    tick: u64,
-    entries: HashMap<Vec<u8>, TreeCacheEntry>,
-    order: BTreeMap<u64, Vec<u8>>,
+    latest: HashMap<Vec<u8>, TreeMeta>,
+    oldest: HashMap<Vec<u8>, TreeMeta>,
+    gced: bool,
 }
 
 #[derive(Debug)]
 struct CorestoreTreeCache {
     max_size: usize,
+    max_age_ms: u64,
     generation: AtomicU64,
     state: StdMutex<CorestoreTreeCacheState>,
+    gc_stop: StdMutex<Option<mpsc::Sender<()>>>,
+    gc_worker: StdMutex<Option<JoinHandle<()>>>,
 }
 
 struct CorestoreTreeCacheWriteGuard<'a> {
@@ -4084,16 +4095,55 @@ impl Drop for CorestoreTreeCacheWriteGuard<'_> {
 }
 
 impl CorestoreTreeCache {
-    fn new(max_size: usize) -> Self {
-        Self {
+    fn new(max_size: usize, max_age_ms: u64) -> Arc<Self> {
+        let cache = Arc::new(Self {
             max_size,
+            max_age_ms,
             generation: AtomicU64::new(0),
             state: StdMutex::new(CorestoreTreeCacheState::default()),
+            gc_stop: StdMutex::new(None),
+            gc_worker: StdMutex::new(None),
+        });
+
+        // Xache 1.2.1 rotates two generations every ceil(2/3 * maxAge) ms.
+        // It intentionally does not track exact per-entry deadlines.
+        if max_age_ms > 0 {
+            // ceil(2 * maxAge / 3), written without multiplication overflow.
+            let tick_ms = (max_age_ms / 3) * 2
+                + match max_age_ms % 3 {
+                    0 => 0,
+                    1 => 1,
+                    _ => 2,
+                };
+            let (stop_tx, stop_rx) = mpsc::channel();
+            let weak = Arc::downgrade(&cache);
+            let worker = std::thread::Builder::new()
+                .name("corestore-tree-cache-gc".into())
+                .spawn(move || loop {
+                    match stop_rx.recv_timeout(Duration::from_millis(tick_ms.max(1))) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let Some(cache) = weak.upgrade() else {
+                                break;
+                            };
+                            cache.gc_auto();
+                        }
+                    }
+                })
+                .expect("Corestore tree-cache GC worker should spawn");
+            *lock_unpoison(&cache.gc_stop) = Some(stop_tx);
+            *lock_unpoison(&cache.gc_worker) = Some(worker);
         }
+
+        cache
     }
 
     fn max_size(&self) -> usize {
         self.max_size
+    }
+
+    fn max_age_ms(&self) -> u64 {
+        self.max_age_ms
     }
 
     fn generation(&self) -> u64 {
@@ -4101,6 +4151,11 @@ impl CorestoreTreeCache {
     }
 
     fn begin_write(&self) -> CorestoreTreeCacheWriteGuard<'_> {
+        // Serialize the generation transition with cache lookup/insert critical
+        // sections. Without this lock, a reader could pass its second generation
+        // check and return a stale node just after a writer flipped the generation
+        // odd. Taking the same state lock makes the transition linearizable.
+        let _state = lock_unpoison(&self.state);
         let previous = self.generation.fetch_add(1, Ordering::AcqRel);
         debug_assert_eq!(previous & 1, 0, "Corestore writes must be serialized");
         CorestoreTreeCacheWriteGuard { cache: self }
@@ -4114,70 +4169,81 @@ impl CorestoreTreeCache {
         if self.generation() != generation {
             return None;
         }
-        let previous = state.entries.get(key)?.touched;
-        state.order.remove(&previous);
-        let tick = state.tick.wrapping_add(1);
-        state.tick = tick;
-        let entry = state.entries.get_mut(key)?;
-        entry.touched = tick;
-        let node = entry.node;
-        state.order.insert(tick, key.to_vec());
-        Some(node)
+        if let Some(node) = state.latest.get(key).copied() {
+            return Some(node);
+        }
+        if let Some(node) = state.oldest.remove(key) {
+            state.latest.insert(key.to_vec(), node);
+            return Some(node);
+        }
+        None
     }
 
     fn insert(&self, key: Vec<u8>, node: TreeMeta, generation: u64) {
-        if self.max_size == 0 || generation & 1 != 0 || self.generation() != generation {
+        if generation & 1 != 0 || self.generation() != generation {
             return;
         }
         let mut state = lock_unpoison(&self.state);
         if self.generation() != generation {
             return;
         }
-        let previous = state.entries.get(&key).map(|entry| entry.touched);
-        if let Some(previous) = previous {
-            state.order.remove(&previous);
-        } else if state.entries.len() >= self.max_size
-            && let Some((_, oldest)) = state.order.pop_first()
-        {
-            state.entries.remove(&oldest);
+        state.latest.insert(key.clone(), node);
+        state.oldest.remove(&key);
+        if state.latest.len() >= self.max_size {
+            Self::gc_locked(&mut state);
         }
-        let tick = state.tick.wrapping_add(1);
-        state.tick = tick;
-        state.entries.insert(key.clone(), TreeCacheEntry { node, touched: tick });
-        state.order.insert(tick, key);
+    }
+
+    fn gc_locked(state: &mut CorestoreTreeCacheState) {
+        state.gced = true;
+        state.oldest = std::mem::take(&mut state.latest);
+    }
+
+    fn gc_auto(&self) {
+        let mut state = lock_unpoison(&self.state);
+        if !state.gced {
+            Self::gc_locked(&mut state);
+        }
+        state.gced = false;
     }
 
     fn clear(&self) {
         let mut state = lock_unpoison(&self.state);
-        state.entries.clear();
-        state.order.clear();
+        state.gced = true;
+        state.latest.clear();
+        state.oldest.clear();
+    }
+
+    fn destroy(&self) {
+        self.clear();
+        if let Some(stop) = lock_unpoison(&self.gc_stop).take() {
+            let _ = stop.send(());
+        }
+        if let Some(worker) = lock_unpoison(&self.gc_worker).take() {
+            let _ = worker.join();
+        }
     }
 
     fn invalidate_key(&self, key: &[u8]) {
         let mut state = lock_unpoison(&self.state);
-        if let Some(entry) = state.entries.remove(key) {
-            state.order.remove(&entry.touched);
-        }
+        state.latest.remove(key);
+        state.oldest.remove(key);
     }
 
     fn invalidate_range(&self, start: &[u8], end: &[u8]) {
         let mut state = lock_unpoison(&self.state);
-        let removed = state
-            .entries
-            .keys()
-            .filter(|key| start <= key.as_slice() && key.as_slice() < end)
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in removed {
-            if let Some(entry) = state.entries.remove(&key) {
-                state.order.remove(&entry.touched);
-            }
-        }
+        state
+            .latest
+            .retain(|key, _| !(start <= key.as_slice() && key.as_slice() < end));
+        state
+            .oldest
+            .retain(|key, _| !(start <= key.as_slice() && key.as_slice() < end));
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        lock_unpoison(&self.state).entries.len()
+        let state = lock_unpoison(&self.state);
+        state.latest.len() + state.oldest.len()
     }
 }
 
@@ -8982,6 +9048,115 @@ mod tests {
         assert!(snapshot.get(&key_store_head()).unwrap().is_some());
         handle.close().unwrap();
         assert!(snapshot.get(&key_store_head()).is_err());
+    }
+
+    #[test]
+    fn tree_cache_write_generation_transition_serializes_with_cache_state() {
+        let cache = CorestoreTreeCache::new(8, 0);
+        let state = lock_unpoison(&cache.state);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let worker_cache = Arc::clone(&cache);
+        let worker_barrier = Arc::clone(&barrier);
+        let worker = std::thread::spawn(move || {
+            worker_barrier.wait();
+            let guard = worker_cache.begin_write();
+            entered_tx.send(worker_cache.generation()).unwrap();
+            release_rx.recv().unwrap();
+            drop(guard);
+        });
+
+        barrier.wait();
+        // The writer cannot flip the generation while a lookup/insert owns state.
+        assert_eq!(cache.generation(), 0);
+        assert!(matches!(entered_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(state);
+
+        let odd = entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(odd & 1, 1);
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(cache.generation() & 1, 0);
+        cache.destroy();
+    }
+
+    #[test]
+    fn tree_cache_matches_xache_two_generation_max_size_semantics() {
+        let cache = CorestoreTreeCache::new(2, 0);
+        let a = vec![1];
+        let b = vec![2];
+        let c = vec![3];
+        let node = TreeMeta {
+            size: 1,
+            hash: [7; 32],
+        };
+        let generation = cache.generation();
+
+        cache.insert(a.clone(), node, generation);
+        cache.insert(b.clone(), node, generation);
+        // Hitting maxSize rotates latest -> oldest instead of evicting one LRU entry.
+        assert_eq!(cache.len(), 2);
+
+        // Xache promotes an oldest hit back into latest.
+        assert!(cache.get(&a, generation).is_some());
+        cache.insert(c.clone(), node, generation);
+
+        // The next size rotation discards the untouched old generation (`b`) while
+        // preserving the promoted `a` and newly inserted `c`.
+        assert!(cache.get(&b, generation).is_none());
+        assert!(cache.get(&a, generation).is_some());
+        assert!(cache.get(&c, generation).is_some());
+        cache.destroy();
+    }
+
+    #[test]
+    fn tree_cache_matches_xache_max_age_rotation_state_machine() {
+        let cache = CorestoreTreeCache::new(1, 0);
+        let key = vec![1];
+        let node = TreeMeta {
+            size: 1,
+            hash: [9; 32],
+        };
+        let generation = cache.generation();
+
+        // maxSize=1 immediately performs Xache's explicit _gc(), setting _gced.
+        cache.insert(key.clone(), node, generation);
+        assert!(cache.get(&key, generation).is_some());
+
+        // The first timer tick after an explicit GC only clears _gced.
+        cache.gc_auto();
+        assert!(cache.get(&key, generation).is_some());
+
+        // With no intervening size GC, the next tick rotates again. Promotion above
+        // kept the key in latest, so it survives this rotation as oldest.
+        cache.gc_auto();
+        assert!(cache.get(&key, generation).is_some());
+
+        // One more untouched rotation drops it.
+        cache.gc_auto();
+        cache.gc_auto();
+        assert!(cache.get(&key, generation).is_none());
+        cache.destroy();
+    }
+
+    #[test]
+    fn tree_cache_max_age_worker_expires_unpromoted_entries() {
+        let cache = CorestoreTreeCache::new(64, 9);
+        let key = vec![4];
+        let node = TreeMeta {
+            size: 1,
+            hash: [4; 32],
+        };
+        let generation = cache.generation();
+        cache.insert(key, node, generation);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while cache.len() != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cache.len(), 0);
+        cache.destroy();
     }
 
     #[test]

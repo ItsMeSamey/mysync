@@ -36,13 +36,22 @@ const DEFAULT_NAMESPACE: [u8; 32] = [0; 32];
 /// Store-wide Merkle-node cache options matching Corestore 7.12.2 `treeCache`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CorestoreTreeCacheOptions {
-    /// Maximum number of physical Merkle nodes retained across all cores in this store.
+    /// Xache generation-rotation threshold across all cores in this store.
+    /// The physical cache can transiently retain more than this many entries,
+    /// matching pinned Xache's approximate `maxSize` semantics.
     pub max_size: usize,
+    /// Pinned Xache `maxAge` in milliseconds. Xache rotates two generations
+    /// every `ceil(2 / 3 * maxAge)` milliseconds instead of tracking per-entry TTLs.
+    /// `0` disables timed rotation, matching omitted/zero `maxAge`.
+    pub max_age_ms: u64,
 }
 
 impl Default for CorestoreTreeCacheOptions {
     fn default() -> Self {
-        Self { max_size: 8192 }
+        Self {
+            max_size: 8192,
+            max_age_ms: 0,
+        }
     }
 }
 
@@ -726,6 +735,7 @@ impl Corestore {
                 read_only: options.read_only,
                 allow_backup: options.allow_backup,
                 tree_cache_max_size: options.tree_cache.max_size,
+                tree_cache_max_age_ms: options.tree_cache.max_age_ms,
                 ..CorestoreConfig::default()
             },
         )?;
@@ -2022,18 +2032,23 @@ mod tests {
         let default_directory = tempfile::tempdir().unwrap();
         let default_store = Corestore::open(default_directory.path()).unwrap();
         assert_eq!(default_store.inner.storage.test_tree_cache_max_size(), 8192);
+        assert_eq!(default_store.inner.storage.test_tree_cache_max_age_ms(), 0);
         default_store.close().await.unwrap();
 
         let directory = tempfile::tempdir().unwrap();
         let store = Corestore::open_with_options(
             directory.path(),
             CorestoreOptions {
-                tree_cache: CorestoreTreeCacheOptions { max_size: 1 },
+                tree_cache: CorestoreTreeCacheOptions {
+                    max_size: 1,
+                    max_age_ms: 1337,
+                },
                 ..CorestoreOptions::default()
             },
         )
         .unwrap();
         assert_eq!(store.inner.storage.test_tree_cache_max_size(), 1);
+        assert_eq!(store.inner.storage.test_tree_cache_max_age_ms(), 1337);
 
         let first = store.get_by_name("tree-cache-first").await.unwrap();
         first.append(b"first").await.unwrap();

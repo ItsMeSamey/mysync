@@ -1194,21 +1194,42 @@ impl Hypercore {
         self.storage.audit_corestore_data(options)
     }
 
-    /// Refresh only the persisted Corestore bitfield after an external audit repair.
+    /// Reconcile only live state that a physical Corestore audit can invalidate.
     ///
-    /// Corestore's public audit mutates the same shared Core's bitfield in JavaScript.
-    /// The Rust storage audit writes through the physical Corestore handle, so reload
-    /// the provider-backed bitfield here without rebuilding a deliberately pruned tree.
+    /// In particular, do not reopen/rebuild the Merkle tree: destructive audit repair
+    /// deliberately leaves authenticated roots while pruning corrupt descendants.
     #[cfg(all(
         feature = "shared-core",
         feature = "corestore",
         not(target_arch = "wasm32")
     ))]
-    pub(crate) async fn reload_corestore_bitfield_after_audit(
+    pub(crate) fn reconcile_corestore_audit_tree_ranges(
+        &mut self,
+        ranges: &[(u64, u64)],
+    ) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        self.storage.reconcile_corestore_audit_tree_ranges(ranges)?;
+        self.tree.invalidate_storage_node_cache();
+        Ok(())
+    }
+
+    /// Refresh only the persisted Corestore bitfield after an external audit repair.
+    ///
+    /// The physical audit bypasses the live provider-backed bitfield. Recreate that
+    /// view directly from Corestore, without rematerializing tree metadata or changing
+    /// contiguous-length hints that pinned Hypercore audit itself does not update.
+    #[cfg(all(
+        feature = "shared-core",
+        feature = "corestore",
+        not(target_arch = "wasm32")
+    ))]
+    pub(crate) fn reload_corestore_bitfield_after_audit(
         &mut self,
     ) -> Result<(), HypercoreError> {
         self.ensure_open()?;
-        self.storage.reload_corestore_view().await?;
         let provider = self
             .storage
             .corestore_bitfield_page_provider(false)
@@ -1217,9 +1238,7 @@ impl Hypercore {
             })?;
         let mut bitfield = Bitfield::with_provider(crate::Store::Bitfield, provider);
         bitfield.ensure_length(self.tree.length);
-        repair_contiguous_length(&mut self.header, &bitfield, self.tree.length)?;
         self.bitfield = bitfield;
-        self.block_store = BlockStore::default();
         Ok(())
     }
 

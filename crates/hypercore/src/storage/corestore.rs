@@ -178,7 +178,7 @@ pub(crate) struct CorestoreDataAuditOptions {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CorestoreDataAuditStats {
     pub tree_nodes: u64,
     pub blocks: u64,
@@ -187,6 +187,9 @@ pub(crate) struct CorestoreDataAuditStats {
     pub dropped_blocks: u64,
     pub dropped_bits: u64,
     pub corrupt: bool,
+    /// Half-open flat-tree ranges physically removed by destructive tree repair.
+    /// These are retained only long enough to invalidate live Rust tree caches.
+    pub(crate) dropped_tree_ranges: Vec<(u64, u64)>,
 }
 
 impl Default for CorestoreConfig {
@@ -460,6 +463,46 @@ impl CorestoreHandle {
             return Ok(false);
         };
         Ok(!if_migrated || record.version != 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_delete_block(
+        &self,
+        discovery_key: [u8; 32],
+        index: u64,
+    ) -> Result<(), HypercoreError> {
+        let binding = lookup_core(self.inner.as_ref(), discovery_key)?.ok_or_else(|| {
+            HypercoreError::InvalidOperation {
+                context: format!(
+                    "Corestore has no core for discovery key {}",
+                    hex_key(&discovery_key)
+                ),
+            }
+        })?;
+        let _guard = lock_unpoison(&self.inner.write_lock);
+        let mut batch = CorestoreBatch::default();
+        batch.delete_cf(self.inner.cf()?, key_block(binding.data_pointer, index));
+        self.inner.write(&batch)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_delete_tree_node(
+        &self,
+        discovery_key: [u8; 32],
+        index: u64,
+    ) -> Result<(), HypercoreError> {
+        let binding = lookup_core(self.inner.as_ref(), discovery_key)?.ok_or_else(|| {
+            HypercoreError::InvalidOperation {
+                context: format!(
+                    "Corestore has no core for discovery key {}",
+                    hex_key(&discovery_key)
+                ),
+            }
+        })?;
+        let _guard = lock_unpoison(&self.inner.write_lock);
+        let mut batch = CorestoreBatch::default();
+        batch.delete_cf(self.inner.cf()?, key_tree(binding.data_pointer, index));
+        self.inner.write(&batch)
     }
 
     /// Read a core's authentication record without opening the core.
@@ -762,15 +805,15 @@ impl CorestoreHandle {
                 if audit_bad_tree(parent, left_index, left, right_index, right)? {
                     if !options.dry_run {
                         let left_span = flat_tree::left_span(index);
-                        let right_span = flat_tree::right_span(index);
+                        let right_span = flat_tree::right_span(index)
+                            .checked_add(1)
+                            .ok_or_else(|| overflow("audit tree range"))?;
                         batch.delete_range_cf(
                             self.inner.cf()?,
                             key_tree(data_pointer, left_span),
-                            key_tree(
-                                data_pointer,
-                                right_span.checked_add(1).ok_or_else(|| overflow("audit tree range"))?,
-                            ),
+                            key_tree(data_pointer, right_span),
                         );
+                        stats.dropped_tree_ranges.push((left_span, right_span));
                     }
                     stats.dropped_tree_nodes = stats.dropped_tree_nodes.saturating_add(1);
                     continue;
@@ -3786,6 +3829,22 @@ impl CorestoreRuntime {
             inner: self.db.clone(),
         }
         .audit_core_data(binding.discovery_key, options)
+    }
+
+    /// Forget tree metadata that a destructive physical audit removed.
+    ///
+    /// Audit writes bypass this runtime's lazy metadata cache. Keep the authenticated
+    /// roots/tree shape intact, but ensure subsequent sparse lookups cannot return a
+    /// node that no longer exists in Corestore.
+    pub(crate) fn reconcile_audit_tree_ranges(&self, ranges: &[(u64, u64)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        lock_unpoison(&self.tree).retain(|index, _| {
+            !ranges
+                .iter()
+                .any(|(start, end)| *start <= *index && *index < *end)
+        });
     }
 
     pub(crate) fn has_binding(&self) -> bool {

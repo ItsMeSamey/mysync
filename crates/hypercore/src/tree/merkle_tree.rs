@@ -530,6 +530,18 @@ impl MerkleTree {
         self.unflushed.insert(node.index, node);
     }
 
+    /// Drop cached storage nodes after an out-of-band destructive audit.
+    /// Authenticated roots and pending tree state are intentionally preserved.
+    #[cfg(feature = "cache")]
+    pub(crate) fn invalidate_storage_node_cache(&self) {
+        if let Some(cache) = &self.node_cache {
+            cache.invalidate_all();
+        }
+    }
+
+    #[cfg(not(feature = "cache"))]
+    pub(crate) fn invalidate_storage_node_cache(&self) {}
+
     /// Temporarily overlay authenticated remote roots while validating a repair.
     #[cfg(feature = "replication")]
     pub(crate) fn stage_repair_nodes(&mut self, nodes: &[Node]) {

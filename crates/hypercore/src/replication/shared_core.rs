@@ -7490,8 +7490,13 @@ impl SharedCore {
     ) -> Result<Option<crate::storage::CorestoreDataAuditStats>, HypercoreError> {
         let mut root = self.family.root.lock().await;
         let audit = root.audit_corestore_data(options)?;
-        if !options.dry_run && audit.as_ref().is_some_and(|stats| stats.dropped_bits > 0) {
-            root.reload_corestore_bitfield_after_audit().await?;
+        if !options.dry_run {
+            if let Some(stats) = audit.as_ref() {
+                root.reconcile_corestore_audit_tree_ranges(&stats.dropped_tree_ranges)?;
+                if stats.dropped_bits > 0 {
+                    root.reload_corestore_bitfield_after_audit()?;
+                }
+            }
         }
         Ok(audit)
     }

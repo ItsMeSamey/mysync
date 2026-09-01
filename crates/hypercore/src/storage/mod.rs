@@ -1726,6 +1726,20 @@ impl Storage {
     }
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn reconcile_corestore_audit_tree_ranges(
+        &self,
+        ranges: &[(u64, u64)],
+    ) -> Result<(), HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Corestore audit tree reconciliation requires Corestore storage".into(),
+            })?
+            .reconcile_audit_tree_ranges(ranges);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) fn corestore_bitfield_page_provider(
         &self,
         mark: bool,

@@ -990,7 +990,11 @@ impl Corestore {
                     dry_run: options.dry_run,
                 })
                 .await?;
+            let deleted = !options.dry_run && audit.is_none();
             let _ = core.close().await;
+            if deleted {
+                self.evict_deleted_core(discovery_key);
+            }
             results.push(CorestoreAuditEntry {
                 discovery_key,
                 key,
@@ -1482,6 +1486,23 @@ impl Corestore {
                     .insert(discovery_key, Instant::now());
             }
         })
+    }
+
+    /// Stop future `get()` calls from reusing a live family whose physical core was
+    /// deleted by destructive audit. Existing sessions keep their current family, as
+    /// in pinned Corestore, but the tracker must no longer resurrect the deleted entry.
+    fn evict_deleted_core(&self, discovery_key: [u8; 32]) {
+        self.inner
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .roots
+            .remove(&discovery_key);
+        self.inner
+            .gc_candidates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&discovery_key);
     }
 
     fn collect_expired_roots(&self) -> usize {
@@ -2111,6 +2132,107 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].audit.is_some());
         assert_eq!(store.get_auth(discovery_key).unwrap(), before);
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_audit_refreshes_live_bitfield_after_destructive_repair() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let core = store.get_by_name("audit-live-bitfield").await.unwrap();
+        core.append(b"value").await.unwrap();
+        let discovery_key = core.discovery_key().await.unwrap();
+        assert!(core.has(0).await.unwrap());
+
+        store
+            .inner
+            .storage
+            .test_delete_block(discovery_key, 0)
+            .unwrap();
+        let rows = store
+            .audit(CorestoreAuditOptions {
+                tree: false,
+                blocks: false,
+                bitfield: true,
+                dry_run: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].audit.as_ref().unwrap().dropped_bits, 1);
+        assert!(!core.has(0).await.unwrap());
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_audit_invalidates_live_tree_caches_for_pruned_ranges() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let core = store.get_by_name("audit-live-tree").await.unwrap();
+        core.append(b"left").await.unwrap();
+        core.append(b"right").await.unwrap();
+        let discovery_key = core.discovery_key().await.unwrap();
+
+        // Prime both the Hypercore node cache and Corestore's lazy tree metadata cache.
+        core.tree_hash_from_storage(Some(1)).await.unwrap();
+        store
+            .inner
+            .storage
+            .test_delete_tree_node(discovery_key, 2)
+            .unwrap();
+
+        let rows = store
+            .audit(CorestoreAuditOptions {
+                tree: true,
+                blocks: false,
+                bitfield: false,
+                dry_run: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].audit.as_ref().unwrap().dropped_tree_nodes, 1);
+        assert!(core.tree_hash_from_storage(Some(1)).await.is_err());
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_audit_evicts_deleted_core_from_live_registry() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let core = store.get_by_name("audit-deleted-root").await.unwrap();
+        core.append(b"value").await.unwrap();
+        let discovery_key = core.discovery_key().await.unwrap();
+
+        store
+            .inner
+            .storage
+            .test_delete_tree_node(discovery_key, 0)
+            .unwrap();
+        let rows = store
+            .audit(CorestoreAuditOptions {
+                tree: true,
+                blocks: false,
+                bitfield: false,
+                dry_run: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].audit.is_none());
+        assert!(
+            store
+                .get(CorestoreGetOptions {
+                    discovery_key: Some(discovery_key),
+                    create_if_missing: false,
+                    ..CorestoreGetOptions::default()
+                })
+                .await
+                .is_err()
+        );
 
         store.close().await.unwrap();
     }

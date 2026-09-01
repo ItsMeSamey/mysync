@@ -1039,11 +1039,7 @@ impl Corestore {
                     dry_run: options.dry_run,
                 })
                 .await?;
-            let deleted = !options.dry_run && audit.is_none();
             let _ = core.close().await;
-            if deleted {
-                self.evict_deleted_core(discovery_key);
-            }
             results.push(CorestoreAuditEntry {
                 discovery_key,
                 key,
@@ -1232,7 +1228,18 @@ impl Corestore {
             }
         } else if let Some(key) = options.key {
             let dkey = discovery_key(&key);
-            if self.inner.storage.has_core(dkey, false)? {
+            // Corestore resolves keyed gets through its live CoreTracker before
+            // HypercoreStorage. This matters after destructive audit deletes the
+            // physical core while an already-open family is still tracked: keyed
+            // sessions keep reusing that family until ordinary tracker GC retires it.
+            let tracked = self
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .roots
+                .contains_key(&dkey);
+            if tracked || self.inner.storage.has_core(dkey, false)? {
                 selected = Some(dkey);
             } else if !options.create_if_missing {
                 return Err(HypercoreError::InvalidOperation {
@@ -1569,23 +1576,6 @@ impl Corestore {
                     .insert(discovery_key, Instant::now());
             }
         })
-    }
-
-    /// Stop future `get()` calls from reusing a live family whose physical core was
-    /// deleted by destructive audit. Existing sessions keep their current family, as
-    /// in pinned Corestore, but the tracker must no longer resurrect the deleted entry.
-    fn evict_deleted_core(&self, discovery_key: [u8; 32]) {
-        self.inner
-            .registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .roots
-            .remove(&discovery_key);
-        self.inner
-            .gc_candidates
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&discovery_key);
     }
 
     fn collect_expired_roots(&self) -> usize {
@@ -2363,12 +2353,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn corestore_audit_evicts_deleted_core_from_live_registry() {
+    async fn corestore_audit_keeps_deleted_core_family_tracked_until_normal_gc() {
         let directory = tempfile::tempdir().unwrap();
         let store = Corestore::open(directory.path()).unwrap();
         let core = store.get_by_name("audit-deleted-root").await.unwrap();
         core.append(b"value").await.unwrap();
         let discovery_key = core.discovery_key().await.unwrap();
+        let key = core.key().await.unwrap();
 
         store
             .inner
@@ -2386,6 +2377,23 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].audit.is_none());
+        assert!(!store.inner.storage.has_core(discovery_key, false).unwrap());
+
+        // Pinned Corestore's `_openCore` resumes a keyed live CoreTracker entry
+        // before consulting storage, even after audit physically deleted it.
+        let keyed = store
+            .get(CorestoreGetOptions {
+                key: Some(key),
+                create_if_missing: false,
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(keyed.discovery_key().await.unwrap(), discovery_key);
+
+        // Discovery-key gets are different in Corestore 7.12.2: their preload
+        // path checks HypercoreStorage.hasCore() before `_openCore`, so deletion
+        // remains observable through that selector while the live keyed family exists.
         assert!(
             store
                 .get(CorestoreGetOptions {
@@ -2397,6 +2405,7 @@ mod tests {
                 .is_err()
         );
 
+        keyed.close().await.unwrap();
         store.close().await.unwrap();
     }
 

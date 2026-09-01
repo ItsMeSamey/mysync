@@ -508,7 +508,7 @@
           "audit": {
             "status": "implemented-unverified",
             "rust": "Corestore::audit / CorestoreAuditEntry",
-            "note": "Pinned JS exposes an async iterator over migrated default cores and audits a live shared Core. Rust returns typed Corestore-key-order results, opens/reuses each core inactive, applies the same tree/block/bitfield repair phases and dry-run counters, reconciles destructive repairs without reopening the authenticated tree (pruned tree ranges invalidate live lazy caches and repaired bitfields are rebuilt directly), and evicts physically deleted missing-root cores from the live tracker so future get() calls cannot resurrect them. Executable JS differential validation is still pending."
+            "note": "Pinned JS exposes an async iterator over migrated default cores and audits a live shared Core. Rust returns typed Corestore-key-order results, opens/reuses each core inactive, applies the same tree/block/bitfield repair phases and dry-run counters, and reconciles destructive repairs without reopening the authenticated tree (pruned tree ranges invalidate live lazy caches and repaired bitfields are rebuilt directly). Missing-root deletion now preserves the live tracked family until ordinary Corestore GC, matching CoreTracker lifetime; keyed get() resumes that family before consulting physical storage, while discovery-key get() still performs the pinned hasCore preload check. Executable JS differential validation is still pending."
           },
           "suspend": {
             "status": "implemented-unverified",

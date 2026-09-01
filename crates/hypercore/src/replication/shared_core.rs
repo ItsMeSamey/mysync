@@ -6310,7 +6310,11 @@ impl SharedCore {
                 .stage_append_manifest_for_key_pair(core_options.key_pair)?
         } else {
             let mut root = self.family.root.lock().await;
-            let learned = root.stage_append_manifest_for_key_pair(core_options.key_pair)?;
+            let learned = if self.kind == SessionKind::Atomic {
+                root.stage_append_manifest_for_key_pair_volatile(core_options.key_pair)?
+            } else {
+                root.stage_append_manifest_for_key_pair(core_options.key_pair)?
+            };
             self.state.lock().await.stage_manifest_from_parent(&root)?;
             learned
         };
@@ -10075,6 +10079,91 @@ mod tests {
         assert_eq!(core.length().await.unwrap(), 2);
         assert_eq!(core.get(0).await.unwrap(), Some(b"hello".to_vec()));
         assert_eq!(core.get(1).await.unwrap(), Some(b"edits!".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn atomic_manifest_is_shared_but_not_durable_until_atom_flush() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let pair = PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        };
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        let core = SharedCore::from(state);
+        let atom = SharedAtom::new();
+        let atomic = core
+            .session(SessionOptions {
+                atom: Some(atom.clone()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        atomic
+            .append_with_options(
+                b"atom-auth",
+                AppendOptions {
+                    key_pair: Some(&pair),
+                    ..AppendOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Authentication is Core-wide immediately, even while the atom's
+        // storage write is still private.
+        let manifest = core.manifest().await.unwrap().expect("staged manifest");
+        assert_eq!(atomic.manifest().await.unwrap(), Some(manifest.clone()));
+        assert_eq!(core.length().await.unwrap(), 0);
+        assert_eq!(atomic.length().await.unwrap(), 1);
+
+        // Force an unrelated default-state header write. It must not accidentally
+        // make the atom-owned auth durable.
+        core.set_user_data("touch", Some(b"root".to_vec()))
+            .await
+            .unwrap();
+        let durable_before = core
+            .family
+            .root
+            .lock()
+            .await
+            .storage
+            .clone_memory()
+            .await
+            .unwrap();
+        let reopened_before = HypercoreBuilder::new(durable_before)
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        assert!(reopened_before.manifest().is_none());
+        assert_eq!(reopened_before.length(), 0);
+
+        atom.flush().await.unwrap();
+        assert_eq!(core.length().await.unwrap(), 1);
+        assert_eq!(core.manifest().await.unwrap(), Some(manifest.clone()));
+
+        let durable_after = core
+            .family
+            .root
+            .lock()
+            .await
+            .storage
+            .clone_memory()
+            .await
+            .unwrap();
+        let reopened_after = HypercoreBuilder::new(durable_after)
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(reopened_after.manifest(), Some(&manifest));
+        assert_eq!(reopened_after.length(), 1);
     }
 
     #[async_std::test]

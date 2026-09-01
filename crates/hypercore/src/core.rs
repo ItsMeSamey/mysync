@@ -3136,9 +3136,36 @@ impl Hypercore {
         &mut self,
         effective_key_pair: Option<&PartialKeypair>,
     ) -> Result<bool, HypercoreError> {
+        self.stage_append_manifest_for_key_pair_inner(effective_key_pair, true)
+    }
+
+    /// Stage append authentication only in live Core state.
+    ///
+    /// HypercoreStorage atoms mutate the shared JS `Core.header.manifest`
+    /// immediately, but the corresponding auth write belongs to the atomized
+    /// SessionState transaction and must not become durable through an unrelated
+    /// default-state flush. Rust's `Header` is both live and serializable state, so
+    /// keep the logical manifest/verifier separate until the atom is published.
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn stage_append_manifest_for_key_pair_volatile(
+        &mut self,
+        effective_key_pair: Option<&PartialKeypair>,
+    ) -> Result<bool, HypercoreError> {
+        self.stage_append_manifest_for_key_pair_inner(effective_key_pair, false)
+    }
+
+    fn stage_append_manifest_for_key_pair_inner(
+        &mut self,
+        effective_key_pair: Option<&PartialKeypair>,
+        stage_durable_header: bool,
+    ) -> Result<bool, HypercoreError> {
         let learned = self.verifier.is_none()
             && effective_key_pair.is_some_and(|key_pair| key_pair.public.to_bytes() == self.key)
-            && self.stage_manifest(crate::crypto::default_signer_manifest(self.key), true)?;
+            && self.stage_manifest_inner(
+                crate::crypto::default_signer_manifest(self.key),
+                true,
+                stage_durable_header,
+            )?;
         if learned {
             #[cfg(feature = "replication")]
             {
@@ -3151,6 +3178,15 @@ impl Hypercore {
     }
 
     fn stage_manifest(&mut self, manifest: Manifest, compat: bool) -> Result<bool, HypercoreError> {
+        self.stage_manifest_inner(manifest, compat, true)
+    }
+
+    fn stage_manifest_inner(
+        &mut self,
+        manifest: Manifest,
+        compat: bool,
+        stage_durable_header: bool,
+    ) -> Result<bool, HypercoreError> {
         if self.manifest.is_some() {
             return Ok(false);
         }
@@ -3159,7 +3195,9 @@ impl Hypercore {
         if let Some(encryption) = self.encryption.as_mut() {
             encryption.reload(&self.key, compat);
         }
-        self.header.manifest = Some(manifest.clone());
+        if stage_durable_header {
+            self.header.manifest = Some(manifest.clone());
+        }
         self.manifest = Some(manifest);
         self.verifier = Some(verifier);
 

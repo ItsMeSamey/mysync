@@ -45,6 +45,394 @@
         "closed-session-replication-attach": "implemented-unverified",
         "append-postappend-hook": "implemented-unverified",
         "constructor-preload": "superior-equivalent"
+      },
+      "public_surface_audit": {
+        "static": {
+          "MAX_SUGGESTED_BLOCK_SIZE": {
+            "status": "implemented-unverified",
+            "rust": "MAX_SUGGESTED_BLOCK_SIZE"
+          },
+          "DefaultEncryption": {
+            "status": "implemented-unverified",
+            "rust": "DefaultEncryption"
+          },
+          "SMALL_WANTS": {
+            "status": "implemented-unverified",
+            "rust": "SMALL_WANTS"
+          },
+          "enable": {
+            "status": "implemented-unverified",
+            "rust": "enable"
+          },
+          "setRecoveryPeers": {
+            "status": "implemented-unverified",
+            "rust": "set_recovery_peers / clear_recovery_peers"
+          },
+          "key": {
+            "status": "implemented-unverified",
+            "rust": "hypercore_key_from_encoded_with_options"
+          },
+          "parseManifest": {
+            "status": "implemented-unverified",
+            "rust": "parse_manifest"
+          },
+          "discoveryKey": {
+            "status": "implemented-unverified",
+            "rust": "discovery_key"
+          },
+          "blockEncryptionKey": {
+            "status": "implemented-unverified",
+            "rust": "block_encryption_key"
+          },
+          "getProtocolMuxer": {
+            "status": "superior-equivalent",
+            "rust": "typed ProtocolChannel / caller-owned transport"
+          },
+          "createCore": {
+            "status": "superior-equivalent",
+            "rust": "HypercoreBuilder"
+          },
+          "createProtocolStream": {
+            "status": "superior-equivalent",
+            "rust": "ProtocolChannel plus caller-owned Noise/transport"
+          },
+          "defaultStorage": {
+            "status": "superior-equivalent",
+            "rust": "Storage constructors"
+          },
+          "clearRequests": {
+            "status": "implemented-unverified",
+            "rust": "SharedCore::clear_requests / RequestContext::clear"
+          },
+          "destroyRequests": {
+            "status": "implemented-unverified",
+            "rust": "SharedCore::destroy_requests / RequestContext::destroy"
+          },
+          "treeHashFromStorage": {
+            "status": "implemented-unverified",
+            "rust": "tree_hash_from_storage"
+          }
+        },
+        "instance": {
+          "snapshot": {
+            "status": "implemented-unverified",
+            "rust": "snapshot / snapshot_with_options"
+          },
+          "compact": {
+            "status": "implemented-unverified",
+            "rust": "compact"
+          },
+          "session": {
+            "status": "implemented-unverified",
+            "rust": "session / exclusive_session"
+          },
+          "setEncryptionKey": {
+            "status": "implemented-unverified",
+            "rust": "set_encryption_key / set_block_encryption_key"
+          },
+          "setEncryption": {
+            "status": "implemented-unverified",
+            "rust": "set_encryption"
+          },
+          "setGroup": {
+            "status": "implemented-unverified",
+            "rust": "set_group"
+          },
+          "setKeyPair": {
+            "status": "implemented-unverified",
+            "rust": "set_key_pair"
+          },
+          "setActive": {
+            "status": "implemented-unverified",
+            "rust": "set_active"
+          },
+          "close": {
+            "status": "implemented-unverified",
+            "rust": "close"
+          },
+          "clearRequests": {
+            "status": "implemented-unverified",
+            "rust": "RequestContext plus clear_requests"
+          },
+          "commit": {
+            "status": "implemented-unverified",
+            "rust": "commit / commit_with_options"
+          },
+          "replicate": {
+            "status": "implemented-unverified",
+            "rust": "ProtocolChannel / add_replication_peer"
+          },
+          "getManifest": {
+            "status": "implemented-unverified",
+            "rust": "manifest / manifest_raw"
+          },
+          "ready": {
+            "status": "implemented-unverified",
+            "rust": "ready"
+          },
+          "recover": {
+            "status": "implemented-unverified",
+            "rust": "recover"
+          },
+          "setUserData": {
+            "status": "implemented-unverified",
+            "rust": "set_user_data"
+          },
+          "getUserData": {
+            "status": "implemented-unverified",
+            "rust": "user_data"
+          },
+          "transferSession": {
+            "status": "implemented-unverified",
+            "rust": "transfer_session"
+          },
+          "findingPeers": {
+            "status": "implemented-unverified",
+            "rust": "finding_peers"
+          },
+          "info": {
+            "status": "implemented-unverified",
+            "rust": "info / info_with_storage"
+          },
+          "update": {
+            "status": "implemented-unverified",
+            "rust": "update"
+          },
+          "seek": {
+            "status": "implemented-unverified",
+            "rust": "seek / seek_with_options"
+          },
+          "has": {
+            "status": "implemented-unverified",
+            "rust": "has / has_range"
+          },
+          "get": {
+            "status": "implemented-unverified",
+            "rust": "get / get_with_options"
+          },
+          "clear": {
+            "status": "implemented-unverified",
+            "rust": "clear / clear_with_diff"
+          },
+          "purge": {
+            "status": "implemented-unverified",
+            "rust": "purge"
+          },
+          "markBlock": {
+            "status": "implemented-unverified",
+            "rust": "mark_block"
+          },
+          "clearMarkings": {
+            "status": "implemented-unverified",
+            "rust": "clear_markings"
+          },
+          "startMarking": {
+            "status": "implemented-unverified",
+            "rust": "start_marking"
+          },
+          "sweep": {
+            "status": "implemented-unverified",
+            "rust": "sweep / sweep_with_options"
+          },
+          "createReadStream": {
+            "status": "implemented-unverified",
+            "rust": "create_read_stream"
+          },
+          "createWriteStream": {
+            "status": "implemented-unverified",
+            "rust": "create_write_stream"
+          },
+          "createByteStream": {
+            "status": "implemented-unverified",
+            "rust": "create_byte_stream"
+          },
+          "download": {
+            "status": "implemented-unverified",
+            "rust": "download"
+          },
+          "undownload": {
+            "status": "implemented-unverified",
+            "rust": "undownload"
+          },
+          "cancel": {
+            "status": "gap",
+            "rust": null,
+            "note": "Pinned JS method is deprecated and intentionally a no-op."
+          },
+          "truncate": {
+            "status": "implemented-unverified",
+            "rust": "truncate / truncate_with_options"
+          },
+          "append": {
+            "status": "implemented-unverified",
+            "rust": "append / append_batch / postappend variants"
+          },
+          "signable": {
+            "status": "implemented-unverified",
+            "rust": "signable"
+          },
+          "treeHash": {
+            "status": "implemented-unverified",
+            "rust": "tree_hash"
+          },
+          "missingNodes": {
+            "status": "implemented-unverified",
+            "rust": "missing_nodes"
+          },
+          "proof": {
+            "status": "implemented-unverified",
+            "rust": "create_proof"
+          },
+          "applyProof": {
+            "status": "implemented-unverified",
+            "rust": "verify_and_apply_proof"
+          },
+          "verifyFullyRemote": {
+            "status": "implemented-unverified",
+            "rust": "verify_fully_remote"
+          },
+          "generateRemoteProofForTreeNode": {
+            "status": "implemented-unverified",
+            "rust": "generate_remote_proof_for_tree_node"
+          },
+          "recoverFromRemoteProof": {
+            "status": "implemented-unverified",
+            "rust": "recover_from_remote_proof"
+          },
+          "recoverTreeNodeFromPeers": {
+            "status": "implemented-unverified",
+            "rust": "recover_tree_node_from_peers"
+          },
+          "registerExtension": {
+            "status": "implemented-unverified",
+            "rust": "register_extension"
+          },
+          "globalCache": {
+            "status": "gap",
+            "rust": null,
+            "note": "Pinned JS stores and exposes the opaque Core globalCache object."
+          }
+        },
+        "constructor_options": {
+          "createIfMissing": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::open (inverse policy)"
+          },
+          "overwrite": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::overwrite"
+          },
+          "force": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::force"
+          },
+          "valueEncoding": {
+            "status": "implemented-unverified",
+            "rust": "SharedCore::set_value_encoding / SessionOptions::value_encoding"
+          },
+          "encodeBatch": {
+            "status": "implemented-unverified",
+            "rust": "SessionOptions::encode_batch"
+          },
+          "keyPair": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::key_pair / SessionOptions::key_pair"
+          },
+          "encryption": {
+            "status": "implemented-unverified",
+            "rust": "EncryptionProvider / SessionOptions::encryption"
+          },
+          "encryptionKey": {
+            "status": "implemented-unverified",
+            "rust": "encryption_key / SessionOptions::encryption_key"
+          },
+          "onwait": {
+            "status": "implemented-unverified",
+            "rust": "set_onwait / SessionOptions::onwait"
+          },
+          "onseq": {
+            "status": "implemented-unverified",
+            "rust": "set_onseq / SessionOptions::onseq"
+          },
+          "timeout": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::timeout / SessionOptions::timeout_ms"
+          },
+          "wait": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::wait / SessionOptions::wait"
+          },
+          "writable": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::writable / SessionOptions::writable"
+          },
+          "active": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::active / SessionOptions::active"
+          },
+          "inflightRange": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::inflight_range"
+          },
+          "notDownloadingLinger": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::not_downloading_linger"
+          },
+          "allowFork": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::allow_fork"
+          },
+          "allowPush": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::allow_push"
+          },
+          "pushOnly": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::push_only / SessionOptions::push_only"
+          },
+          "allowLatestBlock": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::always_latest_block"
+          },
+          "userData": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::user_data / SessionOptions::user_data"
+          },
+          "manifest": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::manifest / SessionOptions::manifest"
+          },
+          "preload": {
+            "status": "superior-equivalent",
+            "rust": "HypercoreBuilder::build_with_preload"
+          },
+          "ongc": {
+            "status": "gap",
+            "rust": null,
+            "note": "Pinned JS invokes the inherited callback from _removeSession during explicit session removal."
+          },
+          "group": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::group / set_group"
+          },
+          "compat": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::compat"
+          },
+          "legacy": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::legacy"
+          },
+          "eagerUpgrade": {
+            "status": "implemented-unverified",
+            "rust": "HypercoreBuilder::eager_upgrade"
+          },
+          "preopen": {
+            "status": "gap",
+            "rust": null,
+            "note": "Pinned Core awaits this exclusive-access hook before resume/create storage work."
+          }
+        }
       }
     },
     {

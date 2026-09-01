@@ -20,11 +20,12 @@ use crate::{
     GlobalCache, HypercoreBuilder, HypercoreError, Manifest, PartialKeypair, Storage, discovery_key,
     core::GroupUpdateHook,
     replication::{
-        EncryptionProvider, FindingPeers, SessionGcHook, SessionHook, SessionOptions, SharedCore,
-        ValueEncoding,
+        EncryptionProvider, FindingPeers, PeerEvent, ProtocolChannel, SessionGcHook, SessionHook,
+        SessionOptions, SharedCore, ValueEncoding,
     },
     storage::{CorestoreHandle, derive_corestore_namespace},
 };
+use crate::replication::protomux::Frame;
 
 const DEFAULT_NAMESPACE: [u8; 32] = [0; 32];
 #[cfg(not(test))]
@@ -295,6 +296,232 @@ impl Drop for CorestoreGroupNotifyHandle {
     }
 }
 
+/// One application-visible event produced by an aggregate Corestore replication transport.
+#[derive(Debug)]
+pub struct CorestoreReplicationEvent {
+    /// Discovery key of the Hypercore channel that produced the event.
+    pub discovery_key: [u8; 32],
+    /// Hypercore peer event.
+    pub event: PeerEvent,
+}
+
+/// Aggregate Corestore Protomux state for one caller-owned encrypted duplex transport.
+///
+/// This is the transport-agnostic Rust equivalent of Corestore 7.12.2 `replicate()`.
+/// The caller writes packets returned by [`Self::drain`] to one transport and feeds
+/// complete incoming Protomux packets to [`Self::receive`]. Multiple Hypercores are
+/// multiplexed over that same transport with independent local/remote channel ids.
+#[derive(Debug)]
+pub struct CorestoreProtocolMux {
+    inner: Arc<CorestoreInner>,
+    is_initiator: bool,
+    handshake_hash: [u8; 64],
+    remote_public_key: Option<[u8; 32]>,
+    next_channel_id: u64,
+    channels: HashMap<[u8; 32], ProtocolChannel>,
+    pending: Vec<Vec<u8>>,
+    retired: HashSet<[u8; 32]>,
+    closed: bool,
+}
+
+impl CorestoreProtocolMux {
+    fn ensure_open(&self) -> Result<(), HypercoreError> {
+        if self.closed || self.inner.closed.load(Ordering::Acquire) {
+            return Err(HypercoreError::SessionClosed {
+                context: "Corestore replication transport is closed".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn allocate_channel_id(&mut self) -> Result<u64, HypercoreError> {
+        let id = self.next_channel_id;
+        if id == 0 {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Corestore Protomux channel id space exhausted".into(),
+            });
+        }
+        self.next_channel_id = id.checked_add(1).unwrap_or(0);
+        Ok(id)
+    }
+
+    async fn attach_root(&mut self, root: SharedCore) -> Result<(), HypercoreError> {
+        let discovery_key = root.discovery_key().await?;
+        if self.channels.contains_key(&discovery_key) {
+            return Ok(());
+        }
+        let channel_id = self.allocate_channel_id()?;
+        let (channel, open) = root
+            .create_protocol_channel(channel_id, self.is_initiator, self.handshake_hash)
+            .await?;
+        if let Some(remote_public_key) = self.remote_public_key
+            && let Err(error) = root
+                .set_replication_remote_public_key(channel.peer(), remote_public_key)
+                .await
+        {
+            let _ = channel.close().await;
+            return Err(error);
+        }
+        self.pending.push(open);
+        self.channels.insert(discovery_key, channel);
+        Ok(())
+    }
+
+    async fn attach_downloading_roots(&mut self) -> Result<(), HypercoreError> {
+        let roots = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .roots
+            .iter()
+            .map(|(key, root)| (*key, root.clone()))
+            .collect::<Vec<_>>();
+        for (discovery_key, root) in roots {
+            if self.channels.contains_key(&discovery_key)
+                || self.retired.contains(&discovery_key)
+            {
+                continue;
+            }
+            if root.replication_stats().await.downloading {
+                self.attach_root(root).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Associate the authenticated transport peer identity with every existing and future
+    /// Hypercore channel. This is used by the pinned global recovery-peer selector.
+    pub async fn set_remote_public_key(
+        &mut self,
+        remote_public_key: [u8; 32],
+    ) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        self.remote_public_key = Some(remote_public_key);
+        for channel in self.channels.values() {
+            channel
+                .core()
+                .set_replication_remote_public_key(channel.peer(), remote_public_key)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Feed one complete Protomux packet from the shared transport.
+    ///
+    /// Incoming Hypercore opens for stored discovery keys lazily reopen the hidden Corestore
+    /// root without creating an application Hypercore session. Unknown discovery keys are
+    /// rejected with the remote opener's channel id, matching Protomux pairing semantics.
+    pub async fn receive(
+        &mut self,
+        packet: &[u8],
+    ) -> Result<Vec<CorestoreReplicationEvent>, HypercoreError> {
+        self.ensure_open()?;
+        let frames = Frame::decode(packet)?;
+        for frame in &frames {
+            let Frame::Open {
+                channel_id,
+                protocol,
+                id,
+                ..
+            } = frame
+            else {
+                continue;
+            };
+            if protocol != "hypercore/alpha" {
+                continue;
+            }
+            let Some(id) = id.as_deref() else {
+                self.pending.push(Frame::reject(*channel_id)?);
+                continue;
+            };
+            let Ok(discovery_key) = <[u8; 32]>::try_from(id) else {
+                self.pending.push(Frame::reject(*channel_id)?);
+                continue;
+            };
+            if self.channels.contains_key(&discovery_key) {
+                continue;
+            }
+            self.retired.remove(&discovery_key);
+            match open_replication_root(&self.inner, discovery_key).await? {
+                Some(root) => self.attach_root(root).await?,
+                None => self.pending.push(Frame::reject(*channel_id)?),
+            }
+        }
+
+        let keys = self.channels.keys().copied().collect::<Vec<_>>();
+        let mut events = Vec::new();
+        for discovery_key in keys {
+            let Some(channel) = self.channels.get(&discovery_key) else {
+                continue;
+            };
+            for event in channel.receive(packet).await? {
+                events.push(CorestoreReplicationEvent {
+                    discovery_key,
+                    event,
+                });
+            }
+        }
+        self.retire_closed_channels();
+        Ok(events)
+    }
+
+    /// Drain all currently available outgoing Protomux packets for this transport.
+    ///
+    /// Newly tracked cores are attached when their shared Replicator advertises downloading.
+    /// Already attached channels remain attached while inactive, matching Corestore's
+    /// root-shared StreamTracker behavior.
+    pub async fn drain(&mut self) -> Result<Vec<Vec<u8>>, HypercoreError> {
+        self.ensure_open()?;
+        self.attach_downloading_roots().await?;
+        let mut outgoing = std::mem::take(&mut self.pending);
+        for channel in self.channels.values() {
+            outgoing.extend(channel.drain()?);
+        }
+        self.retire_closed_channels();
+        Ok(outgoing)
+    }
+
+    fn retire_closed_channels(&mut self) {
+        let closed = self
+            .channels
+            .iter()
+            .filter_map(|(key, channel)| channel.closed().then_some(*key))
+            .collect::<Vec<_>>();
+        for key in closed {
+            self.channels.remove(&key);
+            self.retired.insert(key);
+        }
+    }
+
+    /// Number of live Hypercore channels on this transport.
+    pub fn channel_count(&self) -> usize {
+        self.channels.len()
+    }
+
+    /// Close every Hypercore channel and return the corresponding Protomux close frames.
+    pub async fn close(&mut self) -> Result<Vec<Vec<u8>>, HypercoreError> {
+        if self.closed {
+            return Ok(Vec::new());
+        }
+        self.closed = true;
+        let channels = std::mem::take(&mut self.channels);
+        let mut frames = Vec::with_capacity(channels.len());
+        let mut first_error = None;
+        for (_, channel) in channels {
+            match channel.close().await {
+                Ok(frame) => frames.push(frame),
+                Err(error) if first_error.is_none() => first_error = Some(error),
+                Err(_) => {}
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(frames),
+        }
+    }
+}
+
 /// High-level Corestore factory and session.
 ///
 /// The root owns one persistent Corestore database. [`Corestore::session`] and
@@ -415,6 +642,28 @@ impl Corestore {
             live,
             active: true,
         }
+    }
+
+    /// Create aggregate Hypercore Protomux state for one shared encrypted transport.
+    ///
+    /// This is the caller-owned-transport equivalent of Corestore 7.12.2 `replicate()`.
+    pub fn create_protocol_mux(
+        &self,
+        is_initiator: bool,
+        handshake_hash: [u8; 64],
+    ) -> Result<CorestoreProtocolMux, HypercoreError> {
+        self.ensure_open()?;
+        Ok(CorestoreProtocolMux {
+            inner: Arc::clone(&self.inner),
+            is_initiator,
+            handshake_hash,
+            remote_public_key: None,
+            next_channel_id: 1,
+            channels: HashMap::new(),
+            pending: Vec::new(),
+            retired: HashSet::new(),
+            closed: false,
+        })
     }
 
     /// Create a new Corestore session in the same namespace.
@@ -930,17 +1179,7 @@ impl Corestore {
     }
 
     fn notify_watchers(&self, core: &SharedCore) {
-        let callbacks = self
-            .inner
-            .watchers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        for callback in callbacks {
-            callback.call(core.clone());
-        }
+        notify_watchers_inner(&self.inner, core);
     }
 
     fn clear_session_watchers(&self) {
@@ -982,6 +1221,74 @@ impl Corestore {
             });
         }
         Ok(())
+    }
+}
+
+async fn open_replication_root(
+    inner: &Arc<CorestoreInner>,
+    discovery_key: [u8; 32],
+) -> Result<Option<SharedCore>, HypercoreError> {
+    if inner.closed.load(Ordering::Acquire) {
+        return Err(HypercoreError::SessionClosed {
+            context: "Corestore is closed".into(),
+        });
+    }
+    let _opening = inner.opening.lock().await;
+    if inner.closed.load(Ordering::Acquire) {
+        return Err(HypercoreError::SessionClosed {
+            context: "Corestore is closed".into(),
+        });
+    }
+    if let Some(root) = inner
+        .registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .roots
+        .get(&discovery_key)
+        .cloned()
+    {
+        return Ok(Some(root));
+    }
+    if !inner.storage.has_core(discovery_key, false)? {
+        return Ok(None);
+    }
+
+    let storage = Storage::new_corestore(&inner.storage, Some(discovery_key)).await?;
+    let root = SharedCore::from_hypercore(
+        HypercoreBuilder::new(storage)
+            .active(false)
+            .open(true)
+            .build()
+            .await?,
+    );
+    let weak_inner = Arc::downgrade(inner);
+    root.set_group_update_hook(Some(GroupUpdateHook::new(move |event| {
+        let Some(inner) = weak_inner.upgrade() else {
+            return;
+        };
+        publish_group_update(&inner, event);
+    })))
+    .await;
+    inner
+        .registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .roots
+        .insert(discovery_key, root.clone());
+    notify_watchers_inner(inner, &root);
+    Ok(Some(root))
+}
+
+fn notify_watchers_inner(inner: &CorestoreInner, core: &SharedCore) {
+    let callbacks = inner
+        .watchers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    for callback in callbacks {
+        callback.call(core.clone());
     }
 }
 
@@ -1188,6 +1495,135 @@ mod tests {
         assert!(explicit_active.active());
         assert_eq!(explicit_active.active_sessions(), 1);
 
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aggregate_mux_opens_only_downloading_cores() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let active = store.get_by_name("mux-active").await.unwrap();
+        let second_active = store.get_by_name("mux-active-two").await.unwrap();
+        let inactive = store
+            .get(CorestoreGetOptions {
+                name: Some("mux-inactive".into()),
+                active: Some(false),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        let active_discovery = active.discovery_key().await.unwrap();
+        let second_active_discovery = second_active.discovery_key().await.unwrap();
+        let inactive_discovery = inactive.discovery_key().await.unwrap();
+
+        let mut mux = store.create_protocol_mux(true, [0x71; 64]).unwrap();
+        let packets = mux.drain().await.unwrap();
+        let opens = packets
+            .iter()
+            .flat_map(|packet| Frame::decode(packet).unwrap())
+            .filter_map(|frame| match frame {
+                Frame::Open { channel_id, id, .. } => Some((channel_id, id.unwrap())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(opens.len(), 2);
+        let ids = opens.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
+        assert_eq!(ids, HashSet::from([1, 2]));
+        let discoveries = opens
+            .iter()
+            .map(|(_, id)| <[u8; 32]>::try_from(id.as_slice()).unwrap())
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            discoveries,
+            HashSet::from([active_discovery, second_active_discovery])
+        );
+        assert!(!discoveries.contains(&inactive_discovery));
+        assert_eq!(mux.channel_count(), 2);
+
+        mux.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aggregate_mux_rejects_unknown_discovery_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let mut mux = store.create_protocol_mux(true, [0x72; 64]).unwrap();
+        let handshake = crate::messages::WireHandshake {
+            seeks: true,
+            capability: [0; 32],
+        };
+        let remote_open = Frame::open(41, "hypercore/alpha", Some(&[0x99; 32]), &handshake)
+            .unwrap();
+
+        assert!(mux.receive(&remote_open).await.unwrap().is_empty());
+        let packets = mux.drain().await.unwrap();
+        assert!(packets.iter().flat_map(|packet| Frame::decode(packet).unwrap()).any(
+            |frame| matches!(frame, Frame::Reject { channel_id: 41 })
+        ));
+        assert_eq!(mux.channel_count(), 0);
+
+        mux.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aggregate_mux_remote_open_reopens_stored_core_without_session_activity() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let core = store
+            .get(CorestoreGetOptions {
+                name: Some("mux-reopen".into()),
+                active: Some(false),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        let key = core.key().await.unwrap();
+        let discovery = core.discovery_key().await.unwrap();
+        core.close().await.unwrap();
+        futures_timer::Delay::new(Duration::from_millis(35)).await;
+        assert_eq!(store.collect_garbage().await.unwrap(), 1);
+        assert!(
+            !store
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .roots
+                .contains_key(&discovery)
+        );
+
+        let handshake_hash = [0x73; 64];
+        let remote_handshake = crate::messages::WireHandshake {
+            seeks: true,
+            capability: crate::replicate_capability(false, &key, &handshake_hash),
+        };
+        let remote_open = Frame::open(19, "hypercore/alpha", Some(&discovery), &remote_handshake)
+            .unwrap();
+        let mut mux = store.create_protocol_mux(true, handshake_hash).unwrap();
+
+        assert!(mux.receive(&remote_open).await.unwrap().is_empty());
+        assert_eq!(mux.channel_count(), 1);
+        let packets = mux.drain().await.unwrap();
+        assert!(packets.iter().flat_map(|packet| Frame::decode(packet).unwrap()).any(
+            |frame| matches!(
+                frame,
+                Frame::Open { channel_id: 1, id: Some(id), .. } if id.as_slice() == discovery.as_slice()
+            )
+        ));
+        let reopened = store
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .roots
+            .get(&discovery)
+            .cloned()
+            .unwrap();
+        assert_eq!(reopened.active_sessions(), 0);
+
+        mux.close().await.unwrap();
         store.close().await.unwrap();
     }
 

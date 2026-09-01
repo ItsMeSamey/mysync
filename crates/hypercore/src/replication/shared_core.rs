@@ -2125,6 +2125,16 @@ pub struct ProtocolChannel {
 }
 
 impl ProtocolChannel {
+    /// Hypercore family attached to this channel.
+    pub fn core(&self) -> &SharedCore {
+        &self.core
+    }
+
+    /// Whether this channel has been rejected, remotely closed, or locally closed.
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// Scheduler peer id associated with this channel.
     pub const fn peer(&self) -> PeerId {
         self.peer

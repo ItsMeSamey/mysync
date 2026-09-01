@@ -17,17 +17,75 @@ use std::{
 };
 
 use crate::{
-    GlobalCache, HypercoreBuilder, HypercoreError, Manifest, PartialKeypair, Storage, discovery_key,
+    GlobalCache, HypercoreBuilder, HypercoreError, Manifest, PartialKeypair, Storage,
+    default_signer_manifest, discovery_key,
     core::GroupUpdateHook,
     replication::{
         EncryptionProvider, FindingPeers, PeerEvent, ProtocolChannel, SessionGcHook, SessionHook,
         SessionOptions, SharedCore, ValueEncoding,
     },
-    storage::{CorestoreAuth, CorestoreHandle, derive_corestore_namespace},
+    storage::{CorestoreAuth, CorestoreConfig, CorestoreHandle, derive_corestore_namespace},
 };
 use crate::replication::protomux::Frame;
 
 const DEFAULT_NAMESPACE: [u8; 32] = [0; 32];
+
+/// Root Corestore constructor options corresponding to Corestore 7.12.2.
+#[derive(Debug, Clone)]
+pub struct CorestoreOptions {
+    /// Optional persistent primary key. Supplying it requires [`Self::unsafe_primary_key`].
+    pub primary_key: Option<[u8; 32]>,
+    /// Explicit acknowledgement required by pinned Corestore when `primaryKey` is supplied.
+    pub unsafe_primary_key: bool,
+    /// Optional DeviceFile identifier.
+    pub id: Option<String>,
+    /// Skip DeviceFile validation/locking for explicitly backup-safe storage.
+    pub allow_backup: bool,
+    /// Wait for the DeviceFile lock instead of failing fast.
+    pub wait: bool,
+    /// Initial Corestore namespace.
+    pub namespace: [u8; 32],
+    /// Manifest version used for newly created named cores.
+    pub manifest_version: u64,
+    /// Opaque cache inherited by newly opened underlying Hypercores.
+    pub global_cache: Option<GlobalCache>,
+    /// Whether `suspend()` should actually suspend physical storage.
+    pub suspend: bool,
+    /// Whether aggregate replication streams attach downloading cores.
+    pub active: bool,
+}
+
+impl Default for CorestoreOptions {
+    fn default() -> Self {
+        Self {
+            primary_key: None,
+            unsafe_primary_key: false,
+            id: None,
+            allow_backup: false,
+            wait: false,
+            namespace: DEFAULT_NAMESPACE,
+            manifest_version: 1,
+            global_cache: None,
+            suspend: !cfg!(target_os = "android"),
+            active: true,
+        }
+    }
+}
+
+/// Options for a lightweight Corestore session.
+#[derive(Debug, Clone, Default)]
+pub struct CorestoreSessionOptions {
+    /// Explicit namespace. Omitted sessions reset to Corestore's default zero namespace,
+    /// matching pinned `session(opts)` constructor behavior.
+    pub namespace: Option<[u8; 32]>,
+    /// Override the inherited manifest version.
+    pub manifest_version: Option<u64>,
+    /// Override Corestore-level aggregate replication activity. Omitted defaults to true.
+    pub active: Option<bool>,
+    /// Override whether `suspend()` is enabled for this Corestore session.
+    pub suspend: Option<bool>,
+}
+
 #[cfg(not(test))]
 const CORE_GC_GRACE: Duration = Duration::from_secs(6);
 #[cfg(test)]
@@ -317,6 +375,7 @@ pub struct CorestoreProtocolMux {
     is_initiator: bool,
     handshake_hash: [u8; 64],
     remote_public_key: Option<[u8; 32]>,
+    active: Arc<AtomicBool>,
     next_channel_id: u64,
     channels: HashMap<[u8; 32], ProtocolChannel>,
     pending: Vec<Vec<u8>>,
@@ -368,6 +427,9 @@ impl CorestoreProtocolMux {
     }
 
     async fn attach_downloading_roots(&mut self) -> Result<(), HypercoreError> {
+        if !self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let roots = self
             .inner
             .registry
@@ -532,6 +594,10 @@ impl CorestoreProtocolMux {
 pub struct Corestore {
     inner: Arc<CorestoreInner>,
     namespace: [u8; 32],
+    manifest_version: AtomicU64,
+    global_cache: Option<GlobalCache>,
+    should_suspend: bool,
+    active: Arc<AtomicBool>,
     session_registry: Arc<StdMutex<CorestoreSessionRegistry>>,
     next_finding: AtomicU64,
     closed: Arc<AtomicBool>,
@@ -539,10 +605,46 @@ pub struct Corestore {
 }
 
 impl Corestore {
-    /// Open a Corestore database and ensure its persistent primary key exists.
+    /// Open a Corestore database with pinned 7.12.2 defaults.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HypercoreError> {
-        let storage = CorestoreHandle::open(path)?;
-        storage.primary_key()?;
+        Self::open_with_options(path, CorestoreOptions::default())
+    }
+
+    /// Open a Corestore database with explicit root constructor options.
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        options: CorestoreOptions,
+    ) -> Result<Self, HypercoreError> {
+        if options.primary_key.is_some() && !options.unsafe_primary_key {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Passing the Corestore primary key requires unsafe_primary_key=true".into(),
+            });
+        }
+        let storage = CorestoreHandle::open_with_config(
+            path,
+            CorestoreConfig {
+                id: options.id.clone(),
+                wait: options.wait,
+                allow_backup: options.allow_backup,
+                ..CorestoreConfig::default()
+            },
+        )?;
+        match options.primary_key {
+            Some(primary_key) => match storage.seed()? {
+                Some(stored) if stored != primary_key => {
+                    return Err(HypercoreError::InvalidOperation {
+                        context: "Another Corestore primary key is stored here".into(),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    storage.set_seed(primary_key, false)?;
+                }
+            },
+            None => {
+                storage.primary_key()?;
+            }
+        }
         Ok(Self {
             inner: Arc::new(CorestoreInner {
                 storage,
@@ -557,7 +659,11 @@ impl Corestore {
                 gc_candidates: StdMutex::new(HashMap::new()),
                 closed: AtomicBool::new(false),
             }),
-            namespace: DEFAULT_NAMESPACE,
+            namespace: options.namespace,
+            manifest_version: AtomicU64::new(options.manifest_version),
+            global_cache: options.global_cache,
+            should_suspend: options.suspend,
+            active: Arc::new(AtomicBool::new(options.active)),
             session_registry: Arc::new(StdMutex::new(CorestoreSessionRegistry::default())),
             next_finding: AtomicU64::new(1),
             closed: Arc::new(AtomicBool::new(false)),
@@ -570,6 +676,35 @@ impl Corestore {
         self.namespace
     }
 
+    /// Manifest version used for newly created named cores.
+    pub fn manifest_version(&self) -> u64 {
+        self.manifest_version.load(Ordering::Acquire)
+    }
+
+    /// Update the manifest version used by subsequent named-core creation.
+    pub fn set_manifest_version(&self, version: u64) {
+        self.manifest_version.store(version, Ordering::Release);
+    }
+
+    /// Whether aggregate replication created by this Corestore session is active.
+    pub fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Enable or disable aggregate replication attachment for this Corestore session.
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Release);
+    }
+
+    /// Corestore-level opaque cache inherited by newly opened underlying Hypercores.
+    pub fn global_cache(&self) -> Option<GlobalCache> {
+        self.global_cache.clone()
+    }
+
+    /// Whether this Corestore session honors `suspend()`.
+    pub fn should_suspend(&self) -> bool {
+        self.should_suspend
+    }
 
     /// Watch for newly opened underlying cores in this shared Corestore.
     ///
@@ -658,6 +793,7 @@ impl Corestore {
             is_initiator,
             handshake_hash,
             remote_public_key: None,
+            active: Arc::clone(&self.active),
             next_channel_id: 1,
             channels: HashMap::new(),
             pending: Vec::new(),
@@ -666,12 +802,28 @@ impl Corestore {
         })
     }
 
-    /// Create a new Corestore session in the same namespace.
+    /// Create a new Corestore session using pinned `session()` defaults.
     pub fn session(&self) -> Result<Self, HypercoreError> {
+        self.session_with_options(CorestoreSessionOptions::default())
+    }
+
+    /// Create a new Corestore session with explicit session constructor options.
+    pub fn session_with_options(
+        &self,
+        options: CorestoreSessionOptions,
+    ) -> Result<Self, HypercoreError> {
         self.ensure_open()?;
         Ok(Self {
             inner: self.inner.clone(),
-            namespace: self.namespace,
+            namespace: options.namespace.unwrap_or(DEFAULT_NAMESPACE),
+            manifest_version: AtomicU64::new(
+                options.manifest_version.unwrap_or_else(|| self.manifest_version()),
+            ),
+            global_cache: self.global_cache.clone(),
+            should_suspend: options
+                .suspend
+                .unwrap_or(!cfg!(target_os = "android")),
+            active: Arc::new(AtomicBool::new(options.active.unwrap_or(true))),
             session_registry: Arc::new(StdMutex::new(CorestoreSessionRegistry::default())),
             next_finding: AtomicU64::new(1),
             closed: Arc::new(AtomicBool::new(false)),
@@ -682,13 +834,9 @@ impl Corestore {
     /// Create a namespaced Corestore session using Corestore JS's Blake2b derivation.
     pub fn namespace(&self, name: impl AsRef<[u8]>) -> Result<Self, HypercoreError> {
         self.ensure_open()?;
-        Ok(Self {
-            inner: self.inner.clone(),
-            namespace: derive_corestore_namespace(self.namespace, name)?,
-            session_registry: Arc::new(StdMutex::new(CorestoreSessionRegistry::default())),
-            next_finding: AtomicU64::new(1),
-            closed: Arc::new(AtomicBool::new(false)),
-            root_session: false,
+        self.session_with_options(CorestoreSessionOptions {
+            namespace: Some(derive_corestore_namespace(self.namespace, name)?),
+            ..CorestoreSessionOptions::default()
         })
     }
 
@@ -787,6 +935,9 @@ impl Corestore {
     /// until [`Corestore::resume`] completes.
     pub async fn suspend(&self) -> Result<(), HypercoreError> {
         self.ensure_storage_live()?;
+        if !self.should_suspend {
+            return Ok(());
+        }
         self.inner.storage.suspend()
     }
 
@@ -863,6 +1014,16 @@ impl Corestore {
             selected = Some(dkey);
         }
 
+        let generated_manifest = if selected.is_none() && options.manifest.is_none() {
+            options.key_pair.as_ref().map(|key_pair| {
+                let mut manifest = default_signer_manifest(key_pair.public.to_bytes());
+                manifest.version = self.manifest_version();
+                manifest
+            })
+        } else {
+            None
+        };
+
         let mut session_options = SessionOptions {
             key_pair: options.key_pair.clone(),
             writable: options.writable,
@@ -911,7 +1072,7 @@ impl Corestore {
         if let Some(key_pair) = options.key_pair {
             builder = builder.key_pair(key_pair);
         }
-        if let Some(manifest) = options.manifest {
+        if let Some(manifest) = options.manifest.or(generated_manifest) {
             builder = builder.manifest(manifest);
         }
         if let Some(writable) = options.writable {
@@ -943,7 +1104,7 @@ impl Corestore {
         if let Some((min, max)) = options.inflight_range {
             builder = builder.inflight_range(min, max);
         }
-        if let Some(global_cache) = options.global_cache {
+        if let Some(global_cache) = options.global_cache.or_else(|| self.global_cache.clone()) {
             builder = builder.global_cache_value(global_cache);
         }
         if !options.create_if_missing {
@@ -1430,6 +1591,169 @@ mod tests {
                 }),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn constructor_options_control_primary_key_manifest_cache_and_replication_activity() {
+        let rejected = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            Corestore::open_with_options(
+                rejected.path(),
+                CorestoreOptions {
+                    primary_key: Some([0x41; 32]),
+                    ..CorestoreOptions::default()
+                },
+            ),
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open_with_options(
+            directory.path(),
+            CorestoreOptions {
+                primary_key: Some([0x42; 32]),
+                unsafe_primary_key: true,
+                id: Some("constructor-options".into()),
+                namespace: [0x43; 32],
+                manifest_version: 2,
+                global_cache: Some(GlobalCache::new(String::from("root-cache"))),
+                suspend: false,
+                active: false,
+                ..CorestoreOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(store.primary_key().unwrap(), [0x42; 32]);
+        assert_eq!(store.namespace_key(), [0x43; 32]);
+        assert_eq!(store.manifest_version(), 2);
+        assert!(!store.active());
+        assert!(!store.should_suspend());
+        assert_eq!(
+            store
+                .global_cache()
+                .as_ref()
+                .and_then(|cache| cache.downcast_ref::<String>())
+                .map(String::as_str),
+            Some("root-cache")
+        );
+
+        let named = store.get_by_name("manifest-v2").await.unwrap();
+        assert_eq!(named.manifest().await.unwrap().unwrap().version, 2);
+        assert_eq!(
+            named
+                .global_cache()
+                .as_ref()
+                .and_then(|cache| cache.downcast_ref::<String>())
+                .map(String::as_str),
+            Some("root-cache")
+        );
+
+        let secret = crate::generate_signing_key();
+        let key_pair = PartialKeypair {
+            public: secret.verifying_key(),
+            secret: Some(secret),
+        };
+        let by_key_pair = store
+            .get(CorestoreGetOptions {
+                key_pair: Some(key_pair),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(by_key_pair.manifest().await.unwrap().unwrap().version, 2);
+
+        let mut inactive_mux = store.create_protocol_mux(true, [0x31; 64]).unwrap();
+        assert!(inactive_mux.drain().await.unwrap().is_empty());
+        assert_eq!(inactive_mux.channel_count(), 0);
+        inactive_mux.close().await.unwrap();
+
+        store.set_active(true);
+        let mut active_mux = store.create_protocol_mux(true, [0x32; 64]).unwrap();
+        assert!(!active_mux.drain().await.unwrap().is_empty());
+        assert!(active_mux.channel_count() >= 1);
+
+        store.suspend().await.unwrap();
+        assert!(!store.is_suspended());
+
+        active_mux.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_session_defaults_and_overrides_match_pinned_constructor() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open_with_options(
+            directory.path(),
+            CorestoreOptions {
+                namespace: [0x51; 32],
+                manifest_version: 2,
+                active: false,
+                suspend: false,
+                ..CorestoreOptions::default()
+            },
+        )
+        .unwrap();
+
+        let child = store.session().unwrap();
+        assert_eq!(child.namespace_key(), DEFAULT_NAMESPACE);
+        assert_eq!(child.manifest_version(), 2);
+        assert!(child.active());
+        assert_eq!(child.should_suspend(), !cfg!(target_os = "android"));
+
+        let override_namespace = [0x52; 32];
+        let overridden = store
+            .session_with_options(CorestoreSessionOptions {
+                namespace: Some(override_namespace),
+                manifest_version: Some(7),
+                active: Some(false),
+                suspend: Some(false),
+            })
+            .unwrap();
+        assert_eq!(overridden.namespace_key(), override_namespace);
+        assert_eq!(overridden.manifest_version(), 7);
+        assert!(!overridden.active());
+        assert!(!overridden.should_suspend());
+
+        let namespaced = store.namespace("child-space").unwrap();
+        assert_eq!(
+            namespaced.namespace_key(),
+            derive_corestore_namespace([0x51; 32], b"child-space").unwrap()
+        );
+        assert_eq!(namespaced.manifest_version(), 2);
+        assert!(namespaced.active());
+
+        overridden.close().await.unwrap();
+        namespaced.close().await.unwrap();
+        child.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reopening_named_core_does_not_regenerate_manifest_from_new_default_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open_with_options(
+            directory.path(),
+            CorestoreOptions {
+                manifest_version: 1,
+                ..CorestoreOptions::default()
+            },
+        )
+        .unwrap();
+        let first = store.get_by_name("stable-manifest").await.unwrap();
+        let key = first.key().await.unwrap();
+        assert_eq!(first.manifest().await.unwrap().unwrap().version, 1);
+        first.close().await.unwrap();
+
+        futures_timer::Delay::new(Duration::from_millis(35)).await;
+        assert_eq!(store.collect_garbage().await.unwrap(), 1);
+        store.set_manifest_version(2);
+
+        let reopened = store.get_by_name("stable-manifest").await.unwrap();
+        assert_eq!(reopened.key().await.unwrap(), key);
+        assert_eq!(reopened.manifest().await.unwrap().unwrap().version, 1);
+
+        store.close().await.unwrap();
     }
 
     #[tokio::test]

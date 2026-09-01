@@ -481,7 +481,8 @@
         "full-hypercore-option-forwarding": "implemented-unverified",
         "get-preload": "implemented-unverified",
         "getAuth": "implemented-unverified",
-        "retained-storage-after-child-close": "implemented-unverified"
+        "retained-storage-after-child-close": "implemented-unverified",
+        "constructor-session-options": "implemented-unverified"
       },
       "public_surface_audit": {
         "instance": {
@@ -515,8 +516,8 @@
           },
           "session": {
             "status": "partial",
-            "rust": "Corestore::session",
-            "note": "Session sharing exists, but Corestore session constructor options such as manifestVersion/namespace/readOnly/active are not yet modeled as one typed option set."
+            "rust": "Corestore::session / Corestore::session_with_options",
+            "note": "Pinned manifestVersion/namespace/active/suspend session constructor behavior is modeled; readOnly/writable Corestore-session policy remains unimplemented."
           },
           "namespace": {
             "status": "implemented-unverified",
@@ -568,32 +569,35 @@
             "rust": "Corestore::namespace_key"
           },
           "manifestVersion": {
-            "status": "gap"
+            "status": "implemented-unverified",
+            "rust": "Corestore::manifest_version / set_manifest_version"
           },
           "readOnly": {
             "status": "gap"
           },
           "globalCache": {
-            "status": "partial",
-            "note": "Per-core globalCache forwarding exists, but the Corestore-level inherited property/constructor option is not yet modeled."
+            "status": "implemented-unverified",
+            "rust": "Corestore::global_cache",
+            "note": "Root constructor cache is inherited by Corestore sessions and newly opened underlying Hypercores."
           },
           "active": {
-            "status": "gap",
-            "note": "Pinned Corestore-level active gates aggregate replication attachment independently of Hypercore session activity."
+            "status": "implemented-unverified",
+            "rust": "Corestore::active / set_active",
+            "note": "Gates aggregate CorestoreProtocolMux attachment independently of Hypercore session activity."
           }
         },
         "constructor_options": {
-          "primaryKey-unsafe": "gap",
-          "id": "partial",
-          "allowBackup": "partial",
+          "primaryKey-unsafe": "implemented-unverified",
+          "id": "implemented-unverified",
+          "allowBackup": "implemented-unverified",
           "readOnly-writable": "gap",
-          "wait": "partial",
+          "wait": "implemented-unverified",
           "treeCache": "gap",
-          "globalCache": "gap",
-          "namespace": "gap",
-          "manifestVersion": "gap",
-          "suspend": "gap",
-          "active": "gap"
+          "globalCache": "implemented-unverified",
+          "namespace": "implemented-unverified",
+          "manifestVersion": "implemented-unverified",
+          "suspend": "implemented-unverified",
+          "active": "implemented-unverified"
         }
       },
       "oracle": "tests/corestore_js_interop.rs::high_level_corestore_factory_roundtrips_with_corestore_7_12_2",

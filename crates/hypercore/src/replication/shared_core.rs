@@ -4109,18 +4109,11 @@ impl SharedCore {
                 .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         });
-        let value_encoding = options.value_encoding.or_else(|| {
-            self.local
-                .value_encoding
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-        });
-        let encode_batch = options.encode_batch.or_else(|| {
-            self.local
-                .encode_batch
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-        });
+        // Unlike wait/timeout/hooks/weakness, Hypercore JS does not synthesize
+        // valueEncoding or encodeBatch into child session options. A child starts
+        // with the constructor defaults unless it explicitly supplies its own codec.
+        let value_encoding = options.value_encoding;
+        let encode_batch = options.encode_batch;
         let inherited_session_encryption = self
             .local
             .encryption
@@ -8002,6 +7995,58 @@ mod tests {
         assert_eq!(outcome.length, 0);
         assert_eq!(padding_calls.load(Ordering::Acquire), 2);
         assert_eq!(encrypt_calls.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn child_sessions_do_not_inherit_parent_codecs_like_javascript() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let order = Arc::new(StdMutex::new(Vec::new()));
+        core.set_value_encoding(Some(Arc::new(OrderedValueEncoding(Arc::clone(
+            &order,
+        )))))
+        .unwrap();
+        core.set_batch_encoding(Some(Arc::new(FirstOnlyBatchEncoding)))
+            .unwrap();
+
+        let child = core.session(SessionOptions::default()).await.unwrap();
+        let outcome = child
+            .append_batch([b"a".as_slice(), b"b".as_slice()])
+            .await
+            .unwrap();
+        assert_eq!(outcome.length, 2);
+        assert!(
+            order
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "parent valueEncoding must not be synthesized into child options"
+        );
+
+        let explicit = core
+            .session(SessionOptions {
+                value_encoding: Some(Arc::new(OrderedValueEncoding(Arc::clone(&order)))),
+                encode_batch: Some(Arc::new(FirstOnlyBatchEncoding)),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        let outcome = explicit
+            .append_batch([b"c".as_slice(), b"d".as_slice()])
+            .await
+            .unwrap();
+        assert_eq!(outcome.length, 3);
+        // encodeBatch takes precedence over valueEncoding in pinned Hypercore.
+        assert!(
+            order
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+
+        explicit.set_batch_encoding(None).unwrap();
+        explicit.append(b"e").await.unwrap();
+        assert_eq!(
+            *order.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec!["encode"]
+        );
     }
 
     #[async_std::test]

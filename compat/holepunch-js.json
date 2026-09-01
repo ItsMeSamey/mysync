@@ -483,7 +483,9 @@
         "getAuth": "implemented-unverified",
         "retained-storage-after-child-close": "implemented-unverified",
         "constructor-session-options": "implemented-unverified",
-        "readOnly-writable": "implemented-unverified"
+        "readOnly-writable": "implemented-unverified",
+        "audit": "implemented-unverified",
+        "staticify": "implemented-unverified"
       },
       "public_surface_audit": {
         "instance": {
@@ -504,8 +506,9 @@
             "rust": "Corestore::finding_peers"
           },
           "audit": {
-            "status": "gap",
-            "note": "Pinned Corestore audit() yields per-core Hypercore audits; the low-level CorestoreHandle::audit is a different HypercoreStorage manifest-v0 repair operation."
+            "status": "implemented-unverified",
+            "rust": "Corestore::audit / CorestoreAuditEntry",
+            "note": "Pinned JS exposes an async iterator over migrated default cores and audits a live shared Core. Rust returns typed Corestore-key-order results, opens/reuses each core inactive, applies the same tree/block/bitfield repair phases and dry-run counters, and refreshes repaired live bitfields; executable JS differential validation is still pending."
           },
           "suspend": {
             "status": "implemented-unverified",
@@ -534,7 +537,9 @@
             "rust": "Corestore::get_auth"
           },
           "staticify": {
-            "status": "gap"
+            "status": "implemented-unverified",
+            "rust": "Corestore::staticify",
+            "note": "Creates a zero-quorum v1 prologue manifest and registers a second discovery key over the source Corestore core/data pointers without copying blocks, matching pinned Corestore 7.12.2 storage aliasing; executable JS differential validation is pending."
           },
           "get": {
             "status": "implemented-unverified",

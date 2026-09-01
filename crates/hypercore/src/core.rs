@@ -1167,6 +1167,62 @@ impl Hypercore {
     /// Shared storage atoms publish exact persisted deltas. Reloading in place
     /// after that publication makes the live `Hypercore` observe the mixed
     /// parent/atom tree state without replaying blocks or creating a full copy.
+    #[cfg(all(
+        feature = "shared-core",
+        feature = "corestore",
+        not(target_arch = "wasm32")
+    ))]
+    pub(crate) fn corestore_storage_pointers(&self) -> Result<(u64, u64), HypercoreError> {
+        self.ensure_open()?;
+        self.storage
+            .corestore_storage_pointers()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Staticify requires Corestore-backed source storage".into(),
+            })
+    }
+
+    #[cfg(all(
+        feature = "shared-core",
+        feature = "corestore",
+        not(target_arch = "wasm32")
+    ))]
+    pub(crate) fn audit_corestore_data(
+        &self,
+        options: crate::storage::CorestoreDataAuditOptions,
+    ) -> Result<Option<crate::storage::CorestoreDataAuditStats>, HypercoreError> {
+        self.ensure_open()?;
+        self.storage.audit_corestore_data(options)
+    }
+
+    /// Refresh only the persisted Corestore bitfield after an external audit repair.
+    ///
+    /// Corestore's public audit mutates the same shared Core's bitfield in JavaScript.
+    /// The Rust storage audit writes through the physical Corestore handle, so reload
+    /// the provider-backed bitfield here without rebuilding a deliberately pruned tree.
+    #[cfg(all(
+        feature = "shared-core",
+        feature = "corestore",
+        not(target_arch = "wasm32")
+    ))]
+    pub(crate) async fn reload_corestore_bitfield_after_audit(
+        &mut self,
+    ) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        self.storage.reload_corestore_view().await?;
+        let provider = self
+            .storage
+            .corestore_bitfield_page_provider(false)
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Corestore audit bitfield refresh requires Corestore storage".into(),
+            })?;
+        let mut bitfield = Bitfield::with_provider(crate::Store::Bitfield, provider);
+        bitfield.ensure_length(self.tree.length);
+        repair_contiguous_length(&mut self.header, &bitfield, self.tree.length)?;
+        self.bitfield = bitfield;
+        self.block_store = BlockStore::default();
+        Ok(())
+    }
+
     #[cfg(feature = "shared-core")]
     pub(crate) async fn reload_from_storage(&mut self) -> Result<(), HypercoreError> {
         self.ensure_open()?;

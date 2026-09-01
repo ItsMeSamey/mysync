@@ -17,14 +17,17 @@ use std::{
 };
 
 use crate::{
-    GlobalCache, HypercoreBuilder, HypercoreError, Manifest, PartialKeypair, Storage,
+    GlobalCache, HypercoreBuilder, HypercoreError, Manifest, ManifestPrologue, PartialKeypair, Storage,
     default_signer_manifest, discovery_key,
     core::GroupUpdateHook,
     replication::{
         EncryptionProvider, FindingPeers, PeerEvent, ProtocolChannel, SessionGcHook, SessionHook,
         SessionOptions, SharedCore, ValueEncoding,
     },
-    storage::{CorestoreAuth, CorestoreConfig, CorestoreHandle, derive_corestore_namespace},
+    storage::{
+        CorestoreAuth, CorestoreConfig, CorestoreDataAuditOptions, CorestoreDataAuditStats,
+        CorestoreHandle, derive_corestore_namespace,
+    },
 };
 use crate::replication::protomux::Frame;
 
@@ -194,6 +197,66 @@ impl Default for CorestoreGetOptions {
             create_if_missing: true,
         }
     }
+}
+
+/// Options for [`Corestore::audit`], matching Hypercore's internal audit toggles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorestoreAuditOptions {
+    /// Verify Merkle-tree structure and authenticated parent hashes.
+    pub tree: bool,
+    /// Verify stored blocks against availability bits and leaf hashes.
+    pub blocks: bool,
+    /// Verify every set availability bit still has a stored block.
+    pub bitfield: bool,
+    /// Report damage without mutating storage.
+    pub dry_run: bool,
+}
+
+impl Default for CorestoreAuditOptions {
+    fn default() -> Self {
+        Self {
+            tree: true,
+            blocks: true,
+            bitfield: true,
+            dry_run: false,
+        }
+    }
+}
+
+/// Per-core audit counters returned by [`Corestore::audit`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CorestoreAuditStats {
+    pub tree_nodes: u64,
+    pub blocks: u64,
+    pub bits: u64,
+    pub dropped_tree_nodes: u64,
+    pub dropped_blocks: u64,
+    pub dropped_bits: u64,
+    pub corrupt: bool,
+}
+
+impl From<CorestoreDataAuditStats> for CorestoreAuditStats {
+    fn from(value: CorestoreDataAuditStats) -> Self {
+        Self {
+            tree_nodes: value.tree_nodes,
+            blocks: value.blocks,
+            bits: value.bits,
+            dropped_tree_nodes: value.dropped_tree_nodes,
+            dropped_blocks: value.dropped_blocks,
+            dropped_bits: value.dropped_bits,
+            corrupt: value.corrupt,
+        }
+    }
+}
+
+/// One stored-core result from [`Corestore::audit`]. `audit == None` means the
+/// non-dry-run tree audit found a missing authenticated root and deleted the core,
+/// matching Hypercore's `core.audit()` null result for that corruption class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorestoreAuditEntry {
+    pub discovery_key: [u8; 32],
+    pub key: [u8; 32],
+    pub audit: Option<CorestoreAuditStats>,
 }
 
 #[derive(Debug, Default)]
@@ -884,6 +947,101 @@ impl Corestore {
     ) -> Result<Option<CorestoreAuth>, HypercoreError> {
         self.ensure_storage_live()?;
         self.inner.storage.get_auth(discovery_key)
+    }
+
+    /// Audit every migrated stored core using Corestore 7.12.2's public helper semantics.
+    ///
+    /// JavaScript exposes this as an async iterator. Rust returns the bounded typed result
+    /// vector in Corestore key order; each row contains the discovery key, Hypercore key,
+    /// and the underlying Hypercore audit counters (or `None` when destructive root repair
+    /// deleted the stored core).
+    pub async fn audit(
+        &self,
+        options: CorestoreAuditOptions,
+    ) -> Result<Vec<CorestoreAuditEntry>, HypercoreError> {
+        self.ensure_storage_live()?;
+        let discovery_keys = self.inner.storage.discovery_keys()?;
+        let mut results = Vec::with_capacity(discovery_keys.len());
+        for discovery_key in discovery_keys {
+            self.ensure_storage_live()?;
+            let Some(info) = self.inner.storage.get_info(discovery_key)? else {
+                continue;
+            };
+            if info.version < 1 {
+                continue;
+            }
+            if info.auth.is_none() {
+                continue;
+            }
+            let core = self
+                .get(CorestoreGetOptions {
+                    discovery_key: Some(discovery_key),
+                    create_if_missing: false,
+                    active: Some(false),
+                    ..CorestoreGetOptions::default()
+                })
+                .await?;
+            let key = core.key().await?;
+            let audit = core
+                .audit_corestore_data(CorestoreDataAuditOptions {
+                    tree: options.tree,
+                    blocks: options.blocks,
+                    bitfield: options.bitfield,
+                    dry_run: options.dry_run,
+                })
+                .await?;
+            let _ = core.close().await;
+            results.push(CorestoreAuditEntry {
+                discovery_key,
+                key,
+                audit: audit.map(Into::into),
+            });
+        }
+        Ok(results)
+    }
+
+    /// Create a static prologue-authenticated Corestore view over an existing core's data.
+    ///
+    /// This matches Corestore 7.12.2 `staticify(core, opts)`: no blocks or tree nodes are
+    /// copied. The new key is a zero-quorum manifest whose prologue authenticates the
+    /// source head, and the new Corestore record reuses the source state pointer pair.
+    pub async fn staticify(
+        &self,
+        core: &SharedCore,
+        mut options: CorestoreGetOptions,
+    ) -> Result<SharedCore, HypercoreError> {
+        self.ensure_open()?;
+        let length = core.length().await?;
+        if length == 0 {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Core must have data".into(),
+            });
+        }
+        let root_hash = core.tree_hash(length).await?;
+        let manifest = Manifest {
+            version: 1,
+            allow_patch: false,
+            quorum: 0,
+            signers: Vec::new(),
+            prologue: Some(ManifestPrologue {
+                hash: root_hash,
+                length,
+            }),
+            linked: None,
+            user_data: None,
+        };
+        let key = manifest.key(false)?;
+        let (core_pointer, data_pointer) = core.corestore_storage_pointers().await?;
+        let static_discovery_key = self
+            .inner
+            .storage
+            .create_static_core(core_pointer, data_pointer, manifest)?;
+        debug_assert_eq!(static_discovery_key, discovery_key(&key));
+
+        options.name = None;
+        options.discovery_key = None;
+        options.key = Some(key);
+        self.get(options).await
     }
 
     /// List every core stored in the shared Corestore.
@@ -1847,6 +2005,112 @@ mod tests {
         let reopened = store.get_by_name("stable-manifest").await.unwrap();
         assert_eq!(reopened.key().await.unwrap(), key);
         assert_eq!(reopened.manifest().await.unwrap().unwrap().version, 1);
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_staticify_reuses_data_with_prologue_manifest_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let source = store.get_by_name("static-source").await.unwrap();
+        source.append(b"one").await.unwrap();
+        source.append(b"two").await.unwrap();
+        let source_key = source.key().await.unwrap();
+        let expected_hash = source.tree_hash(2).await.unwrap();
+
+        let static_core = store
+            .staticify(&source, CorestoreGetOptions::default())
+            .await
+            .unwrap();
+        let static_key = static_core.key().await.unwrap();
+        assert_ne!(static_key, source_key);
+        let manifest = static_core.manifest().await.unwrap().unwrap();
+        assert_eq!(manifest.version, 1);
+        assert_eq!(manifest.quorum, 0);
+        assert!(manifest.signers.is_empty());
+        assert_eq!(
+            manifest.prologue,
+            Some(ManifestPrologue {
+                hash: expected_hash,
+                length: 2,
+            })
+        );
+        assert_eq!(static_core.get(0).await.unwrap().as_deref(), Some(&b"one"[..]));
+        assert_eq!(static_core.get(1).await.unwrap().as_deref(), Some(&b"two"[..]));
+
+        static_core.close().await.unwrap();
+        source.close().await.unwrap();
+        let reopened = store
+            .get(CorestoreGetOptions {
+                key: Some(static_key),
+                create_if_missing: false,
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(reopened.get(1).await.unwrap().as_deref(), Some(&b"two"[..]));
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_staticify_rejects_empty_core_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let source = store.get_by_name("empty-static-source").await.unwrap();
+        let error = store
+            .staticify(&source, CorestoreGetOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_audit_reports_healthy_default_cores_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let a = store.get_by_name("audit-a").await.unwrap();
+        let b = store.get_by_name("audit-b").await.unwrap();
+        a.append(b"a0").await.unwrap();
+        a.append(b"a1").await.unwrap();
+        b.append(b"b0").await.unwrap();
+
+        let rows = store.audit(CorestoreAuditOptions::default()).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let stats = row.audit.expect("healthy core audit");
+            assert!(!stats.corrupt);
+            assert_eq!(stats.dropped_tree_nodes, 0);
+            assert_eq!(stats.dropped_blocks, 0);
+            assert_eq!(stats.dropped_bits, 0);
+            assert!(stats.tree_nodes > 0);
+            assert!(stats.blocks > 0);
+            assert_eq!(stats.bits, stats.blocks);
+        }
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn corestore_audit_dry_run_is_non_destructive() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let core = store.get_by_name("audit-dry-run").await.unwrap();
+        core.append(b"value").await.unwrap();
+        let discovery_key = core.discovery_key().await.unwrap();
+
+        let before = store.get_auth(discovery_key).unwrap();
+        let rows = store
+            .audit(CorestoreAuditOptions {
+                dry_run: true,
+                ..CorestoreAuditOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].audit.is_some());
+        assert_eq!(store.get_auth(discovery_key).unwrap(), before);
 
         store.close().await.unwrap();
     }

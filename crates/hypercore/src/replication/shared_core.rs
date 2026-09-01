@@ -7478,6 +7478,24 @@ impl SharedCore {
     }
 
     /// Compact the root and every live branch state in this Hypercore family.
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) async fn corestore_storage_pointers(&self) -> Result<(u64, u64), HypercoreError> {
+        self.state.lock().await.corestore_storage_pointers()
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) async fn audit_corestore_data(
+        &self,
+        options: crate::storage::CorestoreDataAuditOptions,
+    ) -> Result<Option<crate::storage::CorestoreDataAuditStats>, HypercoreError> {
+        let mut root = self.family.root.lock().await;
+        let audit = root.audit_corestore_data(options)?;
+        if !options.dry_run && audit.as_ref().is_some_and(|stats| stats.dropped_bits > 0) {
+            root.reload_corestore_bitfield_after_audit().await?;
+        }
+        Ok(audit)
+    }
+
     pub async fn compact(&self) -> Result<(), HypercoreError> {
         // `core.compact()` is routed directly to the underlying Core in JS.
         // Let the retained shared storage, rather than this handle's close bit,

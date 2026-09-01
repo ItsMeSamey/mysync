@@ -10,7 +10,9 @@ pub use corestore::{
 };
 
 #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
-pub(crate) use corestore::{CorestoreAtom, PreparedCorestoreCommit};
+pub(crate) use corestore::{
+    CorestoreAtom, CorestoreDataAuditOptions, CorestoreDataAuditStats, PreparedCorestoreCommit,
+};
 
 #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
 pub(crate) fn commit_prepared_corestore(
@@ -1711,6 +1713,19 @@ impl Storage {
     }
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn audit_corestore_data(
+        &self,
+        options: CorestoreDataAuditOptions,
+    ) -> Result<Option<CorestoreDataAuditStats>, HypercoreError> {
+        self.corestore
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Corestore audit requires Corestore-backed storage".into(),
+            })?
+            .audit_core_data(options)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) fn corestore_bitfield_page_provider(
         &self,
         mark: bool,
@@ -1892,6 +1907,13 @@ impl Storage {
                 context: "Named dependency updates require Corestore-backed storage".into(),
             })?
             .advance_named_dependency(gc_start, length)
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_storage_pointers(&self) -> Option<(u64, u64)> {
+        self.corestore
+            .as_ref()
+            .and_then(corestore::CorestoreRuntime::storage_pointers)
     }
 
     /// Stable identity for the open Corestore database backing this storage.

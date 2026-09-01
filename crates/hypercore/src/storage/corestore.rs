@@ -170,6 +170,25 @@ pub struct CorestoreInfo {
     pub hints: Option<CorestoreHints>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CorestoreDataAuditOptions {
+    pub tree: bool,
+    pub blocks: bool,
+    pub bitfield: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CorestoreDataAuditStats {
+    pub tree_nodes: u64,
+    pub blocks: u64,
+    pub bits: u64,
+    pub dropped_tree_nodes: u64,
+    pub dropped_blocks: u64,
+    pub dropped_bits: u64,
+    pub corrupt: bool,
+}
+
 impl Default for CorestoreConfig {
     fn default() -> Self {
         Self {
@@ -680,6 +699,216 @@ impl CorestoreHandle {
             self.inner.write(&batch)?;
         }
         Ok(recovering)
+    }
+
+    /// Audit one stored default core using Hypercore 11.35.2's tree/block/bitfield rules.
+    ///
+    /// This deliberately operates on the default data namespace only, which is the surface
+    /// Corestore 7.12.2 exposes through `store.audit()`. Named Hypercore sessions are not
+    /// enumerated by the JavaScript audit helper either.
+    pub(crate) fn audit_core_data(
+        &self,
+        discovery_key: [u8; 32],
+        options: CorestoreDataAuditOptions,
+    ) -> Result<Option<CorestoreDataAuditStats>, HypercoreError> {
+        let Some(record) = read_core_record(self.inner.as_ref(), &discovery_key)? else {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!("Corestore has no core for discovery key {}", hex_key(&discovery_key)),
+            });
+        };
+        if record.version < 1 {
+            return Ok(None);
+        }
+        let binding = lookup_core(self.inner.as_ref(), discovery_key)?.ok_or_else(|| {
+            HypercoreError::InvalidOperation {
+                context: format!("Corestore has no core for discovery key {}", hex_key(&discovery_key)),
+            }
+        })?;
+        let head = read_head(self.inner.as_ref(), &binding)?.unwrap_or_default();
+        let data_pointer = binding.data_pointer;
+        let mut stats = CorestoreDataAuditStats::default();
+
+        if options.tree {
+            let mut roots = Vec::new();
+            flat_tree::full_roots(
+                head.length
+                    .checked_mul(2)
+                    .ok_or_else(|| overflow("audit tree length"))?,
+                &mut roots,
+            );
+            stats.tree_nodes = roots.len() as u64;
+            let mut stack = Vec::with_capacity(roots.len());
+            for index in roots {
+                match audit_tree_meta(self.inner.as_ref(), data_pointer, index)? {
+                    Some(node) => stack.push((index, node)),
+                    None if options.dry_run => stats.corrupt = true,
+                    None => {
+                        self.delete_core(discovery_key)?;
+                        return Ok(None);
+                    }
+                }
+            }
+
+            let mut batch = CorestoreBatch::default();
+            while let Some((index, parent)) = stack.pop() {
+                if index & 1 == 0 {
+                    continue;
+                }
+                let mut iter = flat_tree::Iterator::new(index);
+                let left_index = iter.left_child();
+                let right_index = iter.right_child();
+                let left = audit_tree_meta(self.inner.as_ref(), data_pointer, left_index)?;
+                let right = audit_tree_meta(self.inner.as_ref(), data_pointer, right_index)?;
+                if audit_bad_tree(parent, left_index, left, right_index, right)? {
+                    if !options.dry_run {
+                        let left_span = flat_tree::left_span(index);
+                        let right_span = flat_tree::right_span(index);
+                        batch.delete_range_cf(
+                            self.inner.cf()?,
+                            key_tree(data_pointer, left_span),
+                            key_tree(
+                                data_pointer,
+                                right_span.checked_add(1).ok_or_else(|| overflow("audit tree range"))?,
+                            ),
+                        );
+                    }
+                    stats.dropped_tree_nodes = stats.dropped_tree_nodes.saturating_add(1);
+                    continue;
+                }
+                if let (Some(left), Some(right)) = (left, right) {
+                    stats.tree_nodes = stats.tree_nodes.saturating_add(2);
+                    stack.push((left_index, left));
+                    stack.push((right_index, right));
+                }
+            }
+            if !options.dry_run && !batch.is_empty() {
+                let _guard = lock_unpoison(&self.inner.write_lock);
+                self.inner.write(&batch)?;
+            }
+        }
+
+        if options.blocks {
+            let pages = read_pages(self.inner.as_ref(), data_pointer, false)?
+                .into_iter()
+                .collect::<BTreeMap<_, _>>();
+            let prefix = key_block_prefix(data_pointer);
+            let mut stored = Vec::new();
+            self.inner.for_each_prefix(&prefix, &mut |key, value| {
+                stored.push((decode_index_uint_tail(key, prefix.len())?, value.to_vec()));
+                Ok(())
+            })?;
+            let mut batch = CorestoreBatch::default();
+            for (index, value) in stored {
+                if !audit_bitfield_get(&pages, index) {
+                    if !options.dry_run {
+                        batch.delete_cf(self.inner.cf()?, key_block(data_pointer, index));
+                    }
+                    stats.dropped_blocks = stats.dropped_blocks.saturating_add(1);
+                }
+                let leaf_index = index
+                    .checked_mul(2)
+                    .ok_or_else(|| overflow("audit block tree index"))?;
+                let tree = audit_tree_meta(self.inner.as_ref(), data_pointer, leaf_index)?;
+                let hash = Hash::data(&value);
+                let bad = tree.is_none_or(|node| {
+                    node.size != value.len() as u64 || node.hash.as_slice() != hash.as_bytes()
+                });
+                if bad {
+                    if !options.dry_run {
+                        batch.delete_cf(self.inner.cf()?, key_block(data_pointer, index));
+                    }
+                    stats.dropped_blocks = stats.dropped_blocks.saturating_add(1);
+                    continue;
+                }
+                stats.blocks = stats.blocks.saturating_add(1);
+            }
+            if !options.dry_run && !batch.is_empty() {
+                let _guard = lock_unpoison(&self.inner.write_lock);
+                self.inner.write(&batch)?;
+            }
+        }
+
+        if options.bitfield {
+            let mut pages = read_pages(self.inner.as_ref(), data_pointer, false)?
+                .into_iter()
+                .collect::<BTreeMap<_, _>>();
+            let mut dirty = BTreeSet::new();
+            let set_bits = audit_set_bits(&pages)?;
+            for index in set_bits {
+                if self.inner.get(&key_block(data_pointer, index))?.is_none() {
+                    stats.dropped_bits = stats.dropped_bits.saturating_add(1);
+                    if !options.dry_run {
+                        audit_bitfield_set(&mut pages, index, false)?;
+                        dirty.insert(index / (BITFIELD_PAGE_BYTES * 8));
+                    }
+                    continue;
+                }
+                stats.bits = stats.bits.saturating_add(1);
+            }
+            if !options.dry_run && !dirty.is_empty() {
+                let cf = self.inner.cf()?;
+                let mut batch = CorestoreBatch::default();
+                for page_index in dirty {
+                    match pages.get(&page_index) {
+                        Some(page) if page.iter().any(|byte| *byte != 0) => {
+                            batch.put_cf(cf, key_bitfield(data_pointer, page_index), page.clone());
+                        }
+                        _ => batch.delete_cf(cf, key_bitfield(data_pointer, page_index)),
+                    }
+                }
+                let _guard = lock_unpoison(&self.inner.write_lock);
+                self.inner.write(&batch)?;
+            }
+        }
+
+        Ok(Some(stats))
+    }
+
+    /// Register a prologue-only static Hypercore that reuses an existing Corestore
+    /// core/data pointer pair, matching HypercoreStorage `createCore({ core: ptrs })`.
+    pub(crate) fn create_static_core(
+        &self,
+        core_pointer: u64,
+        data_pointer: u64,
+        manifest: Manifest,
+    ) -> Result<[u8; 32], HypercoreError> {
+        let key = manifest.key(false)?;
+        let discovery_key = discovery_key(&key);
+        let _guard = lock_unpoison(&self.inner.write_lock);
+        if read_core_record(self.inner.as_ref(), &discovery_key)?.is_some() {
+            return Ok(discovery_key);
+        }
+
+        let mut store_head = read_store_head(self.inner.as_ref())?.unwrap_or_default();
+        if store_head.default_discovery_key.is_none() {
+            store_head.default_discovery_key = Some(discovery_key);
+        }
+        let mut batch = CorestoreBatch::default();
+        let cf = self.inner.cf()?;
+        batch.put_cf(cf, key_store_head(), encode_store_head(&store_head));
+        batch.put_cf(
+            cf,
+            key_core_by_dkey(&discovery_key),
+            encode_core_record(&CoreRecord {
+                version: CORE_VERSION,
+                core_pointer,
+                data_pointer,
+                alias: None,
+            }),
+        );
+        batch.put_cf(
+            cf,
+            key_auth(core_pointer),
+            encode_auth(&AuthRecord {
+                key,
+                discovery_key,
+                manifest: Some(manifest),
+                key_pair: None,
+                encryption_key: None,
+            })?,
+        );
+        self.inner.write(&batch)?;
+        Ok(discovery_key)
     }
 
     /// Apply HypercoreStorage's manifest-v0 audit repair.
@@ -3546,6 +3775,19 @@ async fn open_runtime_storage(mut runtime: CorestoreRuntime) -> Result<Storage, 
 }
 
 impl CorestoreRuntime {
+    pub(crate) fn audit_core_data(
+        &self,
+        options: CorestoreDataAuditOptions,
+    ) -> Result<Option<CorestoreDataAuditStats>, HypercoreError> {
+        let binding = self.binding.as_ref().ok_or_else(|| HypercoreError::InvalidOperation {
+            context: "Corestore audit requires an opened core binding".into(),
+        })?;
+        CorestoreHandle {
+            inner: self.db.clone(),
+        }
+        .audit_core_data(binding.discovery_key, options)
+    }
+
     pub(crate) fn has_binding(&self) -> bool {
         self.binding.is_some()
     }
@@ -3620,6 +3862,12 @@ impl CorestoreRuntime {
             atom_view: None,
             atom_owner: None,
         })
+    }
+
+    pub(crate) fn storage_pointers(&self) -> Option<(u64, u64)> {
+        self.binding
+            .as_ref()
+            .map(|binding| (binding.core_pointer, binding.data_pointer))
     }
 
     pub(crate) fn database_identity(&self) -> usize {
@@ -6292,6 +6540,110 @@ fn read_pages(
     Ok(pages)
 }
 
+fn audit_tree_meta(
+    db: &CorestoreDb,
+    data_pointer: u64,
+    index: u64,
+) -> Result<Option<TreeMeta>, HypercoreError> {
+    db.get(&key_tree(data_pointer, index))?
+        .map(|raw| {
+            let (encoded_index, node) = decode_tree_node(&raw)?;
+            if encoded_index != index {
+                return Err(HypercoreError::CorruptStorage {
+                    store: Store::Tree,
+                    context: Some("Corestore audit tree key/value index mismatch".into()),
+                });
+            }
+            Ok(node)
+        })
+        .transpose()
+}
+
+fn audit_bad_tree(
+    parent: TreeMeta,
+    left_index: u64,
+    left: Option<TreeMeta>,
+    right_index: u64,
+    right: Option<TreeMeta>,
+) -> Result<bool, HypercoreError> {
+    let (Some(left), Some(right)) = (left, right) else {
+        return Ok(left.is_some() != right.is_some());
+    };
+    let left = Node::new(left_index, left.hash.to_vec(), left.size);
+    let right = Node::new(right_index, right.hash.to_vec(), right.size);
+    let length = left
+        .length
+        .checked_add(right.length)
+        .ok_or_else(|| overflow("audit parent byte length"))?;
+    Ok(parent.size != length || parent.hash.as_slice() != Hash::parent(&left, &right).as_bytes())
+}
+
+fn audit_bitfield_get(pages: &BTreeMap<u64, Vec<u8>>, index: u64) -> bool {
+    let page_index = index / (BITFIELD_PAGE_BYTES * 8);
+    let local = index % (BITFIELD_PAGE_BYTES * 8);
+    pages.get(&page_index).is_some_and(|page| {
+        page.get((local / 8) as usize)
+            .is_some_and(|byte| byte & (1u8 << (local & 7)) != 0)
+    })
+}
+
+fn audit_bitfield_set(
+    pages: &mut BTreeMap<u64, Vec<u8>>,
+    index: u64,
+    value: bool,
+) -> Result<(), HypercoreError> {
+    let page_index = index / (BITFIELD_PAGE_BYTES * 8);
+    let local = index % (BITFIELD_PAGE_BYTES * 8);
+    let Some(page) = pages.get_mut(&page_index) else {
+        if value {
+            let mut page = vec![0; BITFIELD_PAGE_BYTES as usize];
+            page[(local / 8) as usize] |= 1u8 << (local & 7);
+            pages.insert(page_index, page);
+        }
+        return Ok(());
+    };
+    let byte = page.get_mut((local / 8) as usize).ok_or_else(|| HypercoreError::CorruptStorage {
+        store: Store::Bitfield,
+        context: Some(format!("Corestore audit bitfield page {page_index} is short")),
+    })?;
+    if value {
+        *byte |= 1u8 << (local & 7);
+    } else {
+        *byte &= !(1u8 << (local & 7));
+    }
+    Ok(())
+}
+
+fn audit_set_bits(pages: &BTreeMap<u64, Vec<u8>>) -> Result<Vec<u64>, HypercoreError> {
+    let mut bits = Vec::new();
+    for (&page_index, page) in pages {
+        if page.len() != BITFIELD_PAGE_BYTES as usize {
+            return Err(HypercoreError::CorruptStorage {
+                store: Store::Bitfield,
+                context: Some(format!("Corestore audit bitfield page {page_index} has {} bytes", page.len())),
+            });
+        }
+        let base = page_index
+            .checked_mul(BITFIELD_PAGE_BYTES * 8)
+            .ok_or_else(|| overflow("audit bitfield page base"))?;
+        for (byte_index, byte) in page.iter().copied().enumerate() {
+            if byte == 0 {
+                continue;
+            }
+            for bit in 0..8u64 {
+                if byte & (1u8 << bit) == 0 {
+                    continue;
+                }
+                bits.push(
+                    base.checked_add(byte_index as u64 * 8 + bit)
+                        .ok_or_else(|| overflow("audit bitfield index"))?,
+                );
+            }
+        }
+    }
+    Ok(bits)
+}
+
 fn ensure_group(
     db: &CorestoreDb,
     batch: &mut CorestoreBatch,
@@ -7952,6 +8304,127 @@ mod tests {
         core.purge().await.unwrap();
         assert_eq!(handle.default_discovery_key().unwrap(), None);
         assert!(open_storage(&handle, Some(discovery_key)).await.is_err());
+    }
+
+    #[async_std::test]
+    async fn public_audit_repairs_missing_block_bit_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = CorestoreHandle::open(directory.path()).unwrap();
+        let storage = open_storage(&handle, None).await.unwrap();
+        let mut core = HypercoreBuilder::new(storage).build().await.unwrap();
+        core.append(b"persisted").await.unwrap();
+        core.flush().await.unwrap();
+        let discovery_key = core.discovery_key();
+        let binding = lookup_core(handle.inner.as_ref(), discovery_key)
+            .unwrap()
+            .unwrap();
+
+        let mut batch = CorestoreBatch::default();
+        batch.delete_cf(
+            handle.inner.cf().unwrap(),
+            key_block(binding.data_pointer, 0),
+        );
+        handle.inner.write(&batch).unwrap();
+
+        let stats = handle
+            .audit_core_data(
+                discovery_key,
+                CorestoreDataAuditOptions {
+                    tree: false,
+                    blocks: false,
+                    bitfield: true,
+                    dry_run: false,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats.dropped_bits, 1);
+        assert_eq!(stats.bits, 0);
+        let pages = read_pages(handle.inner.as_ref(), binding.data_pointer, false)
+            .unwrap()
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        assert!(!audit_bitfield_get(&pages, 0));
+    }
+
+    #[async_std::test]
+    async fn public_audit_drops_bad_block_hash_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = CorestoreHandle::open(directory.path()).unwrap();
+        let storage = open_storage(&handle, None).await.unwrap();
+        let mut core = HypercoreBuilder::new(storage).build().await.unwrap();
+        core.append(b"persisted").await.unwrap();
+        core.flush().await.unwrap();
+        let discovery_key = core.discovery_key();
+        let binding = lookup_core(handle.inner.as_ref(), discovery_key)
+            .unwrap()
+            .unwrap();
+
+        let mut batch = CorestoreBatch::default();
+        batch.put_cf(
+            handle.inner.cf().unwrap(),
+            key_block(binding.data_pointer, 0),
+            b"corrupt",
+        );
+        handle.inner.write(&batch).unwrap();
+
+        let stats = handle
+            .audit_core_data(
+                discovery_key,
+                CorestoreDataAuditOptions {
+                    tree: false,
+                    blocks: true,
+                    bitfield: false,
+                    dry_run: false,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats.dropped_blocks, 1);
+        assert_eq!(stats.blocks, 0);
+        assert!(
+            handle
+                .inner
+                .get(&key_block(binding.data_pointer, 0))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[async_std::test]
+    async fn public_audit_missing_root_deletes_stored_core_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = CorestoreHandle::open(directory.path()).unwrap();
+        let storage = open_storage(&handle, None).await.unwrap();
+        let mut core = HypercoreBuilder::new(storage).build().await.unwrap();
+        core.append(b"persisted").await.unwrap();
+        core.flush().await.unwrap();
+        let discovery_key = core.discovery_key();
+        let binding = lookup_core(handle.inner.as_ref(), discovery_key)
+            .unwrap()
+            .unwrap();
+        core.close().await.unwrap();
+
+        let mut batch = CorestoreBatch::default();
+        batch.delete_cf(
+            handle.inner.cf().unwrap(),
+            key_tree(binding.data_pointer, 0),
+        );
+        handle.inner.write(&batch).unwrap();
+
+        let result = handle
+            .audit_core_data(
+                discovery_key,
+                CorestoreDataAuditOptions {
+                    tree: true,
+                    blocks: false,
+                    bitfield: false,
+                    dry_run: false,
+                },
+            )
+            .unwrap();
+        assert!(result.is_none());
+        assert!(!handle.has_core(discovery_key, false).unwrap());
     }
 
     #[async_std::test]

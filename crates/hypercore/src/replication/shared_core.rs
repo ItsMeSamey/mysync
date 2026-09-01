@@ -5027,8 +5027,17 @@ impl SharedCore {
     /// when the persisted `recovering` hint is already zero, so this remains a
     /// manual peer-stability barrier rather than an "if recovering" helper.
     pub async fn recover(&self) -> Result<(), HypercoreError> {
+        let allow_closed_default = self.closed()
+            && self.kind == SessionKind::Default
+            && !self.family.closing.load(Ordering::Acquire);
+        if self.closed() && !allow_closed_default {
+            return Err(HypercoreError::SessionClosed {
+                context: "Hypercore session is closed".into(),
+            });
+        }
         let original_length = self.state.lock().await.length();
-        self.wait_for_recovery_length(original_length).await
+        self.wait_for_recovery_length_inner(original_length, allow_closed_default)
+            .await
     }
 
     /// Return the current logical byte length.
@@ -6126,9 +6135,24 @@ impl SharedCore {
     }
 
     async fn wait_for_recovery_length(&self, original_length: u64) -> Result<(), HypercoreError> {
+        self.wait_for_recovery_length_inner(original_length, false).await
+    }
 
+    async fn wait_for_recovery_length_inner(
+        &self,
+        original_length: u64,
+        allow_closed_default: bool,
+    ) -> Result<(), HypercoreError> {
         loop {
-            self.ensure_open()?;
+            if allow_closed_default {
+                if self.family.closing.load(Ordering::Acquire) {
+                    return Err(HypercoreError::SessionClosed {
+                        context: "Hypercore session is closed".into(),
+                    });
+                }
+            } else {
+                self.ensure_open()?;
+            }
             let selected = self
                 .family
                 .recovery_peers
@@ -6154,7 +6178,15 @@ impl SharedCore {
             let mut stable = true;
             for _ in 0..RECOVERY_STABILITY_CHECKS {
                 Delay::new(RECOVERY_STABILITY_DELAY).await;
-                self.ensure_open()?;
+                if allow_closed_default {
+                    if self.family.closing.load(Ordering::Acquire) {
+                        return Err(HypercoreError::SessionClosed {
+                            context: "Hypercore session is closed".into(),
+                        });
+                    }
+                } else {
+                    self.ensure_open()?;
+                }
                 if self.state.lock().await.length() != original_length {
                     return Err(HypercoreError::NotWritable);
                 }
@@ -8271,6 +8303,53 @@ mod tests {
             .expect("stable peer should satisfy recover barrier")
             .unwrap();
         assert_eq!(core.recovering().await.unwrap(), 0);
+    }
+
+    #[async_std::test]
+    async fn closed_default_session_recover_uses_live_shared_state() {
+        let core = SharedCore::from(core_with(&[b"root"]).await);
+        let closed = core.session(SessionOptions::default()).await.unwrap();
+
+        let handshake_hash = [0x33; 64];
+        let (peer, _) = core
+            .add_replication_peer(true, handshake_hash)
+            .await
+            .unwrap();
+        let remote_handshake = {
+            let root = core.family.root.lock().await;
+            let mut remote = Replicator::new();
+            let (_, handshake, _) = remote.add_peer(&root, false, handshake_hash);
+            handshake
+        };
+        core.accept_replication_handshake(peer, &remote_handshake)
+            .await
+            .unwrap();
+        let (fork, length) = {
+            let root = core.family.root.lock().await;
+            (root.fork(), root.length())
+        };
+        core.replication_message(
+            peer,
+            WireMessage::Sync(crate::messages::WireSync {
+                fork,
+                length,
+                remote_length: length,
+                can_upgrade: false,
+                uploading: true,
+                downloading: true,
+                has_manifest: true,
+                allow_push: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+        closed.close().await.unwrap();
+        assert!(closed.closed());
+        async_std::future::timeout(std::time::Duration::from_millis(50), closed.recover())
+            .await
+            .expect("live shared default state should satisfy closed-session recover")
+            .unwrap();
     }
 
     #[async_std::test]

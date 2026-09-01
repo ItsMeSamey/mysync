@@ -1,4 +1,5 @@
 use std::fmt::Debug;
+use std::future::Future;
 #[cfg(feature = "cache")]
 use std::time::Duration;
 use tracing::instrument;
@@ -243,6 +244,20 @@ impl HypercoreBuilder {
         self
     }
 
+    /// Resolve asynchronous constructor overrides immediately before opening storage.
+    ///
+    /// This is the Rust-native equivalent of Hypercore JS `options.preload`: the
+    /// callback receives the complete builder, may await arbitrary work, and returns
+    /// the final builder whose options are used for the one actual open/create.
+    #[instrument(err, skip_all)]
+    pub async fn build_with_preload<F, Fut>(self, preload: F) -> Result<Hypercore, HypercoreError>
+    where
+        F: FnOnce(Self) -> Fut,
+        Fut: Future<Output = Self>,
+    {
+        preload(self).await.build().await
+    }
+
     /// Open or create the Hypercore.
     #[instrument(err, skip_all)]
     pub async fn build(self) -> Result<Hypercore, HypercoreError> {
@@ -250,5 +265,35 @@ impl HypercoreBuilder {
         // Boxing that state machine keeps the public builder future small on
         // standard-size executor threads.
         Box::pin(Hypercore::new(self.storage, self.options)).await
+    }
+}
+
+#[cfg(test)]
+mod preload_tests {
+    use super::*;
+    use crate::generate_signing_key;
+
+    #[async_std::test]
+    async fn preload_can_install_keypair_before_open_like_javascript() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let key = public.to_bytes();
+        let pair = PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        };
+        let storage = Storage::new_memory().await.unwrap();
+
+        let core = HypercoreBuilder::new(storage)
+            .key(key)
+            .build_with_preload(move |builder| {
+                let pair = pair.clone();
+                async move { builder.key_pair(pair) }
+            })
+            .await
+            .unwrap();
+
+        assert!(core.writable());
+        assert_eq!(core.key(), &key);
     }
 }

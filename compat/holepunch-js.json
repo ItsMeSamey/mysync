@@ -31,7 +31,7 @@
       ],
       "wire_storage": "exact",
       "feature_state": "implemented-unverified",
-      "notes": "Existing compat/ledger.json covers storage, sessions and live replication. The pinned 11.35.2 public-surface audit now includes session-constructor manifest installation on the shared Core with JS ordering relative to userData preserved, snapshot(opts) option forwarding with snapshot forced true, process-global recovery-peer filtering by authenticated remote Noise public keys rather than local PeerId values, treeHashFromStorage queries that do not trigger sparse replication, the public DefaultEncryption provider/key-derivation facade, closed ordinary destination-session commit delegation through a still-live shared default state, the same retained-state rule for public recover(), the pinned `SMALL_WANTS = 1` / `enable(flag)` process-global default for newly created want trackers while retaining an explicit Rust per-core override, Download range attachment through a closed session handle while another strong session keeps the shared Core live, the same retained-Core admission rule for replication attachment/traffic, and the async append `postappend` hook with post-publication/pre-event ordering. Public API behavior still needs exhaustive current-upstream enumeration before package-level parity can be claimed.",
+      "notes": "Existing compat/ledger.json covers storage, sessions and live replication. The pinned 11.35.2 public-surface audit now includes session-constructor manifest installation on the shared Core with JS ordering relative to userData preserved, snapshot(opts) option forwarding with snapshot forced true, process-global recovery-peer filtering by authenticated remote Noise public keys rather than local PeerId values, treeHashFromStorage queries that do not trigger sparse replication, the public DefaultEncryption provider/key-derivation facade, closed ordinary destination-session commit delegation through a still-live shared default state, the same retained-state rule for public recover(), the pinned `SMALL_WANTS = 1` / `enable(flag)` process-global default for newly created want trackers while retaining an explicit Rust per-core override, Download range attachment through a closed session handle while another strong session keeps the shared Core live, the same retained-Core admission rule for replication attachment/traffic, the async append `postappend` hook with post-publication/pre-event ordering, plus an async `build_with_preload` transformer that can override the complete exposed Rust constructor builder before the one storage open. Public API behavior still needs exhaustive current-upstream enumeration before package-level parity can be claimed.",
       "features": {
         "session-constructor-manifest": "implemented-unverified",
         "snapshot-options": "implemented-unverified",
@@ -43,7 +43,8 @@
         "small-wants-global-feature-flag": "implemented-unverified",
         "closed-session-download": "implemented-unverified",
         "closed-session-replication-attach": "implemented-unverified",
-        "append-postappend-hook": "implemented-unverified"
+        "append-postappend-hook": "implemented-unverified",
+        "constructor-preload": "superior-equivalent"
       }
     },
     {

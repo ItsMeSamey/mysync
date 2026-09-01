@@ -479,7 +479,122 @@
         "resource-gc": "implemented-unverified",
         "discoveryKey-open": "implemented-unverified",
         "full-hypercore-option-forwarding": "implemented-unverified",
-        "get-preload": "implemented-unverified"
+        "get-preload": "implemented-unverified",
+        "getAuth": "implemented-unverified",
+        "retained-storage-after-child-close": "implemented-unverified"
+      },
+      "public_surface_audit": {
+        "instance": {
+          "watch": {
+            "status": "implemented-unverified",
+            "rust": "Corestore::watch / CorestoreWatchHandle"
+          },
+          "unwatch": {
+            "status": "implemented-unverified",
+            "rust": "Corestore::unwatch / CorestoreWatchHandle::unwatch"
+          },
+          "notifyGroup": {
+            "status": "implemented-unverified",
+            "rust": "Corestore::notify_group"
+          },
+          "findingPeers": {
+            "status": "implemented-unverified",
+            "rust": "Corestore::finding_peers"
+          },
+          "audit": {
+            "status": "gap",
+            "note": "Pinned Corestore audit() yields per-core Hypercore audits; the low-level CorestoreHandle::audit is a different HypercoreStorage manifest-v0 repair operation."
+          },
+          "suspend": {
+            "status": "implemented-unverified",
+            "rust": "Corestore::suspend"
+          },
+          "resume": {
+            "status": "implemented-unverified",
+            "rust": "Corestore::resume"
+          },
+          "session": {
+            "status": "partial",
+            "rust": "Corestore::session",
+            "note": "Session sharing exists, but Corestore session constructor options such as manifestVersion/namespace/readOnly/active are not yet modeled as one typed option set."
+          },
+          "namespace": {
+            "status": "implemented-unverified",
+            "rust": "Corestore::namespace"
+          },
+          "list": {
+            "status": "superior-equivalent",
+            "rust": "Corestore::list / list_namespace",
+            "note": "Rust returns typed bounded results instead of a JS stream."
+          },
+          "getAuth": {
+            "status": "implemented-unverified",
+            "rust": "Corestore::get_auth"
+          },
+          "staticify": {
+            "status": "gap"
+          },
+          "get": {
+            "status": "implemented-unverified",
+            "rust": "Corestore::get / CorestoreGetOptions"
+          },
+          "createKeyPair": {
+            "status": "implemented-unverified",
+            "rust": "Corestore::create_key_pair"
+          },
+          "replicate": {
+            "status": "superior-equivalent",
+            "rust": "Corestore::create_protocol_mux / CorestoreProtocolMux",
+            "note": "Caller owns the encrypted duplex transport instead of Corestore constructing a JS stream."
+          },
+          "ready": {
+            "status": "superior-equivalent",
+            "rust": "Corestore::open",
+            "note": "Corestore storage/seed open is synchronous at factory construction."
+          },
+          "close": {
+            "status": "partial",
+            "rust": "Corestore::close",
+            "note": "Session/core shutdown is implemented, but the physical RocksDB/DeviceFile lifetime remains Arc/drop-owned instead of being explicitly closed by root close()."
+          }
+        },
+        "properties": {
+          "primaryKey": {
+            "status": "implemented-unverified",
+            "rust": "Corestore::primary_key"
+          },
+          "namespace": {
+            "status": "implemented-unverified",
+            "rust": "Corestore::namespace_key"
+          },
+          "manifestVersion": {
+            "status": "gap"
+          },
+          "readOnly": {
+            "status": "gap"
+          },
+          "globalCache": {
+            "status": "partial",
+            "note": "Per-core globalCache forwarding exists, but the Corestore-level inherited property/constructor option is not yet modeled."
+          },
+          "active": {
+            "status": "gap",
+            "note": "Pinned Corestore-level active gates aggregate replication attachment independently of Hypercore session activity."
+          }
+        },
+        "constructor_options": {
+          "primaryKey-unsafe": "gap",
+          "id": "partial",
+          "allowBackup": "partial",
+          "readOnly-writable": "gap",
+          "wait": "partial",
+          "treeCache": "gap",
+          "globalCache": "gap",
+          "namespace": "gap",
+          "manifestVersion": "gap",
+          "suspend": "gap",
+          "active": "gap"
+        }
       },
       "oracle": "tests/corestore_js_interop.rs::high_level_corestore_factory_roundtrips_with_corestore_7_12_2",
       "notes": "CorestoreGetOptions now forwards the option subset that pinned Corestore 7.12.2 actually passes into Hypercore/Core: session encryption/encryptionKey/isBlockKey, valueEncoding, exclusive, manifest, keyPair, onwait, pushOnly, wait/timeout/active/writable and core linger/allowFork/allowPush/inflightRange/force/createIfMissing/overwrite/legacy/group/globalCache. get_with_preload preserves the pinned fallible preload override before selector/open work. Corestore 7.12.2 itself does not forward Hypercore encodeBatch/onseq through get(), so Rust intentionally does not manufacture those options. Typed Corestore watch handles now mirror CoreTracker watch/unwatch semantics: callbacks observe only newly tracked underlying cores, repeated get() sessions do not replay, and closing the owning Corestore session removes its registrations. Topic-specific notify_group handles and a typed store-wide group-active receiver now fan out authenticated grouped-core head changes from the underlying Hypercore, matching Corestore 7.12.2 ongroupupdate routing. CorestoreProtocolMux is the caller-owned-encrypted-transport equivalent of aggregate replicate(): it multiplexes every downloading tracked core over one Protomux transport, lazily opens stored cores for incoming discovery keys, rejects unknown cores, preserves independent local/remote channel ids, and can propagate the authenticated remote transport public key into every Hypercore channel. Corestore suspend/resume now drains and blocks Rust Corestore DB I/O, pauses/continues RocksDB background work, and releases/reacquires the DeviceFile lock in pinned order. Holepunch rocksdb-native additionally suspends its custom filesystem object; rust-rocksdb exposes no corresponding filesystem-suspend hook, so this remains implemented-unverified."

@@ -23,7 +23,7 @@ use crate::{
         EncryptionProvider, FindingPeers, PeerEvent, ProtocolChannel, SessionGcHook, SessionHook,
         SessionOptions, SharedCore, ValueEncoding,
     },
-    storage::{CorestoreHandle, derive_corestore_namespace},
+    storage::{CorestoreAuth, CorestoreHandle, derive_corestore_namespace},
 };
 use crate::replication::protomux::Frame;
 
@@ -694,21 +694,41 @@ impl Corestore {
 
     /// Derive the deterministic named-core keypair for this namespace.
     pub fn create_key_pair(&self, name: impl AsRef<[u8]>) -> Result<PartialKeypair, HypercoreError> {
-        self.ensure_open()?;
+        self.ensure_storage_live()?;
         self.inner.storage.create_key_pair(self.namespace, name)
+    }
+
+    /// Return the persistent Corestore primary key.
+    ///
+    /// Like pinned Corestore `primaryKey`, this remains readable from a closed child
+    /// while its root store is still live.
+    pub fn primary_key(&self) -> Result<[u8; 32], HypercoreError> {
+        self.ensure_storage_live()?;
+        self.inner.storage.primary_key()
+    }
+
+    /// Read one stored core's authentication record without opening a Hypercore session.
+    ///
+    /// This is the typed Rust equivalent of Corestore 7.12.2 `getAuth(discoveryKey)`.
+    pub fn get_auth(
+        &self,
+        discovery_key: [u8; 32],
+    ) -> Result<Option<CorestoreAuth>, HypercoreError> {
+        self.ensure_storage_live()?;
+        self.inner.storage.get_auth(discovery_key)
     }
 
     /// List every core stored in the shared Corestore.
     ///
     /// This matches Corestore JS `store.list()` with no namespace argument.
     pub fn list(&self) -> Result<Vec<[u8; 32]>, HypercoreError> {
-        self.ensure_open()?;
+        self.ensure_storage_live()?;
         self.inner.storage.discovery_keys()
     }
 
     /// List named cores for an explicit Corestore namespace.
     pub fn list_namespace(&self, namespace: [u8; 32]) -> Result<Vec<[u8; 32]>, HypercoreError> {
-        self.ensure_open()?;
+        self.ensure_storage_live()?;
         self.inner.storage.list_namespace(namespace)
     }
 
@@ -766,13 +786,13 @@ impl Corestore {
     /// background work, releases the DeviceFile lock, and blocks later database I/O
     /// until [`Corestore::resume`] completes.
     pub async fn suspend(&self) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
+        self.ensure_storage_live()?;
         self.inner.storage.suspend()
     }
 
     /// Resume shared physical Corestore storage after [`Corestore::suspend`].
     pub async fn resume(&self) -> Result<(), HypercoreError> {
-        self.ensure_open()?;
+        self.ensure_storage_live()?;
         self.inner.storage.resume()
     }
 
@@ -1235,6 +1255,15 @@ impl Corestore {
         registry.handles.push(core.clone());
     }
 
+    fn ensure_storage_live(&self) -> Result<(), HypercoreError> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(HypercoreError::SessionClosed {
+                context: "Corestore root is closed".into(),
+            });
+        }
+        Ok(())
+    }
+
     fn ensure_open(&self) -> Result<(), HypercoreError> {
         if self.closed.load(Ordering::Acquire) || self.inner.closed.load(Ordering::Acquire) {
             return Err(HypercoreError::SessionClosed {
@@ -1419,6 +1448,34 @@ mod tests {
 
         child.close().await.unwrap();
         store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_child_retains_storage_surface_while_root_is_live() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let child = store.session().unwrap();
+        let core = store.get_by_name("retained-storage").await.unwrap();
+        let discovery_key = core.discovery_key().await.unwrap();
+        let primary_key = store.primary_key().unwrap();
+
+        child.close().await.unwrap();
+
+        assert_eq!(child.primary_key().unwrap(), primary_key);
+        assert!(child.list().unwrap().contains(&discovery_key));
+        assert!(child.get_auth(discovery_key).unwrap().is_some());
+        assert!(child.create_key_pair("retained-storage").is_ok());
+
+        child.suspend().await.unwrap();
+        assert!(store.is_suspended());
+        child.resume().await.unwrap();
+        assert!(!store.is_suspended());
+
+        store.close().await.unwrap();
+        assert!(matches!(
+            child.list(),
+            Err(HypercoreError::SessionClosed { .. })
+        ));
     }
 
     #[tokio::test]

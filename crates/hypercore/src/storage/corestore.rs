@@ -25,7 +25,8 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, Weak,
+        Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, RwLock as StdRwLock,
+        RwLockReadGuard, Weak,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -245,13 +246,11 @@ impl DiscoveryKeyCursor {
         if self.done {
             return Ok(None);
         }
-        let _io = self.db.enter_io();
-        let cf = self.db.cf()?;
+        let _io = self.db.enter_io()?;
+        let db = self.db.access()?;
+        let cf = db.cf()?;
         let start = self.after.as_deref().unwrap_or(&self.prefix);
-        for row in self
-            .db
-            .db
-            .iterator_cf(cf, IteratorMode::From(start, Direction::Forward))
+        for row in db.iterator_cf(cf, IteratorMode::From(start, Direction::Forward))
         {
             let (key, _) = row.map_err(rocks_error)?;
             if !key.starts_with(&self.prefix) {
@@ -294,13 +293,11 @@ impl AliasCursor {
         if self.done {
             return Ok(None);
         }
-        let _io = self.db.enter_io();
-        let cf = self.db.cf()?;
+        let _io = self.db.enter_io()?;
+        let db = self.db.access()?;
+        let cf = db.cf()?;
         let start = self.after.as_deref().unwrap_or(&self.prefix);
-        for row in self
-            .db
-            .db
-            .iterator_cf(cf, IteratorMode::From(start, Direction::Forward))
+        for row in db.iterator_cf(cf, IteratorMode::From(start, Direction::Forward))
         {
             let (key, value) = row.map_err(rocks_error)?;
             if !key.starts_with(&self.prefix) {
@@ -352,19 +349,27 @@ impl CorestoreHandle {
         let mut registry = lock_unpoison(registry);
         registry.retain(|_, weak| weak.strong_count() != 0);
         if let Some(existing) = registry.get(&root).and_then(Weak::upgrade) {
-            if existing.sync != config.sync
-                || existing.blob_file_size != config.blob_file_size
-                || existing.id != config.id
-                || existing.read_only != config.read_only
-                || existing.allow_backup != config.allow_backup
-                || existing.tree_cache.max_size() != config.tree_cache_max_size
-            {
-                return Err(HypercoreError::InvalidOperation {
-                    context: "Corestore path is already open with different RocksDB settings"
-                        .into(),
-                });
+            if existing.is_closed() {
+                // `is_closed` includes the Closing phase. Wait until the old native
+                // DB and DeviceFile are actually released before reopening this path;
+                // otherwise a concurrent reopen could race RocksDB/DeviceFile locks.
+                existing.wait_closed();
+                registry.remove(&root);
+            } else {
+                if existing.sync != config.sync
+                    || existing.blob_file_size != config.blob_file_size
+                    || existing.id != config.id
+                    || existing.read_only != config.read_only
+                    || existing.allow_backup != config.allow_backup
+                    || existing.tree_cache.max_size() != config.tree_cache_max_size
+                {
+                    return Err(HypercoreError::InvalidOperation {
+                        context: "Corestore path is already open with different RocksDB settings"
+                            .into(),
+                    });
+                }
+                return Ok(Self { inner: existing });
             }
-            return Ok(Self { inner: existing });
         }
         let db = Arc::new(CorestoreDb::open(root.clone(), &config)?);
         registry.insert(root, Arc::downgrade(&db));
@@ -393,6 +398,20 @@ impl CorestoreHandle {
     /// Whether this shared physical Corestore is suspended or changing suspension state.
     pub fn is_suspended(&self) -> bool {
         self.inner.is_suspended()
+    }
+
+    /// Explicitly close the shared physical RocksDB and DeviceFile resources.
+    ///
+    /// Existing clones remain valid Rust values but all subsequent I/O through
+    /// them fails. A new [`CorestoreHandle::open`] for the same path creates a
+    /// fresh physical database even while stale clones are still alive.
+    pub fn close(&self) -> Result<(), HypercoreError> {
+        self.inner.close()
+    }
+
+    /// Whether this physical Corestore allocation has begun or completed close.
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
     }
 
     /// Discovery key marked as the Corestore default core, if one exists.
@@ -1144,6 +1163,8 @@ enum CorestoreIoPhase {
     Suspending,
     Suspended,
     Resuming,
+    Closing,
+    Closed,
 }
 
 #[derive(Debug)]
@@ -1178,16 +1199,25 @@ impl CorestoreIoGate {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn enter(&self) -> CorestoreIoGuard<'_> {
+    fn enter(&self) -> Result<CorestoreIoGuard<'_>, HypercoreError> {
         let mut state = lock_unpoison(&self.state);
-        while state.phase != CorestoreIoPhase::Active {
-            state = self.wait(state);
+        loop {
+            match state.phase {
+                CorestoreIoPhase::Active => {
+                    state.active = state.active.saturating_add(1);
+                    return Ok(CorestoreIoGuard { gate: self });
+                }
+                CorestoreIoPhase::Closing | CorestoreIoPhase::Closed => {
+                    return Err(corestore_closed_error());
+                }
+                CorestoreIoPhase::Suspending
+                | CorestoreIoPhase::Suspended
+                | CorestoreIoPhase::Resuming => state = self.wait(state),
+            }
         }
-        state.active = state.active.saturating_add(1);
-        CorestoreIoGuard { gate: self }
     }
 
-    fn begin_suspend(&self) -> bool {
+    fn begin_suspend(&self) -> Result<bool, HypercoreError> {
         let mut state = lock_unpoison(&self.state);
         loop {
             match state.phase {
@@ -1196,11 +1226,14 @@ impl CorestoreIoGate {
                     while state.active != 0 {
                         state = self.wait(state);
                     }
-                    return true;
+                    return Ok(true);
                 }
-                CorestoreIoPhase::Suspended => return false,
+                CorestoreIoPhase::Suspended => return Ok(false),
                 CorestoreIoPhase::Suspending | CorestoreIoPhase::Resuming => {
                     state = self.wait(state);
+                }
+                CorestoreIoPhase::Closing | CorestoreIoPhase::Closed => {
+                    return Err(corestore_closed_error());
                 }
             }
         }
@@ -1217,17 +1250,20 @@ impl CorestoreIoGate {
         self.changed.notify_all();
     }
 
-    fn begin_resume(&self) -> bool {
+    fn begin_resume(&self) -> Result<bool, HypercoreError> {
         let mut state = lock_unpoison(&self.state);
         loop {
             match state.phase {
                 CorestoreIoPhase::Suspended => {
                     state.phase = CorestoreIoPhase::Resuming;
-                    return true;
+                    return Ok(true);
                 }
-                CorestoreIoPhase::Active => return false,
+                CorestoreIoPhase::Active => return Ok(false),
                 CorestoreIoPhase::Suspending | CorestoreIoPhase::Resuming => {
                     state = self.wait(state);
+                }
+                CorestoreIoPhase::Closing | CorestoreIoPhase::Closed => {
+                    return Err(corestore_closed_error());
                 }
             }
         }
@@ -1244,11 +1280,60 @@ impl CorestoreIoGate {
         self.changed.notify_all();
     }
 
+    fn begin_close(&self) -> bool {
+        let mut state = lock_unpoison(&self.state);
+        loop {
+            match state.phase {
+                CorestoreIoPhase::Active | CorestoreIoPhase::Suspended => {
+                    state.phase = CorestoreIoPhase::Closing;
+                    while state.active != 0 {
+                        state = self.wait(state);
+                    }
+                    return true;
+                }
+                CorestoreIoPhase::Closing => state = self.wait(state),
+                CorestoreIoPhase::Closed => return false,
+                CorestoreIoPhase::Suspending | CorestoreIoPhase::Resuming => {
+                    state = self.wait(state);
+                }
+            }
+        }
+    }
+
+    fn finish_close(&self) {
+        let mut state = lock_unpoison(&self.state);
+        debug_assert_eq!(state.phase, CorestoreIoPhase::Closing);
+        debug_assert_eq!(state.active, 0);
+        state.phase = CorestoreIoPhase::Closed;
+        self.changed.notify_all();
+    }
+
+    fn is_closed(&self) -> bool {
+        matches!(
+            lock_unpoison(&self.state).phase,
+            CorestoreIoPhase::Closing | CorestoreIoPhase::Closed
+        )
+    }
+
+    fn wait_closed(&self) {
+        let mut state = lock_unpoison(&self.state);
+        while state.phase == CorestoreIoPhase::Closing {
+            state = self.wait(state);
+        }
+        debug_assert_eq!(state.phase, CorestoreIoPhase::Closed);
+    }
+
     fn is_suspended(&self) -> bool {
         matches!(
             lock_unpoison(&self.state).phase,
             CorestoreIoPhase::Suspending | CorestoreIoPhase::Suspended | CorestoreIoPhase::Resuming
         )
+    }
+}
+
+fn corestore_closed_error() -> HypercoreError {
+    HypercoreError::InvalidOperation {
+        context: "Corestore storage is closed".into(),
     }
 }
 
@@ -1269,17 +1354,44 @@ impl Drop for CorestoreIoGuard<'_> {
 
 struct CorestoreDb {
     root: PathBuf,
-    db: DB,
+    db: StdRwLock<Option<DB>>,
     sync: bool,
     blob_file_size: u64,
     id: Option<String>,
     allow_backup: bool,
     read_only: bool,
-    device_file: Option<CorestoreDeviceFile>,
+    device_file: StdMutex<Option<CorestoreDeviceFile>>,
     tree_cache: Arc<CorestoreTreeCache>,
+    snapshots: StdMutex<Vec<Weak<CorestoreSnapshotReader>>>,
     io: CorestoreIoGate,
     write_lock: StdMutex<()>,
 }
+
+struct CorestoreDbAccess<'a> {
+    guard: RwLockReadGuard<'a, Option<DB>>,
+}
+
+impl Deref for CorestoreDbAccess<'_> {
+    type Target = DB;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard
+            .as_ref()
+            .expect("CorestoreDbAccess is only constructed for an open database")
+    }
+}
+
+impl CorestoreDbAccess<'_> {
+    fn cf(&self) -> Result<&rocksdb::ColumnFamily, HypercoreError> {
+        self.cf_handle(COLUMN_FAMILY)
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Corestore RocksDB column family is missing".into(),
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CorestoreCf;
 
 trait CorestoreReader: Send + Sync + fmt::Debug {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError>;
@@ -1383,6 +1495,21 @@ enum SnapshotCommand {
     Stop,
 }
 
+fn reject_snapshot_command(command: SnapshotCommand, context: String) {
+    match command {
+        SnapshotCommand::Get { reply, .. } => {
+            let _ = reply.send(Err(context));
+        }
+        SnapshotCommand::ScanPrefix { reply, .. } => {
+            let _ = reply.send(Err(context));
+        }
+        SnapshotCommand::ScanPrefixPage { reply, .. } => {
+            let _ = reply.send(Err(context));
+        }
+        SnapshotCommand::Stop => {}
+    }
+}
+
 /// RocksDB snapshots borrow their DB handle. Keep both on a dedicated worker
 /// thread so the snapshot can own one stable sequence point without unsafe
 /// self-references or checkpoint-directory copies.
@@ -1402,26 +1529,49 @@ impl CorestoreSnapshotReader {
     fn new(db: Arc<CorestoreDb>) -> Result<Arc<Self>, HypercoreError> {
         let (tx, rx) = mpsc::sync_channel(SNAPSHOT_COMMAND_QUEUE);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let worker_db = Arc::clone(&db);
         let worker = std::thread::Builder::new()
             .name("hypercore-corestore-snapshot".into())
             .spawn(move || {
-                let (snapshot, cf) = {
-                    let _io = db.enter_io();
-                    let snapshot = db.db.snapshot();
-                    let Some(cf) = db.db.cf_handle(COLUMN_FAMILY) else {
-                        let _ = ready_tx
-                            .send(Err("Corestore RocksDB column family is missing".to_string()));
+                let opening_io = match worker_db.enter_io() {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error.to_string()));
                         return;
-                    };
-                    (snapshot, cf)
+                    }
                 };
+                // Keep this read guard for the full worker lifetime. The snapshot
+                // borrows RocksDB, so root close first stops every registered
+                // snapshot worker and only then takes the DB write guard to drop it.
+                let db = match worker_db.access() {
+                    Ok(db) => db,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                let snapshot = db.snapshot();
+                let cf = match db.cf() {
+                    Ok(cf) => cf,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                drop(opening_io);
                 let _ = ready_tx.send(Ok(()));
                 while let Ok(command) = rx.recv() {
                     let command = match command {
                         SnapshotCommand::Stop => break,
                         command => command,
                     };
-                    let _io = db.enter_io();
+                    let _io = match worker_db.enter_io() {
+                        Ok(guard) => guard,
+                        Err(error) => {
+                            reject_snapshot_command(command, error.to_string());
+                            continue;
+                        }
+                    };
                     match command {
                         SnapshotCommand::Get { key, reply } => {
                             let result =
@@ -1495,10 +1645,12 @@ impl CorestoreSnapshotReader {
                 context: "Corestore snapshot worker exited during initialization".into(),
             })?
             .map_err(|context| HypercoreError::InvalidOperation { context })?;
-        Ok(Arc::new(Self {
+        let reader = Arc::new(Self {
             tx,
             worker: StdMutex::new(Some(worker)),
-        }))
+        });
+        db.register_snapshot(&reader);
+        Ok(reader)
     }
 
     fn request<T>(
@@ -1517,6 +1669,14 @@ impl CorestoreSnapshotReader {
                 context: "Corestore snapshot worker closed before replying".into(),
             })?
             .map_err(|context| HypercoreError::InvalidOperation { context })
+    }
+
+    fn shutdown(&self) {
+        let worker = lock_unpoison(&self.worker).take();
+        if let Some(worker) = worker {
+            let _ = self.tx.send(SnapshotCommand::Stop);
+            let _ = worker.join();
+        }
     }
 }
 
@@ -1566,15 +1726,7 @@ impl CorestoreReader for CorestoreSnapshotReader {
 
 impl Drop for CorestoreSnapshotReader {
     fn drop(&mut self) {
-        let _ = self.tx.send(SnapshotCommand::Stop);
-        if let Some(worker) = self
-            .worker
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            let _ = worker.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -1602,9 +1754,9 @@ pub(crate) struct CorestoreBatch {
 }
 
 impl CorestoreBatch {
-    fn put_cf<K: AsRef<[u8]>, V: AsRef<[u8]>>(
+    fn put_cf<C, K: AsRef<[u8]>, V: AsRef<[u8]>>(
         &mut self,
-        _cf: &rocksdb::ColumnFamily,
+        _cf: C,
         key: K,
         value: V,
     ) {
@@ -1614,11 +1766,11 @@ impl CorestoreBatch {
         ));
     }
 
-    fn delete_cf<K: AsRef<[u8]>>(&mut self, _cf: &rocksdb::ColumnFamily, key: K) {
+    fn delete_cf<C, K: AsRef<[u8]>>(&mut self, _cf: C, key: K) {
         Arc::make_mut(&mut self.ops).push(CorestoreOp::Delete(Arc::from(key.as_ref())));
     }
 
-    fn delete_range_cf<K: AsRef<[u8]>>(&mut self, _cf: &rocksdb::ColumnFamily, from: K, to: K) {
+    fn delete_range_cf<C, K: AsRef<[u8]>>(&mut self, _cf: C, from: K, to: K) {
         Arc::make_mut(&mut self.ops).push(CorestoreOp::DeleteRange(
             Arc::from(from.as_ref()),
             Arc::from(to.as_ref()),
@@ -2317,14 +2469,15 @@ impl CorestoreDb {
         };
         let this = Self {
             root,
-            db,
+            db: StdRwLock::new(Some(db)),
             sync: config.sync,
             blob_file_size: config.blob_file_size,
             id: config.id.clone(),
             allow_backup: config.allow_backup,
             read_only: config.read_only,
-            device_file,
+            device_file: StdMutex::new(device_file),
             tree_cache: Arc::new(CorestoreTreeCache::new(config.tree_cache_max_size)),
+            snapshots: StdMutex::new(Vec::new()),
             io: CorestoreIoGate::new(),
             write_lock: StdMutex::new(()),
         };
@@ -2534,29 +2687,82 @@ impl CorestoreDb {
         Ok(())
     }
 
-    fn cf(&self) -> Result<&rocksdb::ColumnFamily, HypercoreError> {
-        self.db
-            .cf_handle(COLUMN_FAMILY)
-            .ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "Corestore RocksDB column family is missing".into(),
-            })
+    fn access(&self) -> Result<CorestoreDbAccess<'_>, HypercoreError> {
+        let guard = self
+            .db
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            return Err(corestore_closed_error());
+        }
+        Ok(CorestoreDbAccess { guard })
     }
 
-    fn enter_io(&self) -> CorestoreIoGuard<'_> {
+    fn cf(&self) -> Result<CorestoreCf, HypercoreError> {
+        if self.io.is_closed() {
+            return Err(corestore_closed_error());
+        }
+        Ok(CorestoreCf)
+    }
+
+    fn enter_io(&self) -> Result<CorestoreIoGuard<'_>, HypercoreError> {
         self.io.enter()
     }
 
+    fn register_snapshot(&self, snapshot: &Arc<CorestoreSnapshotReader>) {
+        let mut snapshots = lock_unpoison(&self.snapshots);
+        snapshots.retain(|snapshot| snapshot.strong_count() != 0);
+        snapshots.push(Arc::downgrade(snapshot));
+    }
+
+    fn close(&self) -> Result<(), HypercoreError> {
+        if !self.io.begin_close() {
+            return Ok(());
+        }
+
+        // Snapshot workers retain a RocksDB snapshot and therefore a DB read
+        // guard for their full lifetime. Drain them before taking the write
+        // guard that removes the physical DB from this still-shared allocation.
+        let snapshots = {
+            let mut registered = lock_unpoison(&self.snapshots);
+            let live = registered.iter().filter_map(Weak::upgrade).collect::<Vec<_>>();
+            registered.clear();
+            live
+        };
+        for snapshot in snapshots {
+            snapshot.shutdown();
+        }
+
+        // rust-rocksdb closes its native database when DB is dropped. Stale
+        // CorestoreHandle/core/atom Arcs keep only this wrapper alive and are
+        // rejected by the I/O gate after the physical resources are released.
+        let db = self
+            .db
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(db);
+        // hypercore-storage 3.2.0 destroys the store-wide Xache after closing
+        // RocksDB and closes DeviceFile last.
+        self.tree_cache.clear();
+        drop(lock_unpoison(&self.device_file).take());
+        self.io.finish_close();
+        Ok(())
+    }
+
     fn suspend(&self) -> Result<(), HypercoreError> {
-        if !self.io.begin_suspend() {
+        if !self.io.begin_suspend()? {
             return Ok(());
         }
 
         let result = (|| {
-            self.db.pause_background_work().map_err(rocks_error)?;
-            if let Some(device_file) = self.device_file.as_ref()
+            let db = self.access()?;
+            db.pause_background_work().map_err(rocks_error)?;
+            let device_file = lock_unpoison(&self.device_file);
+            if let Some(device_file) = device_file.as_ref()
                 && let Err(error) = device_file.suspend()
             {
-                let _ = self.db.continue_background_work();
+                let _ = db.continue_background_work();
                 return Err(error);
             }
             Ok(())
@@ -2566,16 +2772,18 @@ impl CorestoreDb {
     }
 
     fn resume(&self) -> Result<(), HypercoreError> {
-        if !self.io.begin_resume() {
+        if !self.io.begin_resume()? {
             return Ok(());
         }
 
         let result = (|| {
-            if let Some(device_file) = self.device_file.as_ref() {
+            let db = self.access()?;
+            let device_file = lock_unpoison(&self.device_file);
+            if let Some(device_file) = device_file.as_ref() {
                 device_file.resume()?;
             }
-            if let Err(error) = self.db.continue_background_work().map_err(rocks_error) {
-                if let Some(device_file) = self.device_file.as_ref() {
+            if let Err(error) = db.continue_background_work().map_err(rocks_error) {
+                if let Some(device_file) = device_file.as_ref() {
                     let _ = device_file.suspend();
                 }
                 return Err(error);
@@ -2590,9 +2798,18 @@ impl CorestoreDb {
         self.io.is_suspended()
     }
 
+    fn is_closed(&self) -> bool {
+        self.io.is_closed()
+    }
+
+    fn wait_closed(&self) {
+        self.io.wait_closed();
+    }
+
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
-        let _io = self.enter_io();
-        self.db.get_cf(self.cf()?, key).map_err(rocks_error)
+        let _io = self.enter_io()?;
+        let db = self.access()?;
+        db.get_cf(db.cf()?, key).map_err(rocks_error)
     }
 
     fn write(&self, batch: &CorestoreBatch) -> Result<(), HypercoreError> {
@@ -2608,8 +2825,9 @@ impl CorestoreDb {
                 context: "Corestore storage is read-only".into(),
             });
         }
-        let _io = self.enter_io();
-        let cf = self.cf()?;
+        let _io = self.enter_io()?;
+        let db = self.access()?;
+        let cf = db.cf()?;
         let batches_for_cache = batches.into_iter().collect::<Vec<_>>();
         let mut rocks = RocksWriteBatch::default();
         for batch in &batches_for_cache {
@@ -2628,7 +2846,7 @@ impl CorestoreDb {
         let mut opts = WriteOptions::default();
         opts.set_sync(self.sync);
         let cache_write = self.tree_cache.begin_write();
-        let write_result = self.db.write_opt(&rocks, &opts).map_err(rocks_error);
+        let write_result = db.write_opt(&rocks, &opts).map_err(rocks_error);
         for batch in batches_for_cache {
             for op in batch.ops.iter() {
                 match op {
@@ -2652,9 +2870,10 @@ impl CorestoreDb {
                 context: "Corestore storage is read-only".into(),
             });
         }
-        let _io = self.enter_io();
-        let cf = self.cf()?;
-        self.db.compact_range_cf(cf, Some(start), Some(end));
+        let _io = self.enter_io()?;
+        let db = self.access()?;
+        let cf = db.cf()?;
+        db.compact_range_cf(cf, Some(start), Some(end));
         Ok(())
     }
 
@@ -2672,13 +2891,11 @@ impl CorestoreDb {
     }
 
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
-        let _io = self.enter_io();
-        let cf = self.cf()?;
+        let _io = self.enter_io()?;
+        let db = self.access()?;
+        let cf = db.cf()?;
         let mut rows = Vec::new();
-        for row in self
-            .db
-            .iterator_cf(cf, IteratorMode::From(prefix, Direction::Forward))
-        {
+        for row in db.iterator_cf(cf, IteratorMode::From(prefix, Direction::Forward)) {
             let (key, value) = row.map_err(rocks_error)?;
             if !key.starts_with(prefix) {
                 break;
@@ -2704,14 +2921,7 @@ impl CorestoreDb {
         let prefix = key_parts(&[TL_CORE_BY_DKEY]);
         let mut batch = CorestoreBatch::default();
         let mut pending = 0usize;
-        for row in self
-            .db
-            .iterator_cf(cf, IteratorMode::From(&prefix, Direction::Forward))
-        {
-            let (key, value) = row.map_err(rocks_error)?;
-            if !key.starts_with(&prefix) {
-                break;
-            }
+        for (_, value) in self.scan_prefix(&prefix)? {
             let core = decode_core_record(&value)?;
             let hints_key = key_hints(core.data_pointer);
             let mut hints = self
@@ -2734,6 +2944,7 @@ impl CorestoreDb {
         std::fs::remove_file(marker)?;
         Ok(())
     }
+
 }
 
 fn should_recover(error: &str) -> bool {
@@ -2775,11 +2986,10 @@ impl CorestoreReader for CorestoreDb {
         prefix: &[u8],
         visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError>,
     ) -> Result<(), HypercoreError> {
-        let _io = self.enter_io();
-        let cf = self.cf()?;
-        for row in self
-            .db
-            .iterator_cf(cf, IteratorMode::From(prefix, Direction::Forward))
+        let _io = self.enter_io()?;
+        let db = self.access()?;
+        let cf = db.cf()?;
+        for row in db.iterator_cf(cf, IteratorMode::From(prefix, Direction::Forward))
         {
             let (key, value) = row.map_err(rocks_error)?;
             if !key.starts_with(prefix) {
@@ -3935,6 +4145,12 @@ impl CorestoreTreeCache {
         state.tick = tick;
         state.entries.insert(key.clone(), TreeCacheEntry { node, touched: tick });
         state.order.insert(tick, key);
+    }
+
+    fn clear(&self) {
+        let mut state = lock_unpoison(&self.state);
+        state.entries.clear();
+        state.order.clear();
     }
 
     fn invalidate_key(&self, key: &[u8]) {
@@ -8722,6 +8938,39 @@ mod tests {
             Some(&b"before"[..])
         );
         assert!(snapshot.compact().await.is_err());
+    }
+
+    #[test]
+    fn explicit_root_storage_close_rejects_stale_handles_and_reopens_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = CorestoreHandle::open(directory.path()).unwrap();
+        let stale = handle.clone();
+        let primary_key = handle.primary_key().unwrap();
+
+        handle.close().unwrap();
+        assert!(handle.is_closed());
+        assert!(stale.is_closed());
+        assert!(stale.seed().is_err());
+
+        // Keep `stale` alive while reopening. The process-wide registry must not
+        // resurrect the allocation whose native DB and DeviceFile were closed.
+        let reopened = CorestoreHandle::open(directory.path()).unwrap();
+        assert!(!reopened.is_closed());
+        assert!(!Arc::ptr_eq(&stale.inner, &reopened.inner));
+        assert_eq!(reopened.primary_key().unwrap(), primary_key);
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn explicit_root_storage_close_stops_snapshot_worker_before_db_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = CorestoreHandle::open(directory.path()).unwrap();
+        handle.primary_key().unwrap();
+        let snapshot = CorestoreSnapshotReader::new(Arc::clone(&handle.inner)).unwrap();
+
+        assert!(snapshot.get(&key_store_head()).unwrap().is_some());
+        handle.close().unwrap();
+        assert!(snapshot.get(&key_store_head()).is_err());
     }
 
     #[test]

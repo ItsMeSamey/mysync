@@ -288,6 +288,12 @@ struct CorestoreSessionRegistry {
 }
 
 #[derive(Debug)]
+struct CorestoreChildRegistration {
+    closed: Weak<AtomicBool>,
+    session_registry: Weak<StdMutex<CorestoreSessionRegistry>>,
+}
+
+#[derive(Debug)]
 struct CorestoreInner {
     storage: CorestoreHandle,
     registry: StdMutex<CorestoreRegistry>,
@@ -300,6 +306,7 @@ struct CorestoreInner {
     next_group_notifier: AtomicU64,
     core_session_counts: StdMutex<HashMap<[u8; 32], usize>>,
     gc_candidates: StdMutex<HashMap<[u8; 32], Instant>>,
+    corestores: StdMutex<Vec<CorestoreChildRegistration>>,
     closed: AtomicBool,
 }
 
@@ -750,6 +757,7 @@ impl Corestore {
                 next_group_notifier: AtomicU64::new(1),
                 core_session_counts: StdMutex::new(HashMap::new()),
                 gc_candidates: StdMutex::new(HashMap::new()),
+                corestores: StdMutex::new(Vec::new()),
                 closed: AtomicBool::new(false),
             }),
             namespace: options.namespace,
@@ -912,6 +920,30 @@ impl Corestore {
         options: CorestoreSessionOptions,
     ) -> Result<Self, HypercoreError> {
         self.ensure_open()?;
+        let session_registry = Arc::new(StdMutex::new(CorestoreSessionRegistry::default()));
+        let closed = Arc::new(AtomicBool::new(false));
+        {
+            // Pinned Corestore keeps every child store in one root-shared set so
+            // root `_close()` can close child Hypercore sessions before cores/storage.
+            // Hold this registry while rechecking root liveness so a concurrent
+            // root close either drains this child or rejects its creation.
+            let mut corestores = self
+                .inner
+                .corestores
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.ensure_open()?;
+            corestores.retain(|child| {
+                child
+                    .closed
+                    .upgrade()
+                    .is_some_and(|closed| !closed.load(Ordering::Acquire))
+            });
+            corestores.push(CorestoreChildRegistration {
+                closed: Arc::downgrade(&closed),
+                session_registry: Arc::downgrade(&session_registry),
+            });
+        }
         Ok(Self {
             inner: self.inner.clone(),
             namespace: options.namespace.unwrap_or(DEFAULT_NAMESPACE),
@@ -924,9 +956,9 @@ impl Corestore {
                 .suspend
                 .unwrap_or(!cfg!(target_os = "android")),
             active: Arc::new(AtomicBool::new(options.active.unwrap_or(true))),
-            session_registry: Arc::new(StdMutex::new(CorestoreSessionRegistry::default())),
+            session_registry,
             next_finding: AtomicU64::new(1),
-            closed: Arc::new(AtomicBool::new(false)),
+            closed,
             root_session: false,
         })
     }
@@ -1411,7 +1443,7 @@ impl Corestore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
         }
-        let handles = {
+        let mut handles = {
             let mut registry = self
                 .session_registry
                 .lock()
@@ -1419,6 +1451,32 @@ impl Corestore {
             registry.finding.clear();
             std::mem::take(&mut registry.handles)
         };
+        if self.root_session {
+            // Corestore 7.12.2 awaits every child store close before closing the
+            // shared Core tracker and root HypercoreStorage. Drain each child's
+            // session-local handles here while the opening barrier excludes new cores.
+            let children = {
+                let mut corestores = self
+                    .inner
+                    .corestores
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                std::mem::take(&mut *corestores)
+            };
+            for child in children {
+                if let Some(closed) = child.closed.upgrade() {
+                    closed.store(true, Ordering::Release);
+                }
+                if let Some(registry) = child.session_registry.upgrade() {
+                    let mut registry = registry
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    registry.finding.clear();
+                    registry.watch_ids.clear();
+                    handles.extend(std::mem::take(&mut registry.handles));
+                }
+            }
+        }
         let mut first_error = None;
         for handle in handles {
             if let Err(error) = handle.close().await
@@ -1442,6 +1500,14 @@ impl Corestore {
                 {
                     first_error = Some(error);
                 }
+            }
+            // Pinned Corestore closes tracked cores before closing its root
+            // HypercoreStorage. Do the same even if a core close failed so the
+            // RocksDB/DeviceFile lifetime is not left to unrelated stale Arcs.
+            if let Err(error) = self.inner.storage.close()
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
         }
         match first_error {
@@ -2982,6 +3048,15 @@ mod tests {
         let core = child.get_by_name("main").await.unwrap();
         store.close().await.unwrap();
 
+        assert!(child.closed.load(Ordering::Acquire));
+        {
+            let registry = child
+                .session_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(registry.handles.is_empty());
+            assert!(registry.finding.is_empty());
+        }
         assert!(matches!(
             child.get_by_name("other").await,
             Err(HypercoreError::SessionClosed { .. })

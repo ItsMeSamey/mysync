@@ -43,6 +43,7 @@
         "small-wants-global-feature-flag": "implemented-unverified",
         "closed-session-download": "implemented-unverified",
         "closed-session-replication-attach": "implemented-unverified",
+        "protomux-dual-channel-ids": "implemented-unverified",
         "append-postappend-hook": "implemented-unverified",
         "constructor-preload": "superior-equivalent",
         "deprecated-cancel-noop": "implemented-unverified",

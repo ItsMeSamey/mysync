@@ -2119,6 +2119,7 @@ pub struct ProtocolChannel {
     core: SharedCore,
     peer: PeerId,
     channel_id: u64,
+    remote_channel_id: AtomicU64,
     discovery_key: [u8; 32],
     closed: AtomicBool,
 }
@@ -2134,13 +2135,21 @@ impl ProtocolChannel {
         self.channel_id
     }
 
+    /// Remote Protomux channel id paired with this local channel, once opened.
+    pub fn remote_channel_id(&self) -> Option<u64> {
+        match self.remote_channel_id.load(Ordering::Acquire) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+
     /// Validate and accept the remote `hypercore/alpha` open frame.
     pub async fn accept_open(&self, frame: &Frame) -> Result<(), HypercoreError> {
         let Frame::Open {
+            channel_id,
             protocol,
             id,
             handshake,
-            ..
         } = frame
         else {
             return Err(HypercoreError::BadArgument {
@@ -2156,6 +2165,26 @@ impl ProtocolChannel {
             return Err(HypercoreError::InvalidChecksum {
                 context: "Hypercore Protomux discovery key does not match".into(),
             });
+        }
+        if *channel_id == 0 {
+            return Err(HypercoreError::BadArgument {
+                context: "Remote Protomux channel id zero is reserved".into(),
+            });
+        }
+        match self.remote_channel_id.compare_exchange(
+            0,
+            *channel_id,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {}
+            Err(existing) if existing == *channel_id => {}
+            Err(_) => {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Hypercore Protomux channel is already paired to another remote id"
+                        .into(),
+                });
+            }
         }
         let (handshake, _) = WireHandshake::decode(handshake)?;
         self.core
@@ -2175,16 +2204,25 @@ impl ProtocolChannel {
         let mut events = Vec::new();
         for frame in frames {
             match &frame {
-                Frame::Open { .. } => self.accept_open(&frame).await?,
+                Frame::Open { protocol, id, .. }
+                    if protocol == "hypercore/alpha"
+                        && id.as_deref() == Some(self.discovery_key.as_slice()) =>
+                {
+                    self.accept_open(&frame).await?;
+                }
                 Frame::Reject { channel_id } if *channel_id == self.channel_id => {
                     self.closed.store(true, Ordering::Release);
                     self.core.remove_replication_peer(self.peer).await?;
                 }
-                Frame::Close { channel_id } if *channel_id == self.channel_id => {
+                Frame::Close { channel_id }
+                    if self.remote_channel_id() == Some(*channel_id) =>
+                {
                     self.closed.store(true, Ordering::Release);
                     self.core.remove_replication_peer(self.peer).await?;
                 }
-                Frame::Message { channel_id, .. } if *channel_id == self.channel_id => {
+                Frame::Message { channel_id, .. }
+                    if self.remote_channel_id() == Some(*channel_id) =>
+                {
                     if let Some((_, message)) = WireMessage::decode_frame(&frame)? {
                         events.extend(self.core.replication_message(self.peer, message).await?);
                     }
@@ -2871,6 +2909,7 @@ impl SharedCore {
                 core: self.clone(),
                 peer,
                 channel_id,
+                remote_channel_id: AtomicU64::new(0),
                 discovery_key,
                 closed: AtomicBool::new(false),
             },
@@ -8804,6 +8843,41 @@ mod tests {
             child.add_replication_peer(true, handshake_hash).await,
             Err(HypercoreError::SessionClosed { .. })
         ));
+    }
+
+    #[async_std::test]
+    async fn protocol_channel_tracks_distinct_remote_channel_id() {
+        let core = SharedCore::from(core_with(&[b"root"]).await);
+        let handshake_hash = [0x4d; 64];
+        let (channel, local_open) = core
+            .create_protocol_channel(7, true, handshake_hash)
+            .await
+            .unwrap();
+        assert!(matches!(
+            &Frame::decode(&local_open).unwrap()[0],
+            Frame::Open { channel_id: 7, .. }
+        ));
+
+        let remote_handshake = {
+            let root = core.family.root.lock().await;
+            let mut remote = Replicator::new();
+            let (_, handshake, _) = remote.add_peer(&root, false, handshake_hash);
+            handshake
+        };
+        let discovery_key = core.discovery_key().await.unwrap();
+        let remote_open = Frame::open(
+            19,
+            "hypercore/alpha",
+            Some(&discovery_key),
+            &remote_handshake,
+        )
+        .unwrap();
+        channel.receive(&remote_open).await.unwrap();
+        assert_eq!(channel.remote_channel_id(), Some(19));
+        assert_eq!(core.peers().await.len(), 1);
+
+        channel.receive(&Frame::close(19).unwrap()).await.unwrap();
+        assert!(core.peers().await.is_empty());
     }
 
     #[async_std::test]

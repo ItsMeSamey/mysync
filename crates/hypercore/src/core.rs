@@ -1235,6 +1235,11 @@ impl Hypercore {
             .map(DefaultEncryption::configuration)
     }
 
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn encryption_snapshot(&self) -> Option<DefaultEncryption> {
+        self.encryption.clone()
+    }
+
     #[cfg(all(feature = "shared-core", not(target_arch = "wasm32")))]
     pub(crate) fn named_session_dir(&self, name: &str) -> Option<std::path::PathBuf> {
         use sha2::{Digest, Sha256};
@@ -1750,14 +1755,7 @@ impl Hypercore {
                 byte_length: self.tree.byte_length,
             });
         }
-        if self.verifier.is_none()
-            && effective_key_pair.is_some_and(|key_pair| key_pair.public.to_bytes() == self.key)
-        {
-            if self.stage_manifest(crate::crypto::default_signer_manifest(self.key), true)? {
-                #[cfg(feature = "replication")]
-                let _ = self.events.send(crate::replication::events::DataUpgrade {});
-            }
-        }
+        self.stage_append_manifest_for_key_pair(effective_key_pair)?;
         if batch.is_empty() {
             self.flush().await?;
             return Ok(AppendOutcome {
@@ -2084,17 +2082,45 @@ impl Hypercore {
             // values or staging a compat manifest.
             return Err(HypercoreError::NotWritable);
         }
-        // Hypercore JS validates every encoded application value in Hypercore.append
-        // before SessionState.append applies maxLength. Keep that ordering observable:
-        // an oversized block is still BAD_ARGUMENT even when max_length would make the
-        // append a no-op. Encryption's preappend hook runs only after both checks.
-        for block in batch {
-            if block.as_ref().len() > MAX_SUGGESTED_BLOCK_SIZE {
-                return Err(HypercoreError::BadArgument {
-                    context: format!(
-                        "Appended block exceeds the maximum suggested block size ({MAX_SUGGESTED_BLOCK_SIZE} bytes)"
-                    ),
-                });
+        // Hypercore.append runs binary/value encoding (including the session's
+        // current padding) before the suggested-size check. `SessionState.append`
+        // applies maxLength after that check and only then stages a compat manifest
+        // and invokes the preappend encryption hook.
+        let encrypted = self.encryption.is_some();
+        let padding = self.padding();
+        let mut prepared = if encrypted {
+            Some(Vec::with_capacity(batch.len()))
+        } else {
+            None
+        };
+        if let Some(prepared) = prepared.as_mut() {
+            for source in batch {
+                let source = source.as_ref();
+                let encoded_len = source.len().checked_add(padding).ok_or_else(|| {
+                    HypercoreError::BadArgument {
+                        context: "Encoded application block length overflow".into(),
+                    }
+                })?;
+                if encoded_len > MAX_SUGGESTED_BLOCK_SIZE {
+                    return Err(HypercoreError::BadArgument {
+                        context: format!(
+                            "Appended block exceeds the maximum suggested block size ({MAX_SUGGESTED_BLOCK_SIZE} bytes)"
+                        ),
+                    });
+                }
+                let mut block = vec![0u8; encoded_len];
+                block[padding..].copy_from_slice(source);
+                prepared.push(block);
+            }
+        } else {
+            for block in batch {
+                if block.as_ref().len() > MAX_SUGGESTED_BLOCK_SIZE {
+                    return Err(HypercoreError::BadArgument {
+                        context: format!(
+                            "Appended block exceeds the maximum suggested block size ({MAX_SUGGESTED_BLOCK_SIZE} bytes)"
+                        ),
+                    });
+                }
             }
         }
 
@@ -2113,22 +2139,7 @@ impl Hypercore {
             });
         }
 
-        if self.verifier.is_none()
-            && effective_key_pair.is_some_and(|key_pair| key_pair.public.to_bytes() == self.key)
-        {
-            // SessionState.append in Hypercore JS stages the compat manifest in the
-            // current write batch before signing. If a later signing/preappend step
-            // fails, the manifest remains visible in memory but is not durable after
-            // reopen. Do the same here instead of flushing it as a separate commit.
-            if self.stage_manifest(crate::crypto::default_signer_manifest(self.key), true)? {
-                #[cfg(feature = "replication")]
-                {
-                    // JS calls replicator.onupgrade() as soon as _setManifest stages
-                    // authentication metadata in SessionState.append.
-                    let _ = self.events.send(crate::replication::events::DataUpgrade {});
-                }
-            }
-        }
+        self.stage_append_manifest_for_key_pair(effective_key_pair)?;
 
         if batch.is_empty() {
             self.flush().await?;
@@ -2138,26 +2149,18 @@ impl Hypercore {
             });
         }
 
-        // The encrypted storage block may be MAX_SUGGESTED_BLOCK_SIZE + PADDING bytes.
-
-        if let Some(encryption) = self.encryption.as_ref() {
+        if let Some(mut prepared) = prepared {
             let start = self.tree.length;
             let fork = encryption_fork.unwrap_or(self.header.tree.fork);
-            let mut encoded = Vec::with_capacity(batch.len());
-            for (offset, source) in batch.iter().enumerate() {
-                let plain = source.as_ref();
-                let encoded_len = plain
-                    .len()
-                    .checked_add(DefaultEncryption::PADDING)
-                    .ok_or_else(|| HypercoreError::BadArgument {
-                        context: "Encrypted block length overflow".into(),
-                    })?;
-                let mut block = vec![0u8; encoded_len];
-                block[DefaultEncryption::PADDING..].copy_from_slice(plain);
-                encryption.encrypt(start + offset as u64, &mut block, fork)?;
-                encoded.push(block);
+            let encryption = self.encryption.as_ref().ok_or_else(|| {
+                HypercoreError::InvalidOperation {
+                    context: "Encrypted append lost its encryption provider during preappend".into(),
+                }
+            })?;
+            for (offset, block) in prepared.iter_mut().enumerate() {
+                encryption.encrypt(start + offset as u64, block, fork)?;
             }
-            self.append_encoded_batch(&encoded, options).await
+            self.append_encoded_batch(&prepared, options).await
         } else {
             self.append_encoded_batch(batch, options).await
         }
@@ -3093,6 +3096,24 @@ impl Hypercore {
         }
 
         Ok(true)
+    }
+
+    pub(crate) fn stage_append_manifest_for_key_pair(
+        &mut self,
+        effective_key_pair: Option<&PartialKeypair>,
+    ) -> Result<(), HypercoreError> {
+        if self.verifier.is_none()
+            && effective_key_pair.is_some_and(|key_pair| key_pair.public.to_bytes() == self.key)
+            && self.stage_manifest(crate::crypto::default_signer_manifest(self.key), true)?
+        {
+            #[cfg(feature = "replication")]
+            {
+                // Hypercore JS calls replicator.onupgrade() as soon as _setManifest
+                // stages authentication metadata in SessionState.append.
+                let _ = self.events.send(crate::replication::events::DataUpgrade {});
+            }
+        }
+        Ok(())
     }
 
     fn stage_manifest(&mut self, manifest: Manifest, compat: bool) -> Result<bool, HypercoreError> {
@@ -5422,6 +5443,30 @@ pub(crate) mod tests {
         assert_eq!(reopened.length(), 1);
         assert_eq!(reopened.get(0).await?, Some(b"#0".to_vec()));
         assert_eq!(reopened.get(1).await?, None);
+        Ok(())
+    }
+
+    #[async_std::test]
+    async fn encrypted_append_validates_padded_size_before_max_length() -> Result<(), HypercoreError> {
+        let mut hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
+            .encryption_key([31u8; 32])
+            .build()
+            .await?;
+        let block = vec![0u8; MAX_SUGGESTED_BLOCK_SIZE];
+
+        let error = hypercore
+            .append_batch_with_options(
+                [&block],
+                AppendOptions {
+                    max_length: Some(0),
+                    ..AppendOptions::default()
+                },
+            )
+            .await
+            .expect_err("Hypercore JS checks the padded encoded block before maxLength");
+
+        assert!(matches!(error, HypercoreError::BadArgument { .. }));
+        assert_eq!(hypercore.length(), 0);
         Ok(())
     }
 

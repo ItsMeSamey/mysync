@@ -6071,7 +6071,14 @@ impl SharedCore {
             .key_pair
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let key_pair = options.key_pair.or(session_key_pair.as_ref());
+        // Hypercore JS deliberately does not default named-session appends to
+        // `this.keyPair`: named SessionState heads are local/unsigned unless the
+        // append call explicitly supplies a key pair or signature.
+        let key_pair = if self.kind == SessionKind::Named {
+            options.key_pair
+        } else {
+            options.key_pair.or(session_key_pair.as_ref())
+        };
         if self.kind == SessionKind::Default
             && key_pair.and_then(|pair| pair.secret.as_ref()).is_none()
             && options.signature.is_none()
@@ -6113,14 +6120,35 @@ impl SharedCore {
                 .map(|value| value.as_ref().to_vec())
                 .collect();
             let encoded = encoder.encode_batch(&values)?;
-            if encoded.len() != values.len() {
-                return Err(HypercoreError::BadArgument {
-                    context: format!(
-                        "encodeBatch returned {} values for {} input values",
-                        encoded.len(),
-                        values.len()
-                    ),
-                });
+            self.append_prepared_batch(
+                &encoded,
+                core_options,
+                encryption_fork,
+                mode,
+                append_start,
+                false,
+            )
+            .await?
+        } else if let Some(encoding) = value_encoding {
+            let mut encoded = Vec::with_capacity(batch.len());
+            for value in batch {
+                // `_encode()` reads `this.padding` before compact-encoding
+                // preencode/encode. Preserve that callback/error ordering for
+                // custom providers instead of encoding the whole batch first.
+                let padding = usize::try_from(self.padding().await?).map_err(|_| {
+                    HypercoreError::BadArgument {
+                        context: "Session encryption padding does not fit in usize".into(),
+                    }
+                })?;
+                let value = encoding.encode(value.as_ref())?;
+                let length = padding.checked_add(value.len()).ok_or_else(|| {
+                    HypercoreError::BadArgument {
+                        context: "Encoded application block length overflow".into(),
+                    }
+                })?;
+                let mut block = vec![0u8; length];
+                block[padding..].copy_from_slice(&value);
+                encoded.push(block);
             }
             self.append_prepared_batch(
                 &encoded,
@@ -6128,19 +6156,7 @@ impl SharedCore {
                 encryption_fork,
                 mode,
                 append_start,
-            )
-            .await?
-        } else if let Some(encoding) = value_encoding {
-            let encoded = batch
-                .iter()
-                .map(|value| encoding.encode(value.as_ref()))
-                .collect::<Result<Vec<_>, _>>()?;
-            self.append_prepared_batch(
-                &encoded,
-                core_options,
-                encryption_fork,
-                mode,
-                append_start,
+                false,
             )
             .await?
         } else {
@@ -6152,6 +6168,7 @@ impl SharedCore {
                 encryption_fork,
                 mode,
                 append_start,
+                true,
             )
             .await?
         };
@@ -6177,82 +6194,172 @@ impl SharedCore {
         encryption_fork: Option<u64>,
         mode: SessionEncryption,
         append_start: u64,
+        apply_session_padding: bool,
     ) -> Result<AppendOutcome, HypercoreError> {
-        match mode {
-            SessionEncryption::Inherit => {
-                self.state
-                    .lock()
-                    .await
-                    .append_session(encoded, core_options, encryption_fork)
-                    .await
-            }
-            SessionEncryption::Disabled => {
-                self.state
-                    .lock()
-                    .await
-                    .append_session_encoded(encoded, core_options)
-                    .await
-            }
-            SessionEncryption::Builtin(provider) => {
-                let encryption = self.builtin_encryption_snapshot(&provider).await;
-                let fork = encryption_fork.unwrap_or(self.state.lock().await.fork());
-                let mut encrypted = Vec::with_capacity(encoded.len());
-                for (offset, source) in encoded.iter().enumerate() {
-                    let source = source.as_ref();
-                    let length = crate::crypto::DefaultEncryption::PADDING
-                        .checked_add(source.len())
-                        .ok_or_else(|| HypercoreError::BadArgument {
-                            context: "Encrypted application block length overflow".into(),
-                        })?;
-                    let mut block = vec![0u8; length];
-                    block[crate::crypto::DefaultEncryption::PADDING..].copy_from_slice(source);
-                    encryption.encrypt(append_start + offset as u64, &mut block, fork)?;
-                    encrypted.push(block);
-                }
-                self.state
-                    .lock()
-                    .await
-                    .append_session_encoded(&encrypted, core_options)
-                    .await
-            }
-            SessionEncryption::Custom(provider) => {
-                // JS still enters SessionState.append for an empty batch, but its
-                // preappend encryption loop has no iterations. Do not invoke a
-                // custom provider's padding/encrypt hooks when there is no block.
-                if encoded.is_empty() {
-                    return self
-                        .state
-                        .lock()
-                        .await
-                        .append_session_encoded(encoded, core_options)
-                        .await;
-                }
-                let context = self.encryption_context().await?;
-                let fork = encryption_fork.unwrap_or(self.state.lock().await.fork());
-                // Hypercore encodes the whole batch before preappend; padding is
-                // therefore computed from the pre-append session length for all blocks.
-                let padding = provider.padding(context, append_start);
-                let mut encrypted = Vec::with_capacity(encoded.len());
-                for (offset, source) in encoded.iter().enumerate() {
-                    let source = source.as_ref();
-                    let length = padding.checked_add(source.len()).ok_or_else(|| {
-                        HypercoreError::BadArgument {
-                            context: "Encrypted application block length overflow".into(),
+        let manifest_known = self.family.root.lock().await.manifest().is_some();
+        let inherited_encryption = match &mode {
+            SessionEncryption::Inherit => self.state.lock().await.encryption_configuration().is_some(),
+            _ => false,
+        };
+        let needs_encryption = inherited_encryption
+            || matches!(&mode, SessionEncryption::Builtin(_) | SessionEncryption::Custom(_));
+
+        // Hypercore._encode() applies session padding before the public 15 MiB
+        // size check. `encodeBatch`, however, bypasses _encode entirely and owns
+        // the exact buffers passed into SessionState.append/preappend.
+        let padding_context = if apply_session_padding
+            && manifest_known
+            && matches!(&mode, SessionEncryption::Custom(_))
+        {
+            Some(self.encryption_context().await?)
+        } else {
+            None
+        };
+
+        let mut owned = if needs_encryption {
+            Some(Vec::with_capacity(encoded.len()))
+        } else {
+            None
+        };
+
+        if let Some(blocks) = owned.as_mut() {
+            for source in encoded {
+                let source = source.as_ref();
+                let padding = if !apply_session_padding {
+                    0
+                } else {
+                    match &mode {
+                        SessionEncryption::Inherit if inherited_encryption && manifest_known => {
+                            crate::crypto::DefaultEncryption::PADDING
                         }
-                    })?;
-                    let mut block = vec![0u8; length];
-                    block[padding..].copy_from_slice(source);
-                    provider
-                        .encrypt(append_start + offset as u64, &mut block, fork, context)
-                        .await?;
-                    encrypted.push(block);
-                }
-                self.state
-                    .lock()
-                    .await
-                    .append_session_encoded(&encrypted, core_options)
-                    .await
+                        SessionEncryption::Builtin(_) if manifest_known => {
+                            crate::crypto::DefaultEncryption::PADDING
+                        }
+                        SessionEncryption::Custom(provider) if manifest_known => provider.padding(
+                            padding_context.ok_or_else(|| HypercoreError::InvalidOperation {
+                                context: "Custom append padding lost its encryption context".into(),
+                            })?,
+                            append_start,
+                        ),
+                        SessionEncryption::Inherit
+                        | SessionEncryption::Disabled
+                        | SessionEncryption::Builtin(_)
+                        | SessionEncryption::Custom(_) => 0,
+                    }
+                };
+                let length = padding.checked_add(source.len()).ok_or_else(|| {
+                    HypercoreError::BadArgument {
+                        context: "Encoded application block length overflow".into(),
+                    }
+                })?;
+                let mut block = vec![0u8; length];
+                block[padding..].copy_from_slice(source);
+                blocks.push(block);
             }
+            // Hypercore.append finishes _encode for the complete input before
+            // entering its separate suggested-size validation loop.
+            for block in blocks.iter() {
+                if block.len() > crate::MAX_SUGGESTED_BLOCK_SIZE {
+                    return Err(HypercoreError::BadArgument {
+                        context: format!(
+                            "Appended block exceeds the maximum suggested block size ({} bytes)",
+                            crate::MAX_SUGGESTED_BLOCK_SIZE
+                        ),
+                    });
+                }
+            }
+        } else {
+            for source in encoded {
+                if source.as_ref().len() > crate::MAX_SUGGESTED_BLOCK_SIZE {
+                    return Err(HypercoreError::BadArgument {
+                        context: format!(
+                            "Appended block exceeds the maximum suggested block size ({} bytes)",
+                            crate::MAX_SUGGESTED_BLOCK_SIZE
+                        ),
+                    });
+                }
+            }
+        }
+
+        // SessionState.append checks maxLength only after Hypercore.append has
+        // encoded and size-validated the entire batch, and before _setManifest or
+        // the preappend encryption hook can have side effects.
+        let batch_blocks = u64::try_from(encoded.len()).map_err(|_| HypercoreError::BadArgument {
+            context: "Append batch length does not fit in u64".into(),
+        })?;
+        let new_length = append_start.checked_add(batch_blocks).ok_or_else(|| {
+            HypercoreError::BadArgument {
+                context: "Hypercore length overflow".into(),
+            }
+        })?;
+        if core_options.max_length.is_some_and(|max| new_length > max) {
+            return Ok(AppendOutcome {
+                length: append_start,
+                byte_length: self.state.lock().await.encoded_byte_length(),
+            });
+        }
+
+        // JS stages a compat manifest in SessionState.append before invoking the
+        // encryption provider. This matters when _encode observed manifest=null:
+        // the already prepared buffers remain unpadded even though preappend now
+        // runs with the newly installed manifest/verifier.
+        self.state
+            .lock()
+            .await
+            .stage_append_manifest_for_key_pair(core_options.key_pair)?;
+
+        let append_options = AppendOptions {
+            max_length: None,
+            signature: core_options.signature,
+            key_pair: core_options.key_pair,
+            writable: core_options.writable,
+        };
+
+        if let Some(blocks) = owned.as_mut() {
+            let fork = encryption_fork.unwrap_or(self.state.lock().await.fork());
+            match mode {
+                SessionEncryption::Inherit => {
+                    if inherited_encryption {
+                        let encryption = self
+                            .state
+                            .lock()
+                            .await
+                            .encryption_snapshot()
+                            .ok_or_else(|| HypercoreError::InvalidOperation {
+                                context: "Inherited append lost its encryption provider during preappend".into(),
+                            })?;
+                        for (offset, block) in blocks.iter_mut().enumerate() {
+                            encryption.encrypt(append_start + offset as u64, block, fork)?;
+                        }
+                    }
+                }
+                SessionEncryption::Disabled => {}
+                SessionEncryption::Builtin(provider) => {
+                    let encryption = self.builtin_encryption_snapshot(&provider).await;
+                    for (offset, block) in blocks.iter_mut().enumerate() {
+                        encryption.encrypt(append_start + offset as u64, block, fork)?;
+                    }
+                }
+                SessionEncryption::Custom(provider) => {
+                    let context = self.encryption_context().await?;
+                    for (offset, block) in blocks.iter_mut().enumerate() {
+                        provider
+                            .encrypt(append_start + offset as u64, block, fork, context)
+                            .await?;
+                    }
+                }
+            }
+            self.state
+                .lock()
+                .await
+                .append_session_encoded(blocks, append_options)
+                .await
+        } else {
+            self.state
+                .lock()
+                .await
+                .append_session_encoded(encoded, append_options)
+                .await
         }
     }
 
@@ -6922,6 +7029,110 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct CountingAppendEncryption {
+        padding_calls: Arc<AtomicUsize>,
+        encrypt_calls: Arc<AtomicUsize>,
+        padding: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl EncryptionProvider for CountingAppendEncryption {
+        fn padding(&self, _context: EncryptionContext, _index: u64) -> usize {
+            self.padding_calls.fetch_add(1, Ordering::AcqRel);
+            self.padding
+        }
+
+        async fn encrypt(
+            &self,
+            _index: u64,
+            _block: &mut [u8],
+            _fork: u64,
+            _context: EncryptionContext,
+        ) -> Result<(), HypercoreError> {
+            self.encrypt_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        async fn decrypt(
+            &self,
+            _index: u64,
+            _block: &mut [u8],
+            _context: EncryptionContext,
+        ) -> Result<(), HypercoreError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct IdentityBatchEncoding;
+
+    impl BatchEncoding for IdentityBatchEncoding {
+        fn encode_batch(&self, values: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, HypercoreError> {
+            Ok(values.to_vec())
+        }
+    }
+
+    #[derive(Debug)]
+    struct FirstOnlyBatchEncoding;
+
+    impl BatchEncoding for FirstOnlyBatchEncoding {
+        fn encode_batch(&self, values: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, HypercoreError> {
+            Ok(values.first().cloned().into_iter().collect())
+        }
+    }
+
+    #[derive(Debug)]
+    struct OrderedPaddingEncryption(Arc<StdMutex<Vec<&'static str>>>);
+
+    #[async_trait::async_trait]
+    impl EncryptionProvider for OrderedPaddingEncryption {
+        fn padding(&self, _context: EncryptionContext, _index: u64) -> usize {
+            self.0
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push("padding");
+            0
+        }
+
+        async fn encrypt(
+            &self,
+            _index: u64,
+            _block: &mut [u8],
+            _fork: u64,
+            _context: EncryptionContext,
+        ) -> Result<(), HypercoreError> {
+            self.0
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push("encrypt");
+            Ok(())
+        }
+
+        async fn decrypt(
+            &self,
+            _index: u64,
+            _block: &mut [u8],
+            _context: EncryptionContext,
+        ) -> Result<(), HypercoreError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct OrderedValueEncoding(Arc<StdMutex<Vec<&'static str>>>);
+
+    impl ValueEncoding for OrderedValueEncoding {
+        fn encode(&self, value: &[u8]) -> Result<Vec<u8>, HypercoreError> {
+            self.0
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push("encode");
+            Ok(value.to_vec())
+        }
+
+        fn decode(&self, value: &[u8]) -> Result<Vec<u8>, HypercoreError> {
+            Ok(value.to_vec())
+        }
+    }
+
+    #[derive(Debug)]
     struct CountingPaddingEncryption(Arc<AtomicUsize>);
 
     #[async_trait::async_trait]
@@ -6965,6 +7176,141 @@ mod tests {
         let outcome = core.append_batch(&empty).await.unwrap();
         assert_eq!(outcome.length, before);
         assert_eq!(padding_calls.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn append_padding_precedes_max_length_but_encryption_does_not() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let padding_calls = Arc::new(AtomicUsize::new(0));
+        let encrypt_calls = Arc::new(AtomicUsize::new(0));
+        core.set_encryption(Some(Arc::new(CountingAppendEncryption {
+            padding_calls: Arc::clone(&padding_calls),
+            encrypt_calls: Arc::clone(&encrypt_calls),
+            padding: 0,
+        })))
+        .unwrap();
+
+        let outcome = core
+            .append_batch_with_options(
+                [b"a".as_slice(), b"b".as_slice()],
+                AppendOptions {
+                    max_length: Some(1),
+                    ..AppendOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.length, 0);
+        assert_eq!(padding_calls.load(Ordering::Acquire), 2);
+        assert_eq!(encrypt_calls.load(Ordering::Acquire), 0);
+    }
+
+    #[async_std::test]
+    async fn value_encoding_reads_padding_before_encoding_each_block() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let order = Arc::new(StdMutex::new(Vec::new()));
+        core.set_encryption(Some(Arc::new(OrderedPaddingEncryption(Arc::clone(
+            &order,
+        )))))
+        .unwrap();
+        core.set_value_encoding(Some(Arc::new(OrderedValueEncoding(Arc::clone(
+            &order,
+        )))))
+        .unwrap();
+
+        let outcome = core
+            .append_batch_with_options(
+                [b"a".as_slice(), b"b".as_slice()],
+                AppendOptions {
+                    max_length: Some(0),
+                    ..AppendOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.length, 0);
+        assert_eq!(
+            *order.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec!["padding", "encode", "padding", "encode"]
+        );
+    }
+
+    #[async_std::test]
+    async fn encode_batch_bypasses_automatic_encryption_padding() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let padding_calls = Arc::new(AtomicUsize::new(0));
+        let encrypt_calls = Arc::new(AtomicUsize::new(0));
+        core.set_encryption(Some(Arc::new(CountingAppendEncryption {
+            padding_calls: Arc::clone(&padding_calls),
+            encrypt_calls: Arc::clone(&encrypt_calls),
+            padding: 4,
+        })))
+        .unwrap();
+        core.set_batch_encoding(Some(Arc::new(IdentityBatchEncoding)))
+            .unwrap();
+
+        core.append_batch([b"a".as_slice(), b"bc".as_slice()])
+            .await
+            .unwrap();
+
+        assert_eq!(padding_calls.load(Ordering::Acquire), 0);
+        assert_eq!(encrypt_calls.load(Ordering::Acquire), 2);
+        let first = core
+            .get_raw_with_options(
+                0,
+                ReadOptions {
+                    wait: Some(false),
+                    raw: true,
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.len(), 1);
+    }
+
+    #[async_std::test]
+    async fn encode_batch_controls_output_cardinality_like_javascript() {
+        let core = SharedCore::from(core_with(&[]).await);
+        core.set_batch_encoding(Some(Arc::new(FirstOnlyBatchEncoding)))
+            .unwrap();
+
+        let outcome = core
+            .append_batch([b"first".as_slice(), b"discarded".as_slice()])
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.length, 1);
+        assert_eq!(core.get(0).await.unwrap(), Some(b"first".to_vec()));
+        assert_eq!(core.get(1).await.unwrap(), None);
+    }
+
+    #[async_std::test]
+    async fn named_append_does_not_default_to_session_key_pair() {
+        let core = SharedCore::from(core_with(&[]).await);
+        let named = core
+            .session(SessionOptions {
+                name: Some("unsigned-named-append".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        named.append(b"local").await.unwrap();
+        let proof = named
+            .create_proof(
+                None,
+                None,
+                None,
+                Some(RequestUpgrade { start: 0, length: 1 }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(proof.upgrade.unwrap().signature.is_none());
     }
 
     #[async_std::test]

@@ -1,6 +1,7 @@
 //! High-level Corestore factory compatible with the current Holepunch Corestore model.
 
 use async_lock::Mutex;
+use std::future::Future;
 use std::{
     collections::HashMap,
     path::Path,
@@ -11,8 +12,10 @@ use std::{
 };
 
 use crate::{
-    HypercoreBuilder, HypercoreError, PartialKeypair, Storage, discovery_key,
-    replication::{FindingPeers, SessionOptions, SharedCore},
+    GlobalCache, HypercoreBuilder, HypercoreError, Manifest, PartialKeypair, Storage, discovery_key,
+    replication::{
+        EncryptionProvider, FindingPeers, SessionHook, SessionOptions, SharedCore, ValueEncoding,
+    },
     storage::{CorestoreHandle, derive_corestore_namespace},
 };
 
@@ -30,6 +33,24 @@ pub struct CorestoreGetOptions {
     pub discovery_key: Option<[u8; 32]>,
     /// Explicit signing keypair. A named core derives this automatically when omitted.
     pub key_pair: Option<PartialKeypair>,
+    /// Explicit authentication manifest. Corestore forwards this to both the shared Core
+    /// and the returned Hypercore session, matching Corestore 7.12.2.
+    pub manifest: Option<Manifest>,
+    /// Session-local custom encryption provider.
+    pub encryption: Option<Arc<dyn EncryptionProvider>>,
+    /// Legacy session-local encryption key.
+    pub encryption_key: Option<[u8; 32]>,
+    /// Interpret `encryption_key` as an already-derived block key.
+    pub is_block_key: bool,
+    /// Session-local value codec. Corestore 7.12.2 forwards `valueEncoding` but not
+    /// Hypercore's separate `encodeBatch` constructor option.
+    pub value_encoding: Option<Arc<dyn ValueEncoding>>,
+    /// Request an exclusive returned Hypercore session.
+    pub exclusive: bool,
+    /// Session-local missing-data wait callback.
+    pub onwait: Option<SessionHook>,
+    /// Put the shared Hypercore replicator into push-only mode when the session opens.
+    pub push_only: bool,
     /// Override Hypercore writability.
     pub writable: Option<bool>,
     /// Override missing-data wait behavior.
@@ -40,6 +61,23 @@ pub struct CorestoreGetOptions {
     pub active: Option<bool>,
     /// Persistent Corestore group topic.
     pub group: Option<[u8; 32]>,
+    /// Delay before an inactive core stops advertising `downloading`. `None` keeps
+    /// Hypercore's randomized 20-40 second default.
+    pub not_downloading_linger_ms: Option<u64>,
+    /// Permit authenticated higher-fork replication updates.
+    pub allow_fork: bool,
+    /// Accept and advertise unsolicited proof pushes.
+    pub allow_push: bool,
+    /// Optional minimum/maximum per-peer inflight request window.
+    pub inflight_range: Option<(usize, usize)>,
+    /// Promote a stored-key mismatch into overwrite when an explicit key is supplied.
+    pub force: bool,
+    /// Replace stored Core data when opening a Core that is not already live in this store.
+    pub overwrite: bool,
+    /// Enable ultra-legacy signature verification.
+    pub legacy: bool,
+    /// Opaque application cache attached to a newly opened underlying Core.
+    pub global_cache: Option<GlobalCache>,
     /// Require the core to exist already.
     pub create_if_missing: bool,
 }
@@ -51,11 +89,27 @@ impl Default for CorestoreGetOptions {
             key: None,
             discovery_key: None,
             key_pair: None,
+            manifest: None,
+            encryption: None,
+            encryption_key: None,
+            is_block_key: false,
+            value_encoding: None,
+            exclusive: false,
+            onwait: None,
+            push_only: false,
             writable: None,
             wait: None,
             timeout_ms: None,
             active: None,
             group: None,
+            not_downloading_linger_ms: None,
+            allow_fork: true,
+            allow_push: false,
+            inflight_range: None,
+            force: false,
+            overwrite: false,
+            legacy: false,
+            global_cache: None,
             create_if_missing: true,
         }
     }
@@ -203,6 +257,23 @@ impl Corestore {
         .await
     }
 
+    /// Resolve fallible Corestore `get` option overrides before selecting/opening a Core.
+    ///
+    /// Corestore 7.12.2 awaits `opts.preload` before `_openCore`; a rejection therefore
+    /// aborts without opening or creating the requested Hypercore. The transformer can
+    /// replace every option represented by [`CorestoreGetOptions`].
+    pub async fn get_with_preload<F, Fut>(
+        &self,
+        options: CorestoreGetOptions,
+        preload: F,
+    ) -> Result<SharedCore, HypercoreError>
+    where
+        F: FnOnce(CorestoreGetOptions) -> Fut,
+        Fut: Future<Output = Result<CorestoreGetOptions, HypercoreError>>,
+    {
+        self.get(preload(options).await?).await
+    }
+
     /// Open or create a Hypercore managed by this store.
     pub async fn get(&self, mut options: CorestoreGetOptions) -> Result<SharedCore, HypercoreError> {
         self.ensure_open()?;
@@ -253,6 +324,13 @@ impl Corestore {
             wait: options.wait,
             timeout_ms: options.timeout_ms,
             active: options.active,
+            push_only: options.push_only,
+            manifest: options.manifest.clone(),
+            onwait: options.onwait.clone(),
+            value_encoding: options.value_encoding.clone(),
+            encryption: options.encryption.clone(),
+            encryption_key: options.encryption_key,
+            is_block_key: options.is_block_key,
             ..SessionOptions::default()
         };
 
@@ -266,7 +344,11 @@ impl Corestore {
                 .get(&dkey)
                 .cloned()
         {
-            let session = root.session(session_options).await?;
+            let session = if options.exclusive {
+                root.exclusive_session(session_options).await?
+            } else {
+                root.session(session_options).await?
+            };
             if let Some(group) = options.group {
                 session.set_group(group).await?;
             }
@@ -282,6 +364,9 @@ impl Corestore {
         if let Some(key_pair) = options.key_pair {
             builder = builder.key_pair(key_pair);
         }
+        if let Some(manifest) = options.manifest {
+            builder = builder.manifest(manifest);
+        }
         if let Some(writable) = options.writable {
             builder = builder.writable(writable);
         }
@@ -296,6 +381,21 @@ impl Corestore {
         }
         if let Some(group) = options.group {
             builder = builder.group(group);
+        }
+        if let Some(milliseconds) = options.not_downloading_linger_ms {
+            builder = builder.not_downloading_linger(milliseconds);
+        }
+        builder = builder
+            .allow_fork(options.allow_fork)
+            .allow_push(options.allow_push)
+            .force(options.force)
+            .overwrite(options.overwrite)
+            .legacy(options.legacy);
+        if let Some((min, max)) = options.inflight_range {
+            builder = builder.inflight_range(min, max);
+        }
+        if let Some(global_cache) = options.global_cache {
+            builder = builder.global_cache_value(global_cache);
         }
         if !options.create_if_missing {
             builder = builder.open(true);
@@ -321,7 +421,11 @@ impl Corestore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .roots
             .insert(dkey, root.clone());
-        let session = root.session(session_options).await?;
+        let session = if options.exclusive {
+            root.exclusive_session(session_options).await?
+        } else {
+            root.session(session_options).await?
+        };
         self.track(&session);
         Ok(session)
     }
@@ -460,6 +564,126 @@ impl Drop for CorestoreFindingPeers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct PrefixEncoding;
+
+    impl ValueEncoding for PrefixEncoding {
+        fn encode(&self, value: &[u8]) -> Result<Vec<u8>, HypercoreError> {
+            let mut encoded = Vec::with_capacity(value.len() + 1);
+            encoded.push(0x7f);
+            encoded.extend_from_slice(value);
+            Ok(encoded)
+        }
+
+        fn decode(&self, value: &[u8]) -> Result<Vec<u8>, HypercoreError> {
+            match value.split_first() {
+                Some((&0x7f, rest)) => Ok(rest.to_vec()),
+                _ => Err(HypercoreError::InvalidOperation {
+                    context: "missing Corestore forwarded valueEncoding prefix".into(),
+                }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_forwards_pinned_corestore_session_and_core_options() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let group = [0x31; 32];
+        let core = store
+            .get(CorestoreGetOptions {
+                name: Some("forwarded".into()),
+                encryption_key: Some([0x42; 32]),
+                value_encoding: Some(Arc::new(PrefixEncoding)),
+                writable: Some(true),
+                wait: Some(false),
+                timeout_ms: Some(17),
+                active: Some(false),
+                group: Some(group),
+                not_downloading_linger_ms: Some(0),
+                allow_fork: false,
+                allow_push: true,
+                inflight_range: Some((3, 9)),
+                global_cache: Some(GlobalCache::new(String::from("shared-cache"))),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+
+        assert!(!core.wait());
+        assert_eq!(core.timeout(), 17);
+        assert!(!core.active());
+        assert_eq!(core.group().await.unwrap(), Some(group));
+        assert_eq!(
+            core.padding().await.unwrap(),
+            crate::crypto::DefaultEncryption::PADDING as u64
+        );
+        assert_eq!(
+            core.global_cache()
+                .as_ref()
+                .and_then(|cache| cache.downcast_ref::<String>())
+                .map(String::as_str),
+            Some("shared-cache")
+        );
+
+        core.append(b"hello").await.unwrap();
+        assert_eq!(core.get(0).await.unwrap(), Some(b"hello".to_vec()));
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_preload_rejection_aborts_before_named_core_creation() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let error = store
+            .get_with_preload(
+                CorestoreGetOptions {
+                    name: Some("must-not-exist".into()),
+                    ..CorestoreGetOptions::default()
+                },
+                |_| async {
+                    Err::<CorestoreGetOptions, HypercoreError>(HypercoreError::InvalidOperation {
+                        context: "corestore preload rejected".into(),
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            HypercoreError::InvalidOperation { ref context }
+                if context == "corestore preload rejected"
+        ));
+        assert!(store.list().unwrap().is_empty());
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_preload_can_replace_selector_before_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let core = store
+            .get_with_preload(
+                CorestoreGetOptions {
+                    name: Some("before".into()),
+                    ..CorestoreGetOptions::default()
+                },
+                |mut options| async move {
+                    options.name = Some("after".into());
+                    Ok(options)
+                },
+            )
+            .await
+            .unwrap();
+
+        let expected = store.create_key_pair("after").unwrap();
+        assert_eq!(core.key().await.unwrap(), *expected.public.as_bytes());
+        assert_eq!(store.list().unwrap().len(), 1);
+        store.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn named_cores_are_stable_and_shared_across_store_sessions() {

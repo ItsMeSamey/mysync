@@ -216,6 +216,15 @@ impl HypercoreBuilder {
         self
     }
 
+    /// Attach an already-erased opaque cache value.
+    ///
+    /// This is primarily useful to typed factories such as [`crate::Corestore`] that
+    /// need to forward a caller-owned `globalCache` without wrapping the wrapper.
+    pub fn global_cache_value(mut self, cache: GlobalCache) -> Self {
+        self.options.global_cache = Some(cache);
+        self
+    }
+
     /// Await a pre-open barrier before Hypercore touches resume/create storage.
     ///
     /// This matches pinned JS Core `opts.preopen`, whose promise is awaited as the

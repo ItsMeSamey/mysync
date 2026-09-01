@@ -413,7 +413,8 @@
           },
           "preload": {
             "status": "superior-equivalent",
-            "rust": "HypercoreBuilder::build_with_preload"
+            "rust": "HypercoreBuilder::build_with_preload / try_build_with_preload",
+            "note": "Rust-native async builder transformers preserve pinned preload override ordering; try_build_with_preload additionally preserves rejection before preopen/Core opening."
           },
           "ongc": {
             "status": "superior-equivalent",
@@ -440,6 +441,11 @@
             "status": "implemented-unverified",
             "rust": "HypercoreBuilder::preopen",
             "note": "Awaited before manifest normalization and any storage resume/create access, matching pinned Core _tryOpen ordering."
+          },
+          "discoveryKey": {
+            "status": "superior-equivalent",
+            "rust": "Corestore::get_by_discovery_key / CorestoreGetOptions::discovery_key",
+            "note": "Rust selects Corestore-backed storage by discovery key before HypercoreBuilder construction instead of passing a discoveryKey into an already-selected Storage handle."
           }
         }
       }
@@ -464,9 +470,11 @@
         "suspend-resume": "gap",
         "resource-gc": "gap",
         "discoveryKey-open": "implemented-unverified",
-        "full-hypercore-option-forwarding": "gap"
+        "full-hypercore-option-forwarding": "implemented-unverified",
+        "get-preload": "implemented-unverified"
       },
-      "oracle": "tests/corestore_js_interop.rs::high_level_corestore_factory_roundtrips_with_corestore_7_12_2"
+      "oracle": "tests/corestore_js_interop.rs::high_level_corestore_factory_roundtrips_with_corestore_7_12_2",
+      "notes": "CorestoreGetOptions now forwards the option subset that pinned Corestore 7.12.2 actually passes into Hypercore/Core: session encryption/encryptionKey/isBlockKey, valueEncoding, exclusive, manifest, keyPair, onwait, pushOnly, wait/timeout/active/writable and core linger/allowFork/allowPush/inflightRange/force/createIfMissing/overwrite/legacy/group/globalCache. get_with_preload preserves the pinned fallible preload override before selector/open work. Corestore 7.12.2 itself does not forward Hypercore encodeBatch/onseq through get(), so Rust intentionally does not manufacture those options."
     },
     {
       "rust": "hyperbee",

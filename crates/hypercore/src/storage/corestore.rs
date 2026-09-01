@@ -24,7 +24,7 @@ use std::{
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex as StdMutex, MutexGuard, OnceLock, Weak,
+        Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -216,6 +216,7 @@ impl DiscoveryKeyCursor {
         if self.done {
             return Ok(None);
         }
+        let _io = self.db.enter_io();
         let cf = self.db.cf()?;
         let start = self.after.as_deref().unwrap_or(&self.prefix);
         for row in self
@@ -264,6 +265,7 @@ impl AliasCursor {
         if self.done {
             return Ok(None);
         }
+        let _io = self.db.enter_io();
         let cf = self.db.cf()?;
         let start = self.after.as_deref().unwrap_or(&self.prefix);
         for row in self
@@ -333,6 +335,25 @@ impl CorestoreHandle {
     /// Filesystem root containing the `db` directory used by HypercoreStorage.
     pub fn path(&self) -> &Path {
         &self.inner.root
+    }
+
+    /// Suspend physical Corestore database I/O until [`CorestoreHandle::resume`] is called.
+    ///
+    /// Suspension drains in-flight Rust Corestore operations, pauses RocksDB background work,
+    /// and releases the Corestore DeviceFile lock. New reads and writes block at the shared
+    /// database gate until resume completes.
+    pub fn suspend(&self) -> Result<(), HypercoreError> {
+        self.inner.suspend()
+    }
+
+    /// Resume a database suspended with [`CorestoreHandle::suspend`].
+    pub fn resume(&self) -> Result<(), HypercoreError> {
+        self.inner.resume()
+    }
+
+    /// Whether this shared physical Corestore is suspended or changing suspension state.
+    pub fn is_suspended(&self) -> bool {
+        self.inner.is_suspended()
     }
 
     /// Discovery key marked as the Corestore default core, if one exists.
@@ -788,6 +809,136 @@ fn blake2b_256_keyed(key: &[u8], parts: &[&[u8]]) -> Result<[u8; 32], HypercoreE
 }
 
 static DB_REGISTRY: OnceLock<StdMutex<HashMap<PathBuf, Weak<CorestoreDb>>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CorestoreIoPhase {
+    Active,
+    Suspending,
+    Suspended,
+    Resuming,
+}
+
+#[derive(Debug)]
+struct CorestoreIoState {
+    phase: CorestoreIoPhase,
+    active: usize,
+}
+
+#[derive(Debug)]
+struct CorestoreIoGate {
+    state: StdMutex<CorestoreIoState>,
+    changed: Condvar,
+}
+
+impl CorestoreIoGate {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new(CorestoreIoState {
+                phase: CorestoreIoPhase::Active,
+                active: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn wait<'a>(
+        &self,
+        guard: MutexGuard<'a, CorestoreIoState>,
+    ) -> MutexGuard<'a, CorestoreIoState> {
+        self.changed
+            .wait(guard)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn enter(&self) -> CorestoreIoGuard<'_> {
+        let mut state = lock_unpoison(&self.state);
+        while state.phase != CorestoreIoPhase::Active {
+            state = self.wait(state);
+        }
+        state.active = state.active.saturating_add(1);
+        CorestoreIoGuard { gate: self }
+    }
+
+    fn begin_suspend(&self) -> bool {
+        let mut state = lock_unpoison(&self.state);
+        loop {
+            match state.phase {
+                CorestoreIoPhase::Active => {
+                    state.phase = CorestoreIoPhase::Suspending;
+                    while state.active != 0 {
+                        state = self.wait(state);
+                    }
+                    return true;
+                }
+                CorestoreIoPhase::Suspended => return false,
+                CorestoreIoPhase::Suspending | CorestoreIoPhase::Resuming => {
+                    state = self.wait(state);
+                }
+            }
+        }
+    }
+
+    fn finish_suspend(&self, success: bool) {
+        let mut state = lock_unpoison(&self.state);
+        debug_assert_eq!(state.phase, CorestoreIoPhase::Suspending);
+        state.phase = if success {
+            CorestoreIoPhase::Suspended
+        } else {
+            CorestoreIoPhase::Active
+        };
+        self.changed.notify_all();
+    }
+
+    fn begin_resume(&self) -> bool {
+        let mut state = lock_unpoison(&self.state);
+        loop {
+            match state.phase {
+                CorestoreIoPhase::Suspended => {
+                    state.phase = CorestoreIoPhase::Resuming;
+                    return true;
+                }
+                CorestoreIoPhase::Active => return false,
+                CorestoreIoPhase::Suspending | CorestoreIoPhase::Resuming => {
+                    state = self.wait(state);
+                }
+            }
+        }
+    }
+
+    fn finish_resume(&self, success: bool) {
+        let mut state = lock_unpoison(&self.state);
+        debug_assert_eq!(state.phase, CorestoreIoPhase::Resuming);
+        state.phase = if success {
+            CorestoreIoPhase::Active
+        } else {
+            CorestoreIoPhase::Suspended
+        };
+        self.changed.notify_all();
+    }
+
+    fn is_suspended(&self) -> bool {
+        matches!(
+            lock_unpoison(&self.state).phase,
+            CorestoreIoPhase::Suspending | CorestoreIoPhase::Suspended | CorestoreIoPhase::Resuming
+        )
+    }
+}
+
+struct CorestoreIoGuard<'a> {
+    gate: &'a CorestoreIoGate,
+}
+
+impl Drop for CorestoreIoGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = lock_unpoison(&self.gate.state);
+        debug_assert!(state.active != 0);
+        state.active = state.active.saturating_sub(1);
+        if state.active == 0 {
+            self.gate.changed.notify_all();
+        }
+    }
+}
+
 struct CorestoreDb {
     root: PathBuf,
     db: DB,
@@ -795,7 +946,8 @@ struct CorestoreDb {
     blob_file_size: u64,
     id: Option<String>,
     allow_backup: bool,
-    _device_file: Option<CorestoreDeviceFile>,
+    device_file: Option<CorestoreDeviceFile>,
+    io: CorestoreIoGate,
     write_lock: StdMutex<()>,
 }
 
@@ -923,14 +1075,23 @@ impl CorestoreSnapshotReader {
         let worker = std::thread::Builder::new()
             .name("hypercore-corestore-snapshot".into())
             .spawn(move || {
-                let snapshot = db.db.snapshot();
-                let Some(cf) = db.db.cf_handle(COLUMN_FAMILY) else {
-                    let _ = ready_tx
-                        .send(Err("Corestore RocksDB column family is missing".to_string()));
-                    return;
+                let (snapshot, cf) = {
+                    let _io = db.enter_io();
+                    let snapshot = db.db.snapshot();
+                    let Some(cf) = db.db.cf_handle(COLUMN_FAMILY) else {
+                        let _ = ready_tx
+                            .send(Err("Corestore RocksDB column family is missing".to_string()));
+                        return;
+                    };
+                    (snapshot, cf)
                 };
                 let _ = ready_tx.send(Ok(()));
                 while let Ok(command) = rx.recv() {
+                    let command = match command {
+                        SnapshotCommand::Stop => break,
+                        command => command,
+                    };
+                    let _io = db.enter_io();
                     match command {
                         SnapshotCommand::Get { key, reply } => {
                             let result =
@@ -994,7 +1155,7 @@ impl CorestoreSnapshotReader {
                             }
                             let _ = reply.send(failed.map_or_else(|| Ok(rows), Err));
                         }
-                        SnapshotCommand::Stop => break,
+                        SnapshotCommand::Stop => unreachable!("stop handled before I/O gate"),
                     }
                 }
             })?;
@@ -1558,6 +1719,7 @@ pub(crate) struct PreparedCorestoreCommit {
 #[derive(Debug)]
 struct CorestoreDeviceFile {
     file: File,
+    wait: bool,
 }
 
 impl CorestoreDeviceFile {
@@ -1582,7 +1744,10 @@ impl CorestoreDeviceFile {
                     Ok(file) => {
                         let initialized = (move || -> Result<Self, HypercoreError> {
                             Self::lock(&file, config.wait)?;
-                            let mut device = Self { file };
+                            let mut device = Self {
+                                file,
+                                wait: config.wait,
+                            };
                             device.write_new(config)?;
                             Ok(device)
                         })();
@@ -1607,7 +1772,10 @@ impl CorestoreDeviceFile {
         };
         Self::lock(&file, config.wait)?;
         Self::verify(&mut file, config)?;
-        Ok(Some(Self { file }))
+        Ok(Some(Self {
+            file,
+            wait: config.wait,
+        }))
     }
 
     fn lock(file: &File, wait: bool) -> Result<(), HypercoreError> {
@@ -1622,6 +1790,17 @@ impl CorestoreDeviceFile {
                 source: std::io::Error::new(std::io::ErrorKind::WouldBlock, error),
             })
         }
+    }
+
+    fn suspend(&self) -> Result<(), HypercoreError> {
+        self.file.unlock().map_err(|source| HypercoreError::IO {
+            context: Some("Could not suspend CORESTORE DeviceFile lock".into()),
+            source,
+        })
+    }
+
+    fn resume(&self) -> Result<(), HypercoreError> {
+        Self::lock(&self.file, self.wait)
     }
 
     fn write_new(&mut self, config: &CorestoreConfig) -> Result<(), HypercoreError> {
@@ -1799,7 +1978,8 @@ impl CorestoreDb {
             blob_file_size: config.blob_file_size,
             id: config.id.clone(),
             allow_backup: config.allow_backup,
-            _device_file: device_file,
+            device_file,
+            io: CorestoreIoGate::new(),
             write_lock: StdMutex::new(()),
         };
         // Recovery is entered before migration in HypercoreStorage. This
@@ -2008,7 +2188,56 @@ impl CorestoreDb {
             })
     }
 
+    fn enter_io(&self) -> CorestoreIoGuard<'_> {
+        self.io.enter()
+    }
+
+    fn suspend(&self) -> Result<(), HypercoreError> {
+        if !self.io.begin_suspend() {
+            return Ok(());
+        }
+
+        let result = (|| {
+            self.db.pause_background_work().map_err(rocks_error)?;
+            if let Some(device_file) = self.device_file.as_ref()
+                && let Err(error) = device_file.suspend()
+            {
+                let _ = self.db.continue_background_work();
+                return Err(error);
+            }
+            Ok(())
+        })();
+        self.io.finish_suspend(result.is_ok());
+        result
+    }
+
+    fn resume(&self) -> Result<(), HypercoreError> {
+        if !self.io.begin_resume() {
+            return Ok(());
+        }
+
+        let result = (|| {
+            if let Some(device_file) = self.device_file.as_ref() {
+                device_file.resume()?;
+            }
+            if let Err(error) = self.db.continue_background_work().map_err(rocks_error) {
+                if let Some(device_file) = self.device_file.as_ref() {
+                    let _ = device_file.suspend();
+                }
+                return Err(error);
+            }
+            Ok(())
+        })();
+        self.io.finish_resume(result.is_ok());
+        result
+    }
+
+    fn is_suspended(&self) -> bool {
+        self.io.is_suspended()
+    }
+
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
+        let _io = self.enter_io();
         self.db.get_cf(self.cf()?, key).map_err(rocks_error)
     }
 
@@ -2020,6 +2249,7 @@ impl CorestoreDb {
         &self,
         batches: impl IntoIterator<Item = &'a CorestoreBatch>,
     ) -> Result<(), HypercoreError> {
+        let _io = self.enter_io();
         let cf = self.cf()?;
         let mut rocks = RocksWriteBatch::default();
         for batch in batches {
@@ -2041,6 +2271,7 @@ impl CorestoreDb {
     }
 
     fn compact_range(&self, start: &[u8], end: &[u8]) -> Result<(), HypercoreError> {
+        let _io = self.enter_io();
         let cf = self.cf()?;
         self.db.compact_range_cf(cf, Some(start), Some(end));
         Ok(())
@@ -2058,6 +2289,7 @@ impl CorestoreDb {
     }
 
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+        let _io = self.enter_io();
         let cf = self.cf()?;
         let mut rows = Vec::new();
         for row in self
@@ -2160,6 +2392,7 @@ impl CorestoreReader for CorestoreDb {
         prefix: &[u8],
         visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError>,
     ) -> Result<(), HypercoreError> {
+        let _io = self.enter_io();
         let cf = self.cf()?;
         for row in self
             .db
@@ -6861,6 +7094,39 @@ mod tests {
                 0x3c, 0x16, 0xe9, 0x81, 0x4d, 0x8a,
             ]
         );
+    }
+
+    #[test]
+    fn corestore_suspend_blocks_io_until_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = CorestoreHandle::open(directory.path()).unwrap();
+        let seed = [0x6a; 32];
+        handle.set_seed(seed, true).unwrap();
+
+        handle.suspend().unwrap();
+        handle.suspend().unwrap();
+        assert!(handle.is_suspended());
+
+        let waiting = handle.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(waiting.seed());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+
+        handle.resume().unwrap();
+        handle.resume().unwrap();
+        assert!(!handle.is_suspended());
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+                .unwrap(),
+            Some(seed)
+        );
+        worker.join().unwrap();
     }
 
     #[test]

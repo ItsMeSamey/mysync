@@ -760,6 +760,27 @@ impl Corestore {
         Ok(self.collect_expired_roots())
     }
 
+    /// Suspend physical Corestore storage I/O shared by every session of this store.
+    ///
+    /// The call drains in-flight Rust Corestore database operations, pauses RocksDB
+    /// background work, releases the DeviceFile lock, and blocks later database I/O
+    /// until [`Corestore::resume`] completes.
+    pub async fn suspend(&self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        self.inner.storage.suspend()
+    }
+
+    /// Resume shared physical Corestore storage after [`Corestore::suspend`].
+    pub async fn resume(&self) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        self.inner.storage.resume()
+    }
+
+    /// Whether the shared Corestore database is suspended or transitioning suspension state.
+    pub fn is_suspended(&self) -> bool {
+        self.inner.storage.is_suspended()
+    }
+
     /// Resolve fallible Corestore `get` option overrides before selecting/opening a Core.
     ///
     /// Corestore 7.12.2 awaits `opts.preload` before `_openCore`; a rejection therefore
@@ -1380,6 +1401,24 @@ mod tests {
                 }),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn suspend_resume_is_shared_across_corestore_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let child = store.session().unwrap();
+
+        child.suspend().await.unwrap();
+        assert!(child.is_suspended());
+        assert!(store.is_suspended());
+
+        store.resume().await.unwrap();
+        assert!(!child.is_suspended());
+        assert!(!store.is_suspended());
+
+        child.close().await.unwrap();
+        store.close().await.unwrap();
     }
 
     #[tokio::test]

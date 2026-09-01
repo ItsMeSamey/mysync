@@ -475,7 +475,7 @@
         "watch-unwatch": "implemented-unverified",
         "notifyGroup-group-active": "implemented-unverified",
         "suspend-resume": "gap",
-        "resource-gc": "gap",
+        "resource-gc": "implemented-unverified",
         "discoveryKey-open": "implemented-unverified",
         "full-hypercore-option-forwarding": "implemented-unverified",
         "get-preload": "implemented-unverified"

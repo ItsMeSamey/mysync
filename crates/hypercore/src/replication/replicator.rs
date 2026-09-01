@@ -709,6 +709,26 @@ impl Replicator {
         self.ranges.clone()
     }
 
+    pub(crate) fn idle_for_corestore_gc(&self) -> bool {
+        self.peers.is_empty()
+            && self.assigned.is_empty()
+            && self.by_wire.is_empty()
+            && self.pending_reorgs.is_empty()
+            && self.reorg_owner.is_none()
+            && self
+                .requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pending
+                .is_empty()
+            && self
+                .ranges
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .ranges
+                .is_empty()
+    }
+
     fn request(&self, request: PendingRequest, force: bool) -> RequestRef {
         self.requests
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())

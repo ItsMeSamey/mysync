@@ -13,18 +13,24 @@ use std::{
         Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use crate::{
     GlobalCache, HypercoreBuilder, HypercoreError, Manifest, PartialKeypair, Storage, discovery_key,
     core::GroupUpdateHook,
     replication::{
-        EncryptionProvider, FindingPeers, SessionHook, SessionOptions, SharedCore, ValueEncoding,
+        EncryptionProvider, FindingPeers, SessionGcHook, SessionHook, SessionOptions, SharedCore,
+        ValueEncoding,
     },
     storage::{CorestoreHandle, derive_corestore_namespace},
 };
 
 const DEFAULT_NAMESPACE: [u8; 32] = [0; 32];
+#[cfg(not(test))]
+const CORE_GC_GRACE: Duration = Duration::from_secs(6);
+#[cfg(test)]
+const CORE_GC_GRACE: Duration = Duration::from_millis(25);
 
 /// Options forwarded by [`Corestore::get`] when opening a Hypercore.
 #[derive(Debug, Clone)]
@@ -143,6 +149,8 @@ struct CorestoreInner {
         StdMutex<HashMap<[u8; 32], HashMap<u64, UnboundedSender<CorestoreGroupUpdate>>>>,
     group_active_subscribers: StdMutex<Vec<UnboundedSender<CorestoreGroupActive>>>,
     next_group_notifier: AtomicU64,
+    core_session_counts: StdMutex<HashMap<[u8; 32], usize>>,
+    gc_candidates: StdMutex<HashMap<[u8; 32], Instant>>,
     closed: AtomicBool,
 }
 
@@ -318,6 +326,8 @@ impl Corestore {
                 group_notifiers: StdMutex::new(HashMap::new()),
                 group_active_subscribers: StdMutex::new(Vec::new()),
                 next_group_notifier: AtomicU64::new(1),
+                core_session_counts: StdMutex::new(HashMap::new()),
+                gc_candidates: StdMutex::new(HashMap::new()),
                 closed: AtomicBool::new(false),
             }),
             namespace: DEFAULT_NAMESPACE,
@@ -489,6 +499,18 @@ impl Corestore {
         .await
     }
 
+    /// Evict idle underlying cores whose Corestore GC grace period has elapsed.
+    ///
+    /// Corestore 7.12.2 keeps an idle core for roughly six seconds before closing it. Rust
+    /// performs the same strike-compatible eviction lazily on store activity; callers that
+    /// need deterministic reclamation can invoke this sweep explicitly.
+    pub async fn collect_garbage(&self) -> Result<usize, HypercoreError> {
+        self.ensure_open()?;
+        let _opening = self.inner.opening.lock().await;
+        self.ensure_open()?;
+        Ok(self.collect_expired_roots())
+    }
+
     /// Resolve fallible Corestore `get` option overrides before selecting/opening a Core.
     ///
     /// Corestore 7.12.2 awaits `opts.preload` before `_openCore`; a rejection therefore
@@ -520,6 +542,7 @@ impl Corestore {
 
         let _opening = self.inner.opening.lock().await;
         self.ensure_open()?;
+        self.collect_expired_roots();
 
         let mut selected = None;
         if let Some(name) = options.name.as_deref() {
@@ -550,7 +573,7 @@ impl Corestore {
             selected = Some(dkey);
         }
 
-        let session_options = SessionOptions {
+        let mut session_options = SessionOptions {
             key_pair: options.key_pair.clone(),
             writable: options.writable,
             wait: options.wait,
@@ -576,6 +599,7 @@ impl Corestore {
                 .get(&dkey)
                 .cloned()
         {
+            session_options.ongc = Some(self.core_session_gc_hook(dkey));
             let session = if options.exclusive {
                 root.exclusive_session(session_options).await?
             } else {
@@ -584,6 +608,7 @@ impl Corestore {
             if let Some(group) = options.group {
                 session.set_group(group).await?;
             }
+            self.register_core_session(dkey);
             self.track(&session);
             return Ok(session);
         }
@@ -662,11 +687,13 @@ impl Corestore {
             .roots
             .insert(dkey, root.clone());
         self.notify_watchers(&root);
+        session_options.ongc = Some(self.core_session_gc_hook(dkey));
         let session = if options.exclusive {
             root.exclusive_session(session_options).await?
         } else {
             root.session(session_options).await?
         };
+        self.register_core_session(dkey);
         self.track(&session);
         Ok(session)
     }
@@ -727,6 +754,16 @@ impl Corestore {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
+            self.inner
+                .core_session_counts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            self.inner
+                .gc_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
         }
         let handles = {
             let mut registry = self
@@ -765,6 +802,129 @@ impl Corestore {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    fn register_core_session(&self, discovery_key: [u8; 32]) {
+        *self
+            .inner
+            .core_session_counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(discovery_key)
+            .or_insert(0) += 1;
+        self.inner
+            .gc_candidates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&discovery_key);
+    }
+
+    fn core_session_gc_hook(&self, discovery_key: [u8; 32]) -> SessionGcHook {
+        let inner = Arc::downgrade(&self.inner);
+        let registry = Arc::downgrade(&self.session_registry);
+        SessionGcHook::new(move || {
+            if let Some(registry) = registry.upgrade() {
+                registry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .handles
+                    .retain(|handle| !handle.closed());
+            }
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            let became_idle = {
+                let mut counts = inner
+                    .core_session_counts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(count) = counts.get_mut(&discovery_key) else {
+                    return;
+                };
+                if *count > 1 {
+                    *count -= 1;
+                    false
+                } else {
+                    counts.remove(&discovery_key);
+                    true
+                }
+            };
+            if became_idle {
+                inner
+                    .gc_candidates
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(discovery_key, Instant::now());
+            }
+        })
+    }
+
+    fn collect_expired_roots(&self) -> usize {
+        let now = Instant::now();
+        let expired = self
+            .inner
+            .gc_candidates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter_map(|(key, since)| {
+                (now.saturating_duration_since(*since) >= CORE_GC_GRACE).then_some(*key)
+            })
+            .collect::<Vec<_>>();
+        let mut removed = 0;
+        for discovery_key in expired {
+            if self
+                .inner
+                .core_session_counts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&discovery_key)
+            {
+                self.inner
+                    .gc_candidates
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&discovery_key);
+                continue;
+            }
+            let root = self
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .roots
+                .get(&discovery_key)
+                .cloned();
+            let Some(root) = root else {
+                self.inner
+                    .gc_candidates
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&discovery_key);
+                continue;
+            };
+            if !root.idle_for_corestore_gc() {
+                self.inner
+                    .gc_candidates
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(discovery_key, Instant::now());
+                continue;
+            }
+            self.inner
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .roots
+                .remove(&discovery_key);
+            self.inner
+                .gc_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&discovery_key);
+            removed += 1;
+        }
+        removed
     }
 
     fn notify_watchers(&self, core: &SharedCore) {
@@ -993,6 +1153,77 @@ mod tests {
             1
         );
         root.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resource_gc_reuses_core_inside_grace_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let seen = Arc::new(StdMutex::new(0usize));
+        let seen_for_hook = Arc::clone(&seen);
+        let _watcher = store
+            .watch(CorestoreWatchHook::new(move |_| {
+                *seen_for_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+            }))
+            .unwrap();
+
+        let first = store.get_by_name("gc-reuse").await.unwrap();
+        let first_discovery = first.discovery_key().await.unwrap();
+        first.close().await.unwrap();
+
+        let reopened = store.get_by_name("gc-reuse").await.unwrap();
+        assert_eq!(reopened.discovery_key().await.unwrap(), first_discovery);
+        assert_eq!(
+            *seen.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            1
+        );
+        assert_eq!(store.collect_garbage().await.unwrap(), 0);
+        reopened.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resource_gc_evicts_idle_core_after_grace_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let seen = Arc::new(StdMutex::new(0usize));
+        let seen_for_hook = Arc::clone(&seen);
+        let _watcher = store
+            .watch(CorestoreWatchHook::new(move |_| {
+                *seen_for_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+            }))
+            .unwrap();
+
+        let first = store.get_by_name("gc-evict").await.unwrap();
+        let discovery = first.discovery_key().await.unwrap();
+        first.close().await.unwrap();
+        futures_timer::Delay::new(Duration::from_millis(35)).await;
+
+        assert_eq!(store.collect_garbage().await.unwrap(), 1);
+        assert!(
+            !store
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .roots
+                .contains_key(&discovery)
+        );
+
+        let reopened = store.get_by_name("gc-evict").await.unwrap();
+        assert_eq!(reopened.discovery_key().await.unwrap(), discovery);
+        assert_eq!(
+            *seen.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            2
+        );
+        reopened.close().await.unwrap();
+        store.close().await.unwrap();
     }
 
     #[tokio::test]

@@ -3839,6 +3839,16 @@ impl SharedCore {
         self.family.strong_sessions.load(Ordering::Acquire)
     }
 
+    pub(crate) fn idle_for_corestore_gc(&self) -> bool {
+        let Some(_root) = self.family.root.try_lock() else {
+            return false;
+        };
+        let Some(replicator) = self.family.replicator.try_lock() else {
+            return false;
+        };
+        replicator.idle_for_corestore_gc()
+    }
+
     fn ensure_open(&self) -> Result<(), HypercoreError> {
         if self.closed() || self.family.closing.load(Ordering::Acquire) {
             Err(HypercoreError::SessionClosed {

@@ -1,10 +1,10 @@
 //! Hypercore's main abstraction. Exposes an append-only, secure log structure.
 use compact_encoding::CompactEncoding;
 use futures::future::Either;
-use std::fmt::Debug;
+use std::{any::Any, fmt::Debug, future::Future, pin::Pin, sync::Arc};
 #[cfg(feature = "shared-core")]
 use std::sync::{
-    Arc, Mutex as StdMutex, Weak,
+    Mutex as StdMutex, Weak,
     atomic::{AtomicU64, Ordering},
 };
 use tracing::instrument;
@@ -31,6 +31,65 @@ use crate::messages::{Proof, RequestBlock, RequestSeek, RequestUpgrade, WireData
 
 /// Hypercore JS warns/rejects individual blocks above this size by default.
 pub const MAX_SUGGESTED_BLOCK_SIZE: usize = 15 * 1024 * 1024;
+
+/// Opaque application-owned cache object attached to the underlying Hypercore Core.
+///
+/// Hypercore JS stores `globalCache` without interpreting it. Rust keeps the same
+/// ownership model while allowing callers to recover their concrete type safely.
+#[derive(Clone)]
+pub struct GlobalCache(Arc<dyn Any + Send + Sync + 'static>);
+
+impl Debug for GlobalCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlobalCache").finish_non_exhaustive()
+    }
+}
+
+impl GlobalCache {
+    /// Wrap an application cache value for attachment to a Hypercore Core.
+    pub fn new<T>(value: T) -> Self
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        Self(Arc::new(value))
+    }
+
+    /// Recover the concrete cache value when its type matches `T`.
+    pub fn downcast_ref<T>(&self) -> Option<&T>
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        self.0.downcast_ref::<T>()
+    }
+
+    /// Return whether two handles refer to the same opaque cache object.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+pub(crate) struct PreopenFuture(
+    Pin<Box<dyn Future<Output = Result<(), HypercoreError>> + Send + 'static>>,
+);
+
+impl Debug for PreopenFuture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreopenFuture").finish_non_exhaustive()
+    }
+}
+
+impl PreopenFuture {
+    pub(crate) fn new<Fut>(future: Fut) -> Self
+    where
+        Fut: Future<Output = Result<(), HypercoreError>> + Send + 'static,
+    {
+        Self(Box::pin(future))
+    }
+
+    async fn run(self) -> Result<(), HypercoreError> {
+        self.0.await
+    }
+}
 
 /// Options controlling an append operation.
 #[derive(Debug, Default)]
@@ -123,6 +182,8 @@ pub(crate) struct HypercoreOptions {
     pub(crate) active: bool,
     pub(crate) group: Option<[u8; 32]>,
     pub(crate) user_data: Vec<(String, Vec<u8>)>,
+    pub(crate) global_cache: Option<GlobalCache>,
+    pub(crate) preopen: Option<PreopenFuture>,
     pub(crate) eager_upgrade: bool,
     pub(crate) allow_fork: bool,
     #[cfg(feature = "shared-core")]
@@ -157,6 +218,8 @@ impl HypercoreOptions {
             active: true,
             group: None,
             user_data: Vec::new(),
+            global_cache: None,
+            preopen: None,
             eager_upgrade: true,
             allow_fork: true,
             #[cfg(feature = "shared-core")]
@@ -223,6 +286,7 @@ pub struct Hypercore {
     wait: bool,
     timeout_ms: u64,
     group: Option<[u8; 32]>,
+    global_cache: Option<GlobalCache>,
     #[cfg(feature = "shared-core")]
     replicator_options: crate::replication::ReplicatorOptions,
     #[cfg(feature = "shared-core")]
@@ -320,6 +384,10 @@ impl Hypercore {
         mut storage: Storage,
         mut options: HypercoreOptions,
     ) -> Result<Hypercore, HypercoreError> {
+        if let Some(preopen) = options.preopen.take() {
+            preopen.run().await?;
+        }
+
         if let Some(manifest) = options.manifest.take() {
             let manifest = manifest.normalized_structured();
             manifest.validate()?;
@@ -675,6 +743,7 @@ impl Hypercore {
             manifest,
             key_pair,
             group,
+            global_cache: options.global_cache.take(),
             verifier,
             writable,
             readonly,
@@ -748,6 +817,17 @@ impl Hypercore {
             limit.fetch_min(length, Ordering::AcqRel);
             true
         });
+    }
+
+    /// Return the opaque application cache attached to this Core.
+    ///
+    /// Hypercore JS exposes `null` after the session/core handle closes.
+    pub fn global_cache(&self) -> Option<&GlobalCache> {
+        if self.closed {
+            None
+        } else {
+            self.global_cache.as_ref()
+        }
     }
 
     /// Wait until the core is ready.

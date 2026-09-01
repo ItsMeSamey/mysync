@@ -8,7 +8,7 @@ use tracing::instrument;
 use crate::common::cache::CacheOptions;
 use crate::{
     Hypercore, HypercoreError, Manifest, PartialKeypair, Storage,
-    core::{CompatibilityProfile, HypercoreOptions},
+    core::{CompatibilityProfile, GlobalCache, HypercoreOptions, PreopenFuture},
 };
 
 /// Build CacheOptions.
@@ -199,6 +199,30 @@ impl HypercoreBuilder {
     /// Register the core with a persistent 32-byte group key.
     pub fn group(mut self, group: [u8; 32]) -> Self {
         self.options.group = Some(group);
+        self
+    }
+
+    /// Attach an opaque application-owned cache object to the underlying Core.
+    ///
+    /// The value is shared by all sessions and is never interpreted by Hypercore,
+    /// matching pinned JS `globalCache`.
+    pub fn global_cache<T>(mut self, cache: T) -> Self
+    where
+        T: std::any::Any + Send + Sync + 'static,
+    {
+        self.options.global_cache = Some(GlobalCache::new(cache));
+        self
+    }
+
+    /// Await a pre-open barrier before Hypercore touches resume/create storage.
+    ///
+    /// This matches pinned JS Core `opts.preopen`, whose promise is awaited as the
+    /// first step of `_tryOpen`. A rejected barrier aborts opening unchanged.
+    pub fn preopen<Fut>(mut self, preopen: Fut) -> Self
+    where
+        Fut: Future<Output = Result<(), HypercoreError>> + Send + 'static,
+    {
+        self.options.preopen = Some(PreopenFuture::new(preopen));
         self
     }
 

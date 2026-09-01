@@ -4,7 +4,8 @@ use crate::messages::{
     Proof, RequestBlock, RequestSeek, RequestUpgrade, WireData, WireHandshake, WireRequest,
 };
 use crate::{
-    AppendOptions, AppendOutcome, Hypercore, HypercoreError, Info, PartialKeypair, TruncateOptions,
+    AppendOptions, AppendOutcome, GlobalCache, Hypercore, HypercoreError, Info, PartialKeypair,
+    TruncateOptions,
     VerifiedTree,
 };
 use async_broadcast::{InactiveReceiver, Receiver, Sender, broadcast};
@@ -1017,6 +1018,7 @@ struct SessionFamily {
     transfer_monitors: StdMutex<Vec<Weak<TransferMonitorCounters>>>,
     core_id: String,
     discovery_id: String,
+    global_cache: Option<GlobalCache>,
     lifecycle: StdMutex<()>,
     closing: AtomicBool,
     named_creation: [Mutex<()>; 16],
@@ -2190,6 +2192,7 @@ impl From<Hypercore> for SharedCore {
         let active = core.active();
         let core_id = crate::encode_id(core.key());
         let discovery_id = crate::encode_id(&core.discovery_key());
+        let global_cache = core.global_cache().cloned();
         let mut replicator_options = core.replicator_options();
         let small_wants = core.small_wants();
         let auto_repair_probes = core.repair_mode();
@@ -2250,6 +2253,7 @@ impl From<Hypercore> for SharedCore {
             transfer_monitors: StdMutex::new(Vec::new()),
             core_id,
             discovery_id,
+            global_cache,
             lifecycle: StdMutex::new(()),
             closing: AtomicBool::new(false),
             named_creation: std::array::from_fn(|_| Mutex::new(())),
@@ -3300,6 +3304,18 @@ impl SharedCore {
     /// Stable z-base32-style id for this Hypercore public key.
     pub fn id(&self) -> &str {
         &self.family.core_id
+    }
+
+    /// Return the opaque application cache shared by this Core family.
+    ///
+    /// Pinned Hypercore exposes `null` from a closed session even while another
+    /// session keeps the underlying Core alive.
+    pub fn global_cache(&self) -> Option<GlobalCache> {
+        if self.closed() {
+            None
+        } else {
+            self.family.global_cache.clone()
+        }
     }
 
     /// Whether this session can still be read.

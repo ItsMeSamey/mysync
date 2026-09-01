@@ -282,9 +282,10 @@ impl HypercoreBuilder {
 
     /// Resolve asynchronous constructor overrides immediately before opening storage.
     ///
-    /// This is the Rust-native equivalent of Hypercore JS `options.preload`: the
-    /// callback receives the complete builder, may await arbitrary work, and returns
-    /// the final builder whose options are used for the one actual open/create.
+    /// This is the infallible Rust-native equivalent of Hypercore JS `options.preload`:
+    /// the callback receives the complete builder, may await arbitrary work, and returns
+    /// the final builder whose options are used for the one actual open/create. Use
+    /// [`HypercoreBuilder::try_build_with_preload`] when preload itself may reject.
     #[instrument(err, skip_all)]
     pub async fn build_with_preload<F, Fut>(self, preload: F) -> Result<Hypercore, HypercoreError>
     where
@@ -292,6 +293,24 @@ impl HypercoreBuilder {
         Fut: Future<Output = Self>,
     {
         preload(self).await.build().await
+    }
+
+    /// Resolve fallible asynchronous constructor overrides before opening storage.
+    ///
+    /// Hypercore JS awaits `opts.preload` before `initOnce()` creates/opens the Core;
+    /// a rejected preload therefore aborts construction without running `preopen` or
+    /// touching Core storage. This variant preserves that rejection boundary while
+    /// still allowing the preload result to replace any exposed builder option.
+    #[instrument(err, skip_all)]
+    pub async fn try_build_with_preload<F, Fut>(
+        self,
+        preload: F,
+    ) -> Result<Hypercore, HypercoreError>
+    where
+        F: FnOnce(Self) -> Fut,
+        Fut: Future<Output = Result<Self, HypercoreError>>,
+    {
+        preload(self).await?.build().await
     }
 
     /// Open or create the Hypercore.
@@ -412,4 +431,29 @@ mod preload_tests {
         assert!(core.writable());
         assert_eq!(core.key(), &key);
     }
+    #[async_std::test]
+    async fn fallible_preload_rejection_aborts_before_preopen() {
+        let preopen_ran = Arc::new(AtomicBool::new(false));
+        let marker = Arc::clone(&preopen_ran);
+        let storage = Storage::new_memory().await.unwrap();
+
+        let result = HypercoreBuilder::new(storage)
+            .preopen(async move {
+                marker.store(true, Ordering::Release);
+                Ok(())
+            })
+            .try_build_with_preload(|_builder| async move {
+                Err(HypercoreError::InvalidOperation {
+                    context: "preload rejected".into(),
+                })
+            })
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(HypercoreError::InvalidOperation { ref context }) if context == "preload rejected"
+        ));
+        assert!(!preopen_ran.load(Ordering::Acquire));
+    }
+
 }

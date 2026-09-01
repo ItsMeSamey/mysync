@@ -3059,6 +3059,63 @@ impl Hypercore {
         self.install_manifest(manifest, parent.compat).await
     }
 
+    /// Stage immutable authentication metadata from the shared Core without
+    /// persisting this detached SessionState. Named and atomized states have
+    /// private tree/data storage, but Hypercore JS keeps authentication on the
+    /// single shared Core object.
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn stage_manifest_from_parent(
+        &mut self,
+        parent: &Hypercore,
+    ) -> Result<bool, HypercoreError> {
+        if self.manifest.is_some() {
+            return Ok(false);
+        }
+        let Some(manifest) = parent.manifest.clone() else {
+            return Ok(false);
+        };
+        if self.key != parent.key {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Cannot synchronize a manifest across different Hypercore keys".into(),
+            });
+        }
+        self.stage_manifest(manifest, parent.compat)
+    }
+
+    /// Persist only the currently staged authentication/header checkpoint.
+    ///
+    /// This deliberately preserves unrelated pending oplog entries. It is used
+    /// by legacy named-session storage, where the branch lives in separate files
+    /// but JS would have written the shared Core auth and branch head in one
+    /// HypercoreStorage transaction.
+    #[cfg(feature = "shared-core")]
+    pub(crate) async fn persist_staged_auth_checkpoint(&mut self) -> Result<(), HypercoreError> {
+        let oplog_checkpoint = self.oplog.clone();
+        self.storage.begin_transaction()?;
+        let result = async {
+            let infos = self.oplog.checkpoint_header(&self.header)?;
+            self.storage.flush_infos(&infos).await?;
+            self.storage.commit_transaction()?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = result {
+            self.oplog = oplog_checkpoint;
+            if self.storage.transaction_active() {
+                if let Err(rollback) = self.storage.rollback_transaction().await {
+                    return Err(HypercoreError::InvalidOperation {
+                        context: format!(
+                            "Authentication checkpoint failed ({error}) and rollback failed ({rollback})"
+                        ),
+                    });
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     async fn install_manifest(
         &mut self,
         manifest: Manifest,

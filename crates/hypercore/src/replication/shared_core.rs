@@ -6299,19 +6299,40 @@ impl SharedCore {
             });
         }
 
-        // JS stages a compat manifest in SessionState.append before invoking the
-        // encryption provider. This matters when _encode observed manifest=null:
-        // the already prepared buffers remain unpadded even though preappend now
-        // runs with the newly installed manifest/verifier.
-        let learned_manifest = self
-            .state
-            .lock()
-            .await
-            .stage_append_manifest_for_key_pair(core_options.key_pair)?;
+        // JS stages auth on the single shared Core before preappend encryption.
+        // Detached named/atomic SessionStates need the same verifier in memory,
+        // but they must not become an independent source of authentication.
+        let learned_manifest = if Arc::ptr_eq(&self.state, &self.family.root) {
+            self.family
+                .root
+                .lock()
+                .await
+                .stage_append_manifest_for_key_pair(core_options.key_pair)?
+        } else {
+            let mut root = self.family.root.lock().await;
+            let learned = root.stage_append_manifest_for_key_pair(core_options.key_pair)?;
+            self.state.lock().await.stage_manifest_from_parent(&root)?;
+            learned
+        };
         if learned_manifest {
             // Core._setManifest emits synchronously before preappend encryption
             // and before the SessionState write batch flushes.
             self.family.broadcast_all(HypercoreEvent::Manifest);
+        }
+
+        // A legacy named branch is backed by separate seven-file storage. Keep
+        // its append recoverable until the newly learned shared Core auth has
+        // reached the root storage. Native Corestore named states already write
+        // auth through their shared core pointer, while atoms intentionally defer
+        // durability until atom publication.
+        let legacy_named_auth_transaction = learned_manifest
+            && self.kind == SessionKind::Named
+            && self
+                .branch
+                .as_ref()
+                .is_some_and(|branch| !branch.native_corestore);
+        if legacy_named_auth_transaction {
+            self.state.lock().await.storage.begin_transaction()?;
         }
 
         let append_options = AppendOptions {
@@ -6321,52 +6342,113 @@ impl SharedCore {
             writable: core_options.writable,
         };
 
-        if let Some(blocks) = owned.as_mut() {
-            let fork = encryption_fork.unwrap_or(self.state.lock().await.fork());
-            match mode {
-                SessionEncryption::Inherit => {
-                    if inherited_encryption {
-                        let encryption = self
-                            .state
-                            .lock()
-                            .await
-                            .encryption_snapshot()
-                            .ok_or_else(|| HypercoreError::InvalidOperation {
-                                context: "Inherited append lost its encryption provider during preappend".into(),
-                            })?;
+        let append_result = async {
+            if let Some(blocks) = owned.as_mut() {
+                let fork = encryption_fork.unwrap_or(self.state.lock().await.fork());
+                match mode {
+                    SessionEncryption::Inherit => {
+                        if inherited_encryption {
+                            let encryption = self
+                                .state
+                                .lock()
+                                .await
+                                .encryption_snapshot()
+                                .ok_or_else(|| HypercoreError::InvalidOperation {
+                                    context: "Inherited append lost its encryption provider during preappend".into(),
+                                })?;
+                            for (offset, block) in blocks.iter_mut().enumerate() {
+                                encryption.encrypt(append_start + offset as u64, block, fork)?;
+                            }
+                        }
+                    }
+                    SessionEncryption::Disabled => {}
+                    SessionEncryption::Builtin(provider) => {
+                        let encryption = self.builtin_encryption_snapshot(&provider).await;
                         for (offset, block) in blocks.iter_mut().enumerate() {
                             encryption.encrypt(append_start + offset as u64, block, fork)?;
                         }
                     }
-                }
-                SessionEncryption::Disabled => {}
-                SessionEncryption::Builtin(provider) => {
-                    let encryption = self.builtin_encryption_snapshot(&provider).await;
-                    for (offset, block) in blocks.iter_mut().enumerate() {
-                        encryption.encrypt(append_start + offset as u64, block, fork)?;
+                    SessionEncryption::Custom(provider) => {
+                        let context = self.encryption_context().await?;
+                        for (offset, block) in blocks.iter_mut().enumerate() {
+                            provider
+                                .encrypt(append_start + offset as u64, block, fork, context)
+                                .await?;
+                        }
                     }
                 }
-                SessionEncryption::Custom(provider) => {
-                    let context = self.encryption_context().await?;
-                    for (offset, block) in blocks.iter_mut().enumerate() {
-                        provider
-                            .encrypt(append_start + offset as u64, block, fork, context)
-                            .await?;
-                    }
-                }
+                self.state
+                    .lock()
+                    .await
+                    .append_session_encoded(blocks, append_options)
+                    .await
+            } else {
+                self.state
+                    .lock()
+                    .await
+                    .append_session_encoded(encoded, append_options)
+                    .await
             }
-            self.state
-                .lock()
-                .await
-                .append_session_encoded(blocks, append_options)
-                .await
-        } else {
-            self.state
-                .lock()
-                .await
-                .append_session_encoded(encoded, append_options)
-                .await
         }
+        .await;
+
+        let outcome = match append_result {
+            Ok(outcome) => outcome,
+            Err(error) if legacy_named_auth_transaction => {
+                return Err(self.rollback_named_append_transaction(error).await);
+            }
+            Err(error) => return Err(error),
+        };
+
+        if legacy_named_auth_transaction {
+            let persist_result = self
+                .family
+                .root
+                .lock()
+                .await
+                .persist_staged_auth_checkpoint()
+                .await;
+            if let Err(error) = persist_result {
+                return Err(self.rollback_named_append_transaction(error).await);
+            }
+            self.state.lock().await.storage.commit_transaction()?;
+        }
+
+        Ok(outcome)
+    }
+
+    async fn rollback_named_append_transaction(
+        &self,
+        error: HypercoreError,
+    ) -> HypercoreError {
+        {
+            let mut state = self.state.lock().await;
+            if let Err(rollback) = state.storage.rollback_transaction().await {
+                return HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Named append failed ({error}) and storage rollback failed ({rollback})"
+                    ),
+                };
+            }
+            if let Err(reload) = state.reload_from_storage().await {
+                return HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Named append failed ({error}); storage rolled back but live-state reload failed ({reload})"
+                    ),
+                };
+            }
+        }
+        if !Arc::ptr_eq(&self.state, &self.family.root) {
+            let root = self.family.root.lock().await;
+            if let Err(sync) = self.state.lock().await.stage_manifest_from_parent(&root) {
+                return HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Named append failed ({error}); rollback succeeded but shared auth restaging failed ({sync})"
+                    ),
+                };
+            }
+        }
+        error
     }
 
     /// Truncate this session state.
@@ -8321,6 +8403,155 @@ mod tests {
         assert_eq!(named.length().await.unwrap(), 2);
         assert_eq!(snapshot.length().await.unwrap(), 1);
         assert_eq!(snapshot.padding().await.unwrap(), 1);
+    }
+
+    #[async_std::test]
+    async fn named_append_with_explicit_signer_promotes_shared_core_auth() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let pair = PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        };
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        let core = SharedCore::from(state);
+        let named = core
+            .session(SessionOptions {
+                name: Some("named-auth-promote".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        let mut events = named.subscribe_events();
+
+        named
+            .append_with_options(
+                b"branch",
+                AppendOptions {
+                    key_pair: Some(&pair),
+                    ..AppendOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(events.recv().await, Some(HypercoreEvent::Manifest));
+        assert_eq!(events.recv().await, Some(HypercoreEvent::Append));
+        let root_manifest = core.manifest().await.unwrap();
+        assert!(root_manifest.is_some());
+        assert_eq!(named.manifest().await.unwrap(), root_manifest);
+        assert_eq!(named.length().await.unwrap(), 1);
+
+        // Legacy named-session storage persists the shared auth checkpoint on
+        // the root, so rebuilding root indexes must retain the manifest.
+        core.family.root.lock().await.reload_from_storage().await.unwrap();
+        assert_eq!(core.manifest().await.unwrap(), root_manifest);
+    }
+
+    #[async_std::test]
+    async fn named_manifest_stays_staged_when_preappend_encryption_fails() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let pair = PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        };
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        let core = SharedCore::from(state);
+        let named = core
+            .session(SessionOptions {
+                name: Some("named-auth-encryption-failure".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        named.set_encryption_key([77u8; 32]).await.unwrap();
+        let mut events = named.subscribe_events();
+
+        assert!(
+            named
+                .append_with_options(
+                    b"x",
+                    AppendOptions {
+                        key_pair: Some(&pair),
+                        ..AppendOptions::default()
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        assert_eq!(events.recv().await, Some(HypercoreEvent::Manifest));
+        assert!(core.family.root.lock().await.manifest().is_some());
+        assert!(named.state.lock().await.manifest().is_some());
+        assert_eq!(named.length().await.unwrap(), 0);
+        assert!(!named.state.lock().await.storage.transaction_active());
+    }
+
+    #[async_std::test]
+    async fn named_auth_persistence_failure_rolls_back_branch_and_retry_succeeds() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let pair = PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        };
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        let core = SharedCore::from(state);
+        let named = core
+            .session(SessionOptions {
+                name: Some("named-auth-root-failure".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        core.family
+            .root
+            .lock()
+            .await
+            .storage
+            .fail_flush_after_for_test(0);
+
+        let first = named
+            .append_with_options(
+                b"branch",
+                AppendOptions {
+                    key_pair: Some(&pair),
+                    ..AppendOptions::default()
+                },
+            )
+            .await;
+        assert!(first.is_err());
+        assert_eq!(named.length().await.unwrap(), 0);
+        assert!(core.family.root.lock().await.manifest().is_some());
+        assert!(named.state.lock().await.manifest().is_some());
+        assert!(!core.family.root.lock().await.storage.transaction_active());
+        assert!(!named.state.lock().await.storage.transaction_active());
+
+        named
+            .append_with_options(
+                b"branch",
+                AppendOptions {
+                    key_pair: Some(&pair),
+                    ..AppendOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(named.length().await.unwrap(), 1);
+        assert_eq!(named.get(0).await.unwrap().as_deref(), Some(b"branch".as_slice()));
     }
 
     #[async_std::test]

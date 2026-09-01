@@ -5558,10 +5558,15 @@ impl SharedCore {
                 break;
             }
             self.ensure_open()?;
-            let needs_manifest = {
-                let core = self.state.lock().await;
-                core.encryption_configuration().is_some() && core.manifest().is_none()
+            let encrypted = match self.encryption_mode() {
+                SessionEncryption::Disabled => false,
+                SessionEncryption::Builtin(_) | SessionEncryption::Custom(_) => true,
+                SessionEncryption::Inherit => {
+                    self.state.lock().await.encryption_configuration().is_some()
+                }
             };
+            let has_manifest = self.family.root.lock().await.manifest().is_some();
+            let needs_manifest = encrypted && !has_manifest;
             if !needs_manifest {
                 break;
             }
@@ -11622,6 +11627,36 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[async_std::test]
+    async fn encrypted_seek_wait_false_still_waits_for_shared_manifest() {
+        let signing_key = generate_signing_key();
+        let public = signing_key.verifying_key();
+        let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key(public.to_bytes())
+            .build()
+            .await
+            .unwrap();
+        let core = SharedCore::from(state);
+        assert!(core.manifest().await.unwrap().is_none());
+        core.set_encryption_key([33u8; 32]).await.unwrap();
+
+        // Hypercore.seek() requests/awaits the manifest before consulting the
+        // normal seek wait policy. With no peers this must therefore remain
+        // pending even though the caller explicitly set wait=false.
+        let pending = async_std::future::timeout(
+            std::time::Duration::from_millis(5),
+            core.seek_with_options(
+                0,
+                ReadOptions {
+                    wait: Some(false),
+                    ..ReadOptions::default()
+                },
+            ),
+        )
+        .await;
+        assert!(pending.is_err());
     }
 
     #[async_std::test]

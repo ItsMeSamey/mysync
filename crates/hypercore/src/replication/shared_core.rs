@@ -3354,7 +3354,7 @@ impl SharedCore {
         // authenticated key/compat mode remain readable from the retained state.
         let encryption = {
             let core = self.family.root.lock().await;
-            crate::crypto::DefaultEncryption::new(
+            crate::crypto::DefaultEncryption::new_with_profile(
                 key,
                 core.key(),
                 direct_block_key,
@@ -4026,7 +4026,7 @@ impl SharedCore {
         } else if let Some(key) = options.encryption_key {
             let core = self.family.root.lock().await;
             SessionEncryption::Builtin(Arc::new(StdMutex::new(
-                crate::crypto::DefaultEncryption::new(
+                crate::crypto::DefaultEncryption::new_with_profile(
                     key,
                     core.key(),
                     options.is_block_key,
@@ -8620,7 +8620,7 @@ mod tests {
             let state = core.state.lock().await;
             (*state.key(), state.fork(), state.compat())
         };
-        let encryption = crate::crypto::DefaultEncryption::new(
+        let encryption = crate::crypto::DefaultEncryption::new_with_profile(
             block_key,
             &hypercore_key,
             true,
@@ -10709,7 +10709,7 @@ mod tests {
             let root = core.state.lock().await;
             (*root.key(), root.fork(), root.compat())
         };
-        let encryption = crate::crypto::DefaultEncryption::new(
+        let encryption = crate::crypto::DefaultEncryption::new_with_profile(
             encryption_key,
             &hypercore_key,
             false,

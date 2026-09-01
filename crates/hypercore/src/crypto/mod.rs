@@ -7,8 +7,9 @@ mod manifest;
 mod multisig;
 mod verifier;
 
-pub(crate) use default_encryption::DefaultEncryption;
-pub use default_encryption::block_encryption_key;
+pub use default_encryption::{
+    DefaultEncryption, DefaultEncryptionKeys, DefaultEncryptionOptions, block_encryption_key,
+};
 pub use hash::{discovery_key, replicate_capability};
 pub(crate) use hash::{signable_tree, signable_tree_compat};
 pub use key_pair::{PartialKeypair, generate as generate_signing_key, sign, verify};

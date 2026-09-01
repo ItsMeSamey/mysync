@@ -20,9 +20,30 @@ pub fn block_encryption_key(hypercore_key: &[u8; 32], encryption_key: &[u8; 32])
     DefaultEncryption::block_encryption_key(hypercore_key, encryption_key)
 }
 
+/// Options for Hypercore's built-in block encryption provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DefaultEncryptionOptions {
+    /// Treat `encryption_key` as an already-derived block key.
+    pub block: bool,
+    /// Use legacy compat key derivation where the Hypercore key is the BLAKE2b key.
+    pub compat: bool,
+}
+
+/// Keys derived by [`DefaultEncryption::derive_keys`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultEncryptionKeys {
+    /// XSalsa20 key used to encrypt block payloads.
+    pub block: [u8; 32],
+    /// XSalsa20 key used to blind the fork-id padding.
+    pub blinding: [u8; 32],
+}
+
 /// Hypercore's built-in block encryption provider.
+///
+/// This is the typed Rust counterpart of Hypercore 11.35.2's public
+/// `Hypercore.DefaultEncryption` class.
 #[derive(Debug, Clone)]
-pub(crate) struct DefaultEncryption {
+pub struct DefaultEncryption {
     original_key: [u8; 32],
     block_key: [u8; 32],
     blinding_key: [u8; 32],
@@ -33,17 +54,43 @@ pub(crate) struct DefaultEncryption {
 }
 
 impl DefaultEncryption {
-    pub(crate) const PADDING: usize = 8;
+    /// Number of prefix bytes reserved in every encrypted block.
+    pub const PADDING: usize = 8;
 
-    pub(crate) fn new(
+    /// Create Hypercore's default encryption provider.
+    ///
+    /// The default compatibility profile reproduces observable Hypercore 11.35.2 behavior.
+    pub fn new(
+        encryption_key: [u8; 32],
+        hypercore_key: &[u8; 32],
+        options: DefaultEncryptionOptions,
+    ) -> Self {
+        Self::new_with_profile(
+            encryption_key,
+            hypercore_key,
+            options.block,
+            options.compat,
+            CompatibilityProfile::Js11_35_2Strict,
+        )
+    }
+
+    pub(crate) fn new_with_profile(
         encryption_key: [u8; 32],
         hypercore_key: &[u8; 32],
         direct_block_key: bool,
         compat: bool,
         profile: CompatibilityProfile,
     ) -> Self {
-        let (block_key, blinding_key) =
-            Self::derive_keys(&encryption_key, hypercore_key, direct_block_key, compat);
+        let keys = Self::derive_keys(
+            &encryption_key,
+            hypercore_key,
+            DefaultEncryptionOptions {
+                block: direct_block_key,
+                compat,
+            },
+        );
+        let block_key = keys.block;
+        let blinding_key = keys.blinding;
         Self {
             original_key: encryption_key,
             block_key,
@@ -72,53 +119,65 @@ impl DefaultEncryption {
             self.reload_broken = true;
             return;
         }
-        let (block_key, blinding_key) = Self::derive_keys(
+        let keys = Self::derive_keys(
             &self.original_key,
             hypercore_key,
-            self.direct_block_key,
-            compat,
+            DefaultEncryptionOptions {
+                block: self.direct_block_key,
+                compat,
+            },
         );
-        self.block_key = block_key;
-        self.blinding_key = blinding_key;
+        self.block_key = keys.block;
+        self.blinding_key = keys.blinding;
         self.compat = compat;
         self.reload_broken = false;
     }
 
-    pub(crate) fn block_encryption_key(
+    /// Derive Hypercore's non-compat block-encryption key.
+    pub fn block_encryption_key(
         hypercore_key: &[u8; 32],
         encryption_key: &[u8; 32],
     ) -> [u8; 32] {
         hash_batch(&[&DEFAULT_ENCRYPTION_NAMESPACE, hypercore_key, encryption_key])
     }
 
-    fn derive_keys(
+    /// Derive the block and blinding keys used by Hypercore's default provider.
+    pub fn derive_keys(
         encryption_key: &[u8; 32],
         hypercore_key: &[u8; 32],
-        direct_block_key: bool,
-        compat: bool,
-    ) -> ([u8; 32], [u8; 32]) {
-        let block_key = if direct_block_key {
+        options: DefaultEncryptionOptions,
+    ) -> DefaultEncryptionKeys {
+        let block_key = if options.block {
             *encryption_key
-        } else if compat {
+        } else if options.compat {
             keyed_hash(hypercore_key, encryption_key)
         } else {
             Self::block_encryption_key(hypercore_key, encryption_key)
         };
         let blinding_key = hash_batch(&[&block_key]);
-        (block_key, blinding_key)
+        DefaultEncryptionKeys {
+            block: block_key,
+            blinding: blinding_key,
+        }
     }
 
-    pub(crate) fn encrypt(
-        &self,
+    /// Return the stored prefix size for any encrypted block.
+    pub const fn padding(&self) -> usize {
+        Self::PADDING
+    }
+
+    /// Encrypt one padded Hypercore block with explicitly supplied derived keys.
+    ///
+    /// This is the Rust counterpart of `DefaultEncryption.encrypt(...)` on the
+    /// JavaScript constructor, named distinctly because Rust does not overload an
+    /// associated function and an instance method with the same name.
+    pub fn encrypt_with_keys(
         index: u64,
         block: &mut [u8],
         fork: u64,
+        block_key: &[u8; 32],
+        blinding_key: &[u8; 32],
     ) -> Result<(), HypercoreError> {
-        if self.reload_broken {
-            return Err(HypercoreError::InvalidOperation {
-                context: "DefaultEncryption reload produced invalid JS 11.35.2 keys".into(),
-            });
-        }
         if index > crate::encoding::JS_MAX_SAFE_UINT || fork > crate::encoding::JS_MAX_SAFE_UINT {
             return Err(HypercoreError::BadArgument {
                 context: "Encrypted block index and fork must fit JavaScript uint64".into(),
@@ -135,18 +194,21 @@ impl DefaultEncryption {
 
         let mut nonce = [0u8; 24];
         nonce[..8].copy_from_slice(&index.to_le_bytes());
-        xor_stream(padding, &nonce, &self.blinding_key);
+        xor_stream(padding, &nonce, blinding_key);
         nonce[8..16].copy_from_slice(padding);
-        xor_stream(payload, &nonce, &self.block_key);
+        xor_stream(payload, &nonce, block_key);
         Ok(())
     }
 
-    pub(crate) fn decrypt(&self, index: u64, block: &mut [u8]) -> Result<(), HypercoreError> {
-        if self.reload_broken {
-            return Err(HypercoreError::InvalidOperation {
-                context: "DefaultEncryption reload produced invalid JS 11.35.2 keys".into(),
-            });
-        }
+    /// Decrypt one padded Hypercore block with an explicitly supplied block key.
+    ///
+    /// This is the Rust counterpart of the JavaScript constructor's static
+    /// `DefaultEncryption.decrypt(...)` helper.
+    pub fn decrypt_with_key(
+        index: u64,
+        block: &mut [u8],
+        block_key: &[u8; 32],
+    ) -> Result<(), HypercoreError> {
         if index > crate::encoding::JS_MAX_SAFE_UINT {
             return Err(HypercoreError::InvalidOperation {
                 context: "Encrypted block index must fit JavaScript uint64".into(),
@@ -161,8 +223,33 @@ impl DefaultEncryption {
         let mut nonce = [0u8; 24];
         nonce[..8].copy_from_slice(&index.to_le_bytes());
         nonce[8..16].copy_from_slice(padding);
-        xor_stream(payload, &nonce, &self.block_key);
+        xor_stream(payload, &nonce, block_key);
         Ok(())
+    }
+
+    /// Encrypt one padded Hypercore block in place.
+    pub fn encrypt(
+        &self,
+        index: u64,
+        block: &mut [u8],
+        fork: u64,
+    ) -> Result<(), HypercoreError> {
+        if self.reload_broken {
+            return Err(HypercoreError::InvalidOperation {
+                context: "DefaultEncryption reload produced invalid JS 11.35.2 keys".into(),
+            });
+        }
+        Self::encrypt_with_keys(index, block, fork, &self.block_key, &self.blinding_key)
+    }
+
+    /// Decrypt one authenticated padded Hypercore block in place.
+    pub fn decrypt(&self, index: u64, block: &mut [u8]) -> Result<(), HypercoreError> {
+        if self.reload_broken {
+            return Err(HypercoreError::InvalidOperation {
+                context: "DefaultEncryption reload produced invalid JS 11.35.2 keys".into(),
+            });
+        }
+        Self::decrypt_with_key(index, block, &self.block_key)
     }
 }
 
@@ -202,7 +289,7 @@ mod tests {
     fn current_hypercore_encryption_vector() {
         let encryption_key: [u8; 32] = core::array::from_fn(|i| i as u8);
         let hypercore_key: [u8; 32] = core::array::from_fn(|i| (i + 32) as u8);
-        let encryption = DefaultEncryption::new(
+        let encryption = DefaultEncryption::new_with_profile(
             encryption_key,
             &hypercore_key,
             false,
@@ -226,8 +313,30 @@ mod tests {
     }
 
     #[test]
+    fn public_default_encryption_surface_matches_derived_keys() {
+        let encryption_key = [7u8; 32];
+        let hypercore_key = [9u8; 32];
+        let options = DefaultEncryptionOptions::default();
+        let keys = DefaultEncryption::derive_keys(&encryption_key, &hypercore_key, options);
+        assert_eq!(
+            keys.block,
+            DefaultEncryption::block_encryption_key(&hypercore_key, &encryption_key)
+        );
+
+        let encryption = DefaultEncryption::new(encryption_key, &hypercore_key, options);
+        assert_eq!(encryption.padding(), DefaultEncryption::PADDING);
+
+        let mut direct = vec![0u8; DefaultEncryption::PADDING + 3];
+        direct[DefaultEncryption::PADDING..].copy_from_slice(b"abc");
+        DefaultEncryption::encrypt_with_keys(2, &mut direct, 4, &keys.block, &keys.blinding)
+            .unwrap();
+        DefaultEncryption::decrypt_with_key(2, &mut direct, &keys.block).unwrap();
+        assert_eq!(&direct[DefaultEncryption::PADDING..], b"abc");
+    }
+
+    #[test]
     fn rejects_uint64_values_javascript_cannot_encode() {
-        let encryption = DefaultEncryption::new(
+        let encryption = DefaultEncryption::new_with_profile(
             [1; 32],
             &[2; 32],
             false,

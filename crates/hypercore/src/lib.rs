@@ -117,7 +117,8 @@ pub use crate::core::{
     MAX_SUGGESTED_BLOCK_SIZE, StorageUsage, TruncateOptions, VerifiedTree,
 };
 pub use crate::crypto::{
-    Manifest, ManifestPrologue, ManifestSigner, MultiSignature, MultiSignatureProof,
+    DefaultEncryption, DefaultEncryptionKeys, DefaultEncryptionOptions, Manifest, ManifestPrologue,
+    ManifestSigner, MultiSignature, MultiSignatureProof,
     MultiSignatureV0, MultiSignatureV0Patch, MultiSignatureV0Proof, PartialKeypair,
     PartialSignature, assemble_multisig, assemble_multisig_v0, block_encryption_key,
     default_signer_manifest, discovery_key, generate_signing_key, manifest_hash,

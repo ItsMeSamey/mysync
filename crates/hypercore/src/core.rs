@@ -682,7 +682,7 @@ impl Hypercore {
             legacy: options.legacy,
             compatibility_profile: options.compatibility_profile,
             encryption: options.encryption_key.map(|encryption_key| {
-                DefaultEncryption::new(
+                DefaultEncryption::new_with_profile(
                     encryption_key,
                     &key,
                     options.encryption_is_block_key,
@@ -2971,7 +2971,7 @@ impl Hypercore {
 
     /// Enable Hypercore's built-in block encryption using an application encryption key.
     pub fn set_encryption_key(&mut self, key: [u8; 32]) {
-        self.encryption = Some(DefaultEncryption::new(
+        self.encryption = Some(DefaultEncryption::new_with_profile(
             key,
             &self.key,
             false,
@@ -2982,7 +2982,7 @@ impl Hypercore {
 
     /// Enable Hypercore's built-in block encryption using an already-derived block key.
     pub fn set_block_encryption_key(&mut self, key: [u8; 32]) {
-        self.encryption = Some(DefaultEncryption::new(
+        self.encryption = Some(DefaultEncryption::new_with_profile(
             key,
             &self.key,
             true,

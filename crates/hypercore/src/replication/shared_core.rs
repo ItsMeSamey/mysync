@@ -57,6 +57,35 @@ const RECOVERY_STABILITY_CHECKS: usize = 32;
 #[cfg(test)]
 const RECOVERY_STABILITY_CHECKS: usize = 2;
 
+// Hypercore 11.35.2 stores `SessionState.RECOVERY_PEERS` process-wide. Entries
+// are Noise remote public keys, not Hypercore-local peer identifiers.
+static RECOVERY_PEER_PUBLIC_KEYS: StdMutex<Option<BTreeSet<[u8; 32]>>> = StdMutex::new(None);
+
+/// Set the process-global recovery peer allow-list used by [`SharedCore::recover`].
+///
+/// This is the Rust equivalent of Hypercore JS `Hypercore.setRecoveryPeers(peers)`:
+/// each entry is a remote Noise public key and only attached peers with a matching
+/// authenticated transport key participate in the recovery stability barrier.
+pub fn set_recovery_peers(peers: impl IntoIterator<Item = [u8; 32]>) {
+    *RECOVERY_PEER_PUBLIC_KEYS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(peers.into_iter().collect());
+}
+
+/// Clear the process-global recovery peer allow-list.
+pub fn clear_recovery_peers() {
+    *RECOVERY_PEER_PUBLIC_KEYS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+fn recovery_peer_public_keys() -> Option<BTreeSet<[u8; 32]>> {
+    RECOVERY_PEER_PUBLIC_KEYS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
 #[cfg(all(test, feature = "corestore", not(target_arch = "wasm32")))]
 static CORESTORE_ATOM_TEST_PAUSE: AtomicBool = AtomicBool::new(false);
 #[cfg(all(test, feature = "corestore", not(target_arch = "wasm32")))]
@@ -3474,11 +3503,10 @@ impl SharedCore {
         self.family.replicator.lock().await.peer_ids()
     }
 
-    /// Restrict HypercoreStorage recovery validation to the selected attached peers.
+    /// Rust-only per-core recovery-peer override using local attached-peer identifiers.
     ///
-    /// This is the scoped Rust equivalent of `Hypercore.setRecoveryPeers()`. JS stores
-    /// transport public keys in process-global state; Rust uses this core's stable `PeerId`s
-    /// so unrelated Hypercores cannot accidentally change one another's recovery policy.
+    /// For Hypercore JS `Hypercore.setRecoveryPeers()` semantics, use the module-level
+    /// [`set_recovery_peers`] function, which filters by authenticated remote Noise keys.
     pub fn set_recovery_peers(&self, peers: impl IntoIterator<Item = PeerId>) {
         *self
             .family
@@ -3494,6 +3522,24 @@ impl SharedCore {
             .recovery_peers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Associate an attached replication channel with its authenticated remote Noise key.
+    ///
+    /// Transport integrations should call this once the outer Noise/SecretStream handshake
+    /// has established the remote identity. Recovery-peer filtering in pinned Hypercore
+    /// 11.35.2 compares `peer.remotePublicKey` against the process-global allow-list.
+    pub async fn set_replication_remote_public_key(
+        &self,
+        peer: PeerId,
+        remote_public_key: [u8; 32],
+    ) -> Result<(), HypercoreError> {
+        self.ensure_open()?;
+        self.family
+            .replicator
+            .lock()
+            .await
+            .set_peer_remote_public_key(peer, remote_public_key)
     }
 
     /// Return whether this session is weak and therefore does not keep the core alive.
@@ -6054,12 +6100,17 @@ impl SharedCore {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
+            let selected_public_keys = recovery_peer_public_keys();
             let ready = self
                 .family
                 .replicator
                 .lock()
                 .await
-                .recovery_peers_ready(original_length, selected.as_ref());
+                .recovery_peers_ready(
+                    original_length,
+                    selected.as_ref(),
+                    selected_public_keys.as_ref(),
+                );
             if !ready {
                 Delay::new(RECOVERY_RETRY_DELAY).await;
                 continue;
@@ -6078,12 +6129,17 @@ impl SharedCore {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
+                let selected_public_keys = recovery_peer_public_keys();
                 if !self
                     .family
                     .replicator
                     .lock()
                     .await
-                    .recovery_peers_ready(original_length, selected.as_ref())
+                    .recovery_peers_ready(
+                        original_length,
+                        selected.as_ref(),
+                        selected_public_keys.as_ref(),
+                    )
                 {
                     stable = false;
                     break;

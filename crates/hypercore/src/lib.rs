@@ -125,6 +125,8 @@ pub use crate::crypto::{
 };
 pub use crate::id::{decode_id, encode_id, is_valid_id, normalize_id};
 pub use crate::messages::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
+#[cfg(feature = "shared-core")]
+pub use crate::replication::{clear_recovery_peers, set_recovery_peers};
 #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
 pub use crate::storage::{
     CorestoreAuth, CorestoreConfig, CorestoreHandle, CorestoreHead, CorestoreHints, CorestoreInfo,

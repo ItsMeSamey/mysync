@@ -545,6 +545,7 @@ pub struct ReplicatorStep {
 #[derive(Debug)]
 struct AttachedPeer {
     peer: Peer,
+    remote_public_key: Option<[u8; 32]>,
     opened: bool,
     max_inflight: usize,
     udx: bool,
@@ -565,6 +566,7 @@ impl AttachedPeer {
     fn new(peer: Peer, min_inflight: usize) -> Self {
         Self {
             peer,
+            remote_public_key: None,
             opened: false,
             max_inflight: min_inflight,
             udx: false,
@@ -1286,10 +1288,18 @@ impl Replicator {
         &self,
         local_length: u64,
         selected: Option<&BTreeSet<PeerId>>,
+        selected_public_keys: Option<&BTreeSet<[u8; 32]>>,
     ) -> bool {
         let mut found = false;
         for (id, attached) in &self.peers {
             if !attached.opened || selected.is_some_and(|selected| !selected.contains(id)) {
+                continue;
+            }
+            if selected_public_keys.is_some_and(|selected| {
+                attached
+                    .remote_public_key
+                    .is_none_or(|key| !selected.contains(&key))
+            }) {
                 continue;
             }
             found = true;
@@ -1302,6 +1312,18 @@ impl Replicator {
             }
         }
         found
+    }
+
+    /// Associate the transport's authenticated Noise public key with an attached peer.
+    /// Hypercore JS exposes this as `peer.remotePublicKey` and uses it to filter the
+    /// process-global recovery peer allow-list.
+    pub(crate) fn set_peer_remote_public_key(
+        &mut self,
+        id: PeerId,
+        remote_public_key: [u8; 32],
+    ) -> Result<(), HypercoreError> {
+        self.peer_mut(id)?.remote_public_key = Some(remote_public_key);
+        Ok(())
     }
 
     /// Whether an attached `update()` request still has a JS-visible reason to
@@ -2198,19 +2220,28 @@ mod tests {
         attached.opened = true;
         replicator.peers.insert(7, attached);
 
-        assert!(!replicator.recovery_peers_ready(4, None));
+        assert!(!replicator.recovery_peers_ready(4, None, None));
         replicator.peers.get_mut(&7).unwrap().peer.remote_synced = true;
-        assert!(replicator.recovery_peers_ready(4, None));
+        assert!(replicator.recovery_peers_ready(4, None, None));
 
         replicator.peers.get_mut(&7).unwrap().peer.remote_length = 5;
-        assert!(!replicator.recovery_peers_ready(4, None));
+        assert!(!replicator.recovery_peers_ready(4, None, None));
         replicator.peers.get_mut(&7).unwrap().peer.remote_length = 4;
-        assert!(replicator.recovery_peers_ready(4, None));
+        assert!(replicator.recovery_peers_ready(4, None, None));
 
         let selected = BTreeSet::from([8]);
-        assert!(!replicator.recovery_peers_ready(4, Some(&selected)));
+        assert!(!replicator.recovery_peers_ready(4, Some(&selected), None));
         let selected = BTreeSet::from([7]);
-        assert!(replicator.recovery_peers_ready(4, Some(&selected)));
+        assert!(replicator.recovery_peers_ready(4, Some(&selected), None));
+
+        let selected_public_keys = BTreeSet::from([[0x11; 32]]);
+        assert!(!replicator.recovery_peers_ready(4, None, Some(&selected_public_keys)));
+        replicator
+            .set_peer_remote_public_key(7, [0x11; 32])
+            .unwrap();
+        assert!(replicator.recovery_peers_ready(4, None, Some(&selected_public_keys)));
+        let other_public_keys = BTreeSet::from([[0x22; 32]]);
+        assert!(!replicator.recovery_peers_ready(4, None, Some(&other_public_keys)));
     }
 
     #[test]

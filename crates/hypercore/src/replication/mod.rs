@@ -16,6 +16,7 @@ pub use shared_core::{
     ExtensionHandler, FindingPeers, HypercoreEvent, HypercoreEventReceiver, ProtocolChannel,
     ReadOptions, ReplicationTransferMonitor, ReplicationTransferStats, RequestContext, SessionHook,
     SessionOptions, SharedAtom, SharedCore, SweepOptions, UpdateOptions, ValueEncoding,
+    clear_recovery_peers, set_recovery_peers,
 };
 #[cfg(feature = "shared-core")]
 pub use streams::{ByteStreamOptions, Download, DownloadOptions, ReadStreamOptions, WriteStream};

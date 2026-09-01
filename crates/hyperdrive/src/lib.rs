@@ -719,13 +719,20 @@ impl Hyperdrive {
         mut connection: SwarmConnection,
     ) -> Result<tokio::task::JoinHandle<Result<()>>> {
         let handshake_hash = *connection.peer.stream.handshake_hash();
+        let remote_public_key = *connection.remote_public_key();
         let (metadata, metadata_open) = self
             .metadata
             .create_protocol_channel(1, connection.is_initiator, handshake_hash)
             .await?;
+        self.metadata
+            .set_replication_remote_public_key(metadata.peer(), remote_public_key)
+            .await?;
         let (content, content_open) = self
             .content
             .create_protocol_channel(2, connection.is_initiator, handshake_hash)
+            .await?;
+        self.content
+            .set_replication_remote_public_key(content.peer(), remote_public_key)
             .await?;
         connection
             .peer

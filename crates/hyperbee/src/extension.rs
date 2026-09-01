@@ -442,8 +442,11 @@ mod tests {
             .await
             .map_err(|error| HyperbeeError::PeeroxideReplication(error.to_string()))?;
         let handshake_hash = *stream.handshake_hash();
+        let remote_public_key = *stream.remote_public_key();
         let (channel, open) = core
             .create_protocol_channel(1, true, handshake_hash)
+            .await?;
+        core.set_replication_remote_public_key(channel.peer(), remote_public_key)
             .await?;
         stream
             .write(&open)

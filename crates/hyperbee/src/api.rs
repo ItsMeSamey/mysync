@@ -854,8 +854,11 @@ impl Hyperbee {
         let _extension = self.register_extension().await?;
         let core = self.core().await;
         let handshake_hash = *connection.peer.stream.handshake_hash();
+        let remote_public_key = *connection.remote_public_key();
         let (channel, open) = core
             .create_protocol_channel(1, connection.is_initiator, handshake_hash)
+            .await?;
+        core.set_replication_remote_public_key(channel.peer(), remote_public_key)
             .await?;
         Ok(tokio::spawn(async move {
             connection

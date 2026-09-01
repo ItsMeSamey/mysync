@@ -6909,7 +6909,9 @@ impl SharedCore {
         branch: &SharedCore,
         options: CommitOptions,
     ) -> Result<Option<AppendOutcome>, HypercoreError> {
-        self.ensure_open()?;
+        // Hypercore JS `commit()` only awaits each session's opening promise. A
+        // closed ordinary destination still retains the shared default SessionState,
+        // so it can commit while another strong session keeps that state alive.
         branch.ensure_open()?;
         if self.kind != SessionKind::Default {
             return Err(HypercoreError::InvalidOperation {
@@ -10368,6 +10370,25 @@ mod tests {
         assert!(core.commit(&branch, None).await.unwrap().is_some());
         assert_eq!(events.recv().await, Some(HypercoreEvent::Append));
         assert_eq!(core.get(2).await.unwrap(), Some(b"c".to_vec()));
+    }
+
+    #[async_std::test]
+    async fn closed_default_session_can_commit_while_shared_state_is_live() {
+        let core = SharedCore::from(core_with(&[b"root"]).await);
+        let destination = core.session(SessionOptions::default()).await.unwrap();
+        let branch = core
+            .session(SessionOptions {
+                name: Some("closed-destination-commit".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        branch.append(b"branch").await.unwrap();
+
+        destination.close().await.unwrap();
+        assert!(destination.closed());
+        assert!(destination.commit(&branch, None).await.unwrap().is_some());
+        assert_eq!(core.get(1).await.unwrap(), Some(b"branch".to_vec()));
     }
 
     #[async_std::test]

@@ -114,7 +114,7 @@ pub use crate::common::{HypercoreError, Store};
 pub use crate::corestore_api::{
     Corestore, CorestoreAuditEntry, CorestoreAuditOptions, CorestoreAuditStats,
     CorestoreFindingPeers, CorestoreGetOptions, CorestoreGroupActive, CorestoreOptions,
-    CorestoreSessionOptions,
+    CorestoreSessionOptions, CorestoreTreeCacheOptions,
     CorestoreGroupActiveReceiver, CorestoreGroupNotifyHandle, CorestoreGroupUpdate,
     CorestoreProtocolMux, CorestoreReplicationEvent, CorestoreWatchHandle, CorestoreWatchHook,
 };

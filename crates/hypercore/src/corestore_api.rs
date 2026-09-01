@@ -33,6 +33,19 @@ use crate::replication::protomux::Frame;
 
 const DEFAULT_NAMESPACE: [u8; 32] = [0; 32];
 
+/// Store-wide Merkle-node cache options matching Corestore 7.12.2 `treeCache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorestoreTreeCacheOptions {
+    /// Maximum number of physical Merkle nodes retained across all cores in this store.
+    pub max_size: usize,
+}
+
+impl Default for CorestoreTreeCacheOptions {
+    fn default() -> Self {
+        Self { max_size: 8192 }
+    }
+}
+
 /// Root Corestore constructor options corresponding to Corestore 7.12.2.
 #[derive(Debug, Clone)]
 pub struct CorestoreOptions {
@@ -55,6 +68,8 @@ pub struct CorestoreOptions {
     pub namespace: [u8; 32],
     /// Manifest version used for newly created named cores.
     pub manifest_version: u64,
+    /// Store-wide physical Merkle-node cache.
+    pub tree_cache: CorestoreTreeCacheOptions,
     /// Opaque cache inherited by newly opened underlying Hypercores.
     pub global_cache: Option<GlobalCache>,
     /// Whether `suspend()` should actually suspend physical storage.
@@ -75,6 +90,7 @@ impl Default for CorestoreOptions {
             writable: None,
             namespace: DEFAULT_NAMESPACE,
             manifest_version: 1,
+            tree_cache: CorestoreTreeCacheOptions::default(),
             global_cache: None,
             suspend: !cfg!(target_os = "android"),
             active: true,
@@ -702,6 +718,7 @@ impl Corestore {
                 wait: options.wait,
                 read_only: options.read_only,
                 allow_backup: options.allow_backup,
+                tree_cache_max_size: options.tree_cache.max_size,
                 ..CorestoreConfig::default()
             },
         )?;
@@ -1819,6 +1836,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn corestore_tree_cache_is_store_wide_and_configurable() {
+        let default_directory = tempfile::tempdir().unwrap();
+        let default_store = Corestore::open(default_directory.path()).unwrap();
+        assert_eq!(default_store.inner.storage.test_tree_cache_max_size(), 8192);
+        default_store.close().await.unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open_with_options(
+            directory.path(),
+            CorestoreOptions {
+                tree_cache: CorestoreTreeCacheOptions { max_size: 1 },
+                ..CorestoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(store.inner.storage.test_tree_cache_max_size(), 1);
+
+        let first = store.get_by_name("tree-cache-first").await.unwrap();
+        first.append(b"first").await.unwrap();
+        let first_key = first.discovery_key().await.unwrap();
+        assert!(store
+            .inner
+            .storage
+            .test_read_tree_node_into_shared_cache(first_key, 0)
+            .unwrap());
+        assert_eq!(store.inner.storage.test_tree_cache_len(), 1);
+
+        let second = store.get_by_name("tree-cache-second").await.unwrap();
+        second.append(b"second").await.unwrap();
+        let second_key = second.discovery_key().await.unwrap();
+        assert!(store
+            .inner
+            .storage
+            .test_read_tree_node_into_shared_cache(second_key, 0)
+            .unwrap());
+        assert_eq!(store.inner.storage.test_tree_cache_len(), 1);
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn corestore_physical_read_only_reopens_existing_storage_without_device_lock() {
         let directory = tempfile::tempdir().unwrap();
         {
@@ -2207,13 +2265,20 @@ mod tests {
         core.append(b"right").await.unwrap();
         let discovery_key = core.discovery_key().await.unwrap();
 
-        // Prime both the Hypercore node cache and Corestore's lazy tree metadata cache.
+        // Prime both the Hypercore node cache and the store-wide physical tree cache.
         core.tree_hash_from_storage(Some(1)).await.unwrap();
+        assert!(store
+            .inner
+            .storage
+            .test_read_tree_node_into_shared_cache(discovery_key, 2)
+            .unwrap());
+        assert!(store.inner.storage.test_tree_cache_len() > 0);
         store
             .inner
             .storage
             .test_delete_tree_node(discovery_key, 2)
             .unwrap();
+        assert_eq!(store.inner.storage.test_tree_cache_len(), 0);
 
         let rows = store
             .audit(CorestoreAuditOptions {

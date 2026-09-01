@@ -22,6 +22,7 @@ use std::{
     fmt,
     fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom, Write},
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, Weak,
@@ -51,10 +52,10 @@ const COLUMN_FAMILY: &str = "corestore";
 const SCHEMA_VERSION: u64 = 2;
 const CORE_VERSION: u64 = 2;
 const TREE_NODE_SIZE: u64 = 40;
-// Lazy tree reads are a cache, not authoritative state. Dirty transaction nodes
-// may temporarily exceed this cap until commit/rollback, but read traversal alone
-// must not retain an unbounded Merkle namespace.
-const CORESTORE_TREE_CACHE_MAX_ENTRIES: usize = 4096;
+// Per-runtime tree state holds authenticated roots and staged mutations. It is not
+// the store-wide HypercoreStorage tree cache; old committed frontier nodes are pruned.
+const CORESTORE_TREE_VIEW_MAX_ENTRIES: usize = 4096;
+const DEFAULT_CORESTORE_TREE_CACHE_MAX_SIZE: usize = 8192;
 const BITFIELD_PAGE_BYTES: u64 = 4096;
 const JS_MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
 const LEGACY_OPLOG_MAX_BYTES: u64 = 8_192 + MAX_OPLOG_ENTRIES_BYTE_SIZE;
@@ -108,6 +109,8 @@ pub struct CorestoreConfig {
     /// Create a recovery marker for any RocksDB open error, not only backwards
     /// sequence-number errors.
     pub always_recover: bool,
+    /// Store-wide Merkle node cache capacity. Pinned HypercoreStorage defaults to 8192.
+    pub tree_cache_max_size: usize,
 }
 
 /// Authentication metadata stored by HypercoreStorage for one core.
@@ -202,6 +205,7 @@ impl Default for CorestoreConfig {
             read_only: false,
             allow_backup: false,
             always_recover: false,
+            tree_cache_max_size: DEFAULT_CORESTORE_TREE_CACHE_MAX_SIZE,
         }
     }
 }
@@ -353,6 +357,7 @@ impl CorestoreHandle {
                 || existing.id != config.id
                 || existing.read_only != config.read_only
                 || existing.allow_backup != config.allow_backup
+                || existing.tree_cache.max_size() != config.tree_cache_max_size
             {
                 return Err(HypercoreError::InvalidOperation {
                     context: "Corestore path is already open with different RocksDB settings"
@@ -463,6 +468,41 @@ impl CorestoreHandle {
             return Ok(false);
         };
         Ok(!if_migrated || record.version != 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_tree_cache_max_size(&self) -> usize {
+        self.inner.tree_cache.max_size()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_tree_cache_len(&self) -> usize {
+        self.inner.tree_cache.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_read_tree_node_into_shared_cache(
+        &self,
+        discovery_key: [u8; 32],
+        index: u64,
+    ) -> Result<bool, HypercoreError> {
+        let binding = lookup_core(self.inner.as_ref(), discovery_key)?.ok_or_else(|| {
+            HypercoreError::InvalidOperation {
+                context: format!(
+                    "Corestore has no core for discovery key {}",
+                    hex_key(&discovery_key)
+                ),
+            }
+        })?;
+        let view = CorestoreTreeView::new(Some(self.inner.tree_cache.clone()));
+        Ok(effective_tree_meta(
+            self.inner.as_ref(),
+            binding.data_pointer,
+            &binding.dependencies,
+            &view,
+            index,
+        )?
+        .is_some())
     }
 
     #[cfg(test)]
@@ -1236,6 +1276,7 @@ struct CorestoreDb {
     allow_backup: bool,
     read_only: bool,
     device_file: Option<CorestoreDeviceFile>,
+    tree_cache: Arc<CorestoreTreeCache>,
     io: CorestoreIoGate,
     write_lock: StdMutex<()>,
 }
@@ -2283,6 +2324,7 @@ impl CorestoreDb {
             allow_backup: config.allow_backup,
             read_only: config.read_only,
             device_file,
+            tree_cache: Arc::new(CorestoreTreeCache::new(config.tree_cache_max_size)),
             io: CorestoreIoGate::new(),
             write_lock: StdMutex::new(()),
         };
@@ -2568,8 +2610,9 @@ impl CorestoreDb {
         }
         let _io = self.enter_io();
         let cf = self.cf()?;
+        let batches_for_cache = batches.into_iter().collect::<Vec<_>>();
         let mut rocks = RocksWriteBatch::default();
-        for batch in batches {
+        for batch in &batches_for_cache {
             for op in batch.ops.iter() {
                 match op {
                     CorestoreOp::Put(key, value) => {
@@ -2584,7 +2627,23 @@ impl CorestoreDb {
         }
         let mut opts = WriteOptions::default();
         opts.set_sync(self.sync);
-        self.db.write_opt(&rocks, &opts).map_err(rocks_error)
+        let cache_write = self.tree_cache.begin_write();
+        let write_result = self.db.write_opt(&rocks, &opts).map_err(rocks_error);
+        for batch in batches_for_cache {
+            for op in batch.ops.iter() {
+                match op {
+                    CorestoreOp::Put(key, _) | CorestoreOp::Delete(key) => {
+                        self.tree_cache.invalidate_key(key.as_ref());
+                    }
+                    CorestoreOp::DeleteRange(from, to) => {
+                        self.tree_cache.invalidate_range(from.as_ref(), to.as_ref());
+                    }
+                }
+            }
+        }
+        drop(cache_write);
+        write_result?;
+        Ok(())
     }
 
     fn compact_range(&self, start: &[u8], end: &[u8]) -> Result<(), HypercoreError> {
@@ -2608,6 +2667,7 @@ impl CorestoreDb {
             read_only: self.read_only,
             allow_backup: self.allow_backup,
             always_recover: false,
+            tree_cache_max_size: self.tree_cache.max_size(),
         }
     }
 
@@ -3162,7 +3222,7 @@ struct CorestoreDataView {
     reader: Arc<dyn CorestoreReader>,
     data_pointer: u64,
     dependencies: Arc<StdMutex<Arc<[DependencyRecord]>>>,
-    tree: Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    tree: CorestoreTreeView,
     tree_length: Arc<StdMutex<u64>>,
     overlay: Arc<StdMutex<DataOverlay>>,
 }
@@ -3172,7 +3232,7 @@ impl CorestoreDataView {
         reader: Arc<dyn CorestoreReader>,
         data_pointer: u64,
         dependencies: Arc<StdMutex<Arc<[DependencyRecord]>>>,
-        tree: Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+        tree: CorestoreTreeView,
         tree_length: Arc<StdMutex<u64>>,
         overlay: Arc<StdMutex<DataOverlay>>,
     ) -> Self {
@@ -3409,7 +3469,7 @@ fn effective_tree_meta(
     reader: &dyn CorestoreReader,
     data_pointer: u64,
     dependencies: &[DependencyRecord],
-    cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    cache: &CorestoreTreeView,
     index: u64,
 ) -> Result<Option<TreeMeta>, HypercoreError> {
     if let Some(node) = lock_unpoison(cache)
@@ -3420,7 +3480,14 @@ fn effective_tree_meta(
     }
     let pointer = find_tree_dependency(dependencies, index)
         .map_or(data_pointer, |dependency| dependency.data_pointer);
-    let Some(raw) = reader.get(&key_tree(pointer, index))? else {
+    let storage_key = key_tree(pointer, index);
+    let shared_generation = cache.shared.as_ref().map(|shared| shared.generation());
+    if let (Some(shared), Some(generation)) = (cache.shared.as_ref(), shared_generation)
+        && let Some(node) = shared.get(&storage_key, generation)
+    {
+        return Ok(Some(node));
+    }
+    let Some(raw) = reader.get(&storage_key)? else {
         return Ok(None);
     };
     let (encoded_index, node) = decode_tree_node(&raw)?;
@@ -3430,11 +3497,8 @@ fn effective_tree_meta(
             context: Some("Corestore tree key/value index mismatch".into()),
         });
     }
-    {
-        let mut cache = lock_unpoison(cache);
-        if cache.len() < CORESTORE_TREE_CACHE_MAX_ENTRIES {
-            cache.insert(index, node);
-        }
+    if let (Some(shared), Some(generation)) = (cache.shared.as_ref(), shared_generation) {
+        shared.insert(storage_key, node, generation);
     }
     Ok(Some(node))
 }
@@ -3443,7 +3507,7 @@ fn tree_node_size_lazy(
     reader: &dyn CorestoreReader,
     data_pointer: u64,
     dependencies: &[DependencyRecord],
-    cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    cache: &CorestoreTreeView,
     index: u64,
 ) -> Result<u64, HypercoreError> {
     if let Some(node) = effective_tree_meta(reader, data_pointer, dependencies, cache, index)? {
@@ -3497,7 +3561,7 @@ fn tree_prefix_byte_length_lazy(
     reader: &dyn CorestoreReader,
     data_pointer: u64,
     dependencies: &[DependencyRecord],
-    cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    cache: &CorestoreTreeView,
     block_index: u64,
 ) -> Result<u64, HypercoreError> {
     // `full_roots(block_index * 2)` is just the descending set bits of the
@@ -3523,7 +3587,7 @@ fn tree_block_span_for_offset_lazy(
     reader: &dyn CorestoreReader,
     data_pointer: u64,
     dependencies: &[DependencyRecord],
-    cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    cache: &CorestoreTreeView,
     tree_length: u64,
     offset: u64,
 ) -> Result<Option<(u64, u64, u64)>, HypercoreError> {
@@ -3600,7 +3664,7 @@ fn for_each_data_span_lazy(
     reader: &dyn CorestoreReader,
     data_pointer: u64,
     dependencies: &[DependencyRecord],
-    cache: &Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    cache: &CorestoreTreeView,
     tree_length: u64,
     start: u64,
     end: u64,
@@ -3777,6 +3841,153 @@ struct TreeMeta {
     hash: [u8; 32],
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TreeCacheEntry {
+    node: TreeMeta,
+    touched: u64,
+}
+
+#[derive(Debug, Default)]
+struct CorestoreTreeCacheState {
+    tick: u64,
+    entries: HashMap<Vec<u8>, TreeCacheEntry>,
+    order: BTreeMap<u64, Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct CorestoreTreeCache {
+    max_size: usize,
+    generation: AtomicU64,
+    state: StdMutex<CorestoreTreeCacheState>,
+}
+
+struct CorestoreTreeCacheWriteGuard<'a> {
+    cache: &'a CorestoreTreeCache,
+}
+
+impl Drop for CorestoreTreeCacheWriteGuard<'_> {
+    fn drop(&mut self) {
+        // Odd generations bypass the cache. Publish the post-write even generation
+        // only after the writer has invalidated every touched physical key.
+        self.cache.generation.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl CorestoreTreeCache {
+    fn new(max_size: usize) -> Self {
+        Self {
+            max_size,
+            generation: AtomicU64::new(0),
+            state: StdMutex::new(CorestoreTreeCacheState::default()),
+        }
+    }
+
+    fn max_size(&self) -> usize {
+        self.max_size
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn begin_write(&self) -> CorestoreTreeCacheWriteGuard<'_> {
+        let previous = self.generation.fetch_add(1, Ordering::AcqRel);
+        debug_assert_eq!(previous & 1, 0, "Corestore writes must be serialized");
+        CorestoreTreeCacheWriteGuard { cache: self }
+    }
+
+    fn get(&self, key: &[u8], generation: u64) -> Option<TreeMeta> {
+        if generation & 1 != 0 || self.generation() != generation {
+            return None;
+        }
+        let mut state = lock_unpoison(&self.state);
+        if self.generation() != generation {
+            return None;
+        }
+        let previous = state.entries.get(key)?.touched;
+        state.order.remove(&previous);
+        let tick = state.tick.wrapping_add(1);
+        state.tick = tick;
+        let entry = state.entries.get_mut(key)?;
+        entry.touched = tick;
+        let node = entry.node;
+        state.order.insert(tick, key.to_vec());
+        Some(node)
+    }
+
+    fn insert(&self, key: Vec<u8>, node: TreeMeta, generation: u64) {
+        if self.max_size == 0 || generation & 1 != 0 || self.generation() != generation {
+            return;
+        }
+        let mut state = lock_unpoison(&self.state);
+        if self.generation() != generation {
+            return;
+        }
+        let previous = state.entries.get(&key).map(|entry| entry.touched);
+        if let Some(previous) = previous {
+            state.order.remove(&previous);
+        } else if state.entries.len() >= self.max_size
+            && let Some((_, oldest)) = state.order.pop_first()
+        {
+            state.entries.remove(&oldest);
+        }
+        let tick = state.tick.wrapping_add(1);
+        state.tick = tick;
+        state.entries.insert(key.clone(), TreeCacheEntry { node, touched: tick });
+        state.order.insert(tick, key);
+    }
+
+    fn invalidate_key(&self, key: &[u8]) {
+        let mut state = lock_unpoison(&self.state);
+        if let Some(entry) = state.entries.remove(key) {
+            state.order.remove(&entry.touched);
+        }
+    }
+
+    fn invalidate_range(&self, start: &[u8], end: &[u8]) {
+        let mut state = lock_unpoison(&self.state);
+        let removed = state
+            .entries
+            .keys()
+            .filter(|key| start <= key.as_slice() && key.as_slice() < end)
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in removed {
+            if let Some(entry) = state.entries.remove(&key) {
+                state.order.remove(&entry.touched);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        lock_unpoison(&self.state).entries.len()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CorestoreTreeView {
+    local: Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    shared: Option<Arc<CorestoreTreeCache>>,
+}
+
+impl CorestoreTreeView {
+    fn new(shared: Option<Arc<CorestoreTreeCache>>) -> Self {
+        Self {
+            local: Arc::new(StdMutex::new(BTreeMap::new())),
+            shared,
+        }
+    }
+}
+
+impl Deref for CorestoreTreeView {
+    type Target = StdMutex<BTreeMap<u64, TreeMeta>>;
+
+    fn deref(&self) -> &Self::Target {
+        self.local.as_ref()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct GroupRecord {
     key: Option<[u8; 32]>,
@@ -3790,7 +4001,7 @@ pub(crate) struct CorestoreRuntime {
     reader: Arc<dyn CorestoreReader>,
     snapshotted: bool,
     binding: Option<CoreBinding>,
-    tree: Arc<StdMutex<BTreeMap<u64, TreeMeta>>>,
+    tree: CorestoreTreeView,
     tree_length: Arc<StdMutex<u64>>,
     dependencies: Arc<StdMutex<Arc<[DependencyRecord]>>>,
     data_overlay: Option<Arc<StdMutex<DataOverlay>>>,
@@ -3860,18 +4071,20 @@ impl CorestoreRuntime {
         reader: Arc<dyn CorestoreReader>,
         binding: CoreBinding,
         snapshotted: bool,
+        use_shared_tree_cache: bool,
     ) -> Result<Self, HypercoreError> {
         let group = read_group(reader.as_ref(), &binding)?;
         let head = read_head(reader.as_ref(), &binding)?.unwrap_or_default();
         let head_timestamp = head.timestamp;
         let tree_length = head.length;
         let dependencies = binding.dependencies.clone();
+        let shared_tree_cache = use_shared_tree_cache.then(|| db.tree_cache.clone());
         Ok(Self {
             db,
             reader,
             snapshotted,
             binding: Some(binding),
-            tree: Arc::new(StdMutex::new(BTreeMap::new())),
+            tree: CorestoreTreeView::new(shared_tree_cache),
             tree_length: Arc::new(StdMutex::new(tree_length)),
             dependencies: Arc::new(StdMutex::new(Arc::from(dependencies))),
             data_overlay: None,
@@ -3904,14 +4117,15 @@ impl CorestoreRuntime {
             });
         }
         if let Some(binding) = binding {
-            return Self::from_binding(db.clone(), db, binding, false);
+            return Self::from_binding(db.clone(), db, binding, false, true);
         }
+        let shared_tree_cache = db.tree_cache.clone();
         Ok(Self {
             reader: db.clone(),
             db,
             snapshotted: false,
             binding: None,
-            tree: Arc::new(StdMutex::new(BTreeMap::new())),
+            tree: CorestoreTreeView::new(Some(shared_tree_cache)),
             tree_length: Arc::new(StdMutex::new(0)),
             dependencies: Arc::new(StdMutex::new(Arc::from(Vec::<DependencyRecord>::new()))),
             data_overlay: None,
@@ -3968,7 +4182,7 @@ impl CorestoreRuntime {
             })?
             .clone();
         let owner = atom.view.allocate_owner();
-        let mut runtime = Self::from_binding(self.db.clone(), atom.view.clone(), binding, false)?;
+        let mut runtime = Self::from_binding(self.db.clone(), atom.view.clone(), binding, false, false)?;
         runtime.atom_view = Some(atom.view.clone());
         runtime.atom_owner = Some(owner);
         let mut storage = open_runtime_storage(runtime).await?;
@@ -4267,6 +4481,7 @@ impl CorestoreRuntime {
             self.reader.clone(),
             binding,
             self.snapshotted,
+            self.tree.shared.is_some(),
         )?;
         Ok(Some(open_runtime_storage(runtime).await?))
     }
@@ -4385,7 +4600,7 @@ impl CorestoreRuntime {
             default_data_pointer: parent.default_data_pointer,
             dependencies,
         };
-        let runtime = Self::from_binding(self.db.clone(), self.db.clone(), binding, false)?;
+        let runtime = Self::from_binding(self.db.clone(), self.db.clone(), binding, false, true)?;
         open_runtime_storage(runtime).await
     }
 
@@ -4490,7 +4705,7 @@ impl CorestoreRuntime {
             reader,
             snapshotted: true,
             binding: Some(binding.clone()),
-            tree: Arc::new(StdMutex::new(BTreeMap::new())),
+            tree: CorestoreTreeView::new(None),
             tree_length: Arc::new(StdMutex::new(0)),
             dependencies: Arc::new(StdMutex::new(Arc::from(binding.dependencies.clone()))),
             data_overlay: None,
@@ -4779,11 +4994,11 @@ impl CorestoreRuntime {
         if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
             view.remove(owner);
         }
-        self.prune_tree_cache();
+        self.prune_tree_view();
         Ok(())
     }
 
-    fn remove_tree_cache_range(&mut self, start: u64, end: Option<u64>) {
+    fn remove_tree_view_range(&mut self, start: u64, end: Option<u64>) {
         let mut tree = lock_unpoison(&self.tree);
         let mut transaction = self.transaction.as_mut();
         let mut remember = |index, node| {
@@ -4802,9 +5017,9 @@ impl CorestoreRuntime {
         }
     }
 
-    fn prune_tree_cache(&self) {
+    fn prune_tree_view(&self) {
         let mut tree = lock_unpoison(&self.tree);
-        while tree.len() > CORESTORE_TREE_CACHE_MAX_ENTRIES {
+        while tree.len() > CORESTORE_TREE_VIEW_MAX_ENTRIES {
             // Keep the highest flat-tree indices. They are normally the newest
             // append frontier and therefore the most useful entries to retain.
             tree.pop_first();
@@ -4822,7 +5037,7 @@ impl CorestoreRuntime {
         self.group = staged.group;
         self.pending.clear();
         self.pending_blocks.clear();
-        self.prune_tree_cache();
+        self.prune_tree_view();
         if let Some(overlay) = &self.data_overlay {
             overlay
                 .lock()
@@ -5167,11 +5382,11 @@ impl CorestoreRuntime {
                         .checked_add(length)
                         .ok_or_else(|| overflow("tree delete range"))?
                         .div_ceil(TREE_NODE_SIZE);
-                    self.remove_tree_cache_range(start, Some(end));
+                    self.remove_tree_view_range(start, Some(end));
                 }
                 StoreInfoType::Size => {
                     let start = info.index.div_ceil(TREE_NODE_SIZE);
-                    self.remove_tree_cache_range(start, None);
+                    self.remove_tree_view_range(start, None);
                 }
             }
         }

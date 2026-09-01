@@ -139,8 +139,20 @@ impl HypercoreBuilder {
     }
 
     /// Set the initial replication activity state.
+    ///
+    /// When omitted, strong roots default active and weak roots default inactive,
+    /// matching Hypercore JS constructor semantics.
     pub fn active(mut self, active: bool) -> Self {
-        self.options.active = active;
+        self.options.active = Some(active);
+        self
+    }
+
+    /// Create the root Hypercore session as a weak reference.
+    ///
+    /// Weak roots do not keep the high-level shared Core alive and default to
+    /// inactive replication unless [`HypercoreBuilder::active`] is supplied.
+    pub fn weak(mut self, weak: bool) -> Self {
+        self.options.weak = weak;
         self
     }
 
@@ -340,6 +352,41 @@ mod preload_tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    #[cfg(feature = "shared-core")]
+    #[async_std::test]
+    async fn weak_root_defaults_inactive_and_does_not_keep_shared_core_alive() {
+        let raw = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .weak(true)
+            .build()
+            .await
+            .unwrap();
+        assert!(raw.weak());
+        assert!(!raw.active());
+
+        let shared = crate::replication::SharedCore::from_hypercore(raw);
+        assert!(shared.weak());
+        assert!(!shared.active());
+        assert_eq!(shared.active_sessions(), 0);
+    }
+
+    #[cfg(feature = "shared-core")]
+    #[async_std::test]
+    async fn weak_root_explicit_active_override_matches_javascript() {
+        let raw = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .weak(true)
+            .active(true)
+            .build()
+            .await
+            .unwrap();
+        assert!(raw.weak());
+        assert!(raw.active());
+
+        let shared = crate::replication::SharedCore::from_hypercore(raw);
+        assert!(shared.weak());
+        assert!(shared.active());
+        assert_eq!(shared.active_sessions(), 0);
+    }
 
     #[async_std::test]
     async fn preopen_barrier_runs_before_open_completes() {

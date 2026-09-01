@@ -2248,6 +2248,7 @@ impl From<Hypercore> for SharedCore {
         let wait = core.wait();
         let timeout_ms = core.timeout();
         let active = core.active();
+        let weak = core.weak();
         let core_id = crate::encode_id(core.key());
         let discovery_id = crate::encode_id(&core.discovery_key());
         let global_cache = core.global_cache().cloned();
@@ -2328,7 +2329,7 @@ impl From<Hypercore> for SharedCore {
             _shutdown_guard: shutdown_guard,
             finding_peers_changed,
             _finding_peers_changed_guard: finding_peers_changed_guard,
-            strong_sessions: AtomicUsize::new(1),
+            strong_sessions: AtomicUsize::new(usize::from(!weak)),
             active_sessions: AtomicUsize::new(usize::from(active)),
             finding_peers: AtomicUsize::new(0),
             recovery_peers: StdMutex::new(None),
@@ -2348,7 +2349,7 @@ impl From<Hypercore> for SharedCore {
             readonly,
             wait,
             timeout_ms,
-            weak: false,
+            weak,
             local,
         }
     }

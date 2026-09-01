@@ -179,7 +179,8 @@ pub(crate) struct HypercoreOptions {
     pub(crate) force: bool,
     pub(crate) wait: bool,
     pub(crate) timeout_ms: u64,
-    pub(crate) active: bool,
+    pub(crate) active: Option<bool>,
+    pub(crate) weak: bool,
     pub(crate) group: Option<[u8; 32]>,
     pub(crate) user_data: Vec<(String, Vec<u8>)>,
     pub(crate) global_cache: Option<GlobalCache>,
@@ -217,7 +218,8 @@ impl HypercoreOptions {
             force: false,
             wait: true,
             timeout_ms: 0,
-            active: true,
+            active: None,
+            weak: false,
             group: None,
             user_data: Vec::new(),
             global_cache: None,
@@ -287,6 +289,7 @@ pub struct Hypercore {
     frozen: bool,
     closed: bool,
     active: bool,
+    weak: bool,
     wait: bool,
     timeout_ms: u64,
     group: Option<[u8; 32]>,
@@ -777,7 +780,8 @@ impl Hypercore {
             repair_mode,
             frozen: false,
             closed: false,
-            active: options.active,
+            active: options.active.unwrap_or(!options.weak),
+            weak: options.weak,
             wait: options.wait,
             timeout_ms: options.timeout_ms,
             #[cfg(feature = "shared-core")]
@@ -860,6 +864,15 @@ impl Hypercore {
     /// Whether replication activity is enabled for this core.
     pub const fn active(&self) -> bool {
         self.active
+    }
+
+    /// Whether the root Hypercore session is weak.
+    ///
+    /// Pinned Hypercore accepts `weak` on the root constructor as well as child
+    /// sessions. Weak roots do not keep the shared Core alive once wrapped by
+    /// [`crate::replication::SharedCore`].
+    pub const fn weak(&self) -> bool {
+        self.weak
     }
 
     /// Enable or disable replication activity.
@@ -987,7 +1000,8 @@ impl Hypercore {
         options.writable = writable;
         options.wait = self.wait;
         options.timeout_ms = self.timeout_ms;
-        options.active = self.active;
+        options.active = Some(self.active);
+        options.weak = self.weak;
         options.group = self.group;
         #[cfg(feature = "shared-core")]
         {
@@ -6809,7 +6823,7 @@ pub(crate) mod tests {
                 open: false,
                 wait: true,
                 timeout_ms: 0,
-                active: true,
+                active: Some(true),
                 ..HypercoreOptions::new()
             },
         )
@@ -6853,7 +6867,7 @@ pub(crate) mod tests {
                 open: false,
                 wait: true,
                 timeout_ms: 0,
-                active: true,
+                active: Some(true),
                 ..HypercoreOptions::new()
             },
         )
@@ -7068,7 +7082,7 @@ pub(crate) mod tests {
                 open: false,
                 wait: true,
                 timeout_ms: 0,
-                active: true,
+                active: Some(true),
                 ..HypercoreOptions::new()
             },
         )

@@ -263,6 +263,32 @@ impl CompatibilityProfile {
     }
 }
 
+#[cfg(feature = "shared-core")]
+#[derive(Clone)]
+pub(crate) struct GroupUpdateHook(
+    Arc<dyn Fn(crate::replication::events::GroupUpdate) + Send + Sync + 'static>,
+);
+
+#[cfg(feature = "shared-core")]
+impl std::fmt::Debug for GroupUpdateHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("GroupUpdateHook").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "shared-core")]
+impl GroupUpdateHook {
+    pub(crate) fn new(
+        callback: impl Fn(crate::replication::events::GroupUpdate) + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(callback))
+    }
+
+    fn call(&self, update: crate::replication::events::GroupUpdate) {
+        (self.0)(update);
+    }
+}
+
 /// Hypercore is an append-only log structure.
 #[derive(Debug)]
 pub struct Hypercore {
@@ -293,6 +319,8 @@ pub struct Hypercore {
     wait: bool,
     timeout_ms: u64,
     group: Option<[u8; 32]>,
+    #[cfg(feature = "shared-core")]
+    group_update_hook: Option<GroupUpdateHook>,
     global_cache: Option<GlobalCache>,
     #[cfg(feature = "shared-core")]
     ongc: Option<crate::replication::SessionGcHook>,
@@ -752,6 +780,8 @@ impl Hypercore {
             manifest,
             key_pair,
             group,
+            #[cfg(feature = "shared-core")]
+            group_update_hook: None,
             global_cache: options.global_cache.take(),
             #[cfg(feature = "shared-core")]
             ongc: options.ongc.take(),
@@ -808,6 +838,11 @@ impl Hypercore {
             core.set_user_data(key, Some(value)).await?;
         }
         Ok(core)
+    }
+
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn set_group_update_hook(&mut self, hook: Option<GroupUpdateHook>) {
+        self.group_update_hook = hook;
     }
 
     #[cfg(feature = "shared-core")]
@@ -2416,14 +2451,19 @@ impl Hypercore {
     #[cfg(feature = "replication")]
     fn emit_group_update(&self) {
         if let Some(group) = self.group {
-            let _ = self.events.send(crate::replication::events::GroupUpdate {
+            let update = crate::replication::events::GroupUpdate {
                 group,
                 head: crate::replication::events::GroupHead {
                     key: self.key,
                     length: self.tree.length,
                     fork: self.tree.fork,
                 },
-            });
+            };
+            let _ = self.events.send(update.clone());
+            #[cfg(feature = "shared-core")]
+            if let Some(hook) = &self.group_update_hook {
+                hook.call(update);
+            }
         }
     }
 

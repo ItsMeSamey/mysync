@@ -1,6 +1,10 @@
 //! High-level Corestore factory compatible with the current Holepunch Corestore model.
 
 use async_lock::Mutex;
+use futures::{
+    StreamExt,
+    channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+};
 use std::future::Future;
 use std::{
     collections::{HashMap, HashSet},
@@ -13,6 +17,7 @@ use std::{
 
 use crate::{
     GlobalCache, HypercoreBuilder, HypercoreError, Manifest, PartialKeypair, Storage, discovery_key,
+    core::GroupUpdateHook,
     replication::{
         EncryptionProvider, FindingPeers, SessionHook, SessionOptions, SharedCore, ValueEncoding,
     },
@@ -134,6 +139,10 @@ struct CorestoreInner {
     opening: Mutex<()>,
     watchers: StdMutex<HashMap<u64, CorestoreWatchHook>>,
     next_watcher: AtomicU64,
+    group_notifiers:
+        StdMutex<HashMap<[u8; 32], HashMap<u64, UnboundedSender<CorestoreGroupUpdate>>>>,
+    group_active_subscribers: StdMutex<Vec<UnboundedSender<CorestoreGroupActive>>>,
+    next_group_notifier: AtomicU64,
     closed: AtomicBool,
 }
 
@@ -200,6 +209,84 @@ impl Drop for CorestoreWatchHandle {
     }
 }
 
+/// Authenticated head update for a member of a Corestore group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorestoreGroupUpdate {
+    /// Hypercore key whose authenticated head changed.
+    pub key: [u8; 32],
+    /// New authenticated length.
+    pub length: u64,
+    /// New authenticated fork.
+    pub fork: u64,
+}
+
+/// Store-wide `group-active` notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorestoreGroupActive {
+    /// Group topic.
+    pub topic: [u8; 32],
+    /// Updated member head.
+    pub update: CorestoreGroupUpdate,
+}
+
+/// Receiver for typed Corestore `group-active` notifications.
+#[derive(Debug)]
+pub struct CorestoreGroupActiveReceiver {
+    live: UnboundedReceiver<CorestoreGroupActive>,
+}
+
+impl CorestoreGroupActiveReceiver {
+    /// Receive the next group-active notification, or `None` after the root store closes.
+    pub async fn recv(&mut self) -> Option<CorestoreGroupActive> {
+        self.live.next().await
+    }
+}
+
+/// Active handle returned by [`Corestore::notify_group`].
+#[derive(Debug)]
+pub struct CorestoreGroupNotifyHandle {
+    inner: Weak<CorestoreInner>,
+    topic: [u8; 32],
+    id: u64,
+    live: UnboundedReceiver<CorestoreGroupUpdate>,
+    active: bool,
+}
+
+impl CorestoreGroupNotifyHandle {
+    /// Receive the next update for this group topic.
+    pub async fn recv(&mut self) -> Option<CorestoreGroupUpdate> {
+        self.live.next().await
+    }
+
+    /// Stop receiving group updates. Repeated calls are harmless.
+    pub fn close(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let mut groups = inner
+            .group_notifiers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(handles) = groups.get_mut(&self.topic) else {
+            return;
+        };
+        handles.remove(&self.id);
+        if handles.is_empty() {
+            groups.remove(&self.topic);
+        }
+    }
+}
+
+impl Drop for CorestoreGroupNotifyHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// High-level Corestore factory and session.
 ///
 /// The root owns one persistent Corestore database. [`Corestore::session`] and
@@ -228,6 +315,9 @@ impl Corestore {
                 opening: Mutex::new(()),
                 watchers: StdMutex::new(HashMap::new()),
                 next_watcher: AtomicU64::new(1),
+                group_notifiers: StdMutex::new(HashMap::new()),
+                group_active_subscribers: StdMutex::new(Vec::new()),
+                next_group_notifier: AtomicU64::new(1),
                 closed: AtomicBool::new(false),
             }),
             namespace: DEFAULT_NAMESPACE,
@@ -275,6 +365,46 @@ impl Corestore {
     /// Explicitly remove a watcher returned by [`Corestore::watch`].
     pub fn unwatch(&self, handle: &mut CorestoreWatchHandle) {
         handle.unwatch();
+    }
+
+    /// Subscribe to store-wide group activity.
+    ///
+    /// This is the typed Rust equivalent of Corestore's `group-active` EventEmitter event.
+    pub fn subscribe_group_active(&self) -> Result<CorestoreGroupActiveReceiver, HypercoreError> {
+        self.ensure_open()?;
+        let (sender, live) = unbounded();
+        self.inner
+            .group_active_subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(sender);
+        Ok(CorestoreGroupActiveReceiver { live })
+    }
+
+    /// Watch authenticated head updates for one Corestore group topic.
+    ///
+    /// Group notifier registrations are shared by Corestore sessions, matching the root-shared
+    /// `_groupNotifiers` map in Corestore 7.12.2.
+    pub fn notify_group(&self, topic: [u8; 32]) -> CorestoreGroupNotifyHandle {
+        let id = self
+            .inner
+            .next_group_notifier
+            .fetch_add(1, Ordering::Relaxed);
+        let (sender, live) = unbounded();
+        self.inner
+            .group_notifiers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(topic)
+            .or_default()
+            .insert(id, sender);
+        CorestoreGroupNotifyHandle {
+            inner: Arc::downgrade(&self.inner),
+            topic,
+            id,
+            live,
+            active: true,
+        }
     }
 
     /// Create a new Corestore session in the same namespace.
@@ -504,6 +634,14 @@ impl Corestore {
         }
 
         let root = SharedCore::from_hypercore(builder.build().await?);
+        let inner = Arc::downgrade(&self.inner);
+        root.set_group_update_hook(Some(GroupUpdateHook::new(move |event| {
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            publish_group_update(&inner, event);
+        })))
+        .await;
         let dkey = root.discovery_key().await?;
         if let Some(name) = options.name {
             let aliased = self
@@ -576,6 +714,16 @@ impl Corestore {
         if self.root_session {
             self.inner
                 .watchers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            self.inner
+                .group_notifiers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            self.inner
+                .group_active_subscribers
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
@@ -672,6 +820,39 @@ impl Corestore {
             });
         }
         Ok(())
+    }
+}
+
+fn publish_group_update(
+    inner: &CorestoreInner,
+    event: crate::replication::events::GroupUpdate,
+) {
+    let update = CorestoreGroupUpdate {
+        key: event.head.key,
+        length: event.head.length,
+        fork: event.head.fork,
+    };
+    let active = CorestoreGroupActive {
+        topic: event.group,
+        update,
+    };
+    inner
+        .group_active_subscribers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|sender| sender.unbounded_send(active).is_ok());
+
+    let mut groups = inner
+        .group_notifiers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut remove_group = false;
+    if let Some(handles) = groups.get_mut(&event.group) {
+        handles.retain(|_, sender| sender.unbounded_send(update).is_ok());
+        remove_group = handles.is_empty();
+    }
+    if remove_group {
+        groups.remove(&event.group);
     }
 }
 
@@ -812,6 +993,54 @@ mod tests {
             1
         );
         root.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn notify_group_and_group_active_receive_authenticated_head_updates() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let group = [0x61; 32];
+        let mut grouped = store.notify_group(group);
+        let mut active = store.subscribe_group_active().unwrap();
+        let core = store
+            .get(CorestoreGetOptions {
+                name: Some("grouped".into()),
+                group: Some(group),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        let key = core.key().await.unwrap();
+
+        core.append(b"hello").await.unwrap();
+        let update = grouped.recv().await.unwrap();
+        assert_eq!(
+            update,
+            CorestoreGroupUpdate {
+                key,
+                length: 1,
+                fork: 0,
+            }
+        );
+        assert_eq!(
+            active.recv().await.unwrap(),
+            CorestoreGroupActive {
+                topic: group,
+                update,
+            }
+        );
+
+        grouped.close();
+        assert!(
+            !store
+                .inner
+                .group_notifiers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&group)
+        );
+        store.close().await.unwrap();
+        assert_eq!(active.recv().await, None);
     }
 
     #[tokio::test]

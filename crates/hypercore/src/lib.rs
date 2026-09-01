@@ -112,7 +112,9 @@ pub use crate::builder::HypercoreBuilder;
 pub use crate::common::{HypercoreError, Store};
 #[cfg(all(feature = "corestore", feature = "shared-core", not(target_arch = "wasm32")))]
 pub use crate::corestore_api::{
-    Corestore, CorestoreFindingPeers, CorestoreGetOptions, CorestoreWatchHandle, CorestoreWatchHook,
+    Corestore, CorestoreFindingPeers, CorestoreGetOptions, CorestoreGroupActive,
+    CorestoreGroupActiveReceiver, CorestoreGroupNotifyHandle, CorestoreGroupUpdate,
+    CorestoreWatchHandle, CorestoreWatchHook,
 };
 pub use crate::core::{
     AppendOptions, AppendOutcome, ClearOutcome, CompatibilityProfile, GlobalCache, Hypercore, Info,

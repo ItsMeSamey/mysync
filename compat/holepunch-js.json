@@ -473,7 +473,7 @@
         "findingPeers": "implemented-unverified",
         "aggregate-replication": "gap",
         "watch-unwatch": "implemented-unverified",
-        "notifyGroup-group-active": "gap",
+        "notifyGroup-group-active": "implemented-unverified",
         "suspend-resume": "gap",
         "resource-gc": "gap",
         "discoveryKey-open": "implemented-unverified",
@@ -481,7 +481,7 @@
         "get-preload": "implemented-unverified"
       },
       "oracle": "tests/corestore_js_interop.rs::high_level_corestore_factory_roundtrips_with_corestore_7_12_2",
-      "notes": "CorestoreGetOptions now forwards the option subset that pinned Corestore 7.12.2 actually passes into Hypercore/Core: session encryption/encryptionKey/isBlockKey, valueEncoding, exclusive, manifest, keyPair, onwait, pushOnly, wait/timeout/active/writable and core linger/allowFork/allowPush/inflightRange/force/createIfMissing/overwrite/legacy/group/globalCache. get_with_preload preserves the pinned fallible preload override before selector/open work. Corestore 7.12.2 itself does not forward Hypercore encodeBatch/onseq through get(), so Rust intentionally does not manufacture those options. Typed Corestore watch handles now mirror CoreTracker watch/unwatch semantics: callbacks observe only newly tracked underlying cores, repeated get() sessions do not replay, and closing the owning Corestore session removes its registrations."
+      "notes": "CorestoreGetOptions now forwards the option subset that pinned Corestore 7.12.2 actually passes into Hypercore/Core: session encryption/encryptionKey/isBlockKey, valueEncoding, exclusive, manifest, keyPair, onwait, pushOnly, wait/timeout/active/writable and core linger/allowFork/allowPush/inflightRange/force/createIfMissing/overwrite/legacy/group/globalCache. get_with_preload preserves the pinned fallible preload override before selector/open work. Corestore 7.12.2 itself does not forward Hypercore encodeBatch/onseq through get(), so Rust intentionally does not manufacture those options. Typed Corestore watch handles now mirror CoreTracker watch/unwatch semantics: callbacks observe only newly tracked underlying cores, repeated get() sessions do not replay, and closing the owning Corestore session removes its registrations. Topic-specific notify_group handles and a typed store-wide group-active receiver now fan out authenticated grouped-core head changes from the underlying Hypercore, matching Corestore 7.12.2 ongroupupdate routing."
     },
     {
       "rust": "hyperbee",

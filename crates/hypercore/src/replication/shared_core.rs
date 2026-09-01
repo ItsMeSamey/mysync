@@ -3811,6 +3811,13 @@ impl SharedCore {
         Ok(())
     }
 
+    pub(crate) async fn set_group_update_hook(
+        &self,
+        hook: Option<crate::core::GroupUpdateHook>,
+    ) {
+        self.family.root.lock().await.set_group_update_hook(hook);
+    }
+
     /// Return the persistent Corestore-style group associated with this core family.
     pub async fn group(&self) -> Result<Option<[u8; 32]>, HypercoreError> {
         self.ensure_open()?;

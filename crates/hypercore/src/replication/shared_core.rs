@@ -4019,9 +4019,12 @@ impl SharedCore {
         self.family.root.lock().await.set_group(group).await
     }
 
-    /// Number of non-weak ordinary/session handles keeping the shared core alive.
+    /// Number of sessions currently contributing to replication activity.
+    ///
+    /// This mirrors Hypercore's active-session count, not the strong-handle count
+    /// used internally to decide Corestore GC eligibility.
     pub fn active_sessions(&self) -> usize {
-        self.family.strong_sessions.load(Ordering::Acquire)
+        self.family.active_sessions.load(Ordering::Acquire)
     }
 
     pub(crate) fn idle_for_corestore_gc(&self) -> bool {
@@ -4336,13 +4339,15 @@ impl SharedCore {
         let wait = self.wait && options.wait != Some(false);
         let timeout_ms = options.timeout_ms.unwrap_or(self.timeout_ms);
         let active = options.active.unwrap_or(!weak);
-        let core_key_pair = self.family.root.lock().await.key_pair().cloned();
-        let key_pair = options.key_pair.or(core_key_pair).or_else(|| {
-            self.local
-                .key_pair
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-        });
+        // Hypercore child sessions inherit the creating session's keyPair. Avoid
+        // reacquiring the shared root here: apart from being the wrong ownership
+        // source, that lock can delay lifecycle admission until after purge wins.
+        let inherited_key_pair = self
+            .local
+            .key_pair
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let key_pair = options.key_pair.or(inherited_key_pair);
         let marking = self.local.marking.load(Ordering::Acquire);
         let corestore_tracker = self
             .local
@@ -4378,33 +4383,42 @@ impl SharedCore {
             .encryption
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let parent_has_encryption = match &inherited_session_encryption {
-            SessionEncryption::Builtin(_) | SessionEncryption::Custom(_) => true,
-            SessionEncryption::Disabled => false,
-            SessionEncryption::Inherit => {
-                self.state.lock().await.encryption_configuration().is_some()
-            }
-        };
-        // `_openSession()` copies an existing parent encryption provider before it
-        // examines the child's encryption options. Only a plain parent can use the
-        // child's legacy `encryptionKey` / `encryption` constructor options.
-        let session_encryption = if parent_has_encryption {
+        // With no child encryption override, `_openSession()` simply carries
+        // the creating session's encryption policy forward. Do not consult the
+        // shared core merely to rediscover that fact: besides being unnecessary,
+        // taking the root/state lock here lets purge win before lifecycle
+        // admission for an otherwise synchronous default session.
+        let session_encryption = if options.encryption_key.is_none() && options.encryption.is_none() {
             inherited_session_encryption
-        } else if let Some(key) = options.encryption_key {
-            let core = self.family.root.lock().await;
-            SessionEncryption::Builtin(Arc::new(StdMutex::new(
-                crate::crypto::DefaultEncryption::new_with_profile(
-                    key,
-                    core.key(),
-                    options.is_block_key,
-                    core.compat(),
-                    core.compatibility_profile(),
-                ),
-            )))
-        } else if let Some(provider) = options.encryption.clone() {
-            SessionEncryption::Custom(provider)
         } else {
-            inherited_session_encryption
+            let parent_has_encryption = match &inherited_session_encryption {
+                SessionEncryption::Builtin(_) | SessionEncryption::Custom(_) => true,
+                SessionEncryption::Disabled => false,
+                SessionEncryption::Inherit => {
+                    self.state.lock().await.encryption_configuration().is_some()
+                }
+            };
+            // `_openSession()` copies an existing parent encryption provider before it
+            // examines the child's encryption options. Only a plain parent can use the
+            // child's legacy `encryptionKey` / `encryption` constructor options.
+            if parent_has_encryption {
+                inherited_session_encryption
+            } else if let Some(key) = options.encryption_key {
+                let core = self.family.root.lock().await;
+                SessionEncryption::Builtin(Arc::new(StdMutex::new(
+                    crate::crypto::DefaultEncryption::new_with_profile(
+                        key,
+                        core.key(),
+                        options.is_block_key,
+                        core.compat(),
+                        core.compatibility_profile(),
+                    ),
+                )))
+            } else if let Some(provider) = options.encryption.clone() {
+                SessionEncryption::Custom(provider)
+            } else {
+                inherited_session_encryption
+            }
         };
 
         // Hypercore JS gives an explicit storage atom precedence over `name` and
@@ -7858,7 +7872,14 @@ impl SharedCore {
         if update_root_active {
             self.sync_root_active().await;
         }
-        let mut first_error = self.state.lock().await.flush().await.err();
+        let mut first_error = {
+            let mut state = self.state.lock().await;
+            if state.corestore_storage_read_only() {
+                None
+            } else {
+                state.flush().await.err()
+            }
+        };
         if self.kind == SessionKind::Named
             && let Some(branch) = self.branch.as_ref()
             && decrement_nonzero(&branch.open_handles) == Some(0)

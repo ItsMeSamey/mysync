@@ -1707,6 +1707,13 @@ impl Storage {
         self.corestore.is_some()
     }
 
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn corestore_read_only(&self) -> bool {
+        self.corestore
+            .as_ref()
+            .is_some_and(corestore::CorestoreRuntime::read_only)
+    }
+
     #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
     pub(crate) fn is_corestore(&self) -> bool {
         false

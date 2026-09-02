@@ -4507,6 +4507,10 @@ async fn open_runtime_storage(mut runtime: CorestoreRuntime) -> Result<Storage, 
 }
 
 impl CorestoreRuntime {
+    pub(crate) fn read_only(&self) -> bool {
+        self.db.read_only
+    }
+
     pub(crate) fn audit_core_data(
         &self,
         options: CorestoreDataAuditOptions,
@@ -5769,12 +5773,28 @@ impl CorestoreRuntime {
             batch.put_cf(cf, key_store_head(), encode_store_head(&store_head));
         }
 
+        // When the authenticated head is unchanged, the logical packed-data
+        // length is unchanged too. Reuse the current data view length instead
+        // of deriving it from physical Merkle nodes. A destructive audit is
+        // allowed to prune those nodes while leaving the authenticated head
+        // intact, and an unrelated oplog/group/bitfield checkpoint must remain
+        // closable afterwards.
+        let data_length = if tree_changed {
+            self.prefix_byte_length(header.tree.length)?
+        } else if let Some(overlay) = &self.data_overlay {
+            overlay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len
+        } else {
+            self.prefix_byte_length(header.tree.length)?
+        };
         let staged = StagedCommit {
             batch,
             binding,
             timestamp: next_timestamp,
             tree_length: header.tree.length,
-            data_length: self.prefix_byte_length(header.tree.length)?,
+            data_length,
             user_data: next_user_data,
             group: next_group,
         };

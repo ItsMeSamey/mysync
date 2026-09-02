@@ -974,12 +974,35 @@ impl Hypercore {
         self.small_wants
     }
 
+    #[cfg(all(
+        feature = "shared-core",
+        feature = "corestore",
+        not(target_arch = "wasm32")
+    ))]
+    pub(crate) fn corestore_storage_read_only(&self) -> bool {
+        self.storage.corestore_read_only()
+    }
+
+    #[cfg(all(
+        feature = "shared-core",
+        not(all(feature = "corestore", not(target_arch = "wasm32")))
+    ))]
+    pub(crate) const fn corestore_storage_read_only(&self) -> bool {
+        false
+    }
+
     /// Flush pending state and close this core. Calling close more than once is harmless.
     pub async fn close(&mut self) -> Result<(), HypercoreError> {
         if self.closed {
             return Ok(());
         }
-        self.flush().await?;
+        #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+        let physically_read_only = self.storage.corestore_read_only();
+        #[cfg(not(all(feature = "corestore", not(target_arch = "wasm32"))))]
+        let physically_read_only = false;
+        if !physically_read_only {
+            self.flush().await?;
+        }
         self.active = false;
         self.closed = true;
         self.storage.release_disk_handles();
@@ -1212,7 +1235,7 @@ impl Hypercore {
             return Ok(());
         }
         self.storage.reconcile_corestore_audit_tree_ranges(ranges)?;
-        self.tree.invalidate_storage_node_cache();
+        self.tree.reconcile_storage_node_ranges(ranges);
         Ok(())
     }
 

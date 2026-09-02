@@ -9375,27 +9375,24 @@ mod tests {
             .await
             .unwrap()
             .expect("full-tree repair proof");
-        let receiver_core = writer.branch_copy(None).await.unwrap();
-        let receiver = SharedCore::from(receiver_core);
+        let mut receiver_core = writer.branch_copy(None).await.unwrap();
 
-        // Delete every persisted head root and reopen the in-memory indexes so
-        // this is the same repair-mode shape produced by a damaged JS core.
-        {
-            let mut root = receiver.family.root.lock().await;
-            // Rotate pending oplog/tree traces first so deleting the persisted
-            // roots cannot be repaired immediately by replaying the same oplog.
-            root.flush().await.unwrap();
-            let roots = root.tree.roots.clone();
-            let deletes = roots
-                .iter()
-                .map(|node| root.tree.clear_node(node.index, None))
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
-            root.storage.flush_infos(&deletes).await.unwrap();
-            root.tree.roots.clear();
-            root.reload_from_storage().await.unwrap();
-            assert!(root.repair_mode());
-        }
+        // Delete every persisted head root before wrapping the core. `SharedCore::from`
+        // snapshots repair mode to install JS's automatic peer-add recovery hook, so
+        // enabling repair only after construction would create an impossible state.
+        receiver_core.flush().await.unwrap();
+        let roots = receiver_core.tree.roots.clone();
+        let deletes = roots
+            .iter()
+            .map(|node| receiver_core.tree.clear_node(node.index, None))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        receiver_core.storage.flush_infos(&deletes).await.unwrap();
+        receiver_core.tree.roots.clear();
+        receiver_core.set_repair_mode_for_test(true);
+        assert!(receiver_core.repair_mode());
+
+        let receiver = SharedCore::from(receiver_core);
 
         let handshake_hash = [0x41; 64];
         let (peer, _) = receiver

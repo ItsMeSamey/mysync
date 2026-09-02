@@ -49,6 +49,49 @@ use crate::{
 pub trait StorageTraits: RandomAccess + Debug {}
 impl<T: RandomAccess + Debug> StorageTraits for T {}
 
+#[cfg(not(target_arch = "wasm32"))]
+fn store_filename(store: &Store) -> &'static str {
+    match store {
+        Store::Tree => "tree",
+        Store::Data => "data",
+        Store::Bitfield => "bitfield",
+        Store::Oplog => "oplog",
+        Store::Header => "header",
+        Store::Mark => "mark",
+        Store::Group => "group",
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn read_disk_exact(
+    path: &Path,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>, HypercoreError> {
+    let amount = usize::try_from(length).map_err(|_| HypercoreError::InvalidOperation {
+        context: "disk read length does not fit usize".into(),
+    })?;
+    let mut buffer = vec![0u8; amount];
+
+    #[cfg(feature = "tokio")]
+    {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let mut file = tokio::fs::File::open(path).await?;
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        file.read_exact(&mut buffer).await?;
+    }
+
+    #[cfg(feature = "async-std")]
+    {
+        use async_std::io::{ReadExt, SeekExt};
+        let mut file = async_std::fs::File::open(path).await?;
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        file.read_exact(&mut buffer).await?;
+    }
+
+    Ok(buffer)
+}
+
 /// Save data to a desired storage backend.
 #[derive(Debug)]
 pub struct Storage {
@@ -693,6 +736,80 @@ impl Storage {
                 continue;
             }
             let current_store = instruction.store.clone();
+            #[cfg(not(target_arch = "wasm32"))]
+            let disk_path = if self.disk_handles_released {
+                None
+            } else {
+                self.disk_dir
+                    .as_ref()
+                    .map(|dir| dir.join(store_filename(&current_store)))
+            };
+            #[cfg(target_arch = "wasm32")]
+            let disk_path: Option<std::path::PathBuf> = None;
+
+            if let Some(path) = disk_path {
+                let physical_len = std::fs::metadata(&path)?.len();
+                match instruction.info_type {
+                    StoreInfoType::Content => {
+                        let read_length = instruction.length.unwrap_or(physical_len);
+                        if current_store == Store::Header
+                            && read_length > MAX_EXTERNAL_HEADER_BYTES
+                        {
+                            return Err(HypercoreError::CorruptStorage {
+                                store: Store::Header,
+                                context: Some(format!(
+                                    "external header store exceeds {MAX_EXTERNAL_HEADER_BYTES} bytes"
+                                )),
+                            });
+                        }
+                        let end = instruction
+                            .index
+                            .checked_add(read_length)
+                            .ok_or_else(|| HypercoreError::InvalidOperation {
+                                context: "disk read range overflow".into(),
+                            })?;
+                        if end > physical_len {
+                            if instruction.allow_miss {
+                                infos.push(StoreInfo::new_content_miss(
+                                    instruction.store.clone(),
+                                    instruction.index,
+                                ));
+                            } else {
+                                return Err(HypercoreError::InvalidOperation {
+                                    context: format!(
+                                        "Could not read from store {}, index {} / length {} is out of bounds for store length {}",
+                                        current_store, instruction.index, read_length, physical_len
+                                    ),
+                                });
+                            }
+                        } else {
+                            let buf = read_disk_exact(&path, instruction.index, read_length).await?;
+                            infos.push(StoreInfo::new_content_owned(
+                                instruction.store.clone(),
+                                instruction.index,
+                                buf.into_boxed_slice(),
+                            ));
+                        }
+                    }
+                    StoreInfoType::Size => {
+                        let remaining = physical_len.checked_sub(instruction.index).ok_or_else(|| {
+                            HypercoreError::InvalidOperation {
+                                context: format!(
+                                    "Could not size store {current_store} from index {} beyond store length {physical_len}",
+                                    instruction.index
+                                ),
+                            }
+                        })?;
+                        infos.push(StoreInfo::new_size(
+                            instruction.store.clone(),
+                            instruction.index,
+                            remaining,
+                        ));
+                    }
+                }
+                continue;
+            }
+
             let storage = self.get_random_access_mut(&current_store);
             match instruction.info_type {
                 StoreInfoType::Content => {
@@ -1085,27 +1202,52 @@ impl Storage {
                 store,
             ));
             let mut file = std::fs::File::create(&path)?;
-            let storage = self.get_random_access_mut(store);
+            let disk_source = self
+                .disk_dir
+                .as_ref()
+                .map(|dir| dir.join(store_filename(store)));
             let mut offset = 0;
-            let result = async {
+            let result = if let Some(source_path) = disk_source {
                 while offset < length {
                     let amount = (length - offset).min(UNDO_CHUNK);
-                    let bytes = storage
-                        .read(start + offset, amount)
-                        .await
-                        .map_err(map_random_access_err)?;
+                    let bytes = read_disk_exact(&source_path, start + offset, amount).await?;
                     file.write_all(&bytes)?;
                     offset += amount;
                 }
                 file.flush()?;
                 Ok::<(), HypercoreError>(())
-            }
-            .await;
+            } else {
+                let storage = self.get_random_access_mut(store);
+                async {
+                    while offset < length {
+                        let amount = (length - offset).min(UNDO_CHUNK);
+                        let bytes = storage
+                            .read(start + offset, amount)
+                            .await
+                            .map_err(map_random_access_err)?;
+                        file.write_all(&bytes)?;
+                        offset += amount;
+                    }
+                    file.flush()?;
+                    Ok::<(), HypercoreError>(())
+                }
+                .await
+            };
             if let Err(error) = result {
                 let _ = std::fs::remove_file(&path);
                 return Err(error);
             }
             return Ok(UndoData::File { path, len: length });
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = self.disk_dir.as_ref() {
+            let source_path = dir.join(store_filename(store));
+            return Ok(UndoData::Memory(
+                read_disk_exact(&source_path, start, length)
+                    .await?
+                    .into_boxed_slice(),
+            ));
         }
 
         let storage = self.get_random_access_mut(store);
@@ -2266,18 +2408,35 @@ mod tests {
             }
         ));
         storage.rollback(undo).await.unwrap();
+        let restored = storage
+            .read_info(StoreInfoInstruction::new_content(
+                Store::Data,
+                0,
+                (CHUNK * 3) as u64,
+            ))
+            .await
+            .unwrap()
+            .data
+            .unwrap();
+        assert_eq!(restored.len(), CHUNK * 3);
+        assert!(restored.iter().all(|byte| *byte == 0x6b));
     }
 
     #[tokio::test]
     async fn oversized_external_header_store_is_rejected_before_reading() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_path_buf();
-        let mut storage = Storage::new_disk(&root, false).await.unwrap();
+        let storage = Storage::new_disk(&root, false).await.unwrap();
+        drop(storage);
         let header = std::fs::OpenOptions::new()
             .write(true)
             .open(root.join("header"))
             .unwrap();
         header.set_len(MAX_EXTERNAL_HEADER_BYTES + 1).unwrap();
+        drop(header);
+        // random-access-disk caches length at open, so model an oversized
+        // external header as it is encountered by a fresh Hypercore open.
+        let mut storage = Storage::new_disk(&root, false).await.unwrap();
         let error = storage
             .read_info(StoreInfoInstruction::new_all_content(Store::Header))
             .await

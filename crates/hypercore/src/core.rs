@@ -3127,6 +3127,11 @@ impl Hypercore {
         self.repair_mode
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_repair_mode_for_test(&mut self, repair_mode: bool) {
+        self.repair_mode = repair_mode;
+    }
+
     /// Whether an authenticated same-fork conflict froze this in-memory core.
     /// The flag deliberately does not survive reopen, matching Hypercore 11.35.2
     /// with hypercore-storage 3.2.0.

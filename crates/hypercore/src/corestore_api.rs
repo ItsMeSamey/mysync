@@ -471,7 +471,11 @@ pub struct CorestoreGroupActiveReceiver {
 }
 
 impl CorestoreGroupActiveReceiver {
-    /// Receive the next group-active notification, or `None` after the owning Corestore closes.
+    /// Receive the next group-active notification.
+    ///
+    /// Corestore close does not remove EventEmitter listeners in pinned JavaScript, so this
+    /// typed receiver likewise remains registered until it is dropped. A closed child that
+    /// first opened a still-live shared Core can therefore continue to receive updates.
     pub async fn recv(&mut self) -> Option<CorestoreGroupActive> {
         self.live.next().await
     }
@@ -480,7 +484,9 @@ impl CorestoreGroupActiveReceiver {
 /// Active handle returned by [`Corestore::notify_group`].
 #[derive(Debug)]
 pub struct CorestoreGroupNotifyHandle {
-    inner: Weak<CorestoreInner>,
+    // Pinned GroupNotifyHandle stores `this._store = store`, so the handle keeps
+    // Corestore storage alive even if the caller drops its last store reference.
+    inner: Arc<CorestoreInner>,
     topic: [u8; 32],
     id: u64,
     live: UnboundedReceiver<CorestoreGroupUpdate>,
@@ -506,10 +512,7 @@ impl CorestoreGroupNotifyHandle {
         &self,
         options: CorestoreGroupUpdatesOptions,
     ) -> Result<Vec<[u8; 32]>, HypercoreError> {
-        let inner = self.inner.upgrade().ok_or_else(|| HypercoreError::SessionClosed {
-            context: "Corestore group notifier is detached from its store".into(),
-        })?;
-        inner
+        self.inner
             .storage
             .group_updates(self.topic, options.since, options.reverse)
     }
@@ -520,10 +523,8 @@ impl CorestoreGroupNotifyHandle {
             return;
         }
         self.active = false;
-        let Some(inner) = self.inner.upgrade() else {
-            return;
-        };
-        let mut groups = inner
+        let mut groups = self
+            .inner
             .group_notifiers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1013,7 +1014,9 @@ impl Corestore {
         &self,
         callback: CorestoreWatchHook,
     ) -> Result<CorestoreWatchHandle, HypercoreError> {
-        self.ensure_open()?;
+        // Pinned Corestore does not call `_maybeClosed()` from watch(). A closed child
+        // can therefore re-register with the shared CoreTracker and observe later root
+        // openings until explicitly unwatched or the root itself closes.
         let mut watchers = self
             .inner
             .watchers
@@ -1060,7 +1063,9 @@ impl Corestore {
     ///
     /// This is the typed Rust equivalent of Corestore's `group-active` EventEmitter event.
     pub fn subscribe_group_active(&self) -> Result<CorestoreGroupActiveReceiver, HypercoreError> {
-        self.ensure_open()?;
+        // EventEmitter listener registration remains legal after ReadyResource close.
+        // If this Corestore session still owns a shared underlying Core, later group
+        // activity from sibling sessions must still route through that first opener.
         let (sender, live) = unbounded();
         self.session_registry
             .lock()
@@ -1088,7 +1093,7 @@ impl Corestore {
             .or_default()
             .insert(id, sender);
         CorestoreGroupNotifyHandle {
-            inner: Arc::downgrade(&self.inner),
+            inner: Arc::clone(&self.inner),
             topic,
             id,
             live,
@@ -1749,11 +1754,6 @@ impl Corestore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
             self.inner
-                .group_notifiers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clear();
-            self.inner
                 .core_session_counts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1771,7 +1771,6 @@ impl Corestore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             registry.finding_count = 0;
             registry.finding_guards.clear();
-            registry.group_active_subscribers.clear();
             std::mem::take(&mut registry.handles)
         };
         if self.root_session {
@@ -1797,7 +1796,6 @@ impl Corestore {
                     registry.finding_count = 0;
                     registry.finding_guards.clear();
                     registry.watch_ids.clear();
-                    registry.group_active_subscribers.clear();
                     handles.extend(std::mem::take(&mut registry.handles));
                 }
             }
@@ -3562,6 +3560,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_child_can_register_watch_again_and_observe_root_opens() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Corestore::open(directory.path()).unwrap();
+        let child = root.session().unwrap();
+        child.close().await.unwrap();
+
+        let seen = Arc::new(StdMutex::new(0usize));
+        let seen_for_hook = Arc::clone(&seen);
+        let mut watcher = child
+            .watch(CorestoreWatchHook::new(move |_| {
+                *seen_for_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+            }))
+            .unwrap();
+
+        let _core = root.get_by_name("post-close-watch").await.unwrap();
+        assert_eq!(
+            *seen.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            1
+        );
+
+        child.unwatch(&mut watcher);
+        let _next = root.get_by_name("post-close-watch-unwatched").await.unwrap();
+        assert_eq!(
+            *seen.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            1
+        );
+        root.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn hidden_corestore_root_does_not_count_as_replication_activity() {
         let directory = tempfile::tempdir().unwrap();
         let store = Corestore::open(directory.path()).unwrap();
@@ -4100,7 +4132,45 @@ mod tests {
                 .contains_key(&group)
         );
         store.close().await.unwrap();
-        assert_eq!(active.recv().await, None);
+        drop(active);
+    }
+
+    #[tokio::test]
+    async fn notify_group_handle_is_not_destroyed_by_corestore_close() {
+        use futures::FutureExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let mut handle = store.notify_group([0x72; 32]);
+
+        store.close().await.unwrap();
+        assert!(handle.recv().now_or_never().is_none());
+
+        handle.close();
+        assert_eq!(handle.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn notify_group_handle_keeps_store_storage_alive() {
+        let directory = tempfile::tempdir().unwrap();
+        let group = [0x76; 32];
+        let (handle, key) = {
+            let store = Corestore::open(directory.path()).unwrap();
+            let core = store
+                .get(CorestoreGetOptions {
+                    name: Some("notify-retains-store".into()),
+                    group: Some(group),
+                    ..CorestoreGetOptions::default()
+                })
+                .await
+                .unwrap();
+            core.append(b"retained").await.unwrap();
+            let key = core.key().await.unwrap();
+            drop(core);
+            (store.notify_group(group), key)
+        };
+
+        assert_eq!(handle.updates().unwrap(), vec![key]);
     }
 
     #[tokio::test]
@@ -4147,6 +4217,43 @@ mod tests {
         assert_eq!(root_notify_child_group.recv().await.unwrap().key, child_core.key().await.unwrap());
 
         root_store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_first_opener_can_subscribe_to_later_group_active_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Corestore::open(directory.path()).unwrap();
+        let child = root.session().unwrap();
+        let group = [0x75; 32];
+
+        let child_core = child
+            .get(CorestoreGetOptions {
+                name: Some("closed-group-owner".into()),
+                group: Some(group),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        let root_core = root.get_by_name("closed-group-owner").await.unwrap();
+        let key = root_core.key().await.unwrap();
+        let mut before_close = child.subscribe_group_active().unwrap();
+        child.close().await.unwrap();
+        assert!(child_core.closed());
+
+        let mut after_close = child.subscribe_group_active().unwrap();
+        root_core.append(b"after-child-close").await.unwrap();
+        let expected = CorestoreGroupActive {
+            topic: group,
+            update: CorestoreGroupUpdate {
+                key,
+                length: 1,
+                fork: 0,
+            },
+        };
+        assert_eq!(before_close.recv().await.unwrap(), expected);
+        assert_eq!(after_close.recv().await.unwrap(), expected);
+
+        root.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -4541,7 +4648,7 @@ mod tests {
         let child = store.session().unwrap();
 
         child.close().await.unwrap();
-        let child_done = child.finding_peers().unwrap();
+        let mut child_done = child.finding_peers().unwrap();
         assert_eq!(
             child
                 .session_registry
@@ -4553,7 +4660,7 @@ mod tests {
         child_done.done();
 
         store.close().await.unwrap();
-        let root_done = store.finding_peers().unwrap();
+        let mut root_done = store.finding_peers().unwrap();
         assert_eq!(
             store
                 .session_registry

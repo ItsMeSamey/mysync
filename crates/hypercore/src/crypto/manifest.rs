@@ -1,4 +1,6 @@
-use blake2::{Blake2b256, Digest};
+use blake2::{Blake2b, Digest, digest::consts::U32};
+
+type Blake2b256 = Blake2b<U32>;
 use compact_encoding::{CompactEncoding, EncodingError};
 
 use crate::HypercoreError;

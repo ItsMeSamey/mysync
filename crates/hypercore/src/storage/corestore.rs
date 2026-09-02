@@ -8,9 +8,11 @@
 
 use async_trait::async_trait;
 use blake2::{
-    Blake2b256, Blake2bMac, Digest,
+    Blake2b, Blake2bMac, Digest,
     digest::{KeyInit, Mac, consts::U32},
 };
+
+type Blake2b256 = Blake2b<U32>;
 use compact_encoding::CompactEncoding;
 use futures::future::Either;
 use rocksdb::{

@@ -1,7 +1,9 @@
 use blake2::{
-    Blake2b256, Blake2bMac, Digest,
+    Blake2b, Blake2bMac, Digest,
     digest::{KeyInit, Mac, consts::U32},
 };
+
+type Blake2b256 = Blake2b<U32>;
 use salsa20::{
     XSalsa20,
     cipher::{KeyIvInit, StreamCipher},

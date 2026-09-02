@@ -1141,6 +1141,10 @@ struct SessionFamily {
     _finding_peers_changed_guard: InactiveReceiver<()>,
     strong_sessions: AtomicUsize,
     active_sessions: AtomicUsize,
+    // Packed Corestore-observable downloading state: bit 0 is the current state
+    // and the upper bits count false -> true transitions. One atomic snapshot keeps
+    // replicate()-creation races deterministic without adding a Corestore dependency.
+    downloading_state: AtomicU64,
     finding_peers: AtomicUsize,
     recovery_peers: StdMutex<Option<BTreeSet<PeerId>>>,
     /// Whether repair-mode `peer-add` should still trigger automatic request-0 probes.
@@ -2432,6 +2436,7 @@ impl From<Hypercore> for SharedCore {
             _finding_peers_changed_guard: finding_peers_changed_guard,
             strong_sessions: AtomicUsize::new(usize::from(!weak)),
             active_sessions: AtomicUsize::new(usize::from(active)),
+            downloading_state: AtomicU64::new(if active { 3 } else { 0 }),
             finding_peers: AtomicUsize::new(0),
             recovery_peers: StdMutex::new(None),
             auto_repair_probes: AtomicBool::new(auto_repair_probes),
@@ -3426,6 +3431,42 @@ impl SharedCore {
         self.family.replicator.lock().await.stats()
     }
 
+    pub(crate) fn corestore_runtime_id(&self) -> usize {
+        Arc::as_ptr(&self.family) as usize
+    }
+
+    pub(crate) fn corestore_downloading_snapshot(&self) -> (bool, u64) {
+        let state = self.family.downloading_state.load(Ordering::Acquire);
+        (state & 1 != 0, state >> 1)
+    }
+
+    pub(crate) async fn refresh_corestore_downloading_snapshot(&self) -> (bool, u64) {
+        let downloading = self.family.replicator.lock().await.corestore_downloading();
+        self.publish_downloading_state(downloading);
+        self.corestore_downloading_snapshot()
+    }
+
+    fn publish_downloading_state(&self, downloading: bool) {
+        let mut state = self.family.downloading_state.load(Ordering::Acquire);
+        loop {
+            let previous = state & 1 != 0;
+            if previous == downloading {
+                return;
+            }
+            let generation = (state >> 1) + u64::from(!previous && downloading);
+            let next = (generation << 1) | u64::from(downloading);
+            match self.family.downloading_state.compare_exchange_weak(
+                state,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => state = actual,
+            }
+        }
+    }
+
     /// Snapshot payload transfer counters across all sessions of this core.
     pub fn replication_transfer_stats(&self) -> ReplicationTransferStats {
         ReplicationTransferStats {
@@ -3852,12 +3893,12 @@ impl SharedCore {
         };
         let active = active_sessions != 0;
         root.set_active(active);
-        let outgoing = self
-            .family
-            .replicator
-            .lock()
-            .await
-            .update_activity(&root, active_sessions);
+        let (outgoing, downloading) = {
+            let mut replicator = self.family.replicator.lock().await;
+            let outgoing = replicator.update_activity(&root, active_sessions);
+            (outgoing, replicator.corestore_downloading())
+        };
+        self.publish_downloading_state(downloading);
         drop(root);
         self.enqueue_replication(outgoing).await;
     }

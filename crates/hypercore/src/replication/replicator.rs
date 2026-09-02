@@ -1204,12 +1204,15 @@ impl Replicator {
         self.is_downloading()
     }
 
-    fn is_downloading(&self) -> bool {
-        let explicit = self.downloading
+    pub(crate) fn corestore_downloading(&self) -> bool {
+        self.downloading
             && self
                 .not_downloading_until
-                .is_none_or(|deadline| Instant::now() < deadline);
-        explicit
+                .is_none_or(|deadline| Instant::now() < deadline)
+    }
+
+    fn is_downloading(&self) -> bool {
+        self.corestore_downloading()
             || self
                 .assigned
                 .values()

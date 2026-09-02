@@ -301,6 +301,10 @@ pub struct CorestoreAuditEntry {
 #[derive(Debug, Default)]
 struct CorestoreRegistry {
     roots: HashMap<[u8; 32], SharedCore>,
+    // Corestore 7 binds each Core's `ondownloading` callback to the Corestore instance
+    // that first opened that underlying Core. Aggregate stream attachment on a later
+    // downloading transition therefore follows this owner, not the stream owner.
+    first_opener_active: HashMap<[u8; 32], Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -562,9 +566,19 @@ pub struct CorestoreProtocolMux {
     active: Arc<AtomicBool>,
     next_channel_id: u64,
     channels: HashMap<[u8; 32], ProtocolChannel>,
+    root_states: HashMap<[u8; 32], CorestoreMuxRootState>,
     pending: Vec<Vec<u8>>,
     retired: HashSet<[u8; 32]>,
     closed: bool,
+}
+
+
+#[derive(Debug, Clone, Copy)]
+struct CorestoreMuxRootState {
+    runtime_id: usize,
+    downloading_at_creation: bool,
+    observed_generation: u64,
+    initial_pending: bool,
 }
 
 impl CorestoreProtocolMux {
@@ -611,25 +625,91 @@ impl CorestoreProtocolMux {
     }
 
     async fn attach_downloading_roots(&mut self) -> Result<(), HypercoreError> {
-        if !self.active.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let roots = self
-            .inner
-            .registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .roots
-            .iter()
-            .map(|(key, root)| (*key, root.clone()))
-            .collect::<Vec<_>>();
-        for (discovery_key, root) in roots {
-            if self.channels.contains_key(&discovery_key)
-                || self.retired.contains(&discovery_key)
+        let roots = {
+            let registry = self
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry
+                .roots
+                .iter()
+                .map(|(key, root)| {
+                    (
+                        *key,
+                        root.clone(),
+                        registry.first_opener_active.get(key).cloned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for (discovery_key, root, first_opener_active) in roots {
+            if self.channels.contains_key(&discovery_key) {
+                continue;
+            }
+            let runtime_id = root.corestore_runtime_id();
+            if self.retired.contains(&discovery_key)
+                && self
+                    .root_states
+                    .get(&discovery_key)
+                    .is_some_and(|state| state.runtime_id == runtime_id)
             {
                 continue;
             }
-            if root.replication_stats().await.downloading {
+            self.retired.remove(&discovery_key);
+
+            // Refresh linger expiry before reading the packed transition snapshot. Corestore
+            // keys off Replicator.downloading itself, not transient in-flight requests.
+            let (_, generation) = root.refresh_corestore_downloading_snapshot().await;
+            let first_opener_active = first_opener_active
+                .is_some_and(|active| active.load(Ordering::Acquire));
+
+            let should_attach = match self.root_states.get_mut(&discovery_key) {
+                Some(state) if state.runtime_id == runtime_id => {
+                    let transitioned = generation > state.observed_generation;
+                    let initial = state.initial_pending;
+                    state.initial_pending = false;
+                    state.observed_generation = generation;
+
+                    // Pinned replicate() does one stream-owner-gated scan of cores that
+                    // were already downloading when the stream was created. Subsequent
+                    // false->true transitions run Core.ondownloading, whose closure is
+                    // bound to the Corestore instance that first opened the Core and then
+                    // attaches that Core to every root-shared stream.
+                    (initial
+                        && state.downloading_at_creation
+                        && self.active.load(Ordering::Acquire))
+                        || (transitioned && first_opener_active)
+                }
+                Some(state) => {
+                    // CoreTracker GC can retire and later recreate the same discovery key.
+                    // A recreated Core entered after this mux existed, so it has no initial
+                    // stream-owner scan; only its new first-opener transition may attach it.
+                    *state = CorestoreMuxRootState {
+                        runtime_id,
+                        downloading_at_creation: false,
+                        observed_generation: generation,
+                        initial_pending: false,
+                    };
+                    generation > 0 && first_opener_active
+                }
+                None => {
+                    // A Core entering the tracker after replicate() was constructed can
+                    // only become eligible through the first-opener ondownloading hook.
+                    self.root_states.insert(
+                        discovery_key,
+                        CorestoreMuxRootState {
+                            runtime_id,
+                            downloading_at_creation: false,
+                            observed_generation: generation,
+                            initial_pending: false,
+                        },
+                    );
+                    generation > 0 && first_opener_active
+                }
+            };
+
+            if should_attach {
                 self.attach_root(root).await?;
             }
         }
@@ -697,7 +777,14 @@ impl CorestoreProtocolMux {
                 continue;
             }
             self.retired.remove(&discovery_key);
-            match open_replication_root(&self.inner, &self.owner_registry, discovery_key).await? {
+            match open_replication_root(
+                &self.inner,
+                &self.owner_registry,
+                &self.active,
+                discovery_key,
+            )
+            .await?
+            {
                 Some(root) => self.attach_root(root).await?,
                 None => self.pending.push(Frame::reject(*channel_id)?),
             }
@@ -1012,6 +1099,27 @@ impl Corestore {
         handshake_hash: [u8; 64],
     ) -> Result<CorestoreProtocolMux, HypercoreError> {
         self.ensure_open()?;
+        let root_states = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .roots
+            .iter()
+            .map(|(key, root)| {
+                let (downloading_at_creation, observed_generation) =
+                    root.corestore_downloading_snapshot();
+                (
+                    *key,
+                    CorestoreMuxRootState {
+                        runtime_id: root.corestore_runtime_id(),
+                        downloading_at_creation,
+                        observed_generation,
+                        initial_pending: true,
+                    },
+                )
+            })
+            .collect();
         Ok(CorestoreProtocolMux {
             inner: Arc::clone(&self.inner),
             owner_registry: Arc::clone(&self.session_registry),
@@ -1022,6 +1130,7 @@ impl Corestore {
             active: Arc::clone(&self.active),
             next_channel_id: 1,
             channels: HashMap::new(),
+            root_states,
             pending: Vec::new(),
             retired: HashSet::new(),
             closed: false,
@@ -1566,12 +1675,17 @@ impl Corestore {
                 });
             }
         }
-        self.inner
-            .registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .roots
-            .insert(dkey, root.clone());
+        {
+            let mut registry = self
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.roots.insert(dkey, root.clone());
+            registry
+                .first_opener_active
+                .insert(dkey, Arc::clone(&self.active));
+        }
         self.notify_watchers(&root);
         let session = if options.exclusive {
             root.exclusive_session(session_options).await?
@@ -1706,6 +1820,7 @@ impl Corestore {
                     .registry
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                registry.first_opener_active.clear();
                 std::mem::take(&mut registry.roots)
             };
             for root in roots.into_values() {
@@ -1904,12 +2019,14 @@ async fn collect_gc_roots(inner: &Arc<CorestoreInner>, candidates: Vec<[u8; 32]>
         // hidden Rust root as well so weak sessions are passively retired and
         // pending storage state is flushed before the registry entry disappears.
         let _ = root.close().await;
-        inner
-            .registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .roots
-            .remove(&discovery_key);
+        {
+            let mut registry = inner
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.roots.remove(&discovery_key);
+            registry.first_opener_active.remove(&discovery_key);
+        }
         inner
             .gc_candidates
             .lock()
@@ -2049,6 +2166,7 @@ fn block_on_corestore_gc<F: Future>(future: F) -> F::Output {
 async fn open_replication_root(
     inner: &Arc<CorestoreInner>,
     owner_registry: &Arc<StdMutex<CorestoreSessionRegistry>>,
+    owner_active: &Arc<AtomicBool>,
     discovery_key: [u8; 32],
 ) -> Result<Option<SharedCore>, HypercoreError> {
     if inner.closed.load(Ordering::Acquire) {
@@ -2093,12 +2211,16 @@ async fn open_replication_root(
         publish_group_update(&inner, &owner_registry, event);
     })))
     .await;
-    inner
-        .registry
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .roots
-        .insert(discovery_key, root.clone());
+    {
+        let mut registry = inner
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.roots.insert(discovery_key, root.clone());
+        registry
+            .first_opener_active
+            .insert(discovery_key, Arc::clone(owner_active));
+    }
     notify_watchers_inner(inner, &root);
     Ok(Some(root))
 }
@@ -3488,6 +3610,99 @@ mod tests {
 
         mux.close().await.unwrap();
         store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aggregate_mux_late_attachment_uses_first_corestore_opener_activity() {
+        let directory = tempfile::tempdir().unwrap();
+        let first_opener = Corestore::open_with_options(
+            directory.path(),
+            CorestoreOptions {
+                active: false,
+                ..CorestoreOptions::default()
+            },
+        )
+        .unwrap();
+        let inactive = first_opener
+            .get(CorestoreGetOptions {
+                name: Some("first-opener-inactive".into()),
+                active: Some(false),
+                not_downloading_linger_ms: Some(0),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        let active_stream_owner = first_opener.session().unwrap();
+        let mut mux = active_stream_owner
+            .create_protocol_mux(true, [0x75; 64])
+            .unwrap();
+        assert!(mux.drain().await.unwrap().is_empty());
+
+        let later_active = active_stream_owner
+            .get(CorestoreGetOptions {
+                name: Some("first-opener-inactive".into()),
+                active: Some(true),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(later_active.replication_stats().await.downloading);
+        assert!(
+            mux.drain().await.unwrap().is_empty(),
+            "pinned Corestore binds Core.ondownloading to the inactive first opener, not the active stream owner"
+        );
+        assert_eq!(mux.channel_count(), 0);
+
+        later_active.close().await.unwrap();
+        inactive.close().await.unwrap();
+        mux.close().await.unwrap();
+        first_opener.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aggregate_mux_late_attachment_reaches_inactive_stream_from_active_first_opener() {
+        let directory = tempfile::tempdir().unwrap();
+        let first_opener = Corestore::open(directory.path()).unwrap();
+        let inactive = first_opener
+            .get(CorestoreGetOptions {
+                name: Some("first-opener-active".into()),
+                active: Some(false),
+                not_downloading_linger_ms: Some(0),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        let inactive_stream_owner = first_opener
+            .session_with_options(CorestoreSessionOptions {
+                active: Some(false),
+                ..CorestoreSessionOptions::default()
+            })
+            .unwrap();
+        let mut mux = inactive_stream_owner
+            .create_protocol_mux(true, [0x76; 64])
+            .unwrap();
+        assert!(mux.drain().await.unwrap().is_empty());
+
+        let later_active = first_opener
+            .get(CorestoreGetOptions {
+                name: Some("first-opener-active".into()),
+                active: Some(true),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        // JS attaches synchronously when downloading turns on. Turning it back off
+        // before the caller drains transport packets must not undo that attachment.
+        later_active.close().await.unwrap();
+        let packets = mux.drain().await.unwrap();
+        assert!(packets.iter().flat_map(|packet| Frame::decode(packet).unwrap()).any(
+            |frame| matches!(frame, Frame::Open { .. })
+        ));
+        assert_eq!(mux.channel_count(), 1);
+
+        inactive.close().await.unwrap();
+        mux.close().await.unwrap();
+        first_opener.close().await.unwrap();
     }
 
     #[tokio::test]

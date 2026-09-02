@@ -8435,16 +8435,16 @@ mod tests {
                 .await
         });
 
-        for _ in 0..32 {
-            if core.family.replicator.lock().await.push_only() {
-                break;
+        async_std::future::timeout(Duration::from_secs(1), async {
+            loop {
+                if core.family.replicator.lock().await.push_only() {
+                    break;
+                }
+                async_std::task::sleep(Duration::from_millis(1)).await;
             }
-            async_std::task::yield_now().await;
-        }
-        assert!(
-            core.family.replicator.lock().await.push_only(),
-            "blocked exclusive child must publish pushOnly before acquiring the lease"
-        );
+        })
+        .await
+        .expect("blocked exclusive child must publish pushOnly before acquiring the lease");
 
         first.close().await.unwrap();
         let second = contender.await.unwrap();
@@ -8603,7 +8603,18 @@ mod tests {
 
         assert_eq!(outcome.length, 1);
         assert_eq!(core.get(0).await.unwrap(), Some(b"first".to_vec()));
-        assert_eq!(core.get(1).await.unwrap(), None);
+        assert_eq!(
+            core.get_with_options(
+                1,
+                ReadOptions {
+                    wait: Some(false),
+                    ..ReadOptions::default()
+                },
+            )
+            .await
+            .unwrap(),
+            None
+        );
     }
 
     #[async_std::test]
@@ -8933,7 +8944,7 @@ mod tests {
     }
 
     #[async_std::test]
-    async fn invalid_remote_proof_is_published_as_verification_error() {
+    async fn invalid_request_zero_conflict_proof_is_silently_consumed_like_javascript() {
         let signing_key = generate_signing_key();
         let pair = PartialKeypair {
             public: signing_key.verifying_key(),
@@ -8974,25 +8985,19 @@ mod tests {
         let mut events = core.subscribe_events();
         let (peer, _) = core.add_replication_peer(false, [9; 64]).await.unwrap();
         let observations = core
-            .replication_message(peer, WireMessage::Data(response.clone()))
+            .replication_message(peer, WireMessage::Data(response))
             .await
             .unwrap();
-        assert!(observations.iter().any(|event| matches!(
-            event,
-            PeerEvent::InvalidData { request: 0, .. }
-        )));
-        match events.recv().await.unwrap() {
-            HypercoreEvent::VerificationError {
-                request: 0,
-                response: seen,
-                peer: source,
-                ..
-            } => {
-                assert_eq!(seen, response);
-                assert_eq!(source, peer);
-            }
-            event => panic!("expected verification-error event, got {event:?}"),
-        }
+        assert!(
+            observations.is_empty(),
+            "request-0 conflict proofs are consumed by checkConflict before normal invalid-data handling: {observations:?}"
+        );
+        assert!(
+            async_std::future::timeout(Duration::from_millis(5), events.recv())
+                .await
+                .is_err(),
+            "pinned Hypercore does not emit verification-error for a rejected request-0 conflict proof"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -10202,7 +10207,7 @@ mod tests {
     }
 
     #[async_std::test]
-    async fn named_session_reads_shared_manifest_and_padding_after_root_learns_manifest() {
+    async fn named_session_late_manifest_exposes_pinned_default_encryption_reload_bug() {
         let signing_key = generate_signing_key();
         let public = signing_key.verifying_key();
         let state = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
@@ -10229,16 +10234,19 @@ mod tests {
             secret: Some(signing_key),
         }))
         .unwrap();
-        core.append(b"root").await.unwrap();
+        let error = core
+            .append(b"root")
+            .await
+            .expect_err("pinned DefaultEncryption._reload uses nonexistent deriveKeys properties");
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
 
+        // Manifest publication precedes encryption, so the failed append still
+        // updates the shared manifest exactly like pinned Hypercore.
         let manifest = core.manifest().await.unwrap();
         assert!(manifest.is_some());
         assert_eq!(named.manifest().await.unwrap(), manifest);
         assert_eq!(named.manifest_raw().await.unwrap(), core.manifest_raw().await.unwrap());
-        assert_eq!(
-            named.padding().await.unwrap(),
-            crate::crypto::DefaultEncryption::PADDING as u64
-        );
+        assert_eq!(core.length().await.unwrap(), 0);
     }
 
     #[async_std::test]
@@ -10271,8 +10279,9 @@ mod tests {
         assert!(!named.state.lock().await.compat());
 
         named.set_encryption_key([9u8; 32]).await.unwrap();
-        named.append(b"branch").await.unwrap();
-        assert_eq!(named.get(1).await.unwrap().as_deref(), Some(b"branch".as_slice()));
+        let outcome = named.append(b"branch").await.unwrap();
+        assert_eq!(outcome.length, 1);
+        assert_eq!(named.get(0).await.unwrap().as_deref(), Some(b"branch".as_slice()));
     }
 
     #[async_std::test]

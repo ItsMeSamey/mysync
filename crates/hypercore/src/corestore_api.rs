@@ -341,6 +341,9 @@ struct CorestoreChildRegistration {
 #[derive(Debug)]
 struct CorestoreInner {
     storage: CorestoreHandle,
+    // ReadyResource keeps Corestore.primaryKey as ordinary in-memory state after close.
+    // Cache it independently of RocksDB so deterministic key derivation stays available.
+    primary_key: [u8; 32],
     registry: StdMutex<CorestoreRegistry>,
     opening: Mutex<()>,
     watchers: StdMutex<HashMap<u64, CorestoreWatchHook>>,
@@ -913,25 +916,27 @@ impl Corestore {
                 ..CorestoreConfig::default()
             },
         )?;
-        match options.primary_key {
-            Some(primary_key) => match storage.seed()? {
-                Some(stored) if stored != primary_key => {
-                    return Err(HypercoreError::InvalidOperation {
-                        context: "Another Corestore primary key is stored here".into(),
-                    });
+        let primary_key = match options.primary_key {
+            Some(primary_key) => {
+                match storage.seed()? {
+                    Some(stored) if stored != primary_key => {
+                        return Err(HypercoreError::InvalidOperation {
+                            context: "Another Corestore primary key is stored here".into(),
+                        });
+                    }
+                    Some(_) => {}
+                    None => {
+                        storage.set_seed(primary_key, false)?;
+                    }
                 }
-                Some(_) => {}
-                None => {
-                    storage.set_seed(primary_key, false)?;
-                }
-            },
-            None => {
-                storage.primary_key()?;
+                primary_key
             }
-        }
+            None => storage.primary_key()?,
+        };
         Ok(Self {
             inner: Arc::new(CorestoreInner {
                 storage,
+                primary_key,
                 registry: StdMutex::new(CorestoreRegistry::default()),
                 opening: Mutex::new(()),
                 watchers: StdMutex::new(HashMap::new()),
@@ -1231,17 +1236,15 @@ impl Corestore {
         name: impl AsRef<[u8]>,
         namespace: [u8; 32],
     ) -> Result<PartialKeypair, HypercoreError> {
-        self.ensure_storage_live()?;
-        self.inner.storage.create_key_pair(namespace, name)
+        CorestoreHandle::create_key_pair_from_primary(self.inner.primary_key, namespace, name)
     }
 
     /// Return the persistent Corestore primary key.
     ///
-    /// Like pinned Corestore `primaryKey`, this remains readable from a closed child
-    /// while its root store is still live.
+    /// Pinned Corestore keeps `primaryKey` as in-memory state after ReadyResource close.
+    /// Rust therefore keeps it readable from both closed child and closed root sessions.
     pub fn primary_key(&self) -> Result<[u8; 32], HypercoreError> {
-        self.ensure_storage_live()?;
-        self.inner.storage.primary_key()
+        Ok(self.inner.primary_key)
     }
 
     /// Read one stored core's authentication record without opening a Hypercore session.
@@ -1704,12 +1707,13 @@ impl Corestore {
     /// calling [`CorestoreFindingPeers::done`] releases every per-core guard, while
     /// cores opened during the interval are enrolled automatically.
     pub fn finding_peers(&self) -> Result<CorestoreFindingPeers, HypercoreError> {
-        self.ensure_open()?;
+        // Pinned Corestore does not call `_maybeClosed()` here. After ReadyResource
+        // close there are no live sessions to enroll, but obtaining and completing
+        // the callback remains valid and harmless.
         let mut registry = self
             .session_registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.ensure_open()?;
         registry.finding_count += 1;
         if registry.finding_count == 1 {
             registry.finding_guards = registry
@@ -3266,13 +3270,20 @@ mod tests {
         let core = store.get_by_name("retained-storage").await.unwrap();
         let discovery_key = core.discovery_key().await.unwrap();
         let primary_key = store.primary_key().unwrap();
+        let expected_pair = store.create_key_pair("retained-storage").unwrap();
 
         child.close().await.unwrap();
 
         assert_eq!(child.primary_key().unwrap(), primary_key);
         assert!(child.list().unwrap().contains(&discovery_key));
         assert!(child.get_auth(discovery_key).unwrap().is_some());
-        assert!(child.create_key_pair("retained-storage").is_ok());
+        assert_eq!(
+            child
+                .create_key_pair("retained-storage")
+                .unwrap()
+                .public,
+            expected_pair.public
+        );
 
         child.suspend().await.unwrap();
         assert!(store.is_suspended());
@@ -3284,6 +3295,22 @@ mod tests {
             child.list(),
             Err(HypercoreError::SessionClosed { .. })
         ));
+        assert_eq!(child.primary_key().unwrap(), primary_key);
+        assert_eq!(store.primary_key().unwrap(), primary_key);
+        assert_eq!(
+            child
+                .create_key_pair("retained-storage")
+                .unwrap()
+                .public,
+            expected_pair.public
+        );
+        assert_eq!(
+            store
+                .create_key_pair("retained-storage")
+                .unwrap()
+                .public,
+            expected_pair.public
+        );
     }
 
     #[tokio::test]
@@ -4505,6 +4532,37 @@ mod tests {
         );
 
         store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finding_peers_remains_noop_safe_after_corestore_close() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let child = store.session().unwrap();
+
+        child.close().await.unwrap();
+        let child_done = child.finding_peers().unwrap();
+        assert_eq!(
+            child
+                .session_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .finding_count,
+            1
+        );
+        child_done.done();
+
+        store.close().await.unwrap();
+        let root_done = store.finding_peers().unwrap();
+        assert_eq!(
+            store
+                .session_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .finding_count,
+            1
+        );
+        root_done.done();
     }
 
     #[tokio::test]

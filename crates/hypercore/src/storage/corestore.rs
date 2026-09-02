@@ -742,7 +742,19 @@ impl CorestoreHandle {
         namespace: [u8; 32],
         name: impl AsRef<[u8]>,
     ) -> Result<PartialKeypair, HypercoreError> {
-        let seed = corestore_seed(&self.primary_key()?, &namespace, name.as_ref())?;
+        Self::create_key_pair_from_primary(self.primary_key()?, namespace, name)
+    }
+
+    /// Derive a Corestore keypair from an already-loaded primary key without storage I/O.
+    ///
+    /// Corestore JS retains `primaryKey` after ReadyResource close, so the high-level
+    /// compatibility wrapper uses this path for post-close `createKeyPair()`.
+    pub(crate) fn create_key_pair_from_primary(
+        primary_key: [u8; 32],
+        namespace: [u8; 32],
+        name: impl AsRef<[u8]>,
+    ) -> Result<PartialKeypair, HypercoreError> {
+        let seed = corestore_seed(&primary_key, &namespace, name.as_ref())?;
         let secret = ed25519_dalek::SigningKey::from_bytes(&seed);
         Ok(PartialKeypair {
             public: secret.verifying_key(),

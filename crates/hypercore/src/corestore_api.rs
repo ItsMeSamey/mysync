@@ -3323,6 +3323,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_child_audit_and_staticify_still_require_open_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let child = store.session().unwrap();
+        let source = store.get_by_name("closed-helper-source").await.unwrap();
+        source.append(b"one").await.unwrap();
+
+        child.close().await.unwrap();
+
+        // Corestore 7.12.2 does not call `_maybeClosed()` directly from audit(),
+        // but auditStore() opens each migrated core through store.get(), so a
+        // closed child still rejects the operation. staticify() likewise reaches
+        // the store-open path before creating its static core. This intentionally
+        // differs from the raw storage helpers covered above.
+        assert!(matches!(
+            child.audit(CorestoreAuditOptions::default()).await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
+        assert!(matches!(
+            child
+                .staticify(&source, CorestoreGetOptions::default())
+                .await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn corestore_session_close_closes_hypercore_descendants_even_with_ongc_override() {
         let directory = tempfile::tempdir().unwrap();
         let root = Corestore::open(directory.path()).unwrap();

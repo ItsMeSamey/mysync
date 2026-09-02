@@ -298,6 +298,7 @@ struct CorestoreSessionRegistry {
 
 #[derive(Debug)]
 struct CorestoreChildRegistration {
+    id: u64,
     closed: Weak<AtomicBool>,
     session_registry: Weak<StdMutex<CorestoreSessionRegistry>>,
 }
@@ -316,6 +317,7 @@ struct CorestoreInner {
     core_session_counts: StdMutex<HashMap<[u8; 32], usize>>,
     gc_candidates: StdMutex<HashMap<[u8; 32], Instant>>,
     corestores: StdMutex<Vec<CorestoreChildRegistration>>,
+    next_corestore: AtomicU64,
     closed: AtomicBool,
 }
 
@@ -748,6 +750,7 @@ pub struct Corestore {
     next_finding: AtomicU64,
     closed: Arc<AtomicBool>,
     root_session: bool,
+    child_registration_id: Option<u64>,
 }
 
 impl Corestore {
@@ -807,6 +810,7 @@ impl Corestore {
                 core_session_counts: StdMutex::new(HashMap::new()),
                 gc_candidates: StdMutex::new(HashMap::new()),
                 corestores: StdMutex::new(Vec::new()),
+                next_corestore: AtomicU64::new(1),
                 closed: AtomicBool::new(false),
             }),
             namespace: options.namespace,
@@ -819,6 +823,7 @@ impl Corestore {
             next_finding: AtomicU64::new(1),
             closed: Arc::new(AtomicBool::new(false)),
             root_session: true,
+            child_registration_id: None,
         })
     }
 
@@ -971,7 +976,7 @@ impl Corestore {
         self.ensure_open()?;
         let session_registry = Arc::new(StdMutex::new(CorestoreSessionRegistry::default()));
         let closed = Arc::new(AtomicBool::new(false));
-        {
+        let child_registration_id = {
             // Pinned Corestore keeps every child store in one root-shared set so
             // root `_close()` can close child Hypercore sessions before cores/storage.
             // Hold this registry while rechecking root liveness so a concurrent
@@ -988,11 +993,14 @@ impl Corestore {
                     .upgrade()
                     .is_some_and(|closed| !closed.load(Ordering::Acquire))
             });
+            let id = self.inner.next_corestore.fetch_add(1, Ordering::Relaxed);
             corestores.push(CorestoreChildRegistration {
+                id,
                 closed: Arc::downgrade(&closed),
                 session_registry: Arc::downgrade(&session_registry),
             });
-        }
+            id
+        };
         Ok(Self {
             inner: self.inner.clone(),
             namespace: options.namespace.unwrap_or(DEFAULT_NAMESPACE),
@@ -1009,6 +1017,7 @@ impl Corestore {
             next_finding: AtomicU64::new(1),
             closed,
             root_session: false,
+            child_registration_id: Some(child_registration_id),
         })
     }
 
@@ -1583,6 +1592,15 @@ impl Corestore {
             {
                 first_error = Some(error);
             }
+        }
+        if !self.root_session
+            && let Some(id) = self.child_registration_id
+        {
+            self.inner
+                .corestores
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|child| child.id != id);
         }
         if self.root_session {
             let roots = {
@@ -2335,6 +2353,74 @@ mod tests {
         overridden.close().await.unwrap();
         namespaced.close().await.unwrap();
         child.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_child_and_namespace_sessions_are_removed_from_root_registry_immediately() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let before = store
+            .inner
+            .corestores
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+
+        let mut sessions = Vec::new();
+        for _ in 0..10 {
+            sessions.push(store.session().unwrap());
+        }
+        assert_eq!(
+            store
+                .inner
+                .corestores
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            before + sessions.len()
+        );
+        for session in &sessions {
+            session.close().await.unwrap();
+        }
+        assert_eq!(
+            store
+                .inner
+                .corestores
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            before,
+            "closed Corestore sessions must leave the root-shared child registry immediately"
+        );
+
+        let mut namespaces = Vec::new();
+        for index in 0..10 {
+            namespaces.push(store.namespace(format!("ns-{index}")).unwrap());
+        }
+        assert_eq!(
+            store
+                .inner
+                .corestores
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            before + namespaces.len()
+        );
+        for namespace in &namespaces {
+            namespace.close().await.unwrap();
+        }
+        assert_eq!(
+            store
+                .inner
+                .corestores
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            before,
+            "closed namespace sessions must leave the root-shared child registry immediately"
+        );
+
         store.close().await.unwrap();
     }
 

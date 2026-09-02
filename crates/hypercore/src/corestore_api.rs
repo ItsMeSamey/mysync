@@ -542,6 +542,7 @@ pub struct CorestoreReplicationEvent {
 pub struct CorestoreProtocolMux {
     inner: Arc<CorestoreInner>,
     owner_registry: Arc<StdMutex<CorestoreSessionRegistry>>,
+    owner_closed: Arc<AtomicBool>,
     is_initiator: bool,
     handshake_hash: [u8; 64],
     remote_public_key: Option<[u8; 32]>,
@@ -672,6 +673,14 @@ impl CorestoreProtocolMux {
                 continue;
             };
             if self.channels.contains_key(&discovery_key) {
+                continue;
+            }
+            // Pinned Corestore's ondiscoverykey callback is bound to the Corestore
+            // session that created this replication stream. Child-store close does
+            // not destroy the root-shared stream record, but `_attachMaybe()` returns
+            // immediately once that owning store is closing. Existing channels stay
+            // usable; only new incoming discovery-key attachments are suppressed.
+            if self.owner_closed.load(Ordering::Acquire) {
                 continue;
             }
             self.retired.remove(&discovery_key);
@@ -973,6 +982,7 @@ impl Corestore {
         Ok(CorestoreProtocolMux {
             inner: Arc::clone(&self.inner),
             owner_registry: Arc::clone(&self.session_registry),
+            owner_closed: Arc::clone(&self.closed),
             is_initiator,
             handshake_hash,
             remote_public_key: None,
@@ -3347,6 +3357,52 @@ mod tests {
             |frame| matches!(frame, Frame::Reject { channel_id: 41 })
         ));
         assert_eq!(mux.channel_count(), 0);
+
+        mux.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aggregate_mux_owned_by_closed_child_ignores_new_remote_discovery_opens() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let core = store
+            .get(CorestoreGetOptions {
+                name: Some("mux-child-close".into()),
+                active: Some(false),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        let key = core.key().await.unwrap();
+        let discovery = core.discovery_key().await.unwrap();
+        core.close().await.unwrap();
+        wait_for_root_eviction(&store, discovery).await;
+
+        let child = store.session().unwrap();
+        let handshake_hash = [0x74; 64];
+        let mut mux = child.create_protocol_mux(true, handshake_hash).unwrap();
+        child.close().await.unwrap();
+
+        let remote_handshake = crate::messages::WireHandshake {
+            seeks: true,
+            capability: crate::replicate_capability(false, &key, &handshake_hash),
+        };
+        let remote_open = Frame::open(23, "hypercore/alpha", Some(&discovery), &remote_handshake)
+            .unwrap();
+
+        assert!(mux.receive(&remote_open).await.unwrap().is_empty());
+        assert_eq!(mux.channel_count(), 0);
+        assert!(mux.drain().await.unwrap().is_empty());
+        assert!(
+            !store
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .roots
+                .contains_key(&discovery)
+        );
 
         mux.close().await.unwrap();
         store.close().await.unwrap();

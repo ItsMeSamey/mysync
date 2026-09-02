@@ -33,7 +33,7 @@ members = [
     "crates/hyperbee",
     "crates/hyperdrive",
 ]
-exclude = ["crates/peeroxide"]
+exclude = ["crates/peeroxide", "crates/rocksdb-background"]
 
 [workspace.package]
 edition = "2024"

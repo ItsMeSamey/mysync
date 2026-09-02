@@ -265,12 +265,19 @@ impl Default for CorestoreAuditOptions {
 /// Per-core audit counters returned by [`Corestore::audit`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CorestoreAuditStats {
+    /// Authenticated tree nodes inspected.
     pub tree_nodes: u64,
+    /// Data blocks inspected.
     pub blocks: u64,
+    /// Availability bits inspected.
     pub bits: u64,
+    /// Invalid tree nodes removed during a mutating audit.
     pub dropped_tree_nodes: u64,
+    /// Invalid blocks removed during a mutating audit.
     pub dropped_blocks: u64,
+    /// Invalid availability bits cleared during a mutating audit.
     pub dropped_bits: u64,
+    /// Whether the audit found storage corruption.
     pub corrupt: bool,
 }
 
@@ -293,8 +300,11 @@ impl From<CorestoreDataAuditStats> for CorestoreAuditStats {
 /// matching Hypercore's `core.audit()` null result for that corruption class.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorestoreAuditEntry {
+    /// Discovery key identifying the stored core.
     pub discovery_key: [u8; 32],
+    /// Public key of the stored core.
     pub key: [u8; 32],
+    /// Audit counters, or `None` when the core was deleted as irrecoverably corrupt.
     pub audit: Option<CorestoreAuditStats>,
 }
 
@@ -1576,7 +1586,7 @@ impl Corestore {
             selected = None;
         }
 
-        let mut session_options = SessionOptions {
+        let session_options = SessionOptions {
             key_pair: session_key_pair,
             writable: options.writable,
             wait: options.wait,
@@ -2765,6 +2775,7 @@ mod tests {
                 manifest_version: Some(7),
                 active: Some(false),
                 suspend: Some(false),
+                ..CorestoreSessionOptions::default()
             })
             .unwrap();
         assert_eq!(overridden.namespace_key(), override_namespace);
@@ -4476,7 +4487,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
 
-        let key_pair = crate::crypto::key_pair(None);
+        let secret = crate::generate_signing_key();
+        let key_pair = PartialKeypair {
+            public: secret.verifying_key(),
+            secret: Some(secret),
+        };
         let expected_key = default_signer_manifest(key_pair.public.to_bytes())
             .key(false)
             .unwrap();

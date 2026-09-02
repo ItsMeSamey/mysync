@@ -194,14 +194,14 @@ impl Child {
 
 struct Children {
     blocks: WeakShared<Blocks>,
-    children: RwLock<Vec<Child>>,
+    children: Arc<RwLock<Vec<Child>>>,
 }
 
 impl Children {
     fn new(blocks: Shared<Blocks>, children: Vec<Child>) -> Self {
         Self {
             blocks: Arc::downgrade(&blocks),
-            children: RwLock::new(children),
+            children: Arc::new(RwLock::new(children)),
         }
     }
 
@@ -280,7 +280,7 @@ impl Debug for Children {
 
 macro_rules! wchildren {
     ($node:expr) => {
-        $node.read().await.children.children.write().await
+        $node.read().await.children.children.clone().write_owned().await
     };
 }
 pub(crate) use wchildren;

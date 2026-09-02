@@ -1,6 +1,6 @@
 //! Authenticated local provider used by applications through `centeral-sdk`.
 
-use blake2::{Blake2b512, Digest};
+use blake2::{Blake2b512, Digest as Blake2Digest};
 use centeral_sdk::protocol::{
     AccountRecord, AppRecord, ConnectionPolicy, ConnectionRequestRecord, ConnectionStatus,
     DeviceInvite, DevicePairingRequestRecord, DeviceRecord, Event, EventRecord,
@@ -23,7 +23,7 @@ use serde::{
     de::{DeserializeSeed, SeqAccess, Visitor},
     ser::{SerializeMap, SerializeSeq, SerializeStruct},
 };
-use sha2::Sha256;
+use sha2::{Digest as Sha2Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
@@ -3536,9 +3536,6 @@ impl CenteralService {
                 );
             }
             let mut peers = self.resolve_target_transports(&state, &target);
-            if peers.is_empty() {
-                return rejected("network", "no connected transport for local forward target");
-            }
             peers.truncate(1);
             let Some(capacity_rollback) = Self::ensure_session_capacity(&mut state) else {
                 return rejected("session_limit", "durable session limit reached");
@@ -3578,7 +3575,6 @@ impl CenteralService {
         };
 
         let forward_id = new_id();
-        let peer = peers[0];
         let (input, mut incoming) =
             tokio::sync::mpsc::channel::<Vec<u8>>(MAX_RELIABLE_RELAY_QUEUE);
         let (status_tx, mut status_rx) = watch::channel(SessionStatus::Requested);
@@ -3600,24 +3596,10 @@ impl CenteralService {
             )
             .await
         {
-            self.tunnel_inputs.lock().await.remove(&session.id);
-            self.tunnel_status.lock().await.remove(&session.id);
-            let mut state = self.state.lock().await;
-            let rollback = snapshot_existing_session_state(&state, app_id, &session.id);
-            state.sessions.retain(|item| item.id != session.id);
-            state.session_routes.remove(&session.id);
-            if let Err(persist_error) = self.persist(&state) {
-                if let Some(rollback) = rollback {
-                    restore_existing_session_state(&mut state, rollback);
-                }
-                return rejected(
-                    "storage",
-                    &format!(
-                        "{error}; additionally failed to persist failed-session cleanup: {persist_error}"
-                    ),
-                );
-            }
-            return rejected("network", &error);
+            // Local forwards are backed by the same durable session machinery as
+            // OpenTunnel. Keep the loopback listener and requested session alive
+            // while the target is offline so reconnect replay can establish it.
+            tracing::debug!(%error, session_id = %session.id, "local-forward request queued for reconnect replay");
         }
 
         let inputs = self.tunnel_inputs.clone();
@@ -3649,6 +3631,12 @@ impl CenteralService {
                 })
                 .await
                 .map_err(|_| "remote tunnel timed out".to_string())??;
+                let peer = service
+                    .resolve_session_peers_matching(&task_session_id, true)
+                    .await
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "opened tunnel has no connected transport".to_string())?;
                 let (mut socket, _) = tokio::time::timeout(
                     std::time::Duration::from_secs(120),
                     listener.accept(),
@@ -3699,16 +3687,23 @@ impl CenteralService {
                 .await
             {
                 Ok(()) => {
-                    let _ = send_network_frame(
-                        &network,
-                        peer,
-                        &PeerFrame::SessionState {
-                            app_id: task_app_id,
-                            session_id: task_session_id.clone(),
-                            status: final_status,
-                        },
-                    )
-                    .await;
+                    if let Some(peer) = service
+                        .resolve_session_peers(&task_session_id)
+                        .await
+                        .into_iter()
+                        .next()
+                    {
+                        let _ = send_network_frame(
+                            &network,
+                            peer,
+                            &PeerFrame::SessionState {
+                                app_id: task_app_id,
+                                session_id: task_session_id.clone(),
+                                status: final_status,
+                            },
+                        )
+                        .await;
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(%error, session_id = %task_session_id, "failed to persist local-forward terminal state");
@@ -20992,7 +20987,10 @@ mod tests {
             service.persist(&state).unwrap();
         }
         assert!(!linked.current);
-        assert_eq!(
+        // A linked device is a valid address even when it is offline. Transient
+        // messages are not durable session state, so an offline target reports a
+        // transport error rather than pretending the payload was delivered.
+        assert!(matches!(
             service
                 .handle(
                     "device-aware.app",
@@ -21005,8 +21003,8 @@ mod tests {
                     },
                 )
                 .await,
-            Response::Applied
-        );
+            Response::Error { code, .. } if code == "network"
+        ));
         let Response::Tunnel(tunnel) = service
             .handle(
                 "device-aware.app",

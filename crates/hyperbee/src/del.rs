@@ -330,7 +330,7 @@ impl Side {
             HyperbeeError::CorruptTree("merge computed a child index below zero".to_string())
         })?;
         {
-            let children = wchildren!(father);
+            let mut children = wchildren!(father);
             if right_child_index > children.len() {
                 return Err(HyperbeeError::CorruptTree(format!(
                     "merge child range {left_child_index}..{right_child_index} exceeds {} children",
@@ -441,13 +441,8 @@ async fn repair(
         {
             // get the ref of the new root, which is the ref to child 0 in the father
             info!("\nrepair removed all keys from root. Replacing root with it's child");
-            let children = father_with_repaired_child
-                .read()
-                .await
-                .children
-                .children
-                .read()
-                .await;
+            let father_guard = father_with_repaired_child.read().await;
+            let children = father_guard.children.children.read().await;
             break children.first().cloned().ok_or_else(|| {
                 HyperbeeError::CorruptTree(
                     "empty root claimed to contain one child".to_string(),

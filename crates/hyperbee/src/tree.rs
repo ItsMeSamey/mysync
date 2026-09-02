@@ -155,9 +155,17 @@ impl Tree {
         let Some(root) = self.get_root(false).await? else {
             return Ok(Box::pin(stream::empty()));
         };
+        let blocks = self.blocks.clone();
         let stream = Traverse::new(root, conf);
         Ok(Box::pin(
-            stream.map(move |kv_and_node| kv_and_node.0).take(limit),
+            stream
+                .map(move |kv_and_node| {
+                    // Nodes only keep a weak reference to Blocks to avoid a cache cycle.
+                    // Keep the block store alive for the full lifetime of the owned stream.
+                    let _keep_blocks_alive = &blocks;
+                    kv_and_node.0
+                })
+                .take(limit),
         ))
     }
 

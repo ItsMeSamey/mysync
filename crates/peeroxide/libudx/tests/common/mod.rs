@@ -87,9 +87,7 @@ pub fn verify_payload(sent: &[u8], received: &[u8]) {
     assert_eq!(
         sent_hash,
         received_hash,
-        "payload integrity mismatch: sent SHA256={:x}, received SHA256={:x} ({} bytes)",
-        sent_hash,
-        received_hash,
+        "payload integrity mismatch: sent SHA256={sent_hash:?}, received SHA256={received_hash:?} ({} bytes)",
         sent.len()
     );
 }

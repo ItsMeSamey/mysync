@@ -2051,9 +2051,9 @@ impl Storage {
     /// New storage backed by a `RandomAccessDisk` instance.
     #[cfg(not(target_arch = "wasm32"))]
     #[instrument(err)]
-    pub async fn new_disk(dir: &PathBuf, overwrite: bool) -> Result<Self, HypercoreError> {
+    pub async fn new_disk(dir: &Path, overwrite: bool) -> Result<Self, HypercoreError> {
         let storage = |store: Store| {
-            let dir = dir.clone();
+            let dir = dir.to_path_buf();
             async move {
                 let name = match store {
                     Store::Tree => "tree",
@@ -2072,7 +2072,7 @@ impl Storage {
             .boxed()
         };
         let mut opened = Self::open(storage, overwrite).await?;
-        opened.disk_dir = Some(dir.clone());
+        opened.disk_dir = Some(dir.to_path_buf());
         opened.disk_handles_released = false;
         opened.ephemeral_disk_dir = false;
         Ok(opened)

@@ -1097,7 +1097,7 @@ impl CorestoreHandle {
             return Ok(discovery_key);
         }
 
-        let mut store_head = read_store_head(self.inner.as_ref())?.unwrap_or_default();
+        let mut store_head = self.inner.read_store_head()?.unwrap_or_default();
         if store_head.default_discovery_key.is_none() {
             store_head.default_discovery_key = Some(discovery_key);
         }
@@ -2934,12 +2934,12 @@ impl CorestoreDb {
                 return Ok(());
             }
             let db = self.access()?;
-            db.pause_background_work().map_err(rocks_error)?;
+            rocksdb_background_work(&db, true)?;
             let device_file = lock_unpoison(&self.device_file);
             if let Some(device_file) = device_file.as_ref()
                 && let Err(error) = device_file.suspend()
             {
-                let _ = db.continue_background_work();
+                let _ = rocksdb_background_work(&db, false);
                 return Err(error);
             }
             Ok(())
@@ -2965,7 +2965,7 @@ impl CorestoreDb {
             if let Some(device_file) = device_file.as_ref() {
                 device_file.resume()?;
             }
-            if let Err(error) = db.continue_background_work().map_err(rocks_error) {
+            if let Err(error) = rocksdb_background_work(&db, false) {
                 if let Some(device_file) = device_file.as_ref() {
                     let _ = device_file.suspend();
                 }
@@ -4117,6 +4117,18 @@ fn rocks_error(error: rocksdb::Error) -> HypercoreError {
         context: Some("RocksDB/Corestore operation failed".into()),
         source: std::io::Error::other(error.to_string()),
     }
+}
+
+fn rocksdb_background_work(db: &DB, pause: bool) -> Result<(), HypercoreError> {
+    let result = if pause {
+        rocksdb_background::pause(db)
+    } else {
+        rocksdb_background::resume(db)
+    };
+    result.map_err(|message| HypercoreError::IO {
+        context: Some("RocksDB/Corestore background-work transition failed".into()),
+        source: std::io::Error::other(message),
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -5873,7 +5885,7 @@ impl CorestoreRuntime {
         &self,
         header: &Header,
         batch: &mut CorestoreBatch,
-        cf: &rocksdb::ColumnFamily,
+        cf: CorestoreCf,
         store_head: &mut StoreHead,
         store_head_dirty: &mut bool,
     ) -> Result<CoreBinding, HypercoreError> {
@@ -5922,7 +5934,7 @@ impl CorestoreRuntime {
     fn write_header_records(
         &self,
         batch: &mut CorestoreBatch,
-        cf: &rocksdb::ColumnFamily,
+        cf: CorestoreCf,
         binding: &CoreBinding,
         header: &Header,
         timestamp: u64,
@@ -5993,7 +6005,7 @@ impl CorestoreRuntime {
     fn write_tree_changes(
         &self,
         batch: &mut CorestoreBatch,
-        cf: &rocksdb::ColumnFamily,
+        cf: CorestoreCf,
         binding: &CoreBinding,
         infos: &[StoreInfo],
     ) -> Result<(), HypercoreError> {
@@ -6046,7 +6058,7 @@ impl CorestoreRuntime {
     fn write_page_changes(
         &self,
         batch: &mut CorestoreBatch,
-        cf: &rocksdb::ColumnFamily,
+        cf: CorestoreCf,
         binding: &CoreBinding,
         infos: &[StoreInfo],
     ) -> Result<(), HypercoreError> {
@@ -6281,7 +6293,7 @@ impl CorestoreRuntime {
     fn write_block_changes(
         &self,
         batch: &mut CorestoreBatch,
-        cf: &rocksdb::ColumnFamily,
+        cf: CorestoreCf,
         binding: &CoreBinding,
         changes: BlockCommitChanges,
     ) {
@@ -6305,7 +6317,7 @@ impl CorestoreRuntime {
     fn write_group_record(
         &self,
         batch: &mut CorestoreBatch,
-        cf: &rocksdb::ColumnFamily,
+        cf: CorestoreCf,
         binding: &CoreBinding,
         header: &Header,
         timestamp: u64,
@@ -7405,7 +7417,7 @@ fn audit_set_bits(pages: &BTreeMap<u64, Vec<u8>>) -> Result<Vec<u64>, HypercoreE
 fn ensure_group(
     db: &CorestoreDb,
     batch: &mut CorestoreBatch,
-    cf: &rocksdb::ColumnFamily,
+    cf: CorestoreCf,
     topic: [u8; 32],
     store_head: &mut StoreHead,
     store_head_dirty: &mut bool,
@@ -8564,7 +8576,7 @@ mod tests {
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
             let block_count = 1 + (seed as usize & 31);
-            let tree = Arc::new(StdMutex::new(BTreeMap::new()));
+            let tree = CorestoreTreeView::new(None);
             let mut sizes = Vec::with_capacity(block_count);
             {
                 let mut tree = lock_unpoison(&tree);
@@ -8614,7 +8626,7 @@ mod tests {
     #[test]
     fn data_span_stream_matches_packed_block_offsets() {
         let sizes = [3u64, 0, 5, 2, 11, 0, 1, 7, 4, 9, 0, 6];
-        let tree = Arc::new(StdMutex::new(BTreeMap::new()));
+        let tree = CorestoreTreeView::new(None);
         {
             let mut tree = lock_unpoison(&tree);
             for (index, size) in sizes.into_iter().enumerate() {
@@ -8779,7 +8791,7 @@ mod tests {
                     .into_boxed_slice();
                 DataPatch::Write {
                     offset: start,
-                    data,
+                    data: data.into(),
                 }
             };
             reference.push(patch.clone());

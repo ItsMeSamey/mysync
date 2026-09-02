@@ -3643,7 +3643,7 @@ async fn has_blob(content: &SharedCore, id: &BlobId) -> Result<bool> {
         }
         for _ in 0..count {
             let mapped_index = decode_compact_uint(&buffer, &mut cursor)?;
-            let byte_length = decode_compact_uint(&buffer, &mut cursor)?;
+            let _byte_length = decode_compact_uint(&buffer, &mut cursor)?;
             if !content.has(mapped_index).await? {
                 return Ok(false);
             }

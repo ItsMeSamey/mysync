@@ -422,9 +422,11 @@ impl Hyperbee {
 
     /// Create a lightweight view whose tree block reads use the supplied Hypercore read options.
     ///
-    /// The view shares the same authenticated blocks, cache, checkout and write lock; only the
-    /// missing-data wait/timeout policy changes. This makes operation-local Hyperbee/Hyperdrive
-    /// read controls possible without creating or leaking a new Hypercore session.
+    /// The view shares the same authenticated Hypercore, checkout and write lock; only the
+    /// missing-data wait/timeout policy changes. Its decoded-block cache is view-local so cached
+    /// nodes cannot retain the read policy of a different view. This makes operation-local
+    /// Hyperbee/Hyperdrive read controls possible without creating or leaking a new Hypercore
+    /// session.
     pub async fn with_read_options(&self, options: ReadOptions) -> Result<Self, HyperbeeError> {
         let tree = self.tree.read().await;
         let blocks = tree.blocks.read().await.with_read_options(options);
@@ -456,7 +458,8 @@ impl Hyperbee {
         let version = version.max(1);
         let (core, write_lock) = {
             let tree = self.tree.read().await;
-            (tree.blocks.read().await.core(), tree.write_lock.clone())
+            let core = tree.blocks.read().await.core();
+            (core, tree.write_lock.clone())
         };
         let current_length = core.info().await?.length;
         let session = core
@@ -1432,9 +1435,15 @@ mod tests {
 
         checkout.close().await?;
 
-        assert_eq!(bee.get(b"before").await?.unwrap().value, Some(b"one".to_vec()));
+        assert_eq!(
+            bee.get_entry(b"before").await?.unwrap().value,
+            Some(b"one".to_vec())
+        );
         bee.put(b"after", Some(b"two")).await?;
-        assert_eq!(bee.get(b"after").await?.unwrap().value, Some(b"two".to_vec()));
+        assert_eq!(
+            bee.get_entry(b"after").await?.unwrap().value,
+            Some(b"two".to_vec())
+        );
         Ok(())
     }
 

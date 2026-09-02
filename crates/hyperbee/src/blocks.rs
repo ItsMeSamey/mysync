@@ -6,7 +6,7 @@ use std::{
 
 use derive_builder::Builder;
 use hypercore::{replication::{ReadOptions, SharedCore}, AppendOutcome};
-use prost::{bytes::Buf, DecodeError, Message};
+use prost::{bytes::Buf, Message};
 use tokio::sync::RwLock;
 use tracing::trace;
 
@@ -102,7 +102,12 @@ impl Blocks {
 
     pub(crate) fn with_read_options(&self, read_options: ReadOptions) -> Self {
         Self {
-            cache: self.cache.clone(),
+            // Decoded nodes carry a weak reference back to the Blocks view that
+            // supplies their read policy. Sharing those nodes across views can
+            // leave them pointing at a dropped view, or apply stale read options.
+            // Keep the authenticated Hypercore shared, but make decoded caches
+            // view-local.
+            cache: Arc::new(RwLock::new(BlockCache::default())),
             core: self.core.clone(),
             read_options,
         }
@@ -273,11 +278,11 @@ async fn reorder_nodes(
 /// Deserialize bytes from a Hypercore block into [`Node`]s.
 fn make_node_vec<B: Buf>(buf: B, blocks: Shared<Blocks>) -> Result<Vec<SharedNode>, HyperbeeError> {
     let index = YoloIndex::decode(buf)?;
-    if index.levels.is_empty() {
-        return Err(HyperbeeError::CorruptTree(
-            "mutation block contains no tree levels".into(),
-        ));
-    }
+    // Canonical Hyperbee batches can compact every tree level out of an
+    // intermediate mutation block while retaining its key/value payload. Such
+    // a block remains a valid value target even though it cannot serve as a
+    // tree root; get_tree_node() performs the structural bounds check when a
+    // caller actually asks for a node.
     let mut nodes = Vec::with_capacity(index.levels.len());
     for level in &index.levels {
         if level.children.len() % 2 != 0 {

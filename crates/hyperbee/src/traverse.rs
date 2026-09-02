@@ -9,9 +9,10 @@ use std::{
 };
 
 use derive_builder::Builder;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 
-use crate::{get_index_of_key, keys::InfiniteKeys, HyperbeeError, KeyValueData, SharedNode};
+pub use crate::keys::InfiniteKeys;
+use crate::{get_index_of_key, HyperbeeError, KeyValueData, SharedNode};
 
 type PinnedFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -357,7 +358,7 @@ impl Stream for Traverse<'_> {
         loop {
             // Await the next key/value if one is in flight.
             if let Some(key_fut) = &mut self.next_key {
-                match key_fut.poll(cx) {
+                match key_fut.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(out) => {
                         self.next_key = None;
@@ -374,7 +375,7 @@ impl Stream for Traverse<'_> {
             // Resolve the next child, then immediately start polling that child
             // in this same scheduler turn when it is already available.
             if let Some(child_fut) = &mut self.next_child {
-                match child_fut.poll(cx) {
+                match child_fut.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(out) => {
                         self.next_child = None;
@@ -395,7 +396,7 @@ impl Stream for Traverse<'_> {
             }
 
             if let Some(stream) = &mut self.child_stream {
-                match stream.poll_next(cx) {
+                match stream.as_mut().poll_next(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Some(out)) => return Poll::Ready(Some(out)),
                     Poll::Ready(None) => {
@@ -422,7 +423,7 @@ impl Stream for Traverse<'_> {
                         self.root.clone(),
                     )));
                 };
-                let poll = count_future.poll(cx);
+                let poll = count_future.as_mut().poll(cx);
                 match poll {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(counts) => {
@@ -450,7 +451,7 @@ impl Stream for Traverse<'_> {
                         self.root.clone(),
                     )));
                 };
-                let poll = iter_future.poll(cx);
+                let poll = iter_future.as_mut().poll(cx);
                 match poll {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok(iter)) => {
@@ -519,6 +520,7 @@ pub(crate) async fn print(node: SharedNode) -> Result<String, HyperbeeError> {
 
 #[cfg(test)]
 mod test {
+    use futures::StreamExt;
     use once_cell::sync::Lazy;
 
     use super::*;

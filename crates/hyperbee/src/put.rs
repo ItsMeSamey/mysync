@@ -46,6 +46,7 @@ impl Node {
     async fn split(&mut self) -> Result<(SharedNode, KeyValue, SharedNode), HyperbeeError> {
         let key_median_index = self.keys.len() >> 1;
         let children_median_index = self.children.len().await >> 1;
+        let blocks = self.children.blocks()?;
         trace!(
             "
     splitting at key index: {key_median_index}
@@ -60,7 +61,7 @@ impl Node {
                 .await
                 .splice(0..children_median_index, vec![])
                 .collect(),
-            self.blocks.clone(),
+            blocks.clone(),
         );
         let mid_key = if self.keys.is_empty() {
             return Err(HyperbeeError::CorruptTree(
@@ -72,7 +73,7 @@ impl Node {
         let right = Node::new(
             self.keys.drain(..).collect(),
             self.children.children.write().await.drain(..).collect(),
-            self.blocks.clone(),
+            blocks,
         );
         Ok((
             Arc::new(RwLock::new(left)),

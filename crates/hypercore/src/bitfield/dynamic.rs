@@ -7,7 +7,6 @@ use futures::future::Either;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    convert::TryInto,
     fmt::Debug,
     ops::Bound::{Excluded, Unbounded},
     sync::Arc,

@@ -3,7 +3,8 @@
 use centeral_core::AccountStore;
 use centeral_sdk::protocol::{Request, Response};
 use jni::errors::ThrowRuntimeExAndDefault;
-use jni::{Env, EnvUnowned};
+use jni::{Env, EnvUnowned, jni_str};
+use jni::strings::JNIString;
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
 use std::io::Read;
@@ -234,7 +235,7 @@ fn write_secret_seed(path: &Path, seed: [u8; 32]) -> Result<(), String> {
         if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
             // The rename already committed the new seed. Do not report a false
             // transactional failure after the destination became authoritative.
-            tracing::warn!(%error, "failed to sync device-seed directory after commit");
+            eprintln!("failed to sync device-seed directory after commit: {error}");
         }
         Ok(())
     })();
@@ -343,7 +344,10 @@ fn java_string(env: &mut Env<'_>, value: Result<String, String>) -> jstring {
             .map(JString::into_raw)
             .unwrap_or(std::ptr::null_mut()),
         Err(error) => {
-            let _ = env.throw_new("java/lang/IllegalStateException", error);
+            let _ = env.throw_new(
+                jni_str!("java/lang/IllegalStateException"),
+                JNIString::new(error),
+            );
             std::ptr::null_mut()
         }
     }

@@ -192,7 +192,7 @@ impl RangeRegistry {
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.ranges.len()
     }
 }
@@ -2375,7 +2375,7 @@ mod tests {
 
     #[test]
     fn completed_reorg_apply_policy_matches_eager_or_explicit_upgrade() {
-        let mut non_eager = Replicator::with_seed(
+        let non_eager = Replicator::with_seed(
             ReplicatorOptions {
                 eager_upgrade: false,
                 ..ReplicatorOptions::default()

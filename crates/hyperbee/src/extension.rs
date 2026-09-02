@@ -485,6 +485,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
     async fn rust_reads_javascript_hyperbee_over_live_wire() -> Result<(), HyperbeeError> {
         let (_js, mut stdout, port, key) = spawn_js_peer("writer", None);
         let core = hypercore::replication::SharedCore::from_hypercore(
@@ -617,6 +618,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
     async fn javascript_sparse_queries_rust_hyperbee_extension() -> Result<(), HyperbeeError> {
         let bee = Hyperbee::from_ram().await?;
         let batch = bee.batch().await?;

@@ -1941,13 +1941,15 @@ impl Hypercore {
                 context: "Cannot append while repair mode is on".into(),
             });
         }
-        if self.readonly {
-            return Err(HypercoreError::NotWritable);
-        }
-        let effective_key_pair = options.key_pair.or(self.key_pair.as_ref());
+        // SharedCore owns session capability checks. Named/atomic dependency
+        // branches intentionally keep the underlying Hypercore marked read-only
+        // because they do not retain the parent's secret key; the session-local
+        // key pair supplied below is what authorizes the mutation.
+        let effective_key_pair = options.key_pair.cloned().or_else(|| self.key_pair.clone());
         if options.signature.is_none()
             && !options.writable
             && effective_key_pair
+                .as_ref()
                 .and_then(|key_pair| key_pair.secret.as_ref())
                 .is_none()
         {
@@ -1976,7 +1978,7 @@ impl Hypercore {
                 byte_length: self.tree.byte_length,
             });
         }
-        let _ = self.stage_append_manifest_for_key_pair(effective_key_pair)?;
+        let _ = self.stage_append_manifest_for_key_pair(effective_key_pair.as_ref())?;
         if batch.is_empty() {
             self.flush().await?;
             return Ok(AppendOutcome {
@@ -2234,12 +2236,11 @@ impl Hypercore {
     }
 
     /// Get core info including physical disk allocation when the storage backend exposes it.
-    pub async fn info_with_storage(&self) -> Info {
+    pub fn info_with_storage(&self) -> impl Future<Output = Info> + Send + 'static {
         let mut info = self.info();
-        if self.closed {
-            return info;
-        }
-        if let Some((oplog, tree, blocks, bitfield)) = self.storage.disk_usage() {
+        if !self.closed
+            && let Some((oplog, tree, blocks, bitfield)) = self.storage.disk_usage()
+        {
             info.storage = Some(StorageUsage {
                 oplog,
                 tree,
@@ -2247,7 +2248,7 @@ impl Hypercore {
                 bitfield,
             });
         }
-        info
+        async move { info }
     }
 
     /// Appends a data slice to the hypercore.
@@ -2292,10 +2293,11 @@ impl Hypercore {
         if self.readonly {
             return Err(HypercoreError::NotWritable);
         }
-        let effective_key_pair = options.key_pair.or(self.key_pair.as_ref());
+        let effective_key_pair = options.key_pair.cloned().or_else(|| self.key_pair.clone());
         if options.signature.is_none()
             && !options.writable
             && effective_key_pair
+                .as_ref()
                 .and_then(|key_pair| key_pair.secret.as_ref())
                 .is_none()
         {
@@ -2360,7 +2362,7 @@ impl Hypercore {
             });
         }
 
-        let _ = self.stage_append_manifest_for_key_pair(effective_key_pair)?;
+        let _ = self.stage_append_manifest_for_key_pair(effective_key_pair.as_ref())?;
 
         if batch.is_empty() {
             self.flush().await?;
@@ -5813,7 +5815,7 @@ pub(crate) mod tests {
 
     #[async_std::test]
     async fn encrypted_append_validates_padded_size_before_max_length() -> Result<(), HypercoreError> {
-        let mut hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
+        let mut hypercore = crate::HypercoreBuilder::new(Storage::new_memory().await?)
             .encryption_key([31u8; 32])
             .build()
             .await?;

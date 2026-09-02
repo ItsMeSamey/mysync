@@ -28,6 +28,7 @@ use crate::{AppendOutcome, HypercoreError, Info, PartialKeypair};
 use crate::messages::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
 
 pub use events::{Event, EventReceiver};
+pub use peer::PeerEvent;
 pub use replicator::{PeerId, Replicator, ReplicatorOptions, ReplicatorStats, ReplicatorStep};
 
 use std::future::Future;

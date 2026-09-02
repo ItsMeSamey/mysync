@@ -1277,9 +1277,13 @@ impl HypercoreEventReceiver {
 /// Monotonic payload transfer counters for one shared Hypercore family.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReplicationTransferStats {
+    /// Number of payload blocks uploaded to peers.
     pub uploaded_blocks: u64,
+    /// Number of payload bytes uploaded to peers.
     pub uploaded_bytes: u64,
+    /// Number of payload blocks downloaded from peers.
     pub downloaded_blocks: u64,
+    /// Number of payload bytes downloaded from peers.
     pub downloaded_bytes: u64,
 }
 
@@ -1554,31 +1558,32 @@ impl SessionFamily {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
 
-        let mut handles = self
-            .handles
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for handle in handles.iter() {
-            if let Some(local) = handle.upgrade() {
-                local.closed.store(true, Ordering::Release);
-                local
-                    .exclusive_guard
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take();
-                local.active.store(false, Ordering::Release);
-                local.finding_peers.store(0, Ordering::Release);
-                local.active_requests.clear();
-                local.fire_corestore_tracker_close();
-                local.fire_ongc();
-                // Conflict has already been published. Closing the streams here
-                // preserves JS event order: `conflict` then `close`.
-                local.close_event_streams();
-                let _ = local.close_signal.try_broadcast(());
+        {
+            let mut handles = self
+                .handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for handle in handles.iter() {
+                if let Some(local) = handle.upgrade() {
+                    local.closed.store(true, Ordering::Release);
+                    local
+                        .exclusive_guard
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
+                    local.active.store(false, Ordering::Release);
+                    local.finding_peers.store(0, Ordering::Release);
+                    local.active_requests.clear();
+                    local.fire_corestore_tracker_close();
+                    local.fire_ongc();
+                    // Conflict has already been published. Closing the streams here
+                    // preserves JS event order: `conflict` then `close`.
+                    local.close_event_streams();
+                    let _ = local.close_signal.try_broadcast(());
+                }
             }
+            handles.clear();
         }
-        handles.clear();
-        drop(handles);
         self.extension_routes
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
@@ -7665,6 +7670,7 @@ impl SharedCore {
         Ok(audit)
     }
 
+    /// Compact retained storage for this shared Hypercore family.
     pub async fn compact(&self) -> Result<(), HypercoreError> {
         // `core.compact()` is routed directly to the underlying Core in JS.
         // Let the retained shared storage, rather than this handle's close bit,

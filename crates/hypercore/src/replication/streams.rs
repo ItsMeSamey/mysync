@@ -617,6 +617,7 @@ impl SharedCore {
 mod tests {
     use super::*;
     use crate::{HypercoreBuilder, Storage};
+    use crate::replication::SessionOptions;
 
     async fn core() -> SharedCore {
         let mut core = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
@@ -868,7 +869,7 @@ mod tests {
     #[async_std::test]
     async fn closed_session_download_uses_retained_live_core_like_javascript() {
         let core = core().await;
-        let child = core.session(crate::SessionOptions::default()).await.unwrap();
+        let child = core.session(SessionOptions::default()).await.unwrap();
         child.close().await.unwrap();
 
         let download = child.download(DownloadOptions {

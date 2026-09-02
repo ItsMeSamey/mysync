@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::fmt::Write as FmtWrite;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
@@ -9,6 +10,15 @@ use std::time::Duration;
 
 use common::{create_runtime, node_script_path, random_payload, with_timeout};
 use sha2::{Digest, Sha256};
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut output = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut output, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    output
+}
 
 #[tokio::test]
 async fn stream_interop_large() {
@@ -48,7 +58,7 @@ async fn run_large_transfer_test() -> Result<(), Box<dyn std::error::Error>> {
     let rust_port = local_addr.port();
 
     let payload = random_payload(1024 * 1024);
-    let expected_hash = format!("{:x}", Sha256::digest(&payload));
+    let expected_hash = sha256_hex(&payload);
 
     let handshake = serde_json::json!({
         "port": rust_port,
@@ -134,7 +144,7 @@ async fn run_bidirectional_interop_test() -> Result<(), Box<dyn std::error::Erro
     let rust_port = local_addr.port();
 
     let rust_payload = random_payload(100 * 1024);
-    let rust_hash = format!("{:x}", Sha256::digest(&rust_payload));
+    let rust_hash = sha256_hex(&rust_payload);
 
     let node_send_size: usize = 100 * 1024;
 
@@ -191,7 +201,7 @@ async fn run_bidirectional_interop_test() -> Result<(), Box<dyn std::error::Erro
     );
 
     let node_sent_hash = result["sentSha256"].as_str().expect("missing sentSha256");
-    let our_received_hash = format!("{:x}", Sha256::digest(&received_from_node));
+    let our_received_hash = sha256_hex(&received_from_node);
     assert_eq!(
         our_received_hash, node_sent_hash,
         "Rust SHA256 mismatch for Node data"

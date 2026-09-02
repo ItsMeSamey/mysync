@@ -90,7 +90,7 @@ async fn desktop_and_temporary_peer_complete_device_pairing() {
     let seed = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match mobile.receive().await {
-                Some(NetworkEvent::Frame { peer, bytes }) if peer == account_public => {
+                Some(NetworkEvent::Frame { peer, bytes, .. }) if peer == account_public => {
                     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                     if value.get("frame").and_then(|v| v.as_str()) == Some("device_pair_approved") {
                         let seed: Vec<u8> = value

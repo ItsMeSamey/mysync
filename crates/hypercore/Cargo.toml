@@ -48,6 +48,7 @@ version = "0.2.0"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 random-access-disk = { version = "3", default-features = false }
 rocksdb = { package = "rust-rocksdb", version = "0.52", default-features = false, features = ["bindgen-runtime"], optional = true }
+rocksdb-background = { path = "../rocksdb-background", optional = true }
 
 [dev-dependencies]
 anyhow = "1.0.70"
@@ -74,7 +75,7 @@ async-std = ["random-access-disk/async-std"]
 cache = ["moka"]
 # Native HypercoreStorage/Corestore database support. This stays opt-in so the
 # default build does not inherit RocksDB's compile time or native library size.
-corestore = ["dep:rocksdb"]
+corestore = ["dep:rocksdb", "dep:rocksdb-background"]
 # Used only by tests/js_interop.rs and tests/js, which compare against the JavaScript Hypercore.
 # to verify that this crate works. To run them, use:
 # cargo test --features js_interop_tests

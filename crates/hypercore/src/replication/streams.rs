@@ -139,17 +139,16 @@ pub struct Download {
 }
 
 impl Download {
-    /// Wait until the range is attached and the scheduler has observed it.
+    /// Wait until the Download has passed its opening barrier and owns a range.
     ///
-    /// Hypercore JS exposes the same `ready()` promise on Download. Rust can
-    /// attach an already-open session synchronously at construction, while the
-    /// scheduler reconciliation remains async and runtime-neutral.
+    /// Pinned Hypercore's `Download._open()` calls `Replicator.addRange()` but
+    /// does not await the queued scheduler update. `ready()` therefore exposes
+    /// attachment, not completion/reconciliation of an already-local range.
     pub async fn ready(&self) -> Result<(), HypercoreError> {
         if self.cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.ensure_range_registered().await?;
-        self.core.reschedule_replication().await
+        self.ensure_range_registered().await
     }
 
     /// Wait until all requested blocks are locally available.

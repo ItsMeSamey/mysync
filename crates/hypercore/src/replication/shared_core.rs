@@ -871,8 +871,20 @@ async fn rebase_atomic_branch_locked(
     // its manifest into the rebased state before writing the final authenticated
     // head, otherwise publication makes the tree durable while dropping auth.
     {
-        let source = branch.core.lock().await;
+        let mut source = branch.core.lock().await;
         rebased.stage_manifest_from_parent(&source)?;
+
+        // `branch_copy()` starts from the parent's current metadata. Replay only
+        // keys explicitly touched by the atom so those writes/deletions survive
+        // the rebase while untouched keys continue to follow the live parent.
+        let touched = branch
+            .pending_user_data
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for key in touched {
+            let value = source.get_user_data(&key).await?;
+            rebased.set_user_data(key, value).await?;
+        }
     }
 
     // The private sparse suffix is the atom's final authenticated state. Once
@@ -1138,6 +1150,10 @@ struct SessionFamily {
     core_id: String,
     discovery_id: String,
     global_cache: Option<GlobalCache>,
+    /// Core-header keyPair is shared across sessions and has precedence over a
+    /// parent session-local override during child construction. Cache it outside
+    /// the async root lock so lifecycle admission cannot race purge/close.
+    header_key_pair: StdMutex<Option<PartialKeypair>>,
     lifecycle: StdMutex<()>,
     closing: AtomicBool,
     named_creation: [Mutex<()>; 16],
@@ -2363,6 +2379,7 @@ pub struct SharedCore {
 impl From<Hypercore> for SharedCore {
     fn from(mut core: Hypercore) -> Self {
         let key_pair = core.key_pair().cloned();
+        let header_key_pair = core.header_key_pair().cloned();
         let writable = core.writable();
         let readonly = core.readonly();
         let wait = core.wait();
@@ -2438,6 +2455,7 @@ impl From<Hypercore> for SharedCore {
             core_id,
             discovery_id,
             global_cache,
+            header_key_pair: StdMutex::new(header_key_pair),
             lifecycle: StdMutex::new(()),
             closing: AtomicBool::new(false),
             named_creation: std::array::from_fn(|_| Mutex::new(())),
@@ -3137,7 +3155,7 @@ impl SharedCore {
         };
         let mut root = self.family.root.lock().await;
         let before_length = root.length();
-        let before_remote_contiguous = root.remote_contiguous_length();
+        let before_remote_contiguous = root.remote_contiguous_hint();
         let had_manifest = root.manifest().is_some();
         let mut replicator = self.family.replicator.lock().await;
         let mut step = replicator.on_message(&mut root, peer, message).await?;
@@ -3172,7 +3190,7 @@ impl SharedCore {
         };
         let after_length = root.length();
         let after_fork = root.fork();
-        let after_remote_contiguous = root.remote_contiguous_length();
+        let after_remote_contiguous = root.remote_contiguous_hint();
         let learned_manifest = !had_manifest && root.manifest().is_some();
         drop(replicator);
         drop(root);
@@ -4339,15 +4357,24 @@ impl SharedCore {
         let wait = self.wait && options.wait != Some(false);
         let timeout_ms = options.timeout_ms.unwrap_or(self.timeout_ms);
         let active = options.active.unwrap_or(!weak);
-        // Hypercore child sessions inherit the creating session's keyPair. Avoid
-        // reacquiring the shared root here: apart from being the wrong ownership
-        // source, that lock can delay lifecycle admission until after purge wins.
+        // Hypercore `_openSession()` resolves the explicit option first, then the
+        // shared Core header keyPair, and only then the creating session's local
+        // keyPair. Keep the header value cached outside the async root lock so
+        // synchronous lifecycle admission cannot lose a purge race.
+        let header_key_pair = self
+            .family
+            .header_key_pair
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let inherited_key_pair = self
             .local
             .key_pair
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let key_pair = options.key_pair.or(inherited_key_pair);
+        let key_pair = options
+            .key_pair
+            .or(header_key_pair)
+            .or(inherited_key_pair);
         let marking = self.local.marking.load(Ordering::Acquire);
         let corestore_tracker = self
             .local
@@ -7453,6 +7480,16 @@ impl SharedCore {
         if let Some(value) = value.as_ref()
             && self.user_data(&key).await?.as_deref() == Some(value.as_slice())
         {
+            // An atom's explicit same-value write still owns ordering: a parent
+            // change made before atom.flush() must be overwritten by this touch.
+            if self.kind == SessionKind::Atomic
+                && let Some(branch) = self.branch.as_ref()
+            {
+                branch
+                    .pending_user_data
+                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(key);
+            }
             return Ok(());
         }
         self.state
@@ -9345,6 +9382,9 @@ mod tests {
         // this is the same repair-mode shape produced by a damaged JS core.
         {
             let mut root = receiver.family.root.lock().await;
+            // Rotate pending oplog/tree traces first so deleting the persisted
+            // roots cannot be repaired immediately by replaying the same oplog.
+            root.flush().await.unwrap();
             let roots = root.tree.roots.clone();
             let deletes = roots
                 .iter()
@@ -12969,11 +13009,15 @@ mod tests {
     async fn root_session_hooks_are_configurable_and_inherited() {
         let core = SharedCore::from(core_with(&[b"a"]).await);
         let seq_calls = Arc::new(AtomicUsize::new(0));
+        let seq_indices = Arc::new(StdMutex::new(Vec::new()));
         let wait_calls = Arc::new(AtomicUsize::new(0));
 
         let seq_counter = Arc::clone(&seq_calls);
+        let seen_indices = Arc::clone(&seq_indices);
         core.set_onseq(Some(SessionHook::new(move |index| {
-            assert_eq!(index, 0);
+            seen_indices
+                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(index);
             seq_counter.fetch_add(1, Ordering::AcqRel);
         })));
         let wait_counter = Arc::clone(&wait_calls);
@@ -12997,6 +13041,10 @@ mod tests {
             .await;
 
         assert_eq!(seq_calls.load(Ordering::Acquire), 3);
+        assert_eq!(
+            *seq_indices.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec![0, 0, 1]
+        );
         assert_eq!(wait_calls.load(Ordering::Acquire), 1);
 
         core.set_onseq(None);

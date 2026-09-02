@@ -3095,6 +3095,14 @@ impl Hypercore {
         }
     }
 
+    /// Raw Core header hint used by the `remote-contiguous-length` event. Pinned
+    /// Hypercore emits the learned remote prefix before the public getter clamps
+    /// it to the local SessionState length.
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn remote_contiguous_hint(&self) -> u64 {
+        self.header.hints.remote_contiguous_length
+    }
+
     /// Number of outstanding storage-recovery operations.
     pub const fn recovering(&self) -> u64 {
         if self.closed {
@@ -3214,6 +3222,14 @@ impl Hypercore {
     /// Access the local key pair when one is configured.
     pub fn key_pair(&self) -> Option<&PartialKeypair> {
         self.key_pair.as_ref()
+    }
+
+    /// Access the key pair persisted on the shared Core header. Session creation
+    /// checks this before falling back to the creating session's local override,
+    /// matching Hypercore's `_openSession()` ordering.
+    #[cfg(feature = "shared-core")]
+    pub(crate) fn header_key_pair(&self) -> Option<&PartialKeypair> {
+        self.header.key_pair.as_ref()
     }
 
     /// Replace the session signing key pair. As in Hypercore JS this does not

@@ -294,6 +294,7 @@ struct CorestoreSessionRegistry {
     handles: Vec<SharedCore>,
     finding: HashMap<u64, Vec<FindingPeers>>,
     watch_ids: HashSet<u64>,
+    group_active_subscribers: Vec<UnboundedSender<CorestoreGroupActive>>,
 }
 
 #[derive(Debug)]
@@ -312,7 +313,6 @@ struct CorestoreInner {
     next_watcher: AtomicU64,
     group_notifiers:
         StdMutex<HashMap<[u8; 32], HashMap<u64, UnboundedSender<CorestoreGroupUpdate>>>>,
-    group_active_subscribers: StdMutex<Vec<UnboundedSender<CorestoreGroupActive>>>,
     next_group_notifier: AtomicU64,
     core_session_counts: StdMutex<HashMap<[u8; 32], usize>>,
     gc_candidates: StdMutex<HashMap<[u8; 32], Instant>>,
@@ -429,7 +429,7 @@ pub struct CorestoreGroupActiveReceiver {
 }
 
 impl CorestoreGroupActiveReceiver {
-    /// Receive the next group-active notification, or `None` after the root store closes.
+    /// Receive the next group-active notification, or `None` after the owning Corestore closes.
     pub async fn recv(&mut self) -> Option<CorestoreGroupActive> {
         self.live.next().await
     }
@@ -519,6 +519,7 @@ pub struct CorestoreReplicationEvent {
 #[derive(Debug)]
 pub struct CorestoreProtocolMux {
     inner: Arc<CorestoreInner>,
+    owner_registry: Arc<StdMutex<CorestoreSessionRegistry>>,
     is_initiator: bool,
     handshake_hash: [u8; 64],
     remote_public_key: Option<[u8; 32]>,
@@ -652,7 +653,7 @@ impl CorestoreProtocolMux {
                 continue;
             }
             self.retired.remove(&discovery_key);
-            match open_replication_root(&self.inner, discovery_key).await? {
+            match open_replication_root(&self.inner, &self.owner_registry, discovery_key).await? {
                 Some(root) => self.attach_root(root).await?,
                 None => self.pending.push(Frame::reject(*channel_id)?),
             }
@@ -805,7 +806,6 @@ impl Corestore {
                 watchers: StdMutex::new(HashMap::new()),
                 next_watcher: AtomicU64::new(1),
                 group_notifiers: StdMutex::new(HashMap::new()),
-                group_active_subscribers: StdMutex::new(Vec::new()),
                 next_group_notifier: AtomicU64::new(1),
                 core_session_counts: StdMutex::new(HashMap::new()),
                 gc_candidates: StdMutex::new(HashMap::new()),
@@ -906,10 +906,10 @@ impl Corestore {
     pub fn subscribe_group_active(&self) -> Result<CorestoreGroupActiveReceiver, HypercoreError> {
         self.ensure_open()?;
         let (sender, live) = unbounded();
-        self.inner
-            .group_active_subscribers
+        self.session_registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .group_active_subscribers
             .push(sender);
         Ok(CorestoreGroupActiveReceiver { live })
     }
@@ -951,6 +951,7 @@ impl Corestore {
         self.ensure_open()?;
         Ok(CorestoreProtocolMux {
             inner: Arc::clone(&self.inner),
+            owner_registry: Arc::clone(&self.session_registry),
             is_initiator,
             handshake_hash,
             remote_public_key: None,
@@ -1449,11 +1450,12 @@ impl Corestore {
 
         let root = SharedCore::from_hypercore(builder.build().await?);
         let inner = Arc::downgrade(&self.inner);
+        let owner_registry = Arc::clone(&self.session_registry);
         root.set_group_update_hook(Some(GroupUpdateHook::new(move |event| {
             let Some(inner) = inner.upgrade() else {
                 return;
             };
-            publish_group_update(&inner, event);
+            publish_group_update(&inner, &owner_registry, event);
         })))
         .await;
         let dkey = root.discovery_key().await?;
@@ -1540,11 +1542,6 @@ impl Corestore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
             self.inner
-                .group_active_subscribers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clear();
-            self.inner
                 .core_session_counts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1561,6 +1558,7 @@ impl Corestore {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             registry.finding.clear();
+            registry.group_active_subscribers.clear();
             std::mem::take(&mut registry.handles)
         };
         if self.root_session {
@@ -1585,6 +1583,7 @@ impl Corestore {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     registry.finding.clear();
                     registry.watch_ids.clear();
+                    registry.group_active_subscribers.clear();
                     handles.extend(std::mem::take(&mut registry.handles));
                 }
             }
@@ -1820,6 +1819,7 @@ impl Corestore {
 
 async fn open_replication_root(
     inner: &Arc<CorestoreInner>,
+    owner_registry: &Arc<StdMutex<CorestoreSessionRegistry>>,
     discovery_key: [u8; 32],
 ) -> Result<Option<SharedCore>, HypercoreError> {
     if inner.closed.load(Ordering::Acquire) {
@@ -1856,11 +1856,12 @@ async fn open_replication_root(
             .await?,
     );
     let weak_inner = Arc::downgrade(inner);
+    let owner_registry = Arc::clone(owner_registry);
     root.set_group_update_hook(Some(GroupUpdateHook::new(move |event| {
         let Some(inner) = weak_inner.upgrade() else {
             return;
         };
-        publish_group_update(&inner, event);
+        publish_group_update(&inner, &owner_registry, event);
     })))
     .await;
     inner
@@ -1888,6 +1889,7 @@ fn notify_watchers_inner(inner: &CorestoreInner, core: &SharedCore) {
 
 fn publish_group_update(
     inner: &CorestoreInner,
+    owner_registry: &Arc<StdMutex<CorestoreSessionRegistry>>,
     event: crate::replication::events::GroupUpdate,
 ) {
     let update = CorestoreGroupUpdate {
@@ -1899,10 +1901,10 @@ fn publish_group_update(
         topic: event.group,
         update,
     };
-    inner
-        .group_active_subscribers
+    owner_registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .group_active_subscribers
         .retain(|sender| sender.unbounded_send(active).is_ok());
 
     let mut groups = inner
@@ -3288,6 +3290,52 @@ mod tests {
         );
         store.close().await.unwrap();
         assert_eq!(active.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn group_active_is_owned_by_first_corestore_opener_while_notify_handles_are_shared() {
+        use futures::FutureExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root_store = Corestore::open(directory.path()).unwrap();
+        let child_store = root_store.session().unwrap();
+        let root_group = [0x73; 32];
+        let child_group = [0x74; 32];
+
+        let mut root_active = root_store.subscribe_group_active().unwrap();
+        let mut child_active = child_store.subscribe_group_active().unwrap();
+        let mut child_notify_root_group = child_store.notify_group(root_group);
+
+        // The root Corestore instance is the first opener of this underlying Core,
+        // so only its generic group-active listeners receive the head update.
+        let root_core = root_store
+            .get(CorestoreGetOptions {
+                name: Some("group-owner-root".into()),
+                group: Some(root_group),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        root_core.append(b"root").await.unwrap();
+        assert_eq!(root_active.recv().await.unwrap().topic, root_group);
+        assert!(child_active.recv().now_or_never().is_none());
+        assert_eq!(child_notify_root_group.recv().await.unwrap().key, root_core.key().await.unwrap());
+
+        let mut root_notify_child_group = root_store.notify_group(child_group);
+        let child_core = child_store
+            .get(CorestoreGetOptions {
+                name: Some("group-owner-child".into()),
+                group: Some(child_group),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        child_core.append(b"child").await.unwrap();
+        assert_eq!(child_active.recv().await.unwrap().topic, child_group);
+        assert!(root_active.recv().now_or_never().is_none());
+        assert_eq!(root_notify_child_group.recv().await.unwrap().key, child_core.key().await.unwrap());
+
+        root_store.close().await.unwrap();
     }
 
     #[tokio::test]

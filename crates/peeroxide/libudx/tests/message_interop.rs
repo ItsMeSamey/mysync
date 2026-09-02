@@ -70,6 +70,7 @@ async fn stream_message_larger_than_four_kib_matches_udx_native() {
 }
 
 #[tokio::test]
+#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn udx_message_interop_with_node() {
     with_timeout(Duration::from_secs(20), async {
         run_message_interop()

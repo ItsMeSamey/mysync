@@ -50,6 +50,7 @@ impl Drop for NodeServer {
 }
 
 #[tokio::test]
+#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn rust_initiator_node_responder() {
     let server = NodeServer::spawn();
 

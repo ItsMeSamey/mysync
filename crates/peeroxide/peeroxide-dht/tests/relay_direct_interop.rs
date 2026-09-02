@@ -55,6 +55,7 @@ impl Drop for NodeRelayServer {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn rust_connection_uses_node_relay_then_upgrades_direct() {
     tokio::time::timeout(Duration::from_secs(60), run())
         .await

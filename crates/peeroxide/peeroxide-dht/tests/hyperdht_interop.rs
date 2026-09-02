@@ -152,6 +152,7 @@ fn to_hex(b: &[u8]) -> String {
 }
 
 #[tokio::test]
+#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn hyperdht_cross_language_announce_lookup() {
     let _ = tracing_subscriber::fmt::try_init();
 

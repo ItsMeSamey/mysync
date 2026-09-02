@@ -21,6 +21,7 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 #[tokio::test]
+#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn stream_interop_large() {
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -107,6 +108,7 @@ async fn run_large_transfer_test() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
+#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn stream_interop_bidirectional() {
     let _ = tracing_subscriber::fmt::try_init();
 

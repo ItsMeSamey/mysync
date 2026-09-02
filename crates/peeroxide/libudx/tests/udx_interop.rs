@@ -10,6 +10,7 @@ fn node_echo_server_path() -> String {
 }
 
 #[tokio::test]
+#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn bidirectional_echo_with_node() {
     let _ = tracing_subscriber::fmt::try_init();
 

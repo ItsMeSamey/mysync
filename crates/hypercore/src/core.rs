@@ -19,7 +19,7 @@ use crate::{
         generate_signing_key,
     },
     data::BlockStore,
-    oplog::{Header, MAX_OPLOG_ENTRIES_BYTE_SIZE, Oplog},
+    oplog::{Header, HeaderTree, MAX_OPLOG_ENTRIES_BYTE_SIZE, Oplog},
     storage::Storage,
     tree::{LogicalSeekResult, MAX_TREE_INDEX, MerkleTree, MerkleTreeChangeset},
 };
@@ -3802,6 +3802,59 @@ impl Hypercore {
         Ok(())
     }
 
+    #[cfg(feature = "replication")]
+    async fn persisted_tree_hash(&mut self, length: u64) -> Result<[u8; 32], HypercoreError> {
+        let header_tree = HeaderTree {
+            fork: self.tree.fork,
+            length,
+            root_hash: Box::new([]),
+            signature: Box::new([]),
+        };
+        #[cfg(feature = "cache")]
+        let no_cache = None;
+        let instructions = match MerkleTree::open(
+            &header_tree,
+            None,
+            #[cfg(feature = "cache")]
+            &no_cache,
+        )? {
+            Either::Left(instructions) => instructions,
+            Either::Right(tree) => {
+                return hypercore_schema::Hash::tree(&tree.roots)
+                    .as_bytes()
+                    .try_into()
+                    .map_err(|_| HypercoreError::InvalidChecksum {
+                        context: "Stored tree hash was not 32 bytes".into(),
+                    });
+            }
+        };
+        let infos = self.storage.read_infos(&instructions).await?;
+        let tree = match MerkleTree::open(
+            &header_tree,
+            Some(&infos),
+            #[cfg(feature = "cache")]
+            &no_cache,
+        )? {
+            Either::Right(tree) => tree,
+            Either::Left(_) => {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Could not load persisted Merkle roots".into(),
+                });
+            }
+        };
+        if length != 0 && tree.roots.is_empty() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Persisted Merkle roots are unavailable".into(),
+            });
+        }
+        hypercore_schema::Hash::tree(&tree.roots)
+            .as_bytes()
+            .try_into()
+            .map_err(|_| HypercoreError::InvalidChecksum {
+                context: "Stored tree hash was not 32 bytes".into(),
+            })
+    }
+
     /// Return the authenticated tree hash at `length`.
     pub async fn tree_hash(&mut self, length: u64) -> Result<[u8; 32], HypercoreError> {
         self.ensure_open()?;
@@ -4526,7 +4579,10 @@ impl Hypercore {
             Err(_) => return Ok(ConflictCheck::Invalid),
         }
 
-        let local_hash = self.tree_hash(upgrade.length).await?;
+        // Pinned Hypercore compares the remote root hash with roots read directly
+        // from storage. In repair mode the live Merkle state intentionally keeps
+        // an empty root set even after the repair atom publishes those roots.
+        let local_hash = self.persisted_tree_hash(upgrade.length).await?;
         let remote_hash: [u8; 32] = hypercore_schema::Hash::tree(&upgrade.nodes)
             .as_bytes()
             .try_into()
@@ -5250,7 +5306,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[async_std::test]
+    #[tokio::test]
     async fn builder_user_data_merges_with_persisted_entries_on_reopen()
     -> Result<(), HypercoreError> {
         let temp = tempfile::tempdir()?;
@@ -5278,7 +5334,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[async_std::test]
+    #[tokio::test]
     async fn overwrite_replaces_existing_disk_core() -> Result<(), HypercoreError> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("overwrite-core");
@@ -5350,7 +5406,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[async_std::test]
+    #[tokio::test]
     async fn force_only_overwrites_on_explicit_key_mismatch() -> Result<(), HypercoreError> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("force-core");
@@ -5386,7 +5442,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[async_std::test]
+    #[tokio::test]
     async fn overwrite_with_open_existing_is_non_destructive_storage_empty()
     -> Result<(), HypercoreError> {
         let temp = tempfile::tempdir()?;
@@ -7079,6 +7135,15 @@ pub(crate) mod tests {
         );
 
         // Repair persistence must not consume unrelated pending Merkle writes.
+        // Normal append batching can already leave deferred tree nodes, so keep
+        // the complete baseline rather than assuming the pending set is empty.
+        let mut pending_before_repair = local
+            .tree
+            .clone()
+            .flush_nodes()?
+            .into_iter()
+            .map(|info| info.index / 40)
+            .collect::<Vec<_>>();
         const UNRELATED_INDEX: u64 = 10_000;
         local.tree.add_node(hypercore_schema::Node::new(
             UNRELATED_INDEX,
@@ -7104,8 +7169,14 @@ pub(crate) mod tests {
         );
         assert!(local.repair_mode());
         let pending = local.tree.flush_nodes()?;
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].index, UNRELATED_INDEX * 40);
+        let mut pending_after_repair = pending
+            .iter()
+            .map(|info| info.index / 40)
+            .collect::<Vec<_>>();
+        pending_before_repair.push(UNRELATED_INDEX);
+        pending_before_repair.sort_unstable();
+        pending_after_repair.sort_unstable();
+        assert_eq!(pending_after_repair, pending_before_repair);
         Ok(())
     }
 

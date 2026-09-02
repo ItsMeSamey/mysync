@@ -424,21 +424,23 @@ async fn generated_noncompat_core_uses_manifest_hash_identity() -> Result<()> {
 }
 
 #[test(async_test)]
-async fn encrypted_append_limit_is_checked_before_padding() -> Result<()> {
+async fn encrypted_append_limit_includes_encryption_padding() -> Result<()> {
     let storage = Storage::new_memory().await?;
     let mut core = HypercoreBuilder::new(storage)
         .encryption_key([7u8; 32])
         .build()
         .await?;
-    let block = vec![0xabu8; MAX_SUGGESTED_BLOCK_SIZE];
-    let outcome = core.append(&block).await?;
+
+    let accepted = vec![0xabu8; MAX_SUGGESTED_BLOCK_SIZE - 8];
+    let outcome = core.append(&accepted).await?;
     assert_eq!(outcome.length, 1);
-    assert_eq!(core.byte_length(), MAX_SUGGESTED_BLOCK_SIZE as i64);
-    assert_eq!(
-        core.encoded_byte_length(),
-        (MAX_SUGGESTED_BLOCK_SIZE + 8) as u64
-    );
-    assert_eq!(core.get(0).await?.as_deref(), Some(block.as_slice()));
+    assert_eq!(core.byte_length(), (MAX_SUGGESTED_BLOCK_SIZE - 8) as i64);
+    assert_eq!(core.encoded_byte_length(), MAX_SUGGESTED_BLOCK_SIZE as u64);
+    assert_eq!(core.get(0).await?.as_deref(), Some(accepted.as_slice()));
+
+    let rejected = vec![0xcdu8; MAX_SUGGESTED_BLOCK_SIZE - 7];
+    assert!(core.append(&rejected).await.is_err());
+    assert_eq!(core.length(), 1);
     Ok(())
 }
 

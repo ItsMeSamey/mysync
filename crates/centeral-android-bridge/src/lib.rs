@@ -296,7 +296,7 @@ fn mobile() -> &'static Mutex<Option<MobileRuntime>> {
 
 #[cfg(target_os = "android")]
 fn install_notification_handler(env: &mut Env<'_>) -> Result<(), String> {
-    use jni::objects::{JValue, JValueOwned};
+    use jni::{JValue, JValueOwned};
 
     let vm = Arc::new(env.get_java_vm().map_err(|error| error.to_string())?);
     let class = env
@@ -316,7 +316,7 @@ fn install_notification_handler(env: &mut Env<'_>) -> Result<(), String> {
         let Ok(body) = env.new_string(&notification.body) else {
             return false;
         };
-        let class = <&JClass>::from(class.as_obj());
+        let class: &JClass = class.as_ref();
         let result = env.call_static_method(
             class,
             "showNotification",
@@ -421,7 +421,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeBootstrap<
             Ok(response)
         });
         java_string(env, result)
-    
+
     })
 }
 
@@ -441,7 +441,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeCreateAcco
             runtime.identity_json()
         });
         java_string(env, result)
-    
+
     })
 }
 
@@ -473,7 +473,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRestoreAcc
             })
         });
         java_string(env, result)
-    
+
     })
 }
 
@@ -575,7 +575,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
             commit
         });
         java_string(env, result)
-    
+
     })
 }
 
@@ -586,7 +586,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeSnapshot<'
 ) -> jstring {
     jni_entry(&mut env, |env| {
         java_string(env, with_mobile(|runtime| runtime.snapshot_json()))
-    
+
     })
 }
 
@@ -614,7 +614,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRequest<'c
             })
         });
         java_string(env, result)
-    
+
     })
 }
 
@@ -633,7 +633,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeExportSecr
             Ok(hex::encode(&keypair.secret_key[..32]))
         });
         java_string(env, result)
-    
+
     })
 }
 
@@ -654,7 +654,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLogout<'ca
             Ok(serde_json::json!({ "authenticated": false }).to_string())
         });
         java_string(env, result)
-    
+
     })
 }
 

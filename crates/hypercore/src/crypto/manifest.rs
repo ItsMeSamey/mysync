@@ -1,7 +1,4 @@
-use blake2::{
-    Blake2bVar,
-    digest::{Update, VariableOutput},
-};
+use blake2::{Blake2b256, Digest};
 use compact_encoding::{CompactEncoding, EncodingError};
 
 use crate::HypercoreError;
@@ -150,12 +147,11 @@ pub fn manifest_hash(manifest: &Manifest) -> Result<[u8; 32], EncodingError> {
     let rest = manifest.encode(&mut encoded)?;
     debug_assert!(rest.is_empty());
 
-    let mut hasher = Blake2bVar::new(32).expect("32-byte Blake2b output is valid");
-    hasher.update(&MANIFEST_NAMESPACE);
+    let mut hasher = Blake2b256::new();
+    hasher.update(MANIFEST_NAMESPACE);
     hasher.update(&encoded);
+    let bytes = hasher.finalize();
     let mut out = [0u8; 32];
-    hasher
-        .finalize_variable(&mut out)
-        .expect("output length was fixed at construction");
+    out.copy_from_slice(&bytes);
     Ok(out)
 }

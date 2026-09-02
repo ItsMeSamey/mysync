@@ -13,7 +13,7 @@
 #![allow(missing_docs)]
 
 use chacha20::cipher::{KeyIvInit, StreamCipher};
-use chacha20::hchacha;
+use chacha20::{R20, hchacha};
 use poly1305::Poly1305;
 use poly1305::universal_hash::KeyInit;
 use rand::{TryRng, rngs::SysRng};
@@ -43,13 +43,7 @@ pub enum SecretstreamError {
 }
 
 fn hchacha20_subkey(key: &[u8; KEYBYTES], input: &[u8; 16]) -> [u8; KEYBYTES] {
-    use chacha20::cipher::consts::{U10, U16, U32};
-    use chacha20::cipher::generic_array::GenericArray;
-
-    let out: GenericArray<u8, U32> = hchacha::<U10>(
-        GenericArray::<u8, U32>::from_slice(key),
-        GenericArray::<u8, U16>::from_slice(input),
-    );
+    let out = hchacha::<R20>(&(*key).into(), &(*input).into());
     let mut subkey = [0u8; 32];
     subkey.copy_from_slice(out.as_slice());
     subkey
@@ -73,7 +67,7 @@ fn rekey_state(key: &mut [u8; KEYBYTES], nonce: &mut [u8; 12]) {
     let mut buf = [0u8; 40];
     buf[..32].copy_from_slice(key);
     buf[32..40].copy_from_slice(&nonce[4..12]);
-    chacha20::ChaCha20::new(key.as_slice().into(), nonce.as_slice().into())
+    chacha20::ChaCha20::new(&(*key).into(), &(*nonce).into())
         .apply_keystream(&mut buf);
     key.copy_from_slice(&buf[..32]);
     nonce[4..12].copy_from_slice(&buf[32..40]);
@@ -131,7 +125,7 @@ fn secretstream_encrypt(
     tag: u8,
     message: &[u8],
 ) -> Vec<u8> {
-    let mut cipher = chacha20::ChaCha20::new(key.as_slice().into(), nonce.as_slice().into());
+    let mut cipher = chacha20::ChaCha20::new(&(*key).into(), &(*nonce).into());
 
     // Counter=0: 64 bytes of keystream → poly key from first 32
     let mut block0 = [0u8; 64];
@@ -181,7 +175,7 @@ fn secretstream_decrypt(
     let encrypted_tag = ciphertext[0];
     let encrypted_msg = &ciphertext[1..mac_start];
 
-    let mut cipher = chacha20::ChaCha20::new(key.as_slice().into(), nonce.as_slice().into());
+    let mut cipher = chacha20::ChaCha20::new(&(*key).into(), &(*nonce).into());
 
     // Counter=0: poly key
     let mut block0 = [0u8; 64];
@@ -237,10 +231,10 @@ pub struct Push {
 impl Push {
     pub fn new(key: &[u8; KEYBYTES]) -> (Self, [u8; HEADERBYTES]) {
         let mut header = [0u8; HEADERBYTES];
-        // SAFETY: OsRng is the OS CSPRNG; failure indicates a fatal platform issue.
+        // SAFETY: SysRng is the OS CSPRNG; failure indicates a fatal platform issue.
         SysRng
             .try_fill_bytes(&mut header)
-            .expect("OsRng should not fail");
+            .expect("SysRng should not fail");
         let state = Self::with_header(key, &header);
         (state, header)
     }

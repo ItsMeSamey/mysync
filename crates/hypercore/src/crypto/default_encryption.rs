@@ -1,6 +1,6 @@
 use blake2::{
-    Blake2bMac, Blake2bVar,
-    digest::{KeyInit, Mac, Update, VariableOutput, consts::U32},
+    Blake2b256, Blake2bMac, Digest,
+    digest::{KeyInit, Mac, consts::U32},
 };
 use salsa20::{
     XSalsa20,
@@ -259,14 +259,13 @@ fn xor_stream(buf: &mut [u8], nonce: &[u8; 24], key: &[u8; 32]) {
 }
 
 fn hash_batch(parts: &[&[u8]]) -> [u8; 32] {
-    let mut hasher = Blake2bVar::new(32).expect("32-byte Blake2b output is valid");
+    let mut hasher = Blake2b256::new();
     for part in parts {
-        hasher.update(part);
+        Digest::update(&mut hasher, part);
     }
+    let bytes = hasher.finalize();
     let mut out = [0u8; 32];
-    hasher
-        .finalize_variable(&mut out)
-        .expect("output size fixed at construction");
+    out.copy_from_slice(&bytes);
     out
 }
 

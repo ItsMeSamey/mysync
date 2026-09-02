@@ -12,7 +12,6 @@
 
 use blake2::digest::consts::U64;
 use blake2::{Blake2b, Digest};
-use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
     aead::{Aead, KeyInit, Payload},

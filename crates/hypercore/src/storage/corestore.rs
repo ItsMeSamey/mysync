@@ -8,8 +8,8 @@
 
 use async_trait::async_trait;
 use blake2::{
-    Blake2bMac, Blake2bVar,
-    digest::{KeyInit, Mac, Update, VariableOutput, consts::U32},
+    Blake2b256, Blake2bMac, Digest,
+    digest::{KeyInit, Mac, consts::U32},
 };
 use compact_encoding::CompactEncoding;
 use futures::future::Either;
@@ -1222,18 +1222,13 @@ fn corestore_key_namespace() -> Result<[u8; 32], HypercoreError> {
 }
 
 fn blake2b_256(parts: &[&[u8]]) -> Result<[u8; 32], HypercoreError> {
-    let mut hasher = Blake2bVar::new(32).map_err(|_| HypercoreError::InvalidOperation {
-        context: "Unable to initialize 32-byte Blake2b".into(),
-    })?;
+    let mut hasher = Blake2b256::new();
     for part in parts {
-        Update::update(&mut hasher, part);
+        Digest::update(&mut hasher, part);
     }
+    let bytes = hasher.finalize();
     let mut out = [0u8; 32];
-    hasher
-        .finalize_variable(&mut out)
-        .map_err(|_| HypercoreError::InvalidOperation {
-            context: "Unable to finalize 32-byte Blake2b".into(),
-        })?;
+    out.copy_from_slice(&bytes);
     Ok(out)
 }
 

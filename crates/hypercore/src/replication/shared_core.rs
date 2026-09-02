@@ -863,6 +863,18 @@ async fn rebase_atomic_branch_locked(
     // sparse page directly would clear untouched parent blocks.
     let rebased = parent.branch_copy(None).await?;
     let mut rebased = materialize_atomic_view(rebased, branch, true).await?;
+
+    // `branch_copy()` clones the parent's durable storage image. Authentication
+    // learned by an atom is intentionally only live on the parent until the atom
+    // publishes, so an unrelated parent header write can leave that cloned image
+    // manifestless. The atomized SessionState owns the pending auth write. Carry
+    // its manifest into the rebased state before writing the final authenticated
+    // head, otherwise publication makes the tree durable while dropping auth.
+    {
+        let source = branch.core.lock().await;
+        rebased.stage_manifest_from_parent(&source)?;
+    }
+
     // The private sparse suffix is the atom's final authenticated state. Once
     // its dependency prefix is grafted from the current parent, persist that
     // one final head rather than replaying every historical append/truncate.
@@ -8645,6 +8657,24 @@ mod tests {
         core.accept_replication_handshake(peer, &remote_handshake)
             .await
             .unwrap();
+        // Hypercore's Peer._onconflict only returns a request-0 proof to peers
+        // that have advertised a positive remoteLength on Sync. A bare
+        // handshake is not yet a synchronized replication peer.
+        core.replication_message(
+            peer,
+            WireMessage::Sync(crate::messages::WireSync {
+                fork: 0,
+                length: 1,
+                remote_length: 1,
+                can_upgrade: false,
+                uploading: true,
+                downloading: true,
+                has_manifest: true,
+                allow_push: false,
+            }),
+        )
+        .await
+        .unwrap();
         core.replication_outgoing();
         let mut root_events = core.subscribe_events();
         let mut sibling_events = sibling.subscribe_events();
@@ -8740,6 +8770,24 @@ mod tests {
         core.accept_replication_handshake(peer, &remote_handshake)
             .await
             .unwrap();
+        // Hypercore's Peer._onconflict only returns a request-0 proof to peers
+        // that have advertised a positive remoteLength on Sync. A bare
+        // handshake is not yet a synchronized replication peer.
+        core.replication_message(
+            peer,
+            WireMessage::Sync(crate::messages::WireSync {
+                fork: 0,
+                length: 1,
+                remote_length: 1,
+                can_upgrade: false,
+                uploading: true,
+                downloading: true,
+                has_manifest: true,
+                allow_push: false,
+            }),
+        )
+        .await
+        .unwrap();
         core.replication_outgoing();
         let mut root_events = core.subscribe_events();
         let mut sibling_events = sibling.subscribe_events();
@@ -8927,7 +8975,7 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[async_std::test]
+    #[tokio::test]
     async fn shared_info_can_include_storage_estimates() {
         let temp = tempfile::tempdir().unwrap();
         let storage = Storage::new_disk(temp.path(), false).await.unwrap();
@@ -8941,7 +8989,7 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[async_std::test]
+    #[tokio::test]
     async fn closed_child_info_keeps_shared_storage_estimates() {
         let temp = tempfile::tempdir().unwrap();
         let storage = Storage::new_disk(temp.path(), false).await.unwrap();

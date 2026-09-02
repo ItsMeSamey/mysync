@@ -564,6 +564,7 @@ pub struct CorestoreProtocolMux {
     handshake_hash: [u8; 64],
     remote_public_key: Option<[u8; 32]>,
     active: Arc<AtomicBool>,
+    initial_active: bool,
     next_channel_id: u64,
     channels: HashMap<[u8; 32], ProtocolChannel>,
     root_states: HashMap<[u8; 32], CorestoreMuxRootState>,
@@ -678,7 +679,7 @@ impl CorestoreProtocolMux {
                     // attaches that Core to every root-shared stream.
                     (initial
                         && state.downloading_at_creation
-                        && self.active.load(Ordering::Acquire))
+                        && self.initial_active)
                         || (transitioned && first_opener_active)
                 }
                 Some(state) => {
@@ -1128,6 +1129,7 @@ impl Corestore {
             handshake_hash,
             remote_public_key: None,
             active: Arc::clone(&self.active),
+            initial_active: self.active.load(Ordering::Acquire),
             next_channel_id: 1,
             channels: HashMap::new(),
             root_states,
@@ -3609,6 +3611,38 @@ mod tests {
         assert_eq!(mux.channel_count(), 2);
 
         mux.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aggregate_mux_initial_scan_snapshots_stream_owner_activity_at_creation() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let _active_core = store.get_by_name("mux-initial-active-snapshot").await.unwrap();
+
+        let mut enabled_at_creation = store
+            .create_protocol_mux(true, [0x77; 64])
+            .unwrap();
+        store.set_active(false);
+        assert!(enabled_at_creation
+            .drain()
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|packet| Frame::decode(packet).unwrap())
+            .any(|frame| matches!(frame, Frame::Open { .. })));
+
+        let mut disabled_at_creation = store
+            .create_protocol_mux(true, [0x78; 64])
+            .unwrap();
+        store.set_active(true);
+        assert!(
+            disabled_at_creation.drain().await.unwrap().is_empty(),
+            "changing Corestore.active after replicate() construction must not rerun the pinned initial scan"
+        );
+
+        enabled_at_creation.close().await.unwrap();
+        disabled_at_creation.close().await.unwrap();
         store.close().await.unwrap();
     }
 

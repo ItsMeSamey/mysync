@@ -939,8 +939,6 @@ impl Hypercore {
             None => {
                 self.storage.write_group(group).await?;
                 self.group = Some(group);
-                #[cfg(feature = "replication")]
-                self.emit_group_update();
                 Ok(())
             }
         }

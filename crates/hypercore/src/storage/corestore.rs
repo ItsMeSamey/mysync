@@ -5691,7 +5691,19 @@ impl CorestoreRuntime {
             &mut store_head_dirty,
         )?;
 
-        let next_timestamp = now_millis();
+        let previous_head = read_head(self.reader.as_ref(), &binding)?.unwrap_or_default();
+        let mut next_root_hash = [0u8; 32];
+        if header.tree.root_hash.len() == 32 {
+            next_root_hash.copy_from_slice(&header.tree.root_hash);
+        }
+        let tree_changed = previous_head.fork != header.tree.fork
+            || previous_head.length != header.tree.length
+            || previous_head.root_hash != next_root_hash;
+        let next_timestamp = if tree_changed {
+            now_millis()
+        } else {
+            previous_head.timestamp
+        };
         let next_user_data =
             self.write_header_records(&mut batch, cf, &binding, &header, next_timestamp)?;
         self.write_tree_changes(&mut batch, cf, &binding, &self.pending)?;
@@ -5718,6 +5730,7 @@ impl CorestoreRuntime {
             &binding,
             &header,
             next_timestamp,
+            tree_changed,
             &mut store_head,
             &mut store_head_dirty,
         )?;
@@ -6287,6 +6300,7 @@ impl CorestoreRuntime {
         binding: &CoreBinding,
         header: &Header,
         timestamp: u64,
+        tree_changed: bool,
         store_head: &mut StoreHead,
         store_head_dirty: &mut bool,
     ) -> Result<Option<GroupRecord>, HypercoreError> {
@@ -6328,18 +6342,21 @@ impl CorestoreRuntime {
         );
         if let Some(old) = self.group.as_ref()
             && self.head_timestamp != 0
-            && (old.pointer != group.pointer || self.head_timestamp != timestamp)
+            && (old.pointer != group.pointer
+                || (tree_changed && self.head_timestamp != timestamp))
         {
             batch.delete_cf(
                 cf,
                 key_group_entry(old.pointer, self.head_timestamp, binding.core_pointer),
             );
         }
-        batch.put_cf(
-            cf,
-            key_group_entry(group.pointer, timestamp, binding.core_pointer),
-            header.key,
-        );
+        if tree_changed {
+            batch.put_cf(
+                cf,
+                key_group_entry(group.pointer, timestamp, binding.core_pointer),
+                header.key,
+            );
+        }
         Ok(Some(group))
     }
 

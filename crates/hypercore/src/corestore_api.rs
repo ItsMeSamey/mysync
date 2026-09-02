@@ -3287,6 +3287,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_updates_advance_only_with_authenticated_tree_heads() {
+        let directory = tempfile::tempdir().unwrap();
+        let group = [0x63; 32];
+        let store = Corestore::open(directory.path()).unwrap();
+        let a = store.get_by_name("group-tree-only-a").await.unwrap();
+        let a_key = a.key().await.unwrap();
+        let a_discovery = a.discovery_key().await.unwrap();
+
+        a.append(b"before-group").await.unwrap();
+        let before_group = store
+            .inner
+            .storage
+            .get_info(a_discovery)
+            .unwrap()
+            .unwrap()
+            .head
+            .unwrap()
+            .timestamp;
+        assert_ne!(before_group, 0);
+
+        let mut live = store.notify_group(group);
+        let mut active = store.subscribe_group_active().unwrap();
+        a.set_group(group).await.unwrap();
+        assert!(live.updates().unwrap().is_empty());
+        assert_eq!(
+            store
+                .inner
+                .storage
+                .get_info(a_discovery)
+                .unwrap()
+                .unwrap()
+                .head
+                .unwrap()
+                .timestamp,
+            before_group,
+            "setGroup persists membership without advancing the authenticated tree timestamp"
+        );
+
+        a.append(b"after-group").await.unwrap();
+        let update = live.recv().await.unwrap();
+        assert_eq!(update.key, a_key);
+        assert_eq!(update.length, 2);
+        assert_eq!(update.fork, 0);
+        assert_eq!(active.recv().await.unwrap().update, update);
+        assert_eq!(live.updates().unwrap(), vec![a_key]);
+
+        futures_timer::Delay::new(Duration::from_millis(3)).await;
+        let b = store
+            .get(CorestoreGetOptions {
+                name: Some("group-tree-only-b".into()),
+                group: Some(group),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        let b_key = b.key().await.unwrap();
+        b.append(b"b0").await.unwrap();
+        assert_eq!(live.updates().unwrap(), vec![b_key, a_key]);
+
+        let before_metadata = store
+            .inner
+            .storage
+            .get_info(a_discovery)
+            .unwrap()
+            .unwrap()
+            .head
+            .unwrap()
+            .timestamp;
+        futures_timer::Delay::new(Duration::from_millis(3)).await;
+        a.set_user_data("metadata-only", Some(vec![1, 2, 3]))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .inner
+                .storage
+                .get_info(a_discovery)
+                .unwrap()
+                .unwrap()
+                .head
+                .unwrap()
+                .timestamp,
+            before_metadata,
+            "user-data persistence must not advance the authenticated tree timestamp"
+        );
+        assert_eq!(
+            live.updates().unwrap(),
+            vec![b_key, a_key],
+            "metadata-only writes must not reorder persistent group head history"
+        );
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn notify_group_updates_enumerates_persisted_latest_members() {
         let directory = tempfile::tempdir().unwrap();
         let group = [0x62; 32];

@@ -525,7 +525,7 @@
           "session": {
             "status": "implemented-unverified",
             "rust": "Corestore::session / Corestore::session_with_options",
-            "note": "Effectful child constructor policy is modeled: manifestVersion inheritance, namespace reset/override, readOnly/writable, active, and suspend. Corestore-created Hypercore handles now also carry a private inherited registry tracker separate from public `ongc`: descendant `hypercore.session()` handles join the same owning Corestore session registry, close with that Corestore session, and contribute independently to Corestore GC counts even when a descendant overrides `ongc`. transfer_session preserves that logical registry membership across migration. Executable pinned JS differential validation is still pending."
+            "note": "Effectful child constructor policy is modeled: manifestVersion inheritance, namespace reset/override, readOnly/writable, active, and suspend. Constructor paths now also reproduce `opts.manifestVersion || 1`: zero normalizes to version 1 even when inherited from a directly mutated parent property. Corestore-created Hypercore handles now also carry a private inherited registry tracker separate from public `ongc`: descendant `hypercore.session()` handles join the same owning Corestore session registry, close with that Corestore session, and contribute independently to Corestore GC counts even when a descendant overrides `ongc`. transfer_session preserves that logical registry membership across migration. Executable pinned JS differential validation is still pending."
           },
           "namespace": {
             "status": "implemented-unverified",
@@ -549,7 +549,7 @@
           "get": {
             "status": "implemented-unverified",
             "rust": "Corestore::get / CorestoreGetOptions",
-            "note": "Rust mirrors pinned Corestore `_auth` selector precedence for overlapping name/key/discoveryKey inputs instead of rejecting combinations. Discovery-only opens retain the pinned physical `hasCore` preload check, while consistent discoveryKey+key/manifest inputs may create the missing core. Named Core authentication derives its deterministic keyPair independently from the session-level explicit keyPair. New-core creation still rejects an explicit discovery key that does not match the authenticated key because Rust Corestore storage enforces that invariant; executable differential validation is pending."
+            "note": "Rust mirrors pinned Corestore `_auth` selector precedence for overlapping name/key/discoveryKey inputs instead of rejecting combinations. String names also follow JavaScript truthiness: an empty string is treated as no name selector rather than deriving an empty-name core. Discovery-only opens retain the pinned physical `hasCore` preload check, while consistent discoveryKey+key/manifest inputs may create the missing core. Named Core authentication derives its deterministic keyPair independently from the session-level explicit keyPair. New-core creation still rejects an explicit discovery key that does not match the authenticated key because Rust Corestore storage enforces that invariant; executable differential validation is pending."
           },
           "createKeyPair": {
             "status": "implemented-unverified",
@@ -583,7 +583,8 @@
           },
           "manifestVersion": {
             "status": "implemented-unverified",
-            "rust": "Corestore::manifest_version / set_manifest_version"
+            "rust": "Corestore::manifest_version / set_manifest_version",
+            "note": "Root and child constructors normalize zero to 1 like pinned `opts.manifestVersion || 1`; direct set_manifest_version(0) remains possible, matching direct JavaScript property mutation. Executable pinned JS differential validation is still pending."
           },
           "readOnly": {
             "status": "implemented-unverified",
@@ -614,7 +615,10 @@
           },
           "globalCache": "implemented-unverified",
           "namespace": "implemented-unverified",
-          "manifestVersion": "implemented-unverified",
+          "manifestVersion": {
+            "status": "implemented-unverified",
+            "note": "Constructor input 0 is normalized to 1 to match JavaScript `opts.manifestVersion || 1`; executable differential validation is still pending."
+          },
           "suspend": "implemented-unverified",
           "active": "implemented-unverified"
         }

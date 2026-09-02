@@ -33,6 +33,15 @@ use crate::replication::protomux::Frame;
 
 const DEFAULT_NAMESPACE: [u8; 32] = [0; 32];
 
+#[inline]
+fn constructor_manifest_version(version: u64) -> u64 {
+    if version == 0 {
+        1
+    } else {
+        version
+    }
+}
+
 /// Store-wide Merkle-node cache options matching Corestore 7.12.2 `treeCache`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CorestoreTreeCacheOptions {
@@ -845,7 +854,9 @@ impl Corestore {
                 closed: AtomicBool::new(false),
             }),
             namespace: options.namespace,
-            manifest_version: AtomicU64::new(options.manifest_version),
+            manifest_version: AtomicU64::new(constructor_manifest_version(
+                options.manifest_version,
+            )),
             global_cache: options.global_cache,
             read_only: options.read_only || options.writable == Some(false),
             should_suspend: options.suspend,
@@ -1036,9 +1047,9 @@ impl Corestore {
         Ok(Self {
             inner: self.inner.clone(),
             namespace: options.namespace.unwrap_or(DEFAULT_NAMESPACE),
-            manifest_version: AtomicU64::new(
+            manifest_version: AtomicU64::new(constructor_manifest_version(
                 options.manifest_version.unwrap_or_else(|| self.manifest_version()),
-            ),
+            )),
             global_cache: self.global_cache.clone(),
             read_only: options.read_only || options.writable == Some(false),
             should_suspend: options
@@ -1316,6 +1327,11 @@ impl Corestore {
     /// Open or create a Hypercore managed by this store.
     pub async fn get(&self, mut options: CorestoreGetOptions) -> Result<SharedCore, HypercoreError> {
         self.ensure_open()?;
+        // Pinned Corestore branches on `if (opts.name)`, so an empty JS string is not
+        // a named selector. Rust's typed String option needs the same normalization.
+        if options.name.as_deref() == Some("") {
+            options.name = None;
+        }
         if options.writable.is_none() && self.read_only {
             options.writable = Some(false);
         }
@@ -2648,6 +2664,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zero_manifest_version_is_constructor_falsy_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open_with_options(
+            directory.path(),
+            CorestoreOptions {
+                manifest_version: 0,
+                ..CorestoreOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Pinned Corestore uses `opts.manifestVersion || 1` in its constructor.
+        assert_eq!(store.manifest_version(), 1);
+
+        // Direct property mutation in JS can still set zero, but constructing a child
+        // session routes the value through the constructor and normalizes it again.
+        store.set_manifest_version(0);
+        assert_eq!(store.manifest_version(), 0);
+        let inherited = store.session().unwrap();
+        assert_eq!(inherited.manifest_version(), 1);
+
+        let explicit = store
+            .session_with_options(CorestoreSessionOptions {
+                manifest_version: Some(0),
+                ..CorestoreSessionOptions::default()
+            })
+            .unwrap();
+        assert_eq!(explicit.manifest_version(), 1);
+
+        explicit.close().await.unwrap();
+        inherited.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn closed_child_and_namespace_sessions_are_removed_from_root_registry_immediately() {
         let directory = tempfile::tempdir().unwrap();
         let store = Corestore::open(directory.path()).unwrap();
@@ -3960,6 +4011,37 @@ mod tests {
         assert_eq!(conflicting.group().await.unwrap(), Some(first_group));
         conflicting.append(b"still-open").await.unwrap();
         assert_eq!(ungrouped.group().await.unwrap(), Some(first_group));
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_string_name_is_falsy_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+
+        let error = store
+            .get(CorestoreGetOptions {
+                name: Some(String::new()),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
+
+        let key_pair = crate::crypto::key_pair(None);
+        let expected_key = default_signer_manifest(key_pair.public.to_bytes())
+            .key(false)
+            .unwrap();
+        let core = store
+            .get(CorestoreGetOptions {
+                name: Some(String::new()),
+                key_pair: Some(key_pair),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(core.key().await.unwrap(), expected_key);
 
         store.close().await.unwrap();
     }

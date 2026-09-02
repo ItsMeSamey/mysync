@@ -550,7 +550,8 @@
           },
           "createKeyPair": {
             "status": "implemented-unverified",
-            "rust": "Corestore::create_key_pair"
+            "rust": "Corestore::create_key_pair / Corestore::create_key_pair_in_namespace",
+            "note": "The default form uses the current Corestore namespace; create_key_pair_in_namespace models pinned createKeyPair(name, ns) with an explicit namespace override. Executable JS differential validation is still pending."
           },
           "replicate": {
             "status": "superior-equivalent",

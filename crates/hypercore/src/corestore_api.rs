@@ -1033,8 +1033,21 @@ impl Corestore {
 
     /// Derive the deterministic named-core keypair for this namespace.
     pub fn create_key_pair(&self, name: impl AsRef<[u8]>) -> Result<PartialKeypair, HypercoreError> {
+        self.create_key_pair_in_namespace(name, self.namespace)
+    }
+
+    /// Derive a deterministic keypair for an explicit Corestore namespace.
+    ///
+    /// This is the typed Rust equivalent of Corestore 7.12.2
+    /// `createKeyPair(name, ns = this.ns)`: callers can override `ns` without
+    /// creating a temporary namespace session.
+    pub fn create_key_pair_in_namespace(
+        &self,
+        name: impl AsRef<[u8]>,
+        namespace: [u8; 32],
+    ) -> Result<PartialKeypair, HypercoreError> {
         self.ensure_storage_live()?;
-        self.inner.storage.create_key_pair(self.namespace, name)
+        self.inner.storage.create_key_pair(namespace, name)
     }
 
     /// Return the persistent Corestore primary key.
@@ -2310,6 +2323,31 @@ mod tests {
         assert!(!store.is_suspended());
 
         active_mux.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_key_pair_accepts_explicit_namespace_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let name = b"explicit-namespace";
+
+        let current = store.create_key_pair(name).unwrap();
+        let explicit_current = store
+            .create_key_pair_in_namespace(name, store.namespace_key())
+            .unwrap();
+        assert_eq!(current.public, explicit_current.public);
+        assert_eq!(current.secret, explicit_current.secret);
+
+        let child = store.namespace("app").unwrap();
+        let child_pair = child.create_key_pair(name).unwrap();
+        let explicit_child = store
+            .create_key_pair_in_namespace(name, child.namespace_key())
+            .unwrap();
+        assert_eq!(child_pair.public, explicit_child.public);
+        assert_eq!(child_pair.secret, explicit_child.secret);
+        assert_ne!(current.public, child_pair.public);
+
         store.close().await.unwrap();
     }
 

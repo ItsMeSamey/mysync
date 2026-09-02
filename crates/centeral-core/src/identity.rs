@@ -1,6 +1,6 @@
 use crate::{Error, Result};
 use peeroxide::KeyPair;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};

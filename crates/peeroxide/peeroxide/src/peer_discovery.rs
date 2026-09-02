@@ -2,7 +2,7 @@ use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
-use rand::Rng;
+use rand::RngExt;
 use tokio::sync::mpsc;
 
 use peeroxide_dht::hyperdht::{AnnounceOptions, HyperDhtHandle, KeyPair};

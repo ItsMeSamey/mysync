@@ -20,7 +20,7 @@ libudx = { path = "../libudx", version = "1.7.3" }
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
-rand = "0.9"
+rand = "0.10"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "signal", "rt-multi-thread"] }

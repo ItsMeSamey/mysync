@@ -15,7 +15,7 @@
 use blake2::Blake2bMac;
 use blake2::digest::consts::U32;
 use blake2::digest::{KeyInit, Mac};
-use rand::RngCore;
+use rand::Rng;
 use xsalsa20poly1305::aead::AeadInPlace;
 use xsalsa20poly1305::{Nonce, Tag, XSalsa20Poly1305};
 

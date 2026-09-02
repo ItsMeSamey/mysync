@@ -886,7 +886,7 @@ impl HandshakeIK {
 /// Generate a fresh Ed25519 keypair in libsodium 64-byte format.
 pub fn generate_keypair() -> Keypair {
     let mut seed = [0u8; 32];
-    chacha20poly1305::aead::rand_core::OsRng.fill_bytes(&mut seed);
+    rand::fill(&mut seed);
     keypair_from_seed(&seed)
 }
 

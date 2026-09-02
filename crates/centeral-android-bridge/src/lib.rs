@@ -2,7 +2,8 @@
 
 use centeral_core::AccountStore;
 use centeral_sdk::protocol::{Request, Response};
-use jni::JNIEnv;
+use jni::errors::ThrowRuntimeExAndDefault;
+use jni::{Env, EnvUnowned};
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
 use std::io::Read;
@@ -294,7 +295,7 @@ fn mobile() -> &'static Mutex<Option<MobileRuntime>> {
 }
 
 #[cfg(target_os = "android")]
-fn install_notification_handler(env: &mut JNIEnv<'_>) -> Result<(), String> {
+fn install_notification_handler(env: &mut Env<'_>) -> Result<(), String> {
     use jni::objects::{JValue, JValueOwned};
 
     let vm = Arc::new(env.get_java_vm().map_err(|error| error.to_string())?);
@@ -335,7 +336,7 @@ fn install_notification_handler(env: &mut JNIEnv<'_>) -> Result<(), String> {
     Ok(())
 }
 
-fn java_string(env: &mut JNIEnv<'_>, value: Result<String, String>) -> jstring {
+fn java_string(env: &mut Env<'_>, value: Result<String, String>) -> jstring {
     match value {
         Ok(value) => env
             .new_string(value)
@@ -348,10 +349,18 @@ fn java_string(env: &mut JNIEnv<'_>, value: Result<String, String>) -> jstring {
     }
 }
 
-fn rust_string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> Result<String, String> {
+fn rust_string(env: &mut Env<'_>, value: &JString<'_>) -> Result<String, String> {
     env.get_string(value)
         .map(Into::into)
         .map_err(|error| error.to_string())
+}
+
+fn jni_entry<'local>(
+    env: &mut EnvUnowned<'local>,
+    operation: impl FnOnce(&mut Env<'local>) -> jstring,
+) -> jstring {
+    env.with_env(|env| -> jni::errors::Result<jstring> { Ok(operation(env)) })
+        .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 fn with_mobile<T>(
@@ -367,262 +376,286 @@ fn with_mobile<T>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeBootstrap(
-    mut env: JNIEnv<'_>,
-    _: JClass<'_>,
-    files_dir: JString<'_>,
+pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeBootstrap<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    files_dir: JString<'caller>,
 ) -> jstring {
-    #[cfg(target_os = "android")]
-    if let Err(error) = install_notification_handler(&mut env) {
-        return java_string(&mut env, Err(error));
-    }
-    let result = rust_string(&mut env, &files_dir).and_then(|path| {
-        let mut guard = mobile()
-            .lock()
-            .map_err(|_| "mobile provider lock is unavailable".to_string())?;
-        if let Some(runtime) = guard.as_mut() {
-            return match runtime.account_store().load() {
-                Ok(identity) => {
-                    if runtime.provider.is_none() {
-                        runtime.ensure_device_transport_identity()?;
-                        runtime.start_provider(identity.keypair())?;
+    jni_entry(&mut env, |env| {
+        #[cfg(target_os = "android")]
+        if let Err(error) = install_notification_handler(env) {
+            return java_string(env, Err(error));
+        }
+        let result = rust_string(env, &files_dir).and_then(|path| {
+            let mut guard = mobile()
+                .lock()
+                .map_err(|_| "mobile provider lock is unavailable".to_string())?;
+            if let Some(runtime) = guard.as_mut() {
+                return match runtime.account_store().load() {
+                    Ok(identity) => {
+                        if runtime.provider.is_none() {
+                            runtime.ensure_device_transport_identity()?;
+                            runtime.start_provider(identity.keypair())?;
+                        }
+                        runtime.identity_json()
                     }
-                    runtime.identity_json()
+                    Err(centeral_core::Error::AccountMissing(_)) => {
+                        Ok(serde_json::json!({ "authenticated": false }).to_string())
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+            }
+            let mut runtime = MobileRuntime::new(PathBuf::from(path))?;
+            let response = match runtime.account_store().load() {
+                Ok(identity) => {
+                    runtime.ensure_device_transport_identity()?;
+                    runtime.start_provider(identity.keypair())?;
+                    runtime.identity_json()?
                 }
                 Err(centeral_core::Error::AccountMissing(_)) => {
-                    Ok(serde_json::json!({ "authenticated": false }).to_string())
+                    serde_json::json!({ "authenticated": false }).to_string()
                 }
-                Err(error) => Err(error.to_string()),
+                Err(error) => return Err(error.to_string()),
             };
-        }
-        let mut runtime = MobileRuntime::new(PathBuf::from(path))?;
-        let response = match runtime.account_store().load() {
-            Ok(identity) => {
-                runtime.ensure_device_transport_identity()?;
-                runtime.start_provider(identity.keypair())?;
-                runtime.identity_json()?
-            }
-            Err(centeral_core::Error::AccountMissing(_)) => {
-                serde_json::json!({ "authenticated": false }).to_string()
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-        *guard = Some(runtime);
-        Ok(response)
-    });
-    java_string(&mut env, result)
+            *guard = Some(runtime);
+            Ok(response)
+        });
+        java_string(env, result)
+    
+    })
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeCreateAccount(
-    mut env: JNIEnv<'_>,
-    _: JClass<'_>,
+pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeCreateAccount<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
 ) -> jstring {
-    let result = with_mobile(|runtime| {
-        let identity = runtime
-            .account_store()
-            .create()
-            .map_err(|error| error.to_string())?;
-        runtime.ensure_device_transport_identity()?;
-        runtime.start_provider(identity.keypair())?;
-        runtime.identity_json()
-    });
-    java_string(&mut env, result)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRestoreAccount(
-    mut env: JNIEnv<'_>,
-    _: JClass<'_>,
-    seed_hex: JString<'_>,
-) -> jstring {
-    let result = rust_string(&mut env, &seed_hex).and_then(|seed_hex| {
-        let decoded = hex::decode(seed_hex).map_err(|error| error.to_string())?;
-        let seed: [u8; 32] = decoded
-            .try_into()
-            .map_err(|_| "secret recovery key must contain exactly 32 bytes".to_string())?;
-        with_mobile(|runtime| {
+    jni_entry(&mut env, |env| {
+        let result = with_mobile(|runtime| {
             let identity = runtime
                 .account_store()
-                .import_seed(seed)
+                .create()
                 .map_err(|error| error.to_string())?;
-            // A recovery key restores the account, not the old machine's
-            // transport identity. Give this installation its own device key.
-            // Existing devices do not auto-enroll unknown transports from an
-            // account signature alone; joining their linked-device mesh still
-            // requires an explicit pairing flow.
             runtime.ensure_device_transport_identity()?;
             runtime.start_provider(identity.keypair())?;
             runtime.identity_json()
-        })
-    });
-    java_string(&mut env, result)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDeviceInvite(
-    mut env: JNIEnv<'_>,
-    _: JClass<'_>,
-    payload: JString<'_>,
-    device_name: JString<'_>,
-    platform: JString<'_>,
-) -> jstring {
-    let result = rust_string(&mut env, &payload).and_then(|payload| {
-        let device_name = rust_string(&mut env, &device_name)?;
-        let platform = rust_string(&mut env, &platform)?;
-        let (runtime, files_dir) = {
-            let guard = mobile()
-                .lock()
-                .map_err(|_| "mobile provider lock is unavailable".to_string())?;
-            let mobile = guard
-                .as_ref()
-                .ok_or_else(|| "Centeral has not been bootstrapped".to_string())?;
-            match mobile.account_store().load() {
-                Ok(_) => {
-                    return Err(
-                        "this installation is already authenticated; log out before pairing"
-                            .to_string(),
-                    );
-                }
-                Err(centeral_core::Error::AccountMissing(_)) => {}
-                Err(error) => return Err(error.to_string()),
-            }
-            (mobile.runtime.handle().clone(), mobile.files_dir.clone())
-        };
-        let pairing = runtime.block_on(centeral::service::request_device_pairing(
-            &payload,
-            &device_name,
-            &platform,
-        ))?;
-        let seed = pairing.account_seed();
-        let temporary_seed = pairing.device_seed();
-        let temporary_public_key = pairing.device_id();
-        // The global mobile lock is deliberately not held while waiting for
-        // remote approval. Re-check state before committing because another
-        // foreground action may have created an account in the meantime.
-        let commit = with_mobile(|mobile| {
-            if mobile.files_dir != files_dir {
-                return Err("mobile runtime changed while pairing; retry pairing".to_string());
-            }
-            match mobile.account_store().load() {
-                Ok(_) => {
-                    return Err(
-                        "account state changed while pairing; retry after logging out".to_string(),
-                    );
-                }
-                Err(centeral_core::Error::AccountMissing(_)) => {}
-                Err(error) => return Err(error.to_string()),
-            }
-            let device_seed_path = mobile.device_seed_path();
-            let previous_device_seed = if device_seed_path.exists() {
-                Some(read_secret_seed(&device_seed_path, "device transport seed")?)
-            } else {
-                None
-            };
-            let identity = mobile
-                .account_store()
-                .import_seed(seed)
-                .map_err(|error| error.to_string())?;
-            if let Err(error) = write_secret_seed(&device_seed_path, temporary_seed) {
-                return Err(pairing_persist_error(mobile, previous_device_seed, error));
-            }
-            let public_key = identity.public_key_hex();
-            if let Err(error) = centeral::service::import_paired_devices(
-                &mobile
-                    .files_dir
-                    .join("data")
-                    .join("accounts")
-                    .join(public_key),
-                &seed,
-                temporary_public_key,
-                device_name,
-                platform,
-                pairing.devices().to_vec(),
-            ) {
-                return Err(pairing_persist_error(mobile, previous_device_seed, error));
-            }
-            // Account, transport identity, and linked-device registry are now
-            // a durable enrollment. If provider startup fails, keep them so a
-            // later bootstrap can retry instead of destroying the one-time
-            // pairing result.
-            mobile.start_provider(identity.keypair())?;
-            mobile.identity_json()
         });
-        if commit.is_ok() {
-            // Finalize the single-use invite only after the account credential,
-            // transport identity, registry import, and provider startup are durable.
-            let _ = runtime.block_on(pairing.commit());
-        }
-        commit
-    });
-    java_string(&mut env, result)
+        java_string(env, result)
+    
+    })
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeSnapshot(
-    mut env: JNIEnv<'_>,
-    _: JClass<'_>,
+pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRestoreAccount<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    seed_hex: JString<'caller>,
 ) -> jstring {
-    java_string(&mut env, with_mobile(|runtime| runtime.snapshot_json()))
+    jni_entry(&mut env, |env| {
+        let result = rust_string(env, &seed_hex).and_then(|seed_hex| {
+            let decoded = hex::decode(seed_hex).map_err(|error| error.to_string())?;
+            let seed: [u8; 32] = decoded
+                .try_into()
+                .map_err(|_| "secret recovery key must contain exactly 32 bytes".to_string())?;
+            with_mobile(|runtime| {
+                let identity = runtime
+                    .account_store()
+                    .import_seed(seed)
+                    .map_err(|error| error.to_string())?;
+                // A recovery key restores the account, not the old machine's
+                // transport identity. Give this installation its own device key.
+                // Existing devices do not auto-enroll unknown transports from an
+                // account signature alone; joining their linked-device mesh still
+                // requires an explicit pairing flow.
+                runtime.ensure_device_transport_identity()?;
+                runtime.start_provider(identity.keypair())?;
+                runtime.identity_json()
+            })
+        });
+        java_string(env, result)
+    
+    })
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRequest(
-    mut env: JNIEnv<'_>,
-    _: JClass<'_>,
-    app_id: JString<'_>,
-    request_json: JString<'_>,
+pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDeviceInvite<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    payload: JString<'caller>,
+    device_name: JString<'caller>,
+    platform: JString<'caller>,
 ) -> jstring {
-    let result = rust_string(&mut env, &app_id).and_then(|app_id| {
-        let json = rust_string(&mut env, &request_json)?;
-        let request: Request = serde_json::from_str(&json).map_err(|error| error.to_string())?;
-        with_mobile(|mobile| {
-            let response: Response = mobile.runtime.block_on(async {
-                centeral_sdk::Client::connect_to(app_id, &mobile.endpoint_path)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .request(request)
-                    .await
-                    .map_err(|error| error.to_string())
-            })?;
-            serde_json::to_string(&response).map_err(|error| error.to_string())
-        })
-    });
-    java_string(&mut env, result)
+    jni_entry(&mut env, |env| {
+        let result = rust_string(env, &payload).and_then(|payload| {
+            let device_name = rust_string(env, &device_name)?;
+            let platform = rust_string(env, &platform)?;
+            let (runtime, files_dir) = {
+                let guard = mobile()
+                    .lock()
+                    .map_err(|_| "mobile provider lock is unavailable".to_string())?;
+                let mobile = guard
+                    .as_ref()
+                    .ok_or_else(|| "Centeral has not been bootstrapped".to_string())?;
+                match mobile.account_store().load() {
+                    Ok(_) => {
+                        return Err(
+                            "this installation is already authenticated; log out before pairing"
+                                .to_string(),
+                        );
+                    }
+                    Err(centeral_core::Error::AccountMissing(_)) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+                (mobile.runtime.handle().clone(), mobile.files_dir.clone())
+            };
+            let pairing = runtime.block_on(centeral::service::request_device_pairing(
+                &payload,
+                &device_name,
+                &platform,
+            ))?;
+            let seed = pairing.account_seed();
+            let temporary_seed = pairing.device_seed();
+            let temporary_public_key = pairing.device_id();
+            // The global mobile lock is deliberately not held while waiting for
+            // remote approval. Re-check state before committing because another
+            // foreground action may have created an account in the meantime.
+            let commit = with_mobile(|mobile| {
+                if mobile.files_dir != files_dir {
+                    return Err("mobile runtime changed while pairing; retry pairing".to_string());
+                }
+                match mobile.account_store().load() {
+                    Ok(_) => {
+                        return Err(
+                            "account state changed while pairing; retry after logging out".to_string(),
+                        );
+                    }
+                    Err(centeral_core::Error::AccountMissing(_)) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+                let device_seed_path = mobile.device_seed_path();
+                let previous_device_seed = if device_seed_path.exists() {
+                    Some(read_secret_seed(&device_seed_path, "device transport seed")?)
+                } else {
+                    None
+                };
+                let identity = mobile
+                    .account_store()
+                    .import_seed(seed)
+                    .map_err(|error| error.to_string())?;
+                if let Err(error) = write_secret_seed(&device_seed_path, temporary_seed) {
+                    return Err(pairing_persist_error(mobile, previous_device_seed, error));
+                }
+                let public_key = identity.public_key_hex();
+                if let Err(error) = centeral::service::import_paired_devices(
+                    &mobile
+                        .files_dir
+                        .join("data")
+                        .join("accounts")
+                        .join(public_key),
+                    &seed,
+                    temporary_public_key,
+                    device_name,
+                    platform,
+                    pairing.devices().to_vec(),
+                ) {
+                    return Err(pairing_persist_error(mobile, previous_device_seed, error));
+                }
+                // Account, transport identity, and linked-device registry are now
+                // a durable enrollment. If provider startup fails, keep them so a
+                // later bootstrap can retry instead of destroying the one-time
+                // pairing result.
+                mobile.start_provider(identity.keypair())?;
+                mobile.identity_json()
+            });
+            if commit.is_ok() {
+                // Finalize the single-use invite only after the account credential,
+                // transport identity, registry import, and provider startup are durable.
+                let _ = runtime.block_on(pairing.commit());
+            }
+            commit
+        });
+        java_string(env, result)
+    
+    })
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeExportSecret(
-    mut env: JNIEnv<'_>,
-    _: JClass<'_>,
+pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeSnapshot<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
 ) -> jstring {
-    let result = with_mobile(|runtime| {
-        let keypair = runtime
-            .account_store()
-            .load()
-            .map_err(|error| error.to_string())?
-            .keypair();
-        Ok(hex::encode(&keypair.secret_key[..32]))
-    });
-    java_string(&mut env, result)
+    jni_entry(&mut env, |env| {
+        java_string(env, with_mobile(|runtime| runtime.snapshot_json()))
+    
+    })
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLogout(
-    mut env: JNIEnv<'_>,
-    _: JClass<'_>,
+pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRequest<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+    app_id: JString<'caller>,
+    request_json: JString<'caller>,
 ) -> jstring {
-    let result = with_mobile(|runtime| {
-        runtime.provider = None;
-        runtime.swarm = None;
-        runtime
-            .account_store()
-            .delete()
-            .map_err(|error| error.to_string())?;
-        let _ = std::fs::remove_file(runtime.device_seed_path());
-        Ok(serde_json::json!({ "authenticated": false }).to_string())
-    });
-    java_string(&mut env, result)
+    jni_entry(&mut env, |env| {
+        let result = rust_string(env, &app_id).and_then(|app_id| {
+            let json = rust_string(env, &request_json)?;
+            let request: Request = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+            with_mobile(|mobile| {
+                let response: Response = mobile.runtime.block_on(async {
+                    centeral_sdk::Client::connect_to(app_id, &mobile.endpoint_path)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .request(request)
+                        .await
+                        .map_err(|error| error.to_string())
+                })?;
+                serde_json::to_string(&response).map_err(|error| error.to_string())
+            })
+        });
+        java_string(env, result)
+    
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeExportSecret<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+) -> jstring {
+    jni_entry(&mut env, |env| {
+        let result = with_mobile(|runtime| {
+            let keypair = runtime
+                .account_store()
+                .load()
+                .map_err(|error| error.to_string())?
+                .keypair();
+            Ok(hex::encode(&keypair.secret_key[..32]))
+        });
+        java_string(env, result)
+    
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLogout<'caller>(
+    mut env: EnvUnowned<'caller>,
+    _: JClass<'caller>,
+) -> jstring {
+    jni_entry(&mut env, |env| {
+        let result = with_mobile(|runtime| {
+            runtime.provider = None;
+            runtime.swarm = None;
+            runtime
+                .account_store()
+                .delete()
+                .map_err(|error| error.to_string())?;
+            let _ = std::fs::remove_file(runtime.device_seed_path());
+            Ok(serde_json::json!({ "authenticated": false }).to_string())
+        });
+        java_string(env, result)
+    
+    })
 }
 
 pub fn account_path(files_dir: &Path) -> PathBuf {

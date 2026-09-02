@@ -67,7 +67,7 @@ impl<H: Handler> Server<H> {
         }
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let mut secret = [0; 32];
-        getrandom::getrandom(&mut secret)
+        getrandom::fill(&mut secret)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         let token = encode_hex(&secret);
         let endpoint = Endpoint {
@@ -285,7 +285,7 @@ async fn write_endpoint(path: &Path, endpoint: &Endpoint) -> Result<()> {
     let mut temporary_file = None;
     for _ in 0..16 {
         let mut nonce = [0; 8];
-        getrandom::getrandom(&mut nonce)
+        getrandom::fill(&mut nonce)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         let temporary = path.with_extension(format!(
             "json.tmp-{}-{:016x}",

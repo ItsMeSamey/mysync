@@ -1,7 +1,14 @@
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "async-std")]
-use criterion::async_executor::AsyncStdExecutor;
+struct AsyncStdExecutor;
+
+#[cfg(feature = "async-std")]
+impl criterion::async_executor::AsyncExecutor for AsyncStdExecutor {
+    fn block_on<T>(&self, future: impl std::future::Future<Output = T>) -> T {
+        async_std::task::block_on(future)
+    }
+}
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use hypercore::{Hypercore, HypercoreBuilder, HypercoreError, Storage};
 use tempfile::{Builder as TempfileBuilder, TempDir};

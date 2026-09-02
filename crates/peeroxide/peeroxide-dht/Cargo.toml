@@ -19,16 +19,16 @@ libudx = { path = "../libudx", version = "1.7.3" }
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
-blake2 = "0.10"
-ed25519-dalek = "2"
-curve25519-dalek = "4"
-sha2 = "0.10"
-chacha20poly1305 = "0.10"
-chacha20 = "0.9"
-poly1305 = "0.8"
-rand = "0.9"
+blake2 = "0.11"
+ed25519-dalek = "3"
+curve25519-dalek = "5"
+sha2 = "0.11"
+chacha20poly1305 = "0.11"
+chacha20 = "0.10"
+poly1305 = "0.9"
+rand = "0.10"
 xsalsa20poly1305 = "0.9"
-if-addrs = "0.13"
+if-addrs = "0.15"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "signal", "rt-multi-thread"] }

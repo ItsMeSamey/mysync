@@ -321,6 +321,37 @@ impl SessionGcHook {
     }
 }
 
+/// Private Corestore session-registry lifecycle hooks.
+///
+/// Corestore JS shares one `sessions` array with Hypercore descendants. That
+/// membership is independent of Hypercore's public/inherited `ongc` callback:
+/// `_removeSession()` removes the session from the shared array first and only
+/// then invokes `ongc`. Keep the Rust bookkeeping separate for the same reason,
+/// so a descendant overriding `ongc` cannot escape its owning Corestore session
+/// registry or corrupt Corestore's live-session count.
+#[derive(Clone)]
+struct CorestoreSessionTracker {
+    on_open: Arc<dyn Fn(SharedCore) + Send + Sync + 'static>,
+    on_close: Arc<dyn Fn() + Send + Sync + 'static>,
+}
+
+impl std::fmt::Debug for CorestoreSessionTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CorestoreSessionTracker")
+            .finish_non_exhaustive()
+    }
+}
+
+impl CorestoreSessionTracker {
+    fn opened(&self, session: SharedCore) {
+        (self.on_open)(session);
+    }
+
+    fn closed(&self) {
+        (self.on_close)();
+    }
+}
+
 type PostAppendFuture = Pin<Box<dyn Future<Output = Result<(), HypercoreError>> + Send + 'static>>;
 
 /// Async callback run after append storage/state publication but before the
@@ -861,6 +892,8 @@ struct SessionLocal {
     event_state: Weak<Mutex<Hypercore>>,
     event_subscribers: StdMutex<Vec<UnboundedSender<HypercoreEvent>>>,
     atom_registry: StdMutex<Option<Weak<StdMutex<Vec<AtomEntry>>>>>,
+    corestore_tracker: StdMutex<Option<CorestoreSessionTracker>>,
+    corestore_tracker_closed: AtomicBool,
     ongc: StdMutex<Option<SessionGcHook>>,
     ongc_fired: AtomicBool,
     onseq: StdMutex<Option<SessionHook>>,
@@ -874,6 +907,23 @@ struct SessionLocal {
 }
 
 impl SessionLocal {
+    fn fire_corestore_tracker_close(&self) {
+        if self
+            .corestore_tracker_closed
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let tracker = self
+            .corestore_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(tracker) = tracker {
+            tracker.closed();
+        }
+    }
+
     fn fire_ongc(&self) {
         if self.ongc_fired.swap(true, Ordering::AcqRel) {
             return;
@@ -1515,6 +1565,7 @@ impl SessionFamily {
                 local.active.store(false, Ordering::Release);
                 local.finding_peers.store(0, Ordering::Release);
                 local.active_requests.clear();
+                local.fire_corestore_tracker_close();
                 local.fire_ongc();
                 // Conflict has already been published. Closing the streams here
                 // preserves JS event order: `conflict` then `close`.
@@ -2330,6 +2381,8 @@ impl From<Hypercore> for SharedCore {
             event_state: Arc::downgrade(&state),
             event_subscribers: StdMutex::new(Vec::new()),
             atom_registry: StdMutex::new(None),
+            corestore_tracker: StdMutex::new(None),
+            corestore_tracker_closed: AtomicBool::new(false),
             ongc: StdMutex::new(ongc),
             ongc_fired: AtomicBool::new(false),
             onseq: StdMutex::new(None),
@@ -2741,6 +2794,31 @@ async fn commit_atomic_state(
 }
 
 impl SharedCore {
+    /// Install the private Corestore session-registry tracker on this handle.
+    ///
+    /// Descendant Hypercore sessions inherit this tracker automatically. It is
+    /// deliberately separate from `ongc`, matching JS's shared `sessions`
+    /// membership which remains effective even when a child overrides `ongc`.
+    pub(crate) fn install_corestore_session_tracker(
+        &self,
+        on_open: impl Fn(SharedCore) + Send + Sync + 'static,
+        on_close: impl Fn() + Send + Sync + 'static,
+    ) {
+        let tracker = CorestoreSessionTracker {
+            on_open: Arc::new(on_open),
+            on_close: Arc::new(on_close),
+        };
+        *self
+            .local
+            .corestore_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tracker.clone());
+        self.local
+            .corestore_tracker_closed
+            .store(false, Ordering::Release);
+        tracker.opened(self.clone());
+    }
+
     /// Create a shared session root from a [`Hypercore`].
     pub fn from_hypercore(core: Hypercore) -> Self {
         core.into()
@@ -4200,6 +4278,12 @@ impl SharedCore {
                 .clone()
         });
         let marking = self.local.marking.load(Ordering::Acquire);
+        let corestore_tracker = self
+            .local
+            .corestore_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let ongc = options.ongc.or_else(|| {
             self.local
                 .ongc
@@ -4487,6 +4571,8 @@ impl SharedCore {
             event_state: Arc::downgrade(&state),
             event_subscribers: StdMutex::new(Vec::new()),
             atom_registry: StdMutex::new(inherited_atom_registry),
+            corestore_tracker: StdMutex::new(corestore_tracker.clone()),
+            corestore_tracker_closed: AtomicBool::new(false),
             ongc: StdMutex::new(ongc),
             ongc_fired: AtomicBool::new(false),
             onseq: StdMutex::new(onseq),
@@ -4608,6 +4694,9 @@ impl SharedCore {
                 family: Arc::downgrade(&self.family),
             });
         }
+        if let Some(tracker) = corestore_tracker {
+            tracker.opened(session.clone());
+        }
         Ok(session)
     }
 
@@ -4659,6 +4748,11 @@ impl SharedCore {
         let ongc = self
             .local
             .ongc
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let corestore_tracker = self
+            .local
+            .corestore_tracker
             .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let onseq = self
@@ -4729,6 +4823,25 @@ impl SharedCore {
             is_block_key: false,
         };
         let mut moved = destination.session(options).await?;
+        // `transferSession()` keeps the same JS session object and therefore
+        // keeps its original shared `sessions` array. Undo any tracker inherited
+        // from the destination handle, then enroll the migrated Rust handle in
+        // the source tracker before retiring the source handle. The source close
+        // below balances this extra enrollment, leaving one logical Corestore
+        // membership throughout the transfer.
+        moved.local.fire_corestore_tracker_close();
+        *moved
+            .local
+            .corestore_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = corestore_tracker.clone();
+        moved
+            .local
+            .corestore_tracker_closed
+            .store(false, Ordering::Release);
+        if let Some(tracker) = corestore_tracker {
+            tracker.opened(moved.clone());
+        }
         // `transferSession()` mutates the same JS session object. Destination
         // constructor inheritance must therefore not replace any local property
         // that already belonged to the source handle. Reapply exact source-local
@@ -7585,6 +7698,7 @@ impl SharedCore {
                 local.active.store(false, Ordering::Release);
                 local.finding_peers.store(0, Ordering::Release);
                 local.active_requests.clear();
+                local.fire_corestore_tracker_close();
                 local.fire_ongc();
                 local.close_event_streams();
                 let _ = local.close_signal.try_broadcast(());
@@ -7622,6 +7736,7 @@ impl SharedCore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         self.local.active_requests.clear();
+        self.local.fire_corestore_tracker_close();
         self.local.fire_ongc();
         self.local.close_event_streams();
         let _ = self.local.close_signal.try_broadcast(());
@@ -7662,6 +7777,7 @@ impl SharedCore {
                         local.active.store(false, Ordering::Release);
                         local.finding_peers.store(0, Ordering::Release);
                         local.active_requests.clear();
+                        local.fire_corestore_tracker_close();
                         local.fire_ongc();
                         local.close_event_streams();
                         let _ = local.close_signal.try_broadcast(());

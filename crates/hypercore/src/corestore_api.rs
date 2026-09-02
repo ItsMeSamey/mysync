@@ -21,7 +21,7 @@ use crate::{
     default_signer_manifest, discovery_key,
     core::GroupUpdateHook,
     replication::{
-        EncryptionProvider, FindingPeers, PeerEvent, ProtocolChannel, SessionGcHook, SessionHook,
+        EncryptionProvider, FindingPeers, PeerEvent, ProtocolChannel, SessionHook,
         SessionOptions, SharedCore, ValueEncoding,
     },
     storage::{
@@ -1342,17 +1342,18 @@ impl Corestore {
                 .get(&dkey)
                 .cloned()
         {
-            session_options.ongc = Some(self.core_session_gc_hook(dkey));
             let session = if options.exclusive {
                 root.exclusive_session(session_options).await?
             } else {
                 root.session(session_options).await?
             };
+            self.install_core_session_tracker(dkey, &session);
             if let Some(group) = options.group {
-                session.set_group(group).await?;
+                if let Err(error) = session.set_group(group).await {
+                    let _ = session.close().await;
+                    return Err(error);
+                }
             }
-            self.register_core_session(dkey);
-            self.track(&session);
             return Ok(session);
         }
 
@@ -1426,14 +1427,12 @@ impl Corestore {
             .roots
             .insert(dkey, root.clone());
         self.notify_watchers(&root);
-        session_options.ongc = Some(self.core_session_gc_hook(dkey));
         let session = if options.exclusive {
             root.exclusive_session(session_options).await?
         } else {
             root.session(session_options).await?
         };
-        self.register_core_session(dkey);
-        self.track(&session);
+        self.install_core_session_tracker(dkey, &session);
         Ok(session)
     }
 
@@ -1577,59 +1576,73 @@ impl Corestore {
         }
     }
 
-    fn register_core_session(&self, discovery_key: [u8; 32]) {
-        *self
-            .inner
-            .core_session_counts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(discovery_key)
-            .or_insert(0) += 1;
-        self.inner
-            .gc_candidates
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&discovery_key);
-    }
+    fn install_core_session_tracker(&self, discovery_key: [u8; 32], session: &SharedCore) {
+        let inner_open = Arc::downgrade(&self.inner);
+        let registry_open = Arc::downgrade(&self.session_registry);
+        let inner_close = inner_open.clone();
+        let registry_close = registry_open.clone();
 
-    fn core_session_gc_hook(&self, discovery_key: [u8; 32]) -> SessionGcHook {
-        let inner = Arc::downgrade(&self.inner);
-        let registry = Arc::downgrade(&self.session_registry);
-        SessionGcHook::new(move || {
-            if let Some(registry) = registry.upgrade() {
-                registry
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .handles
-                    .retain(|handle| !handle.closed());
-            }
-            let Some(inner) = inner.upgrade() else {
-                return;
-            };
-            let became_idle = {
-                let mut counts = inner
-                    .core_session_counts
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(count) = counts.get_mut(&discovery_key) else {
+        session.install_corestore_session_tracker(
+            move |session| {
+                if let Some(inner) = inner_open.upgrade() {
+                    *inner
+                        .core_session_counts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .entry(discovery_key)
+                        .or_insert(0) += 1;
+                    inner
+                        .gc_candidates
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&discovery_key);
+                }
+                if let Some(registry) = registry_open.upgrade() {
+                    let mut registry = registry
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for guards in registry.finding.values_mut() {
+                        guards.push(session.finding_peers());
+                    }
+                    registry.handles.push(session);
+                }
+            },
+            move || {
+                if let Some(registry) = registry_close.upgrade() {
+                    registry
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .handles
+                        .retain(|handle| !handle.closed());
+                }
+                let Some(inner) = inner_close.upgrade() else {
                     return;
                 };
-                if *count > 1 {
-                    *count -= 1;
-                    false
-                } else {
-                    counts.remove(&discovery_key);
-                    true
+                let became_idle = {
+                    let mut counts = inner
+                        .core_session_counts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let Some(count) = counts.get_mut(&discovery_key) else {
+                        return;
+                    };
+                    if *count > 1 {
+                        *count -= 1;
+                        false
+                    } else {
+                        counts.remove(&discovery_key);
+                        true
+                    }
+                };
+                if became_idle {
+                    inner
+                        .gc_candidates
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(discovery_key, Instant::now());
                 }
-            };
-            if became_idle {
-                inner
-                    .gc_candidates
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(discovery_key, Instant::now());
-            }
-        })
+            },
+        );
     }
 
     fn collect_expired_roots(&self) -> usize {
@@ -1723,17 +1736,6 @@ impl Corestore {
         for id in ids {
             watchers.remove(&id);
         }
-    }
-
-    fn track(&self, core: &SharedCore) {
-        let mut registry = self
-            .session_registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for guards in registry.finding.values_mut() {
-            guards.push(core.finding_peers());
-        }
-        registry.handles.push(core.clone());
     }
 
     fn ensure_storage_live(&self) -> Result<(), HypercoreError> {
@@ -2669,6 +2671,130 @@ mod tests {
             child.list(),
             Err(HypercoreError::SessionClosed { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn corestore_session_close_closes_hypercore_descendants_even_with_ongc_override() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Corestore::open(directory.path()).unwrap();
+        let child = root.session().unwrap();
+        let core = child.get_by_name("tracked-descendants").await.unwrap();
+        let discovery_key = core.discovery_key().await.unwrap();
+
+        assert_eq!(
+            root.inner
+                .core_session_counts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&discovery_key)
+                .copied(),
+            Some(1)
+        );
+
+        let ongc_calls = Arc::new(AtomicU64::new(0));
+        let ongc_calls_for_hook = Arc::clone(&ongc_calls);
+        let descendant = core
+            .session(SessionOptions {
+                ongc: Some(crate::replication::SessionGcHook::new(move || {
+                    ongc_calls_for_hook.fetch_add(1, Ordering::AcqRel);
+                })),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        // Corestore JS shares its internal `sessions` array with Hypercore
+        // descendants. The descendant therefore contributes independently to
+        // the family lifetime even though it overrides the inherited `ongc`.
+        assert_eq!(
+            root.inner
+                .core_session_counts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&discovery_key)
+                .copied(),
+            Some(2)
+        );
+        assert_eq!(
+            child
+                .session_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .handles
+                .len(),
+            2
+        );
+
+        child.close().await.unwrap();
+
+        assert!(core.closed());
+        assert!(descendant.closed());
+        assert_eq!(ongc_calls.load(Ordering::Acquire), 1);
+        assert!(
+            !root
+                .inner
+                .core_session_counts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&discovery_key)
+        );
+        assert!(
+            child
+                .session_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .handles
+                .is_empty()
+        );
+
+        // Closing the child store must not close the shared physical root.
+        let reopened = root.get_by_name("tracked-descendants").await.unwrap();
+        assert!(!reopened.closed());
+        reopened.close().await.unwrap();
+        root.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_descendant_does_not_mark_live_parent_idle() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let parent = store.get_by_name("descendant-count").await.unwrap();
+        let discovery_key = parent.discovery_key().await.unwrap();
+        let descendant = parent.session(SessionOptions::default()).await.unwrap();
+
+        assert_eq!(
+            store
+                .inner
+                .core_session_counts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&discovery_key)
+                .copied(),
+            Some(2)
+        );
+        descendant.close().await.unwrap();
+        assert_eq!(
+            store
+                .inner
+                .core_session_counts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&discovery_key)
+                .copied(),
+            Some(1)
+        );
+        assert!(
+            !store
+                .inner
+                .gc_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&discovery_key)
+        );
+        assert!(!parent.closed());
+
+        parent.close().await.unwrap();
+        store.close().await.unwrap();
     }
 
     #[tokio::test]

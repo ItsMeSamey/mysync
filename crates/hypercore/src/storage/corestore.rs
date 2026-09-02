@@ -815,6 +815,55 @@ impl CorestoreHandle {
         Ok(keys)
     }
 
+    /// Enumerate the latest durable member updates for one Corestore group.
+    ///
+    /// HypercoreStorage stores at most one current update row per core in a group,
+    /// keyed by `(group pointer, head timestamp, core pointer)`. Pinned
+    /// `createGroupUpdateStream()` scans those rows newest-first by default and
+    /// supports an inclusive timestamp lower bound.
+    pub fn group_updates(
+        &self,
+        topic: [u8; 32],
+        since: u64,
+        reverse: bool,
+    ) -> Result<Vec<[u8; 32]>, HypercoreError> {
+        let Some(raw) = self.inner.get(&key_group_by_topic(&topic))? else {
+            return Ok(Vec::new());
+        };
+        let mut reader = CompactReader::new(&raw);
+        let group = persisted_index_pointer(reader.uint()?, "group topic pointer")?;
+        reader.finish()?;
+
+        let prefix = key_parts(&[TL_GROUP, group]);
+        let mut updates = Vec::new();
+        self.inner.for_each_prefix(&prefix, &mut |key, value| {
+            let timestamp_end = prefix
+                .len()
+                .checked_add(8)
+                .ok_or_else(|| overflow("group update timestamp offset"))?;
+            let timestamp_bytes = key.get(prefix.len()..timestamp_end).ok_or_else(|| {
+                corrupt_key("group update key is missing its timestamp")
+            })?;
+            let timestamp = u64::from_be_bytes(
+                timestamp_bytes
+                    .try_into()
+                    .map_err(|_| corrupt_key("group update timestamp is not 8 bytes"))?,
+            );
+            if timestamp < since {
+                return Ok(());
+            }
+            let member: [u8; 32] = value
+                .try_into()
+                .map_err(|_| corrupt_value("group update member key is not 32 bytes"))?;
+            updates.push(member);
+            Ok(())
+        })?;
+        if reverse {
+            updates.reverse();
+        }
+        Ok(updates)
+    }
+
     /// Mark every stored core as recovering with one shared timestamp.
     pub fn set_recovering(&self) -> Result<u64, HypercoreError> {
         let recovering = now_millis();

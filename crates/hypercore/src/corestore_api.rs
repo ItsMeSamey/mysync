@@ -393,6 +393,24 @@ pub struct CorestoreGroupUpdate {
     pub fork: u64,
 }
 
+/// Options for [`CorestoreGroupNotifyHandle::updates_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorestoreGroupUpdatesOptions {
+    /// Inclusive lower bound for the persisted group-update timestamp.
+    pub since: u64,
+    /// Return newest updates first. Pinned Corestore defaults this to `true`.
+    pub reverse: bool,
+}
+
+impl Default for CorestoreGroupUpdatesOptions {
+    fn default() -> Self {
+        Self {
+            since: 0,
+            reverse: true,
+        }
+    }
+}
+
 /// Store-wide `group-active` notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CorestoreGroupActive {
@@ -429,6 +447,27 @@ impl CorestoreGroupNotifyHandle {
     /// Receive the next update for this group topic.
     pub async fn recv(&mut self) -> Option<CorestoreGroupUpdate> {
         self.live.next().await
+    }
+
+    /// Read the latest durable member keys for this group, newest first.
+    ///
+    /// This is the typed bounded equivalent of pinned
+    /// `store.notifyGroup(topic).updates()`.
+    pub fn updates(&self) -> Result<Vec<[u8; 32]>, HypercoreError> {
+        self.updates_with_options(CorestoreGroupUpdatesOptions::default())
+    }
+
+    /// Read durable group member keys using pinned `since` / `reverse` semantics.
+    pub fn updates_with_options(
+        &self,
+        options: CorestoreGroupUpdatesOptions,
+    ) -> Result<Vec<[u8; 32]>, HypercoreError> {
+        let inner = self.inner.upgrade().ok_or_else(|| HypercoreError::SessionClosed {
+            context: "Corestore group notifier is detached from its store".into(),
+        })?;
+        inner
+            .storage
+            .group_updates(self.topic, options.since, options.reverse)
     }
 
     /// Stop receiving group updates. Repeated calls are harmless.
@@ -3159,6 +3198,78 @@ mod tests {
         );
         store.close().await.unwrap();
         assert_eq!(active.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn notify_group_updates_enumerates_persisted_latest_members() {
+        let directory = tempfile::tempdir().unwrap();
+        let group = [0x62; 32];
+        let store = Corestore::open(directory.path()).unwrap();
+
+        let a = store
+            .get(CorestoreGetOptions {
+                name: Some("group-history-a".into()),
+                group: Some(group),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        let a_key = a.key().await.unwrap();
+        a.append(b"a0").await.unwrap();
+        futures_timer::Delay::new(Duration::from_millis(3)).await;
+
+        let b = store
+            .get(CorestoreGetOptions {
+                name: Some("group-history-b".into()),
+                group: Some(group),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        let b_key = b.key().await.unwrap();
+        b.append(b"b0").await.unwrap();
+
+        let handle = store.notify_group(group);
+        assert_eq!(handle.updates().unwrap(), vec![b_key, a_key]);
+        assert_eq!(
+            handle
+                .updates_with_options(CorestoreGroupUpdatesOptions {
+                    since: 0,
+                    reverse: false,
+                })
+                .unwrap(),
+            vec![a_key, b_key]
+        );
+        assert!(
+            handle
+                .updates_with_options(CorestoreGroupUpdatesOptions {
+                    since: u64::MAX,
+                    reverse: true,
+                })
+                .unwrap()
+                .is_empty()
+        );
+
+        // The durable group index stores one latest row per core. Updating A
+        // replaces its old timestamped row and moves it to the front of the
+        // default reverse-ordered view.
+        futures_timer::Delay::new(Duration::from_millis(3)).await;
+        a.append(b"a1").await.unwrap();
+        assert_eq!(handle.updates().unwrap(), vec![a_key, b_key]);
+
+        store.close().await.unwrap();
+
+        let reopened = Corestore::open(directory.path()).unwrap();
+        let persisted = reopened.notify_group(group);
+        assert_eq!(persisted.updates().unwrap(), vec![a_key, b_key]);
+        assert!(
+            reopened
+                .notify_group([0x99; 32])
+                .updates()
+                .unwrap()
+                .is_empty()
+        );
+        reopened.close().await.unwrap();
     }
 
     #[tokio::test]

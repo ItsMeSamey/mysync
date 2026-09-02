@@ -116,6 +116,7 @@ pub use crate::corestore_api::{
     CorestoreFindingPeers, CorestoreGetOptions, CorestoreGroupActive, CorestoreOptions,
     CorestoreSessionOptions, CorestoreTreeCacheOptions,
     CorestoreGroupActiveReceiver, CorestoreGroupNotifyHandle, CorestoreGroupUpdate,
+    CorestoreGroupUpdatesOptions,
     CorestoreProtocolMux, CorestoreReplicationEvent, CorestoreWatchHandle, CorestoreWatchHook,
 };
 pub use crate::core::{

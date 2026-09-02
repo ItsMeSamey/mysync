@@ -500,7 +500,8 @@
           },
           "notifyGroup": {
             "status": "implemented-unverified",
-            "rust": "Corestore::notify_group"
+            "rust": "Corestore::notify_group / CorestoreGroupNotifyHandle::updates",
+            "note": "Live authenticated head notifications are delivered through the typed handle, and updates()/updates_with_options() now enumerate the persisted group index with pinned inclusive since and reverse=true-by-default ordering. Rust returns a bounded typed Vec instead of a JS Readable stream; executable differential validation is still pending."
           },
           "findingPeers": {
             "status": "implemented-unverified",

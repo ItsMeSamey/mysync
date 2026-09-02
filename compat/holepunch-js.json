@@ -529,7 +529,8 @@
           },
           "namespace": {
             "status": "implemented-unverified",
-            "rust": "Corestore::namespace"
+            "rust": "Corestore::namespace / Corestore::namespace_with_options",
+            "note": "namespace_with_options models pinned namespace(name, opts): session constructor overrides are forwarded while the derived child namespace always overrides opts.namespace. Executable JS differential validation is still pending."
           },
           "list": {
             "status": "superior-equivalent",

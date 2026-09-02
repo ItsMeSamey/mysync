@@ -1054,11 +1054,22 @@ impl Corestore {
 
     /// Create a namespaced Corestore session using Corestore JS's Blake2b derivation.
     pub fn namespace(&self, name: impl AsRef<[u8]>) -> Result<Self, HypercoreError> {
+        self.namespace_with_options(name, CorestoreSessionOptions::default())
+    }
+
+    /// Create a namespaced Corestore session with explicit session constructor options.
+    ///
+    /// This mirrors pinned Corestore 7.12.2 `namespace(name, opts)`: the options are
+    /// forwarded to `session(opts)`, but the namespace derived from the current namespace
+    /// and `name` always wins over any `opts.namespace` value.
+    pub fn namespace_with_options(
+        &self,
+        name: impl AsRef<[u8]>,
+        mut options: CorestoreSessionOptions,
+    ) -> Result<Self, HypercoreError> {
         self.ensure_open()?;
-        self.session_with_options(CorestoreSessionOptions {
-            namespace: Some(derive_corestore_namespace(self.namespace, name)?),
-            ..CorestoreSessionOptions::default()
-        })
+        options.namespace = Some(derive_corestore_namespace(self.namespace, name)?);
+        self.session_with_options(options)
     }
 
     /// Derive the deterministic named-core keypair for this namespace.
@@ -2605,7 +2616,32 @@ mod tests {
         assert_eq!(namespaced.manifest_version(), 2);
         assert!(namespaced.active());
 
+        let namespaced_with_options = store
+            .namespace_with_options(
+                "option-space",
+                CorestoreSessionOptions {
+                    // Pinned namespace(name, opts) overwrites this field with the
+                    // namespace derived from the current session and `name`.
+                    namespace: Some([0xff; 32]),
+                    manifest_version: Some(9),
+                    read_only: true,
+                    writable: None,
+                    active: Some(false),
+                    suspend: Some(false),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            namespaced_with_options.namespace_key(),
+            derive_corestore_namespace([0x51; 32], b"option-space").unwrap()
+        );
+        assert_eq!(namespaced_with_options.manifest_version(), 9);
+        assert!(namespaced_with_options.read_only());
+        assert!(!namespaced_with_options.active());
+        assert!(!namespaced_with_options.should_suspend());
+
         overridden.close().await.unwrap();
+        namespaced_with_options.close().await.unwrap();
         namespaced.close().await.unwrap();
         child.close().await.unwrap();
         store.close().await.unwrap();

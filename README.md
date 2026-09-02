@@ -110,6 +110,24 @@ cargo run --no-default-features --features tui --bin centeral-tui
 
 The CI matrix checks Linux, macOS, and Windows.
 
+### Portable offline Cargo dependencies
+
+On a machine with dependency access, package the exact Cargo dependency graph
+into one portable archive:
+
+```bash
+scripts/pack-cargo-offline.sh
+# or choose gzip / a custom destination
+scripts/pack-cargo-offline.sh /tmp/centeral-cargo-offline.tar.gz
+```
+
+The packer resolves an exact `Cargo.lock` in a temporary worktree, runs
+`cargo vendor --versioned-dirs`, and verifies the result with an empty
+`CARGO_HOME` using `cargo fetch --offline --locked`. It does not modify the
+repository. Extract the resulting archive into the same Centeral source tree;
+it supplies `Cargo.lock`, `.cargo/config.toml`, and `vendor/`, after which Cargo
+can be run with `--offline --locked`.
+
 Android build requirements and commands are in [docs/android.md](docs/android.md).
 
 

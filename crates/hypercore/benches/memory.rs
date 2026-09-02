@@ -1,3 +1,4 @@
+use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "async-std")]
@@ -9,7 +10,7 @@ impl criterion::async_executor::AsyncExecutor for AsyncStdExecutor {
         async_std::task::block_on(future)
     }
 }
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use hypercore::{Hypercore, HypercoreBuilder, HypercoreError, Storage};
 use random_access_memory::RandomAccessMemory;
 

@@ -5,6 +5,7 @@ use crate::common::{get_data_dir, js::require_js_data};
 static HYPERBEE_STORAGE_DIR: &str = "with_replaced_values";
 
 #[tokio::test]
+#[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
 async fn with_replaced_values() -> Result<()> {
     require_js_data()?;
     let start = 0;

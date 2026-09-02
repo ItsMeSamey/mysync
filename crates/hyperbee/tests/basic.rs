@@ -7,6 +7,7 @@ use crate::common::js::require_js_data;
 static BASIC_TEST_DATA_STORAGE: &str = "basic";
 
 #[tokio::test]
+#[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
 async fn basic_integration() -> Result<()> {
     require_js_data()?;
     let start = 0;
@@ -26,6 +27,7 @@ async fn basic_integration() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
 async fn no_key() -> Result<()> {
     require_js_data()?;
     let storage_dir = join_paths!(get_data_dir()?, BASIC_TEST_DATA_STORAGE);
@@ -36,6 +38,7 @@ async fn no_key() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
 async fn stream() -> Result<()> {
     use futures::StreamExt;
     require_js_data()?;
@@ -68,6 +71,7 @@ static MORE_HEIGHT_TEST_DATA_STORAGE: &str = "more_height";
 
 #[cfg(feature = "debug")]
 #[tokio::test]
+#[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
 async fn height() -> Result<()> {
     require_js_data()?;
     let storage_dir = join_paths!(get_data_dir()?, MORE_HEIGHT_TEST_DATA_STORAGE);
@@ -82,6 +86,7 @@ static SMALL_TEST_DATA_STORAGE: &str = "alphabet";
 
 #[cfg(feature = "debug")]
 #[tokio::test]
+#[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
 async fn print() -> Result<()> {
     require_js_data()?;
     let storage_dir = join_paths!(get_data_dir()?, SMALL_TEST_DATA_STORAGE);

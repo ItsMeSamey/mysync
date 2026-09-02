@@ -4332,7 +4332,15 @@ mod tests {
         assert_eq!(drive.get("/dedup").await.unwrap().unwrap(), b"helloworld");
         assert!(drive.clear("/dedup").await.unwrap());
         assert!(matches!(
-            drive.get("/dedup").await,
+            drive
+                .get_with_options(
+                    "/dedup",
+                    ReadOptions {
+                        wait: false,
+                        timeout_ms: 0,
+                    },
+                )
+                .await,
             Err(Error::BlockNotAvailable)
         ));
     }
@@ -4403,7 +4411,15 @@ mod tests {
         assert!(drive.clear("/x").await.unwrap());
         assert!(drive.exists("/x").await.unwrap());
         assert!(matches!(
-            drive.get("/x").await,
+            drive
+                .get_with_options(
+                    "/x",
+                    ReadOptions {
+                        wait: false,
+                        timeout_ms: 0,
+                    },
+                )
+                .await,
             Err(Error::BlockNotAvailable)
         ));
     }
@@ -4509,7 +4525,15 @@ mod tests {
         let drive = Hyperdrive::create(temp.path()).await.unwrap();
         assert_eq!(drive.content_key(), content_key);
         assert!(matches!(
-            drive.get("/persisted").await,
+            drive
+                .get_with_options(
+                    "/persisted",
+                    ReadOptions {
+                        wait: false,
+                        timeout_ms: 0,
+                    },
+                )
+                .await,
             Err(Error::BlockNotAvailable)
         ));
     }

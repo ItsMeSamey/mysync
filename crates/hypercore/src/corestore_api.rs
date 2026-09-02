@@ -312,7 +312,8 @@ impl CorestoreGcCandidate {
 #[derive(Debug, Default)]
 struct CorestoreSessionRegistry {
     handles: Vec<SharedCore>,
-    finding: HashMap<u64, Vec<FindingPeers>>,
+    finding_count: usize,
+    finding_guards: Vec<FindingPeers>,
     watch_ids: HashSet<u64>,
     group_active_subscribers: Vec<UnboundedSender<CorestoreGroupActive>>,
 }
@@ -769,7 +770,6 @@ pub struct Corestore {
     should_suspend: bool,
     active: Arc<AtomicBool>,
     session_registry: Arc<StdMutex<CorestoreSessionRegistry>>,
-    next_finding: AtomicU64,
     closed: Arc<AtomicBool>,
     root_session: bool,
     child_registration_id: Option<u64>,
@@ -842,7 +842,6 @@ impl Corestore {
             should_suspend: options.suspend,
             active: Arc::new(AtomicBool::new(options.active)),
             session_registry: Arc::new(StdMutex::new(CorestoreSessionRegistry::default())),
-            next_finding: AtomicU64::new(1),
             closed: Arc::new(AtomicBool::new(false)),
             root_session: true,
             child_registration_id: None,
@@ -1037,7 +1036,6 @@ impl Corestore {
                 .unwrap_or(!cfg!(target_os = "android")),
             active: Arc::new(AtomicBool::new(options.active.unwrap_or(true))),
             session_registry,
-            next_finding: AtomicU64::new(1),
             closed,
             root_session: false,
             child_registration_id: Some(child_registration_id),
@@ -1532,21 +1530,21 @@ impl Corestore {
     /// cores opened during the interval are enrolled automatically.
     pub fn finding_peers(&self) -> Result<CorestoreFindingPeers, HypercoreError> {
         self.ensure_open()?;
-        let id = self.next_finding.fetch_add(1, Ordering::Relaxed);
         let mut registry = self
             .session_registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.ensure_open()?;
-        let guards = registry
-            .handles
-            .iter()
-            .map(SharedCore::finding_peers)
-            .collect();
-        registry.finding.insert(id, guards);
+        registry.finding_count += 1;
+        if registry.finding_count == 1 {
+            registry.finding_guards = registry
+                .handles
+                .iter()
+                .map(SharedCore::finding_peers)
+                .collect();
+        }
         Ok(CorestoreFindingPeers {
             registry: Arc::downgrade(&self.session_registry),
-            id,
             active: true,
         })
     }
@@ -1592,7 +1590,8 @@ impl Corestore {
                 .session_registry
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            registry.finding.clear();
+            registry.finding_count = 0;
+            registry.finding_guards.clear();
             registry.group_active_subscribers.clear();
             std::mem::take(&mut registry.handles)
         };
@@ -1616,7 +1615,8 @@ impl Corestore {
                     let mut registry = registry
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    registry.finding.clear();
+                    registry.finding_count = 0;
+                    registry.finding_guards.clear();
                     registry.watch_ids.clear();
                     registry.group_active_subscribers.clear();
                     handles.extend(std::mem::take(&mut registry.handles));
@@ -1696,8 +1696,8 @@ impl Corestore {
                     let mut registry = registry
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for guards in registry.finding.values_mut() {
-                        guards.push(session.finding_peers());
+                    if registry.finding_count > 0 {
+                        registry.finding_guards.push(session.finding_peers());
                     }
                     registry.handles.push(session);
                 }
@@ -2095,7 +2095,6 @@ fn publish_group_update(
 #[derive(Debug)]
 pub struct CorestoreFindingPeers {
     registry: Weak<StdMutex<CorestoreSessionRegistry>>,
-    id: u64,
     active: bool,
 }
 
@@ -2109,11 +2108,16 @@ impl CorestoreFindingPeers {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
-        registry
+        let mut registry = registry
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .finding
-            .remove(&self.id);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if registry.finding_count == 0 {
+            return;
+        }
+        registry.finding_count -= 1;
+        if registry.finding_count == 0 {
+            registry.finding_guards.clear();
+        }
     }
 }
 
@@ -4017,30 +4021,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finding_peers_tracks_only_sessions_from_the_calling_store() {
+    async fn finding_peers_is_session_scoped_and_nested_calls_share_guards() {
         let directory = tempfile::tempdir().unwrap();
         let store = Corestore::open(directory.path()).unwrap();
-        let mut finding = store.finding_peers().unwrap();
-        assert_eq!(
-            store
-                .session_registry
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .finding[&finding.id]
-                .len(),
-            0
-        );
-
         let _root_core = store.get_by_name("root").await.unwrap();
-        assert_eq!(
-            store
+
+        let mut first = store.finding_peers().unwrap();
+        {
+            let registry = store
                 .session_registry
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .finding[&finding.id]
-                .len(),
-            1
-        );
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(registry.finding_count, 1);
+            assert_eq!(registry.finding_guards.len(), 1);
+        }
+
+        let mut second = store.finding_peers().unwrap();
+        {
+            let registry = store
+                .session_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(registry.finding_count, 2);
+            assert_eq!(
+                registry.finding_guards.len(),
+                1,
+                "nested Corestore findingPeers calls share one underlying guard per session"
+            );
+        }
+
+        let _late_root_core = store.get_by_name("late-root").await.unwrap();
+        {
+            let registry = store
+                .session_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(registry.finding_count, 2);
+            assert_eq!(registry.finding_guards.len(), 2);
+        }
 
         let sibling = store.session().unwrap();
         let _sibling_core = sibling.get_by_name("sibling").await.unwrap();
@@ -4049,21 +4067,30 @@ mod tests {
                 .session_registry
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .finding[&finding.id]
+                .finding_guards
                 .len(),
-            1,
+            2,
             "Corestore JS findingPeers is scoped to one Corestore session"
         );
 
-        finding.done();
-        assert!(
-            store
+        first.done();
+        {
+            let registry = store
                 .session_registry
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .finding
-                .is_empty()
-        );
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(registry.finding_count, 1);
+            assert_eq!(registry.finding_guards.len(), 2);
+        }
+        second.done();
+        {
+            let registry = store
+                .session_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(registry.finding_count, 0);
+            assert!(registry.finding_guards.is_empty());
+        }
         store.close().await.unwrap();
     }
 
@@ -4113,7 +4140,8 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             assert!(registry.handles.is_empty());
-            assert!(registry.finding.is_empty());
+            assert_eq!(registry.finding_count, 0);
+            assert!(registry.finding_guards.is_empty());
         }
         assert!(matches!(
             child.get_by_name("other").await,

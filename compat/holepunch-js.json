@@ -506,7 +506,8 @@
           },
           "findingPeers": {
             "status": "implemented-unverified",
-            "rust": "Corestore::finding_peers"
+            "rust": "Corestore::finding_peers",
+            "note": "Nested calls now mirror pinned FindingPeers count semantics: the first call installs one underlying guard per current Hypercore session, later nested calls only increment the Corestore-local count, newly opened sessions add one guard while the count is nonzero, and only the final done()/drop drains the guard set. Each Corestore session keeps an independent FindingPeers state and close drains it; executable JS differential validation is still pending."
           },
           "audit": {
             "status": "implemented-unverified",

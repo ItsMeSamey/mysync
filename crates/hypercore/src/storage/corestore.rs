@@ -968,9 +968,14 @@ impl CorestoreHandle {
                 if index & 1 == 0 {
                     continue;
                 }
-                let mut iter = flat_tree::Iterator::new(index);
-                let left_index = iter.left_child();
-                let right_index = iter.right_child();
+                let left_index = flat_tree::left_child(index).ok_or_else(|| HypercoreError::CorruptStorage {
+                    store: Store::Tree,
+                    context: Some(format!("Corestore audit internal node {index} has no left child")),
+                })?;
+                let right_index = flat_tree::right_child(index).ok_or_else(|| HypercoreError::CorruptStorage {
+                    store: Store::Tree,
+                    context: Some(format!("Corestore audit internal node {index} has no right child")),
+                })?;
                 let left = audit_tree_meta(self.inner.as_ref(), data_pointer, left_index)?;
                 let right = audit_tree_meta(self.inner.as_ref(), data_pointer, right_index)?;
                 if audit_bad_tree(parent, left_index, left, right_index, right)? {
@@ -3913,9 +3918,14 @@ fn tree_node_size_lazy(
             context: Some(format!("Missing leaf size for Corestore tree node {index}")),
         });
     }
-    let mut iter = flat_tree::Iterator::new(index);
-    let left = iter.left_child();
-    let right = iter.right_child();
+    let left = flat_tree::left_child(index).ok_or_else(|| HypercoreError::CorruptStorage {
+        store: Store::Tree,
+        context: Some(format!("Corestore internal tree node {index} has no left child")),
+    })?;
+    let right = flat_tree::right_child(index).ok_or_else(|| HypercoreError::CorruptStorage {
+        store: Store::Tree,
+        context: Some(format!("Corestore internal tree node {index} has no right child")),
+    })?;
     tree_node_size_lazy(reader, data_pointer, dependencies, cache, left)?
         .checked_add(tree_node_size_lazy(
             reader,

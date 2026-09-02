@@ -5756,6 +5756,7 @@ impl SharedCore {
         index: u64,
         options: ReadOptions,
     ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        self.ensure_open()?;
         self.rebase_branch_if_parent_changed().await?;
         let onseq = self
             .local

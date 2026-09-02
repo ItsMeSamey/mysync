@@ -1228,7 +1228,7 @@ impl Corestore {
         self.ensure_open()?;
         let _opening = self.inner.opening.lock().await;
         self.ensure_open()?;
-        Ok(self.collect_expired_roots())
+        Ok(self.collect_expired_roots().await)
     }
 
     /// Suspend physical Corestore storage I/O shared by every session of this store.
@@ -1281,7 +1281,7 @@ impl Corestore {
 
         let _opening = self.inner.opening.lock().await;
         self.ensure_open()?;
-        self.collect_expired_roots();
+        self.collect_expired_roots().await;
 
         // Corestore's `_auth(discoveryKey, opts)` deliberately allows overlapping
         // selectors. A name-resolved alias wins first; otherwise `opts.discoveryKey`
@@ -1718,7 +1718,7 @@ impl Corestore {
         );
     }
 
-    fn collect_expired_roots(&self) -> usize {
+    async fn collect_expired_roots(&self) -> usize {
         let now = Instant::now();
         let expired = self
             .inner
@@ -1770,6 +1770,12 @@ impl Corestore {
                     .insert(discovery_key, Instant::now());
                 continue;
             }
+
+            // CoreTracker closes the underlying Core before removing it from the
+            // tracker, and removes it even if close rejects. Explicitly close the
+            // hidden Rust root as well so weak sessions are passively retired and
+            // pending storage state is flushed before the registry entry disappears.
+            let _ = root.close().await;
             self.inner
                 .registry
                 .lock()
@@ -3279,6 +3285,89 @@ mod tests {
             2
         );
         reopened.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resource_gc_closes_weak_sessions_created_from_watched_core() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let watched = Arc::new(StdMutex::new(None::<SharedCore>));
+        let watched_for_hook = Arc::clone(&watched);
+        let _watcher = store
+            .watch(CorestoreWatchHook::new(move |core| {
+                *watched_for_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(core);
+            }))
+            .unwrap();
+
+        let direct = store.get_by_name("gc-weak-watch").await.unwrap();
+        let watched_root = watched
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap();
+        let weak = watched_root
+            .session(SessionOptions {
+                weak: Some(true),
+                active: Some(false),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(weak.weak());
+        assert!(!weak.closed());
+
+        direct.close().await.unwrap();
+        futures_timer::Delay::new(Duration::from_millis(35)).await;
+        assert_eq!(store.collect_garbage().await.unwrap(), 1);
+        assert!(watched_root.closed());
+        assert!(weak.closed(), "weak watcher session must close with CoreTracker GC");
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resource_gc_respects_strong_sessions_created_from_watched_core() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let watched = Arc::new(StdMutex::new(None::<SharedCore>));
+        let watched_for_hook = Arc::clone(&watched);
+        let _watcher = store
+            .watch(CorestoreWatchHook::new(move |core| {
+                *watched_for_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(core);
+            }))
+            .unwrap();
+
+        let direct = store.get_by_name("gc-strong-watch").await.unwrap();
+        let watched_root = watched
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap();
+        let external = watched_root
+            .session(SessionOptions {
+                weak: Some(false),
+                active: Some(false),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap();
+
+        direct.close().await.unwrap();
+        futures_timer::Delay::new(Duration::from_millis(35)).await;
+        assert_eq!(store.collect_garbage().await.unwrap(), 0);
+        assert!(!external.closed());
+        assert!(!watched_root.closed());
+
+        external.close().await.unwrap();
+        futures_timer::Delay::new(Duration::from_millis(35)).await;
+        assert_eq!(store.collect_garbage().await.unwrap(), 1);
+        assert!(watched_root.closed());
+
         store.close().await.unwrap();
     }
 

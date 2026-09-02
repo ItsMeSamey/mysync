@@ -3967,6 +3967,14 @@ impl SharedCore {
     }
 
     pub(crate) fn idle_for_corestore_gc(&self) -> bool {
+        // The Corestore-owned hidden root is one strong session. Any additional
+        // strong session created from a watch callback or other direct SharedCore
+        // access must keep the underlying Core alive just like Hypercore's
+        // Core.hasSession() prevents CoreTracker GC. Weak sessions deliberately do
+        // not block GC and are closed when the hidden root is retired.
+        if self.family.strong_sessions.load(Ordering::Acquire) > 1 {
+            return false;
+        }
         let Some(_root) = self.family.root.try_lock() else {
             return false;
         };

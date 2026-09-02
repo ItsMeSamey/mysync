@@ -350,9 +350,7 @@ fn java_string(env: &mut Env<'_>, value: Result<String, String>) -> jstring {
 }
 
 fn rust_string(env: &mut Env<'_>, value: &JString<'_>) -> Result<String, String> {
-    env.get_string(value)
-        .map(Into::into)
-        .map_err(|error| error.to_string())
+    value.try_to_string(env).map_err(|error| error.to_string())
 }
 
 fn jni_entry<'local>(

@@ -45,7 +45,7 @@ pub enum SecretstreamError {
 fn hchacha20_subkey(key: &[u8; KEYBYTES], input: &[u8; 16]) -> [u8; KEYBYTES] {
     let out = hchacha::<R20>(&(*key).into(), &(*input).into());
     let mut subkey = [0u8; 32];
-    subkey.copy_from_slice(out.as_slice());
+    subkey.copy_from_slice(out.as_ref());
     subkey
 }
 

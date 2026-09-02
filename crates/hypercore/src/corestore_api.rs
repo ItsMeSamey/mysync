@@ -126,9 +126,14 @@ pub struct CorestoreSessionOptions {
 }
 
 #[cfg(not(test))]
+const CORE_GC_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const CORE_GC_INTERVAL: Duration = Duration::from_millis(8);
+#[cfg(not(test))]
 const CORE_GC_GRACE: Duration = Duration::from_secs(6);
 #[cfg(test)]
-const CORE_GC_GRACE: Duration = Duration::from_millis(25);
+const CORE_GC_GRACE: Duration = Duration::from_millis(24);
+const CORE_GC_EVICT_STRIKE: u8 = 4;
 
 /// Options forwarded by [`Corestore::get`] when opening a Hypercore.
 #[derive(Debug, Clone)]
@@ -289,6 +294,21 @@ struct CorestoreRegistry {
     roots: HashMap<[u8; 32], SharedCore>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CorestoreGcCandidate {
+    since: Instant,
+    strikes: u8,
+}
+
+impl CorestoreGcCandidate {
+    fn first_strike() -> Self {
+        Self {
+            since: Instant::now(),
+            strikes: 1,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct CorestoreSessionRegistry {
     handles: Vec<SharedCore>,
@@ -315,7 +335,8 @@ struct CorestoreInner {
         StdMutex<HashMap<[u8; 32], HashMap<u64, UnboundedSender<CorestoreGroupUpdate>>>>,
     next_group_notifier: AtomicU64,
     core_session_counts: StdMutex<HashMap<[u8; 32], usize>>,
-    gc_candidates: StdMutex<HashMap<[u8; 32], Instant>>,
+    gc_candidates: StdMutex<HashMap<[u8; 32], CorestoreGcCandidate>>,
+    gc_worker_running: AtomicBool,
     corestores: StdMutex<Vec<CorestoreChildRegistration>>,
     next_corestore: AtomicU64,
     closed: AtomicBool,
@@ -809,6 +830,7 @@ impl Corestore {
                 next_group_notifier: AtomicU64::new(1),
                 core_session_counts: StdMutex::new(HashMap::new()),
                 gc_candidates: StdMutex::new(HashMap::new()),
+                gc_worker_running: AtomicBool::new(false),
                 corestores: StdMutex::new(Vec::new()),
                 next_corestore: AtomicU64::new(1),
                 closed: AtomicBool::new(false),
@@ -1222,13 +1244,13 @@ impl Corestore {
     /// Evict idle underlying cores whose Corestore GC grace period has elapsed.
     ///
     /// Corestore 7.12.2 keeps an idle core for roughly six seconds before closing it. Rust
-    /// performs the same strike-compatible eviction lazily on store activity; callers that
-    /// need deterministic reclamation can invoke this sweep explicitly.
+    /// runs the same close-before-delete reclamation automatically from a lazy root-scoped
+    /// worker; callers that need deterministic reclamation can also invoke this sweep explicitly.
     pub async fn collect_garbage(&self) -> Result<usize, HypercoreError> {
         self.ensure_open()?;
         let _opening = self.inner.opening.lock().await;
         self.ensure_open()?;
-        Ok(self.collect_expired_roots().await)
+        Ok(collect_expired_roots_inner(&self.inner).await)
     }
 
     /// Suspend physical Corestore storage I/O shared by every session of this store.
@@ -1281,7 +1303,7 @@ impl Corestore {
 
         let _opening = self.inner.opening.lock().await;
         self.ensure_open()?;
-        self.collect_expired_roots().await;
+        collect_expired_roots_inner(&self.inner).await;
 
         // Corestore's `_auth(discoveryKey, opts)` deliberately allows overlapping
         // selectors. A name-resolved alias wins first; otherwise `opts.discoveryKey`
@@ -1712,85 +1734,13 @@ impl Corestore {
                         .gc_candidates
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(discovery_key, Instant::now());
+                        .insert(discovery_key, CorestoreGcCandidate::first_strike());
+                    start_core_gc_worker(&inner);
                 }
             },
         );
     }
 
-    async fn collect_expired_roots(&self) -> usize {
-        let now = Instant::now();
-        let expired = self
-            .inner
-            .gc_candidates
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .filter_map(|(key, since)| {
-                (now.saturating_duration_since(*since) >= CORE_GC_GRACE).then_some(*key)
-            })
-            .collect::<Vec<_>>();
-        let mut removed = 0;
-        for discovery_key in expired {
-            if self
-                .inner
-                .core_session_counts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains_key(&discovery_key)
-            {
-                self.inner
-                    .gc_candidates
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&discovery_key);
-                continue;
-            }
-            let root = self
-                .inner
-                .registry
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .roots
-                .get(&discovery_key)
-                .cloned();
-            let Some(root) = root else {
-                self.inner
-                    .gc_candidates
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&discovery_key);
-                continue;
-            };
-            if !root.idle_for_corestore_gc() {
-                self.inner
-                    .gc_candidates
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(discovery_key, Instant::now());
-                continue;
-            }
-
-            // CoreTracker closes the underlying Core before removing it from the
-            // tracker, and removes it even if close rejects. Explicitly close the
-            // hidden Rust root as well so weak sessions are passively retired and
-            // pending storage state is flushed before the registry entry disappears.
-            let _ = root.close().await;
-            self.inner
-                .registry
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .roots
-                .remove(&discovery_key);
-            self.inner
-                .gc_candidates
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&discovery_key);
-            removed += 1;
-        }
-        removed
-    }
 
     fn notify_watchers(&self, core: &SharedCore) {
         notify_watchers_inner(&self.inner, core);
@@ -1833,6 +1783,207 @@ impl Corestore {
             });
         }
         Ok(())
+    }
+}
+
+async fn collect_expired_roots_inner(inner: &Arc<CorestoreInner>) -> usize {
+    let now = Instant::now();
+    let expired = inner
+        .gc_candidates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter_map(|(key, candidate)| {
+            (now.saturating_duration_since(candidate.since) >= CORE_GC_GRACE).then_some(*key)
+        })
+        .collect::<Vec<_>>();
+    collect_gc_roots(inner, expired).await
+}
+
+async fn collect_gc_roots(inner: &Arc<CorestoreInner>, candidates: Vec<[u8; 32]>) -> usize {
+    let mut removed = 0;
+    for discovery_key in candidates {
+        if inner
+            .core_session_counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&discovery_key)
+        {
+            inner
+                .gc_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&discovery_key);
+            continue;
+        }
+        let root = inner
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .roots
+            .get(&discovery_key)
+            .cloned();
+        let Some(root) = root else {
+            inner
+                .gc_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&discovery_key);
+            continue;
+        };
+        if !root.idle_for_corestore_gc() {
+            inner
+                .gc_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(discovery_key, CorestoreGcCandidate::first_strike());
+            continue;
+        }
+
+        // CoreTracker closes the underlying Core before removing it from the
+        // tracker, and removes it even if close rejects. Explicitly close the
+        // hidden Rust root as well so weak sessions are passively retired and
+        // pending storage state is flushed before the registry entry disappears.
+        let _ = root.close().await;
+        inner
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .roots
+            .remove(&discovery_key);
+        inner
+            .gc_candidates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&discovery_key);
+        removed += 1;
+    }
+    removed
+}
+
+fn advance_core_gc_strikes(
+    candidates: &mut HashMap<[u8; 32], CorestoreGcCandidate>,
+) -> Vec<[u8; 32]> {
+    candidates
+        .iter_mut()
+        .filter_map(|(key, candidate)| {
+            candidate.strikes = candidate.strikes.saturating_add(1);
+            (candidate.strikes >= CORE_GC_EVICT_STRIKE).then_some(*key)
+        })
+        .collect()
+}
+
+fn start_core_gc_worker(inner: &Arc<CorestoreInner>) {
+    if inner.closed.load(Ordering::Acquire) {
+        return;
+    }
+    if inner
+        .gc_worker_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let weak = Arc::downgrade(inner);
+    if std::thread::Builder::new()
+        .name("hypercore-corestore-gc".into())
+        .spawn(move || corestore_gc_worker(weak))
+        .is_err()
+    {
+        inner.gc_worker_running.store(false, Ordering::Release);
+    }
+}
+
+fn corestore_gc_worker(weak: Weak<CorestoreInner>) {
+    loop {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        if inner.closed.load(Ordering::Acquire) {
+            inner.gc_worker_running.store(false, Ordering::Release);
+            return;
+        }
+
+        let has_candidates = !inner
+            .gc_candidates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty();
+        if !has_candidates {
+            // Publish the stopped state before the final candidate check. If an
+            // idle transition races this handoff it either starts a replacement
+            // worker or this worker reacquires ownership and keeps running.
+            inner.gc_worker_running.store(false, Ordering::Release);
+            if inner.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let has_candidates = !inner
+                .gc_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty();
+            if !has_candidates {
+                return;
+            }
+            if inner
+                .gc_worker_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            continue;
+        }
+
+        // Pinned CoreTracker uses one shared two-second interval. Each newly idle
+        // core starts at strike 1 and every shared tick advances all candidates;
+        // strike 4 closes it. Consequently the first candidate waits ~6 seconds,
+        // while candidates joining an already-running interval can wait ~4-6.
+        std::thread::sleep(CORE_GC_INTERVAL);
+        if inner.closed.load(Ordering::Acquire) {
+            inner.gc_worker_running.store(false, Ordering::Release);
+            return;
+        }
+
+        block_on_corestore_gc(async {
+            let _opening = inner.opening.lock().await;
+            if inner.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let ready = {
+                let mut candidates = inner
+                    .gc_candidates
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                advance_core_gc_strikes(&mut candidates)
+            };
+            collect_gc_roots(&inner, ready).await;
+        });
+    }
+}
+
+struct CorestoreGcThreadWaker(std::thread::Thread);
+
+impl std::task::Wake for CorestoreGcThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on_corestore_gc<F: Future>(future: F) -> F::Output {
+    let waker = std::task::Waker::from(Arc::new(CorestoreGcThreadWaker(std::thread::current())));
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut future = Box::pin(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(output) => return output,
+            std::task::Poll::Pending => std::thread::park(),
+        }
     }
 }
 
@@ -1995,6 +2146,46 @@ mod tests {
                 }),
             }
         }
+    }
+
+    async fn wait_for_root_eviction(store: &Corestore, discovery_key: [u8; 32]) {
+        for _ in 0..40 {
+            if !store
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .roots
+                .contains_key(&discovery_key)
+            {
+                return;
+            }
+            futures_timer::Delay::new(Duration::from_millis(5)).await;
+        }
+        panic!("Corestore GC worker did not evict idle core within test deadline");
+    }
+
+    #[test]
+    fn resource_gc_shared_interval_advances_all_candidates_by_strike() {
+        let first = [0x71; 32];
+        let second = [0x72; 32];
+        let mut candidates = HashMap::new();
+        candidates.insert(first, CorestoreGcCandidate::first_strike());
+
+        assert!(advance_core_gc_strikes(&mut candidates).is_empty());
+        assert_eq!(candidates[&first].strikes, 2);
+
+        candidates.insert(second, CorestoreGcCandidate::first_strike());
+        assert!(advance_core_gc_strikes(&mut candidates).is_empty());
+        assert_eq!(candidates[&first].strikes, 3);
+        assert_eq!(candidates[&second].strikes, 2);
+
+        assert_eq!(advance_core_gc_strikes(&mut candidates), vec![first]);
+        assert_eq!(candidates[&first].strikes, 4);
+        assert_eq!(candidates[&second].strikes, 3);
+        let mut ready = advance_core_gc_strikes(&mut candidates);
+        ready.sort();
+        assert_eq!(ready, vec![first, second]);
     }
 
     #[tokio::test]
@@ -2487,11 +2678,11 @@ mod tests {
         .unwrap();
         let first = store.get_by_name("stable-manifest").await.unwrap();
         let key = first.key().await.unwrap();
+        let discovery = first.discovery_key().await.unwrap();
         assert_eq!(first.manifest().await.unwrap().unwrap().version, 1);
         first.close().await.unwrap();
 
-        futures_timer::Delay::new(Duration::from_millis(35)).await;
-        assert_eq!(store.collect_garbage().await.unwrap(), 1);
+        wait_for_root_eviction(&store, discovery).await;
         store.set_manifest_version(2);
 
         let reopened = store.get_by_name("stable-manifest").await.unwrap();
@@ -3172,8 +3363,7 @@ mod tests {
         let key = core.key().await.unwrap();
         let discovery = core.discovery_key().await.unwrap();
         core.close().await.unwrap();
-        futures_timer::Delay::new(Duration::from_millis(35)).await;
-        assert_eq!(store.collect_garbage().await.unwrap(), 1);
+        wait_for_root_eviction(&store, discovery).await;
         assert!(
             !store
                 .inner
@@ -3243,12 +3433,20 @@ mod tests {
             1
         );
         assert_eq!(store.collect_garbage().await.unwrap(), 0);
+        futures_timer::Delay::new(Duration::from_millis(35)).await;
+        assert!(!reopened.closed(), "reopening inside the grace window must cancel GC");
+        assert_eq!(
+            *seen.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            1
+        );
         reopened.close().await.unwrap();
+        wait_for_root_eviction(&store, first_discovery).await;
         store.close().await.unwrap();
     }
 
     #[tokio::test]
-    async fn resource_gc_evicts_idle_core_after_grace_window() {
+    async fn resource_gc_evicts_idle_core_automatically_after_grace_window() {
         let directory = tempfile::tempdir().unwrap();
         let store = Corestore::open(directory.path()).unwrap();
         let seen = Arc::new(StdMutex::new(0usize));
@@ -3264,9 +3462,8 @@ mod tests {
         let first = store.get_by_name("gc-evict").await.unwrap();
         let discovery = first.discovery_key().await.unwrap();
         first.close().await.unwrap();
-        futures_timer::Delay::new(Duration::from_millis(35)).await;
+        wait_for_root_eviction(&store, discovery).await;
 
-        assert_eq!(store.collect_garbage().await.unwrap(), 1);
         assert!(
             !store
                 .inner
@@ -3318,10 +3515,10 @@ mod tests {
             .unwrap();
         assert!(weak.weak());
         assert!(!weak.closed());
+        let discovery = direct.discovery_key().await.unwrap();
 
         direct.close().await.unwrap();
-        futures_timer::Delay::new(Duration::from_millis(35)).await;
-        assert_eq!(store.collect_garbage().await.unwrap(), 1);
+        wait_for_root_eviction(&store, discovery).await;
         assert!(watched_root.closed());
         assert!(weak.closed(), "weak watcher session must close with CoreTracker GC");
 
@@ -3356,6 +3553,7 @@ mod tests {
             })
             .await
             .unwrap();
+        let discovery = direct.discovery_key().await.unwrap();
 
         direct.close().await.unwrap();
         futures_timer::Delay::new(Duration::from_millis(35)).await;
@@ -3364,8 +3562,7 @@ mod tests {
         assert!(!watched_root.closed());
 
         external.close().await.unwrap();
-        futures_timer::Delay::new(Duration::from_millis(35)).await;
-        assert_eq!(store.collect_garbage().await.unwrap(), 1);
+        wait_for_root_eviction(&store, discovery).await;
         assert!(watched_root.closed());
 
         store.close().await.unwrap();

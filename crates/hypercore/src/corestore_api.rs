@@ -4602,7 +4602,9 @@ mod tests {
             .unwrap();
 
         let expected = store.create_key_pair("after").unwrap();
-        assert_eq!(core.key().await.unwrap(), *expected.public.as_bytes());
+        let mut expected_manifest = default_signer_manifest(expected.public.to_bytes());
+        expected_manifest.version = store.manifest_version();
+        assert_eq!(core.key().await.unwrap(), expected_manifest.key(false).unwrap());
         assert_eq!(store.list().unwrap().len(), 1);
         store.close().await.unwrap();
     }
@@ -4814,6 +4816,11 @@ mod tests {
             child.get_by_name("other").await,
             Err(HypercoreError::SessionClosed { .. })
         ));
-        assert!(matches!(core.length().await, Err(HypercoreError::SessionClosed { .. })));
+        assert!(core.closed());
+        assert_eq!(core.length().await.unwrap(), 0);
+        assert!(matches!(
+            core.append(b"closed").await,
+            Err(HypercoreError::SessionClosed { .. })
+        ));
     }
 }

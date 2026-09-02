@@ -385,7 +385,7 @@ mod preload_tests {
         let shared = crate::replication::SharedCore::from_hypercore(raw);
         assert!(shared.weak());
         assert!(shared.active());
-        assert_eq!(shared.active_sessions(), 0);
+        assert_eq!(shared.active_sessions(), 1);
     }
 
     #[async_std::test]

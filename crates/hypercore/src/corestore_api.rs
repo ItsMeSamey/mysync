@@ -1390,18 +1390,22 @@ impl Corestore {
                 .get(&dkey)
                 .cloned()
         {
+            if let Some(group) = options.group {
+                // Corestore 7.12.2 resumes a tracked Core with
+                // `resumeGroup(core, group).catch(noop)`: an ungrouped Core may
+                // acquire the requested group, but a conflicting request against
+                // an already-grouped Core is intentionally ignored and must not
+                // prevent the new Hypercore session from opening.
+                if root.group().await?.is_none() {
+                    let _ = root.set_group(group).await;
+                }
+            }
             let session = if options.exclusive {
                 root.exclusive_session(session_options).await?
             } else {
                 root.session(session_options).await?
             };
             self.install_core_session_tracker(dkey, &session);
-            if let Some(group) = options.group {
-                if let Err(error) = session.set_group(group).await {
-                    let _ = session.close().await;
-                    return Err(error);
-                }
-            }
             return Ok(session);
         }
 
@@ -3451,6 +3455,45 @@ mod tests {
                 .is_empty()
         );
         reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tracked_core_group_resume_ignores_conflicts_like_javascript() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Corestore::open(directory.path()).unwrap();
+        let first_group = [0x71; 32];
+        let conflicting_group = [0x72; 32];
+
+        // A group supplied after the underlying Core is already tracked should
+        // attach when the Core has no group yet.
+        let ungrouped = store.get_by_name("group-resume").await.unwrap();
+        assert_eq!(ungrouped.group().await.unwrap(), None);
+        let grouped = store
+            .get(CorestoreGetOptions {
+                name: Some("group-resume".into()),
+                group: Some(first_group),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(grouped.group().await.unwrap(), Some(first_group));
+
+        // Pinned CoreTracker.resume() runs resumeGroup(...).catch(noop). A
+        // conflicting later request therefore keeps the existing membership
+        // and still returns a usable Hypercore session.
+        let conflicting = store
+            .get(CorestoreGetOptions {
+                name: Some("group-resume".into()),
+                group: Some(conflicting_group),
+                ..CorestoreGetOptions::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(conflicting.group().await.unwrap(), Some(first_group));
+        conflicting.append(b"still-open").await.unwrap();
+        assert_eq!(ungrouped.group().await.unwrap(), Some(first_group));
+
+        store.close().await.unwrap();
     }
 
     #[tokio::test]

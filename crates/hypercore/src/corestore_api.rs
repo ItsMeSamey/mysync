@@ -371,6 +371,10 @@ impl CorestoreWatchHook {
     fn call(&self, core: SharedCore) {
         (self.0)(core);
     }
+
+    fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// Active registration returned by [`Corestore::watch`].
@@ -917,17 +921,35 @@ impl Corestore {
         callback: CorestoreWatchHook,
     ) -> Result<CorestoreWatchHandle, HypercoreError> {
         self.ensure_open()?;
-        let id = self.inner.next_watcher.fetch_add(1, Ordering::Relaxed);
-        self.inner
+        let mut watchers = self
+            .inner
             .watchers
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(id, callback);
-        self.session_registry
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut registry = self
+            .session_registry
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .watch_ids
-            .insert(id);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Pinned Corestore stores callbacks in a per-session Set. Re-registering
+        // the same function on one Corestore instance is therefore idempotent,
+        // while registering it on a sibling session remains independent.
+        if let Some(id) = registry.watch_ids.iter().copied().find(|id| {
+            watchers
+                .get(id)
+                .is_some_and(|existing| existing.ptr_eq(&callback))
+        }) {
+            return Ok(CorestoreWatchHandle {
+                inner: Arc::downgrade(&self.inner),
+                session_registry: Arc::downgrade(&self.session_registry),
+                id,
+                active: true,
+            });
+        }
+
+        let id = self.inner.next_watcher.fetch_add(1, Ordering::Relaxed);
+        watchers.insert(id, callback);
+        registry.watch_ids.insert(id);
         Ok(CorestoreWatchHandle {
             inner: Arc::downgrade(&self.inner),
             session_registry: Arc::downgrade(&self.session_registry),
@@ -3313,6 +3335,48 @@ mod tests {
             2
         );
         store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_watch_callback_is_idempotent_per_corestore_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Corestore::open(directory.path()).unwrap();
+        let child = root.session().unwrap();
+        let seen = Arc::new(StdMutex::new(0usize));
+        let seen_for_hook = Arc::clone(&seen);
+        let hook = CorestoreWatchHook::new(move |_| {
+            *seen_for_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        });
+
+        let first = root.watch(hook.clone()).unwrap();
+        let duplicate = root.watch(hook.clone()).unwrap();
+        let child_watch = child.watch(hook).unwrap();
+
+        let _core = root.get_by_name("watch-set-dedup").await.unwrap();
+        assert_eq!(
+            *seen.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            2,
+            "one callback per Corestore session, not per duplicate registration"
+        );
+
+        // Dropping either duplicate handle is equivalent to JS unwatch(fn): the
+        // single Set entry for this Corestore instance disappears.
+        drop(duplicate);
+        let _next = root.get_by_name("watch-set-after-unwatch").await.unwrap();
+        assert_eq!(
+            *seen.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            3,
+            "only the child Corestore registration should remain"
+        );
+
+        drop(first);
+        drop(child_watch);
+        child.close().await.unwrap();
+        root.close().await.unwrap();
     }
 
     #[tokio::test]

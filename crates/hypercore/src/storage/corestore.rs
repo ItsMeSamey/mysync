@@ -1531,7 +1531,10 @@ struct CorestoreDbAccess<'a> {
 impl Deref for CorestoreDbAccess<'_> {
     type Target = DB;
 
+    #[allow(clippy::expect_used)]
     fn deref(&self) -> &Self::Target {
+        // `CorestoreDb::access` checks this exact guard before constructing
+        // the wrapper. The held read guard prevents the Option from changing.
         self.guard
             .as_ref()
             .expect("CorestoreDbAccess is only constructed for an open database")
@@ -4310,7 +4313,7 @@ impl CorestoreTreeCache {
                 };
             let (stop_tx, stop_rx) = mpsc::channel();
             let weak = Arc::downgrade(&cache);
-            let worker = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("corestore-tree-cache-gc".into())
                 .spawn(move || {
                     loop {
@@ -4324,10 +4327,15 @@ impl CorestoreTreeCache {
                             }
                         }
                     }
-                })
-                .expect("Corestore tree-cache GC worker should spawn");
-            *lock_unpoison(&cache.gc_stop) = Some(stop_tx);
-            *lock_unpoison(&cache.gc_worker) = Some(worker);
+                }) {
+                Ok(worker) => {
+                    *lock_unpoison(&cache.gc_stop) = Some(stop_tx);
+                    *lock_unpoison(&cache.gc_worker) = Some(worker);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "failed to start Corestore tree-cache GC worker; max-age rotation disabled");
+                }
+            }
         }
 
         cache

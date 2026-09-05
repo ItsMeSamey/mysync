@@ -1,7 +1,4 @@
-use blake2::{
-    Blake2b, Blake2bMac, Digest,
-    digest::{KeyInit, Mac, consts::U32},
-};
+use blake2::{Blake2b, Digest, digest::consts::U32};
 
 type Blake2b256 = Blake2b<U32>;
 use salsa20::{
@@ -149,7 +146,7 @@ impl DefaultEncryption {
         let block_key = if options.block {
             *encryption_key
         } else if options.compat {
-            keyed_hash(hypercore_key, encryption_key)
+            super::hash::keyed_hash_32(hypercore_key, encryption_key)
         } else {
             Self::block_encryption_key(hypercore_key, encryption_key)
         };
@@ -258,17 +255,6 @@ fn hash_batch(parts: &[&[u8]]) -> [u8; 32] {
         Digest::update(&mut hasher, part);
     }
     let bytes = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    out
-}
-
-fn keyed_hash(key: &[u8], data: &[u8]) -> [u8; 32] {
-    type Blake2bMac256 = Blake2bMac<U32>;
-    let mut mac = <Blake2bMac256 as KeyInit>::new_from_slice(key)
-        .expect("Hypercore keys are valid Blake2b keys");
-    Mac::update(&mut mac, data);
-    let bytes = mac.finalize().into_bytes();
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     out

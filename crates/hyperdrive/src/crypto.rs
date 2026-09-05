@@ -1,16 +1,9 @@
-use blake2::Blake2bMac;
-use blake2::digest::{KeyInit, Mac, consts::U32};
-use blake2::{Blake2b, Digest};
+use blake2::{Blake2b, Digest, digest::consts::U32};
 use hypercore::{Manifest, ManifestSigner};
-
-type Blake2bMac256 = Blake2bMac<U32>;
 
 /// Hypercore discovery-key derivation used by JavaScript `hypercore-crypto`.
 pub fn discovery_key(public_key: &[u8; 32]) -> [u8; 32] {
-    let mut mac = <Blake2bMac256 as KeyInit>::new_from_slice(public_key)
-        .expect("32-byte Hypercore key is a valid Blake2b MAC key");
-    mac.update(b"hypercore");
-    mac.finalize().into_bytes().into()
+    hypercore::discovery_key(public_key)
 }
 
 /// Derive the blobs manifest used by Hyperdrive 13 for a non-compat metadata core.

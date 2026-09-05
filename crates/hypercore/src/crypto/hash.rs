@@ -84,6 +84,13 @@ const REPLICATE_RESPONDER_NAMESPACE: [u8; 32] = [
 ];
 
 /// Compute Hypercore's per-channel capability from the Noise handshake hash.
+///
+/// # Panics
+///
+/// Panics if `handshake_hash` exceeds BLAKE2b's 64-byte key limit. Hypercore
+/// Noise handshake hashes are exactly 64 bytes; the slice parameter is retained
+/// for source compatibility with existing callers.
+#[allow(clippy::expect_used)]
 pub fn replicate_capability(is_initiator: bool, key: &[u8; 32], handshake_hash: &[u8]) -> [u8; 32] {
     use blake2::{
         Blake2bMac,
@@ -91,7 +98,7 @@ pub fn replicate_capability(is_initiator: bool, key: &[u8; 32], handshake_hash: 
     };
     type Blake2bMac256 = Blake2bMac<U32>;
     let mut mac = <Blake2bMac256 as KeyInit>::new_from_slice(handshake_hash)
-        .expect("Noise handshake hashes fit Blake2b's key limit");
+        .expect("Noise handshake hashes fit BLAKE2b's key limit");
     let namespace = if is_initiator {
         &REPLICATE_INITIATOR_NAMESPACE
     } else {
@@ -105,22 +112,29 @@ pub fn replicate_capability(is_initiator: bool, key: &[u8; 32], handshake_hash: 
     out
 }
 
-/// Derive the public discovery key used by Hypercore peers.
-///
-/// This is libsodium's keyed BLAKE2b-256 with the Hypercore key as the BLAKE2 key and the
-/// ASCII string `hypercore` as the message.
-pub fn discovery_key(key: &[u8; 32]) -> [u8; 32] {
+#[allow(clippy::expect_used)]
+pub(crate) fn keyed_hash_32(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
     use blake2::{
         Blake2bMac,
         digest::{KeyInit, Mac, consts::U32},
     };
 
     type Blake2bMac256 = Blake2bMac<U32>;
+    // Blake2bMac accepts every key up to 64 bytes. The fixed-size type makes
+    // this constructor failure unreachable without relying on caller input.
     let mut mac = <Blake2bMac256 as KeyInit>::new_from_slice(key)
-        .expect("Hypercore discovery keys always use a valid 32-byte BLAKE2 key");
-    Mac::update(&mut mac, b"hypercore");
+        .expect("32-byte BLAKE2 key is always valid");
+    Mac::update(&mut mac, data);
     let bytes = mac.finalize().into_bytes();
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     out
+}
+
+/// Derive the public discovery key used by Hypercore peers.
+///
+/// This is libsodium's keyed BLAKE2b-256 with the Hypercore key as the BLAKE2 key and the
+/// ASCII string `hypercore` as the message.
+pub fn discovery_key(key: &[u8; 32]) -> [u8; 32] {
+    keyed_hash_32(key, b"hypercore")
 }

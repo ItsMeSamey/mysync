@@ -78,17 +78,18 @@ fn ensure_dht_value_size(value: &[u8]) -> Result<(), HyperDhtError> {
 
 static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) fn next_stream_id() -> u32 {
+pub(crate) fn next_stream_id() -> Result<u32, HyperDhtError> {
     next_stream_id_from(&NEXT_STREAM_ID)
 }
 
-fn next_stream_id_from(counter: &AtomicU64) -> u32 {
+fn next_stream_id_from(counter: &AtomicU64) -> Result<u32, HyperDhtError> {
     let id = counter
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             (current <= u64::from(u32::MAX)).then_some(current + 1)
         })
-        .unwrap_or_else(|_| panic!("UDX stream-id space exhausted"));
-    u32::try_from(id).expect("stream id bounded by allocator")
+        .map_err(|_| HyperDhtError::StreamEstablishment("UDX stream-id space exhausted".into()))?;
+    u32::try_from(id)
+        .map_err(|_| HyperDhtError::StreamEstablishment("UDX stream-id space exhausted".into()))
 }
 
 /// Allocate a fresh, process-wide-unique local UDX stream id.
@@ -99,7 +100,19 @@ fn next_stream_id_from(counter: &AtomicU64) -> u32 {
 /// internally for control connections — using a separately-counted id
 /// (e.g. a crate-local counter starting at 1 again) risks colliding with
 /// an id this crate already registered on a shared, reused socket.
+///
+/// # Panics
+///
+/// Panics only after the process has exhausted every nonzero `u32` UDX stream ID. New
+/// code that needs a recoverable exhaustion path should use
+/// [`try_alloc_stream_id`].
+#[allow(clippy::expect_used)]
 pub fn alloc_stream_id() -> u32 {
+    try_alloc_stream_id().expect("UDX stream-id space exhausted")
+}
+
+/// Fallible variant of [`alloc_stream_id`].
+pub fn try_alloc_stream_id() -> Result<u32, HyperDhtError> {
     next_stream_id()
 }
 
@@ -2933,7 +2946,10 @@ async fn run_high_level_server(
         return;
     }
 
-    match initial.expect("initial announce result exists unless listen was closed") {
+    let Some(initial) = initial else {
+        return;
+    };
+    match initial {
         Ok(()) => {
             let port = dht.local_port().await.unwrap_or(0);
             if let Ok(mut state) = state.lock() {
@@ -3280,9 +3296,9 @@ async fn handle_high_level_server_handshake(
         dht.stats_counters
             .punch_open
             .fetch_add(1, Ordering::Relaxed);
-        let establishment_permit = server_establishment_permit
-            .take()
-            .expect("non-passive handshake reserved establishment capacity");
+        let Some(establishment_permit) = server_establishment_permit.take() else {
+            return;
+        };
         let options_owned = options.clone();
         let connections_tx = connections_tx.clone();
         let pooled_tx = pooled_tx.clone();
@@ -3402,9 +3418,9 @@ async fn handle_high_level_server_handshake(
     let Some(remote_udx) = remote_payload.udx else {
         return;
     };
-    let establishment_permit = server_establishment_permit
-        .take()
-        .expect("non-passive handshake reserved establishment capacity");
+    let Some(establishment_permit) = server_establishment_permit.take() else {
+        return;
+    };
     let options_owned = options.clone();
     let connections_tx = connections_tx.clone();
     let pooled_tx = pooled_tx.clone();
@@ -3528,8 +3544,9 @@ fn closest_query_replies(target: &NodeId, replies: &[QueryReply]) -> Vec<QueryRe
         .cloned()
         .collect();
     closest.sort_by(|a, b| {
-        let a = a.from_id.expect("filtered above");
-        let b = b.from_id.expect("filtered above");
+        let (Some(a), Some(b)) = (a.from_id, b.from_id) else {
+            return std::cmp::Ordering::Equal;
+        };
         for i in 0..32 {
             let da = target[i] ^ a[i];
             let db = target[i] ^ b[i];
@@ -3686,7 +3703,7 @@ impl HyperDhtHandle {
         options: RawStreamOptions,
     ) -> Result<libudx::UdxStream, HyperDhtError> {
         let runtime = UdxRuntime::shared(Arc::clone(&self.runtime_handle));
-        let mut stream = runtime.create_stream(next_stream_id()).await?;
+        let mut stream = runtime.create_stream(next_stream_id()?).await?;
         stream.set_framed(options.framed);
         if let Some(seq) = options.seq {
             stream.set_seq(seq)?;
@@ -6434,7 +6451,7 @@ impl HyperDhtHandle {
             Some(factory) => factory(Some(*remote_public_key))?,
             None => NoiseWrap::new_initiator(key_pair.to_noise_keypair(), *remote_public_key),
         };
-        let local_stream_id = next_stream_id();
+        let local_stream_id = next_stream_id()?;
 
         let preferred_socket = match request_socket {
             Some(socket) => Some(socket.clone()),
@@ -7838,7 +7855,7 @@ async fn establish_stream_with_socket_factory(
         s
     } else {
         let s = runtime.create_socket().await?;
-        s.bind("0.0.0.0:0".parse().expect("valid addr")).await?;
+        s.bind(SocketAddr::from(([0, 0, 0, 0], 0))).await?;
         s
     };
     let mut stream = runtime.create_stream(result.local_stream_id).await?;
@@ -9477,7 +9494,7 @@ impl HyperDhtServerEngine {
                 noise_result.remote_public_key,
                 relay_addr,
                 relay_socket,
-                Some(mux_task.into_inner()),
+                mux_task.into_inner(),
             );
             if let Some(relay_task) = connection._relay_task.as_mut() {
                 relay_task.set_mux(mux);
@@ -9523,8 +9540,8 @@ impl AbortTaskOnDrop {
         Self(Some(task))
     }
 
-    fn into_inner(mut self) -> JoinHandle<()> {
-        self.0.take().expect("abort guard contains task")
+    fn into_inner(mut self) -> Option<JoinHandle<()>> {
+        self.0.take()
     }
 }
 
@@ -9569,7 +9586,7 @@ fn begin_server_handshake_with_noise(
         client_address: peer_address.cloned().unwrap_or_else(|| from.clone()),
         peer_address: peer_address.cloned(),
         inbound_mode: msg.mode,
-        local_stream_id: next_stream_id(),
+        local_stream_id: next_stream_id()?,
     })
 }
 
@@ -11039,11 +11056,11 @@ mod tests {
         let b_addr = b_socket.local_addr().await.expect("b addr");
 
         let a_stream = runtime
-            .create_stream(next_stream_id())
+            .create_stream(next_stream_id().expect("stream id"))
             .await
             .expect("a stream");
         let b_stream = runtime
-            .create_stream(next_stream_id())
+            .create_stream(next_stream_id().expect("stream id"))
             .await
             .expect("b stream");
         let a_id = a_stream.id();
@@ -12968,9 +12985,9 @@ mod tests {
 
     #[test]
     fn next_stream_id_is_unique() {
-        let a = next_stream_id();
-        let b = next_stream_id();
-        let c = next_stream_id();
+        let a = next_stream_id().expect("stream id");
+        let b = next_stream_id().expect("stream id");
+        let c = next_stream_id().expect("stream id");
         assert_ne!(a, b);
         assert_ne!(b, c);
         assert_ne!(a, c);
@@ -12979,9 +12996,9 @@ mod tests {
     #[test]
     fn stream_id_allocator_never_wraps_into_live_id_space() {
         let counter = AtomicU64::new(u64::from(u32::MAX));
-        assert_eq!(next_stream_id_from(&counter), u32::MAX);
-        let exhausted = std::panic::catch_unwind(|| next_stream_id_from(&counter));
-        assert!(exhausted.is_err());
+        assert_eq!(next_stream_id_from(&counter).unwrap(), u32::MAX);
+        let exhausted = next_stream_id_from(&counter).unwrap_err();
+        assert!(matches!(exhausted, HyperDhtError::StreamEstablishment(_)));
     }
 
     #[tokio::test]
@@ -13038,7 +13055,7 @@ mod tests {
             },
             is_relayed: false,
             noise: nw_result,
-            local_stream_id: next_stream_id(),
+            local_stream_id: next_stream_id().expect("stream id"),
             remote_udx: Some(UdxInfo {
                 version: 1,
                 reusable_socket: true,
@@ -13074,7 +13091,7 @@ mod tests {
             },
             is_relayed: false,
             noise: nw_result,
-            local_stream_id: next_stream_id(),
+            local_stream_id: next_stream_id().expect("stream id"),
             remote_udx: Some(UdxInfo {
                 version: 1,
                 reusable_socket: true,

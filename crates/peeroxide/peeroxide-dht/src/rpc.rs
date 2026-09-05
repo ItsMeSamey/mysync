@@ -17,7 +17,9 @@ use crate::io::{
 };
 use crate::messages::{Command, Ipv4Peer};
 use crate::nat::Nat;
-use crate::peer::{NodeId, peer_id};
+#[cfg(test)]
+use crate::peer::peer_id;
+use crate::peer::{NodeId, try_peer_id};
 use crate::query::{
     IoResponseData, Query, QueryReply, QueryRequest, QueryResult, parse_bootstrap_str,
     resolve_bootstrap_nodes_with_fallbacks,
@@ -90,6 +92,9 @@ pub enum DhtError {
     /// A request failed with the given message.
     #[error("request failed: {0}")]
     RequestFailed(String),
+    /// A configured peer or bind host was not a valid IPv4 address.
+    #[error("invalid IPv4 address: {0}")]
+    InvalidAddress(String),
 }
 
 // ── Public config / request / response types ──────────────────────────────────
@@ -1495,7 +1500,9 @@ impl DhtNode {
         let ip_bytes: [u8; 4] = [val[0], val[1], val[2], val[3]];
         let port = u16::from_le_bytes([val[4], val[5]]);
         let host = Ipv4Addr::from(ip_bytes).to_string();
-        let node_id = peer_id(&host, port);
+        let Ok(node_id) = try_peer_id(&host, port) else {
+            return;
+        };
 
         let (found_id, found_host, found_port, seen_tick, pinged_tick) = {
             let table = match self.table.lock() {
@@ -1740,8 +1747,9 @@ impl DhtNode {
                 // `_ontimeout` evicts that peer from the routing table. Commit
                 // requests use the public request path (`id: null`) and must
                 // not trigger this eviction.
-                let timed_out_id = peer_id(&evt.to.host, evt.to.port);
-                if let Ok(mut table) = self.table.lock() {
+                if let Ok(timed_out_id) = try_peer_id(&evt.to.host, evt.to.port)
+                    && let Ok(mut table) = self.table.lock()
+                {
                     table.remove(&timed_out_id);
                 }
                 if self.bootstrap_query_id == Some(query_id) {
@@ -1970,7 +1978,9 @@ impl DhtNode {
             return;
         }
 
-        let probe = self.adaptive_probe.take().expect("adaptive probe present");
+        let Some(probe) = self.adaptive_probe.take() else {
+            return;
+        };
         let threshold = if probe.total >= 5 { 3 } else { 1 };
         let client_host = self.current_nat_address().map(|address| address.host);
         let mut counts: HashMap<(String, u16), usize> = HashMap::new();
@@ -2005,8 +2015,10 @@ impl DhtNode {
         if !self.io.ephemeral {
             return;
         }
+        let Ok(new_id) = try_peer_id(&address.host, address.port) else {
+            return;
+        };
         self.io.ephemeral = false;
-        let new_id = peer_id(&address.host, address.port);
         if let Ok(mut table) = self.table.lock() {
             table.rebuild_with_id(new_id);
         }
@@ -2871,8 +2883,9 @@ impl DhtNode {
         }
 
         if self.needs_id_update {
-            if let Some(addr) = self.determine_address_from_samples() {
-                let new_id = peer_id(&addr.host, addr.port);
+            if let Some(addr) = self.determine_address_from_samples()
+                && let Ok(new_id) = try_peer_id(&addr.host, addr.port)
+            {
                 if let Ok(mut table) = self.table.lock() {
                     table.rebuild_with_id(new_id);
                 }
@@ -2958,6 +2971,13 @@ pub async fn spawn(
     if config.max_ping_delay.is_zero() {
         config.max_ping_delay = DhtConfig::default().max_ping_delay;
     }
+    for peer in &config.nodes {
+        if config.filter_node.is_some_and(|filter| !filter(peer)) {
+            continue;
+        }
+        try_peer_id(&peer.host, peer.port)
+            .map_err(|_| DhtError::InvalidAddress(peer.host.clone()))?;
+    }
 
     let table_id: NodeId = rand::random();
     let table = Arc::new(Mutex::new(RoutingTable::new(table_id)));
@@ -2990,7 +3010,8 @@ pub async fn spawn(
     let needs_id_update = !ephemeral && is_wildcard;
 
     if !ephemeral && !is_wildcard {
-        let deterministic_id = peer_id(&config.host, local_port);
+        let deterministic_id = try_peer_id(&config.host, local_port)
+            .map_err(|_| DhtError::InvalidAddress(config.host.clone()))?;
         if let Ok(mut t) = table.lock() {
             t.rebuild_with_id(deterministic_id);
         }
@@ -3003,7 +3024,8 @@ pub async fn spawn(
                 if config.filter_node.is_some_and(|filter| !filter(peer)) {
                     continue;
                 }
-                let id = peer_id(&peer.host, peer.port);
+                let id = try_peer_id(&peer.host, peer.port)
+                    .map_err(|_| DhtError::InvalidAddress(peer.host.clone()))?;
                 if id == own_id {
                     continue;
                 }
@@ -3093,6 +3115,56 @@ pub async fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn spawn_rejects_invalid_explicit_node_address() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let result = spawn(
+            &runtime,
+            DhtConfig {
+                host: "127.0.0.1".into(),
+                bootstrap: Vec::new(),
+                nodes: vec![Ipv4Peer {
+                    host: "not-an-ip".into(),
+                    port: 49737,
+                }],
+                ..DhtConfig::default()
+            },
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("invalid explicit node must be rejected");
+        };
+        assert!(matches!(error, DhtError::InvalidAddress(host) if host == "not-an-ip"));
+    }
+
+    #[tokio::test]
+    async fn spawn_ignores_invalid_explicit_node_rejected_by_filter() {
+        fn reject_all(_: &Ipv4Peer) -> bool {
+            false
+        }
+
+        let runtime = UdxRuntime::new().expect("runtime");
+        let result = spawn(
+            &runtime,
+            DhtConfig {
+                host: "127.0.0.1".into(),
+                bootstrap: Vec::new(),
+                nodes: vec![Ipv4Peer {
+                    host: "not-an-ip".into(),
+                    port: 49737,
+                }],
+                filter_node: Some(reject_all),
+                ..DhtConfig::default()
+            },
+        )
+        .await;
+        let Ok((task, handle)) = result else {
+            panic!("filtered invalid node must not affect spawn");
+        };
+        handle.destroy().await.expect("destroy");
+        task.await.expect("task join").expect("task result");
+    }
 
     fn make_user_request(reply_tx: oneshot::Sender<UserReply>) -> UserRequest {
         UserRequest {

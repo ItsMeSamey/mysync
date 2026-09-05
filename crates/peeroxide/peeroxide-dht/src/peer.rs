@@ -14,7 +14,7 @@ use blake2::Blake2b;
 use blake2::digest::Digest;
 use blake2::digest::consts::U32;
 
-use crate::compact_encoding::{self, State};
+use crate::compact_encoding::{self, EncodingError, State};
 
 pub type NodeId = [u8; 32];
 
@@ -37,17 +37,33 @@ impl PeerAddr {
     pub fn id(&self) -> NodeId {
         peer_id(&self.host, self.port)
     }
+
+    /// Fallible variant of [`Self::id`] for addresses that have not already
+    /// been validated by the DHT wire decoder.
+    pub fn try_id(&self) -> Result<NodeId, EncodingError> {
+        try_peer_id(&self.host, self.port)
+    }
 }
 
 /// Compute a 32-byte node ID from a host:port pair.
-/// Matches Node.js: `sodium.crypto_generichash(out, ipv4_encode(host, port))`
+/// Matches Node.js: `sodium.crypto_generichash(out, ipv4_encode(host, port))`.
+///
+/// # Panics
+///
+/// Panics if `host` is not a valid IPv4 literal. Configuration and network
+/// input paths should use [`try_peer_id`] instead. This infallible form is
+/// retained for source compatibility with callers that already validate hosts.
+#[allow(clippy::expect_used)]
 pub fn peer_id(host: &str, port: u16) -> NodeId {
+    try_peer_id(host, port).expect("peer_id requires a valid IPv4 address")
+}
+
+/// Fallible peer-ID derivation for untrusted or user-supplied addresses.
+pub fn try_peer_id(host: &str, port: u16) -> Result<NodeId, EncodingError> {
     let mut enc = State::new();
     compact_encoding::preencode_ipv4_address(&mut enc, host, port);
     enc.alloc();
-    compact_encoding::encode_ipv4_address(&mut enc, host, port)
-        // SAFETY: caller provides host/port; encoding to buffer cannot fail for valid inputs.
-        .expect("valid ipv4 address");
+    compact_encoding::encode_ipv4_address(&mut enc, host, port)?;
 
     let mut hasher = Blake2b256::new();
     hasher.update(&enc.buffer);
@@ -55,7 +71,7 @@ pub fn peer_id(host: &str, port: u16) -> NodeId {
 
     let mut id = [0u8; 32];
     id.copy_from_slice(&hash);
-    id
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -88,6 +104,12 @@ mod tests {
         let addr = PeerAddr::new("192.168.1.1", 3000);
         let expected = peer_id("192.168.1.1", 3000);
         assert_eq!(addr.id(), expected);
+    }
+
+    #[test]
+    fn fallible_peer_id_rejects_invalid_ipv4() {
+        assert!(try_peer_id("not-an-ip", 49737).is_err());
+        assert!(PeerAddr::new("also-not-an-ip", 1).try_id().is_err());
     }
 
     #[test]

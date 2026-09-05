@@ -1510,8 +1510,7 @@ impl Corestore {
             && options.key.is_none()
             && options.manifest.is_none();
 
-        if discovery_only_preload {
-            let dkey = options.discovery_key.expect("checked above");
+        if discovery_only_preload && let Some(dkey) = options.discovery_key {
             // Pinned `_preloadCheckIfExists` consults physical HypercoreStorage before
             // `_openCore`, so a tracker-only family deleted by audit still fails here.
             if !self.inner.storage.has_core(dkey, false)? {
@@ -1524,18 +1523,13 @@ impl Corestore {
         if let Some(name) = options.name.as_deref() {
             selected = self.inner.storage.get_alias(self.namespace, name)?;
             alias_exists = selected.is_some();
-            core_key_pair = Some(self.inner.storage.create_key_pair(self.namespace, name)?);
+            let named_key_pair = self.inner.storage.create_key_pair(self.namespace, name)?;
             if selected.is_none() && core_manifest.is_none() {
-                let mut manifest = default_signer_manifest(
-                    core_key_pair
-                        .as_ref()
-                        .expect("named Corestore auth always has a key pair")
-                        .public
-                        .to_bytes(),
-                );
+                let mut manifest = default_signer_manifest(named_key_pair.public.to_bytes());
                 manifest.version = self.manifest_version();
                 core_manifest = Some(manifest);
             }
+            core_key_pair = Some(named_key_pair);
         } else if core_manifest.is_none()
             && let Some(key_pair) = core_key_pair.as_ref()
         {

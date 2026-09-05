@@ -29,17 +29,23 @@ pub fn hash_batch(parts: &[&[u8]]) -> [u8; 32] {
     result
 }
 
-/// BLAKE2b-256 keyed hash: data is `b"hypercore"`, key is the public key.
-/// Mirrors `sodium.crypto_generichash(out, HYPERCORE, publicKey)`.
-pub fn discovery_key(public_key: &[u8; 32]) -> [u8; 32] {
-    let mut mac: Blake2bMac256 = KeyInit::new_from_slice(public_key.as_slice())
-        // SAFETY: BLAKE2b accepts keys from 1..=64 bytes; input is always 32 bytes.
-        .expect("32-byte key is always valid for BLAKE2b");
-    mac.update(b"hypercore");
+#[allow(clippy::expect_used)]
+pub(crate) fn keyed_hash_32(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    // Blake2bMac accepts every key up to 64 bytes. The fixed-size type makes
+    // this constructor failure unreachable without relying on caller input.
+    let mut mac: Blake2bMac256 =
+        KeyInit::new_from_slice(key).expect("32-byte BLAKE2 key is always valid");
+    mac.update(data);
     let output = mac.finalize().into_bytes();
     let mut result = [0u8; 32];
     result.copy_from_slice(&output);
     result
+}
+
+/// BLAKE2b-256 keyed hash: data is `b"hypercore"`, key is the public key.
+/// Mirrors `sodium.crypto_generichash(out, HYPERCORE, publicKey)`.
+pub fn discovery_key(public_key: &[u8; 32]) -> [u8; 32] {
+    keyed_hash_32(public_key, b"hypercore")
 }
 
 // ── Namespace derivation ────────────────────────────────────────────────────

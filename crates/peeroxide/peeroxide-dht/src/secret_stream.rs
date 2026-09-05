@@ -133,8 +133,7 @@ impl UnorderedState {
 }
 
 fn unordered_secret(handshake_hash: &[u8; 64], role: &[u8; 32]) -> [u8; 32] {
-    let mut mac: Blake2bMac256 =
-        BlakeKeyInit::new_from_slice(handshake_hash).expect("64-byte key is valid for BLAKE2b");
+    let mut mac: Blake2bMac256 = BlakeKeyInit::new(handshake_hash.into());
     mac.update(role);
     mac.update(ns_send());
     let output = mac.finalize().into_bytes();
@@ -341,7 +340,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
         // ── Phase 2: ID header exchange ──────────────────────────────────
         // Create encryptor → produces the 24-byte secretstream header.
         let tx_key: [u8; KEYBYTES] = hr.tx;
-        let (encrypt, ss_header) = secretstream::Push::new(&tx_key);
+        let (encrypt, ss_header) = secretstream::Push::try_new(&tx_key)?;
 
         // Build local ID message: [32B stream_id][24B secretstream_header]
         let local_id = stream_id(&hr.handshake_hash, is_initiator);
@@ -369,10 +368,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
         }
 
         // Initialize decryptor with remote's secretstream header.
-        let remote_header: [u8; HEADERBYTES] = remote_msg[32..56]
-            .try_into()
-            // SAFETY: remote_msg.len() == IDHEADERBYTES (56) verified above; [32..56] is 24 bytes == HEADERBYTES.
-            .expect("slice length verified above");
+        let mut remote_header = [0u8; HEADERBYTES];
+        remote_header.copy_from_slice(&remote_msg[32..56]);
         let rx_key: [u8; KEYBYTES] = hr.rx;
         let decrypt = secretstream::Pull::new(&rx_key, &remote_header);
 
@@ -406,7 +403,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
         handshake_hash: [u8; 64],
         remote_public_key: [u8; 32],
     ) -> Result<Self, SecretStreamError> {
-        let (encrypt, ss_header) = secretstream::Push::new(&tx);
+        let (encrypt, ss_header) = secretstream::Push::try_new(&tx)?;
 
         let local_id = stream_id(&handshake_hash, is_initiator);
         let mut id_msg = Vec::with_capacity(IDHEADERBYTES);
@@ -430,10 +427,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             return Err(SecretStreamError::StreamIdMismatch);
         }
 
-        let remote_header: [u8; HEADERBYTES] = remote_msg[32..56]
-            .try_into()
-            // SAFETY: remote_msg.len() == IDHEADERBYTES (56) verified above; [32..56] is 24 bytes == HEADERBYTES.
-            .expect("slice length verified above");
+        let mut remote_header = [0u8; HEADERBYTES];
+        remote_header.copy_from_slice(&remote_msg[32..56]);
         let decrypt = secretstream::Pull::new(&rx, &remote_header);
 
         debug!(is_initiator, "secret stream established (from session)");
@@ -874,9 +869,7 @@ fn stream_id(handshake_hash: &[u8; 64], is_initiator: bool) -> [u8; 32] {
     } else {
         ns_responder()
     };
-    let mut mac: Blake2bMac256 =
-        // SAFETY: BLAKE2b accepts keys from 1..=64 bytes; handshake_hash is always 64 bytes.
-        BlakeKeyInit::new_from_slice(handshake_hash).expect("64-byte key is valid for BLAKE2b");
+    let mut mac: Blake2bMac256 = BlakeKeyInit::new(handshake_hash.into());
     mac.update(ns);
     let output = mac.finalize().into_bytes();
     let mut result = [0u8; 32];

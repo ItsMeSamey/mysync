@@ -863,8 +863,8 @@ async fn bridge_one_pairing(
         HyperDhtError::StreamEstablishment("DHT server socket not available".into())
     })?;
 
-    let first_local_id = next_stream_id();
-    let second_local_id = next_stream_id();
+    let first_local_id = next_stream_id()?;
+    let second_local_id = next_stream_id()?;
 
     let first_remote_id = u32::try_from(matched.first.client_stream_id)
         .map_err(|_| HyperDhtError::StreamEstablishment("client stream id out of range".into()))?;

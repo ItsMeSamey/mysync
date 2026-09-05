@@ -16,7 +16,9 @@ use tokio::sync::oneshot;
 
 use crate::io::RequestParams;
 use crate::messages::{Command, Ipv4Peer};
-use crate::peer::{NodeId, peer_id};
+#[cfg(test)]
+use crate::peer::peer_id;
+use crate::peer::{NodeId, try_peer_id};
 use crate::routing_table::{K, RoutingTable};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -246,7 +248,9 @@ impl Query {
     /// Add explicit nodes (e.g., bootstrap or user-supplied nodes) to pending.
     pub(crate) fn add_nodes(&mut self, nodes: &[(String, u16)]) {
         for (host, port) in nodes {
-            let id = peer_id(host, *port);
+            let Ok(id) = try_peer_id(host, *port) else {
+                continue;
+            };
             if id == self.own_id {
                 continue;
             }
@@ -265,7 +269,9 @@ impl Query {
     /// so seed in reverse to match dht-rpc Query constructor semantics.
     pub(crate) fn add_seed_nodes(&mut self, nodes: &[(String, u16)]) {
         for (host, port) in nodes.iter().rev() {
-            let id = peer_id(host, *port);
+            let Ok(id) = try_peer_id(host, *port) else {
+                continue;
+            };
             if id != self.own_id {
                 self.add_pending_impl(
                     QueryNode {
@@ -282,9 +288,15 @@ impl Query {
     /// Seed a query from prior replies, preserving reply order.
     pub(crate) fn add_replies(&mut self, replies: &[QueryReply]) {
         for reply in replies.iter().rev() {
-            let id = reply
-                .from_id
-                .unwrap_or_else(|| peer_id(&reply.from.host, reply.from.port));
+            let id = match reply.from_id {
+                Some(id) => id,
+                None => {
+                    let Ok(id) = try_peer_id(&reply.from.host, reply.from.port) else {
+                        continue;
+                    };
+                    id
+                }
+            };
             if id != self.own_id {
                 self.add_pending_impl(
                     QueryNode {
@@ -364,7 +376,9 @@ impl Query {
             if self.filter_node.is_some_and(|filter| !filter(node)) {
                 continue;
             }
-            let node_id = peer_id(&node.host, node.port);
+            let Ok(node_id) = try_peer_id(&node.host, node.port) else {
+                continue;
+            };
             if node_id == self.own_id {
                 continue;
             }

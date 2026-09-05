@@ -1409,18 +1409,24 @@ fn handle_remote_open(
             return Ok(());
         }
 
-        state.remote[rid] = Some(RemoteChannel {
-            handshake_state: handshake_state.clone(),
-            local_id: Some(internal_id as u32),
-            pending: Vec::new(),
-        });
-
-        let ch = state.local[internal_id].as_mut().expect("checked above");
+        let Some(ch) = state.local.get_mut(internal_id).and_then(Option::as_mut) else {
+            state.free_ids.push(internal_id as u32);
+            if info.outgoing.is_empty() && info.incoming.is_empty() {
+                state.infos.remove(&key);
+            }
+            return Ok(());
+        };
         ch.remote_id = Some(remote_id);
         ch.opened = true;
         ch.status.opened.store(true, Ordering::Release);
         let _ = ch.event_tx.send(ChannelEvent::Opened {
-            handshake: handshake_state,
+            handshake: handshake_state.clone(),
+        });
+
+        state.remote[rid] = Some(RemoteChannel {
+            handshake_state,
+            local_id: Some(internal_id as u32),
+            pending: Vec::new(),
         });
 
         debug!(

@@ -12,17 +12,12 @@
 
 #![allow(missing_docs)]
 
-use blake2::Blake2bMac;
-use blake2::digest::consts::U32;
-use blake2::digest::{KeyInit as BlakeKeyInit, Mac};
 use rand::Rng;
 use xsalsa20poly1305::aead::{AeadInPlace, KeyInit as AeadKeyInit};
 use xsalsa20poly1305::{Nonce, Tag, XSalsa20Poly1305};
 
 use crate::compact_encoding::EncodingError;
 use crate::hyperdht_messages::{self, HolepunchPayload};
-
-type Blake2bMac256 = Blake2bMac<U32>;
 
 const NONCE_SIZE: usize = 24;
 const TAG_SIZE: usize = 16;
@@ -136,14 +131,7 @@ impl SecurePayload {
     /// Generate a 32-byte token for a peer address using keyed BLAKE2b.
     /// Mirrors `sodium.crypto_generichash(out, Buffer.from(addr.host), localSecret)`.
     pub fn token(&self, host: &str) -> [u8; 32] {
-        let mut mac: Blake2bMac256 =
-            // SAFETY: BLAKE2b accepts keys from 1..=64 bytes; local_secret is always 32 bytes.
-            BlakeKeyInit::new_from_slice(&self.local_secret).expect("32-byte key valid for BLAKE2b");
-        mac.update(host.as_bytes());
-        let output = mac.finalize().into_bytes();
-        let mut result = [0u8; 32];
-        result.copy_from_slice(&output);
-        result
+        crate::crypto::keyed_hash_32(&self.local_secret, host.as_bytes())
     }
 }
 

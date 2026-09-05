@@ -40,6 +40,8 @@ pub enum SecretstreamError {
     CiphertextTooShort,
     #[error("decryption failed")]
     DecryptionFailed,
+    #[error("operating-system entropy source unavailable")]
+    EntropyUnavailable,
 }
 
 fn hchacha20_subkey(key: &[u8; KEYBYTES], input: &[u8; 16]) -> [u8; KEYBYTES] {
@@ -228,14 +230,26 @@ pub struct Push {
 }
 
 impl Push {
+    /// Construct a push stream using fresh operating-system entropy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the operating-system entropy source is unavailable. Runtime
+    /// protocol paths should prefer [`Self::try_new`] so this failure can be
+    /// propagated rather than aborting the process.
+    #[allow(clippy::expect_used)]
     pub fn new(key: &[u8; KEYBYTES]) -> (Self, [u8; HEADERBYTES]) {
+        Self::try_new(key).expect("operating-system entropy source unavailable")
+    }
+
+    /// Fallible constructor used by network-facing protocol paths.
+    pub fn try_new(key: &[u8; KEYBYTES]) -> Result<(Self, [u8; HEADERBYTES]), SecretstreamError> {
         let mut header = [0u8; HEADERBYTES];
-        // SAFETY: SysRng is the OS CSPRNG; failure indicates a fatal platform issue.
         SysRng
             .try_fill_bytes(&mut header)
-            .expect("SysRng should not fail");
+            .map_err(|_| SecretstreamError::EntropyUnavailable)?;
         let state = Self::with_header(key, &header);
-        (state, header)
+        Ok((state, header))
     }
 
     pub fn with_header(key: &[u8; KEYBYTES], header: &[u8; HEADERBYTES]) -> Self {

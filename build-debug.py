@@ -127,6 +127,26 @@ def java_major(java: Path) -> int | None:
     return int(match.group(1)) if result.returncode == 0 and match else None
 
 
+def gradle_version(gradle: str) -> tuple[int, int] | None:
+    result = subprocess.run(
+        [gradle, "--version"], capture_output=True, text=True
+    )
+    match = re.search(r"^Gradle (\d+)\.(\d+)", result.stdout, re.MULTILINE)
+    if result.returncode != 0 or match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def require_gradle() -> str:
+    gradle = require("gradle", "Install Gradle 9.6 or newer")
+    version = gradle_version(gradle)
+    if version is None:
+        fail(f"Unable to determine Gradle version from {gradle}")
+    if version < (9, 6):
+        fail(f"Gradle 9.6 or newer is required; found {version[0]}.{version[1]}")
+    return gradle
+
+
 def compatible_java_home() -> Path:
     executable = "java.exe" if platform.system() == "Windows" else "java"
     candidates: list[Path] = []
@@ -160,7 +180,7 @@ def compatible_java_home() -> Path:
         if major is not None and 17 <= major <= 26:
             return home
     fail(
-        "Gradle 9.5 requires JDK 17 through 26; install one or set "
+        "Gradle 9.6 requires JDK 17 through 26; install one or set "
         "CENTERAL_BUILD_JAVA_HOME to its directory"
     )
 
@@ -184,7 +204,7 @@ def build_android() -> Path:
         fail("cargo-ndk is required; run: cargo install cargo-ndk")
     android_target = {"aarch64": "aarch64-linux-android", "x86_64": "x86_64-linux-android"}[BUILD_ARCH]
     ensure_rust_target(android_target)
-    gradle = require("gradle", "Install Gradle 9.5 or newer")
+    gradle = require_gradle()
     gradle_env = os.environ.copy()
     gradle_env["ANDROID_HOME"] = str(sdk)
     gradle_env["ANDROID_SDK_ROOT"] = str(sdk)

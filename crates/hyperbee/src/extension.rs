@@ -113,7 +113,9 @@ impl Hyperbee {
                 }
                 .encode_to_vec()
                 .to_encoded_bytes()
-                .map_err(|error| HyperbeeError::InvalidArgument(format!("extension payload: {error}")))?
+                .map_err(|error| {
+                    HyperbeeError::InvalidArgument(format!("extension payload: {error}"))
+                })?
                 .into_vec(),
             )
             .await?;
@@ -156,7 +158,9 @@ impl Hyperbee {
                 }
                 .encode_to_vec()
                 .to_encoded_bytes()
-                .map_err(|error| HyperbeeError::InvalidArgument(format!("extension payload: {error}")))?
+                .map_err(|error| {
+                    HyperbeeError::InvalidArgument(format!("extension payload: {error}"))
+                })?
                 .into_vec(),
             )
             .await?;
@@ -257,7 +261,9 @@ async fn answer_get(
     get: extension::Get,
 ) {
     let Some(version) = get.version else { return };
-    let Ok(current) = tree.read().await.version().await else { return };
+    let Ok(current) = tree.read().await.version().await else {
+        return;
+    };
     if version == 0 || version > current {
         return;
     }
@@ -282,7 +288,9 @@ async fn answer_iterator(
     let Some(version) = iterator.version else {
         return;
     };
-    let Ok(current) = tree.read().await.version().await else { return };
+    let Ok(current) = tree.read().await.version().await else {
+        return;
+    };
     if version == 0 || version > current {
         return;
     }
@@ -405,11 +413,44 @@ mod tests {
         }
     }
 
+    fn is_real_node(path: &std::path::Path) -> bool {
+        Command::new(path)
+            .args([
+                "-p",
+                "process.release?.name === 'node' && !process.versions.bun ? 'node' : ''",
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success() && out.stdout == b"node\n")
+    }
+
+    fn node_runtime() -> std::path::PathBuf {
+        if let Some(path) = std::env::var_os("HYPERBEE_NODE").map(std::path::PathBuf::from) {
+            assert!(
+                is_real_node(&path),
+                "HYPERBEE_NODE does not point to a real Node.js executable: {}",
+                path.display()
+            );
+            return path;
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let path = std::path::PathBuf::from(home).join(".local/bin/node-real");
+            if is_real_node(&path) {
+                return path;
+            }
+        }
+        let path = std::path::PathBuf::from("node");
+        assert!(
+            is_real_node(&path),
+            "Hyperbee JS wire oracles require Node.js; the `node` on PATH is Bun or unavailable"
+        );
+        path
+    }
+
     fn spawn_js_peer(
         mode: &str,
         key: Option<[u8; 32]>,
     ) -> (JsPeer, BufReader<ChildStdout>, u16, [u8; 32]) {
-        let mut command = Command::new("node");
+        let mut command = Command::new(node_runtime());
         command.arg("tests/common/js/wire-peer.js").arg(mode);
         if let Some(key) = key {
             command.arg(hex(&key));
@@ -485,7 +526,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
     async fn rust_reads_javascript_hyperbee_over_live_wire() -> Result<(), HyperbeeError> {
         let (_js, mut stdout, port, key) = spawn_js_peer("writer", None);
         let core = hypercore::replication::SharedCore::from_hypercore(
@@ -618,7 +658,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
     async fn javascript_sparse_queries_rust_hyperbee_extension() -> Result<(), HyperbeeError> {
         let bee = Hyperbee::from_ram().await?;
         let batch = bee.batch().await?;

@@ -155,14 +155,15 @@ impl Tree {
         let Some(root) = self.get_root(false).await? else {
             return Ok(Box::pin(stream::empty()));
         };
+        // Decoded nodes hold only a weak reference to their Blocks view so the
+        // cache cannot keep an entire Tree alive. Keep that view alive for the
+        // lifetime of the returned stream, including detached checkout/diff streams.
         let blocks = self.blocks.clone();
         let stream = Traverse::new(root, conf);
         Ok(Box::pin(
             stream
                 .map(move |kv_and_node| {
-                    // Nodes only keep a weak reference to Blocks to avoid a cache cycle.
-                    // Keep the block store alive for the full lifetime of the owned stream.
-                    let _keep_blocks_alive = &blocks;
+                    let _keep_alive = &blocks;
                     kv_and_node.0
                 })
                 .take(limit),

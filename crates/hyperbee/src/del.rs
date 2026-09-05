@@ -41,16 +41,24 @@ impl Side {
 
         let left_child = node.read().await.get_child(left_child_index).await?;
         let (_, left_path) = nearest_node(left_child, &InfiniteKeys::Positive).await?;
-        let left_leaf = left_path.last().ok_or_else(|| {
-            HyperbeeError::CorruptTree("left replacement path is empty".to_string())
-        })?.0.clone();
+        let left_leaf = left_path
+            .last()
+            .ok_or_else(|| {
+                HyperbeeError::CorruptTree("left replacement path is empty".to_string())
+            })?
+            .0
+            .clone();
         let num_left_keys = left_leaf.read().await.keys.len();
 
         let right_child = node.read().await.get_child(right_child_index).await?;
         let (_, right_path) = nearest_node(right_child, &InfiniteKeys::Negative).await?;
-        let right_leaf = right_path.last().ok_or_else(|| {
-            HyperbeeError::CorruptTree("right replacement path is empty".to_string())
-        })?.0.clone();
+        let right_leaf = right_path
+            .last()
+            .ok_or_else(|| {
+                HyperbeeError::CorruptTree("right replacement path is empty".to_string())
+            })?
+            .0
+            .clone();
         let num_right_keys = right_leaf.read().await.keys.len();
 
         let (child_index, replacement_key, mut path_to_bottom) = if num_left_keys < num_right_keys {
@@ -441,12 +449,15 @@ async fn repair(
         {
             // get the ref of the new root, which is the ref to child 0 in the father
             info!("\nrepair removed all keys from root. Replacing root with it's child");
-            let father_guard = father_with_repaired_child.read().await;
-            let children = father_guard.children.children.read().await;
+            let children = father_with_repaired_child
+                .read()
+                .await
+                .children
+                .children
+                .clone();
+            let children = children.read().await;
             break children.first().cloned().ok_or_else(|| {
-                HyperbeeError::CorruptTree(
-                    "empty root claimed to contain one child".to_string(),
-                )
+                HyperbeeError::CorruptTree("empty root claimed to contain one child".to_string())
             })?;
         }
 

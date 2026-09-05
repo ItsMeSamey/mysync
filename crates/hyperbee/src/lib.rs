@@ -115,7 +115,6 @@ mod test;
 pub mod traverse;
 mod tree;
 
-
 use std::{
     fmt::Debug,
     ops::{Deref, Range},
@@ -137,6 +136,7 @@ pub use api::{
 pub use error::HyperbeeError;
 pub use hb::Hyperbee;
 pub use messages::{header::Metadata, Header as HyperbeeHeader};
+pub use prefixed::{Prefixed, PrefixedBatch, PrefixedConfig};
 
 type Shared<T> = Arc<RwLock<T>>;
 type WeakShared<T> = Weak<RwLock<T>>;
@@ -249,11 +249,7 @@ impl Children {
             (child_ref.seq, child_ref.offset)
         };
         let blocks = self.blocks()?;
-        let block = blocks
-            .read()
-            .await
-            .get(&seq, blocks.clone())
-            .await?;
+        let block = blocks.read().await.get(&seq, blocks.clone()).await?;
         let node = block.read().await.get_tree_node(offset)?;
         Ok(node)
     }
@@ -280,7 +276,14 @@ impl Debug for Children {
 
 macro_rules! wchildren {
     ($node:expr) => {
-        $node.read().await.children.children.clone().write_owned().await
+        $node
+            .read()
+            .await
+            .children
+            .children
+            .clone()
+            .write_owned()
+            .await
     };
 }
 pub(crate) use wchildren;
@@ -348,11 +351,7 @@ impl Node {
             ))
         })?;
         let blocks = self.children.blocks()?;
-        let block = blocks
-            .read()
-            .await
-            .get(&seq, blocks.clone())
-            .await?;
+        let block = blocks.read().await.get(&seq, blocks.clone()).await?;
         let block = block.read().await;
         let key = block.key.clone();
         let value = block.value.clone();

@@ -286,7 +286,8 @@ impl EntryWatcher {
             self.version = version;
             self.fork = fork;
             let next = self.bee.get_entry(&self.key).await?;
-            if force || next.as_ref().map(|entry| entry.seq) != self.node.as_ref().map(|entry| entry.seq)
+            if force
+                || next.as_ref().map(|entry| entry.seq) != self.node.as_ref().map(|entry| entry.seq)
             {
                 self.node = next.clone();
                 return Ok(next);
@@ -413,20 +414,15 @@ impl Hyperbee {
     }
 
     /// Ask peers for a newer authenticated head with Hypercore-compatible wait/timeout controls.
-    pub async fn update_with_options(
-        &self,
-        options: UpdateOptions,
-    ) -> Result<bool, HyperbeeError> {
+    pub async fn update_with_options(&self, options: UpdateOptions) -> Result<bool, HyperbeeError> {
         Ok(self.core().await.update(options).await?)
     }
 
     /// Create a lightweight view whose tree block reads use the supplied Hypercore read options.
     ///
-    /// The view shares the same authenticated Hypercore, checkout and write lock; only the
-    /// missing-data wait/timeout policy changes. Its decoded-block cache is view-local so cached
-    /// nodes cannot retain the read policy of a different view. This makes operation-local
-    /// Hyperbee/Hyperdrive read controls possible without creating or leaking a new Hypercore
-    /// session.
+    /// The view shares the same authenticated blocks, cache, checkout and write lock; only the
+    /// missing-data wait/timeout policy changes. This makes operation-local Hyperbee/Hyperdrive
+    /// read controls possible without creating or leaking a new Hypercore session.
     pub async fn with_read_options(&self, options: ReadOptions) -> Result<Self, HyperbeeError> {
         let tree = self.tree.read().await;
         let blocks = tree.blocks.read().await.with_read_options(options);
@@ -484,7 +480,7 @@ impl Hyperbee {
     pub async fn clear_unlinked(&self, options: ClearOptions) -> Result<u64, HyperbeeError> {
         let tree = self.tree.read().await;
         let version = tree.version().await?;
-        let previous = version.checked_sub(1).unwrap_or(0);
+        let previous = version.saturating_sub(1);
         let end = options.lt.unwrap_or(previous).min(version);
         // Only sequences inside the clear window can affect the decision below.
         // A BTreeSet retained one allocation-heavy tree entry for every live key/child
@@ -891,7 +887,7 @@ impl Hyperbee {
                         }
                         Ok(Ok(None)) => break Ok(()),
                         Ok(Err(error)) => {
-                            break Err(HyperbeeError::PeeroxideReplication(error.to_string()))
+                            break Err(HyperbeeError::PeeroxideReplication(error.to_string()));
                         }
                         Err(_) => {}
                     }
@@ -1009,7 +1005,7 @@ async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, Hyp
                     "batch node {seq}:{offset} is out of bounds"
                 )));
             };
-            for child in level.children.chunks_exact(2) {
+            for child in level.children.as_chunks::<2>().0 {
                 let child_seq = child[0];
                 let child_offset = usize::try_from(child[1]).map_err(|error| {
                     HyperbeeError::InvalidArgument(format!("batch child offset overflow: {error}"))
@@ -1046,11 +1042,8 @@ async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, Hyp
             continue;
         }
         let index = load_batch_index(active, seq).await?;
-        let order = canonical_level_order(
-            index.levels.len(),
-            reachable.get(&seq),
-            seq == final_seq,
-        )?;
+        let order =
+            canonical_level_order(index.levels.len(), reachable.get(&seq), seq == final_seq)?;
         let relative = usize::try_from(seq - active.start).map_err(|_| {
             HyperbeeError::CorruptTree("batch sequence offset exceeds platform usize".into())
         })?;
@@ -1072,17 +1065,12 @@ async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, Hyp
     let mut result = Vec::with_capacity(capacity);
     for seq in active.start..end {
         if seq == 0 {
-            result.push(
-                batch_block(active, seq).await?,
-            );
+            result.push(batch_block(active, seq).await?);
             continue;
         }
         let (node, index) = load_batch_node(active, seq).await?;
-        let order = canonical_level_order(
-            index.levels.len(),
-            reachable.get(&seq),
-            seq == final_seq,
-        )?;
+        let order =
+            canonical_level_order(index.levels.len(), reachable.get(&seq), seq == final_seq)?;
         let mut levels = Vec::with_capacity(order.len());
         for old_offset in order {
             let mut level = index.levels.get(old_offset).cloned().ok_or_else(|| {
@@ -1090,7 +1078,7 @@ async fn canonical_batch_blocks(active: &BatchState) -> Result<Vec<Vec<u8>>, Hyp
                     "batch node {seq} level {old_offset} is out of bounds"
                 ))
             })?;
-            for child in level.children.chunks_exact_mut(2) {
+            for child in level.children.as_chunks_mut::<2>().0 {
                 let Some(relative) = child[0]
                     .checked_sub(active.start)
                     .and_then(|relative| usize::try_from(relative).ok())
@@ -1291,11 +1279,19 @@ mod tests {
             }
         );
         put?;
-        let watch_event = watch_event.expect("watch should receive append event").unwrap()?;
-        assert_eq!(watch_event.current.get_entry(b"key").await?.unwrap().value, Some(b"value".to_vec()));
+        let watch_event = watch_event
+            .expect("watch should receive append event")
+            .unwrap()?;
+        assert_eq!(
+            watch_event.current.get_entry(b"key").await?.unwrap().value,
+            Some(b"value".to_vec())
+        );
         assert!(watch_event.previous.get_entry(b"key").await?.is_none());
         assert_eq!(
-            entry_event.expect("entry watcher should receive append event")?.unwrap().value,
+            entry_event
+                .expect("entry watcher should receive append event")?
+                .unwrap()
+                .value,
             Some(b"value".to_vec())
         );
         Ok(())

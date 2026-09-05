@@ -71,8 +71,8 @@ impl Node {
             self.keys.remove(0)
         };
         let right = Node::new(
-            self.keys.drain(..).collect(),
-            self.children.children.write().await.drain(..).collect(),
+            std::mem::take(&mut self.keys),
+            std::mem::take(&mut *self.children.children.write().await),
             blocks,
         );
         Ok((

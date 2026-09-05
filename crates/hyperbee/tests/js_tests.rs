@@ -13,7 +13,6 @@ async fn collect(stream: impl Stream<Item = KeyDataResult>) -> Result<Vec<Vec<u8
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
 async fn hello_world() -> Result<()> {
     let storage_dir = tempfile::tempdir()?;
     let storage_dir_path = format!("{}", storage_dir.path().display());
@@ -36,7 +35,6 @@ write(r.value.toString());",
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
 async fn zero_to_one_hundred() -> Result<()> {
     let storage_dir = tempfile::tempdir()?;
     let storage_dir_path = format!("{}", storage_dir.path().display());
@@ -62,7 +60,6 @@ async fn zero_to_one_hundred() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
 async fn stream_in_same_order() -> Result<()> {
     let storage_dir = tempfile::tempdir()?;
     let storage_dir_path = format!("{}", storage_dir.path().display());
@@ -91,7 +88,6 @@ async fn stream_in_same_order() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node Hyperbee dependencies from tests/common/js/package-lock.json"]
 async fn sub_database() -> Result<()> {
     let storage_dir = tempfile::tempdir()?;
     let storage_dir_path = format!("{}", storage_dir.path().display());

@@ -48,11 +48,9 @@ pub fn git_root() -> Result<String> {
     Ok(env!("CARGO_MANIFEST_DIR").to_owned())
 }
 
-
 pub fn get_data_dir() -> Result<String> {
     Ok(join_paths!(git_root()?, &PATH_TO_DATA_DIR))
 }
-
 
 pub fn build_whole_script(pre_code: &str, code: &str, post_code: &str) -> String {
     format!(

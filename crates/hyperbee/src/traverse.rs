@@ -168,9 +168,14 @@ async fn make_child_key_index_iter(
     n_children: usize,
 ) -> Result<ChildKeyIndexIter, HyperbeeError> {
     let is_leaf = n_children == 0;
-    if !is_leaf && n_children != n_keys.checked_add(1).ok_or_else(|| {
-        HyperbeeError::CorruptTree("key count overflows while validating child count".into())
-    })? {
+    if !is_leaf
+        && n_children
+            != n_keys.checked_add(1).ok_or_else(|| {
+                HyperbeeError::CorruptTree(
+                    "key count overflows while validating child count".into(),
+                )
+            })?
+    {
         return Err(HyperbeeError::CorruptTree(format!(
             "internal node has {n_keys} keys but {n_children} children"
         )));
@@ -188,7 +193,9 @@ async fn make_child_key_index_iter(
         let key_index = index
             .checked_mul(2)
             .and_then(|value| value.checked_add(1))
-            .ok_or_else(|| HyperbeeError::CorruptTree("traversal key index overflows usize".into()))?;
+            .ok_or_else(|| {
+                HyperbeeError::CorruptTree("traversal key index overflows usize".into())
+            })?;
         if inclusive {
             key_index
         } else {
@@ -236,7 +243,9 @@ async fn make_child_key_index_iter(
             n_keys
                 .checked_mul(2)
                 .and_then(|value| value.checked_add(1))
-                .ok_or_else(|| HyperbeeError::CorruptTree("traversal stop overflows usize".into()))?,
+                .ok_or_else(|| {
+                    HyperbeeError::CorruptTree("traversal stop overflows usize".into())
+                })?,
         )
     } else {
         if is_leaf {
@@ -488,10 +497,7 @@ impl Stream for Traverse<'_> {
                     self.config.clone(),
                 )));
             } else {
-                self.next_key = Some(Box::pin(get_key_and_value(
-                    self.root.clone(),
-                    index >> 1,
-                )));
+                self.next_key = Some(Box::pin(get_key_and_value(self.root.clone(), index >> 1)));
             }
         }
     }

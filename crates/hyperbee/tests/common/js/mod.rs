@@ -1,11 +1,52 @@
-use super::{build_whole_script, git_root, join_paths, run_code, run_make_from_dir_with_arg};
+use super::{
+    build_whole_script, git_root, join_paths, run_code, run_make_from_dir_with_arg, Error,
+};
 use std::{
+    env,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Command, Output},
 };
 
 pub static REL_PATH_TO_NODE_MODULES: &str = "./tests/common/js/node_modules";
 pub static REL_PATH_TO_JS_DIR: &str = "./tests/common/js";
+
+fn is_real_node(path: &Path) -> bool {
+    Command::new(path)
+        .args([
+            "-p",
+            "process.release?.name === 'node' && !process.versions.bun ? 'node' : ''",
+        ])
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout == b"node\n")
+}
+
+fn js_runtime() -> super::Result<PathBuf> {
+    if let Some(path) = env::var_os("HYPERBEE_NODE").map(PathBuf::from) {
+        if is_real_node(&path) {
+            return Ok(path);
+        }
+        return Err(Box::new(Error::TestError(format!(
+            "HYPERBEE_NODE does not point to a real Node.js executable: {}",
+            path.display()
+        ))));
+    }
+
+    if let Some(home) = env::var_os("HOME") {
+        let path = PathBuf::from(home).join(".local/bin/node-real");
+        if is_real_node(&path) {
+            return Ok(path);
+        }
+    }
+
+    let path = PathBuf::from("node");
+    if is_real_node(&path) {
+        return Ok(path);
+    }
+
+    Err(Box::new(Error::TestError(
+        "Hyperbee JS oracles require Node.js; the `node` on PATH is Bun or unavailable".into(),
+    )))
+}
 
 pub fn require_js_data() -> Result<(), Box<dyn std::error::Error>> {
     let _ = run_make_from_dir_with_arg(REL_PATH_TO_JS_DIR, "")?;
@@ -26,8 +67,9 @@ static SCRIPT_FILE_NAME: &str = "script.js";
 
 fn build_command(_working_dir: &str, script_path: &str) -> String {
     format!(
-        "NODE_PATH={} node {}",
+        "NODE_PATH={} {} {}",
         path_to_node_modules().unwrap().display(),
+        js_runtime().unwrap().display(),
         script_path
     )
 }

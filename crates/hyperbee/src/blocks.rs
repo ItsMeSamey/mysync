@@ -5,7 +5,10 @@ use std::{
 };
 
 use derive_builder::Builder;
-use hypercore::{replication::{ReadOptions, SharedCore}, AppendOutcome};
+use hypercore::{
+    replication::{ReadOptions, SharedCore},
+    AppendOutcome,
+};
 use prost::{bytes::Buf, Message};
 use tokio::sync::RwLock;
 use tracing::trace;
@@ -102,11 +105,8 @@ impl Blocks {
 
     pub(crate) fn with_read_options(&self, read_options: ReadOptions) -> Self {
         Self {
-            // Decoded nodes carry a weak reference back to the Blocks view that
-            // supplies their read policy. Sharing those nodes across views can
-            // leave them pointing at a dropped view, or apply stale read options.
-            // Keep the authenticated Hypercore shared, but make decoded caches
-            // view-local.
+            // Decoded nodes retain the Blocks view that supplies their read policy.
+            // Keep that cache view-local so read options cannot leak across views.
             cache: Arc::new(RwLock::new(BlockCache::default())),
             core: self.core.clone(),
             read_options,
@@ -207,11 +207,7 @@ impl Blocks {
 /// Gets the references to the children for the provided `seq` from the given `node`.
 /// NB: we `.rev()` this because we're inserting these into a stack, and want children poped from
 /// the stack to be in order.
-async fn push_children_with_seq(
-    node: &SharedNode,
-    seq: u64,
-    stack: &mut Vec<(SharedNode, usize)>,
-) {
+async fn push_children_with_seq(node: &SharedNode, seq: u64, stack: &mut Vec<(SharedNode, usize)>) {
     let node_guard = node.read().await;
     let children = node_guard.children.children.read().await;
     for (index, child) in children.iter().enumerate().rev() {
@@ -224,10 +220,7 @@ async fn push_children_with_seq(
 /// To get the same on-disk binary data as JavaScript Hyperbee, we reorder the nodes.
 /// via a depth-first search.
 /// https://github.com/holepunchto/hyperbee/blob/e1b398f5afef707b73e62f575f2b166bcef1fa34/index.js#L237-L249
-async fn reorder_nodes(
-    seq: u64,
-    nodes: &[SharedNode],
-) -> Result<Vec<SharedNode>, HyperbeeError> {
+async fn reorder_nodes(seq: u64, nodes: &[SharedNode]) -> Result<Vec<SharedNode>, HyperbeeError> {
     let root = nodes.last().ok_or_else(|| {
         HyperbeeError::CorruptTree("cannot serialize an empty node change set".into())
     })?;
@@ -253,19 +246,21 @@ async fn reorder_nodes(
         let child = children
             .get_mut(child_index)
             .ok_or_else(|| HyperbeeError::CorruptTree("staged child index disappeared".into()))?;
-        child.offset = u64::try_from(out.len()).map_err(|_| {
-            HyperbeeError::CorruptTree("too many staged nodes to encode".into())
-        })?;
+        child.offset = u64::try_from(out.len())
+            .map_err(|_| HyperbeeError::CorruptTree("too many staged nodes to encode".into()))?;
         drop(children);
 
         let old_offset = usize::try_from(old_offset)
             .map_err(|e| HyperbeeError::U64ToUsizeConversionError(old_offset, e))?;
-        let childs_node = nodes.get(old_offset).ok_or_else(|| {
-            HyperbeeError::CorruptTree(format!(
-                "staged child offset {old_offset} is outside {} nodes",
-                nodes.len()
-            ))
-        })?.clone();
+        let childs_node = nodes
+            .get(old_offset)
+            .ok_or_else(|| {
+                HyperbeeError::CorruptTree(format!(
+                    "staged child offset {old_offset} is outside {} nodes",
+                    nodes.len()
+                ))
+            })?
+            .clone();
         // Stage the child's children before moving the node into the output.
         // This avoids a temporary Vec per visited node and one redundant Arc
         // clone for every child node in the reordered mutation.
@@ -278,11 +273,9 @@ async fn reorder_nodes(
 /// Deserialize bytes from a Hypercore block into [`Node`]s.
 fn make_node_vec<B: Buf>(buf: B, blocks: Shared<Blocks>) -> Result<Vec<SharedNode>, HyperbeeError> {
     let index = YoloIndex::decode(buf)?;
-    // Canonical Hyperbee batches can compact every tree level out of an
-    // intermediate mutation block while retaining its key/value payload. Such
-    // a block remains a valid value target even though it cannot serve as a
-    // tree root; get_tree_node() performs the structural bounds check when a
-    // caller actually asks for a node.
+    // Canonical Hyperbee batches may compact every level from an intermediate
+    // mutation block while retaining its key/value payload. Structural access
+    // validates offsets later in get_tree_node().
     let mut nodes = Vec::with_capacity(index.levels.len());
     for level in &index.levels {
         if level.children.len() % 2 != 0 {
@@ -293,7 +286,9 @@ fn make_node_vec<B: Buf>(buf: B, blocks: Shared<Blocks>) -> Result<Vec<SharedNod
         let keys = level.keys.iter().map(|k| KeyValue::new(*k)).collect();
         let children = level
             .children
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|child| Child::new(child[0], child[1]))
             .collect();
         nodes.push(Arc::new(RwLock::new(Node::new(

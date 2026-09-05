@@ -157,10 +157,10 @@ async fn forward_loop(
             }
         }
 
-        if let Some(rwnd) = config.recv_window_override {
-            if packet.len() >= 12 {
-                packet[8..12].copy_from_slice(&rwnd.to_le_bytes());
-            }
+        if let Some(rwnd) = config.recv_window_override
+            && packet.len() >= 12
+        {
+            packet[8..12].copy_from_slice(&rwnd.to_le_bytes());
         }
 
         if total_delay > Duration::ZERO {

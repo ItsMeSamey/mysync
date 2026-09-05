@@ -126,7 +126,8 @@ impl UdxRuntime {
 
     /// Create a new unbound UDP socket.
     pub async fn create_socket(&self) -> Result<super::socket::UdxSocket> {
-        self.create_socket_with_options(UdxSocketOptions::default()).await
+        self.create_socket_with_options(UdxSocketOptions::default())
+            .await
     }
 
     /// Create a new unbound UDP socket with bind options corresponding to
@@ -135,7 +136,10 @@ impl UdxRuntime {
         &self,
         options: UdxSocketOptions,
     ) -> Result<super::socket::UdxSocket> {
-        Ok(super::socket::UdxSocket::new(options, Arc::clone(&self.handle)))
+        Ok(super::socket::UdxSocket::new(
+            options,
+            Arc::clone(&self.handle),
+        ))
     }
 
     /// Create a new stream with the given local identifier.

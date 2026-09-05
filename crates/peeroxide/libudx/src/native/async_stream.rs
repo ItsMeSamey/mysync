@@ -157,6 +157,27 @@ impl UdxStreamControl {
             .is_closed()
     }
 
+    /// Wait until the underlying UDX stream permanently closes.
+    ///
+    /// Unlike the one-shot receiver owned by the application-facing stream,
+    /// this observation is cloneable and does not consume that receiver.
+    pub async fn closed(&self) {
+        let mut rx = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close_watch_tx
+            .subscribe();
+        loop {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Request immediate transport destruction and send a UDX `DESTROY` packet.
     pub fn destroy(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

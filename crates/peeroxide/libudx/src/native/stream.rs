@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::congestion::CaState;
 use super::header::{
@@ -29,8 +29,7 @@ const UDP_HEADER_SIZE: usize = 8;
 ///
 /// libudx treats MTU as the full path MTU, so the payload excludes IP, UDP,
 /// and UDX headers. IPv6 is smaller still and is computed dynamically.
-pub(crate) const MAX_PAYLOAD: usize =
-    MTU_BASE - IPV4_HEADER_SIZE - UDP_HEADER_SIZE - HEADER_SIZE;
+pub(crate) const MAX_PAYLOAD: usize = MTU_BASE - IPV4_HEADER_SIZE - UDP_HEADER_SIZE - HEADER_SIZE;
 const IPV6_BASE_PAYLOAD: usize = MTU_BASE - IPV6_HEADER_SIZE - UDP_HEADER_SIZE - HEADER_SIZE;
 
 /// Starting MTU (bytes) — matches C libudx `UDX_MTU_BASE`.
@@ -368,10 +367,10 @@ impl StreamRegistration {
             let new_map = state.active.as_ref().map(|route| Arc::clone(&route.map));
             (old, new_map)
         };
-        if let (Some(old), Some(new_map)) = (old, new) {
-            if !Arc::ptr_eq(&old.map, &new_map) {
-                unregister_stream_if_same(&old.map, self.local_id, &self.incoming_tx);
-            }
+        if let (Some(old), Some(new_map)) = (old, new)
+            && !Arc::ptr_eq(&old.map, &new_map)
+        {
+            unregister_stream_if_same(&old.map, self.local_id, &self.incoming_tx);
         }
         Ok(())
     }
@@ -585,6 +584,7 @@ pub(crate) struct StreamInner {
     pub(crate) read_tx: mpsc::Sender<StreamEvent>,
     pub(crate) message_tx: mpsc::Sender<Vec<u8>>,
     close_tx: Option<oneshot::Sender<()>>,
+    pub(crate) close_watch_tx: watch::Sender<bool>,
     pub(crate) notify_tx: Option<mpsc::UnboundedSender<StreamNotify>>,
 
     // ── Congestion control (BBR) ──
@@ -619,6 +619,7 @@ impl StreamInner {
         if let Some(tx) = self.close_tx.take() {
             let _ = tx.send(());
         }
+        self.close_watch_tx.send_replace(true);
     }
 
     /// Drain all pending writes with `StreamClosed`, mark the stream
@@ -779,7 +780,12 @@ impl StreamInner {
     // ── MTU ──────────────────────────────────────────────────────────────────
 
     fn outer_header_size(&self) -> usize {
-        UDP_HEADER_SIZE + if self.route_ipv6 { IPV6_HEADER_SIZE } else { IPV4_HEADER_SIZE }
+        UDP_HEADER_SIZE
+            + if self.route_ipv6 {
+                IPV6_HEADER_SIZE
+            } else {
+                IPV4_HEADER_SIZE
+            }
     }
 
     pub(crate) fn max_payload(&self) -> usize {
@@ -1104,10 +1110,10 @@ impl StreamInner {
             self.mtu_probe_wanted = true;
         }
 
-        if self.send_buffer_bytes < MAX_SEND_BUFFER_BYTES {
-            if let Some(waker) = self.write_waker.take() {
-                waker.wake();
-            }
+        if self.send_buffer_bytes < MAX_SEND_BUFFER_BYTES
+            && let Some(waker) = self.write_waker.take()
+        {
+            waker.wake();
         }
 
         // Successful ACK resets timeout counter
@@ -1694,6 +1700,7 @@ impl UdxStream {
         let (read_tx, read_rx) = mpsc::channel(MAX_APP_READ_EVENTS);
         let (message_tx, message_rx) = mpsc::channel(MAX_MESSAGE_EVENTS);
         let (close_tx, close_rx) = oneshot::channel();
+        let (close_watch_tx, _) = watch::channel(false);
         let (incoming_tx, incoming_rx) = mpsc::channel(super::socket::MAX_STREAM_INGRESS_BACKLOG);
 
         let registration = Arc::new(StreamRegistration::new(local_id, incoming_tx.clone()));
@@ -1748,6 +1755,7 @@ impl UdxStream {
             read_tx,
             message_tx,
             close_tx: Some(close_tx),
+            close_watch_tx,
             notify_tx: None,
             congestion: super::congestion::CongestionController::new(
                 MAX_PAYLOAD as u32,
@@ -2302,6 +2310,7 @@ impl UdxStream {
             if let Some(tx) = inner.close_tx.take() {
                 let _ = tx.send(());
             }
+            inner.close_watch_tx.send_replace(true);
         }
 
         self.registration.unregister_all();
@@ -2318,14 +2327,14 @@ impl Drop for UdxStream {
         // the stream. This mirrors udx-native, where native write requests can
         // outlive the application-facing write callback.
         let mut processor_active = false;
-        if let Ok(mut guard) = self.processor.lock() {
-            if guard.take().is_some() {
-                processor_active = true;
-                if let Ok(inner) = self.inner.lock() {
-                    if let Some(ref tx) = inner.notify_tx {
-                        let _ = tx.send(StreamNotify::DropAfterDrain);
-                    }
-                }
+        if let Ok(mut guard) = self.processor.lock()
+            && guard.take().is_some()
+        {
+            processor_active = true;
+            if let Ok(inner) = self.inner.lock()
+                && let Some(ref tx) = inner.notify_tx
+            {
+                let _ = tx.send(StreamNotify::DropAfterDrain);
             }
         }
 
@@ -2457,8 +2466,9 @@ async fn process_incoming(
                     // old route is still active.
                     continue;
                 }
-                if let Some((expected_socket, expected_addr)) = expected_remote {
-                    if packet.addr != expected_addr || packet.socket_id != expected_socket {
+                if let Some((expected_socket, expected_addr)) = expected_remote
+                    && (packet.addr != expected_addr || packet.socket_id != expected_socket)
+                {
                         tracing::debug!(
                             from = ?packet.addr,
                             expected = ?expected_addr,
@@ -2466,7 +2476,6 @@ async fn process_incoming(
                         );
                         continue;
                     }
-                }
 
                 // ── Firewall hook: single-fire initial 4-tuple commit ────
                 // This gate handles only the first route. Live route changes
@@ -2552,6 +2561,7 @@ async fn process_incoming(
                         if let Some(tx) = guard.close_tx.take() {
                             let _ = tx.send(());
                         }
+                        guard.close_watch_tx.send_replace(true);
                         break;
                     }
                     continue;
@@ -3181,8 +3191,9 @@ async fn process_incoming(
                     }
                 };
 
-                if should_send {
-                    if let (Some(udp), Some(addr)) = (udp, addr) {
+                if should_send
+                    && let (Some(udp), Some(addr)) = (udp, addr)
+                {
                         let header = Header {
                             type_flags: FLAG_HEARTBEAT,
                             data_offset: 0,
@@ -3194,7 +3205,6 @@ async fn process_incoming(
                         let packet = header.encode();
                         let _ = udp.send_to(&packet, addr).await;
                     }
-                }
             }
         }
     }
@@ -3203,15 +3213,20 @@ async fn process_incoming(
     // firewall hook, remote DESTROY, and local shutdown. Publish EOF and the
     // close notification from one common tail so no exit path can leave a
     // reader or connection manager waiting forever.
-    let (read_tx, close_tx) = {
+    let (read_tx, close_tx, close_watch_tx) = {
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.terminate();
-        (guard.read_tx.clone(), guard.close_tx.take())
+        (
+            guard.read_tx.clone(),
+            guard.close_tx.take(),
+            guard.close_watch_tx.clone(),
+        )
     };
     let _ = read_tx.send(StreamEvent::End).await;
     if let Some(tx) = close_tx {
         let _ = tx.send(());
     }
+    close_watch_tx.send_replace(true);
 }
 
 // ── Packet building ──────────────────────────────────────────────────────────
@@ -3456,6 +3471,7 @@ mod mtu_tests {
             read_tx,
             message_tx,
             close_tx: None,
+            close_watch_tx: watch::channel(true).0,
             notify_tx: None,
             congestion: crate::native::congestion::CongestionController::new(
                 MAX_PAYLOAD as u32,

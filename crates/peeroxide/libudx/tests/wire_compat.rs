@@ -79,7 +79,6 @@ async fn connect_to_echo(
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn wire_compat_echo_small() {
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -104,7 +103,6 @@ async fn wire_compat_echo_small() {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn wire_compat_echo_large() {
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -134,7 +132,6 @@ async fn wire_compat_echo_large() {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn wire_compat_bidirectional() {
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -166,7 +163,6 @@ async fn wire_compat_bidirectional() {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn wire_compat_shutdown_sequence() {
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -193,7 +189,6 @@ async fn wire_compat_shutdown_sequence() {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn wire_compat_multiple_streams() {
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -286,7 +281,6 @@ async fn wire_compat_multiple_streams() {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn wire_compat_message_ordering() {
     let _ = tracing_subscriber::fmt::try_init();
 

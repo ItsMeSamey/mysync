@@ -51,7 +51,6 @@ impl WindowedMaxFilter {
             }
         }
     }
-
 }
 
 #[cfg(test)]
@@ -99,5 +98,4 @@ mod tests {
         filter.update(8.0, 3, 10);
         assert_eq!(filter.get(), 8.0);
     }
-
 }

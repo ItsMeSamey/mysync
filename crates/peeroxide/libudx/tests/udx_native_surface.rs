@@ -5,9 +5,7 @@ mod common;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use libudx::{
-    IpFamily, UdxRuntime, UdxSocketOptions, is_ip, is_ipv4, is_ipv6, network_interfaces,
-};
+use libudx::{IpFamily, UdxRuntime, UdxSocketOptions, is_ip, is_ipv4, is_ipv6, network_interfaces};
 
 #[test]
 fn ip_helpers_match_udx_native_shape() {
@@ -50,8 +48,16 @@ async fn network_interface_snapshot_and_watcher_are_bounded() {
     let through_runtime = runtime.network_interfaces().expect("runtime interfaces");
     assert_eq!(direct, through_runtime);
     assert!(direct.windows(2).all(|pair| {
-        let left = (&pair[0].name, pair[0].family.as_u8(), pair[0].address.to_string());
-        let right = (&pair[1].name, pair[1].family.as_u8(), pair[1].address.to_string());
+        let left = (
+            &pair[0].name,
+            pair[0].family.as_u8(),
+            pair[0].address.to_string(),
+        );
+        let right = (
+            &pair[1].name,
+            pair[1].family.as_u8(),
+            pair[1].address.to_string(),
+        );
         left <= right
     }));
 
@@ -115,7 +121,12 @@ async fn socket_options_buffers_and_runtime_counters_work() {
         assert!(sender.send_buffer_size().expect("send buffer after") > 0);
 
         let payload = b"udx-native surface counters";
-        assert!(sender.send(payload, receiver_addr, None).await.expect("send"));
+        assert!(
+            sender
+                .send(payload, receiver_addr, None)
+                .await
+                .expect("send")
+        );
         let datagram = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .expect("receive timeout")

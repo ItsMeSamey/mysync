@@ -183,11 +183,11 @@ pub fn encode_sack(ranges: &[SackRange], buf: &mut [u8]) -> usize {
 /// pairs, where each pair describes a half-open acknowledged sequence range
 /// `start..end`.
 pub fn decode_sack(buf: &[u8]) -> Result<Vec<SackRange>, HeaderError> {
-    if buf.len() % 8 != 0 {
+    if !buf.len().is_multiple_of(8) {
         return Err(HeaderError::InvalidSack(buf.len()));
     }
     let mut ranges = Vec::with_capacity(buf.len() / 8);
-    for chunk in buf.chunks_exact(8) {
+    for chunk in buf.as_chunks::<8>().0 {
         ranges.push(SackRange {
             start: u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
             end: u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),

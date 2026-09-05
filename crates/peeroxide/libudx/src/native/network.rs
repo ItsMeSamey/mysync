@@ -93,7 +93,9 @@ impl NetworkInterfacesWatcher {
                 if !task_watching.load(Ordering::Acquire) {
                     continue;
                 }
-                let Ok(next) = network_interfaces() else { continue };
+                let Ok(next) = network_interfaces() else {
+                    continue;
+                };
                 if next == previous {
                     continue;
                 }

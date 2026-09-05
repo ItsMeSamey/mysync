@@ -37,12 +37,12 @@ impl TokenBucket {
 
     /// Refill tokens based on elapsed time since last refill.
     pub(crate) fn refill(&mut self, now: Instant) {
-        if let Some(last) = self.last_refill {
-            if self.rate_bytes_per_ms > 0 {
-                let elapsed_ms = super::duration_millis_u32(now.duration_since(last));
-                let tokens = elapsed_ms.saturating_mul(self.rate_bytes_per_ms);
-                self.available = self.available.saturating_add(tokens).min(self.max_burst);
-            }
+        if let Some(last) = self.last_refill
+            && self.rate_bytes_per_ms > 0
+        {
+            let elapsed_ms = super::duration_millis_u32(now.duration_since(last));
+            let tokens = elapsed_ms.saturating_mul(self.rate_bytes_per_ms);
+            self.available = self.available.saturating_add(tokens).min(self.max_burst);
         }
         self.last_refill = Some(now);
     }

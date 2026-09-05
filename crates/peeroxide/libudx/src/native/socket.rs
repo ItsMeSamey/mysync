@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::mpsc;
 
-use crate::error::{Result, UdxError};
 use super::runtime::RuntimeHandle;
+use crate::error::{Result, UdxError};
 
 // The socket receive loop sits in front of the stream processor's reliability
 // and receive-window logic. Keep the reliable-stream ingress queue finite so a
@@ -192,10 +192,10 @@ impl UdxSocketInner {
 
     fn ensure_recv_loop(&self) -> Result<()> {
         let mut guard = self.recv_task.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref handle) = *guard {
-            if !handle.is_finished() {
-                return Ok(());
-            }
+        if let Some(ref handle) = *guard
+            && !handle.is_finished()
+        {
+            return Ok(());
         }
 
         let udp = self.udp_arc()?;
@@ -213,48 +213,48 @@ impl UdxSocketInner {
                 counters.record_recv(&runtime, len);
                 let packet = buf[..len].to_vec();
 
-                if len >= super::header::HEADER_SIZE {
-                    if let Ok(hdr) = super::header::Header::decode(&packet) {
-                        let stream_tx = streams
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&hdr.remote_id)
-                            .cloned();
-                        if let Some(tx) = stream_tx {
-                            // A full reliable ingress queue means the processor
-                            // is already behind. Drop this UDP packet rather
-                            // than allowing an unbounded allocation; UDX will
-                            // recover it through retransmission if needed.
-                            if matches!(
-                                tx.try_send(super::stream::IncomingPacket {
-                                    data: packet,
-                                    addr,
-                                    socket_id,
-                                }),
-                                Err(mpsc::error::TrySendError::Full(_))
-                            ) {
-                                counters.backpressure_drops.fetch_add(1, Ordering::Relaxed);
-                            }
-                            continue;
-                        }
-
-                        let watcher_tx = stream_watchers
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&hdr.remote_id)
-                            .map(|(_, tx)| tx.clone());
-                        if let Some(tx) = watcher_tx {
-                            match tx.try_send(Datagram {
-                                data: packet.clone(),
+                if len >= super::header::HEADER_SIZE
+                    && let Ok(hdr) = super::header::Header::decode(&packet)
+                {
+                    let stream_tx = streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&hdr.remote_id)
+                        .cloned();
+                    if let Some(tx) = stream_tx {
+                        // A full reliable ingress queue means the processor
+                        // is already behind. Drop this UDP packet rather
+                        // than allowing an unbounded allocation; UDX will
+                        // recover it through retransmission if needed.
+                        if matches!(
+                            tx.try_send(super::stream::IncomingPacket {
+                                data: packet,
                                 addr,
-                            }) {
-                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
-                                Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    stream_watchers
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&hdr.remote_id);
-                                }
+                                socket_id,
+                            }),
+                            Err(mpsc::error::TrySendError::Full(_))
+                        ) {
+                            counters.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+
+                    let watcher_tx = stream_watchers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&hdr.remote_id)
+                        .map(|(_, tx)| tx.clone());
+                    if let Some(tx) = watcher_tx {
+                        match tx.try_send(Datagram {
+                            data: packet.clone(),
+                            addr,
+                        }) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                stream_watchers
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&hdr.remote_id);
                             }
                         }
                     }
@@ -332,15 +332,15 @@ impl UdxSocketInner {
 
     fn close_impl(&self) {
         self.closed.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.send_task.lock() {
-            if let Some(handle) = guard.take() {
-                handle.abort();
-            }
+        if let Ok(mut guard) = self.send_task.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
         }
-        if let Ok(mut guard) = self.recv_task.lock() {
-            if let Some(handle) = guard.take() {
-                handle.abort();
-            }
+        if let Ok(mut guard) = self.recv_task.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
         }
         self.streams
             .lock()
@@ -580,7 +580,8 @@ impl UdxSocket {
         } else {
             socket2::Domain::IPV4
         };
-        let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+        let socket =
+            socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
         if addr.is_ipv6() {
             socket.set_only_v6(self.inner.options.ipv6_only)?;
         }
@@ -597,13 +598,15 @@ impl UdxSocket {
     /// Bind to an unspecified local address, preferring IPv6 and falling back
     /// to IPv4 like `udx-native`'s `socket.bind(port)` with no host.
     pub async fn bind_any(&self, port: u16) -> Result<()> {
-        match self.bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)).await {
+        match self
+            .bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port))
+            .await
+        {
             Ok(()) => Ok(()),
-            Err(error) if !self.inner.options.ipv6_only => {
-                self.bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
-                    .await
-                    .map_err(|_| error)
-            }
+            Err(error) if !self.inner.options.ipv6_only => self
+                .bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+                .await
+                .map_err(|_| error),
             Err(error) => Err(error),
         }
     }

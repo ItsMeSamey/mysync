@@ -79,8 +79,8 @@ pub use error::SwarmError;
 pub use peer_info::{PeerInfo, Priority};
 pub use swarm::{
     ClientConnectionStats, DiscoverySession, JoinOpts, PeerFirewall, ServerConnectionStats,
-    SwarmConfig, SwarmConnection, SwarmConnectionStats, SwarmHandle, SwarmStats, TopicStatus,
-    spawn,
+    SwarmConfig, SwarmConnection, SwarmConnectionState, SwarmConnectionStats, SwarmConnections,
+    SwarmHandle, SwarmPeers, SwarmStats, TopicStatus, spawn,
 };
 
 // Re-export commonly used types from peeroxide-dht.

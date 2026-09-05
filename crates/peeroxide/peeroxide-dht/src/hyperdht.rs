@@ -2282,6 +2282,7 @@ pub struct HyperDhtHandle {
     validated_local_addresses: Arc<Mutex<std::collections::HashMap<String, bool>>>,
     listening_targets: Arc<Mutex<HashSet<[u8; 32]>>>,
     connectable: Arc<AtomicBool>,
+    destroyed: Arc<AtomicBool>,
     stats_counters: Arc<HyperDhtStatsCounters>,
     socket_pool_stats: Arc<SocketPoolStatsCounters>,
 }
@@ -2522,7 +2523,7 @@ impl HyperDhtServer {
             }
             return Err(err);
         }
-        let event_rx = match self.dht.subscribe_server_target(target) {
+        let event_rx = match self.dht.subscribe_server_events(target) {
             Ok(rx) => rx,
             Err(err) => {
                 self.dht.unregister_server(&target);
@@ -2535,7 +2536,7 @@ impl HyperDhtServer {
 
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         if let Err(err) = self.dht.register_server_control(target, command_tx.clone()) {
-            self.dht.unsubscribe_server_target(&target);
+            self.dht.unsubscribe_server_events(&target);
             self.dht.unregister_server(&target);
             if let Ok(mut state) = self.state.lock() {
                 state.listening = false;
@@ -2919,7 +2920,7 @@ async fn run_high_level_server(
         if let Some(reply) = close_reply {
             let _ = reply.send(result);
         }
-        dht.unsubscribe_server_target(&target);
+        dht.unsubscribe_server_events(&target);
         dht.unregister_server_control(&target);
         dht.unregister_server(&target);
         if let Ok(mut state) = state.lock() {
@@ -2947,7 +2948,7 @@ async fn run_high_level_server(
         Err(err) => {
             let _ = ready_tx.send(Err(err));
             let _ = unannounce_high_level_server(&dht, &identity, &announcer).await;
-            dht.unsubscribe_server_target(&target);
+            dht.unsubscribe_server_events(&target);
             dht.unregister_server_control(&target);
             dht.unregister_server(&target);
             if let Ok(mut state) = state.lock() {
@@ -3105,7 +3106,7 @@ async fn run_high_level_server(
     }
 
     engine.clear_passive_holepunches();
-    dht.unsubscribe_server_target(&target);
+    dht.unsubscribe_server_events(&target);
     dht.unregister_server_control(&target);
     dht.unregister_server(&target);
     if !suspended {
@@ -5196,6 +5197,11 @@ impl HyperDhtHandle {
         }
     }
 
+    /// Whether this HyperDHT instance has been destroyed.
+    pub fn destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::Acquire)
+    }
+
     /// Destroy the underlying DHT instance.
     pub async fn destroy(&self) -> Result<(), HyperDhtError> {
         self.destroy_force(false).await
@@ -5209,6 +5215,7 @@ impl HyperDhtHandle {
     /// true`, destruction does not wait for those graceful server closes,
     /// matching `dht.destroy({ force: true })`.
     pub async fn destroy_force(&self, force: bool) -> Result<(), HyperDhtError> {
+        self.destroyed.store(true, Ordering::Release);
         self.connectable.store(false, Ordering::Release);
         if force {
             for tx in self.server_control_snapshot() {
@@ -5617,7 +5624,13 @@ impl HyperDhtHandle {
         }
     }
 
-    fn subscribe_server_target(
+    /// Subscribe to server-side protocol events for one exact DHT target.
+    ///
+    /// This is the low-level integration hook used when a higher-level owner
+    /// such as Hyperswarm is constructed around an already-running HyperDHT.
+    /// Only one listener may own a target at a time, matching HyperDHT's
+    /// key-pair reuse guard.
+    pub fn subscribe_server_events(
         &self,
         target: [u8; 32],
     ) -> Result<mpsc::UnboundedReceiver<ServerEvent>, HyperDhtError> {
@@ -5660,10 +5673,25 @@ impl HyperDhtHandle {
             .unwrap_or_default()
     }
 
-    fn unsubscribe_server_target(&self, target: &[u8; 32]) {
+    /// Remove a target-specific server event subscription.
+    pub fn unsubscribe_server_events(&self, target: &[u8; 32]) {
         if let Ok(mut routes) = self.server_routes.lock() {
             routes.remove(target);
         }
+    }
+
+    /// Create a non-owning UDX runtime sharing this HyperDHT's transport counters and sockets.
+    ///
+    /// This does not start a second runtime; it is a lightweight handle over
+    /// the same transport state and is intended for higher-level protocols
+    /// injected with an already-running HyperDHT.
+    pub fn shared_runtime(&self) -> UdxRuntime {
+        UdxRuntime::shared(Arc::clone(&self.runtime_handle))
+    }
+
+    /// Return whether two handles refer to the same live HyperDHT instance.
+    pub fn is_same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.router, &other.router)
     }
 
     /// Access the server event sender.
@@ -10041,6 +10069,7 @@ pub async fn spawn(
         validated_local_addresses: Arc::new(Mutex::new(std::collections::HashMap::new())),
         listening_targets: Arc::new(Mutex::new(HashSet::new())),
         connectable: Arc::new(AtomicBool::new(true)),
+        destroyed: Arc::new(AtomicBool::new(false)),
         stats_counters: Arc::new(HyperDhtStatsCounters::default()),
         socket_pool_stats,
     };

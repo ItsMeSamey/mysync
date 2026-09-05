@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use libudx::UdxStreamControl;
 
+#[derive(Clone)]
 pub(crate) struct ConnectionInfo {
     pub is_initiator: bool,
     pub id: u64,
@@ -53,6 +54,10 @@ impl ConnectionSet {
 
     pub fn len(&self) -> usize {
         self.by_public_key.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8; 32], &ConnectionInfo)> {
+        self.by_public_key.iter()
     }
 
     pub fn controls(&self) -> Vec<UdxStreamControl> {

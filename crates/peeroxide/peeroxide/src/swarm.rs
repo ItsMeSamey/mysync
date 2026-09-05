@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 
 use std::sync::Arc;
 
-use libudx::{RuntimeHandle, UdxRuntime, UdxSocket};
+use libudx::{RuntimeHandle, UdxRuntime, UdxSocket, UdxStreamControl};
 use peeroxide_dht::crypto::hash;
 use peeroxide_dht::hyperdht::{
     self, HyperDhtConfig, HyperDhtHandle, HyperDhtServerEngine, KeyPair, PeerConnection,
@@ -352,8 +352,13 @@ pub struct SwarmConfig {
     pub seed: Option<[u8; 32]>,
     /// Ed25519 key pair. Auto-generated from `seed` or randomly when `None`.
     pub key_pair: Option<KeyPair>,
-    /// Underlying HyperDHT configuration.
+    /// Underlying HyperDHT configuration used when [`Self::dht_instance`] is `None`.
     pub dht: HyperDhtConfig,
+    /// Reuse an already-running HyperDHT instance, matching Hyperswarm's `opts.dht`.
+    ///
+    /// When present, the swarm uses this exact instance for discovery, listening,
+    /// suspend/resume, and destruction instead of spawning a second DHT.
+    pub dht_instance: Option<HyperDhtHandle>,
     /// Maximum total peer connections (default 64).
     pub max_peers: usize,
     /// Maximum concurrent outgoing connection attempts (default 3).
@@ -414,6 +419,7 @@ impl Default for SwarmConfig {
             seed: None,
             key_pair: None,
             dht: HyperDhtConfig::default(),
+            dht_instance: None,
             max_peers: DEFAULT_MAX_PEERS,
             max_parallel: DEFAULT_MAX_PARALLEL,
             max_client_connections: DEFAULT_MAX_CLIENT_CONNECTIONS,
@@ -576,6 +582,150 @@ impl fmt::Debug for SwarmConnection {
     }
 }
 
+/// Live view entry for one currently-open Hyperswarm connection.
+///
+/// The application-facing [`SwarmConnection`] retains exclusive ownership of
+/// the encrypted byte stream for zero-overhead I/O. This cloneable entry keeps
+/// the same connection observable/control-capable without placing a mutex in
+/// that data path.
+#[derive(Clone)]
+pub struct SwarmConnectionState {
+    /// Remote Noise public key.
+    pub public_key: [u8; 32],
+    /// Whether the local swarm initiated this connection.
+    pub is_initiator: bool,
+    /// Topics associated with the peer at the time of the live query.
+    pub topics: Vec<[u8; 32]>,
+    control: UdxStreamControl,
+}
+
+impl SwarmConnectionState {
+    /// Return whether the underlying UDX transport is still connected.
+    pub fn connected(&self) -> bool {
+        self.control.is_connected()
+    }
+
+    /// Current remote UDP address, if the transport has committed a route.
+    pub fn remote_addr(&self) -> Option<SocketAddr> {
+        self.control.current_remote_addr()
+    }
+
+    /// Destroy this connection's underlying transport.
+    pub fn destroy(&self) {
+        self.control.destroy();
+    }
+
+    /// Cloneable low-level transport control for advanced integrations.
+    pub fn transport_control(&self) -> UdxStreamControl {
+        self.control.clone()
+    }
+}
+
+impl fmt::Debug for SwarmConnectionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SwarmConnectionState")
+            .field("public_key", &short_hex(&self.public_key))
+            .field("is_initiator", &self.is_initiator)
+            .field("topics", &self.topics.len())
+            .field("connected", &self.connected())
+            .finish()
+    }
+}
+
+/// Live Map-like view of Hyperswarm's tracked peers.
+///
+/// Each query is answered by the swarm actor, so a retained view always sees
+/// current state without a shared lock on discovery or connection hot paths.
+#[derive(Clone)]
+pub struct SwarmPeers {
+    cmd_tx: mpsc::Sender<SwarmCommand>,
+}
+
+impl SwarmPeers {
+    /// Return a deterministic snapshot of all currently tracked peers.
+    pub async fn snapshot(&self) -> Result<Vec<PeerInfo>, SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::PeersSnapshot { reply_tx })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)
+    }
+
+    /// Return the current metadata for one peer.
+    pub async fn get(&self, public_key: &[u8; 32]) -> Result<Option<PeerInfo>, SwarmError> {
+        Ok(self
+            .snapshot()
+            .await?
+            .into_iter()
+            .find(|peer| &peer.public_key == public_key))
+    }
+
+    /// Return whether a peer is currently tracked.
+    pub async fn contains_key(&self, public_key: &[u8; 32]) -> Result<bool, SwarmError> {
+        Ok(self.get(public_key).await?.is_some())
+    }
+
+    /// Return the current number of tracked peers.
+    pub async fn len(&self) -> Result<usize, SwarmError> {
+        Ok(self.snapshot().await?.len())
+    }
+
+    /// Return whether no peers are currently tracked.
+    pub async fn is_empty(&self) -> Result<bool, SwarmError> {
+        Ok(self.len().await? == 0)
+    }
+}
+
+/// Live Set-like view of Hyperswarm's currently-open connections.
+///
+/// Connection I/O remains exclusively owned by the values delivered on the
+/// swarm connection receiver; this view provides live membership, metadata,
+/// and transport control without adding synchronization to stream reads/writes.
+#[derive(Clone)]
+pub struct SwarmConnections {
+    cmd_tx: mpsc::Sender<SwarmCommand>,
+}
+
+impl SwarmConnections {
+    /// Return a deterministic snapshot of all currently-open connections.
+    pub async fn snapshot(&self) -> Result<Vec<SwarmConnectionState>, SwarmError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCommand::ConnectionsSnapshot { reply_tx })
+            .await
+            .map_err(|_| SwarmError::Destroyed)?;
+        reply_rx.await.map_err(|_| SwarmError::ChannelClosed)
+    }
+
+    /// Return the current open connection for one remote public key.
+    pub async fn get(
+        &self,
+        public_key: &[u8; 32],
+    ) -> Result<Option<SwarmConnectionState>, SwarmError> {
+        Ok(self
+            .snapshot()
+            .await?
+            .into_iter()
+            .find(|connection| &connection.public_key == public_key))
+    }
+
+    /// Return whether an open connection exists for one remote public key.
+    pub async fn contains(&self, public_key: &[u8; 32]) -> Result<bool, SwarmError> {
+        Ok(self.get(public_key).await?.is_some())
+    }
+
+    /// Return the current number of open connections.
+    pub async fn len(&self) -> Result<usize, SwarmError> {
+        Ok(self.snapshot().await?.len())
+    }
+
+    /// Return whether there are no open connections.
+    pub async fn is_empty(&self) -> Result<bool, SwarmError> {
+        Ok(self.len().await? == 0)
+    }
+}
+
 /// Clone-able handle for controlling a running Hyperswarm.
 #[derive(Clone)]
 pub struct SwarmHandle {
@@ -708,11 +858,24 @@ impl SwarmHandle {
     /// - **Do not call `destroy()`** on the returned handle. The swarm owns
     ///   the DHT lifecycle; destroying it here will break discovery and
     ///   connection establishment.
-    /// - **`connect` methods require a `UdxRuntime`** that is not accessible
-    ///   from the public API. Use swarm-level topic joins for connection
-    ///   establishment instead.
+    /// - Prefer swarm-level joins/connects when the connection should participate
+    ///   in Hyperswarm deduplication, retry, peer accounting, and live views.
     pub fn dht(&self) -> &HyperDhtHandle {
         &self.dht
+    }
+
+    /// Return a retained live view of the swarm's peer map.
+    pub fn peers(&self) -> SwarmPeers {
+        SwarmPeers {
+            cmd_tx: self.cmd_tx.clone(),
+        }
+    }
+
+    /// Return a retained live view of the swarm's open connection set.
+    pub fn connections(&self) -> SwarmConnections {
+        SwarmConnections {
+            cmd_tx: self.cmd_tx.clone(),
+        }
     }
 
     /// The Ed25519 key pair identifying this swarm node.
@@ -999,6 +1162,12 @@ enum SwarmCommand {
         topic: [u8; 32],
         reply_tx: oneshot::Sender<Result<(), SwarmError>>,
     },
+    PeersSnapshot {
+        reply_tx: oneshot::Sender<Vec<PeerInfo>>,
+    },
+    ConnectionsSnapshot {
+        reply_tx: oneshot::Sender<Vec<SwarmConnectionState>>,
+    },
     Status {
         topic: [u8; 32],
         reply_tx: oneshot::Sender<Option<TopicStatus>>,
@@ -1079,6 +1248,7 @@ struct ActorConfig {
 struct SwarmActor {
     key_pair: KeyPair,
     dht: HyperDhtHandle,
+    server_event_target: [u8; 32],
     config: ActorConfig,
     runtime_handle: Arc<RuntimeHandle>,
     local_port: u16,
@@ -1159,11 +1329,18 @@ enum ConnectionEvent {
 pub async fn spawn(
     config: SwarmConfig,
 ) -> Result<(JoinHandle<()>, SwarmHandle, mpsc::Receiver<SwarmConnection>), SwarmError> {
-    let key_pair = select_key_pair(config.key_pair, config.seed);
-    let runtime = UdxRuntime::new()?;
-
-    let (dht_join, dht, server_rx) = hyperdht::spawn(&runtime, config.dht).await?;
+    let key_pair = select_key_pair(config.key_pair.clone(), config.seed);
+    let (runtime, dht, dht_join) = if let Some(dht) = config.dht_instance.clone() {
+        (dht.shared_runtime(), dht, None)
+    } else {
+        let runtime = UdxRuntime::new()?;
+        let (join, dht, _unscoped_server_rx) =
+            hyperdht::spawn(&runtime, config.dht.clone()).await?;
+        (runtime, dht, Some(join))
+    };
     dht.bootstrapped().await?;
+    let server_event_target = hash(&key_pair.public_key);
+    let server_rx = dht.subscribe_server_events(server_event_target)?;
     let network_change_rx = dht.subscribe_network_changes();
     let server_engine = HyperDhtServerEngine::new_with_handshake_clear_wait(
         key_pair.clone(),
@@ -1196,6 +1373,7 @@ pub async fn spawn(
     let actor = SwarmActor {
         key_pair,
         dht,
+        server_event_target,
         config: ActorConfig {
             max_peers: config.max_peers,
             max_parallel: config.max_parallel,
@@ -1262,7 +1440,9 @@ pub async fn spawn(
                 network_change_rx,
             )
             .await;
-        let _ = dht_join.await;
+        if let Some(dht_join) = dht_join {
+            let _ = dht_join.await;
+        }
         drop(runtime);
     });
 
@@ -1335,6 +1515,8 @@ impl SwarmActor {
         let _ = self.clear_topics().await;
         self.stop_listening().await;
         self.destroy_connections();
+        self.dht
+            .unsubscribe_server_events(&self.server_event_target);
         if !self.dht_destroyed {
             let _ = self.dht.destroy().await;
             self.dht_destroyed = true;
@@ -1419,6 +1601,34 @@ impl SwarmActor {
             SwarmCommand::Leave { topic, reply_tx } => {
                 let result = self.do_leave(topic).await;
                 let _ = reply_tx.send(result);
+                false
+            }
+            SwarmCommand::PeersSnapshot { reply_tx } => {
+                let mut peers: Vec<_> = self.peers.values().cloned().collect();
+                peers.sort_by_key(|peer| peer.public_key);
+                let _ = reply_tx.send(peers);
+                false
+            }
+            SwarmCommand::ConnectionsSnapshot { reply_tx } => {
+                let mut connections: Vec<_> = self
+                    .connections
+                    .iter()
+                    .filter_map(|(public_key, info)| {
+                        let control = info.control.clone()?;
+                        Some(SwarmConnectionState {
+                            public_key: *public_key,
+                            is_initiator: info.is_initiator,
+                            topics: self
+                                .peers
+                                .get(public_key)
+                                .map(|peer| peer.topics.clone())
+                                .unwrap_or_default(),
+                            control,
+                        })
+                    })
+                    .collect();
+                connections.sort_by_key(|connection| connection.public_key);
+                let _ = reply_tx.send(connections);
                 false
             }
             SwarmCommand::Status { topic, reply_tx } => {
@@ -3490,6 +3700,29 @@ mod tests {
         config
     }
 
+    #[tokio::test]
+    async fn injected_live_dht_is_reused_and_destroyed_with_swarm() {
+        let runtime = UdxRuntime::new().unwrap();
+        let mut dht_config = HyperDhtConfig::default();
+        dht_config.dht = DhtConfig::default();
+        dht_config.network_watch_interval = None;
+        let (dht_task, dht, _unscoped_events) =
+            hyperdht::spawn(&runtime, dht_config).await.unwrap();
+
+        let mut config = offline_swarm_config();
+        config.dht_instance = Some(dht.clone());
+        // Prove the constructor configuration is not consulted when a live
+        // instance is supplied. The injected instance is already bound.
+        config.dht.dht.port = 1;
+
+        let (swarm_task, swarm, _connections) = crate::spawn(config).await.unwrap();
+        assert!(swarm.dht().is_same_instance(&dht));
+
+        swarm.destroy().await.unwrap();
+        swarm_task.await.unwrap();
+        dht_task.await.unwrap().unwrap();
+    }
+
     #[test]
     fn announcer_refreshes_when_any_expected_relay_is_lost() {
         assert!(!announcer_needs_refresh(0, 0));
@@ -3892,6 +4125,10 @@ mod tests {
         let mut client_config = SwarmConfig::default();
         client_config.dht.dht = client_dht;
         let (_client_task, client, mut client_rx) = crate::spawn(client_config).await.unwrap();
+        let live_peers = client.peers();
+        let live_connections = client.connections();
+        assert!(live_peers.is_empty().await.unwrap());
+        assert!(live_connections.is_empty().await.unwrap());
         let client_opts = JoinOpts {
             server: false,
             ..JoinOpts::default()
@@ -3906,6 +4143,20 @@ mod tests {
             connection.remote_public_key(),
             &server.key_pair().public_key
         );
+        let peer = live_peers
+            .get(&server.key_pair().public_key)
+            .await
+            .unwrap()
+            .expect("retained peer view should reflect the newly connected peer");
+        assert!(peer.client);
+        let live = live_connections
+            .get(&server.key_pair().public_key)
+            .await
+            .unwrap()
+            .expect("retained connection view should reflect the open connection");
+        assert!(live.is_initiator);
+        assert!(live.connected());
+        assert_eq!(live.public_key, *connection.remote_public_key());
 
         client.destroy().await.unwrap();
         server.destroy().await.unwrap();

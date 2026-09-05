@@ -31,6 +31,7 @@ pub enum Priority {
 /// Per-peer metadata tracking connection attempts, priority, and topic associations.
 ///
 /// Modelled after `lib/peer-info.js` in the Node.js Hyperswarm.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct PeerInfo {
     /// The peer's Ed25519 public key.

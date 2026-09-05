@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
@@ -36,10 +39,26 @@ jobs:
           --all-features
           --no-deps
           -- -D warnings
+      - name: Reject production panic paths
+        run: >-
+          cargo clippy
+          --workspace
+          --lib
+          --bins
+          --
+          -A warnings
+          -D clippy::unwrap_used
+          -D clippy::expect_used
+          -D clippy::panic
+          -D clippy::unreachable
+          -D clippy::todo
+          -D clippy::unimplemented
+      # Hypercore exposes Tokio and async-std as alternative runtimes; enabling
+      # every feature at once is intentionally invalid in random-access-disk.
       - name: Check complete workspace
-        run: cargo check --workspace --all-targets --all-features
+        run: cargo check --workspace --all-targets
       - name: Test complete workspace
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --workspace --all-targets
       - name: Check Peeroxide fork
         run: cargo check --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked
       - name: Test Peeroxide fork
@@ -53,9 +72,62 @@ jobs:
         with:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@stable
+      - name: Check Hypercore async-std runtime
+        run: >-
+          cargo check
+          -p hypercore
+          --no-default-features
+          --features async-std,sparse,replication,shared-core,cache
       - name: Check Android-only Rust cfg
         run: |
           rustup target add aarch64-linux-android
           cargo check -p centeral-android-bridge --target aarch64-linux-android
       - name: Test pinned Holepunch JavaScript compatibility
         run: scripts/test-holepunch-compat.sh
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust Android target
+        run: rustup target add aarch64-linux-android
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+      - uses: android-actions/setup-android@v4
+      - name: Install pinned Android SDK and NDK
+        run: >-
+          sdkmanager
+          "platforms;android-37.2"
+          "build-tools;37.0.0"
+          "ndk;29.0.14206865"
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.7.1'
+          cache-provider: basic
+      - name: Build and verify ARM64 debug APK
+        run: python3 build-debug.py android --arch aarch64
+      - name: Build ARM64 release APK
+        working-directory: android
+        run: >-
+          gradle
+          --no-daemon
+          --max-workers=2
+          :app:assembleRelease
+          -PcenteralAndroidAbi=arm64-v8a
+      - name: Verify ARM64 release APK
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import runpy
+
+          build = runpy.run_path('build-debug.py')
+          build['validate_android_apk'](
+              Path('android/app/build/outputs/apk/release/app-release-unsigned.apk'),
+              'arm64-v8a',
+          )
+          PY

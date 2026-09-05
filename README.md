@@ -109,7 +109,8 @@ cargo run
 cargo run --no-default-features --features tui --bin centeral-tui
 ```
 
-The CI matrix checks Linux, macOS, and Windows.
+The CI matrix checks Linux, macOS, and Windows, plus a pinned ARM64 Android
+debug/release build that validates the packaged JNI ABI.
 
 ### Portable offline Cargo dependencies
 

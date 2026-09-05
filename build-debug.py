@@ -127,23 +127,23 @@ def java_major(java: Path) -> int | None:
     return int(match.group(1)) if result.returncode == 0 and match else None
 
 
-def gradle_version(gradle: str) -> tuple[int, int] | None:
+def gradle_version(gradle: str) -> tuple[int, int, int] | None:
     result = subprocess.run(
         [gradle, "--version"], capture_output=True, text=True
     )
-    match = re.search(r"^Gradle (\d+)\.(\d+)", result.stdout, re.MULTILINE)
+    match = re.search(r"^Gradle (\d+)\.(\d+)(?:\.(\d+))?", result.stdout, re.MULTILINE)
     if result.returncode != 0 or match is None:
         return None
-    return int(match.group(1)), int(match.group(2))
+    return int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
 
 
 def require_gradle() -> str:
-    gradle = require("gradle", "Install Gradle 9.6 or newer")
+    gradle = require("gradle", "Install Gradle 9.7.1 or newer")
     version = gradle_version(gradle)
     if version is None:
         fail(f"Unable to determine Gradle version from {gradle}")
-    if version < (9, 6):
-        fail(f"Gradle 9.6 or newer is required; found {version[0]}.{version[1]}")
+    if version < (9, 7, 1):
+        fail(f"Gradle 9.7.1 or newer is required; found {version[0]}.{version[1]}.{version[2]}")
     return gradle
 
 
@@ -180,7 +180,7 @@ def compatible_java_home() -> Path:
         if major is not None and 17 <= major <= 26:
             return home
     fail(
-        "Gradle 9.6 requires JDK 17 through 26; install one or set "
+        "Gradle 9.7.1 requires JDK 17 through 26; install one or set "
         "CENTERAL_BUILD_JAVA_HOME to its directory"
     )
 

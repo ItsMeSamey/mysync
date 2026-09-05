@@ -29,14 +29,14 @@ use futures::{
 use hyperbee::prefixed::PrefixedConfig;
 use hyperbee::traverse::{InfiniteKeys, LimitValue, TraverseConfig};
 use hyperbee::{Hyperbee, Metadata};
-#[cfg(feature = "corestore")]
-use hypercore::CorestoreHandle;
 use hypercore::replication::protomux::Frame;
 use hypercore::replication::{
     Download as CoreDownload, DownloadOptions, FindingPeers, ReadOptions as CoreReadOptions,
     ReplicationTransferMonitor, ReplicationTransferStats, SharedCore,
     UpdateOptions as CoreUpdateOptions,
 };
+#[cfg(feature = "corestore")]
+use hypercore::{Corestore, CorestoreGetOptions, CorestoreHandle};
 use hypercore::{Hypercore, HypercoreBuilder, Manifest, Storage};
 use peeroxide::SwarmConnection;
 use serde::Deserialize;
@@ -56,6 +56,7 @@ pub struct Hyperdrive {
     content_key: [u8; 32],
     base_path: Option<PathBuf>,
     content_write_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    monitors: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Weak<MonitorControl>>>>,
     owns_cores: bool,
 }
 
@@ -172,7 +173,7 @@ pub struct HyperdriveDownload {
 pub struct HyperdriveMonitor {
     drive: Hyperdrive,
     entry_specific: bool,
-    range_monitor: Option<ReplicationTransferMonitor>,
+    control: std::sync::Arc<MonitorControl>,
     start_time_ms: u64,
     last_sample: Instant,
     baseline_upload_blocks: u64,
@@ -183,7 +184,23 @@ pub struct HyperdriveMonitor {
     last_download_bytes: u64,
     target_bytes: u64,
     target_blocks: u64,
-    closed: bool,
+}
+
+#[derive(Debug)]
+struct MonitorControl {
+    closed: std::sync::atomic::AtomicBool,
+    range_monitor: std::sync::Mutex<Option<ReplicationTransferMonitor>>,
+}
+
+impl MonitorControl {
+    fn close(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.range_monitor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -226,6 +243,7 @@ impl Clone for Hyperdrive {
             content_key: self.content_key,
             base_path: self.base_path.clone(),
             content_write_lock: self.content_write_lock.clone(),
+            monitors: self.monitors.clone(),
             // A clone is a borrowed handle to the same logical drive. Only the
             // original main session owns the underlying Hypercore lifecycle.
             owns_cores: false,
@@ -235,7 +253,13 @@ impl Clone for Hyperdrive {
 
 impl HyperdriveMonitor {
     fn current_counters(&self) -> MonitorCounters {
-        let current = if let Some(monitor) = &self.range_monitor {
+        let range_monitor = self
+            .control
+            .range_monitor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let current = if let Some(monitor) = range_monitor {
             monitor.stats().into()
         } else if self.entry_specific {
             self.drive.content.replication_transfer_stats().into()
@@ -262,7 +286,11 @@ impl HyperdriveMonitor {
     /// Sample current transfer statistics. Speed is calculated from the bytes
     /// transferred since the previous sample rather than from a background timer.
     pub async fn snapshot(&mut self) -> Result<HyperdriveMonitorSnapshot> {
-        if self.closed {
+        if self
+            .control
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return Err(Error::MonitorClosed);
         }
         let counters = self.current_counters();
@@ -322,12 +350,13 @@ impl HyperdriveMonitor {
 
     /// Stop observing this drive and release any block-range registration.
     pub fn close(&mut self) {
-        self.closed = true;
-        self.range_monitor = None;
+        self.control.close();
     }
 
-    pub const fn closed(&self) -> bool {
-        self.closed
+    pub fn closed(&self) -> bool {
+        self.control
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -335,6 +364,36 @@ impl Hyperdrive {
     /// Normalize a path using the same rules as JavaScript `Hyperdrive.normalizePath`.
     pub fn normalize_path(name: &str) -> Result<String> {
         path::normalize(name, false)
+    }
+
+    /// Derive the content manifest like JavaScript `Hyperdrive.getContentManifest`.
+    pub fn get_content_manifest(manifest: &Manifest, metadata_key: &[u8; 32]) -> Option<Manifest> {
+        content_manifest(manifest, metadata_key)
+    }
+
+    /// Derive the content key like JavaScript `Hyperdrive.getContentKey`.
+    pub fn get_content_key(
+        manifest: &Manifest,
+        metadata_key: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>> {
+        Self::get_content_manifest(manifest, metadata_key)
+            .map(|manifest| hypercore::hypercore_key(&manifest, false).map_err(Error::from))
+            .transpose()
+    }
+
+    /// Resolve the default drive metadata key like JavaScript `Hyperdrive.getDriveKey`.
+    #[cfg(feature = "corestore")]
+    pub async fn get_drive_key(corestore: &Corestore) -> Result<[u8; 32]> {
+        let core = corestore
+            .get(CorestoreGetOptions {
+                name: Some("db".into()),
+                exclusive: true,
+                ..CorestoreGetOptions::default()
+            })
+            .await?;
+        let key = core.key().await?;
+        core.close().await?;
+        Ok(key)
     }
 
     /// Create or reopen a modern, manifest-keyed Hyperdrive.
@@ -374,6 +433,7 @@ impl Hyperdrive {
             content_key,
             base_path: Some(base),
             content_write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            monitors: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             owns_cores: true,
         })
     }
@@ -416,6 +476,7 @@ impl Hyperdrive {
             content_key,
             base_path: None,
             content_write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            monitors: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             owns_cores: true,
         })
     }
@@ -462,6 +523,7 @@ impl Hyperdrive {
             content_key,
             base_path: Some(base),
             content_write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            monitors: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             owns_cores: true,
         })
     }
@@ -496,6 +558,7 @@ impl Hyperdrive {
             content_key,
             base_path: None,
             content_write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            monitors: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             owns_cores: true,
         })
     }
@@ -570,10 +633,22 @@ impl Hyperdrive {
             .unwrap_or_default()
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
+        let control = std::sync::Arc::new(MonitorControl {
+            closed: std::sync::atomic::AtomicBool::new(false),
+            range_monitor: std::sync::Mutex::new(range_monitor),
+        });
+        {
+            let mut monitors = self
+                .monitors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            monitors.retain(|monitor| monitor.strong_count() != 0);
+            monitors.push(std::sync::Arc::downgrade(&control));
+        }
         Ok(HyperdriveMonitor {
             drive: self.clone(),
             entry_specific,
-            range_monitor,
+            control,
             start_time_ms,
             last_sample: now,
             baseline_upload_blocks: baseline.upload_blocks,
@@ -584,7 +659,6 @@ impl Hyperdrive {
             last_download_bytes: 0,
             target_bytes,
             target_blocks,
-            closed: false,
         })
     }
 
@@ -847,9 +921,32 @@ impl Hyperdrive {
         Ok(())
     }
 
+    /// Close every transfer monitor created from this drive family.
+    ///
+    /// This matches JavaScript Hyperdrive `closeMonitors()`: held monitor handles
+    /// become closed immediately and any range-specific accounting is detached.
+    pub async fn close_monitors(&self) {
+        let monitors = {
+            let mut registry = self
+                .monitors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let active = registry
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect::<Vec<_>>();
+            registry.retain(|monitor| monitor.strong_count() != 0);
+            active
+        };
+        for monitor in monitors {
+            monitor.close();
+        }
+    }
+
     /// Close the main drive session. Borrowed clones and checkouts only release
     /// their read caches and never tear down the shared underlying cores.
     pub async fn close(&self) -> Result<()> {
+        self.close_monitors().await;
         self.db.clear_read_cache().await;
         if !self.owns_cores {
             return Ok(());
@@ -1560,6 +1657,7 @@ impl Hyperdrive {
             content_key: self.content_key,
             base_path: self.base_path.clone(),
             content_write_lock: self.content_write_lock.clone(),
+            monitors: self.monitors.clone(),
             owns_cores: false,
         }
     }
@@ -5000,6 +5098,36 @@ mod tests {
             monitor.snapshot().await,
             Err(Error::MonitorClosed)
         ));
+    }
+
+    #[tokio::test]
+    async fn close_monitors_closes_every_live_monitor_like_javascript() {
+        let drive = Hyperdrive::memory().await.unwrap();
+        drive
+            .put("/one", b"one", PutOptions::default())
+            .await
+            .unwrap();
+        drive
+            .put("/two", b"two", PutOptions::default())
+            .await
+            .unwrap();
+        let mut one = drive.monitor(Some("/one")).await.unwrap();
+        let mut two = drive.monitor(Some("/two")).await.unwrap();
+        let mut whole = drive.monitor(None).await.unwrap();
+
+        drive.close_monitors().await;
+        for monitor in [&mut one, &mut two, &mut whole] {
+            assert!(monitor.closed());
+            assert!(matches!(
+                monitor.snapshot().await,
+                Err(Error::MonitorClosed)
+            ));
+        }
+
+        let after = drive.monitor(Some("/one")).await.unwrap();
+        assert!(!after.closed());
+        drive.close().await.unwrap();
+        assert!(after.closed());
     }
 
     #[tokio::test]

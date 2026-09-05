@@ -4655,6 +4655,9 @@ impl CenteralService {
         if let Some(expected_device) = route.device_id.as_deref() {
             return expected_device == device_id;
         }
+        if decode_public_key(&route.account_public_key).is_ok_and(|account| account == peer) {
+            return true;
+        }
         self.peer_accounts
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -20414,6 +20417,31 @@ mod tests {
             input_rx.recv().await.unwrap().len(),
             MAX_TUNNEL_STREAM_CHUNK
         );
+    }
+
+    #[test]
+    fn account_session_routes_accept_direct_and_bound_transports() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let account = peeroxide::KeyPair::from_seed([81; 32]).public_key;
+        let route = SessionRoute {
+            account_public_key: hex::encode(account),
+            device_id: None,
+            initiated_by_local: true,
+            status: SessionStatus::Requested,
+        };
+        assert!(service.route_matches_peer(&route, account));
+
+        let device = peeroxide::KeyPair::from_seed([82; 32]).public_key;
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(device, route.account_public_key.clone());
+        assert!(service.route_matches_peer(&route, device));
+
+        let unrelated = peeroxide::KeyPair::from_seed([83; 32]).public_key;
+        assert!(!service.route_matches_peer(&route, unrelated));
     }
 
     #[tokio::test]

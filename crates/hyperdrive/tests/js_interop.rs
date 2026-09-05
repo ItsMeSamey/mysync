@@ -1,18 +1,51 @@
 #![cfg(feature = "js_interop_tests")]
 
+mod common;
+
+use common::{node_runtime, oracle_dir};
+use hypercore::Corestore;
 use hyperdrive_rs::{Hyperdrive, PutOptions, WriteOptions};
 use serde_json::{Value, json};
 use std::process::Command;
 
+fn normalize_integral_json_numbers(value: &mut Value) {
+    match value {
+        Value::Array(values) => {
+            for value in values {
+                normalize_integral_json_numbers(value);
+            }
+        }
+        Value::Object(values) => {
+            for value in values.values_mut() {
+                normalize_integral_json_numbers(value);
+            }
+        }
+        Value::Number(number) => {
+            if number.is_f64()
+                && let Some(value) = number.as_f64()
+                && value.fract() == 0.0
+                && value >= i64::MIN as f64
+                && value <= i64::MAX as f64
+            {
+                *number = serde_json::Number::from(value as i64);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn run_js(reference: &str, mode: &str, storage: &std::path::Path, key: Option<[u8; 32]>) -> Value {
     let script =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/js/corestore-interop.js");
-    let mut command = Command::new("node");
+    let mut command = Command::new(node_runtime());
     command
         .arg(script)
         .arg(mode)
         .arg(storage)
-        .env("HYPERDRIVE_JS_DIR", reference);
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/js"));
+    if std::path::Path::new(reference).join("index.js").is_file() {
+        command.env("HYPERDRIVE_JS_DIR", reference);
+    }
     if let Some(key) = key {
         command.arg(hex::encode(key));
     }
@@ -27,10 +60,7 @@ fn run_js(reference: &str, mode: &str, storage: &std::path::Path, key: Option<[u
 
 #[tokio::test]
 async fn javascript_corestore_and_rust_are_bidirectionally_compatible() {
-    let Ok(reference) = std::env::var("HYPERDRIVE_JS_DIR") else {
-        eprintln!("skipping: set HYPERDRIVE_JS_DIR to a Hyperdrive 13.3.3 checkout");
-        return;
-    };
+    let reference = oracle_dir().to_string_lossy().into_owned();
     let storage = tempfile::tempdir().unwrap();
     let created = run_js(&reference, "create", storage.path(), None);
     let key: [u8; 32] = hex::decode(created["key"].as_str().unwrap())
@@ -40,10 +70,28 @@ async fn javascript_corestore_and_rust_are_bidirectionally_compatible() {
     let content_key = created["contentKey"].as_str().unwrap().to_owned();
 
     {
+        let store = Corestore::open(storage.path()).unwrap();
+        assert_eq!(Hyperdrive::get_drive_key(&store).await.unwrap(), key);
+        store.close().await.unwrap();
+    }
+
+    {
         let drive = Hyperdrive::open_corestore(storage.path(), key)
             .await
             .unwrap();
         assert_eq!(hex::encode(drive.content_key()), content_key);
+        let manifest = drive.metadata_core().manifest().await.unwrap().unwrap();
+        let content_manifest = Hyperdrive::get_content_manifest(&manifest, &key).unwrap();
+        assert_eq!(
+            Hyperdrive::get_content_key(&manifest, &key)
+                .unwrap()
+                .unwrap(),
+            drive.content_key()
+        );
+        assert_eq!(
+            hypercore::hypercore_key(&content_manifest, false).unwrap(),
+            drive.content_key()
+        );
         assert_eq!(
             drive.get("/from-js.txt").await.unwrap().unwrap(),
             b"written by JavaScript"
@@ -77,10 +125,7 @@ async fn current_javascript_feature_semantics_match_rust() {
         EntriesOptions, ListOptions, ListReadOptions, ReadOptions, ReadStreamOptions,
     };
 
-    let Ok(reference) = std::env::var("HYPERDRIVE_JS_DIR") else {
-        eprintln!("skipping: set HYPERDRIVE_JS_DIR to a Hyperdrive 13.3.3 checkout");
-        return;
-    };
+    let reference = oracle_dir().to_string_lossy().into_owned();
     let js_storage = tempfile::tempdir().unwrap();
     let expected = run_js(&reference, "features", js_storage.path(), None);
 
@@ -445,6 +490,10 @@ async fn current_javascript_feature_semantics_match_rust() {
         "mirrorDedup": mirror_dedup_json
     });
 
+    let mut rust = rust;
+    let mut expected = expected;
+    normalize_integral_json_numbers(&mut rust);
+    normalize_integral_json_numbers(&mut expected);
     assert_eq!(rust, expected);
 
     // Keep the list/download facade in the oracle-enabled test graph too.

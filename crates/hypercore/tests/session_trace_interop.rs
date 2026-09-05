@@ -1,5 +1,7 @@
 #![cfg(all(feature = "js_interop_tests", not(target_arch = "wasm32")))]
 
+mod js;
+
 use std::process::Command;
 
 use hypercore::{
@@ -9,9 +11,8 @@ use hypercore::{
 
 #[tokio::test]
 async fn snapshot_session_trace_matches_javascript() {
-    let output = Command::new("node")
+    let output = Command::new(js::node_runtime())
         .arg("tests/js/session_trace.js")
-        .env("NODE_PATH", ".tmp/jsref/node_modules")
         .output()
         .expect("run JavaScript session trace");
     assert!(

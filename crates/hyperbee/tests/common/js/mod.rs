@@ -20,7 +20,7 @@ fn is_real_node(path: &Path) -> bool {
         .is_ok_and(|out| out.status.success() && out.stdout == b"node\n")
 }
 
-fn js_runtime() -> super::Result<PathBuf> {
+pub fn js_runtime() -> super::Result<PathBuf> {
     if let Some(path) = env::var_os("HYPERBEE_NODE").map(PathBuf::from) {
         if is_real_node(&path) {
             return Ok(path);
@@ -46,6 +46,21 @@ fn js_runtime() -> super::Result<PathBuf> {
     Err(Box::new(Error::TestError(
         "Hyperbee JS oracles require Node.js; the `node` on PATH is Bun or unavailable".into(),
     )))
+}
+
+pub fn run_oracle_script(script: &str) -> super::Result<Output> {
+    require_js_data()?;
+    let output = Command::new(js_runtime()?)
+        .current_dir(REL_PATH_TO_JS_DIR)
+        .arg(script)
+        .output()?;
+    if !output.status.success() {
+        return Err(Box::new(Error::TestError(format!(
+            "Hyperbee JavaScript oracle {script} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))));
+    }
+    Ok(output)
 }
 
 pub fn require_js_data() -> Result<(), Box<dyn std::error::Error>> {

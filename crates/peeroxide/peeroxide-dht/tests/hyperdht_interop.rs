@@ -4,6 +4,10 @@
 //!   1. Node.js announces a topic → Rust looks it up and finds the peer.
 //!   2. Rust announces a topic → Node.js looks it up and finds the peer.
 
+#[path = "../../tests/node_runtime.rs"]
+mod node_runtime;
+use node_runtime::node_runtime;
+
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -30,7 +34,7 @@ struct JsPeer {
 
 impl JsPeer {
     fn spawn() -> Self {
-        let mut child = Command::new("node")
+        let mut child = Command::new(node_runtime())
             .arg(node_peer_path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -1,5 +1,8 @@
 #![cfg(feature = "js_interop_tests")]
 
+mod common;
+
+use common::{node_runtime, oracle_dir};
 use compact_encoding::CompactEncoding;
 use hypercore::messages::WireHandshake;
 use hypercore::replication::replicator::PeerId;
@@ -27,13 +30,16 @@ struct JsPeer {
 impl JsPeer {
     fn spawn(reference: &str, mode: &str, key: Option<[u8; 32]>, expected: Option<&str>) -> Self {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/js/wire-peer.js");
-        let mut command = Command::new("node");
+        let mut command = Command::new(node_runtime());
         command
             .arg(script)
             .arg(mode)
-            .env("HYPERDRIVE_JS_DIR", reference)
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/js"))
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        if std::path::Path::new(reference).join("index.js").is_file() {
+            command.env("HYPERDRIVE_JS_DIR", reference);
+        }
         if let Some(key) = key {
             command.arg(hex::encode(key));
         }
@@ -301,10 +307,7 @@ async fn populate_rust_fixture(drive: &Hyperdrive) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rust_drive_replicates_live_to_javascript_corestore() {
-    let Ok(reference) = std::env::var("HYPERDRIVE_JS_DIR") else {
-        eprintln!("skipping: set HYPERDRIVE_JS_DIR to a Hyperdrive 13.3.3 checkout");
-        return;
-    };
+    let reference = oracle_dir().to_string_lossy().into_owned();
     let drive = Hyperdrive::memory().await.unwrap();
     let expected = "wire data from Rust";
     populate_rust_fixture(&drive).await;
@@ -440,10 +443,7 @@ async fn download_content_range(metadata: &mut CoreWire, content: &mut CoreWire,
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rust_drive_bootstraps_and_downloads_live_javascript_corestore() {
-    let Ok(reference) = std::env::var("HYPERDRIVE_JS_DIR") else {
-        eprintln!("skipping: set HYPERDRIVE_JS_DIR to a Hyperdrive 13.3.3 checkout");
-        return;
-    };
+    let reference = oracle_dir().to_string_lossy().into_owned();
     let js = JsPeer::spawn(&reference, "writer", None, None);
     let socket = TcpStream::connect(("127.0.0.1", js.port)).await.unwrap();
     let secret = SecretStream::new(true, socket, generate_keypair())

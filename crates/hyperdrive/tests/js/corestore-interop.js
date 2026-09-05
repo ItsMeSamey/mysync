@@ -1,9 +1,9 @@
 const path = require('path')
+const { Writable } = require('streamx')
 
 const reference = process.env.HYPERDRIVE_JS_DIR
-if (!reference) throw new Error('HYPERDRIVE_JS_DIR is required')
-const Hyperdrive = require(path.join(reference, 'index.js'))
-const Corestore = require(path.join(reference, 'node_modules', 'corestore'))
+const Hyperdrive = reference ? require(path.join(reference, 'index.js')) : require('hyperdrive')
+const Corestore = reference ? require(path.join(reference, 'node_modules', 'corestore')) : require('corestore')
 
 async function main () {
   const mode = process.argv[2]
@@ -63,19 +63,21 @@ async function main () {
       executable: true,
       metadata: { streamed: true }
     })
+    ws.write(Buffer.alloc(65535, 'a'))
+    await Writable.drained(ws)
+    ws.write(Buffer.from('b'))
+    await Writable.drained(ws)
     const streamClosed = new Promise((resolve, reject) => {
-      ws.once('close', resolve)
+      ws.once('finish', resolve)
       ws.once('error', reject)
     })
-    ws.write(Buffer.alloc(65535, 'a'))
-    ws.write(Buffer.from('b'))
     ws.end()
     await streamClosed
 
     const streamed = []
     for await (const chunk of drive.createReadStream('/stream', {
       start: 65534,
-      length: 5
+      length: 2
     })) streamed.push(chunk)
     const streamEntry = await drive.entry('/stream')
 
@@ -83,12 +85,14 @@ async function main () {
     const dedupBlobs = await drive.getBlobs()
     const dedupBefore = dedupBlobs.core.length
     const dedupWs = drive.createWriteStream('/dedup', { dedup: true })
+    dedupWs.write(Buffer.from('old'))
+    await Writable.drained(dedupWs)
+    dedupWs.write(Buffer.from('new'))
+    await Writable.drained(dedupWs)
     const dedupClosed = new Promise((resolve, reject) => {
-      dedupWs.once('close', resolve)
+      dedupWs.once('finish', resolve)
       dedupWs.once('error', reject)
     })
-    dedupWs.write(Buffer.from('old'))
-    dedupWs.write(Buffer.from('new'))
     dedupWs.end()
     await dedupClosed
     const dedupEntry = await drive.entry('/dedup')

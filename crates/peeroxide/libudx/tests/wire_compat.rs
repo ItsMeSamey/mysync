@@ -2,6 +2,10 @@
 
 mod common;
 
+#[path = "../../tests/node_runtime.rs"]
+mod node_runtime;
+use node_runtime::node_runtime;
+
 use common::{create_runtime, node_script_path, random_payload, verify_payload, with_timeout};
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
@@ -16,7 +20,7 @@ fn spawn_echo_server() -> (
     u32,
     u32,
 ) {
-    let mut child = Command::new("node")
+    let mut child = Command::new(node_runtime())
         .arg(node_script_path("udx-echo-server.js"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -193,7 +197,7 @@ async fn wire_compat_multiple_streams() {
     let _ = tracing_subscriber::fmt::try_init();
 
     with_timeout(Duration::from_secs(30), async {
-        let mut child = Command::new("node")
+        let mut child = Command::new(node_runtime())
             .arg(node_script_path("udx-echo-server-multi.js"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -1,9 +1,20 @@
+mod common;
+
 use futures::StreamExt;
-use hyperbee::{traverse::TraverseConfig, HistoryOptions, Hyperbee, HyperbeeError, PrefixedConfig};
+use hyperbee::{
+    traverse::TraverseConfig, ChangeType, HistoryOptions, Hyperbee, HyperbeeError, PrefixedConfig,
+};
+use serde_json::json;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 
 #[tokio::test]
-async fn prefixed_batch_checkout_diff_and_history_match_view_semantics() -> Result<(), HyperbeeError>
-{
+async fn prefixed_batch_checkout_diff_and_history_match_view_semantics() -> common::Result<()> {
+    let reference = common::js::run_oracle_script("prefixed-oracle.cjs")?;
+    let expected: serde_json::Value = serde_json::from_slice(&reference.stdout)?;
+
     let bee = Hyperbee::from_ram().await?;
     let sub = bee.sub(b"sub", PrefixedConfig::default());
 
@@ -19,33 +30,58 @@ async fn prefixed_batch_checkout_diff_and_history_match_view_semantics() -> Resu
     let checkout = sub.checkout(version).await?;
     sub.put(b"c", Some(b"three")).await?;
 
-    let mut keys = Vec::new();
+    let mut checkout_keys = Vec::new();
     let mut entries = checkout
         .create_read_stream(TraverseConfig::default())
         .await?;
     while let Some(entry) = entries.next().await {
-        keys.push(entry?.key);
+        checkout_keys.push(hex(&entry?.key));
     }
-    assert_eq!(keys, [b"a".to_vec(), b"b".to_vec()]);
 
-    let diff = sub
+    let diff_stream = sub
         .create_diff_stream(version, TraverseConfig::default())
         .await?;
-    futures::pin_mut!(diff);
-    let change = diff.next().await.transpose()?.expect("one sub change");
-    assert_eq!(change.left.as_ref().unwrap().key, b"c");
-    assert!(diff.next().await.is_none());
-
-    let history = sub.create_history_stream(HistoryOptions::default()).await?;
-    futures::pin_mut!(history);
-    let mut seen = Vec::new();
-    while let Some(entry) = history.next().await {
-        let entry = entry?;
-        if matches!(entry.entry.key.as_slice(), b"a" | b"b" | b"c") {
-            seen.push(entry.entry.key);
-        }
+    futures::pin_mut!(diff_stream);
+    let mut diff = Vec::new();
+    while let Some(change) = diff_stream.next().await {
+        let change = change?;
+        diff.push(json!({
+            "left": change.left.as_ref().map(|entry| hex(&entry.key)),
+            "right": change.right.as_ref().map(|entry| hex(&entry.key)),
+        }));
     }
-    assert_eq!(seen, [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+
+    let history_stream = sub.create_history_stream(HistoryOptions::default()).await?;
+    futures::pin_mut!(history_stream);
+    let mut history = Vec::new();
+    while let Some(entry) = history_stream.next().await {
+        let entry = entry?;
+        history.push(json!({
+            "type": match entry.change { ChangeType::Put => "put", ChangeType::Del => "del" },
+            "key": hex(&entry.entry.key),
+        }));
+    }
+
+    let mut watch = Box::pin(sub.watch());
+    let watch_error = match watch.next().await {
+        Some(Err(HyperbeeError::InvalidArgument(message))) => message,
+        other => panic!("unexpected prefixed watch result: {other:?}"),
+    };
+    let get_and_watch_error = match sub.get_and_watch(b"a").await {
+        Err(HyperbeeError::InvalidArgument(message)) => message,
+        Ok(_) => panic!("prefixed getAndWatch unexpectedly succeeded"),
+        Err(error) => panic!("unexpected prefixed getAndWatch error: {error}"),
+    };
+
+    let actual = json!({
+        "version": version,
+        "checkoutKeys": checkout_keys,
+        "diff": diff,
+        "history": history,
+        "watchError": watch_error,
+        "getAndWatchError": get_and_watch_error,
+    });
+    assert_eq!(actual, expected);
 
     checkout.close().await?;
     Ok(())

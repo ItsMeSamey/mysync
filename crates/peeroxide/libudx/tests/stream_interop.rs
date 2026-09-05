@@ -2,6 +2,10 @@
 
 mod common;
 
+#[path = "../../tests/node_runtime.rs"]
+mod node_runtime;
+use node_runtime::node_runtime;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
@@ -23,7 +27,7 @@ async fn stream_interop_large() {
 }
 
 async fn run_large_transfer_test() -> Result<(), Box<dyn std::error::Error>> {
-    let mut child = Command::new("node")
+    let mut child = Command::new(node_runtime())
         .arg(node_script_path("udx-large-transfer.js"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -109,7 +113,7 @@ async fn stream_interop_bidirectional() {
 }
 
 async fn run_bidirectional_interop_test() -> Result<(), Box<dyn std::error::Error>> {
-    let mut child = Command::new("node")
+    let mut child = Command::new(node_runtime())
         .arg(node_script_path("udx-large-transfer.js"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

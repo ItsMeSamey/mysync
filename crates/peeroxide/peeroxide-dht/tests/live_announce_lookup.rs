@@ -4,6 +4,10 @@
 
 #![deny(clippy::all)]
 
+#[path = "../../tests/node_runtime.rs"]
+mod node_runtime;
+use node_runtime::node_runtime;
+
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -115,7 +119,7 @@ struct JsLivePeer {
 
 impl JsLivePeer {
     fn spawn() -> Self {
-        let mut child = Command::new("node")
+        let mut child = Command::new(node_runtime())
             .arg(node_live_peer_path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

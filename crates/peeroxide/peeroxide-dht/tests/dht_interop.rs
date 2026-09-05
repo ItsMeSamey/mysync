@@ -2,6 +2,10 @@
 //!
 //! Verifies: bootstrap completes, ping returns valid response.
 
+#[path = "../../tests/node_runtime.rs"]
+mod node_runtime;
+use node_runtime::node_runtime;
+
 use std::io::BufRead;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -30,7 +34,7 @@ async fn rust_node_bootstraps_and_pings_js() {
 
 async fn run_interop() -> Result<(), Box<dyn std::error::Error>> {
     // ── Spawn JS bootstrapper ────────────────────────────────────────────
-    let mut child = Command::new("node")
+    let mut child = Command::new(node_runtime())
         .arg(node_server_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -1,3 +1,7 @@
+#[path = "../../tests/node_runtime.rs"]
+mod node_runtime;
+use node_runtime::node_runtime;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
@@ -23,7 +27,7 @@ async fn bidirectional_echo_with_node() {
 }
 
 async fn run_echo_test() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let mut child = Command::new("node")
+    let mut child = Command::new(node_runtime())
         .arg(node_echo_server_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

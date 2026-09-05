@@ -6,8 +6,8 @@ const os = require('os')
 const path = require('path')
 
 const reference = process.env.HYPERDRIVE_JS_DIR
-const Hyperdrive = require(path.join(reference, 'index.js'))
-const Corestore = require(path.join(reference, 'node_modules', 'corestore'))
+const Hyperdrive = reference ? require(path.join(reference, 'index.js')) : require('hyperdrive')
+const Corestore = reference ? require(path.join(reference, 'node_modules', 'corestore')) : require('corestore')
 
 const boundarySizes = [1, 2, 15, 16, 17, 1023, 1024, 65535, 65536, 65537, 131071, 131072, 131073]
 

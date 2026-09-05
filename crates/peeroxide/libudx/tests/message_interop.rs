@@ -1,5 +1,9 @@
 mod common;
 
+#[path = "../../tests/node_runtime.rs"]
+mod node_runtime;
+use node_runtime::node_runtime;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
@@ -80,7 +84,7 @@ async fn udx_message_interop_with_node() {
 }
 
 async fn run_message_interop() -> Result<(), Box<dyn std::error::Error>> {
-    let mut child = Command::new("node")
+    let mut child = Command::new(node_runtime())
         .arg(node_script_path("udx-message.js"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

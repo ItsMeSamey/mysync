@@ -15,12 +15,11 @@ use hypercore::{
 };
 
 fn run_js(directory: &std::path::Path, mode: &str, key: Option<[u8; 32]>) -> String {
-    let mut command = Command::new("node");
+    let mut command = Command::new(js::node_runtime());
     command
         .arg("tests/js/storage_interchange.js")
         .arg(mode)
-        .arg(directory)
-        .env("NODE_PATH", ".tmp/jsref/node_modules");
+        .arg(directory);
     if let Some(key) = key {
         command.arg(HEXLOWER.encode(&key));
     }
@@ -136,7 +135,7 @@ async fn corestore_key_derivation_matches_live_js_vectors() {
 }
 
 fn create_v1_fixture(directory: &std::path::Path) -> [u8; 32] {
-    let output = Command::new("node")
+    let output = Command::new(js::node_runtime())
         .arg("tests/js/v1_fixture.js")
         .arg(directory)
         .env("NODE_PATH", ".tmp/jsv1/node_modules")

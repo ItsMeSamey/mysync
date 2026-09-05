@@ -1,3 +1,7 @@
+#[path = "../../tests/node_runtime.rs"]
+mod node_runtime;
+use node_runtime::node_runtime;
+
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -15,7 +19,7 @@ impl NodeServer {
         let manifest = env!("CARGO_MANIFEST_DIR");
         let script = format!("{manifest}/../tests/node/secret-stream-server.js");
 
-        let mut child = Command::new("node")
+        let mut child = Command::new(node_runtime())
             .arg(&script)
             .env("PORT", "0")
             .stdout(Stdio::piped())

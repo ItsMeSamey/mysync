@@ -4,6 +4,10 @@
 //! 2. Rust peeroxide joins the same topic as client, discovers the peer,
 //!    and receives a SwarmConnection through the channel.
 
+#[path = "../../tests/node_runtime.rs"]
+mod node_runtime;
+use node_runtime::node_runtime;
+
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -29,7 +33,7 @@ struct JsSwarm {
 
 impl JsSwarm {
     fn start() -> Self {
-        let mut child = Command::new("node")
+        let mut child = Command::new(node_runtime())
             .arg(server_script_path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

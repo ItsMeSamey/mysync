@@ -1,5 +1,7 @@
 #![cfg(all(feature = "js_interop_tests", not(target_arch = "wasm32")))]
 
+mod js;
+
 use std::{
     io::{BufRead, BufReader},
     process::{Child, ChildStdout, Command, Stdio},
@@ -36,7 +38,7 @@ fn spawn_js_peer(
     // Bun currently aborts in HypercoreStorage's fs-native-extensions N-API
     // module (unsupported uv_get_osfhandle), so the live storage peer must run
     // under Node. Pure codec oracles continue to use Bun.
-    let mut child = Command::new("node");
+    let mut child = Command::new(js::node_runtime());
     child.arg("tests/js/live_replication.js");
     if let Some((mode, key)) = mode {
         child.arg(mode);
@@ -45,7 +47,6 @@ fn spawn_js_peer(
         }
     }
     let mut child = child
-        .env("NODE_PATH", ".tmp/jsref/node_modules")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()

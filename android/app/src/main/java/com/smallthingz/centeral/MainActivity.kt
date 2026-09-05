@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -820,18 +821,53 @@ private fun AccountPage(
     }
 }
 
+private fun inviteExpiryLabel(expiresAt: Long, now: Long): String {
+    val remainingMillis = (expiresAt - now).coerceAtLeast(0L)
+    val seconds = (remainingMillis + 999L) / 1_000L
+    return when {
+        seconds == 0L -> "Expired"
+        seconds >= 60L -> "Expires in ${seconds / 60}m ${seconds % 60}s"
+        else -> "Expires in ${seconds}s"
+    }
+}
+
 @Composable
 private fun DeviceInviteDialog(payload: String, onDismiss: () -> Unit) {
-    val code = remember(payload) { JSONObject(payload).getString("code") }
+    val invite = remember(payload) { JSONObject(payload) }
+    val code = remember(payload) { invite.getString("code") }
+    val expiresAt = remember(payload) { invite.getLong("expires_at") }
+    var now by remember(payload) { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(expiresAt) {
+        while (now < expiresAt) {
+            delay(1_000)
+            now = System.currentTimeMillis()
+        }
+    }
+    val expired = now >= expiresAt
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add device") },
         text = {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                CenteralQrCode(payload)
-                Spacer(Modifier.height(12.dp))
-                Text(code, fontFamily = FontFamily.Monospace)
-                Text("Expires in 10 minutes", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!expired) {
+                    CenteralQrCode(payload)
+                    Spacer(Modifier.height(12.dp))
+                    Text(code, fontFamily = FontFamily.Monospace)
+                }
+                Text(
+                    inviteExpiryLabel(expiresAt, now),
+                    color = if (expired) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+                if (expired) {
+                    Text(
+                        "This invite has expired. Close it and create a new one before pairing.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         },
         confirmButton = { Button(onClick = onDismiss) { Text("Done") } },

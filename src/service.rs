@@ -11579,6 +11579,9 @@ impl Handler for CenteralService {
                 {
                     return rejected("device_invite_limit", "active device-invite limit reached");
                 }
+                let Some(network) = self.network.clone() else {
+                    return rejected("network", "peer network is unavailable");
+                };
                 let previous_invites = state.device_invites.clone();
                 state
                     .device_invites
@@ -11600,9 +11603,7 @@ impl Handler for CenteralService {
                     return rejected("storage", &error);
                 }
                 drop(state);
-                if let Some(network) = &self.network
-                    && let Err(error) = network.announce_pairing_code(&invite.code).await
-                {
+                if let Err(error) = network.announce_pairing_code(&invite.code).await {
                     let mut state = self.state.lock().await;
                     let rollback_invites = state.device_invites.clone();
                     let code_hash = hash_device_invite(&invite.code);
@@ -11620,10 +11621,8 @@ impl Handler for CenteralService {
                     }
                     return rejected("network", &error);
                 }
-                if let Some(network) = &self.network {
-                    self.schedule_pairing_invite_expiry(invite.code.clone(), invite.expires_at);
-                    invite.endpoints = network.local_endpoints().await;
-                }
+                self.schedule_pairing_invite_expiry(invite.code.clone(), invite.expires_at);
+                invite.endpoints = network.local_endpoints().await;
                 Response::DeviceInvite(invite)
             }
             Request::RespondToDevicePairing { request_id, accept } => {
@@ -21280,6 +21279,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn device_invites_require_peer_network_without_mutating_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let before = service.state.lock().await.device_invites.clone();
+        let response = service
+            .handle(
+                "device.app",
+                Request::CreateDeviceInvite {
+                    expires_in_ms: 60_000,
+                },
+            )
+            .await;
+        assert!(matches!(
+            response,
+            Response::Error { ref code, .. } if code == "network"
+        ));
+        assert!(service.state.lock().await.device_invites == before);
+    }
+
+    #[tokio::test]
     async fn startup_pairing_cleanup_bounds_validates_and_honors_reservations() {
         let temp = tempfile::tempdir().unwrap();
         let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
@@ -21616,18 +21635,7 @@ mod tests {
         assert_eq!(initial.len(), 1);
         assert!(initial[0].current);
 
-        let Response::DeviceInvite(invite) = service
-            .handle(
-                "device-aware.app",
-                Request::CreateDeviceInvite {
-                    expires_in_ms: 60_000,
-                },
-            )
-            .await
-        else {
-            panic!("device invitation failed");
-        };
-        assert!(!invite.account_public_key.is_empty());
+        assert!(!service.state.lock().await.local_public_key.is_empty());
         let current_device_id = service.state.lock().await.current_device_id.clone();
         let linked_id = [7u8, 8u8]
             .into_iter()
@@ -22575,11 +22583,12 @@ mod tests {
         let devices = client.devices().await.unwrap();
         assert_eq!(devices.len(), 1);
         assert!(devices[0].current);
-        let invite = client
-            .create_device_invite(std::time::Duration::from_secs(60))
-            .await
-            .unwrap();
-        assert!(invite.code.starts_with("CNT-"));
+        assert!(matches!(
+            client
+                .create_device_invite(std::time::Duration::from_secs(60))
+                .await,
+            Err(centeral_sdk::Error::Rejected { ref code, .. }) if code == "network"
+        ));
         let group = client.create_group("Friends").await.unwrap();
         client
             .share_resource(&group.id, "calendar/config")

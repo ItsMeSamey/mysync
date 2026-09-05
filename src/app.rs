@@ -107,6 +107,10 @@ impl DeviceInvite {
         self.expires_at <= unix_millis()
     }
 
+    fn usable(&self, peer_network_ready: bool) -> bool {
+        peer_network_ready && !self.expired()
+    }
+
     fn remaining_label(&self) -> String {
         let seconds = self
             .expires_at
@@ -731,7 +735,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             )
         }
         Message::CreateDeviceInvite => {
-            if state.swarm.is_none() || state.service_runtime.is_none() {
+            if !peer_network_ready(state) {
                 return validation_error(
                     state,
                     "Peer networking must be online before creating a device invite",
@@ -2806,17 +2810,16 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             ),
         ),
         Modal::AddDevice => {
+            let network_ready = peer_network_ready(state);
             let active_invite = state
                 .current_invite
                 .as_ref()
-                .is_some_and(|invite| !invite.expired());
-            let can_create = state.pending_operation.is_none()
-                && state.swarm.is_some()
-                && state.service_runtime.is_some();
+                .is_some_and(|invite| invite.usable(network_ready));
+            let can_create = state.pending_operation.is_none() && network_ready;
             (
                 "Add Device",
                 add_device_modal(state),
-                if active_invite {
+                if active_invite || (state.current_invite.is_some() && !network_ready) {
                     button("Done")
                         .style(button::primary)
                         .on_press(Message::CloseModal)
@@ -2969,7 +2972,25 @@ fn export_secret_modal(state: &State) -> Element<'_, Message> {
 }
 
 fn add_device_modal(state: &State) -> Element<'_, Message> {
+    let network_ready = peer_network_ready(state);
     if let Some(invite) = &state.current_invite {
+        if !network_ready {
+            return column![
+                text("Peer networking is offline.").size(12),
+                text(invite.remaining_label()).size(11).style(if invite.expired() {
+                    text::danger
+                } else {
+                    text::secondary
+                }),
+                text(
+                    "This invite is not usable until peer networking recovers. Its code and QR are hidden while offline.",
+                )
+                .size(11)
+                .style(text::secondary),
+            ]
+            .spacing(8)
+            .into();
+        }
         let qr: Element<'_, Message> = match &invite.qr {
             Some(data) => container(qr_code(data).total_size(120))
                 .padding(8)
@@ -3018,7 +3039,7 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
         ]
         .spacing(8)
         .into()
-    } else if state.swarm.is_none() || state.service_runtime.is_none() {
+    } else if !network_ready {
         column![
             text("Peer networking is not ready yet.").size(12),
             text("Device invites are only created when the peer network is online, so every displayed QR is immediately usable.")
@@ -3698,6 +3719,10 @@ fn ease_out(value: f32) -> f32 {
     1.0 - (1.0 - value.clamp(0.0, 1.0)).powi(3)
 }
 
+fn peer_network_ready(state: &State) -> bool {
+    state.swarm.is_some() && state.service_runtime.is_some()
+}
+
 fn sync_navigation_highlights(state: &mut State) {
     for tab in Tab::ALL {
         state.navigation_highlights[tab.index()] =
@@ -3861,6 +3886,8 @@ mod tests {
         assert!(invite.qr.is_some());
         assert_eq!(invite.expires_at, expires_at);
         assert!(!invite.expired());
+        assert!(invite.usable(true));
+        assert!(!invite.usable(false));
         assert!(invite.payload.contains("centeral_device_invite"));
     }
 

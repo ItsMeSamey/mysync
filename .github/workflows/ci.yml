@@ -76,6 +76,10 @@ jobs:
       - name: Link Peeroxide fork tests
         if: matrix.os != 'ubuntu-latest'
         run: cargo test --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked --no-run
+      - name: Build desktop release
+        run: cargo build --release --no-default-features --features desktop --bin centeral
+      - name: Build TUI release
+        run: cargo build --release --no-default-features --features tui --bin centeral-tui
 
   compatibility:
     runs-on: ubuntu-latest

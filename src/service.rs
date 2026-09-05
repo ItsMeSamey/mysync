@@ -22,7 +22,7 @@ use serde::{
     de::{DeserializeSeed, SeqAccess, Visitor},
     ser::{SerializeMap, SerializeSeq, SerializeStruct},
 };
-use sha2::{Digest as Sha2Digest, Sha256};
+use sha2::Sha256;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};

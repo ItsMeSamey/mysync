@@ -22,12 +22,12 @@ use std::time::Duration;
 
 use blake2::Blake2bMac;
 use blake2::digest::consts::U32;
-use blake2::digest::{KeyInit, Mac};
+use blake2::digest::{KeyInit as BlakeKeyInit, Mac};
 use rand::Rng;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tracing::debug;
-use xsalsa20poly1305::aead::AeadInPlace;
+use xsalsa20poly1305::aead::{AeadInPlace, KeyInit as AeadKeyInit};
 use xsalsa20poly1305::{Nonce, Tag, XSalsa20Poly1305};
 
 use crate::crypto;
@@ -134,7 +134,7 @@ impl UnorderedState {
 
 fn unordered_secret(handshake_hash: &[u8; 64], role: &[u8; 32]) -> [u8; 32] {
     let mut mac: Blake2bMac256 =
-        KeyInit::new_from_slice(handshake_hash).expect("64-byte key is valid for BLAKE2b");
+        BlakeKeyInit::new_from_slice(handshake_hash).expect("64-byte key is valid for BLAKE2b");
     mac.update(role);
     mac.update(ns_send());
     let output = mac.finalize().into_bytes();
@@ -876,7 +876,7 @@ fn stream_id(handshake_hash: &[u8; 64], is_initiator: bool) -> [u8; 32] {
     };
     let mut mac: Blake2bMac256 =
         // SAFETY: BLAKE2b accepts keys from 1..=64 bytes; handshake_hash is always 64 bytes.
-        KeyInit::new_from_slice(handshake_hash).expect("64-byte key is valid for BLAKE2b");
+        BlakeKeyInit::new_from_slice(handshake_hash).expect("64-byte key is valid for BLAKE2b");
     mac.update(ns);
     let output = mac.finalize().into_bytes();
     let mut result = [0u8; 32];

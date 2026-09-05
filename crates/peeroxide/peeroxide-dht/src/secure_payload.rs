@@ -14,9 +14,9 @@
 
 use blake2::Blake2bMac;
 use blake2::digest::consts::U32;
-use blake2::digest::{KeyInit, Mac};
+use blake2::digest::{KeyInit as BlakeKeyInit, Mac};
 use rand::Rng;
-use xsalsa20poly1305::aead::AeadInPlace;
+use xsalsa20poly1305::aead::{AeadInPlace, KeyInit as AeadKeyInit};
 use xsalsa20poly1305::{Nonce, Tag, XSalsa20Poly1305};
 
 use crate::compact_encoding::EncodingError;
@@ -138,7 +138,7 @@ impl SecurePayload {
     pub fn token(&self, host: &str) -> [u8; 32] {
         let mut mac: Blake2bMac256 =
             // SAFETY: BLAKE2b accepts keys from 1..=64 bytes; local_secret is always 32 bytes.
-            KeyInit::new_from_slice(&self.local_secret).expect("32-byte key valid for BLAKE2b");
+            BlakeKeyInit::new_from_slice(&self.local_secret).expect("32-byte key valid for BLAKE2b");
         mac.update(host.as_bytes());
         let output = mac.finalize().into_bytes();
         let mut result = [0u8; 32];

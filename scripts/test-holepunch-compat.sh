@@ -65,10 +65,10 @@ echo '==> Hyperdrive 13.3.3'
 cargo test -p hyperdrive-rs --features js_interop_tests --all-targets
 
 echo '==> udx-native 1.21.1'
-(cd crates/peeroxide && cargo test -p libudx --all-targets)
+(cd crates/peeroxide && cargo test -p libudx --all-targets --locked)
 
 echo '==> HyperDHT 6.34.0'
-(cd crates/peeroxide && cargo test -p peeroxide-dht --all-targets)
+(cd crates/peeroxide && cargo test -p peeroxide-dht --all-targets --locked)
 
 echo '==> Hyperswarm 4.17.0'
-(cd crates/peeroxide && cargo test -p peeroxide --all-targets)
+(cd crates/peeroxide && cargo test -p peeroxide --all-targets --locked)

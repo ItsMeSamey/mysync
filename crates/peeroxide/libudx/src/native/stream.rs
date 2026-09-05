@@ -676,10 +676,11 @@ impl StreamInner {
         }
 
         let route_ipv6 = udp.is_ipv6();
+        let link_mtu = udp.link_mtu(remote_addr);
         self.udp = Some(udp);
         self.remote_id = remote_id;
         self.remote_addr = Some(remote_addr);
-        self.reset_mtu_for_route(route_ipv6);
+        self.reset_mtu_for_route(route_ipv6, link_mtu);
         self.firewall_hook = None;
         self.firewall_socket = None;
 
@@ -793,14 +794,21 @@ impl StreamInner {
             .saturating_sub(self.outer_header_size() + HEADER_SIZE)
     }
 
-    fn reset_mtu_for_route(&mut self, route_ipv6: bool) {
+    fn reset_mtu_for_route(&mut self, route_ipv6: bool, link_mtu: Option<usize>) {
         self.route_ipv6 = route_ipv6;
-        self.mtu_state = MtuState::Base;
         self.mtu = MTU_BASE;
-        self.mtu_probe_size = (MTU_BASE + MTU_STEP).min(MTU_MAX);
         self.mtu_probe_count = 0;
+        // Current libudx first confirms the base MTU with a zero-padding probe,
+        // then advances by MTU_STEP. Keeping this at MTU_BASE is observable in
+        // probe timing and avoids skipping the reference state-machine stage.
+        self.mtu_probe_size = MTU_BASE;
         self.mtu_probe_wanted = false;
-        self.mtu_max = MTU_MAX;
+        self.mtu_max = link_mtu.filter(|mtu| *mtu <= MTU_MAX).unwrap_or(MTU_MAX);
+        self.mtu_state = if self.mtu_max <= MTU_BASE {
+            MtuState::SearchComplete
+        } else {
+            MtuState::Base
+        };
         let new_mss = self.max_payload();
         self.congestion.on_mtu_change(new_mss);
     }
@@ -839,7 +847,7 @@ impl StreamInner {
         }
         let target_size = self.mtu_probe_size;
         let current_path_size = packet.len().saturating_add(self.outer_header_size());
-        if target_size <= current_path_size {
+        if target_size < current_path_size {
             return false;
         }
 
@@ -1744,7 +1752,7 @@ impl UdxStream {
             send_wl2: 0,
             mtu_state: MtuState::Base,
             mtu: MTU_BASE,
-            mtu_probe_size: MTU_BASE + MTU_STEP,
+            mtu_probe_size: MTU_BASE,
             mtu_probe_count: 0,
             mtu_probe_wanted: false,
             mtu_max: MTU_MAX,
@@ -1982,11 +1990,12 @@ impl UdxStream {
 
         {
             let route_ipv6 = udp.is_ipv6();
+            let link_mtu = udp.link_mtu(remote_addr);
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.remote_id = remote_id;
             inner.remote_addr = Some(remote_addr);
             inner.udp = Some(udp);
-            inner.reset_mtu_for_route(route_ipv6);
+            inner.reset_mtu_for_route(route_ipv6, link_mtu);
             inner.connected = true;
             inner.notify_tx = Some(notify_tx);
         }
@@ -2249,7 +2258,7 @@ impl UdxStream {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.remote_id = remote_id;
             inner.udp = Some(udp);
-            inner.reset_mtu_for_route(route_ipv6);
+            inner.reset_mtu_for_route(route_ipv6, None);
             inner.notify_tx = Some(notify_tx);
             inner.firewall_hook = Some(Box::new(hook));
             inner.firewall_socket = Some(socket.clone());
@@ -2493,6 +2502,9 @@ async fn process_incoming(
                             Some((hook, sock)) => {
                                 if hook(&sock, packet.addr.port(), packet.addr.ip()) {
                                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                                    let link_mtu = guard.udp.as_ref().and_then(|udp| udp.link_mtu(packet.addr));
+                                    let route_ipv6 = guard.route_ipv6;
+                                    guard.reset_mtu_for_route(route_ipv6, link_mtu);
                                     guard.remote_addr = Some(packet.addr);
                                     guard.connected = true;
                                     // Patch any packets queued before the hook fired
@@ -3460,7 +3472,7 @@ mod mtu_tests {
             send_wl2: 0,
             mtu_state: MtuState::Base,
             mtu: MTU_BASE,
-            mtu_probe_size: MTU_BASE + MTU_STEP,
+            mtu_probe_size: MTU_BASE,
             mtu_probe_count: 0,
             mtu_probe_wanted: false,
             mtu_max: MTU_MAX,
@@ -3873,18 +3885,50 @@ mod mtu_tests {
         assert_eq!(inner.mtu, MTU_BASE);
         assert!(!inner.mtu_probe_wanted);
         assert_eq!(inner.mtu_probe_count, 0);
-        assert_eq!(inner.mtu_probe_size, MTU_BASE + MTU_STEP);
+        assert_eq!(inner.mtu_probe_size, MTU_BASE);
         assert_eq!(inner.mtu_max, MTU_MAX);
+    }
+
+    #[test]
+    fn mtu_os_route_cap_matches_libudx_connect_semantics() {
+        let mut inner = make_stream_inner();
+        inner.reset_mtu_for_route(false, Some(1300));
+        assert_eq!(inner.mtu, MTU_BASE);
+        assert_eq!(inner.mtu_max, 1300);
+        assert_eq!(inner.mtu_probe_size, MTU_BASE);
+        assert_eq!(inner.mtu_state, MtuState::Base);
+
+        inner.reset_mtu_for_route(false, Some(MTU_BASE));
+        assert_eq!(inner.mtu, MTU_BASE);
+        assert_eq!(inner.mtu_max, MTU_BASE);
+        assert_eq!(inner.mtu_state, MtuState::SearchComplete);
+
+        inner.reset_mtu_for_route(false, Some(MTU_MAX + 500));
+        assert_eq!(inner.mtu_max, MTU_MAX);
+        assert_eq!(inner.mtu_state, MtuState::Base);
+    }
+
+    #[test]
+    fn mtu_base_confirmation_can_be_zero_padding_probe() {
+        let mut inner = make_stream_inner();
+        inner.mtu_state = MtuState::Search;
+        inner.mtu_probe_size = MTU_BASE;
+        let payload = vec![0xA5; MAX_PAYLOAD];
+        let mut packet = build_data_packet(0, 0, 0, &payload);
+        assert_eq!(packet.len() + IPV4_HEADER_SIZE + UDP_HEADER_SIZE, MTU_BASE);
+        assert!(inner.mtu_probeify_packet(&mut packet));
+        assert_eq!(packet[3], 0);
+        assert_eq!(packet.len() + IPV4_HEADER_SIZE + UDP_HEADER_SIZE, MTU_BASE);
     }
 
     #[test]
     fn mtu_payload_accounts_for_ip_udp_and_udx_headers() {
         let mut inner = make_stream_inner();
-        inner.reset_mtu_for_route(false);
+        inner.reset_mtu_for_route(false, None);
         assert_eq!(inner.max_payload(), 1152);
         assert_eq!(inner.congestion.mss(), 1152);
 
-        inner.reset_mtu_for_route(true);
+        inner.reset_mtu_for_route(true, None);
         assert_eq!(inner.max_payload(), 1132);
         assert_eq!(inner.congestion.mss(), 1132);
     }
@@ -3907,6 +3951,7 @@ mod mtu_tests {
     fn mtu_growth_keeps_cwnd_in_packets() {
         let mut inner = make_stream_inner();
         inner.mtu_state = MtuState::Search;
+        inner.mtu_probe_size = MTU_BASE + MTU_STEP;
         let cwnd = inner.congestion.cwnd;
         inner.on_mtu_probe_acked();
         assert_eq!(inner.congestion.cwnd, cwnd);

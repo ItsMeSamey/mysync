@@ -377,6 +377,14 @@ impl SocketSender {
         self.udp.local_addr().is_ok_and(|addr| addr.is_ipv6())
     }
 
+    /// Query the kernel route MTU the same way current libudx does: create a
+    /// temporary UDP route socket, connect it to the destination, then read
+    /// IP_MTU/IPV6_MTU. Apple libudx deliberately skips this pre-cap, so the
+    /// safe Rust implementation does the same on targets without these opts.
+    pub(crate) fn link_mtu(&self, addr: SocketAddr) -> Option<usize> {
+        link_mtu(addr)
+    }
+
     pub(crate) fn with_stream_counters(
         mut self,
         counters: Arc<super::stream::StreamTrafficCounters>,
@@ -446,6 +454,29 @@ impl SocketSender {
             }
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn link_mtu(addr: SocketAddr) -> Option<usize> {
+    let domain = if addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let socket =
+        socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP)).ok()?;
+    socket.connect(&socket2::SockAddr::from(addr)).ok()?;
+    let mtu = if addr.is_ipv6() {
+        rustix::net::sockopt::ipv6_mtu(&socket).ok()?
+    } else {
+        rustix::net::sockopt::ip_mtu(&socket).ok()?
+    };
+    usize::try_from(mtu).ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn link_mtu(_addr: SocketAddr) -> Option<usize> {
+    None
 }
 
 impl Drop for UdxSocketInner {

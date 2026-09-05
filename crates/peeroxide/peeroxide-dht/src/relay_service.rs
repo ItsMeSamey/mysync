@@ -416,11 +416,10 @@ pub fn run_relay_server(
                                 .await
                                 .ok()
                                 .flatten();
-                            if let Err(unsent) = reply_tx.send(reply) {
-                                if let Some(reply_value) = unsent.as_ref() {
+                            if let Err(unsent) = reply_tx.send(reply)
+                                && let Some(reply_value) = unsent.as_ref() {
                                     server_engine.clear_reply_socket(reply_value);
                                 }
-                            }
                         }
                         ServerEvent::PeerHolepunchOnSocket {
                             msg,
@@ -444,11 +443,10 @@ pub fn run_relay_server(
                                 .await
                                 .ok()
                                 .flatten();
-                            if let Err(unsent) = reply_tx.send(reply) {
-                                if let Some(reply_value) = unsent.as_ref() {
+                            if let Err(unsent) = reply_tx.send(reply)
+                                && let Some(reply_value) = unsent.as_ref() {
                                     server_engine.clear_reply_socket(reply_value);
                                 }
-                            }
                         }
                     }
                 }

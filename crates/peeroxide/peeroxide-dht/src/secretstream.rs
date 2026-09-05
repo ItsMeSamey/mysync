@@ -67,8 +67,7 @@ fn rekey_state(key: &mut [u8; KEYBYTES], nonce: &mut [u8; 12]) {
     let mut buf = [0u8; 40];
     buf[..32].copy_from_slice(key);
     buf[32..40].copy_from_slice(&nonce[4..12]);
-    chacha20::ChaCha20::new(&(*key).into(), &(*nonce).into())
-        .apply_keystream(&mut buf);
+    chacha20::ChaCha20::new(&(*key).into(), &(*nonce).into()).apply_keystream(&mut buf);
     key.copy_from_slice(&buf[..32]);
     nonce[4..12].copy_from_slice(&buf[32..40]);
     // Reset counter to 1 (libsodium's _counter_reset)

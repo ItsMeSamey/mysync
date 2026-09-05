@@ -186,10 +186,10 @@ impl JsLivePeer {
             {
                 let lines = self.lines.lock().unwrap();
                 for line in lines.iter() {
-                    if let Ok(v) = serde_json::from_str::<Value>(line) {
-                        if v["id"].as_u64() == Some(id as u64) {
-                            return v;
-                        }
+                    if let Ok(v) = serde_json::from_str::<Value>(line)
+                        && v["id"].as_u64() == Some(id as u64)
+                    {
+                        return v;
                     }
                 }
             }

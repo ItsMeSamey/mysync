@@ -97,10 +97,10 @@ impl JsPeer {
             {
                 let lines = self.lines.lock().unwrap();
                 for line in lines.iter() {
-                    if let Ok(v) = serde_json::from_str::<Value>(line) {
-                        if v["id"].as_u64() == Some(id as u64) {
-                            return v;
-                        }
+                    if let Ok(v) = serde_json::from_str::<Value>(line)
+                        && v["id"].as_u64() == Some(id as u64)
+                    {
+                        return v;
                     }
                 }
             }
@@ -152,7 +152,6 @@ fn to_hex(b: &[u8]) -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn hyperdht_cross_language_announce_lookup() {
     let _ = tracing_subscriber::fmt::try_init();
 

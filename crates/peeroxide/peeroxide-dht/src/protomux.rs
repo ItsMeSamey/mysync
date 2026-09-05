@@ -960,12 +960,11 @@ fn handle_command(cmd: MuxCommand, state: &mut MuxState, write_queue: &mut VecDe
                 .local
                 .get_mut(internal_id)
                 .and_then(|slot| slot.as_mut())
+                && ch.token == token
             {
-                if ch.token == token {
-                    let consumed = bytes.min(ch.buffered_bytes);
-                    ch.buffered_bytes -= consumed;
-                    state.buffered = state.buffered.saturating_sub(consumed);
-                }
+                let consumed = bytes.min(ch.buffered_bytes);
+                ch.buffered_bytes -= consumed;
+                state.buffered = state.buffered.saturating_sub(consumed);
             }
         }
         MuxCommand::CloseChannel { local_id, token } => {
@@ -978,7 +977,7 @@ fn handle_command(cmd: MuxCommand, state: &mut MuxState, write_queue: &mut VecDe
             if state.cork_depth > 0 {
                 state.cork_depth -= 1;
                 if state.cork_depth == 0 && !state.batch.is_empty() {
-                    let entries: Vec<(u64, Vec<u8>)> = state.batch.drain(..).collect();
+                    let entries: Vec<(u64, Vec<u8>)> = std::mem::take(&mut state.batch);
                     state.batch_size = 0;
                     let frame = encode_batch(&entries);
                     if !frame.is_empty() {
@@ -1024,10 +1023,13 @@ fn create_channel_internal(
     state.local[internal_id as usize] = Some(ch);
 
     // Check if remote already sent Open for this protocol+id
-    let info = state.infos.entry(key.clone()).or_insert_with(|| ChannelInfo {
-        outgoing: Vec::new(),
-        incoming: Vec::new(),
-    });
+    let info = state
+        .infos
+        .entry(key.clone())
+        .or_insert_with(|| ChannelInfo {
+            outgoing: Vec::new(),
+            incoming: Vec::new(),
+        });
 
     if let Some(remote_id) = info.incoming.first().copied() {
         // Pair with pending remote channel
@@ -1069,7 +1071,7 @@ fn create_channel_internal(
 
         // Drain any buffered messages
         if let Some(Some(rc)) = state.remote.get_mut(remote_id as usize - 1) {
-            let pending: Vec<_> = rc.pending.drain(..).collect();
+            let pending: Vec<_> = std::mem::take(&mut rc.pending);
             let mut delivered = 0usize;
             let mut dropped = 0usize;
             for (msg_type, data) in pending {
@@ -1176,7 +1178,7 @@ fn append_batch_entry(
     // next item. A large item may take a batch over MAX_BATCH; the following
     // item then triggers the flush.
     if state.batch_size >= MAX_BATCH && !state.batch.is_empty() {
-        let entries: Vec<(u64, Vec<u8>)> = state.batch.drain(..).collect();
+        let entries: Vec<(u64, Vec<u8>)> = std::mem::take(&mut state.batch);
         state.batch_size = 0;
         let frame = encode_batch(&entries);
         if !frame.is_empty() {
@@ -1379,10 +1381,13 @@ fn handle_remote_open(
     }
 
     let key = MuxState::channel_key(protocol, id.as_deref());
-    let info = state.infos.entry(key.clone()).or_insert_with(|| ChannelInfo {
-        outgoing: Vec::new(),
-        incoming: Vec::new(),
-    });
+    let info = state
+        .infos
+        .entry(key.clone())
+        .or_insert_with(|| ChannelInfo {
+            outgoing: Vec::new(),
+            incoming: Vec::new(),
+        });
 
     // Check if we have an outgoing channel waiting for this protocol+id.
     // A locally closed, still-unacknowledged channel deliberately remains in
@@ -1437,7 +1442,6 @@ fn handle_remote_open(
             remote_id, "protomux remote channel queued (awaiting local create)"
         );
     }
-
 
     if state
         .infos
@@ -1553,22 +1557,22 @@ fn dispatch_message(state: &mut MuxState, remote_id: u64, message_type: u64, pay
 
     if let Some(local_id) = rc.local_id {
         let internal_id = local_id as usize;
-        if let Some(ch) = state.local.get_mut(internal_id).and_then(|c| c.as_mut()) {
-            if ch.opened {
-                let len = payload.len();
-                if ch
-                    .event_tx
-                    .send(ChannelEvent::Message {
-                        message_type,
-                        data: payload.to_vec(),
-                    })
-                    .is_ok()
-                {
-                    ch.buffered_bytes = ch.buffered_bytes.saturating_add(len);
-                    state.buffered = state.buffered.saturating_add(len);
-                }
-                return;
+        if let Some(ch) = state.local.get_mut(internal_id).and_then(|c| c.as_mut())
+            && ch.opened
+        {
+            let len = payload.len();
+            if ch
+                .event_tx
+                .send(ChannelEvent::Message {
+                    message_type,
+                    data: payload.to_vec(),
+                })
+                .is_ok()
+            {
+                ch.buffered_bytes = ch.buffered_bytes.saturating_add(len);
+                state.buffered = state.buffered.saturating_add(len);
             }
+            return;
         }
     }
 

@@ -18,7 +18,7 @@ use chacha20poly1305::{
 };
 use curve25519_dalek::{Scalar, edwards::CompressedEdwardsY};
 use ed25519_dalek::SigningKey;
-use sha2::Sha512;
+use sha2::{Digest as Sha2Digest, Sha512};
 
 type Blake2b512 = Blake2b<U64>;
 
@@ -122,7 +122,7 @@ fn hkdf(chaining_key: &[u8; 64], input_key_material: &[u8]) -> ([u8; 64], [u8; 6
 /// `secret_key` is in libsodium 64-byte format: `seed[32] || pubkey[32]`.
 pub fn ed25519_dh(secret_key: &[u8; 64], public_key: &[u8; 32]) -> Result<[u8; 32], NoiseError> {
     // Expand the 32-byte seed via SHA-512 to obtain the scalar
-    let mut hash = <Sha512 as sha2::Digest>::digest(&secret_key[..32]);
+    let mut hash = <Sha512 as Sha2Digest>::digest(&secret_key[..32]);
     // Clamping — identical to libsodium's implementation
     hash[0] &= 248;
     hash[31] &= 127;

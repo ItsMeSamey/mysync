@@ -350,10 +350,10 @@ impl Query {
                 value: data.value,
                 rtt: data.rtt,
             };
-            if let Some(id) = data.from_id {
-                if self.is_closer(&id) {
-                    self.push_closest(reply.clone());
-                }
+            if let Some(id) = data.from_id
+                && self.is_closer(&id)
+            {
+                self.push_closest(reply.clone());
             }
             self.replies.push(reply);
         }
@@ -689,14 +689,14 @@ impl Query {
                 return (!is_closer, hint);
             }
             Some(SeenState::Pending(_)) => {
-                if let Some(ref_node) = referrer {
-                    if let Some(SeenState::Pending(refs)) = self.seen.get_mut(&addr) {
-                        let already_tracked = refs
-                            .iter()
-                            .any(|peer| peer.host == ref_node.host && peer.port == ref_node.port);
-                        if !already_tracked && refs.len() < self.k {
-                            refs.push(ref_node);
-                        }
+                if let Some(ref_node) = referrer
+                    && let Some(SeenState::Pending(refs)) = self.seen.get_mut(&addr)
+                {
+                    let already_tracked = refs
+                        .iter()
+                        .any(|peer| peer.host == ref_node.host && peer.port == ref_node.port);
+                    if !already_tracked && refs.len() < self.k {
+                        refs.push(ref_node);
                     }
                 }
                 return (!is_closer, None);
@@ -804,10 +804,10 @@ pub(crate) async fn resolve_bootstrap_nodes_with_fallbacks(
         }
 
         resolved.push(format!("{suggested}:{port}"));
-        if let Some((fallback, fallback_port)) = dns_resolve(fallback_host, port).await {
-            if fallback != suggested {
-                fallbacks.insert((suggested.to_string(), port), (fallback, fallback_port));
-            }
+        if let Some((fallback, fallback_port)) = dns_resolve(fallback_host, port).await
+            && fallback != suggested
+        {
+            fallbacks.insert((suggested.to_string(), port), (fallback, fallback_port));
         }
     }
 
@@ -1174,9 +1174,9 @@ mod tests {
             port: 12_345,
         };
         let first_referrer = peer("10.0.0.1", 1001);
-        assert_eq!(
-            q.add_pending_returning(node.clone(), Some(first_referrer.clone())).0,
-            false
+        assert!(
+            !q.add_pending_returning(node.clone(), Some(first_referrer.clone()))
+                .0
         );
         for i in 0..10 {
             let referrer = if i == 0 {
@@ -1187,15 +1187,15 @@ mod tests {
             let _ = q.add_pending_returning(node.clone(), Some(referrer));
         }
 
-        let SeenState::Pending(refs) = q
-            .seen
-            .get("127.0.0.1:12345")
-            .expect("pending node state")
+        let SeenState::Pending(refs) = q.seen.get("127.0.0.1:12345").expect("pending node state")
         else {
             panic!("expected pending node state");
         };
         assert_eq!(refs.len(), q.k);
-        assert_eq!(refs.iter().filter(|peer| **peer == first_referrer).count(), 1);
+        assert_eq!(
+            refs.iter().filter(|peer| **peer == first_referrer).count(),
+            1
+        );
     }
 
     // ── DhtConfig defaults ────────────────────────────────────────────────────
@@ -1311,9 +1311,7 @@ mod tests {
         });
 
         let table_arc = Arc::new(Mutex::new(table));
-        let mut q = Query::new(
-            target, true, 2, None, 10, false, tx, table_arc, [0u8; 32],
-        );
+        let mut q = Query::new(target, true, 2, None, 10, false, tx, table_arc, [0u8; 32]);
         assert!(q.pending.is_empty());
 
         q.add_from_table();
@@ -1355,5 +1353,4 @@ mod tests {
             Some(&("127.0.0.1".to_string(), 9999))
         );
     }
-
 }

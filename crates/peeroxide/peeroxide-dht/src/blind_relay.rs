@@ -26,7 +26,6 @@
 //! [`crate::blind_relay::BlindRelayServer::release_session`], which signal the
 //! transport layer to drop the bridged streams.
 
-
 use crate::compact_encoding::{self as c, State};
 use crate::protomux::{self, Channel, ChannelEvent, Mux};
 use std::collections::{HashMap, HashSet};
@@ -819,17 +818,19 @@ impl BlindRelayServer {
             return PairOutcome::AlreadyPairing;
         }
 
-        let matched = pair.links[usize::from(!is_initiator)].as_ref().map(|other| {
-            (
-                MatchedSide {
-                    session_id: other.session_id,
-                    is_initiator: other.is_initiator,
-                    client_stream_id: other.client_stream_id,
-                    outbound_tx: other.outbound_tx.clone(),
-                },
-                outbound_tx.clone(),
-            )
-        });
+        let matched = pair.links[usize::from(!is_initiator)]
+            .as_ref()
+            .map(|other| {
+                (
+                    MatchedSide {
+                        session_id: other.session_id,
+                        is_initiator: other.is_initiator,
+                        client_stream_id: other.client_stream_id,
+                        outbound_tx: other.outbound_tx.clone(),
+                    },
+                    outbound_tx.clone(),
+                )
+            });
         let link = PendingLink {
             session_id,
             is_initiator,
@@ -1251,12 +1252,11 @@ impl BlindRelaySession {
                 event = self.channel.recv() => {
                     match event {
                         Some(ChannelEvent::Message { message_type, data }) => {
-                            if let Some(matched) = self.on_message(message_type, &data) {
-                                if let Err(matched) = matched_sink.send(matched).await {
+                            if let Some(matched) = self.on_message(message_type, &data)
+                                && let Err(matched) = matched_sink.send(matched).await {
                                     self.server.abort_matched_active(&matched);
                                     break;
                                 }
-                            }
                         }
                         Some(ChannelEvent::Opened { .. }) => {}
                         Some(ChannelEvent::Closed { .. }) | None => break,
@@ -1924,42 +1924,36 @@ mod tests {
             server.try_pair(first_session, true, token, 1, 0, noop_outbound()),
             PairOutcome::Pending
         ));
-        let first_match = match server.try_pair(
-            second_session,
-            false,
-            token,
-            2,
-            0,
-            noop_outbound(),
-        ) {
+        let first_match = match server.try_pair(second_session, false, token, 2, 0, noop_outbound())
+        {
             PairOutcome::Matched(matched) => matched,
             _ => panic!("first token generation should match"),
         };
         let (old_teardown_tx, _old_teardown_rx) = mpsc::unbounded_channel();
         assert!(server.attach_matched_active(&first_match, old_teardown_tx));
-        assert_eq!(server.unpair(first_session, token), UnpairOutcome::Destroyed);
+        assert_eq!(
+            server.unpair(first_session, token),
+            UnpairOutcome::Destroyed
+        );
 
         assert!(matches!(
             server.try_pair(first_session, true, token, 3, 0, noop_outbound()),
             PairOutcome::Pending
         ));
-        let second_match = match server.try_pair(
-            second_session,
-            false,
-            token,
-            4,
-            0,
-            noop_outbound(),
-        ) {
-            PairOutcome::Matched(matched) => matched,
-            _ => panic!("reused token generation should match"),
-        };
+        let second_match =
+            match server.try_pair(second_session, false, token, 4, 0, noop_outbound()) {
+                PairOutcome::Matched(matched) => matched,
+                _ => panic!("reused token generation should match"),
+            };
         let (new_teardown_tx, _new_teardown_rx) = mpsc::unbounded_channel();
         assert!(server.attach_matched_active(&second_match, new_teardown_tx));
 
         server.abort_matched_active(&first_match);
         assert_eq!(server.stats().pairings_active, 1);
-        assert_eq!(server.unpair(first_session, token), UnpairOutcome::Destroyed);
+        assert_eq!(
+            server.unpair(first_session, token),
+            UnpairOutcome::Destroyed
+        );
         assert_eq!(server.stats().pairings_active, 0);
     }
 

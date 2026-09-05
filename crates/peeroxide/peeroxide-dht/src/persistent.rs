@@ -173,16 +173,16 @@ impl RecordCache {
         }
 
         let bucket_len = self.entries.get(&key_str).map_or(0, |b| b.len());
-        if bucket_len >= self.max_per_key {
-            if let Some(oldest_idx) = self.entries.get(&key_str).and_then(|b| {
+        if bucket_len >= self.max_per_key
+            && let Some(oldest_idx) = self.entries.get(&key_str).and_then(|b| {
                 b.iter()
                     .enumerate()
                     .min_by_key(|(_, e)| e.inserted_at)
                     .map(|(i, _)| i)
-            }) {
-                self.entries.get_mut(&key_str).map(|b| b.remove(oldest_idx));
-                self.total = self.total.saturating_sub(1);
-            }
+            })
+        {
+            self.entries.get_mut(&key_str).map(|b| b.remove(oldest_idx));
+            self.total = self.total.saturating_sub(1);
         }
 
         if self.total >= self.max_size {
@@ -690,14 +690,11 @@ impl Persistent {
             .collect();
 
         // Append self-announce from router if we haven't hit the max.
-        if peers.len() < MAX_RECORDS_PER_LOOKUP {
-            if let Some(entry) = self.router_entry_live(&key) {
-                if let Ok(peer) =
-                    crate::hyperdht_messages::decode_hyper_peer_from_bytes(&entry.record)
-                {
-                    peers.push(peer);
-                }
-            }
+        if peers.len() < MAX_RECORDS_PER_LOOKUP
+            && let Some(entry) = self.router_entry_live(&key)
+            && let Ok(peer) = crate::hyperdht_messages::decode_hyper_peer_from_bytes(&entry.record)
+        {
+            peers.push(peer);
         }
 
         let bump_bytes = self.bumps.get(&key);
@@ -831,10 +828,7 @@ impl Persistent {
         };
 
         if state.announce_self {
-            self.set_router(
-                state.target_key.clone(),
-                state.record.clone(),
-            );
+            self.set_router(state.target_key.clone(), state.record.clone());
             self.records.remove(&state.target_key, &state.public_key);
         } else {
             self.records
@@ -951,14 +945,14 @@ impl Persistent {
         let target_key = to_hex(target);
 
         // Check seq against existing stored value.
-        if let Some(existing_bytes) = self.mutables.get(&target_key) {
-            if let Ok(existing) = decode_mutable_get_response_from_bytes(&existing_bytes) {
-                if existing.seq == put.seq && existing.value != put.value {
-                    return HandlerReply::Error(SEQ_REUSED);
-                }
-                if existing.seq > put.seq {
-                    return HandlerReply::Error(SEQ_TOO_LOW);
-                }
+        if let Some(existing_bytes) = self.mutables.get(&target_key)
+            && let Ok(existing) = decode_mutable_get_response_from_bytes(&existing_bytes)
+        {
+            if existing.seq == put.seq && existing.value != put.value {
+                return HandlerReply::Error(SEQ_REUSED);
+            }
+            if existing.seq > put.seq {
+                return HandlerReply::Error(SEQ_TOO_LOW);
             }
         }
 
@@ -1001,12 +995,11 @@ impl Persistent {
         };
 
         let target_key = to_hex(target);
-        if let Some(stored_bytes) = self.mutables.get(&target_key) {
-            if let Ok(stored) = decode_mutable_get_response_from_bytes(&stored_bytes) {
-                if stored.seq >= requested_seq {
-                    return HandlerReply::Value(Some(stored_bytes));
-                }
-            }
+        if let Some(stored_bytes) = self.mutables.get(&target_key)
+            && let Ok(stored) = decode_mutable_get_response_from_bytes(&stored_bytes)
+            && stored.seq >= requested_seq
+        {
+            return HandlerReply::Value(Some(stored_bytes));
         }
 
         HandlerReply::Value(None)
@@ -1686,8 +1679,10 @@ mod tests {
 
     #[test]
     fn configured_lru_age_applies_to_value_caches_like_hyperdht_max_age() {
-        let mut cfg = PersistentConfig::default();
-        cfg.max_lru_age = Duration::from_secs(3600);
+        let cfg = PersistentConfig {
+            max_lru_age: Duration::from_secs(3600),
+            ..PersistentConfig::default()
+        };
         let p = Persistent::new(cfg);
         assert_eq!(p.mutables.max_age, Duration::from_secs(3600));
         assert_eq!(p.immutables.max_age, Duration::from_secs(3600));
@@ -1695,15 +1690,21 @@ mod tests {
 
     #[test]
     fn explicit_value_age_overrides_lru_age() {
-        let mut cfg = PersistentConfig::default();
-        cfg.max_lru_age = Duration::from_secs(3600);
-        cfg.max_value_age = Some(Duration::from_secs(90));
+        let cfg = PersistentConfig {
+            max_lru_age: Duration::from_secs(3600),
+            max_value_age: Some(Duration::from_secs(90)),
+            ..PersistentConfig::default()
+        };
         let p = Persistent::new(cfg);
         assert_eq!(p.mutables.max_age, Duration::from_secs(90));
         assert_eq!(p.immutables.max_age, Duration::from_secs(90));
         assert_eq!(p.router_max_age, Duration::from_secs(3600));
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper exposes each signed protocol field explicitly"
+    )]
     fn signed_announce_request(
         target: [u8; 32],
         token: [u8; 32],
@@ -1879,8 +1880,10 @@ mod tests {
 
     #[test]
     fn expired_self_route_is_not_returned_or_counted() {
-        let mut cfg = PersistentConfig::default();
-        cfg.max_lru_age = Duration::from_millis(1);
+        let cfg = PersistentConfig {
+            max_lru_age: Duration::from_millis(1),
+            ..PersistentConfig::default()
+        };
         let mut p = Persistent::new(cfg);
         let target = [0x55u8; 32];
         let key = to_hex(target);
@@ -1910,8 +1913,10 @@ mod tests {
 
     #[test]
     fn self_route_cache_respects_configured_max_size() {
-        let mut cfg = PersistentConfig::default();
-        cfg.max_lru_size = 2;
+        let cfg = PersistentConfig {
+            max_lru_size: 2,
+            ..PersistentConfig::default()
+        };
         let mut p = Persistent::new(cfg);
 
         p.set_router(to_hex([0x61; 32]), vec![1]);
@@ -1926,8 +1931,10 @@ mod tests {
 
     #[test]
     fn repeated_self_route_refreshes_do_not_grow_expiry_heap_without_bound() {
-        let mut cfg = PersistentConfig::default();
-        cfg.max_lru_size = 8;
+        let cfg = PersistentConfig {
+            max_lru_size: 8,
+            ..PersistentConfig::default()
+        };
         let mut p = Persistent::new(cfg);
         let key = to_hex([0x64; 32]);
 

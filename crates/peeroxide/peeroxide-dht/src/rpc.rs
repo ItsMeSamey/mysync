@@ -1332,10 +1332,11 @@ impl DhtNode {
                 };
 
                 if let Some((query_id, is_commit)) = self.tid_to_query.remove(&tid) {
-                    if !is_commit && self.slow_query_tids.remove(&tid) {
-                        if let Some(query) = self.active_queries.get_mut(&query_id) {
-                            query.on_slow_done();
-                        }
+                    if !is_commit
+                        && self.slow_query_tids.remove(&tid)
+                        && let Some(query) = self.active_queries.get_mut(&query_id)
+                    {
+                        query.on_slow_done();
                     }
                     if is_commit {
                         let finished = self
@@ -1399,13 +1400,13 @@ impl DhtNode {
                 }
                 CMD_PING_NAT => {
                     let mut req = req;
-                    if let Some(ref val) = req.value {
-                        if val.len() >= 2 {
-                            let port = u16::from_le_bytes([val[0], val[1]]);
-                            if port != 0 {
-                                req.from.port = port;
-                                self.send_internal_reply(&req, 0, false, false);
-                            }
+                    if let Some(ref val) = req.value
+                        && val.len() >= 2
+                    {
+                        let port = u16::from_le_bytes([val[0], val[1]]);
+                        if port != 0 {
+                            req.from.port = port;
+                            self.send_internal_reply(&req, 0, false, false);
                         }
                     }
                 }
@@ -1525,11 +1526,11 @@ impl DhtNode {
                     .is_some_and(|node| node.down_hints == 0)
             })
         {
-            if let Ok(mut table) = self.table.lock() {
-                if let Some(node) = table.get_mut(&found_id) {
-                    node.down_hints = node.down_hints.saturating_add(1);
-                    node.pinged_tick = self.tick;
-                }
+            if let Ok(mut table) = self.table.lock()
+                && let Some(node) = table.get_mut(&found_id)
+            {
+                node.down_hints = node.down_hints.saturating_add(1);
+                node.pinged_tick = self.tick;
             }
 
             let params = RequestParams {
@@ -1687,11 +1688,9 @@ impl DhtNode {
                         .and_then(|t| t.get(&old_node_id).map(|n| n.seen_tick <= last_seen_tick))
                         .unwrap_or(true)
                 };
-                if stale {
-                    if let Ok(mut table) = self.table.lock() {
-                        table.remove(&old_node_id);
-                        table.add(new_node);
-                    }
+                if stale && let Ok(mut table) = self.table.lock() {
+                    table.remove(&old_node_id);
+                    table.add(new_node);
                 }
             }
             StandaloneRequest::Check {
@@ -1705,10 +1704,8 @@ impl DhtNode {
                         .and_then(|t| t.get(&node_id).map(|n| n.seen_tick <= last_seen_tick))
                         .unwrap_or(false)
                 };
-                if stale {
-                    if let Ok(mut table) = self.table.lock() {
-                        table.remove(&node_id);
-                    }
+                if stale && let Ok(mut table) = self.table.lock() {
+                    table.remove(&node_id);
                 }
             }
             StandaloneRequest::AdaptiveProbe { generation } => {
@@ -1722,10 +1719,11 @@ impl DhtNode {
 
     fn handle_timeout(&mut self, evt: TimeoutEvent) {
         if let Some((query_id, is_commit)) = self.tid_to_query.remove(&evt.tid) {
-            if !is_commit && self.slow_query_tids.remove(&evt.tid) {
-                if let Some(query) = self.active_queries.get_mut(&query_id) {
-                    query.on_slow_done();
-                }
+            if !is_commit
+                && self.slow_query_tids.remove(&evt.tid)
+                && let Some(query) = self.active_queries.get_mut(&query_id)
+            {
+                query.on_slow_done();
             }
             if is_commit {
                 let finished = self
@@ -1748,10 +1746,10 @@ impl DhtNode {
                 }
                 if self.bootstrap_query_id == Some(query_id) {
                     let key = (evt.to.host.clone(), evt.to.port);
-                    if let Some(fallback) = self.bootstrap_fallbacks.remove(&key) {
-                        if let Some(query) = self.active_queries.get_mut(&query_id) {
-                            query.add_nodes(std::slice::from_ref(&fallback));
-                        }
+                    if let Some(fallback) = self.bootstrap_fallbacks.remove(&key)
+                        && let Some(query) = self.active_queries.get_mut(&query_id)
+                    {
+                        query.add_nodes(std::slice::from_ref(&fallback));
                     }
                 }
                 let reqs = self
@@ -2098,10 +2096,10 @@ impl DhtNode {
         };
 
         for (node_id, host, port, last_seen) in nodes {
-            if let Ok(mut table) = self.table.lock() {
-                if let Some(node) = table.get_mut(&node_id) {
-                    node.pinged_tick = self.tick;
-                }
+            if let Ok(mut table) = self.table.lock()
+                && let Some(node) = table.get_mut(&node_id)
+            {
+                node.pinged_tick = self.tick;
             }
             let params = RequestParams {
                 to: Ipv4Peer { host, port },
@@ -2796,10 +2794,10 @@ impl DhtNode {
                         return;
                     }
 
-                    if let Ok(mut table) = self.table.lock() {
-                        if let Some(node) = table.get_mut(&old_id) {
-                            node.pinged_tick = self.tick;
-                        }
+                    if let Ok(mut table) = self.table.lock()
+                        && let Some(node) = table.get_mut(&old_id)
+                    {
+                        node.pinged_tick = self.tick;
                     }
 
                     let params = RequestParams {
@@ -3141,22 +3139,26 @@ mod tests {
     #[tokio::test]
     async fn stats_match_dht_rpc_request_command_and_query_semantics() {
         let runtime = UdxRuntime::new().expect("runtime");
-        let mut responder_config = DhtConfig::default();
-        responder_config.host = "127.0.0.1".into();
-        responder_config.port = 0;
-        responder_config.bootstrap.clear();
-        responder_config.firewalled = false;
-        responder_config.ephemeral = Some(false);
+        let responder_config = DhtConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            bootstrap: Vec::new(),
+            firewalled: false,
+            ephemeral: Some(false),
+            ..DhtConfig::default()
+        };
         let (responder_task, responder) =
             spawn(&runtime, responder_config).await.expect("responder");
         let responder_port = responder.local_port().await.expect("responder port");
 
-        let mut sender_config = DhtConfig::default();
-        sender_config.host = "127.0.0.1".into();
-        sender_config.port = 0;
-        sender_config.bootstrap.clear();
-        sender_config.firewalled = false;
-        sender_config.ephemeral = Some(false);
+        let sender_config = DhtConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            bootstrap: Vec::new(),
+            firewalled: false,
+            ephemeral: Some(false),
+            ..DhtConfig::default()
+        };
         let (sender_task, sender) = spawn(&runtime, sender_config).await.expect("sender");
 
         sender

@@ -51,7 +51,7 @@ use crate::rpc::{
 };
 use crate::secret_stream::{SecretStream, SecretStreamError};
 use crate::secure_payload::SecurePayload;
-use crate::socket_pool::SocketPool;
+use crate::socket_pool::{SocketPool, SocketPoolStatsCounters};
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -61,6 +61,10 @@ use crate::socket_pool::SocketPool;
 /// DHT's single-datagram payload budget. Higher-level protocols in this
 /// workspace use the same 1000-byte record budget.
 pub const MAX_DHT_VALUE_SIZE: usize = 1000;
+
+type ConnectionFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(PeerConnection, UdxRuntime), HyperDhtError>> + Send + 'a>>;
+type OwnedConnectionFuture = ConnectionFuture<'static>;
 
 fn ensure_dht_value_size(value: &[u8]) -> Result<(), HyperDhtError> {
     if value.len() > MAX_DHT_VALUE_SIZE {
@@ -359,7 +363,7 @@ fn decode_hypercore_id(mut id: &str) -> Result<[u8; 32], HyperDhtError> {
         decode_z32(id).ok_or(HyperDhtError::InvalidPeerId)?
     } else if id.len() == 64 {
         let mut decoded = Vec::with_capacity(32);
-        for pair in id.as_bytes().chunks_exact(2) {
+        for pair in id.as_bytes().as_chunks::<2>().0 {
             let high = decode_hex_nibble(pair[0]).ok_or(HyperDhtError::InvalidPeerId)?;
             let low = decode_hex_nibble(pair[1]).ok_or(HyperDhtError::InvalidPeerId)?;
             decoded.push((high << 4) | low);
@@ -1073,9 +1077,7 @@ impl RouteReservation {
                     .is_none_or(|deadline| deadline > tokio::time::Instant::now())
             });
             if self.active.load(Ordering::Acquire) {
-                if !routes.contains_key(&self.public_key)
-                    && routes.len() >= MAX_REUSABLE_ROUTES
-                {
+                if !routes.contains_key(&self.public_key) && routes.len() >= MAX_REUSABLE_ROUTES {
                     // Reusable routes are only a reconnect optimization. Prefer
                     // evicting a lingering closed route, then the oldest active
                     // route, rather than allowing rapid peer churn to retain an
@@ -1106,12 +1108,11 @@ impl Drop for RouteLease {
     fn drop(&mut self) {
         const LINGER: Duration = Duration::from_secs(3);
         self.active.store(false, Ordering::Release);
-        if let Ok(mut routes) = self.routes.lock() {
-            if let Some(route) = routes.get_mut(&self.public_key) {
-                if route.generation == self.generation {
-                    route.expires_at = Some(tokio::time::Instant::now() + LINGER);
-                }
-            }
+        if let Ok(mut routes) = self.routes.lock()
+            && let Some(route) = routes.get_mut(&self.public_key)
+            && route.generation == self.generation
+        {
+            route.expires_at = Some(tokio::time::Instant::now() + LINGER);
         }
     }
 }
@@ -2018,10 +2019,12 @@ pub struct HyperDhtConfig {
 
 impl Default for HyperDhtConfig {
     fn default() -> Self {
-        let mut dht = DhtConfig::default();
-        dht.port = 49_737;
-        dht.bootstrap = DEFAULT_BOOTSTRAP.iter().map(|s| (*s).to_string()).collect();
-        dht.filter_node = Some(hyperdht_filter_node);
+        let dht = DhtConfig {
+            port: 49_737,
+            bootstrap: DEFAULT_BOOTSTRAP.iter().map(|s| (*s).to_string()).collect(),
+            filter_node: Some(hyperdht_filter_node),
+            ..DhtConfig::default()
+        };
         Self {
             dht,
             persistent: PersistentConfig::default(),
@@ -2145,6 +2148,10 @@ pub struct HyperDhtPunchStats {
     pub random: u64,
     /// Connections that can open directly without punching.
     pub open: u64,
+    /// Passive randomized punches deferred with `TRY_LATER`.
+    pub try_later: u64,
+    /// Relayed handshakes that observed `TRY_LATER` at least once.
+    pub try_later_relayed_handshakes_at_least_once: u64,
 }
 
 /// HyperDHT blind-relay counters matching `dht.stats.relaying`.
@@ -2159,6 +2166,16 @@ pub struct HyperDhtRelayingStats {
     pub aborts: u64,
 }
 
+/// HyperDHT socket-pool lifecycle counters matching `dht.stats.socketPool`.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct HyperDhtSocketPoolStats {
+    /// Sockets admitted to the pool.
+    pub sockets_added: u64,
+    /// Previously-admitted sockets removed from the pool.
+    pub sockets_removed: u64,
+}
+
 /// Combined HyperDHT and inherited dht-rpc statistics snapshot.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -2171,6 +2188,8 @@ pub struct HyperDhtStats {
     pub punches: HyperDhtPunchStats,
     /// HyperDHT blind-relay counters.
     pub relaying: HyperDhtRelayingStats,
+    /// HyperDHT holepunch socket-pool counters.
+    pub socket_pool: HyperDhtSocketPoolStats,
 }
 
 #[derive(Default)]
@@ -2178,6 +2197,8 @@ struct HyperDhtStatsCounters {
     punch_consistent: AtomicU64,
     punch_random: AtomicU64,
     punch_open: AtomicU64,
+    punch_try_later: AtomicU64,
+    punch_try_later_relayed_handshakes_at_least_once: AtomicU64,
     relay_attempts: AtomicU64,
     relay_successes: AtomicU64,
     relay_aborts: AtomicU64,
@@ -2191,7 +2212,21 @@ impl HyperDhtStatsCounters {
         };
     }
 
-    fn snapshot(&self, queries: DhtQueryStats, requests: crate::io::IoStats) -> HyperDhtStats {
+    fn record_try_later(&self, relayed: bool, counted: &mut bool) {
+        self.punch_try_later.fetch_add(1, Ordering::Relaxed);
+        if relayed && !*counted {
+            *counted = true;
+            self.punch_try_later_relayed_handshakes_at_least_once
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(
+        &self,
+        queries: DhtQueryStats,
+        requests: crate::io::IoStats,
+        socket_pool: (u64, u64),
+    ) -> HyperDhtStats {
         HyperDhtStats {
             queries,
             requests,
@@ -2199,11 +2234,19 @@ impl HyperDhtStatsCounters {
                 consistent: self.punch_consistent.load(Ordering::Relaxed),
                 random: self.punch_random.load(Ordering::Relaxed),
                 open: self.punch_open.load(Ordering::Relaxed),
+                try_later: self.punch_try_later.load(Ordering::Relaxed),
+                try_later_relayed_handshakes_at_least_once: self
+                    .punch_try_later_relayed_handshakes_at_least_once
+                    .load(Ordering::Relaxed),
             },
             relaying: HyperDhtRelayingStats {
                 attempts: self.relay_attempts.load(Ordering::Relaxed),
                 successes: self.relay_successes.load(Ordering::Relaxed),
                 aborts: self.relay_aborts.load(Ordering::Relaxed),
+            },
+            socket_pool: HyperDhtSocketPoolStats {
+                sockets_added: socket_pool.0,
+                sockets_removed: socket_pool.1,
             },
         }
     }
@@ -2240,6 +2283,7 @@ pub struct HyperDhtHandle {
     listening_targets: Arc<Mutex<HashSet<[u8; 32]>>>,
     connectable: Arc<AtomicBool>,
     stats_counters: Arc<HyperDhtStatsCounters>,
+    socket_pool_stats: Arc<SocketPoolStatsCounters>,
 }
 
 type ServerReplySockets = Arc<Mutex<std::collections::HashMap<Vec<u8>, UdxSocket>>>;
@@ -2583,10 +2627,10 @@ impl HyperDhtServer {
 
     /// Request an immediate announcement refresh.
     pub fn refresh(&self) {
-        if let Ok(slot) = self.command_tx.lock() {
-            if let Some(tx) = slot.as_ref() {
-                let _ = tx.send(HyperDhtServerCommand::Refresh);
-            }
+        if let Ok(slot) = self.command_tx.lock()
+            && let Some(tx) = slot.as_ref()
+        {
+            let _ = tx.send(HyperDhtServerCommand::Refresh);
         }
     }
 
@@ -2642,10 +2686,10 @@ impl HyperDhtServer {
 
 impl Drop for HyperDhtServer {
     fn drop(&mut self) {
-        if let Ok(slot) = self.command_tx.lock() {
-            if let Some(tx) = slot.as_ref() {
-                let _ = tx.send(HyperDhtServerCommand::Close(None));
-            }
+        if let Ok(slot) = self.command_tx.lock()
+            && let Some(tx) = slot.as_ref()
+        {
+            let _ = tx.send(HyperDhtServerCommand::Close(None));
         }
     }
 }
@@ -2832,8 +2876,9 @@ async fn run_high_level_server(
     engine.set_secret_stream_factory(options.create_secret_stream.clone());
     engine.holepunch_policy = options.holepunch.clone();
     let (route_tx, mut route_rx) = mpsc::unbounded_channel();
-    let server_establishment_slots =
-        Arc::new(Semaphore::new(MAX_INFLIGHT_HIGH_LEVEL_SERVER_ESTABLISHMENTS));
+    let server_establishment_slots = Arc::new(Semaphore::new(
+        MAX_INFLIGHT_HIGH_LEVEL_SERVER_ESTABLISHMENTS,
+    ));
     let mut announcer = HighLevelServerAnnouncer::default();
 
     // `dht.destroy()` owns listening servers. A server is registered before
@@ -2978,18 +3023,16 @@ async fn run_high_level_server(
                         let reply = engine.handle_passive_holepunch(
                             &msg, &peer_address, is_server_relay, route_tx.clone()
                         ).await.ok().flatten();
-                        if let Err(unsent) = reply_tx.send(reply) {
-                            if let Some(value) = unsent.as_ref() { engine.clear_reply_socket(value); }
-                        }
+                        if let Err(unsent) = reply_tx.send(reply)
+                            && let Some(value) = unsent.as_ref() { engine.clear_reply_socket(value); }
                     }
                     ServerEvent::PeerHolepunchOnSocket { msg, from, peer_address, target: _, socket: _, reply_tx } => {
                         let is_server_relay = announcer.is_relay(&from);
                         let reply = engine.handle_passive_holepunch(
                             &msg, &peer_address, is_server_relay, route_tx.clone()
                         ).await.ok().flatten();
-                        if let Err(unsent) = reply_tx.send(reply) {
-                            if let Some(value) = unsent.as_ref() { engine.clear_reply_socket(value); }
-                        }
+                        if let Err(unsent) = reply_tx.send(reply)
+                            && let Some(value) = unsent.as_ref() { engine.clear_reply_socket(value); }
                     }
                 }
             }
@@ -3107,17 +3150,16 @@ async fn handle_high_level_server_handshake(
     let reply_error = handshake.protocol_error();
     let local_stream_id = handshake.local_stream_id();
 
-    if let Some(firewall) = &options.firewall {
-        if firewall(
+    if let Some(firewall) = &options.firewall
+        && firewall(
             remote_public_key,
             remote_payload.clone(),
             client_address.clone(),
         )
         .await
-        {
-            let _ = reply_tx.send(None);
-            return;
-        }
+    {
+        let _ = reply_tx.send(None);
+        return;
     }
 
     let reply_firewall = if dht.remote_address().await.ok().flatten().is_some() {
@@ -3159,18 +3201,17 @@ async fn handle_high_level_server_handshake(
         None
     };
 
-    let mut server_establishment_permit =
-        if reply_error == ERROR_NONE && staged.is_none() {
-            match Arc::clone(server_establishment_slots).try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => {
-                    let _ = reply_tx.send(None);
-                    return;
-                }
+    let mut server_establishment_permit = if reply_error == ERROR_NONE && staged.is_none() {
+        match Arc::clone(server_establishment_slots).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                let _ = reply_tx.send(None);
+                return;
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
 
     let port = dht.local_port().await.unwrap_or(0);
     let addresses4 = engine
@@ -3245,9 +3286,7 @@ async fn handle_high_level_server_handshake(
         let connections_tx = connections_tx.clone();
         let pooled_tx = pooled_tx.clone();
         let local_public_key = engine.key_pair.public_key;
-        let future: Pin<
-            Box<dyn Future<Output = Result<(PeerConnection, UdxRuntime), HyperDhtError>> + Send>,
-        > = if direct {
+        let future: ConnectionFuture<'_> = if direct {
             match request_socket {
                 Some(socket) => Box::pin(engine.establish_direct_connection_on_socket(
                     socket,
@@ -3345,10 +3384,9 @@ async fn handle_high_level_server_handshake(
                             id,
                             conn,
                             runtime,
-                        }) {
-                            if let ServerRouteEvent::RelayReady { conn, .. } = err.0 {
-                                conn.transport_control().destroy();
-                            }
+                        }) && let ServerRouteEvent::RelayReady { conn, .. } = err.0
+                        {
+                            conn.transport_control().destroy();
                         }
                     }
                     Err(_) => {
@@ -3411,9 +3449,7 @@ async fn handle_high_level_server_handshake(
             }
         });
     } else {
-        let future: Pin<
-            Box<dyn Future<Output = Result<(PeerConnection, UdxRuntime), HyperDhtError>> + Send>,
-        > = match request_socket {
+        let future: ConnectionFuture<'_> = match request_socket {
             Some(socket) => Box::pin(engine.establish_direct_connection_on_socket(
                 socket,
                 local_stream_id,
@@ -3514,10 +3550,10 @@ fn announcer_relay_addresses(
     accepted_relays: &[Ipv4Peer],
 ) -> Vec<Ipv4Peer> {
     let mut out = Vec::with_capacity(3);
-    if firewall == FIREWALL_OPEN {
-        if let Some(address) = remote_address {
-            out.push(address);
-        }
+    if firewall == FIREWALL_OPEN
+        && let Some(address) = remote_address
+    {
+        out.push(address);
     }
     for relay in accepted_relays {
         if out.len() >= 3 {
@@ -3629,7 +3665,11 @@ impl HyperDhtHandle {
     /// Return a snapshot of HyperDHT and inherited dht-rpc counters.
     pub async fn stats(&self) -> Result<HyperDhtStats, HyperDhtError> {
         let rpc = self.dht.stats().await?;
-        Ok(self.stats_counters.snapshot(rpc.queries, rpc.requests))
+        Ok(self.stats_counters.snapshot(
+            rpc.queries,
+            rpc.requests,
+            self.socket_pool_stats.snapshot(),
+        ))
     }
 
     /// Create an auxiliary unencrypted UDX stream owned by this HyperDHT
@@ -3782,13 +3822,12 @@ impl HyperDhtHandle {
     }
 
     fn invalidate_reusable_route(&self, public_key: &[u8; 32], generation: u64) {
-        if let Ok(mut routes) = self.reusable_routes.lock() {
-            if routes
+        if let Ok(mut routes) = self.reusable_routes.lock()
+            && routes
                 .get(public_key)
                 .is_some_and(|route| route.generation == generation)
-            {
-                routes.remove(public_key);
-            }
+        {
+            routes.remove(public_key);
         }
     }
 
@@ -4354,10 +4393,10 @@ impl HyperDhtHandle {
             .await?;
 
         for reply in replies {
-            if let Some(value) = reply.value {
-                if let Ok(peer) = decode_hyper_peer_from_bytes(&value) {
-                    return Ok(Some(peer));
-                }
+            if let Some(value) = reply.value
+                && let Ok(peer) = decode_hyper_peer_from_bytes(&value)
+            {
+                return Ok(Some(peer));
             }
         }
         Ok(None)
@@ -4824,15 +4863,15 @@ impl HyperDhtHandle {
             .await?;
 
         for reply in replies {
-            if let Some(value) = reply.value {
-                if hash(&value) == target {
-                    return Ok(Some(ImmutableGetResult {
-                        token: reply.token,
-                        from: reply.from,
-                        to: reply.to,
-                        value,
-                    }));
-                }
+            if let Some(value) = reply.value
+                && hash(&value) == target
+            {
+                return Ok(Some(ImmutableGetResult {
+                    token: reply.token,
+                    from: reply.from,
+                    to: reply.to,
+                    value,
+                }));
             }
         }
         Ok(None)
@@ -5071,39 +5110,39 @@ impl HyperDhtHandle {
             return Ok(selected);
         }
 
-        if let (Some(result), Some(refresh)) = (selected.as_ref(), options.refresh.as_ref()) {
-            if refresh(result) {
-                let put = MutablePutRequest {
-                    public_key: *public_key,
-                    seq: result.seq,
-                    value: result.value.clone(),
-                    signature: result.signature,
+        if let (Some(result), Some(refresh)) = (selected.as_ref(), options.refresh.as_ref())
+            && refresh(result)
+        {
+            let put = MutablePutRequest {
+                public_key: *public_key,
+                seq: result.seq,
+                value: result.value.clone(),
+                signature: result.signature,
+            };
+            let put_bytes = encode_mutable_put_request_to_bytes(&put)?;
+            for reply in query.closest_replies {
+                let Some(token) = reply.token else {
+                    continue;
                 };
-                let put_bytes = encode_mutable_put_request_to_bytes(&put)?;
-                for reply in query.closest_replies {
-                    let Some(token) = reply.token else {
-                        continue;
-                    };
-                    // The refresh commit is opportunistic in HyperDHT: the
-                    // read result is already valid, so an individual stale or
-                    // unreachable closest node must not invalidate it.
-                    let _ = self
-                        .dht
-                        .request(
-                            UserRequestParams {
-                                token: Some(token),
-                                command: MUTABLE_PUT,
-                                target: Some(target),
-                                value: Some(put_bytes.clone()),
-                                timeout_ms: None,
-                                retries: None,
-                                ttl: None,
-                            },
-                            &reply.from.host,
-                            reply.from.port,
-                        )
-                        .await;
-                }
+                // The refresh commit is opportunistic in HyperDHT: the
+                // read result is already valid, so an individual stale or
+                // unreachable closest node must not invalidate it.
+                let _ = self
+                    .dht
+                    .request(
+                        UserRequestParams {
+                            token: Some(token),
+                            command: MUTABLE_PUT,
+                            target: Some(target),
+                            value: Some(put_bytes.clone()),
+                            timeout_ms: None,
+                            retries: None,
+                            ttl: None,
+                        },
+                        &reply.from.host,
+                        reply.from.port,
+                    )
+                    .await;
             }
         }
 
@@ -5865,10 +5904,11 @@ impl HyperDhtHandle {
         runtime: &UdxRuntime,
         opts: ConnectOpts,
     ) -> Result<PeerConnection, HyperDhtError> {
-        let cached_relay_addresses = relay_addresses
-            .is_empty()
-            .then(|| self.cached_relay_addresses(&remote_public_key))
-            .unwrap_or_default();
+        let cached_relay_addresses = if relay_addresses.is_empty() {
+            self.cached_relay_addresses(&remote_public_key)
+        } else {
+            Default::default()
+        };
         let relay_addresses = if relay_addresses.is_empty() && !cached_relay_addresses.is_empty() {
             cached_relay_addresses.as_slice()
         } else {
@@ -5887,45 +5927,45 @@ impl HyperDhtHandle {
         // same UDX socket so the remote observes the same NAT mapping. A bad
         // cached route is invalidated immediately and normal discovery keeps
         // going.
-        if opts.reusable_socket {
-            if let Some(route) = self.reusable_route(&remote_public_key) {
-                tried.push((route.address.host.clone(), route.address.port));
-                let retry = self
-                    .handshake_through_node(
-                        key_pair,
-                        &remote_public_key,
-                        &route.address,
+        if opts.reusable_socket
+            && let Some(route) = self.reusable_route(&remote_public_key)
+        {
+            tried.push((route.address.host.clone(), route.address.port));
+            let retry = self
+                .handshake_through_node(
+                    key_pair,
+                    &remote_public_key,
+                    &route.address,
+                    &opts,
+                    relay_through.as_ref(),
+                    Some(&route.socket),
+                )
+                .await;
+            match retry {
+                Ok(candidate) => match self
+                    .complete_handshake_candidate(
+                        candidate,
+                        runtime,
                         &opts,
                         relay_through.as_ref(),
-                        Some(&route.socket),
+                        std::slice::from_ref(&route.address),
                     )
-                    .await;
-                match retry {
-                    Ok(candidate) => match self
-                        .complete_handshake_candidate(
-                            candidate,
-                            runtime,
-                            &opts,
-                            relay_through.as_ref(),
-                            std::slice::from_ref(&route.address),
-                        )
-                        .await
-                    {
-                        Ok(conn) => return Ok(conn),
-                        Err(err) => {
-                            tracing::debug!(%err, "cached reusable route completion failed");
-                            self.invalidate_reusable_route(&remote_public_key, route.generation);
-                            last_err = err;
-                        }
-                    },
+                    .await
+                {
+                    Ok(conn) => return Ok(conn),
                     Err(err) => {
-                        tracing::debug!(%err, "cached reusable route handshake failed");
+                        tracing::debug!(%err, "cached reusable route completion failed");
                         self.invalidate_reusable_route(&remote_public_key, route.generation);
                         last_err = err;
                     }
+                },
+                Err(err) => {
+                    tracing::debug!(%err, "cached reusable route handshake failed");
+                    self.invalidate_reusable_route(&remote_public_key, route.generation);
+                    last_err = err;
                 }
-                attempted_relay_hints.push(route.address);
             }
+            attempted_relay_hints.push(route.address);
         }
 
         // Phase 1: optimistic pre-connect. Match HyperDHT's small connection
@@ -5979,35 +6019,36 @@ impl HyperDhtHandle {
         );
 
         let mut peer_candidates = Vec::new();
-        let mut push_candidate = |candidate: &Ipv4Peer| {
-            if tried
-                .iter()
-                .any(|(h, p)| h == &candidate.host && *p == candidate.port)
-                || peer_candidates
+        {
+            let mut push_candidate = |candidate: &Ipv4Peer| {
+                if tried
                     .iter()
-                    .any(|c: &Ipv4Peer| c.host == candidate.host && c.port == candidate.port)
-            {
-                return;
-            }
-            tried.push((candidate.host.clone(), candidate.port));
-            peer_candidates.push(candidate.clone());
-        };
+                    .any(|(h, p)| h == &candidate.host && *p == candidate.port)
+                    || peer_candidates
+                        .iter()
+                        .any(|c: &Ipv4Peer| c.host == candidate.host && c.port == candidate.port)
+                {
+                    return;
+                }
+                tried.push((candidate.host.clone(), candidate.port));
+                peer_candidates.push(candidate.clone());
+            };
 
-        for reply in &peer_replies {
-            if reply.value.is_some() {
-                push_candidate(&reply.from);
+            for reply in &peer_replies {
+                if reply.value.is_some() {
+                    push_candidate(&reply.from);
+                }
             }
-        }
-        for reply in &peer_replies {
-            if let Some(value) = &reply.value {
-                if let Ok(peer) = decode_hyper_peer_from_bytes(value) {
+            for reply in &peer_replies {
+                if let Some(value) = &reply.value
+                    && let Ok(peer) = decode_hyper_peer_from_bytes(value)
+                {
                     for relay in &peer.relay_addresses {
                         push_candidate(relay);
                     }
                 }
             }
         }
-        drop(push_candidate);
 
         if !peer_candidates.is_empty() {
             match self
@@ -6381,10 +6422,10 @@ impl HyperDhtHandle {
         if let Some(remote) = remote_address.clone() {
             client_addresses4.push(remote);
         }
-        if opts.local_connection {
-            if let Ok(port) = self.dht.local_port().await {
-                client_addresses4.extend(crate::holepuncher::Holepuncher::local_addresses(port));
-            }
+        if opts.local_connection
+            && let Ok(port) = self.dht.local_port().await
+        {
+            client_addresses4.extend(crate::holepuncher::Holepuncher::local_addresses(port));
         }
 
         let local_payload = NoisePayload {
@@ -6820,14 +6861,14 @@ impl HyperDhtHandle {
             udx_socket: preferred_socket.cloned(),
         };
 
-        if let Some(watch) = early_direct.as_mut() {
-            if let Ok(packet) = watch.try_recv() {
-                tracing::debug!(from = %packet.addr, "accepted pre-handshake direct UDX route");
-                self.stats_counters
-                    .punch_open
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(early_result(packet.addr));
-            }
+        if let Some(watch) = early_direct.as_mut()
+            && let Ok(packet) = watch.try_recv()
+        {
+            tracing::debug!(from = %packet.addr, "accepted pre-handshake direct UDX route");
+            self.stats_counters
+                .punch_open
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(early_result(packet.addr));
         }
 
         if should_direct_connect(
@@ -7029,7 +7070,7 @@ impl HyperDhtHandle {
         const HOLEPUNCH_MAX_PROBE_ROUNDS: u32 = 3;
 
         let sp = SecurePayload::new(nw_result.holepunch_secret);
-        let pool = SocketPool::new("0.0.0.0".into());
+        let pool = SocketPool::with_stats("0.0.0.0".into(), Arc::clone(&self.socket_pool_stats));
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
 
         let hp_id = remote_payload.holepunch.as_ref().map_or(0, |hp| hp.id);
@@ -7281,25 +7322,25 @@ impl HyperDhtHandle {
                     token: None,
                     remote_token: cached_reply_token,
                 };
-                if let Ok(encrypted) = sp.encrypt(&abort_payload) {
-                    if let Ok(value) = Router::encode_client_holepunch(hp_id, encrypted, None) {
-                        let _ = self
-                            .dht
-                            .request(
-                                UserRequestParams {
-                                    token: None,
-                                    command: PEER_HOLEPUNCH,
-                                    target: Some(*target),
-                                    value: Some(value),
-                                    timeout_ms: None,
-                                    retries: None,
-                                    ttl: None,
-                                },
-                                &relay.host,
-                                relay.port,
-                            )
-                            .await;
-                    }
+                if let Ok(encrypted) = sp.encrypt(&abort_payload)
+                    && let Ok(value) = Router::encode_client_holepunch(hp_id, encrypted, None)
+                {
+                    let _ = self
+                        .dht
+                        .request(
+                            UserRequestParams {
+                                token: None,
+                                command: PEER_HOLEPUNCH,
+                                target: Some(*target),
+                                value: Some(value),
+                                timeout_ms: None,
+                                retries: None,
+                                ttl: None,
+                            },
+                            &relay.host,
+                            relay.port,
+                        )
+                        .await;
                 }
                 puncher.destroy();
                 return Err(HyperDhtError::HolepunchAborted);
@@ -7874,6 +7915,10 @@ pub enum ServerDirectPath {
 /// Higher-level servers feed these events back into the engine and apply only
 /// admission/delivery policy to materialized connections.
 #[non_exhaustive]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing PeerConnection would add a heap allocation to route arbitration"
+)]
 pub enum ServerRouteEvent {
     /// A temporary direct listener observed the remote UDX route.
     DirectReady {
@@ -7919,6 +7964,7 @@ struct ServerConnectionAttempt {
     round: u64,
     local_firewall: u64,
     relay_retry_available: bool,
+    try_later_counted: bool,
     punching: bool,
     abort_task: Option<JoinHandle<()>>,
     punch_task: Option<JoinHandle<()>>,
@@ -8205,12 +8251,21 @@ impl HyperDhtServerEngine {
         handle: Option<HyperDhtHandle>,
         handshake_clear_wait: Duration,
     ) -> Self {
+        let pool = handle.as_ref().map_or_else(
+            || Arc::new(SocketPool::new("0.0.0.0".into())),
+            |handle| {
+                Arc::new(SocketPool::with_stats(
+                    "0.0.0.0".into(),
+                    Arc::clone(&handle.socket_pool_stats),
+                ))
+            },
+        );
         Self {
             key_pair,
             dht,
             handle,
             runtime: Arc::new(UdxRuntime::shared(runtime.handle())),
-            pool: Arc::new(SocketPool::new("0.0.0.0".into())),
+            pool,
             random_punch_limiter,
             handshake_clear_wait: normalized_server_handshake_clear_wait(handshake_clear_wait),
             sessions: std::collections::HashMap::new(),
@@ -8321,22 +8376,21 @@ impl HyperDhtServerEngine {
     ) -> Option<u64> {
         self.clear_expired_sessions(Instant::now());
 
-        if let Some(replaced) = self.sessions.remove(&id) {
-            if self
+        if let Some(replaced) = self.sessions.remove(&id)
+            && self
                 .sessions_by_peer
                 .get(&replaced.remote_public_key)
                 .is_some_and(|current| *current == id)
-            {
-                self.sessions_by_peer.remove(&replaced.remote_public_key);
-            }
+        {
+            self.sessions_by_peer.remove(&replaced.remote_public_key);
         }
 
         let remote_public_key = noise_result.remote_public_key;
         let previous = self.sessions_by_peer.insert(remote_public_key, id);
-        if let Some(old_id) = previous {
-            if old_id != id {
-                self.sessions.remove(&old_id);
-            }
+        if let Some(old_id) = previous
+            && old_id != id
+        {
+            self.sessions.remove(&old_id);
         }
 
         while self.sessions.len() >= MAX_ACTIVE_SERVER_SESSIONS {
@@ -8580,25 +8634,25 @@ impl HyperDhtServerEngine {
 
         let mut lan_stream = None;
         let mut lan_socket = None;
-        if let Some(server_socket) = self.dht.listen_socket().await? {
-            if !server_socket.is_same_socket(&socket) {
-                let stream = self.create_stream(local_stream_id).await?;
-                arm_server_direct_listener(
-                    &stream,
-                    &server_socket,
-                    remote_id,
-                    id,
-                    ServerDirectPath::Lan,
-                    event_tx.clone(),
-                    Arc::clone(&direct_upgrade),
-                    Arc::clone(&lan_handoff),
-                    Arc::clone(&lan_candidate),
-                    Arc::clone(&direct_claimed),
-                    Arc::clone(&direct_upgrade_started),
-                )?;
-                lan_stream = Some(stream);
-                lan_socket = Some(server_socket);
-            }
+        if let Some(server_socket) = self.dht.listen_socket().await?
+            && !server_socket.is_same_socket(&socket)
+        {
+            let stream = self.create_stream(local_stream_id).await?;
+            arm_server_direct_listener(
+                &stream,
+                &server_socket,
+                remote_id,
+                id,
+                ServerDirectPath::Lan,
+                event_tx.clone(),
+                Arc::clone(&direct_upgrade),
+                Arc::clone(&lan_handoff),
+                Arc::clone(&lan_candidate),
+                Arc::clone(&direct_claimed),
+                Arc::clone(&direct_upgrade_started),
+            )?;
+            lan_stream = Some(stream);
+            lan_socket = Some(server_socket);
         }
 
         let abort_tx = event_tx;
@@ -8626,6 +8680,7 @@ impl HyperDhtServerEngine {
                 round: 0,
                 local_firewall,
                 relay_retry_available,
+                try_later_counted: false,
                 punching: false,
                 abort_task: Some(abort_task),
                 punch_task: None,
@@ -8794,14 +8849,15 @@ impl HyperDhtServerEngine {
                                 addresses.iter().any(|candidate| candidate == address)
                             })
                         });
-                    if local_is_consistent && remote_opened_our_mapping {
-                        if let Some(socket_ref) = puncher.primary_socket() {
-                            let _ = socket_ref.send_holepunch_to(
-                                &peer_address.host,
-                                peer_address.port,
-                                false,
-                            );
-                        }
+                    if local_is_consistent
+                        && remote_opened_our_mapping
+                        && let Some(socket_ref) = puncher.primary_socket()
+                    {
+                        let _ = socket_ref.send_holepunch_to(
+                            &peer_address.host,
+                            peer_address.port,
+                            false,
+                        );
                     }
 
                     if let Some(socket_ref) = puncher.primary_socket() {
@@ -8897,6 +8953,12 @@ impl HyperDhtServerEngine {
                 .as_mut()
                 .is_none_or(Holepuncher::try_reserve_random_punch);
             if !random_slot_ready {
+                if let Some(handle) = &self.handle {
+                    handle.stats_counters.record_try_later(
+                        attempt.relay_retry_available,
+                        &mut attempt.try_later_counted,
+                    );
+                }
                 // Node HyperDHT never queues a randomized passive punch
                 // behind the global limiter. It returns TRY_LATER
                 // immediately. When a blind-relay fallback is active the
@@ -8937,19 +8999,19 @@ impl HyperDhtServerEngine {
                 return Ok(reply);
             }
 
-            if attempt.local_firewall != FIREWALL_UNKNOWN {
-                if let Some(puncher) = attempt.puncher.as_mut() {
-                    puncher.nat.freeze();
-                }
+            if attempt.local_firewall != FIREWALL_UNKNOWN
+                && let Some(puncher) = attempt.puncher.as_mut()
+            {
+                puncher.nat.freeze();
             }
             if let Some(puncher) = attempt.puncher.take() {
                 attempt.punching = true;
                 attempt.punch_task = Some(self.spawn_passive_punch(puncher));
             }
-        } else if attempt.local_firewall != FIREWALL_UNKNOWN {
-            if let Some(puncher) = attempt.puncher.as_mut() {
-                puncher.nat.freeze();
-            }
+        } else if attempt.local_firewall != FIREWALL_UNKNOWN
+            && let Some(puncher) = attempt.puncher.as_mut()
+        {
+            puncher.nat.freeze();
         }
 
         let mut reply_payload = HolepunchPayload {
@@ -9029,6 +9091,12 @@ impl HyperDhtServerEngine {
                 let _ = event_tx.send(ServerRouteEvent::Abort { id });
             }
         } else if let Ok(mut slot) = attempt.direct_upgrade.lock() {
+            let close_control = control.clone();
+            let close_events = event_tx.clone();
+            tokio::spawn(async move {
+                close_control.closed().await;
+                let _ = close_events.send(ServerRouteEvent::Abort { id });
+            });
             *slot = Some(DirectUpgrade {
                 control,
                 relay: relay_handle,
@@ -9139,10 +9207,11 @@ impl HyperDhtServerEngine {
             socket,
             None,
         );
-        if reusable_socket && attempt.remote_reusable_socket {
-            if let Some(handle) = &self.handle {
-                handle.cache_connection_route(&mut conn);
-            }
+        if reusable_socket
+            && attempt.remote_reusable_socket
+            && let Some(handle) = &self.handle
+        {
+            handle.cache_connection_route(&mut conn);
         }
         Ok(Some((attempt.remote_public_key, conn, runtime)))
     }
@@ -9226,13 +9295,8 @@ impl HyperDhtServerEngine {
         Ipv4Peer,
         NoiseWrapResult,
         bool,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<(PeerConnection, UdxRuntime), HyperDhtError>>
-                + Send
-                + 'static,
-        >,
-    > + Send
+    ) -> OwnedConnectionFuture
+    + Send
     + 'static {
         let handle = self.handle.clone();
         let runtime_handle = self.runtime.handle();
@@ -9275,10 +9339,8 @@ impl HyperDhtServerEngine {
                     socket,
                     None,
                 );
-                if reusable_socket {
-                    if let Some(handle) = &handle {
-                        handle.cache_connection_route(&mut connection);
-                    }
+                if reusable_socket && let Some(handle) = &handle {
+                    handle.cache_connection_route(&mut connection);
                 }
                 Ok((connection, runtime))
             })
@@ -9755,11 +9817,11 @@ async fn handle_server_handshake(
             return None;
         }
     };
-    if let Some(id) = staged_holepunch {
-        if engine.commit_passive_holepunch(id, &noise_result).is_err() {
-            engine.remove_passive_holepunch(id);
-            return None;
-        }
+    if let Some(id) = staged_holepunch
+        && engine.commit_passive_holepunch(id, &noise_result).is_err()
+    {
+        engine.remove_passive_holepunch(id);
+        return None;
     }
     Some(reply)
 }
@@ -9951,6 +10013,7 @@ pub async fn spawn(
     ));
 
     let (network_tx, _) = broadcast::channel(16);
+    let socket_pool_stats = Arc::new(SocketPoolStatsCounters::default());
 
     let handle = HyperDhtHandle {
         dht: dht_handle,
@@ -9979,6 +10042,7 @@ pub async fn spawn(
         listening_targets: Arc::new(Mutex::new(HashSet::new())),
         connectable: Arc::new(AtomicBool::new(true)),
         stats_counters: Arc::new(HyperDhtStatsCounters::default()),
+        socket_pool_stats,
     };
 
     let network_task = network_watch_interval
@@ -10069,6 +10133,10 @@ async fn validate_local_host(host: &str) -> bool {
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "long-lived request loop receives independent shared subsystems once at startup"
+)]
 async fn run_request_handler(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<crate::rpc::UserRequest>,
     config: PersistentConfig,
@@ -10208,24 +10276,21 @@ async fn run_request_handler(
                 let own_id = dht.table_id().await.ok().flatten();
                 if let Some(nid) = own_id {
                     let result = storage.on_announce(&incoming, &nid);
-                    if !matches!(result, HandlerReply::Silent) {
-                        if let Some(target) = incoming.target {
-                            if storage.has_router_entry(&target) {
-                                if let Ok(mut r) = router.lock() {
-                                    let already_server =
-                                        r.get(&target).is_some_and(|e| e.has_server);
-                                    if !already_server {
-                                        r.set(
-                                            &target,
-                                            ForwardEntry {
-                                                relay: Some(incoming.from.clone()),
-                                                has_server: false,
-                                                inserted: std::time::Instant::now(),
-                                            },
-                                        );
-                                    }
-                                }
-                            }
+                    if !matches!(result, HandlerReply::Silent)
+                        && let Some(target) = incoming.target
+                        && storage.has_router_entry(&target)
+                        && let Ok(mut r) = router.lock()
+                    {
+                        let already_server = r.get(&target).is_some_and(|e| e.has_server);
+                        if !already_server {
+                            r.set(
+                                &target,
+                                ForwardEntry {
+                                    relay: Some(incoming.from.clone()),
+                                    has_server: false,
+                                    inserted: std::time::Instant::now(),
+                                },
+                            );
                         }
                     }
                     result
@@ -10238,16 +10303,13 @@ async fn run_request_handler(
                 let own_id = dht.table_id().await.ok().flatten();
                 if let Some(nid) = own_id {
                     let result = storage.on_unannounce(&incoming, &nid);
-                    if !matches!(result, HandlerReply::Silent) {
-                        if let Some(target) = incoming.target {
-                            if !storage.has_router_entry(&target) {
-                                if let Ok(mut r) = router.lock() {
-                                    if !r.get(&target).is_some_and(|entry| entry.has_server) {
-                                        r.delete(&target);
-                                    }
-                                }
-                            }
-                        }
+                    if !matches!(result, HandlerReply::Silent)
+                        && let Some(target) = incoming.target
+                        && !storage.has_router_entry(&target)
+                        && let Ok(mut r) = router.lock()
+                        && !r.get(&target).is_some_and(|entry| entry.has_server)
+                    {
+                        r.delete(&target);
                     }
                     result
                 } else {
@@ -11075,11 +11137,7 @@ mod tests {
     fn connection_pool_compacts_stale_metadata_indexes() {
         let pool = HyperDhtConnectionPool::new();
         {
-            let mut entries = pool
-                .inner
-                .entries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut entries = pool.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
             for i in 0..CONNECTION_POOL_STALE_SWEEP_THRESHOLD {
                 let mut key = [0u8; 32];
                 key[..8].copy_from_slice(&(i as u64).to_le_bytes());
@@ -11110,11 +11168,7 @@ mod tests {
         );
         drop(live_lock);
 
-        let entries = pool
-            .inner
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let entries = pool.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(entries.len(), CONNECTION_POOL_STALE_SWEEP_THRESHOLD);
         drop(entries);
     }
@@ -11124,11 +11178,7 @@ mod tests {
         let runtime = UdxRuntime::new().expect("runtime");
         let pool = HyperDhtConnectionPool::new();
         {
-            let mut entries = pool
-                .inner
-                .entries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut entries = pool.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
             for i in 0..CONNECTION_POOL_STALE_SWEEP_THRESHOLD {
                 let mut key = [0u8; 32];
                 key[..8].copy_from_slice(&(i as u64).to_le_bytes());
@@ -11339,6 +11389,24 @@ mod tests {
         config
     }
 
+    #[test]
+    fn hyperdht_634_stats_match_try_later_and_socket_pool_shape() {
+        let counters = HyperDhtStatsCounters::default();
+        let mut counted = false;
+        counters.record_try_later(true, &mut counted);
+        counters.record_try_later(true, &mut counted);
+
+        let stats = counters.snapshot(
+            DhtQueryStats::default(),
+            crate::io::IoStats::default(),
+            (7, 3),
+        );
+        assert_eq!(stats.punches.try_later, 2);
+        assert_eq!(stats.punches.try_later_relayed_handshakes_at_least_once, 1);
+        assert_eq!(stats.socket_pool.sockets_added, 7);
+        assert_eq!(stats.socket_pool.sockets_removed, 3);
+    }
+
     #[tokio::test]
     async fn plugin_request_and_query_options_match_dht_rpc() {
         let runtime = UdxRuntime::new().expect("runtime");
@@ -11468,10 +11536,12 @@ mod tests {
                 .expect("client dht");
 
         let identity = KeyPair::from_seed([0x91; 32]);
-        let mut server_options = HyperDhtServerOptions::default();
         // A local relay policy must not override a direct handshake. The JS
         // server returns from its direct/OPEN path before selecting a relay.
-        server_options.relay_through = Some([0x79; 32]);
+        let server_options = HyperDhtServerOptions {
+            relay_through: Some([0x79; 32]),
+            ..HyperDhtServerOptions::default()
+        };
         let server = server_dht.create_server(server_options);
         server
             .listen_with_key_pair(identity.clone())
@@ -11786,11 +11856,13 @@ mod tests {
             })
         });
 
-        let mut options = HyperDhtServerOptions::default();
-        options.create_handshake = Some(server_factory);
-        options.create_secret_stream = Some(server_secret_stream_factory);
-        options.sign_announce = Some(sign_announce);
-        options.sign_unannounce = Some(sign_unannounce);
+        let options = HyperDhtServerOptions {
+            create_handshake: Some(server_factory),
+            create_secret_stream: Some(server_secret_stream_factory),
+            sign_announce: Some(sign_announce),
+            sign_unannounce: Some(sign_unannounce),
+            ..HyperDhtServerOptions::default()
+        };
         let server = server_dht.create_server(options);
         server
             .listen_non_custodial(server_public)
@@ -11828,8 +11900,10 @@ mod tests {
                 Ok(stream)
             })
         });
-        let mut client_options = ConnectOpts::default();
-        client_options.create_secret_stream = Some(client_secret_stream_factory);
+        let client_options = ConnectOpts {
+            create_secret_stream: Some(client_secret_stream_factory),
+            ..ConnectOpts::default()
+        };
 
         let (client_result, server_result) = tokio::join!(
             tokio::time::timeout(
@@ -11900,8 +11974,10 @@ mod tests {
                 true
             })
         });
-        let mut options = HyperDhtServerOptions::default();
-        options.firewall = Some(firewall);
+        let options = HyperDhtServerOptions {
+            firewall: Some(firewall),
+            ..HyperDhtServerOptions::default()
+        };
         let server = server_dht.create_server(options);
         server.listen().await.expect("listen");
 
@@ -11962,8 +12038,10 @@ mod tests {
         client_dht.bootstrapped().await.expect("client bootstrap");
 
         let server_pool = HyperDhtConnectionPool::new();
-        let mut server_options = HyperDhtServerOptions::default();
-        server_options.pool = Some(server_pool.clone());
+        let server_options = HyperDhtServerOptions {
+            pool: Some(server_pool.clone()),
+            ..HyperDhtServerOptions::default()
+        };
         let server = server_dht.create_server(server_options);
         server.listen().await.expect("server listen");
         let server_public = server.public_key().expect("server public key");

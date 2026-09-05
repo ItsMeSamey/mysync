@@ -3,10 +3,10 @@
 
 use serde_json::Value;
 
-const EXPECTED_HYPERDHT_VERSION: &str = "6.33.2";
+const EXPECTED_HYPERDHT_VERSION: &str = "6.34.0";
 
 #[test]
-fn node_interop_harness_pins_hyperdht_6_33() {
+fn node_interop_harness_pins_hyperdht_6_34() {
     let package: Value = serde_json::from_str(include_str!("../../tests/node/package.json"))
         .expect("tests/node/package.json must be valid JSON");
     assert_eq!(
@@ -46,6 +46,6 @@ fn golden_fixture_matches_current_hyperdht_target() {
         .count();
     assert!(
         plugin_fixtures > 0,
-        "HyperDHT 6.33 golden corpus must cover pluginRequest"
+        "HyperDHT 6.34 golden corpus must cover pluginRequest"
     );
 }

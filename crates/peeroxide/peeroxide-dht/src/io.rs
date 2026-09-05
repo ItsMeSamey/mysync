@@ -846,16 +846,19 @@ impl Io {
             }
         };
         if buffer.len() > MAX_DHT_DATAGRAM_SIZE {
-            tracing::warn!(len = buffer.len(), "create_request: encoded datagram exceeds protocol budget");
+            tracing::warn!(
+                len = buffer.len(),
+                "create_request: encoded datagram exceeds protocol budget"
+            );
             return None;
         }
 
         self.stats.active += 1;
         self.stats.total += 1;
-        if params.internal {
-            if let Some(stats) = self.stats.commands.get_mut(params.command as usize) {
-                stats.tx += 1;
-            }
+        if params.internal
+            && let Some(stats) = self.stats.commands.get_mut(params.command as usize)
+        {
+            stats.tx += 1;
         }
 
         let now = Instant::now();
@@ -955,7 +958,10 @@ impl Io {
             }
         };
         if buffer.len() > MAX_DHT_DATAGRAM_SIZE {
-            tracing::warn!(len = buffer.len(), "send_request_via_socket: encoded datagram exceeds protocol budget");
+            tracing::warn!(
+                len = buffer.len(),
+                "send_request_via_socket: encoded datagram exceeds protocol budget"
+            );
             return None;
         }
 
@@ -974,10 +980,10 @@ impl Io {
 
         self.stats.active += 1;
         self.stats.total += 1;
-        if params.internal {
-            if let Some(stats) = self.stats.commands.get_mut(params.command as usize) {
-                stats.tx += 1;
-            }
+        if params.internal
+            && let Some(stats) = self.stats.commands.get_mut(params.command as usize)
+        {
+            stats.tx += 1;
         }
 
         let now = Instant::now();
@@ -1047,6 +1053,10 @@ impl Io {
 
     /// Send a reply using explicit parameters (for deferred/delayed replies).
     /// Unlike `send_reply`, this does not require an `IncomingRequest` reference.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "deferred reply mirrors the wire reply fields without allocating an options object"
+    )]
     pub(crate) fn send_reply_deferred(
         &mut self,
         to: &Ipv4Peer,
@@ -1188,7 +1198,10 @@ impl Io {
             }
         };
         if buffer.len() > MAX_DHT_DATAGRAM_SIZE {
-            tracing::warn!(len = buffer.len(), "relay: encoded datagram exceeds protocol budget");
+            tracing::warn!(
+                len = buffer.len(),
+                "relay: encoded datagram exceeds protocol budget"
+            );
             return false;
         }
 
@@ -1255,6 +1268,10 @@ impl Io {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reply helper keeps wire metadata explicit on the packet hot path"
+    )]
     pub(crate) fn reply_to_with_metadata_on_socket(
         &mut self,
         tid: u16,
@@ -1373,7 +1390,10 @@ impl Io {
             }
         };
         if bytes.len() > MAX_DHT_DATAGRAM_SIZE {
-            tracing::warn!(len = bytes.len(), "send_reply_internal: encoded datagram exceeds protocol budget");
+            tracing::warn!(
+                len = bytes.len(),
+                "send_reply_internal: encoded datagram exceeds protocol budget"
+            );
             return;
         }
 
@@ -1476,10 +1496,10 @@ impl Io {
                 None
             }
             Ok(messages::Message::Request(req)) => {
-                if req.internal {
-                    if let Some(stats) = self.stats.commands.get_mut(req.command as usize) {
-                        stats.rx += 1;
-                    }
+                if req.internal
+                    && let Some(stats) = self.stats.commands.get_mut(req.command as usize)
+                {
+                    stats.rx += 1;
                 }
 
                 // Validate token if present.
@@ -1553,12 +1573,12 @@ impl Io {
 
                 let rtt = entry.timestamp.elapsed();
 
-                if entry.sent <= 2 {
-                    if let Some(adaptive) = self.adaptive_timeout.as_mut() {
-                        let key = format!("{}:{}", entry.to.host, entry.to.port);
-                        let rtt_ms = rtt.as_millis().min(i64::MAX as u128) as i64;
-                        adaptive.put(key, rtt_ms);
-                    }
+                if entry.sent <= 2
+                    && let Some(adaptive) = self.adaptive_timeout.as_mut()
+                {
+                    let key = format!("{}:{}", entry.to.host, entry.to.port);
+                    let rtt_ms = rtt.as_millis().min(i64::MAX as u128) as i64;
+                    adaptive.put(key, rtt_ms);
                 }
 
                 self.congestion.recv();
@@ -1645,10 +1665,10 @@ async fn bind_client_socket(
     host: &str,
     previous_port: Option<u16>,
 ) -> IoResult<()> {
-    if let Some(port) = previous_port.filter(|port| *port != 0) {
-        if socket.bind(bind_addr(host, port)?).await.is_ok() {
-            return Ok(());
-        }
+    if let Some(port) = previous_port.filter(|port| *port != 0)
+        && socket.bind(bind_addr(host, port)?).await.is_ok()
+    {
+        return Ok(());
     }
     socket
         .bind(bind_addr(host, 0)?)
@@ -1665,7 +1685,7 @@ mod tests {
     #[test]
     fn dht_datagram_budget_matches_protocol_mtu() {
         assert_eq!(MAX_DHT_DATAGRAM_SIZE, 1200);
-        assert!(MAX_DHT_DATAGRAM_SIZE > crate::hyperdht::MAX_DHT_VALUE_SIZE);
+        const { assert!(MAX_DHT_DATAGRAM_SIZE > crate::hyperdht::MAX_DHT_VALUE_SIZE) };
     }
 
     #[test]

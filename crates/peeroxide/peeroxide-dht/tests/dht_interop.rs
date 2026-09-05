@@ -16,7 +16,6 @@ fn node_server_path() -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn rust_node_bootstraps_and_pings_js() {
     let _ = tracing_subscriber::fmt::try_init();
 

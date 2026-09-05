@@ -1,6 +1,6 @@
 {
   "generator": "generate-hyperdht-golden.js",
-  "hyperdht_version": "6.33.2",
+  "hyperdht_version": "6.34.0",
   "fixtures": [
     {
       "type": "hyper_peer",

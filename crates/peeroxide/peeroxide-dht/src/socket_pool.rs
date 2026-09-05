@@ -13,6 +13,8 @@
 #![allow(missing_docs)]
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use libudx::{Datagram, UdxRuntime, UdxSocket};
 use tokio::sync::mpsc;
@@ -38,13 +40,33 @@ fn socket_addr(host: &str, port: u16) -> Result<SocketAddr> {
     Ok(SocketAddr::new(host.parse::<IpAddr>()?, port))
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct SocketPoolStatsCounters {
+    sockets_added: AtomicU64,
+    sockets_removed: AtomicU64,
+}
+
+impl SocketPoolStatsCounters {
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        (
+            self.sockets_added.load(Ordering::Relaxed),
+            self.sockets_removed.load(Ordering::Relaxed),
+        )
+    }
+}
+
 pub struct SocketPool {
     host: String,
+    stats: Arc<SocketPoolStatsCounters>,
 }
 
 impl SocketPool {
     pub fn new(host: String) -> Self {
-        Self { host }
+        Self::with_stats(host, Arc::new(SocketPoolStatsCounters::default()))
+    }
+
+    pub(crate) fn with_stats(host: String, stats: Arc<SocketPoolStatsCounters>) -> Self {
+        Self { host, stats }
     }
 
     pub async fn acquire(&self, runtime: &UdxRuntime) -> Result<SocketRef> {
@@ -69,8 +91,10 @@ impl SocketPool {
             let (hp_tx, hp_rx) = mpsc::channel(INTERNAL_HOLEPUNCH_BACKLOG);
             let (dht_tx, dht_rx) = mpsc::channel(INTERNAL_DHT_REPLY_BACKLOG);
             let recv_task = tokio::spawn(route_messages_bounded(recv_rx, hp_tx, dht_tx));
+            self.stats.sockets_added.fetch_add(1, Ordering::Relaxed);
             Ok(SocketRef {
                 socket,
+                stats: Arc::clone(&self.stats),
                 holepunch_rx: None,
                 dht_reply_rx: None,
                 bounded_holepunch_rx: Some(hp_rx),
@@ -81,8 +105,10 @@ impl SocketPool {
             let (hp_tx, hp_rx) = mpsc::unbounded_channel();
             let (dht_tx, dht_rx) = mpsc::unbounded_channel();
             let recv_task = tokio::spawn(route_messages(recv_rx, hp_tx, dht_tx));
+            self.stats.sockets_added.fetch_add(1, Ordering::Relaxed);
             Ok(SocketRef {
                 socket,
+                stats: Arc::clone(&self.stats),
                 holepunch_rx: Some(hp_rx),
                 dht_reply_rx: Some(dht_rx),
                 bounded_holepunch_rx: None,
@@ -143,6 +169,7 @@ pub struct HolepunchEvent {
 
 pub struct SocketRef {
     pub socket: UdxSocket,
+    stats: Arc<SocketPoolStatsCounters>,
     pub holepunch_rx: Option<mpsc::UnboundedReceiver<HolepunchEvent>>,
     pub dht_reply_rx: Option<mpsc::UnboundedReceiver<Datagram>>,
     bounded_holepunch_rx: Option<mpsc::Receiver<HolepunchEvent>>,
@@ -155,6 +182,7 @@ impl Drop for SocketRef {
         if let Some(task) = self._recv_task.take() {
             task.abort();
         }
+        self.stats.sockets_removed.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -286,6 +314,18 @@ mod tests {
     #[test]
     fn coerce_unknown_unchanged() {
         assert_eq!(coerce_firewall(FIREWALL_UNKNOWN), FIREWALL_UNKNOWN);
+    }
+
+    #[tokio::test]
+    async fn socket_pool_stats_count_add_and_remove_once() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let stats = Arc::new(SocketPoolStatsCounters::default());
+        let pool = SocketPool::with_stats("127.0.0.1".into(), Arc::clone(&stats));
+
+        let socket = pool.acquire(&runtime).await.expect("acquire");
+        assert_eq!(stats.snapshot(), (1, 0));
+        drop(socket);
+        assert_eq!(stats.snapshot(), (1, 1));
     }
 
     #[test]

@@ -117,21 +117,6 @@ pub(crate) async fn run_discovery(
     }
 }
 
-#[cfg(test)]
-mod cancellation_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn cancellation_interrupts_inflight_refresh_future() {
-        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
-        let pending = std::future::pending::<()>();
-        cancel_tx.send(false).unwrap();
-
-        let result = run_until_cancelled(pending, &mut cancel_rx).await;
-        assert_eq!(result, Some(false));
-    }
-}
-
 async fn do_refresh(
     config: &PeerDiscoveryConfig,
     clear: bool,
@@ -203,4 +188,19 @@ async fn do_refresh(
             generation: config.generation,
         })
         .await;
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_interrupts_inflight_refresh_future() {
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+        let pending = std::future::pending::<()>();
+        cancel_tx.send(false).unwrap();
+
+        let result = run_until_cancelled(pending, &mut cancel_rx).await;
+        assert_eq!(result, Some(false));
+    }
 }

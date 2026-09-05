@@ -49,6 +49,20 @@ pub type PeerFirewall =
 pub type RelayThroughPolicy =
     Arc<dyn Fn(bool, &HyperDhtHandle) -> Option<[u8; 32]> + Send + Sync + 'static>;
 
+type SessionFlushWaiter = (u64, oneshot::Sender<Result<(), SwarmError>>);
+type SessionFlushWaiters = HashMap<[u8; 32], Vec<SessionFlushWaiter>>;
+type DirectConnectionFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    (PeerConnection, UdxRuntime),
+                    peeroxide_dht::hyperdht::HyperDhtError,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
+
 // ── Retry backoff tiers (matching Node.js lib/retry-timer.js) ────────────────
 const DEFAULT_RETRY_BASE_MS: [u64; 4] = [1_000, 5_000, 15_000, 600_000];
 const DEFAULT_RETRY_INITIAL_JITTER_MS: [u64; 4] = [500, 1_000, 2_000, 120_000];
@@ -322,10 +336,8 @@ fn consume_discovery_limit(remaining: &mut Option<usize>, already_connected: boo
     if *remaining == Some(0) {
         return false;
     }
-    if !already_connected {
-        if let Some(remaining) = remaining.as_mut() {
-            *remaining = remaining.saturating_sub(1);
-        }
+    if !already_connected && let Some(remaining) = remaining.as_mut() {
+        *remaining = remaining.saturating_sub(1);
     }
     true
 }
@@ -1100,7 +1112,7 @@ struct SwarmActor {
     next_discovery_session_id: u64,
     next_connection_id: u64,
     flush_waiters: Vec<oneshot::Sender<Result<(), SwarmError>>>,
-    session_flush_waiters: HashMap<[u8; 32], Vec<(u64, oneshot::Sender<Result<(), SwarmError>>)>>,
+    session_flush_waiters: SessionFlushWaiters,
     connection_event_tx: mpsc::Sender<ConnectionEvent>,
     server_engine: HyperDhtServerEngine,
 
@@ -1233,9 +1245,7 @@ pub async fn spawn(
         connection_event_tx,
         server_engine,
         passive_hp_event_tx,
-        server_establishment_slots: Arc::new(Semaphore::new(
-            MAX_INFLIGHT_SERVER_ESTABLISHMENTS,
-        )),
+        server_establishment_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_SERVER_ESTABLISHMENTS)),
     };
 
     // Keep the DHT runtime alive for the swarm's lifetime.
@@ -2082,12 +2092,14 @@ impl SwarmActor {
         }
         info.explicit = true;
         info.reconnecting = true;
-        if !self.connections.has(&public_key) && !info.connecting && !info.is_waiting() {
-            if info.update_priority() {
-                info.queued = true;
-                if !self.queue.contains(&public_key) {
-                    self.queue.push(public_key);
-                }
+        if !self.connections.has(&public_key)
+            && !info.connecting
+            && !info.is_waiting()
+            && info.update_priority()
+        {
+            info.queued = true;
+            if !self.queue.contains(&public_key) {
+                self.queue.push(public_key);
             }
         }
         self.attempt_connections(connect_result_tx);
@@ -2409,8 +2421,8 @@ impl SwarmActor {
                 let ia = self.peers.get(a);
                 let ib = self.peers.get(b);
                 let explicit_cmp = ib
-                    .map_or(false, |i| i.explicit)
-                    .cmp(&ia.map_or(false, |i| i.explicit));
+                    .is_some_and(|i| i.explicit)
+                    .cmp(&ia.is_some_and(|i| i.explicit));
                 if explicit_cmp != std::cmp::Ordering::Equal {
                     return explicit_cmp;
                 }
@@ -2438,22 +2450,22 @@ impl SwarmActor {
                 continue;
             }
 
-            if let Some(firewall) = &self.config.peer_firewall {
-                if firewall(&pk, None) {
-                    let mut newly_banned = false;
-                    if let Some(info) = self.peers.get_mut(&pk) {
-                        info.queued = false;
-                        if !info.banned {
-                            info.banned = true;
-                            newly_banned = true;
-                            self.stats.banned_peers = self.stats.banned_peers.saturating_add(1);
-                        }
+            if let Some(firewall) = &self.config.peer_firewall
+                && firewall(&pk, None)
+            {
+                let mut newly_banned = false;
+                if let Some(info) = self.peers.get_mut(&pk) {
+                    info.queued = false;
+                    if !info.banned {
+                        info.banned = true;
+                        newly_banned = true;
+                        self.stats.banned_peers = self.stats.banned_peers.saturating_add(1);
                     }
-                    if newly_banned {
-                        self.cache_firewall_ban(pk);
-                    }
-                    continue;
                 }
+                if newly_banned {
+                    self.cache_firewall_ban(pk);
+                }
+                continue;
             }
 
             let (relay_addrs, force_relaying) = if let Some(info) = self.peers.get_mut(&pk) {
@@ -3008,10 +3020,10 @@ impl SwarmActor {
             self.server_engine
                 .set_passive_handshake_reply_socket(id, &reply_bytes);
         }
-        if let Err(unsent) = reply_tx.send(Some(reply_bytes)) {
-            if let Some(reply_value) = unsent.as_ref() {
-                self.server_engine.clear_reply_socket(reply_value);
-            }
+        if let Err(unsent) = reply_tx.send(Some(reply_bytes))
+            && let Some(reply_value) = unsent.as_ref()
+        {
+            self.server_engine.clear_reply_socket(reply_value);
         }
 
         if reply_error != ERROR_NONE {
@@ -3061,10 +3073,9 @@ impl SwarmActor {
                                 id: holepunch_id,
                                 conn,
                                 runtime,
-                            }) {
-                                if let ServerRouteEvent::RelayReady { conn, .. } = err.0 {
-                                    conn.transport_control().destroy();
-                                }
+                            }) && let ServerRouteEvent::RelayReady { conn, .. } = err.0
+                            {
+                                conn.transport_control().destroy();
                             }
                         }
                         Err(err) => {
@@ -3172,16 +3183,7 @@ impl SwarmActor {
             };
             let connection_event_tx = self.connection_event_tx.clone();
             let reusable_socket = self.config.reusable_socket && remote_udx.reusable_socket;
-            let direct_fut: std::pin::Pin<
-                Box<
-                    dyn std::future::Future<
-                            Output = Result<
-                                (peeroxide_dht::hyperdht::PeerConnection, UdxRuntime),
-                                peeroxide_dht::hyperdht::HyperDhtError,
-                            >,
-                        > + Send,
-                >,
-            > = match request_socket {
+            let direct_fut: DirectConnectionFuture<'_> = match request_socket {
                 Some(socket) => Box::pin(self.server_engine.establish_direct_connection_on_socket(
                     socket,
                     local_stream_id,
@@ -3302,10 +3304,10 @@ impl SwarmActor {
             }
         };
 
-        if let Err(unsent) = reply_tx.send(reply) {
-            if let Some(reply_value) = unsent.as_ref() {
-                self.server_engine.clear_reply_socket(reply_value);
-            }
+        if let Err(unsent) = reply_tx.send(reply)
+            && let Some(reply_value) = unsent.as_ref()
+        {
+            self.server_engine.clear_reply_socket(reply_value);
         }
     }
 
@@ -3878,8 +3880,10 @@ mod tests {
         let mut server_config = SwarmConfig::default();
         server_config.dht.dht = server_dht;
         let (_server_task, server, _server_rx) = crate::spawn(server_config).await.unwrap();
-        let mut server_opts = JoinOpts::default();
-        server_opts.client = false;
+        let server_opts = JoinOpts {
+            client: false,
+            ..JoinOpts::default()
+        };
         server.join(topic, server_opts).await.unwrap();
         server.flush().await.unwrap();
 
@@ -3888,8 +3892,10 @@ mod tests {
         let mut client_config = SwarmConfig::default();
         client_config.dht.dht = client_dht;
         let (_client_task, client, mut client_rx) = crate::spawn(client_config).await.unwrap();
-        let mut client_opts = JoinOpts::default();
-        client_opts.server = false;
+        let client_opts = JoinOpts {
+            server: false,
+            ..JoinOpts::default()
+        };
         client.join(topic, client_opts).await.unwrap();
 
         let connection = tokio::time::timeout(Duration::from_secs(5), client_rx.recv())

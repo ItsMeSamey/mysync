@@ -118,10 +118,10 @@ impl PeerInfo {
     pub fn disconnected(&mut self) {
         let now = Instant::now();
         self.disconnected_at = Some(now);
-        if let Some(at) = self.connected_at.take() {
-            if now.duration_since(at).as_secs() >= PROVEN_THRESHOLD_SECS {
-                self.attempts = 0;
-            }
+        if let Some(at) = self.connected_at.take()
+            && now.duration_since(at).as_secs() >= PROVEN_THRESHOLD_SECS
+        {
+            self.attempts = 0;
         }
         self.attempts = self.attempts.saturating_add(1);
     }

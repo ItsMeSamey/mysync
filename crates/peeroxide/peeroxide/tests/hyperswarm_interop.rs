@@ -101,10 +101,10 @@ impl JsSwarm {
             {
                 let lines = self.lines.lock().unwrap();
                 for line in lines.iter() {
-                    if let Ok(v) = serde_json::from_str::<Value>(line) {
-                        if v["id"].as_u64() == Some(id as u64) {
-                            return v;
-                        }
+                    if let Ok(v) = serde_json::from_str::<Value>(line)
+                        && v["id"].as_u64() == Some(id as u64)
+                    {
+                        return v;
                     }
                 }
             }
@@ -122,10 +122,10 @@ impl JsSwarm {
             {
                 let lines = self.lines.lock().unwrap();
                 for line in lines.iter() {
-                    if let Ok(v) = serde_json::from_str::<Value>(line) {
-                        if v["event"].as_str() == Some(event_name) {
-                            return v;
-                        }
+                    if let Ok(v) = serde_json::from_str::<Value>(line)
+                        && v["event"].as_str() == Some(event_name)
+                    {
+                        return v;
                     }
                 }
             }
@@ -143,12 +143,11 @@ impl JsSwarm {
             {
                 let lines = self.lines.lock().unwrap();
                 for line in lines.iter() {
-                    if let Ok(v) = serde_json::from_str::<Value>(line) {
-                        if v["event"].as_str() == Some(event_name)
-                            && v["payload"].as_str() == Some(payload_hex)
-                        {
-                            return v;
-                        }
+                    if let Ok(v) = serde_json::from_str::<Value>(line)
+                        && v["event"].as_str() == Some(event_name)
+                        && v["payload"].as_str() == Some(payload_hex)
+                    {
+                        return v;
                     }
                 }
             }
@@ -266,7 +265,6 @@ fn rust_config(bs_port: u16) -> SwarmConfig {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn hyperswarm_cross_language_connect() {
     let _ = tracing_subscriber::fmt::try_init();
 
@@ -357,7 +355,6 @@ async fn run_interop() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn rust_join_peer_connects_to_js_listener() -> Result<(), Box<dyn std::error::Error>> {
     let mut js = JsSwarm::start();
     let (bs_port, server_pk_hex) = js.read_ready();
@@ -384,7 +381,6 @@ async fn rust_join_peer_connects_to_js_listener() -> Result<(), Box<dyn std::err
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn js_join_peer_connects_to_rust_listener() -> Result<(), Box<dyn std::error::Error>> {
     let mut js = JsSwarm::start();
     let (bs_port, _) = js.read_ready();
@@ -423,7 +419,6 @@ async fn js_join_peer_connects_to_rust_listener() -> Result<(), Box<dyn std::err
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn rust_listener_unannounces_on_destroy() -> Result<(), Box<dyn std::error::Error>> {
     let mut js = JsSwarm::start();
     let (bs_port, _) = js.read_ready();
@@ -455,7 +450,6 @@ async fn rust_listener_unannounces_on_destroy() -> Result<(), Box<dyn std::error
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn rust_topic_server_accepts_js_client() -> Result<(), Box<dyn std::error::Error>> {
     let mut js = JsSwarm::start();
     let (bs_port, _) = js.read_ready();
@@ -491,7 +485,6 @@ async fn rust_topic_server_accepts_js_client() -> Result<(), Box<dyn std::error:
 }
 
 #[tokio::test]
-#[ignore = "requires pinned Node oracle dependencies in crates/peeroxide/tests/node"]
 async fn rust_client_reconnects_after_js_closes_connection()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut js = JsSwarm::start();

@@ -929,6 +929,7 @@ struct SessionLocal {
     snapshot_length: Option<u64>,
     marking: AtomicBool,
     closed: AtomicBool,
+    counts_as_js_session: AtomicBool,
     active_requests: RequestContext,
     close_signal: Sender<()>,
     _close_guard: InactiveReceiver<()>,
@@ -1190,7 +1191,11 @@ struct SessionFamily {
     finding_peers_changed: Sender<()>,
     _finding_peers_changed_guard: InactiveReceiver<()>,
     strong_sessions: AtomicUsize,
-    active_sessions: AtomicUsize,
+    /// JavaScript `Core.activeSessions`: live non-weak Hypercore sessions.
+    /// Implementation-only Corestore owner roots are explicitly excluded.
+    js_active_sessions: AtomicUsize,
+    /// Sessions currently contributing to Replicator.updateActivity.
+    replication_active_sessions: AtomicUsize,
     // Packed Corestore-observable downloading state: bit 0 is the current state
     // and the upper bits count false -> true transitions. One atomic snapshot keeps
     // replicate()-creation races deterministic without adding a Corestore dependency.
@@ -1599,7 +1604,8 @@ impl SessionFamily {
             self.closing.store(true, Ordering::Release);
             self.finding_peers.store(0, Ordering::Release);
             self.strong_sessions.store(0, Ordering::Release);
-            self.active_sessions.store(0, Ordering::Release);
+            self.js_active_sessions.store(0, Ordering::Release);
+            self.replication_active_sessions.store(0, Ordering::Release);
         }
 
         {
@@ -1639,6 +1645,7 @@ impl SessionFamily {
             for handle in handles.iter() {
                 if let Some(local) = handle.upgrade() {
                     local.closed.store(true, Ordering::Release);
+                    local.counts_as_js_session.store(false, Ordering::Release);
                     local
                         .exclusive_guard
                         .lock()
@@ -2460,6 +2467,7 @@ impl From<Hypercore> for SharedCore {
             snapshot_length: None,
             marking: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            counts_as_js_session: AtomicBool::new(!weak),
             active_requests: RequestContext::new(),
             close_signal,
             _close_guard: close_guard,
@@ -2517,7 +2525,8 @@ impl From<Hypercore> for SharedCore {
             finding_peers_changed,
             _finding_peers_changed_guard: finding_peers_changed_guard,
             strong_sessions: AtomicUsize::new(usize::from(!weak)),
-            active_sessions: AtomicUsize::new(usize::from(active)),
+            js_active_sessions: AtomicUsize::new(usize::from(!weak)),
+            replication_active_sessions: AtomicUsize::new(usize::from(active)),
             downloading_state: AtomicU64::new(if active { 3 } else { 0 }),
             finding_peers: AtomicUsize::new(0),
             recovery_peers: StdMutex::new(None),
@@ -4003,7 +4012,9 @@ impl SharedCore {
             if self.family.closing.load(Ordering::Acquire) {
                 0
             } else {
-                self.family.active_sessions.load(Ordering::Acquire)
+                self.family
+                    .replication_active_sessions
+                    .load(Ordering::Acquire)
             }
         };
         let active = active_sessions != 0;
@@ -4036,9 +4047,11 @@ impl SharedCore {
                 return Ok(());
             }
             if active {
-                self.family.active_sessions.fetch_add(1, Ordering::AcqRel);
+                self.family
+                    .replication_active_sessions
+                    .fetch_add(1, Ordering::AcqRel);
             } else {
-                let _ = decrement_nonzero(&self.family.active_sessions);
+                let _ = decrement_nonzero(&self.family.replication_active_sessions);
             }
         }
         self.sync_root_active().await;
@@ -4119,12 +4132,39 @@ impl SharedCore {
         self.family.root.lock().await.set_group(group).await
     }
 
-    /// Number of sessions currently contributing to replication activity.
+    /// JavaScript `core.core.activeSessions`: number of live non-weak sessions.
     ///
-    /// This mirrors Hypercore's active-session count, not the strong-handle count
-    /// used internally to decide Corestore GC eligibility.
+    /// This is independent of the session-local `active` replication flag. A
+    /// non-weak `{ active: false }` session still counts, while a weak
+    /// `{ active: true }` session does not.
     pub fn active_sessions(&self) -> usize {
-        self.family.active_sessions.load(Ordering::Acquire)
+        self.family.js_active_sessions.load(Ordering::Acquire)
+    }
+
+    /// Number of sessions currently contributing to replication activity.
+    pub fn replication_active_sessions(&self) -> usize {
+        self.family
+            .replication_active_sessions
+            .load(Ordering::Acquire)
+    }
+
+    /// Exclude an implementation-only Corestore ownership root from the JS
+    /// session count. Corestore JS stores the underlying `Core` separately from
+    /// the Hypercore sessions returned by `get()`.
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) fn exclude_corestore_owner_from_active_sessions(&self) {
+        let _lifecycle = self
+            .family
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self
+            .local
+            .counts_as_js_session
+            .swap(false, Ordering::AcqRel)
+        {
+            let _ = decrement_nonzero(&self.family.js_active_sessions);
+        }
     }
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
@@ -4760,6 +4800,7 @@ impl SharedCore {
             snapshot_length,
             marking: AtomicBool::new(marking),
             closed: AtomicBool::new(false),
+            counts_as_js_session: AtomicBool::new(!weak),
             active_requests: RequestContext::new(),
             close_signal,
             _close_guard: close_guard,
@@ -4816,9 +4857,16 @@ impl SharedCore {
             }
             if !weak {
                 self.family.strong_sessions.fetch_add(1, Ordering::AcqRel);
+                self.family
+                    .js_active_sessions
+                    .fetch_add(1, Ordering::AcqRel);
             }
-            let activate_root =
-                active && self.family.active_sessions.fetch_add(1, Ordering::AcqRel) == 0;
+            let activate_root = active
+                && self
+                    .family
+                    .replication_active_sessions
+                    .fetch_add(1, Ordering::AcqRel)
+                    == 0;
             self.family
                 .handles
                 .lock()
@@ -5498,13 +5546,11 @@ impl SharedCore {
             };
         }
         let mut core = builder.build().await?;
-        if core
-            .key_pair()
-            .and_then(|pair| pair.secret.as_ref())
-            .is_some()
-        {
-            core.make_read_only().await?;
-        }
+        // A Corestore named session shares the default core's auth record.
+        // `make_read_only()` would persist `header.key_pair = None` and strip
+        // the writer secret from the whole core. Named SessionState itself is
+        // unsigned, so detach only this in-memory branch capability instead.
+        core.detach_dependency_signing_capability();
         let base_length = core.storage.corestore_dependency_length().unwrap_or(0);
         core.storage.start_journal();
         let branch = Arc::new(BranchState {
@@ -7952,6 +7998,7 @@ impl SharedCore {
         {
             if let Some(local) = handle.upgrade() {
                 local.closed.store(true, Ordering::Release);
+                local.counts_as_js_session.store(false, Ordering::Release);
                 local
                     .exclusive_guard
                     .lock()
@@ -7983,7 +8030,10 @@ impl SharedCore {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.family.strong_sessions.store(0, Ordering::Release);
-            self.family.active_sessions.store(0, Ordering::Release);
+            self.family.js_active_sessions.store(0, Ordering::Release);
+            self.family
+                .replication_active_sessions
+                .store(0, Ordering::Release);
         }
         let _ = self.family.shutdown.try_broadcast(());
         self.family.root.lock().await.purge().await
@@ -8015,7 +8065,14 @@ impl SharedCore {
             subtract_saturating(&self.family.finding_peers, local_finding_peers);
             let update_root_active = self.local.active.swap(false, Ordering::AcqRel);
             if update_root_active {
-                let _ = decrement_nonzero(&self.family.active_sessions);
+                let _ = decrement_nonzero(&self.family.replication_active_sessions);
+            }
+            if self
+                .local
+                .counts_as_js_session
+                .swap(false, Ordering::AcqRel)
+            {
+                let _ = decrement_nonzero(&self.family.js_active_sessions);
             }
             let last_strong =
                 !self.weak && decrement_nonzero(&self.family.strong_sessions) == Some(0);
@@ -8032,10 +8089,14 @@ impl SharedCore {
             if last_strong {
                 self.family.closing.store(true, Ordering::Release);
                 self.family.finding_peers.store(0, Ordering::Release);
-                self.family.active_sessions.store(0, Ordering::Release);
+                self.family.js_active_sessions.store(0, Ordering::Release);
+                self.family
+                    .replication_active_sessions
+                    .store(0, Ordering::Release);
                 for handle in handles.iter() {
                     if let Some(local) = handle.upgrade() {
                         local.closed.store(true, Ordering::Release);
+                        local.counts_as_js_session.store(false, Ordering::Release);
                         local
                             .exclusive_guard
                             .lock()
@@ -13648,7 +13709,12 @@ mod tests {
         let core = SharedCore::from(core_with(&[]).await);
         let other = core.session(SessionOptions::default()).await.unwrap();
         assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 2);
-        assert_eq!(core.family.active_sessions.load(Ordering::Acquire), 2);
+        assert_eq!(
+            core.family
+                .replication_active_sessions
+                .load(Ordering::Acquire),
+            2
+        );
 
         // Hold the root so close() stops after marking the child closed and decrementing its
         // activity count. purge() can then close the family and zero both counters before the
@@ -13672,13 +13738,23 @@ mod tests {
         .await
         .expect("purge should retire strong sessions");
         assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 0);
-        assert_eq!(core.family.active_sessions.load(Ordering::Acquire), 0);
+        assert_eq!(
+            core.family
+                .replication_active_sessions
+                .load(Ordering::Acquire),
+            0
+        );
         drop(root_guard);
 
         let _ = closing.await;
         let _ = purging.await;
         assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 0);
-        assert_eq!(core.family.active_sessions.load(Ordering::Acquire), 0);
+        assert_eq!(
+            core.family
+                .replication_active_sessions
+                .load(Ordering::Acquire),
+            0
+        );
     }
 
     #[async_std::test]
@@ -13719,7 +13795,12 @@ mod tests {
         assert!(purge_result.is_ok());
         assert!(matches!(created, Err(HypercoreError::SessionClosed { .. })));
         assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 0);
-        assert_eq!(core.family.active_sessions.load(Ordering::Acquire), 0);
+        assert_eq!(
+            core.family
+                .replication_active_sessions
+                .load(Ordering::Acquire),
+            0
+        );
     }
 
     #[async_std::test]
@@ -13742,7 +13823,12 @@ mod tests {
             }
         });
         async_std::future::timeout(std::time::Duration::from_secs(1), async {
-            while core.family.active_sessions.load(Ordering::Acquire) == 0 {
+            while core
+                .family
+                .replication_active_sessions
+                .load(Ordering::Acquire)
+                == 0
+            {
                 async_std::task::yield_now().await;
             }
         })
@@ -13768,7 +13854,12 @@ mod tests {
             Err(HypercoreError::SessionClosed { .. })
         ));
         assert_eq!(core.family.strong_sessions.load(Ordering::Acquire), 0);
-        assert_eq!(core.family.active_sessions.load(Ordering::Acquire), 0);
+        assert_eq!(
+            core.family
+                .replication_active_sessions
+                .load(Ordering::Acquire),
+            0
+        );
     }
 
     #[async_std::test]

@@ -3295,6 +3295,24 @@ impl Hypercore {
         self.key_pair = key_pair;
     }
 
+    /// Drop only this detached dependency view's signing capability.
+    ///
+    /// Corestore named sessions share their parent's auth record, so clearing
+    /// `header.key_pair` would incorrectly remove the writer secret for the
+    /// default session. Keep shared auth intact while making this local branch
+    /// state unsigned/read-only; `SharedCore` explicitly authorizes named and
+    /// atomic branch mutations through the session facade.
+    #[cfg(all(
+        feature = "shared-core",
+        feature = "corestore",
+        not(target_arch = "wasm32")
+    ))]
+    pub(crate) fn detach_dependency_signing_capability(&mut self) {
+        self.key_pair = None;
+        self.writable = false;
+        self.readonly = true;
+    }
+
     /// Whether this session can sign normal local writes with its current key pair.
     pub const fn writable(&self) -> bool {
         !self.closed && self.writable

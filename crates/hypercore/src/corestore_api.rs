@@ -1674,6 +1674,7 @@ impl Corestore {
         }
 
         let root = SharedCore::from_hypercore(builder.build().await?);
+        root.exclude_corestore_owner_from_active_sessions();
         let inner = Arc::downgrade(&self.inner);
         let owner_registry = Arc::clone(&self.session_registry);
         root.set_group_update_hook(Some(GroupUpdateHook::new(move |event| {
@@ -2219,6 +2220,7 @@ async fn open_replication_root(
             .build()
             .await?,
     );
+    root.exclude_corestore_owner_from_active_sessions();
     let weak_inner = Arc::downgrade(inner);
     let owner_registry = Arc::clone(owner_registry);
     root.set_group_update_hook(Some(GroupUpdateHook::new(move |event| {
@@ -3608,13 +3610,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hidden_corestore_root_does_not_count_as_replication_activity() {
+    async fn corestore_session_and_replication_activity_counts_match_javascript() {
         let directory = tempfile::tempdir().unwrap();
         let store = Corestore::open(directory.path()).unwrap();
 
         let first = store.get_by_name("activity").await.unwrap();
         assert!(first.active());
         assert_eq!(first.active_sessions(), 1);
+        assert_eq!(first.replication_active_sessions(), 1);
 
         let inactive = store
             .get(CorestoreGetOptions {
@@ -3625,7 +3628,8 @@ mod tests {
             .await
             .unwrap();
         assert!(!inactive.active());
-        assert_eq!(inactive.active_sessions(), 0);
+        assert_eq!(inactive.active_sessions(), 1);
+        assert_eq!(inactive.replication_active_sessions(), 0);
 
         let explicit_active = store
             .get(CorestoreGetOptions {
@@ -3637,6 +3641,7 @@ mod tests {
             .unwrap();
         assert!(explicit_active.active());
         assert_eq!(explicit_active.active_sessions(), 1);
+        assert_eq!(explicit_active.replication_active_sessions(), 1);
 
         store.close().await.unwrap();
     }

@@ -535,6 +535,11 @@ impl MerkleTree {
     /// Authenticated roots remain unchanged, but cached and deferred persistence
     /// entries for physically removed ranges must be forgotten. Otherwise a later
     /// close/flush can resurrect nodes that the audit deliberately pruned.
+    #[cfg(all(
+        feature = "shared-core",
+        feature = "corestore",
+        not(target_arch = "wasm32")
+    ))]
     pub(crate) fn reconcile_storage_node_ranges(&mut self, ranges: &[(u64, u64)]) {
         if ranges.is_empty() {
             return;

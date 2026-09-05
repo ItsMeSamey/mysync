@@ -19,7 +19,7 @@ application resources, sessions, notifications, and TCP/UDP tunnels.
   protocol. IDs are opaque strings.
 - `crates/centeral-android-bridge` — JNI facade over the same Rust provider and
   serialized SDK protocol.
-- `android/` — Jetpack Compose client using Material You and Google Code Scanner.
+- `android/` — Jetpack Compose client using Material You, CameraX, and the ZXing-C++ scanner wrapper.
 - `crates/hyperdrive` is the in-tree Hyperdrive implementation used by the workspace.
 
 ## Architecture invariants

@@ -2,7 +2,7 @@ use crate::{Error, Result};
 use hypercore::{Hypercore, HypercoreBuilder, Storage};
 use std::path::{Path, PathBuf};
 
-/// A genuine Hypercore 10-compatible append-only binary log.
+/// A Hypercore 11.35.4-compatible append-only binary log.
 ///
 /// Blocks are intentionally opaque. JavaScript consumers open the core with
 /// `valueEncoding: "binary"` and decode the selected Centeral protocol.

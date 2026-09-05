@@ -13,9 +13,10 @@ python3 build-debug.py android
 On Windows, `py -3 build-debug.py windows` works with the standard Python
 launcher.
 
-Desktop builds accept `--arch x86_64` or `--arch aarch64`. The Android debug
-APK contains ARM64 and x86_64 native libraries. The script checks Rust targets,
-cross-linkers, Java, the Android SDK, Gradle, and `cargo-ndk` before building.
+Desktop and Android builds accept `--arch x86_64` or `--arch aarch64`; Android
+defaults to ARM64 and packages only the selected ABI. The script checks Rust
+targets, cross-linkers, Java, the Android SDK, Gradle, and `cargo-ndk` before
+building.
 
 Centeral is a cross-platform management app plus a reusable Rust provider crate
 for identity, P2P discovery, synchronized application data, sharing policy, and
@@ -35,7 +36,7 @@ Protocol/storage primitives live in [`centeral-core`](crates/centeral-core).
 - Account-scoped internal rendezvous, retained per-peer stream actors, and
   protocol-checked message/reliable-session/datagram delivery. Applications
   never see or manage discovery topics.
-- Genuine Hypercore 10-compatible binary logs on disk or in memory.
+- Hypercore 11.35.4-compatible binary logs on disk or in memory.
 - A deterministic, tombstone-aware LWW key/value model suitable for application
   data and configuration.
 - Group, device, KV, append-log, and Hyperdrive mutation replication with

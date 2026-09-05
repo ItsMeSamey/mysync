@@ -10,19 +10,22 @@ through `RustBridge.nativeRequest` without waiting for a Kotlin-specific API.
 
 - Android Studio with Android SDK 37.1 and NDK installed
 - JDK 17
-- Gradle 9.5 or newer
-- Rust target: `rustup target add aarch64-linux-android x86_64-linux-android`
+- Gradle 9.6 or newer
+- Rust target for the ABI being built (`aarch64-linux-android` by default;
+  `x86_64-linux-android` when selecting x86_64)
 - cargo-ndk: `cargo install cargo-ndk`
 
-Set `ANDROID_HOME` and `ANDROID_NDK_HOME`, then build:
+Set `ANDROID_HOME` and `ANDROID_NDK_HOME`, then build the default ARM64 APK:
 
 ```bash
 cd android
-gradle assembleDebug
+gradle :app:assembleDebug -PcenteralAndroidAbi=arm64-v8a
 ```
 
-The Gradle `preBuild` task invokes cargo-ndk and places both ARM64 and x86_64
-libraries under `app/src/main/jniLibs` before Kotlin is packaged.
+Use `-PcenteralAndroidAbi=x86_64` for an x86_64 APK. The matching variant's
+`preDebugBuild` or `preReleaseBuild` task invokes `cargo-ndk`, clears stale JNI
+outputs, and packages only the selected ABI under `app/src/main/jniLibs`. The
+`build-debug.py android --arch ...` entry point sets the same property.
 
 The UI follows Android light/dark mode and Material You dynamic system colors on
 Android 12 and newer. QR codes always render black on white so scanners do not

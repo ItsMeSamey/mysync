@@ -6,8 +6,8 @@ use centeral_sdk::protocol::{
 };
 use futures::{SinkExt, StreamExt};
 use iced::widget::{
-    Space, button, column, container, mouse_area, opaque, qr_code, responsive, row, rule, scrollable,
-    stack, text, text_input,
+    Space, button, column, container, mouse_area, opaque, qr_code, responsive, row, rule,
+    scrollable, stack, text, text_input,
 };
 use iced::{
     Border, Color, Element, Length, Shadow, Subscription, Task, Theme, Vector, alignment,
@@ -358,10 +358,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                         false,
                     ));
                     state.service_starting = true;
-                    return Task::perform(
-                        service::start(base_path, None),
-                        Message::ServiceStarted,
-                    );
+                    return Task::perform(service::start(base_path, None), Message::ServiceStarted);
                 }
                 state.status = Some(("Account restored. Connecting provider…".into(), true));
                 state.swarm_starting = true;
@@ -467,7 +464,8 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                             Message::ServiceStarted,
                         )
                     } else {
-                        state.status = Some((format!("Local provider unavailable: {error}"), false));
+                        state.status =
+                            Some((format!("Local provider unavailable: {error}"), false));
                         Task::none()
                     }
                 }
@@ -695,7 +693,10 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 return validation_error(state, "Pairing code is required");
             }
             state.pending_operation = Some("Linking device");
-            Task::perform(join_device(code, name, state.data_root.clone()), Message::DeviceJoined)
+            Task::perform(
+                join_device(code, name, state.data_root.clone()),
+                Message::DeviceJoined,
+            )
         }
         Message::RestoreAccount => {
             if state.pending_operation.is_some() {
@@ -743,22 +744,26 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 Message::AsyncFinished,
             ),
         ),
-        Message::SetResourceShare(app_id, resource_id, group_id, share) => begin_management_operation(
-            state,
-            "Updating resource access",
-            Task::perform(
-                set_resource_share(app_id, resource_id, group_id, share),
-                Message::AsyncFinished,
-            ),
-        ),
-        Message::SetTunnelAccess(owner_app, tunnel_id, target, allowed) => begin_management_operation(
-            state,
-            "Updating tunnel access",
-            Task::perform(
-                set_tunnel_access(owner_app, tunnel_id, target, allowed),
-                Message::AsyncFinished,
-            ),
-        ),
+        Message::SetResourceShare(app_id, resource_id, group_id, share) => {
+            begin_management_operation(
+                state,
+                "Updating resource access",
+                Task::perform(
+                    set_resource_share(app_id, resource_id, group_id, share),
+                    Message::AsyncFinished,
+                ),
+            )
+        }
+        Message::SetTunnelAccess(owner_app, tunnel_id, target, allowed) => {
+            begin_management_operation(
+                state,
+                "Updating tunnel access",
+                Task::perform(
+                    set_tunnel_access(owner_app, tunnel_id, target, allowed),
+                    Message::AsyncFinished,
+                ),
+            )
+        }
         Message::RequestDestructive(action) => {
             if state.pending_operation.is_some() {
                 return Task::none();
@@ -933,7 +938,10 @@ fn begin_management_operation(
         return Task::none();
     }
     if state.service_runtime.is_none() {
-        return validation_error(state, "The local provider is still starting. Try again in a moment.");
+        return validation_error(
+            state,
+            "The local provider is still starting. Try again in a moment.",
+        );
     }
     state.pending_operation = Some(label);
     state.modal_error = None;
@@ -1077,13 +1085,7 @@ async fn join_device(
     } else {
         name
     };
-    service::join_device_over_network(
-        &payload,
-        &name,
-        std::env::consts::OS,
-        &data_root,
-    )
-    .await
+    service::join_device_over_network(&payload, &name, std::env::consts::OS, &data_root).await
 }
 
 async fn set_connection_policy(policy: ConnectionPolicy) -> Result<String, String> {
@@ -1285,9 +1287,12 @@ fn view_welcome(state: &State) -> Element<'_, Message> {
     .align_x(alignment::Horizontal::Center);
     if let Some(label) = state.pending_operation {
         content = content.push(
-            row![text("●").size(10).style(text::secondary), text(label).size(12)]
-                .spacing(8)
-                .align_y(alignment::Vertical::Center),
+            row![
+                text("●").size(10).style(text::secondary),
+                text(label).size(12)
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
         );
     }
     let content = if let Some((message, success)) = &state.status {
@@ -1543,9 +1548,12 @@ fn view_page(state: &State, compact: bool) -> Element<'_, Message> {
     if let Some(label) = state.pending_operation {
         page = page.push(
             container(
-                row![text("●").size(10).style(text::secondary), text(label).size(12)]
-                    .spacing(8)
-                    .align_y(alignment::Vertical::Center),
+                row![
+                    text("●").size(10).style(text::secondary),
+                    text(label).size(12)
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
             )
             .padding([8, 12])
             .style(surface_style),
@@ -1612,13 +1620,19 @@ fn runtime_health_banner(state: &State) -> Option<Element<'_, Message>> {
     Some(
         container(
             row![
-                column![text(title).size(13), text(detail).size(11).style(text::secondary)]
-                    .spacing(3)
-                    .width(Length::Fill),
+                column![
+                    text(title).size(13),
+                    text(detail).size(11).style(text::secondary)
+                ]
+                .spacing(3)
+                .width(Length::Fill),
                 button("Retry now")
                     .style(subtle_button_style)
                     .padding([7, 10])
-                    .on_press_maybe((!state.swarm_starting && !state.service_starting).then_some(Message::RetryRuntime)),
+                    .on_press_maybe(
+                        (!state.swarm_starting && !state.service_starting)
+                            .then_some(Message::RetryRuntime)
+                    ),
             ]
             .spacing(14)
             .align_y(alignment::Vertical::Center),
@@ -1912,7 +1926,9 @@ fn app_detail<'a>(
         row![
             button("Remove app and local data")
                 .style(button::danger)
-                .on_press(Message::RequestDestructive(DestructiveAction::DeleteApp(app.id.clone()))),
+                .on_press(Message::RequestDestructive(DestructiveAction::DeleteApp(
+                    app.id.clone()
+                ))),
         ],
     ]
     .spacing(16)
@@ -1979,7 +1995,10 @@ fn view_people(state: &State, compact: bool) -> Element<'_, Message> {
             .people
             .iter()
             .find(|person| person.public_key == *key)
-            .map_or_else(|| empty("Select a person or group."), |person| person_detail(state, person)),
+            .map_or_else(
+                || empty("Select a person or group."),
+                |person| person_detail(state, person),
+            ),
         None => empty("Select a person or group."),
     };
     split_layout(list.into(), detail, compact)
@@ -1990,9 +2009,27 @@ fn group_detail<'a>(state: &'a State, group: &'a GroupRecord) -> Element<'a, Mes
     for member in &group.members {
         let is_local = member.public_key == state.snapshot.local_public_key;
         let mut roles = row![
-            role_button(group, member, GroupRole::Admin, "Admin", is_local || state.pending_operation.is_some()),
-            role_button(group, member, GroupRole::Member, "Member", is_local || state.pending_operation.is_some()),
-            role_button(group, member, GroupRole::Spectator, "Spectator", is_local || state.pending_operation.is_some()),
+            role_button(
+                group,
+                member,
+                GroupRole::Admin,
+                "Admin",
+                is_local || state.pending_operation.is_some()
+            ),
+            role_button(
+                group,
+                member,
+                GroupRole::Member,
+                "Member",
+                is_local || state.pending_operation.is_some()
+            ),
+            role_button(
+                group,
+                member,
+                GroupRole::Spectator,
+                "Spectator",
+                is_local || state.pending_operation.is_some()
+            ),
         ]
         .spacing(2);
         if !is_local {
@@ -2000,11 +2037,9 @@ fn group_detail<'a>(state: &'a State, group: &'a GroupRecord) -> Element<'a, Mes
                 button("Remove")
                     .style(button::text)
                     .padding([6, 9])
-                    .on_press_maybe(state.pending_operation.is_none().then(|| Message::SetGroupMember(
-                        group.id.clone(),
-                        member.public_key.clone(),
-                        false,
-                    ))),
+                    .on_press_maybe(state.pending_operation.is_none().then(|| {
+                        Message::SetGroupMember(group.id.clone(), member.public_key.clone(), false)
+                    })),
             );
         }
         members = members.push(
@@ -2047,13 +2082,16 @@ fn group_detail<'a>(state: &'a State, group: &'a GroupRecord) -> Element<'a, Mes
                 )
                 .size(13)
                 .width(Length::Fill),
-                button("Add")
-                    .style(button::text)
-                    .on_press_maybe(state.pending_operation.is_none().then(|| Message::SetGroupMember(
-                        group.id.clone(),
-                        person.public_key.clone(),
-                        true
-                    )))
+                button("Add").style(button::text).on_press_maybe(
+                    state
+                        .pending_operation
+                        .is_none()
+                        .then(|| Message::SetGroupMember(
+                            group.id.clone(),
+                            person.public_key.clone(),
+                            true
+                        ))
+                )
             ]
             .padding([10, 0])
             .align_y(alignment::Vertical::Center),
@@ -2072,9 +2110,16 @@ fn group_detail<'a>(state: &'a State, group: &'a GroupRecord) -> Element<'a, Mes
         Space::new().height(8),
         available,
         Space::new().height(12),
-        button("Delete group")
-            .style(button::danger)
-            .on_press_maybe(state.pending_operation.is_none().then(|| Message::RequestDestructive(DestructiveAction::DeleteGroup(group.id.clone()))))
+        button("Delete group").style(button::danger).on_press_maybe(
+            state
+                .pending_operation
+                .is_none()
+                .then(
+                    || Message::RequestDestructive(DestructiveAction::DeleteGroup(
+                        group.id.clone()
+                    ))
+                )
+        )
     ]
     .spacing(16)
     .into()
@@ -2107,7 +2152,10 @@ fn role_button(
     }
 }
 
-fn person_detail<'a>(state: &'a State, person: &'a centeral_sdk::protocol::AccountRecord) -> Element<'a, Message> {
+fn person_detail<'a>(
+    state: &'a State,
+    person: &'a centeral_sdk::protocol::AccountRecord,
+) -> Element<'a, Message> {
     let name = person
         .display_name
         .as_deref()
@@ -2130,7 +2178,11 @@ fn person_detail<'a>(state: &'a State, person: &'a centeral_sdk::protocol::Accou
         Space::new().height(12),
         button("Remove connection")
             .style(button::danger)
-            .on_press_maybe(state.pending_operation.is_none().then(|| Message::RequestDestructive(DestructiveAction::DisconnectAccount(person.public_key.clone()))))
+            .on_press_maybe(state.pending_operation.is_none().then(
+                || Message::RequestDestructive(DestructiveAction::DisconnectAccount(
+                    person.public_key.clone()
+                ))
+            ))
     ]
     .spacing(16)
     .into()
@@ -2300,8 +2352,18 @@ fn view_account(state: &State, compact: bool) -> Element<'_, Message> {
         Space::new().height(12),
         section_label("Connections"),
         row![
-            policy_button("Open", ConnectionPolicy::Open, policy, state.pending_operation.is_none()),
-            policy_button("Restricted", ConnectionPolicy::Mutual, policy, state.pending_operation.is_none()),
+            policy_button(
+                "Open",
+                ConnectionPolicy::Open,
+                policy,
+                state.pending_operation.is_none()
+            ),
+            policy_button(
+                "Restricted",
+                ConnectionPolicy::Mutual,
+                policy,
+                state.pending_operation.is_none()
+            ),
         ]
         .spacing(4),
         Space::new().height(12),
@@ -2325,9 +2387,12 @@ fn view_account(state: &State, compact: bool) -> Element<'_, Message> {
             false,
         ),
         Space::new().height(12),
-        button("Log out")
-            .style(button::danger)
-            .on_press_maybe(state.pending_operation.is_none().then_some(Message::OpenModal(Modal::ConfirmLogout))),
+        button("Log out").style(button::danger).on_press_maybe(
+            state
+                .pending_operation
+                .is_none()
+                .then_some(Message::OpenModal(Modal::ConfirmLogout))
+        ),
     ]
     .spacing(8);
     let mut devices = column![section_label("Linked devices"),].spacing(4);
@@ -2416,12 +2481,18 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                button("Decline")
-                    .style(button::text)
-                    .on_press_maybe(state.pending_operation.is_none().then(|| Message::RespondDevicePairing(request.id.clone(), false))),
-                button("Approve")
-                    .style(button::primary)
-                    .on_press_maybe(state.pending_operation.is_none().then(|| Message::RespondDevicePairing(request.id.clone(), true))),
+                button("Decline").style(button::text).on_press_maybe(
+                    state
+                        .pending_operation
+                        .is_none()
+                        .then(|| Message::RespondDevicePairing(request.id.clone(), false))
+                ),
+                button("Approve").style(button::primary).on_press_maybe(
+                    state
+                        .pending_operation
+                        .is_none()
+                        .then(|| Message::RespondDevicePairing(request.id.clone(), true))
+                ),
             ]
             .spacing(8)
             .padding([8, 0])
@@ -2454,12 +2525,18 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                button("Decline")
-                    .style(button::text)
-                    .on_press_maybe(state.pending_operation.is_none().then(|| Message::RespondConnection(request.id.clone(), false))),
-                button("Accept")
-                    .style(button::primary)
-                    .on_press_maybe(state.pending_operation.is_none().then(|| Message::RespondConnection(request.id.clone(), true))),
+                button("Decline").style(button::text).on_press_maybe(
+                    state
+                        .pending_operation
+                        .is_none()
+                        .then(|| Message::RespondConnection(request.id.clone(), false))
+                ),
+                button("Accept").style(button::primary).on_press_maybe(
+                    state
+                        .pending_operation
+                        .is_none()
+                        .then(|| Message::RespondConnection(request.id.clone(), true))
+                ),
             ]
             .spacing(8)
             .padding([8, 0])
@@ -2485,7 +2562,9 @@ fn device_row(device: &DeviceRecord) -> Element<'_, Message> {
     } else {
         button("Remove")
             .style(button::text)
-            .on_press(Message::RequestDestructive(DestructiveAction::RevokeDevice(device.id.clone())))
+            .on_press(Message::RequestDestructive(
+                DestructiveAction::RevokeDevice(device.id.clone()),
+            ))
             .into()
     };
     row![
@@ -2536,7 +2615,9 @@ fn with_modal<'a>(state: &'a State, base: Element<'a, Message>) -> Element<'a, M
     stack![base, overlay].into()
 }
 
-fn destructive_confirmation(action: Option<&DestructiveAction>) -> (&'static str, &'static str, &'static str) {
+fn destructive_confirmation(
+    action: Option<&DestructiveAction>,
+) -> (&'static str, &'static str, &'static str) {
     match action {
         Some(DestructiveAction::DeleteApp(_)) => (
             "Remove app?",
@@ -2588,9 +2669,12 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             ]
             .spacing(12)
             .into(),
-            button("Send")
-                .style(button::primary)
-                .on_press_maybe(state.pending_operation.is_none().then_some(Message::ConnectAccount)),
+            button("Send").style(button::primary).on_press_maybe(
+                state
+                    .pending_operation
+                    .is_none()
+                    .then_some(Message::ConnectAccount),
+            ),
         ),
         Modal::CreateGroup => (
             "Create Group",
@@ -2600,9 +2684,12 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             )]
             .spacing(12)
             .into(),
-            button("Create")
-                .style(button::primary)
-                .on_press_maybe(state.pending_operation.is_none().then_some(Message::CreateGroup)),
+            button("Create").style(button::primary).on_press_maybe(
+                state
+                    .pending_operation
+                    .is_none()
+                    .then_some(Message::CreateGroup),
+            ),
         ),
         Modal::ExposeTunnel => (
             "Expose Service",
@@ -2635,9 +2722,12 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             ]
             .spacing(12)
             .into(),
-            button("Create")
-                .style(button::primary)
-                .on_press_maybe(state.pending_operation.is_none().then_some(Message::ExposeTunnel)),
+            button("Create").style(button::primary).on_press_maybe(
+                state
+                    .pending_operation
+                    .is_none()
+                    .then_some(Message::ExposeTunnel),
+            ),
         ),
         Modal::AddDevice => (
             "Add Device",
@@ -2649,7 +2739,12 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             } else {
                 button("Create Invite")
                     .style(button::primary)
-                    .on_press_maybe(state.pending_operation.is_none().then_some(Message::CreateDeviceInvite))
+                    .on_press_maybe(
+                        state
+                            .pending_operation
+                            .is_none()
+                            .then_some(Message::CreateDeviceInvite),
+                    )
             },
         ),
         Modal::JoinDevice => (
@@ -2672,9 +2767,12 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             ]
             .spacing(12)
             .into(),
-            button("Join")
-                .style(button::primary)
-                .on_press_maybe(state.pending_operation.is_none().then_some(Message::JoinDevice)),
+            button("Join").style(button::primary).on_press_maybe(
+                state
+                    .pending_operation
+                    .is_none()
+                    .then_some(Message::JoinDevice),
+            ),
         ),
         Modal::RestoreAccount => (
             "Restore Account",
@@ -2686,9 +2784,12 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             )]
             .spacing(12)
             .into(),
-            button("Restore")
-                .style(button::primary)
-                .on_press_maybe(state.pending_operation.is_none().then_some(Message::RestoreAccount)),
+            button("Restore").style(button::primary).on_press_maybe(
+                state
+                    .pending_operation
+                    .is_none()
+                    .then_some(Message::RestoreAccount),
+            ),
         ),
         Modal::ExportSecret => (
             "Secret recovery key",
@@ -2704,7 +2805,8 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             },
         ),
         Modal::ConfirmDestructive => {
-            let (title, detail, action_label) = destructive_confirmation(state.pending_destructive.as_ref());
+            let (title, detail, action_label) =
+                destructive_confirmation(state.pending_destructive.as_ref());
             (
                 title,
                 column![
@@ -2715,9 +2817,12 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 ]
                 .spacing(8)
                 .into(),
-                button(action_label)
-                    .style(button::danger)
-                    .on_press_maybe(state.pending_operation.is_none().then_some(Message::ConfirmDestructive)),
+                button(action_label).style(button::danger).on_press_maybe(
+                    state
+                        .pending_operation
+                        .is_none()
+                        .then_some(Message::ConfirmDestructive),
+                ),
             )
         }
         Modal::ConfirmLogout => (

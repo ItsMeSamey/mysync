@@ -127,7 +127,8 @@ impl AccountStore {
         let capacity = usize::try_from(metadata.len())
             .map_err(|_| Error::InvalidAccount("account file is too large".into()))?;
         let mut bytes = Vec::with_capacity(capacity);
-        file.take(MAX_ACCOUNT_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        file.take(MAX_ACCOUNT_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_ACCOUNT_FILE_BYTES {
             return Err(Error::InvalidAccount("account file is too large".into()));
         }

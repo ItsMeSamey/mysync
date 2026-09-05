@@ -112,8 +112,12 @@ fn validate_relative_path(value: &str) -> Result<()> {
         || value.contains('\0')
         || path.is_absolute()
         || portable_components.starts_with('/')
-        || portable_components.split('/').any(|component| component.is_empty() || component == "." || component == "..")
-        || path.components().any(|component| !matches!(component, Component::Normal(_)))
+        || portable_components
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
     {
         return Err(Error::InvalidInput(
             "file paths must be non-empty portable relative paths without traversal".into(),

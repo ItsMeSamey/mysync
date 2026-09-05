@@ -77,7 +77,10 @@ impl std::io::Write for BoundedJsonCounter {
 }
 
 fn serialized_size_bounded(value: &impl Serialize) -> Result<usize> {
-    let mut counter = BoundedJsonCounter { bytes: 0, exceeded: false };
+    let mut counter = BoundedJsonCounter {
+        bytes: 0,
+        exceeded: false,
+    };
     if let Err(error) = serde_json::to_writer(&mut counter, value) {
         if counter.exceeded {
             return Err(Error::Protocol("message exceeds 16 MiB".into()));
@@ -177,7 +180,10 @@ mod tests {
     #[test]
     fn bounded_serializer_preserves_normal_json() {
         let value = vec!["one", "two", "three"];
-        assert_eq!(serialize_bounded(&value).unwrap(), serde_json::to_vec(&value).unwrap());
+        assert_eq!(
+            serialize_bounded(&value).unwrap(),
+            serde_json::to_vec(&value).unwrap()
+        );
     }
 
     #[tokio::test]

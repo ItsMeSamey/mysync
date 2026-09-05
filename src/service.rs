@@ -1,20 +1,19 @@
 //! Authenticated local provider used by applications through `centeral-sdk`.
 
 use blake2::{Blake2b512, Digest as Blake2Digest};
-use centeral_sdk::protocol::{
-    AccountRecord, AppRecord, ConnectionPolicy, ConnectionRequestRecord, ConnectionStatus,
-    DeviceInvite, DevicePairingRequestRecord, DeviceRecord, Event, EventRecord,
-    GroupMember, GroupRecord, GroupRole, LocalForwardRecord, NotificationRequest, Request,
-    ResourceKey, ResourceKind, ResourceRecord, Response, SessionRecord, SessionStatus,
-    SessionTransport, Target, TunnelRecord, TunnelTransport, validate_app_id, validate_protocol,
-    validate_resource_id,
-};
-use centeral_sdk::{Handler, Server};
 #[cfg(test)]
 use centeral_sdk::protocol::FileEntry;
+use centeral_sdk::protocol::{
+    AccountRecord, AppRecord, ConnectionPolicy, ConnectionRequestRecord, ConnectionStatus,
+    DeviceInvite, DevicePairingRequestRecord, DeviceRecord, Event, EventRecord, GroupMember,
+    GroupRecord, GroupRole, LocalForwardRecord, NotificationRequest, Request, ResourceKey,
+    ResourceKind, ResourceRecord, Response, SessionRecord, SessionStatus, SessionTransport, Target,
+    TunnelRecord, TunnelTransport, validate_app_id, validate_protocol, validate_resource_id,
+};
+use centeral_sdk::{Handler, Server};
 use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{AeadInPlace, KeyInit},
+    Tag, XChaCha20Poly1305, XNonce,
+    aead::{AeadInOut, KeyInit},
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::Rng;
@@ -38,6 +37,28 @@ const ENCRYPTED_REGISTRY_V2_MAGIC: &[u8; 6] = b"CTRAL2";
 const ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES: usize = 16;
 const ENCRYPTED_REGISTRY_V2_CHUNK_BYTES: usize = 1024 * 1024;
 const ENCRYPTED_REGISTRY_V2_TAG_BYTES: usize = 16;
+
+fn xchacha_encrypt_detached(
+    cipher: &XChaCha20Poly1305,
+    nonce: &[u8; 24],
+    aad: &[u8],
+    buffer: &mut [u8],
+) -> Result<Tag, chacha20poly1305::aead::Error> {
+    let nonce = XNonce::from(*nonce);
+    cipher.encrypt_inout_detached(&nonce, aad, buffer.into())
+}
+
+fn xchacha_decrypt_detached(
+    cipher: &XChaCha20Poly1305,
+    nonce: &[u8; 24],
+    aad: &[u8],
+    buffer: &mut [u8],
+    tag: &[u8; 16],
+) -> Result<(), chacha20poly1305::aead::Error> {
+    let nonce = XNonce::from(*nonce);
+    let tag = Tag::from(*tag);
+    cipher.decrypt_inout_detached(&nonce, aad, buffer.into(), &tag)
+}
 const MAX_EVENTS_PER_APP: usize = 1_000;
 const MAX_EVENT_BYTES_PER_APP: usize = 32 * 1024 * 1024;
 const MAX_EVENT_BYTES_TOTAL: usize = MAX_SERVICE_REGISTRY_BYTES;
@@ -145,6 +166,10 @@ impl StoredDevicePairingRequest {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "peer frames are serialized/deserialized directly; boxing the sync variant adds a heap allocation without changing the wire format"
+)]
 enum PeerFrame {
     AccountHello {
         account_public_key: String,
@@ -478,7 +503,10 @@ impl<W> SizeLimitedIoWriter<W> {
     }
 }
 
-fn encrypted_registry_v2_nonce(prefix: &[u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES], index: u64) -> [u8; 24] {
+fn encrypted_registry_v2_nonce(
+    prefix: &[u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES],
+    index: u64,
+) -> [u8; 24] {
     let mut nonce = [0_u8; 24];
     nonce[..ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES].copy_from_slice(prefix);
     nonce[ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES..].copy_from_slice(&index.to_be_bytes());
@@ -517,7 +545,9 @@ impl<W: Write> EncryptedRegistryV2Writer<W> {
         let nonce_prefix = rand::random::<[u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES]>();
         let header_bytes = ENCRYPTED_REGISTRY_V2_MAGIC.len() + nonce_prefix.len();
         if header_bytes > limit {
-            return Err(std::io::Error::other("encrypted registry size limit exceeded"));
+            return Err(std::io::Error::other(
+                "encrypted registry size limit exceeded",
+            ));
         }
         inner.write_all(ENCRYPTED_REGISTRY_V2_MAGIC)?;
         inner.write_all(&nonce_prefix)?;
@@ -539,7 +569,9 @@ impl<W: Write> EncryptedRegistryV2Writer<W> {
             .checked_add(bytes.len())
             .ok_or_else(|| std::io::Error::other("encrypted registry size overflow"))?;
         if projected > self.limit {
-            return Err(std::io::Error::other("encrypted registry size limit exceeded"));
+            return Err(std::io::Error::other(
+                "encrypted registry size limit exceeded",
+            ));
         }
         self.inner.write_all(bytes)?;
         self.output_bytes = projected;
@@ -554,16 +586,16 @@ impl<W: Write> EncryptedRegistryV2Writer<W> {
             .map_err(|_| std::io::Error::other("encrypted registry chunk is too large"))?;
         let nonce = encrypted_registry_v2_nonce(&self.nonce_prefix, self.chunk_index);
         let aad = encrypted_registry_v2_data_aad(self.chunk_index, len);
-        let tag = self
-            .cipher
-            .encrypt_in_place_detached(XNonce::from_slice(&nonce), &aad, &mut self.chunk)
+        let tag = xchacha_encrypt_detached(&self.cipher, &nonce, &aad, &mut self.chunk)
             .map_err(|_| std::io::Error::other("encrypt service registry chunk"))?;
         let frame_bytes = 4usize
             .checked_add(ENCRYPTED_REGISTRY_V2_TAG_BYTES)
             .and_then(|bytes| bytes.checked_add(self.chunk.len()))
             .ok_or_else(|| std::io::Error::other("encrypted registry size overflow"))?;
         if self.output_bytes.saturating_add(frame_bytes) > self.limit {
-            return Err(std::io::Error::other("encrypted registry size limit exceeded"));
+            return Err(std::io::Error::other(
+                "encrypted registry size limit exceeded",
+            ));
         }
         self.write_output(&len.to_be_bytes())?;
         self.write_output(tag.as_slice())?;
@@ -583,9 +615,7 @@ impl<W: Write> EncryptedRegistryV2Writer<W> {
         let nonce = encrypted_registry_v2_nonce(&self.nonce_prefix, self.chunk_index);
         let aad = encrypted_registry_v2_final_aad(self.chunk_index, self.plaintext_bytes);
         let mut empty = [];
-        let tag = self
-            .cipher
-            .encrypt_in_place_detached(XNonce::from_slice(&nonce), &aad, &mut empty)
+        let tag = xchacha_encrypt_detached(&self.cipher, &nonce, &aad, &mut empty)
             .map_err(|_| std::io::Error::other("encrypt service registry final marker"))?;
         self.write_output(&0_u32.to_be_bytes())?;
         self.write_output(tag.as_slice())?;
@@ -650,7 +680,10 @@ impl<R: Read> EncryptedRegistryV2Reader<R> {
     fn read_exact_or_truncated(inner: &mut R, bytes: &mut [u8]) -> std::io::Result<()> {
         inner.read_exact(bytes).map_err(|error| {
             if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "encrypted service registry is truncated")
+                std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "encrypted service registry is truncated",
+                )
             } else {
                 error
             }
@@ -667,17 +700,18 @@ impl<R: Read> EncryptedRegistryV2Reader<R> {
         if len == 0 {
             let aad = encrypted_registry_v2_final_aad(self.chunk_index, self.plaintext_bytes);
             let mut empty = [];
-            self.cipher
-                .decrypt_in_place_detached(
-                    XNonce::from_slice(&nonce),
-                    &aad,
-                    &mut empty,
-                    chacha20poly1305::Tag::from_slice(&tag),
-                )
-                .map_err(|_| std::io::Error::other("decrypt service registry: invalid account key or corrupted final marker"))?;
+            xchacha_decrypt_detached(&self.cipher, &nonce, &aad, &mut empty, &tag).map_err(
+                |_| {
+                    std::io::Error::other(
+                        "decrypt service registry: invalid account key or corrupted final marker",
+                    )
+                },
+            )?;
             let mut trailing = [0_u8; 1];
             if self.inner.read(&mut trailing)? != 0 {
-                return Err(std::io::Error::other("encrypted service registry has trailing data"));
+                return Err(std::io::Error::other(
+                    "encrypted service registry has trailing data",
+                ));
             }
             self.finished = true;
             self.chunk.clear();
@@ -686,19 +720,20 @@ impl<R: Read> EncryptedRegistryV2Reader<R> {
         }
         let len = len as usize;
         if len > ENCRYPTED_REGISTRY_V2_CHUNK_BYTES {
-            return Err(std::io::Error::other("encrypted service registry chunk exceeds limit"));
+            return Err(std::io::Error::other(
+                "encrypted service registry chunk exceeds limit",
+            ));
         }
         self.chunk.resize(len, 0);
         Self::read_exact_or_truncated(&mut self.inner, &mut self.chunk)?;
         let aad = encrypted_registry_v2_data_aad(self.chunk_index, len as u32);
-        self.cipher
-            .decrypt_in_place_detached(
-                XNonce::from_slice(&nonce),
-                &aad,
-                &mut self.chunk,
-                chacha20poly1305::Tag::from_slice(&tag),
-            )
-            .map_err(|_| std::io::Error::other("decrypt service registry: invalid account key or corrupted chunk"))?;
+        xchacha_decrypt_detached(&self.cipher, &nonce, &aad, &mut self.chunk, &tag).map_err(
+            |_| {
+                std::io::Error::other(
+                    "decrypt service registry: invalid account key or corrupted chunk",
+                )
+            },
+        )?;
         self.plaintext_bytes = self
             .plaintext_bytes
             .checked_add(len as u64)
@@ -917,7 +952,10 @@ enum FileMutationBootstrapGuard {
         #[serde(default, alias = "revision")]
         resource_tombstone_revision: String,
     },
-    Group { group_id: String, revision: String },
+    Group {
+        group_id: String,
+        revision: String,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -965,7 +1003,9 @@ impl ResourceMutationFlightGuard {
         in_flight: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
         key: (String, String),
     ) -> Option<Self> {
-        let mut entries = in_flight.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries = in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !entries.insert(key.clone()) {
             return None;
         }
@@ -1003,34 +1043,54 @@ struct AccountStateRevisions {
     tunnels: String,
 }
 
-
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct AccountEntityRevisions {
-    #[serde(default)] apps: BTreeMap<String, String>,
-    #[serde(default)] app_tombstones: BTreeMap<String, String>,
-    #[serde(default)] resources: BTreeMap<String, String>,
-    #[serde(default)] resource_tombstones: BTreeMap<String, String>,
-    #[serde(default)] people: BTreeMap<String, String>,
-    #[serde(default)] people_tombstones: BTreeMap<String, String>,
-    #[serde(default)] connection_requests: BTreeMap<String, String>,
-    #[serde(default)] connection_request_tombstones: BTreeMap<String, String>,
-    #[serde(default)] pending_connection_decisions: BTreeMap<String, String>,
-    #[serde(default)] pending_connection_decision_tombstones: BTreeMap<String, String>,
-    #[serde(default)] pending_disconnects: BTreeMap<String, String>,
-    #[serde(default)] pending_disconnect_tombstones: BTreeMap<String, String>,
-    #[serde(default)] tunnels: BTreeMap<String, String>,
-    #[serde(default)] tunnel_tombstones: BTreeMap<String, String>,
+    #[serde(default)]
+    apps: BTreeMap<String, String>,
+    #[serde(default)]
+    app_tombstones: BTreeMap<String, String>,
+    #[serde(default)]
+    resources: BTreeMap<String, String>,
+    #[serde(default)]
+    resource_tombstones: BTreeMap<String, String>,
+    #[serde(default)]
+    people: BTreeMap<String, String>,
+    #[serde(default)]
+    people_tombstones: BTreeMap<String, String>,
+    #[serde(default)]
+    connection_requests: BTreeMap<String, String>,
+    #[serde(default)]
+    connection_request_tombstones: BTreeMap<String, String>,
+    #[serde(default)]
+    pending_connection_decisions: BTreeMap<String, String>,
+    #[serde(default)]
+    pending_connection_decision_tombstones: BTreeMap<String, String>,
+    #[serde(default)]
+    pending_disconnects: BTreeMap<String, String>,
+    #[serde(default)]
+    pending_disconnect_tombstones: BTreeMap<String, String>,
+    #[serde(default)]
+    tunnels: BTreeMap<String, String>,
+    #[serde(default)]
+    tunnel_tombstones: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct AccountEntityFingerprints {
-    #[serde(default)] apps: BTreeMap<String, String>,
-    #[serde(default)] resources: BTreeMap<String, String>,
-    #[serde(default)] people: BTreeMap<String, String>,
-    #[serde(default)] connection_requests: BTreeMap<String, String>,
-    #[serde(default)] pending_connection_decisions: BTreeMap<String, String>,
-    #[serde(default)] pending_disconnects: BTreeMap<String, String>,
-    #[serde(default)] tunnels: BTreeMap<String, String>,
+    #[serde(default)]
+    apps: BTreeMap<String, String>,
+    #[serde(default)]
+    resources: BTreeMap<String, String>,
+    #[serde(default)]
+    people: BTreeMap<String, String>,
+    #[serde(default)]
+    connection_requests: BTreeMap<String, String>,
+    #[serde(default)]
+    pending_connection_decisions: BTreeMap<String, String>,
+    #[serde(default)]
+    pending_disconnects: BTreeMap<String, String>,
+    #[serde(default)]
+    tunnels: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1142,8 +1202,12 @@ impl AccountRevisionRollback {
         );
         self.pending_connection_decisions.restore(
             &mut state.account_entity_revisions.pending_connection_decisions,
-            &mut state.account_entity_revisions.pending_connection_decision_tombstones,
-            &mut state.account_entity_fingerprints.pending_connection_decisions,
+            &mut state
+                .account_entity_revisions
+                .pending_connection_decision_tombstones,
+            &mut state
+                .account_entity_fingerprints
+                .pending_connection_decisions,
         );
         self.pending_disconnects.restore(
             &mut state.account_entity_revisions.pending_disconnects,
@@ -1184,8 +1248,12 @@ impl AccountRevisionRollback {
         );
         self.pending_connection_decisions.restore_from(
             &mut state.account_entity_revisions.pending_connection_decisions,
-            &mut state.account_entity_revisions.pending_connection_decision_tombstones,
-            &mut state.account_entity_fingerprints.pending_connection_decisions,
+            &mut state
+                .account_entity_revisions
+                .pending_connection_decision_tombstones,
+            &mut state
+                .account_entity_fingerprints
+                .pending_connection_decisions,
         );
         self.pending_disconnects.restore_from(
             &mut state.account_entity_revisions.pending_disconnects,
@@ -1493,8 +1561,12 @@ impl AccountSyncRevisionRollback {
             pending_connection_decisions: AccountEntityMetadataRollback::snapshot(
                 &touched.pending_connection_decisions,
                 &state.account_entity_revisions.pending_connection_decisions,
-                &state.account_entity_revisions.pending_connection_decision_tombstones,
-                &state.account_entity_fingerprints.pending_connection_decisions,
+                &state
+                    .account_entity_revisions
+                    .pending_connection_decision_tombstones,
+                &state
+                    .account_entity_fingerprints
+                    .pending_connection_decisions,
             ),
             pending_disconnects: AccountEntityMetadataRollback::snapshot(
                 &touched.pending_disconnects,
@@ -1538,8 +1610,12 @@ impl AccountSyncRevisionRollback {
         );
         self.pending_connection_decisions.restore(
             &mut state.account_entity_revisions.pending_connection_decisions,
-            &mut state.account_entity_revisions.pending_connection_decision_tombstones,
-            &mut state.account_entity_fingerprints.pending_connection_decisions,
+            &mut state
+                .account_entity_revisions
+                .pending_connection_decision_tombstones,
+            &mut state
+                .account_entity_fingerprints
+                .pending_connection_decisions,
         );
         self.pending_disconnects.restore(
             &mut state.account_entity_revisions.pending_disconnects,
@@ -1647,16 +1723,22 @@ impl AccountStateSyncRollback {
             apps.restore(&mut state.apps, |item| Cow::Borrowed(item.id.as_str()));
         }
         if let Some(resources) = self.resources {
-            resources.restore(&mut state.resources, |item| Cow::Owned(resource_entity_id(&item.key)));
+            resources.restore(&mut state.resources, |item| {
+                Cow::Owned(resource_entity_id(&item.key))
+            });
         }
         if let Some(resource_owners) = self.resource_owners {
             resource_owners.restore(&mut state.resource_owners);
         }
         if let Some(people) = self.people {
-            people.restore(&mut state.people, |item| Cow::Borrowed(item.public_key.as_str()));
+            people.restore(&mut state.people, |item| {
+                Cow::Borrowed(item.public_key.as_str())
+            });
         }
         if let Some(connection_requests) = self.connection_requests {
-            connection_requests.restore(&mut state.connection_requests, |item| Cow::Owned(connection_request_entity_id(item)));
+            connection_requests.restore(&mut state.connection_requests, |item| {
+                Cow::Owned(connection_request_entity_id(item))
+            });
         }
         if let Some(pending_connection_decisions) = self.pending_connection_decisions {
             pending_connection_decisions.restore(&mut state.pending_connection_decisions);
@@ -1665,7 +1747,9 @@ impl AccountStateSyncRollback {
             pending_disconnects.restore(&mut state.pending_disconnects);
         }
         if let Some(tunnels) = self.tunnels {
-            tunnels.restore(&mut state.tunnels, |item| Cow::Owned(tunnel_entity_id(item)));
+            tunnels.restore(&mut state.tunnels, |item| {
+                Cow::Owned(tunnel_entity_id(item))
+            });
         }
         self.revisions.restore(state);
     }
@@ -1775,7 +1859,9 @@ impl UnregisterAppRollback {
                 }
             }
         }
-        state.apps.insert(self.app_index.min(state.apps.len()), self.app);
+        state
+            .apps
+            .insert(self.app_index.min(state.apps.len()), self.app);
         self.revisions.restore(state);
     }
 }
@@ -1786,7 +1872,9 @@ impl AccountStateSideEffectsRollback {
         for rollback in self.removed_resources {
             match rollback.tombstones {
                 Some(tombstones) => {
-                    state.file_tombstones.insert(rollback.storage.clone(), tombstones);
+                    state
+                        .file_tombstones
+                        .insert(rollback.storage.clone(), tombstones);
                 }
                 None => {
                     state.file_tombstones.remove(&rollback.storage);
@@ -1794,7 +1882,9 @@ impl AccountStateSideEffectsRollback {
             }
             match rollback.revisions {
                 Some(revisions) => {
-                    state.file_revisions.insert(rollback.storage.clone(), revisions);
+                    state
+                        .file_revisions
+                        .insert(rollback.storage.clone(), revisions);
                 }
                 None => {
                     state.file_revisions.remove(&rollback.storage);
@@ -1802,7 +1892,9 @@ impl AccountStateSideEffectsRollback {
             }
             match rollback.kv_sequence {
                 Some(sequence) => {
-                    state.kv_revision_sequences.insert(rollback.storage, sequence);
+                    state
+                        .kv_revision_sequences
+                        .insert(rollback.storage, sequence);
                 }
                 None => {
                     state.kv_revision_sequences.remove(&rollback.storage);
@@ -1993,7 +2085,9 @@ impl GroupRevisionMetadata {
         }
         match self.tombstone {
             Some(tombstone) => {
-                state.group_tombstones.insert(group_id.to_string(), tombstone);
+                state
+                    .group_tombstones
+                    .insert(group_id.to_string(), tombstone);
             }
             None => {
                 state.group_tombstones.remove(group_id);
@@ -2024,7 +2118,6 @@ struct SessionRoute {
 fn requested_session_status() -> SessionStatus {
     SessionStatus::Requested
 }
-
 
 #[derive(Clone, Default)]
 struct LegacyMutationClocks(BTreeMap<String, u64>);
@@ -2407,6 +2500,9 @@ fn retain_legacy_log_candidate(
     }
 }
 
+type PendingResourceMutationMap = HashMap<([u8; 32], String), PendingResourceMutation>;
+type FileMutationLockMap = HashMap<(String, String), std::sync::Weak<Mutex<()>>>;
+
 #[derive(Clone)]
 pub struct CenteralService {
     base_path: PathBuf,
@@ -2420,18 +2516,14 @@ pub struct CenteralService {
     active_tunnel_relays: Arc<Semaphore>,
     peer_frame_serialization_bytes: Arc<Semaphore>,
     peer_accounts: Arc<std::sync::RwLock<HashMap<[u8; 32], String>>>,
-    pending_resource_mutations: Arc<Mutex<HashMap<([u8; 32], String), PendingResourceMutation>>>,
+    pending_resource_mutations: Arc<Mutex<PendingResourceMutationMap>>,
     resource_mutations_in_flight: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
     core_mutation_indexes: Arc<Mutex<HashMap<String, CoreMutationIndex>>>,
     kv_read_indexes: Arc<Mutex<HashMap<String, KvReadIndex>>>,
-    core_mutation_index_locks:
-        Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
-    file_mutation_locks: Arc<
-        std::sync::Mutex<HashMap<(String, String), std::sync::Weak<Mutex<()>>>>,
-    >,
+    core_mutation_index_locks: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
+    file_mutation_locks: Arc<std::sync::Mutex<FileMutationLockMap>>,
     file_mutation_intent_gate: Arc<Mutex<()>>,
-    resource_lifecycle_locks:
-        Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
+    resource_lifecycle_locks: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     event_notify: Arc<Notify>,
     app_event_notifies: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Notify>>>>,
     state_key: Option<[u8; 32]>,
@@ -2473,7 +2565,9 @@ impl CenteralService {
             return Err("persisted device registry is malformed or exceeds provider limits".into());
         }
         if !valid_persisted_state_shape(&state) {
-            return Err("persisted service registry is malformed or exceeds provider limits".into());
+            return Err(
+                "persisted service registry is malformed or exceeds provider limits".into(),
+            );
         }
         if !state.current_device_id.is_empty()
             && state
@@ -2494,9 +2588,9 @@ impl CenteralService {
             return Err("persisted device registry has no capacity for the current device".into());
         }
         let mut dirty = sanitize_persisted_events(&mut state);
-        state.next_event_sequence = state.next_event_sequence.max(
-            unix_millis().saturating_mul(1_000_000),
-        );
+        state.next_event_sequence = state
+            .next_event_sequence
+            .max(unix_millis().saturating_mul(1_000_000));
         for index in 0..state.sessions.len() {
             let stale = {
                 let session = &state.sessions[index];
@@ -2504,7 +2598,10 @@ impl CenteralService {
                     .metadata
                     .get("centeral.local_forward")
                     .is_some_and(|value| value == "true")
-                    && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
+                    && matches!(
+                        session.status,
+                        SessionStatus::Requested | SessionStatus::Open
+                    )
             };
             if !stale {
                 continue;
@@ -2513,7 +2610,11 @@ impl CenteralService {
             let (session_id, app_id, session) = {
                 let session = &mut state.sessions[index];
                 session.status = SessionStatus::Closed;
-                (session.id.clone(), session.owner_app.clone(), session.clone())
+                (
+                    session.id.clone(),
+                    session.owner_app.clone(),
+                    session.clone(),
+                )
             };
             if let Some(routes) = state.session_routes.get_mut(&session_id) {
                 for route in routes {
@@ -2737,14 +2838,8 @@ impl CenteralService {
                 mutation,
             } => {
                 if self.peer_is_trusted(peer).await {
-                    self.apply_resource_mutation(
-                        peer,
-                        &group_id,
-                        resource,
-                        &mutation_id,
-                        mutation,
-                    )
-                    .await;
+                    self.apply_resource_mutation(peer, &group_id, resource, &mutation_id, mutation)
+                        .await;
                 }
                 return;
             }
@@ -3032,9 +3127,13 @@ impl CenteralService {
             return;
         }
         if let PeerFrame::SessionRequest { app_id, session } = &frame
-            && matches!(session.protocol.as_str(), "centeral.tunnel.tcp" | "centeral.tunnel.udp")
+            && matches!(
+                session.protocol.as_str(),
+                "centeral.tunnel.tcp" | "centeral.tunnel.udp"
+            )
         {
-            self.handle_tunnel_request(peer, app_id, session.clone()).await;
+            self.handle_tunnel_request(peer, app_id, session.clone())
+                .await;
             return;
         }
         let tunnel_input = if let PeerFrame::SessionPayload {
@@ -3083,7 +3182,8 @@ impl CenteralService {
                     {
                         Ok(()) => {
                             let _ = self
-                                .send_transport_frame_to(&[peer],
+                                .send_transport_frame_to(
+                                    &[peer],
                                     PeerFrame::SessionState {
                                         app_id,
                                         session_id,
@@ -3160,13 +3260,13 @@ impl CenteralService {
                     if !Self::session_route_capacity_available(&state, &session.id, &route) {
                         return;
                     }
-                    let route_exists = state
-                        .session_routes
-                        .get(&session.id)
-                        .is_some_and(|routes| routes.iter().any(|existing| {
-                            existing.account_public_key == route.account_public_key
-                                && existing.device_id == route.device_id
-                        }));
+                    let route_exists =
+                        state.session_routes.get(&session.id).is_some_and(|routes| {
+                            routes.iter().any(|existing| {
+                                existing.account_public_key == route.account_public_key
+                                    && existing.device_id == route.device_id
+                            })
+                        });
                     if existing_session.is_none() {
                         let Some(capacity_rollback) = Self::ensure_session_capacity(&mut state)
                         else {
@@ -3230,9 +3330,10 @@ impl CenteralService {
                 {
                     return;
                 }
-                if existing_routes.iter().any(|route| {
-                    self.route_matches_peer(route, peer) && route.status != status
-                }) {
+                if existing_routes
+                    .iter()
+                    .any(|route| self.route_matches_peer(route, peer) && route.status != status)
+                {
                     existing_session_rollback =
                         snapshot_existing_session_state(&state, &app_id, &session_id);
                 }
@@ -3241,7 +3342,10 @@ impl CenteralService {
                 };
                 let mut changed_route = false;
                 let peer_device = hex::encode(peer);
-                for route in routes.iter_mut().filter(|route| self.route_matches_peer(route, peer)) {
+                for route in routes
+                    .iter_mut()
+                    .filter(|route| self.route_matches_peer(route, peer))
+                {
                     if route.status != status {
                         route.status = status;
                         if route.initiated_by_local
@@ -3291,23 +3395,23 @@ impl CenteralService {
                 if payload.len() > max_payload {
                     return;
                 }
-                let peer_open = state
-                    .session_routes
-                    .get(&session_id)
-                    .is_some_and(|routes| routes.iter().any(|route| {
+                let peer_open = state.session_routes.get(&session_id).is_some_and(|routes| {
+                    routes.iter().any(|route| {
                         route.status == SessionStatus::Open && self.route_matches_peer(route, peer)
-                    }));
-                let valid = peer_open && state.sessions.iter().any(|session| {
-                    session.id == session_id
-                        && session.owner_app == app_id
-                        && session.status == SessionStatus::Open
-                        && session.transport
-                            == if datagram {
-                                SessionTransport::Datagram
-                            } else {
-                                SessionTransport::ReliableStream
-                            }
+                    })
                 });
+                let valid = peer_open
+                    && state.sessions.iter().any(|session| {
+                        session.id == session_id
+                            && session.owner_app == app_id
+                            && session.status == SessionStatus::Open
+                            && session.transport
+                                == if datagram {
+                                    SessionTransport::Datagram
+                                } else {
+                                    SessionTransport::ReliableStream
+                                }
+                    });
                 if !valid {
                     return;
                 }
@@ -3408,10 +3512,10 @@ impl CenteralService {
             return false;
         }
         drop(state);
-        if let (Some(network), Some(code)) = (&self.network, consumed_code) {
-            if let Err(error) = network.unannounce_pairing_code(&code).await {
-                tracing::debug!(%error, "failed to stop consumed pairing-code announcement");
-            }
+        if let (Some(network), Some(code)) = (&self.network, consumed_code)
+            && let Err(error) = network.unannounce_pairing_code(&code).await
+        {
+            tracing::debug!(%error, "failed to stop consumed pairing-code announcement");
         }
         self.event_notify.notify_waiters();
         self.broadcast_devices().await;
@@ -3557,8 +3661,11 @@ impl CenteralService {
             let previous_routes = state.session_routes.get(&session.id).cloned();
             state.sessions.push(session.clone());
             state.session_routes.insert(session.id.clone(), routes);
-            let event_rollback =
-                push_event_with_rollback(&mut state, app_id, Event::SessionChanged(session.clone()));
+            let event_rollback = push_event_with_rollback(
+                &mut state,
+                app_id,
+                Event::SessionChanged(session.clone()),
+            );
             if let Err(error) = self.persist(&state) {
                 restore_new_session(
                     &mut state,
@@ -3575,12 +3682,14 @@ impl CenteralService {
         };
 
         let forward_id = new_id();
-        let (input, mut incoming) =
-            tokio::sync::mpsc::channel::<Vec<u8>>(MAX_RELIABLE_RELAY_QUEUE);
+        let (input, mut incoming) = tokio::sync::mpsc::channel::<Vec<u8>>(MAX_RELIABLE_RELAY_QUEUE);
         let (status_tx, mut status_rx) = watch::channel(SessionStatus::Requested);
         self.tunnel_inputs.lock().await.insert(
             session.id.clone(),
-            TunnelInput { datagram: false, sender: input },
+            TunnelInput {
+                datagram: false,
+                sender: input,
+            },
         );
         self.tunnel_status
             .lock()
@@ -3596,9 +3705,9 @@ impl CenteralService {
             )
             .await
         {
-            // Local forwards are backed by the same durable session machinery as
-            // OpenTunnel. Keep the loopback listener and requested session alive
-            // while the target is offline so reconnect replay can establish it.
+            // Local forwards use the same durable requested-session state as
+            // OpenTunnel. Keep the loopback listener alive while the target is
+            // offline; reconnect replay can establish the session later.
             tracing::debug!(%error, session_id = %session.id, "local-forward request queued for reconnect replay");
         }
 
@@ -3742,7 +3851,10 @@ impl CenteralService {
                 return rejected("not_found", "local forward does not exist");
             };
             if task.app_id != app_id {
-                return rejected("permission_denied", "local forward belongs to another application");
+                return rejected(
+                    "permission_denied",
+                    "local forward belongs to another application",
+                );
             }
             (task.session_id.clone(), task.app_id.clone())
         };
@@ -3830,7 +3942,8 @@ impl CenteralService {
         };
         let Some(tunnel) = tunnel else {
             let _ = self
-                .send_transport_frame_to(&[peer],
+                .send_transport_frame_to(
+                    &[peer],
                     PeerFrame::SessionState {
                         app_id: session.owner_app.clone(),
                         session_id: session.id.clone(),
@@ -3853,7 +3966,8 @@ impl CenteralService {
             Ok(request) => request,
             Err(_) => {
                 let _ = self
-                    .send_transport_frame_to(&[peer],
+                    .send_transport_frame_to(
+                        &[peer],
                         PeerFrame::SessionState {
                             app_id: session.owner_app.clone(),
                             session_id: session.id.clone(),
@@ -3867,7 +3981,8 @@ impl CenteralService {
 
         if self.tunnel_inputs.lock().await.contains_key(&session.id) {
             let _ = self
-                .send_transport_frame_to(&[peer],
+                .send_transport_frame_to(
+                    &[peer],
                     PeerFrame::SessionState {
                         app_id: session.owner_app.clone(),
                         session_id: session.id.clone(),
@@ -3881,7 +3996,8 @@ impl CenteralService {
             Ok(permit) => permit,
             Err(_) => {
                 let _ = self
-                    .send_transport_frame_to(&[peer],
+                    .send_transport_frame_to(
+                        &[peer],
                         PeerFrame::SessionState {
                             app_id: session.owner_app.clone(),
                             session_id: session.id.clone(),
@@ -3909,26 +4025,42 @@ impl CenteralService {
 
         match request.transport {
             centeral_core::tunnel::Transport::Tcp => {
-                let socket = match tokio::net::TcpStream::connect((request.host.as_str(), request.port)).await {
+                let socket = match tokio::net::TcpStream::connect((
+                    request.host.as_str(),
+                    request.port,
+                ))
+                .await
+                {
                     Ok(socket) => socket,
                     Err(error) => {
                         tracing::debug!(%error, session_id = %session.id, "rejecting tunnel because local TCP service is unavailable");
-                        let _ = self.send_transport_frame_to(&[peer], PeerFrame::SessionState {
-                            app_id: session.owner_app.clone(),
-                            session_id: session.id.clone(),
-                            status: SessionStatus::Rejected,
-                        }).await;
+                        let _ = self
+                            .send_transport_frame_to(
+                                &[peer],
+                                PeerFrame::SessionState {
+                                    app_id: session.owner_app.clone(),
+                                    session_id: session.id.clone(),
+                                    status: SessionStatus::Rejected,
+                                },
+                            )
+                            .await;
                         return;
                     }
                 };
                 session.status = SessionStatus::Open;
-                if let Err(error) = self.persist_incoming_tunnel_session(&session, route.clone()).await {
+                if let Err(error) = self
+                    .persist_incoming_tunnel_session(&session, route.clone())
+                    .await
+                {
                     tracing::warn!(%error, session_id = %session.id, "failed to persist accepted TCP tunnel session");
                     return;
                 }
                 self.tunnel_inputs.lock().await.insert(
                     session.id.clone(),
-                    TunnelInput { datagram, sender: input },
+                    TunnelInput {
+                        datagram,
+                        sender: input,
+                    },
                 );
                 let service = self.clone();
                 let network = self.network.clone();
@@ -3965,15 +4097,25 @@ impl CenteralService {
                         Ok::<(), String>(())
                     }.await;
                     inputs.lock().await.remove(&session_id);
-                    if let Err(error) = service.record_session_status(&app_id, &session_id, SessionStatus::Closed).await {
+                    if let Err(error) = service
+                        .record_session_status(&app_id, &session_id, SessionStatus::Closed)
+                        .await
+                    {
                         tracing::warn!(%error, %session_id, "failed to persist closed TCP tunnel session");
                     }
                     if let Err(error) = result {
                         tracing::debug!(%error, %session_id, "TCP tunnel relay ended with error");
                     }
-                    let _ = send_network_frame(&network, peer, &PeerFrame::SessionState {
-                        app_id, session_id, status: SessionStatus::Closed,
-                    }).await;
+                    let _ = send_network_frame(
+                        &network,
+                        peer,
+                        &PeerFrame::SessionState {
+                            app_id,
+                            session_id,
+                            status: SessionStatus::Closed,
+                        },
+                    )
+                    .await;
                 });
             }
             centeral_core::tunnel::Transport::Udp => {
@@ -3981,17 +4123,31 @@ impl CenteralService {
                     Ok(socket) => socket,
                     Err(error) => {
                         tracing::debug!(%error, session_id = %session.id, "rejecting tunnel because UDP socket could not bind");
-                        let _ = self.send_transport_frame_to(&[peer], PeerFrame::SessionState {
-                            app_id: session.owner_app.clone(), session_id: session.id.clone(), status: SessionStatus::Rejected,
-                        }).await;
+                        let _ = self
+                            .send_transport_frame_to(
+                                &[peer],
+                                PeerFrame::SessionState {
+                                    app_id: session.owner_app.clone(),
+                                    session_id: session.id.clone(),
+                                    status: SessionStatus::Rejected,
+                                },
+                            )
+                            .await;
                         return;
                     }
                 };
                 if let Err(error) = socket.connect((request.host.as_str(), request.port)).await {
                     tracing::debug!(%error, session_id = %session.id, "rejecting tunnel because UDP destination is unavailable");
-                    let _ = self.send_transport_frame_to(&[peer], PeerFrame::SessionState {
-                        app_id: session.owner_app.clone(), session_id: session.id.clone(), status: SessionStatus::Rejected,
-                    }).await;
+                    let _ = self
+                        .send_transport_frame_to(
+                            &[peer],
+                            PeerFrame::SessionState {
+                                app_id: session.owner_app.clone(),
+                                session_id: session.id.clone(),
+                                status: SessionStatus::Rejected,
+                            },
+                        )
+                        .await;
                     return;
                 }
                 session.status = SessionStatus::Open;
@@ -4001,7 +4157,10 @@ impl CenteralService {
                 }
                 self.tunnel_inputs.lock().await.insert(
                     session.id.clone(),
-                    TunnelInput { datagram, sender: input },
+                    TunnelInput {
+                        datagram,
+                        sender: input,
+                    },
                 );
                 let service = self.clone();
                 let network = self.network.clone();
@@ -4036,21 +4195,32 @@ impl CenteralService {
                         Ok::<(), String>(())
                     }.await;
                     inputs.lock().await.remove(&session_id);
-                    if let Err(error) = service.record_session_status(&app_id, &session_id, SessionStatus::Closed).await {
+                    if let Err(error) = service
+                        .record_session_status(&app_id, &session_id, SessionStatus::Closed)
+                        .await
+                    {
                         tracing::warn!(%error, %session_id, "failed to persist closed UDP tunnel session");
                     }
                     if let Err(error) = result {
                         tracing::debug!(%error, %session_id, "UDP tunnel relay ended with error");
                     }
-                    let _ = send_network_frame(&network, peer, &PeerFrame::SessionState {
-                        app_id, session_id, status: SessionStatus::Closed,
-                    }).await;
+                    let _ = send_network_frame(
+                        &network,
+                        peer,
+                        &PeerFrame::SessionState {
+                            app_id,
+                            session_id,
+                            status: SessionStatus::Closed,
+                        },
+                    )
+                    .await;
                 });
             }
         }
 
         let _ = self
-            .send_transport_frame_to(&[peer],
+            .send_transport_frame_to(
+                &[peer],
                 PeerFrame::SessionState {
                     app_id: session.owner_app,
                     session_id: session.id,
@@ -4073,14 +4243,18 @@ impl CenteralService {
             .cloned();
         if let Some(existing) = existing_session.as_ref() {
             if !Self::same_session_identity(existing, session)
-                || matches!(existing.status, SessionStatus::Rejected | SessionStatus::Closed)
+                || matches!(
+                    existing.status,
+                    SessionStatus::Rejected | SessionStatus::Closed
+                )
             {
                 return Err("conflicting or terminal tunnel session id".into());
             }
             let duplicate_session = existing.status == session.status;
-            let duplicate_route = state.session_routes.get(&session.id).is_some_and(|routes| {
-                routes.iter().any(|existing| existing == &route)
-            });
+            let duplicate_route = state
+                .session_routes
+                .get(&session.id)
+                .is_some_and(|routes| routes.iter().any(|existing| existing == &route));
             if duplicate_session && duplicate_route {
                 return Ok(());
             }
@@ -4106,7 +4280,11 @@ impl CenteralService {
             .is_none()
             .then(|| state.session_routes.get(&session.id).cloned())
             .flatten();
-        match state.sessions.iter_mut().find(|existing| existing.id == session.id) {
+        match state
+            .sessions
+            .iter_mut()
+            .find(|existing| existing.id == session.id)
+        {
             Some(existing) => existing.status = session.status,
             None => state.sessions.push(session.clone()),
         }
@@ -4144,7 +4322,11 @@ impl CenteralService {
         Ok(())
     }
 
-    async fn send_direct_peer_frame(&self, peer: [u8; 32], frame: &PeerFrame) -> Result<(), String> {
+    async fn send_direct_peer_frame(
+        &self,
+        peer: [u8; 32],
+        frame: &PeerFrame,
+    ) -> Result<(), String> {
         let network = self
             .network
             .as_ref()
@@ -4212,13 +4394,25 @@ impl CenteralService {
     }
 
     async fn has_pending_disconnect(&self, account: &str) -> bool {
-        self.state.lock().await.pending_disconnects.contains_key(account)
+        self.state
+            .lock()
+            .await
+            .pending_disconnects
+            .contains_key(account)
     }
 
     async fn send_pending_disconnect(&self, peer: [u8; 32], account: &str) {
-        let id = self.state.lock().await.pending_disconnects.get(account).cloned();
+        let id = self
+            .state
+            .lock()
+            .await
+            .pending_disconnects
+            .get(account)
+            .cloned();
         if let Some(id) = id {
-            let _ = self.send_direct_peer_frame(peer, &PeerFrame::Disconnect { id }).await;
+            let _ = self
+                .send_direct_peer_frame(peer, &PeerFrame::Disconnect { id })
+                .await;
         }
     }
 
@@ -4236,12 +4430,9 @@ impl CenteralService {
             ..Default::default()
         };
         let mut revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
-        if let Err(error) = prepare_account_state_revision_scoped(
-            &mut state,
-            &mut revision_rollback,
-            revision_mask,
-        )
-        .and_then(|_| self.persist(&state))
+        if let Err(error) =
+            prepare_account_state_revision_scoped(&mut state, &mut revision_rollback, revision_mask)
+                .and_then(|_| self.persist(&state))
         {
             if let Some(previous_disconnect) = previous_disconnect {
                 state
@@ -4263,7 +4454,14 @@ impl CenteralService {
     }
 
     async fn send_pending_disconnect_to_account(&self, account: &str) {
-        let Some(id) = self.state.lock().await.pending_disconnects.get(account).cloned() else {
+        let Some(id) = self
+            .state
+            .lock()
+            .await
+            .pending_disconnects
+            .get(account)
+            .cloned()
+        else {
             return;
         };
         let Ok(account_key) = decode_public_key(account) else {
@@ -4305,18 +4503,11 @@ impl CenteralService {
         let peer_device = hex::encode(peer);
         let peer_account = self.peer_account_id(peer);
         let state = self.state.lock().await;
-        state
-            .devices
-            .iter()
-            .any(|device| {
-                device.id == peer_device
-                    && !device.revoked
-                    && peer_account == state.local_public_key
-            })
-            || state.people.iter().any(|person| {
-                person.public_key == peer_account
-                    && person.status == ConnectionStatus::Connected
-            })
+        state.devices.iter().any(|device| {
+            device.id == peer_device && !device.revoked && peer_account == state.local_public_key
+        }) || state.people.iter().any(|person| {
+            person.public_key == peer_account && person.status == ConnectionStatus::Connected
+        })
     }
 
     fn app_accepts_protocol(state: &ServiceState, app_id: &str, protocol: &str) -> bool {
@@ -4324,14 +4515,14 @@ impl CenteralService {
             .apps
             .iter()
             .find(|app| app.id == app_id)
-            .is_some_and(|app| app.protocols.iter().any(|registered| registered == protocol))
+            .is_some_and(|app| {
+                app.protocols
+                    .iter()
+                    .any(|registered| registered == protocol)
+            })
     }
 
-    fn incoming_target_allowed(
-        state: &ServiceState,
-        peer_account: &str,
-        target: &Target,
-    ) -> bool {
+    fn incoming_target_allowed(state: &ServiceState, peer_account: &str, target: &Target) -> bool {
         match target {
             Target::Account { public_key } => public_key == &state.local_public_key,
             Target::Device { device_id } => device_id == &state.current_device_id,
@@ -4363,7 +4554,10 @@ impl CenteralService {
                 .iter()
                 .enumerate()
                 .filter(|(_, session)| {
-                    matches!(session.status, SessionStatus::Rejected | SessionStatus::Closed)
+                    matches!(
+                        session.status,
+                        SessionStatus::Rejected | SessionStatus::Closed
+                    )
                 })
                 .min_by_key(|(_, session)| session.created_at)?;
             let session = state.sessions.remove(index);
@@ -4382,7 +4576,10 @@ impl CenteralService {
             .iter()
             .enumerate()
             .filter(|(_, session)| {
-                matches!(session.status, SessionStatus::Rejected | SessionStatus::Closed)
+                matches!(
+                    session.status,
+                    SessionStatus::Rejected | SessionStatus::Closed
+                )
             })
             .map(|(index, session)| (session.created_at, index))
             .collect::<Vec<_>>();
@@ -4522,16 +4719,14 @@ impl CenteralService {
         tunnel: &TunnelRecord,
         route: &SessionRoute,
     ) -> bool {
-        if route.account_public_key == state.local_public_key {
-            if let Some(device_id) = route.device_id.as_deref() {
-                if state
-                    .devices
-                    .iter()
-                    .any(|device| device.id == device_id && !device.revoked)
-                {
-                    return true;
-                }
-            }
+        if route.account_public_key == state.local_public_key
+            && let Some(device_id) = route.device_id.as_deref()
+            && state
+                .devices
+                .iter()
+                .any(|device| device.id == device_id && !device.revoked)
+        {
+            return true;
         }
 
         tunnel.allowed.iter().any(|target| match target {
@@ -4560,29 +4755,34 @@ impl CenteralService {
             .position(|tunnel| tunnel.owner_app == owner_app && tunnel.id == tunnel_id);
         let mut closed = Vec::new();
         for index in 0..state.sessions.len() {
-            let should_close = {
-                let session = &state.sessions[index];
-                let tunnel = tunnel_index.and_then(|index| state.tunnels.get(index));
-                session.owner_app == owner_app
-                    && session.metadata.get("tunnel_id").is_some_and(|id| id == tunnel_id)
-                    && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
-                    && state
-                        .session_routes
-                        .get(&session.id)
-                        .is_some_and(|routes| routes.iter().any(|route| !route.initiated_by_local))
-                    && (force_close
-                        || tunnel.is_none()
-                        || state.session_routes.get(&session.id).is_none_or(|routes| {
-                            routes
-                                .iter()
-                                .filter(|route| !route.initiated_by_local)
-                                .all(|route| {
-                                    tunnel.is_none_or(|tunnel| {
-                                        !Self::tunnel_route_allowed(state, tunnel, route)
-                                    })
-                                })
-                        }))
-            };
+            let should_close =
+                {
+                    let session = &state.sessions[index];
+                    let tunnel = tunnel_index.and_then(|index| state.tunnels.get(index));
+                    session.owner_app == owner_app
+                        && session
+                            .metadata
+                            .get("tunnel_id")
+                            .is_some_and(|id| id == tunnel_id)
+                        && matches!(
+                            session.status,
+                            SessionStatus::Requested | SessionStatus::Open
+                        )
+                        && state.session_routes.get(&session.id).is_some_and(|routes| {
+                            routes.iter().any(|route| !route.initiated_by_local)
+                        })
+                        && (force_close
+                            || tunnel.is_none()
+                            || state.session_routes.get(&session.id).is_none_or(|routes| {
+                                routes.iter().filter(|route| !route.initiated_by_local).all(
+                                    |route| {
+                                        tunnel.is_none_or(|tunnel| {
+                                            !Self::tunnel_route_allowed(state, tunnel, route)
+                                        })
+                                    },
+                                )
+                            }))
+                };
             if !should_close {
                 continue;
             }
@@ -4607,7 +4807,7 @@ impl CenteralService {
         let owner_app = state.sessions[index].owner_app.clone();
         state.sessions[index].status = SessionStatus::Closed;
         let changed = state.sessions[index].clone();
-        if let Some(rollback) = rollback.as_deref_mut() {
+        if let Some(rollback) = rollback {
             rollback.events.push(push_event_with_rollback(
                 state,
                 &owner_app,
@@ -4693,9 +4893,12 @@ impl CenteralService {
                 .enumerate()
                 .filter_map(|(index, session)| {
                     let tunnel_id = session.metadata.get("tunnel_id")?;
-                    let tunnel = affected_tunnels
-                        .get(&(session.owner_app.as_str(), tunnel_id.as_str()))?;
-                    if !matches!(session.status, SessionStatus::Requested | SessionStatus::Open) {
+                    let tunnel =
+                        affected_tunnels.get(&(session.owner_app.as_str(), tunnel_id.as_str()))?;
+                    if !matches!(
+                        session.status,
+                        SessionStatus::Requested | SessionStatus::Open
+                    ) {
                         return None;
                     }
                     state
@@ -4789,10 +4992,13 @@ impl CenteralService {
             .iter()
             .filter(|(_, routes)| routes.iter().any(&predicate))
             .map(|(session_id, _)| {
-                session_indices.get(session_id.as_str()).copied().map_or_else(
-                    || SessionRouteTarget::Orphan(session_id.clone()),
-                    SessionRouteTarget::Session,
-                )
+                session_indices
+                    .get(session_id.as_str())
+                    .copied()
+                    .map_or_else(
+                        || SessionRouteTarget::Orphan(session_id.clone()),
+                        SessionRouteTarget::Session,
+                    )
             })
             .collect()
     }
@@ -4833,7 +5039,10 @@ impl CenteralService {
                     route_changed = true;
                 }
                 all_terminal = routes.iter().all(|route| {
-                    matches!(route.status, SessionStatus::Closed | SessionStatus::Rejected)
+                    matches!(
+                        route.status,
+                        SessionStatus::Closed | SessionStatus::Rejected
+                    )
                 });
             }
             if !route_changed {
@@ -4872,7 +5081,9 @@ impl CenteralService {
         state
             .connection_requests
             .retain(|request| request.public_key != account_public_key);
-        state.pending_connection_decisions.remove(account_public_key);
+        state
+            .pending_connection_decisions
+            .remove(account_public_key);
         Self::close_account_routes(state, account_public_key, rollback)
     }
 
@@ -4912,7 +5123,10 @@ impl CenteralService {
                     changed = true;
                 }
                 all_terminal = routes.iter().all(|route| {
-                    matches!(route.status, SessionStatus::Closed | SessionStatus::Rejected)
+                    matches!(
+                        route.status,
+                        SessionStatus::Closed | SessionStatus::Rejected
+                    )
                 });
             }
             if !changed || !all_terminal {
@@ -4951,7 +5165,10 @@ impl CenteralService {
             let matches_route = {
                 let session = &state.sessions[index];
                 Self::target_is_group(&session.target, group_id)
-                    && matches!(session.status, SessionStatus::Requested | SessionStatus::Open)
+                    && matches!(
+                        session.status,
+                        SessionStatus::Requested | SessionStatus::Open
+                    )
                     && state.session_routes.get(&session.id).is_some_and(|routes| {
                         routes.iter().any(|route| {
                             route.account_public_key == account_public_key
@@ -4980,7 +5197,10 @@ impl CenteralService {
                     route_changed = true;
                 }
                 all_terminal = routes.iter().all(|route| {
-                    matches!(route.status, SessionStatus::Closed | SessionStatus::Rejected)
+                    matches!(
+                        route.status,
+                        SessionStatus::Closed | SessionStatus::Rejected
+                    )
                 });
             }
             if !route_changed {
@@ -5062,7 +5282,10 @@ impl CenteralService {
             Target::Device { device_id } => device_id == &state.current_device_id,
             Target::Group { group_id } => state.groups.iter().any(|group| {
                 group.id == *group_id
-                    && group.members.iter().any(|member| member.public_key == state.local_public_key)
+                    && group
+                        .members
+                        .iter()
+                        .any(|member| member.public_key == state.local_public_key)
             }),
         }
     }
@@ -5094,7 +5317,10 @@ impl CenteralService {
         // replay while borrowing the registry and retain only the fields each send
         // actually needs.
         enum SessionReplay {
-            Request { index: usize, session_id: String },
+            Request {
+                index: usize,
+                session_id: String,
+            },
             State {
                 index: usize,
                 session_id: String,
@@ -5151,7 +5377,10 @@ impl CenteralService {
                             .get(index)
                             .filter(|session| session.id == session_id)
                             .or_else(|| {
-                                state.sessions.iter().find(|session| session.id == session_id)
+                                state
+                                    .sessions
+                                    .iter()
+                                    .find(|session| session.id == session_id)
                             })
                             .cloned()
                     };
@@ -5160,7 +5389,8 @@ impl CenteralService {
                     };
                     request.status = SessionStatus::Requested;
                     let _ = self
-                        .send_transport_frame_to(&[peer],
+                        .send_transport_frame_to(
+                            &[peer],
                             PeerFrame::SessionRequest {
                                 app_id: request.owner_app.clone(),
                                 session: request,
@@ -5180,7 +5410,10 @@ impl CenteralService {
                             .get(index)
                             .filter(|session| session.id == session_id)
                             .or_else(|| {
-                                state.sessions.iter().find(|session| session.id == session_id)
+                                state
+                                    .sessions
+                                    .iter()
+                                    .find(|session| session.id == session_id)
                             })
                             .map(|session| session.owner_app.clone())
                     };
@@ -5323,13 +5556,12 @@ impl CenteralService {
             state
                 .pending_connection_decisions
                 .insert(public_key.clone(), true);
-            if let Err(error) =
-                prepare_account_state_revision_scoped(
-                    &mut state,
-                    &mut revision_rollback,
-                    revision_mask,
-                )
-                .and_then(|_| self.persist(&state))
+            if let Err(error) = prepare_account_state_revision_scoped(
+                &mut state,
+                &mut revision_rollback,
+                revision_mask,
+            )
+            .and_then(|_| self.persist(&state))
             {
                 restore_connection_requests(&mut state.connection_requests, previous_requests);
                 restore_person(&mut state.people, previous_people_len, previous_person);
@@ -5349,7 +5581,8 @@ impl CenteralService {
             drop(previous_person);
             drop(state);
             self.broadcast_current_account_state().await;
-            self.send_pending_connection_decision(peer, &public_key).await;
+            self.send_pending_connection_decision(peer, &public_key)
+                .await;
             self.sync_peer(peer).await;
             return;
         }
@@ -5381,16 +5614,11 @@ impl CenteralService {
             created_at: unix_millis(),
         };
         state.connection_requests.push(request.clone());
-        let event_rollback = broadcast_event_with_rollback(
-            &mut state,
-            Event::ConnectionRequest(request),
-        );
-        if let Err(error) = prepare_account_state_revision_scoped(
-            &mut state,
-            &mut revision_rollback,
-            revision_mask,
-        )
-        .and_then(|_| self.persist(&state))
+        let event_rollback =
+            broadcast_event_with_rollback(&mut state, Event::ConnectionRequest(request));
+        if let Err(error) =
+            prepare_account_state_revision_scoped(&mut state, &mut revision_rollback, revision_mask)
+                .and_then(|_| self.persist(&state))
         {
             state.connection_requests.truncate(previous_request_len);
             revision_rollback.restore(&mut state);
@@ -5420,13 +5648,11 @@ impl CenteralService {
             // durable. A duplicate rejection is safe when no relationship exists.
             return if accepted {
                 state.people.iter().any(|person| {
-                    person.public_key == public_key
-                        && person.status == ConnectionStatus::Connected
+                    person.public_key == public_key && person.status == ConnectionStatus::Connected
                 })
             } else {
                 !state.people.iter().any(|person| {
-                    person.public_key == public_key
-                        && person.status == ConnectionStatus::Connected
+                    person.public_key == public_key && person.status == ConnectionStatus::Connected
                 })
             };
         }
@@ -5436,7 +5662,9 @@ impl CenteralService {
         let previous_requests =
             snapshot_connection_requests_for(&state.connection_requests, &public_key);
         let previous_people_len = state.people.len();
-        let previous_person = accepted.then(|| snapshot_person(&state.people, &public_key)).flatten();
+        let previous_person = accepted
+            .then(|| snapshot_person(&state.people, &public_key))
+            .flatten();
         let revision_mask = AccountStateSyncChangeMask {
             people: accepted,
             connection_requests: true,
@@ -5456,12 +5684,9 @@ impl CenteralService {
         } else {
             None
         };
-        if let Err(error) = prepare_account_state_revision_scoped(
-            &mut state,
-            &mut revision_rollback,
-            revision_mask,
-        )
-        .and_then(|_| self.persist(&state))
+        if let Err(error) =
+            prepare_account_state_revision_scoped(&mut state, &mut revision_rollback, revision_mask)
+                .and_then(|_| self.persist(&state))
         {
             restore_connection_requests(&mut state.connection_requests, previous_requests);
             if accepted {
@@ -5486,7 +5711,6 @@ impl CenteralService {
         true
     }
 
-
     async fn handle_connection_decision_ack(&self, peer: [u8; 32], accepted: bool) {
         let public_key = self.peer_account_id(peer);
         let mut state = self.state.lock().await;
@@ -5501,12 +5725,9 @@ impl CenteralService {
             ..Default::default()
         };
         let mut revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
-        if let Err(error) = prepare_account_state_revision_scoped(
-            &mut state,
-            &mut revision_rollback,
-            revision_mask,
-        )
-        .and_then(|_| self.persist(&state))
+        if let Err(error) =
+            prepare_account_state_revision_scoped(&mut state, &mut revision_rollback, revision_mask)
+                .and_then(|_| self.persist(&state))
         {
             if let Some(previous_decision) = previous_decision {
                 state
@@ -5565,11 +5786,8 @@ impl CenteralService {
             return true;
         }
         let mut rollback = snapshot_account_disconnect(&state, &public_key, false);
-        let closed = Self::remove_account_connection(
-            &mut state,
-            &public_key,
-            Some(&mut rollback.sessions),
-        );
+        let closed =
+            Self::remove_account_connection(&mut state, &public_key, Some(&mut rollback.sessions));
         if let Err(error) = prepare_account_state_revision_scoped(
             &mut state,
             &mut rollback.revisions,
@@ -5583,7 +5801,8 @@ impl CenteralService {
         }
         drop(rollback);
         drop(state);
-        self.notify_account_route_closures(&public_key, closed).await;
+        self.notify_account_route_closures(&public_key, closed)
+            .await;
         self.broadcast_current_account_state().await;
         true
     }
@@ -5733,11 +5952,8 @@ impl CenteralService {
             for tunnel in &mut state.tunnels {
                 tunnel.allowed.retain(|allowed| allowed != &target);
             }
-            let removed_session_ids = Self::close_group_target_sessions(
-                &mut state,
-                &group_id,
-                &mut rollback.sessions,
-            );
+            let removed_session_ids =
+                Self::close_group_target_sessions(&mut state, &group_id, &mut rollback.sessions);
             let event_rollback = broadcast_event_with_rollback(
                 &mut state,
                 Event::GroupRemoved {
@@ -5768,7 +5984,8 @@ impl CenteralService {
             drop(rollback);
             drop(event_rollback);
             drop(state);
-            self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
+            self.teardown_closed_tunnel_sessions(closed_tunnel_sessions)
+                .await;
             if tunnel_acl_changed {
                 self.broadcast_current_account_state().await;
             }
@@ -5791,10 +6008,7 @@ impl CenteralService {
             })
             .unwrap_or_default();
         drop(incoming_members);
-        let new_resource_count = advertised
-            .values()
-            .filter(|(_, _, is_new)| *is_new)
-            .count();
+        let new_resource_count = advertised.values().filter(|(_, _, is_new)| *is_new).count();
         if state
             .resources
             .len()
@@ -5827,7 +6041,9 @@ impl CenteralService {
                 state.groups.push(group);
             }
             if !revision.is_empty() {
-                state.group_revisions.insert(group_id.clone(), revision.to_string());
+                state
+                    .group_revisions
+                    .insert(group_id.clone(), revision.to_string());
                 state.group_tombstones.remove(&group_id);
                 advance_group_revision_clock(&mut state, &group_id, revision);
             }
@@ -5857,8 +6073,7 @@ impl CenteralService {
                     } else {
                         Ok(false)
                     }
-                })
-            {
+                }) {
                 Ok(changed) => changed,
                 Err(error) => {
                     if let (Some(index), Some(previous)) = (existing_index, previous_group.take()) {
@@ -5957,7 +6172,9 @@ impl CenteralService {
             Some(&mut session_rollback),
         );
         if !revision.is_empty() {
-            state.group_revisions.insert(group_id.clone(), revision.to_string());
+            state
+                .group_revisions
+                .insert(group_id.clone(), revision.to_string());
             state.group_tombstones.remove(&group_id);
             advance_group_revision_clock(&mut state, &group_id, revision);
         }
@@ -5986,8 +6203,7 @@ impl CenteralService {
                 } else {
                     Ok(false)
                 }
-            })
-        {
+            }) {
             Ok(changed) => changed,
             Err(error) => {
                 if let Some(events) = event_rollback.take() {
@@ -6049,14 +6265,22 @@ impl CenteralService {
         for (account, closed) in revoked_routes {
             self.notify_account_route_closures(&account, closed).await;
         }
-        self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
+        self.teardown_closed_tunnel_sessions(closed_tunnel_sessions)
+            .await;
     }
 
     fn merge_device_record(existing: &mut DeviceRecord, incoming: DeviceRecord) -> bool {
         let incoming_wins = incoming.last_seen_at > existing.last_seen_at
             || (incoming.last_seen_at == existing.last_seen_at
-                && (incoming.name.as_str(), incoming.platform.as_str(), incoming.added_at)
-                    > (existing.name.as_str(), existing.platform.as_str(), existing.added_at));
+                && (
+                    incoming.name.as_str(),
+                    incoming.platform.as_str(),
+                    incoming.added_at,
+                ) > (
+                    existing.name.as_str(),
+                    existing.platform.as_str(),
+                    existing.added_at,
+                ));
         if incoming_wins {
             let current = existing.current;
             let revoked = existing.revoked || incoming.revoked;
@@ -6182,15 +6406,16 @@ impl CenteralService {
     ) {
         if !valid_account_revision_shape(legacy_revision, &revisions, &entities)
             || !valid_account_state_shape(
-            &apps,
-            &resources,
-            &resource_owners,
-            &people,
-            &connection_requests,
-            &pending_connection_decisions,
-            &pending_disconnects,
-            &tunnels,
-        ) {
+                &apps,
+                &resources,
+                &resource_owners,
+                &people,
+                &connection_requests,
+                &pending_connection_decisions,
+                &pending_disconnects,
+                &tunnels,
+            )
+        {
             tracing::warn!(peer = %hex::encode(peer), "ignored malformed or oversized account-state sync");
             return;
         }
@@ -6204,7 +6429,9 @@ impl CenteralService {
             return;
         }
         let local_account = &state.local_public_key;
-        if people.iter().any(|account| &account.public_key == local_account)
+        if people
+            .iter()
+            .any(|account| &account.public_key == local_account)
             || connection_requests
                 .iter()
                 .any(|request| &request.public_key == local_account)
@@ -6268,12 +6495,7 @@ impl CenteralService {
             &tunnels,
         );
         let account_rollback =
-            AccountStateSyncRollback::snapshot(
-                &state,
-                change_mask,
-                &touched_entities,
-                &entities,
-            );
+            AccountStateSyncRollback::snapshot(&state, change_mask, &touched_entities, &entities);
         let mut changed = false;
 
         if !effective.connection_policy.is_empty()
@@ -6446,7 +6668,11 @@ impl CenteralService {
         if let Some(previous_resources) = account_rollback.resources.as_ref() {
             if previous_resources.previous_count() <= LINEAR_SIDE_EFFECT_LOOKUP_THRESHOLD {
                 previous_resources.for_each_previous(|previous| {
-                    if !state.resources.iter().any(|current| current.key == previous.key) {
+                    if !state
+                        .resources
+                        .iter()
+                        .any(|current| current.key == previous.key)
+                    {
                         removed_resources.push(previous.key.clone());
                     }
                 });
@@ -6503,22 +6729,23 @@ impl CenteralService {
 
         let mut tunnel_revalidations = Vec::new();
         if let Some(previous_tunnels) = account_rollback.tunnels.as_ref() {
-            let mut record_revalidation = |previous_tunnel: &TunnelRecord, current: Option<&TunnelRecord>| {
-                let force_close = current.is_none_or(|current| {
-                    current.transport != previous_tunnel.transport
-                        || current.host != previous_tunnel.host
-                        || current.port != previous_tunnel.port
-                });
-                let authorization_changed =
-                    current.is_some_and(|current| current.allowed != previous_tunnel.allowed);
-                if force_close || authorization_changed {
-                    tunnel_revalidations.push((
-                        previous_tunnel.owner_app.clone(),
-                        previous_tunnel.id.clone(),
-                        force_close,
-                    ));
-                }
-            };
+            let mut record_revalidation =
+                |previous_tunnel: &TunnelRecord, current: Option<&TunnelRecord>| {
+                    let force_close = current.is_none_or(|current| {
+                        current.transport != previous_tunnel.transport
+                            || current.host != previous_tunnel.host
+                            || current.port != previous_tunnel.port
+                    });
+                    let authorization_changed =
+                        current.is_some_and(|current| current.allowed != previous_tunnel.allowed);
+                    if force_close || authorization_changed {
+                        tunnel_revalidations.push((
+                            previous_tunnel.owner_app.clone(),
+                            previous_tunnel.id.clone(),
+                            force_close,
+                        ));
+                    }
+                };
             if previous_tunnels.previous_count() <= LINEAR_SIDE_EFFECT_LOOKUP_THRESHOLD {
                 previous_tunnels.for_each_previous(|previous_tunnel| {
                     let current = state.tunnels.iter().find(|current| {
@@ -6535,7 +6762,10 @@ impl CenteralService {
                     .collect::<HashMap<_, _>>();
                 previous_tunnels.for_each_previous(|previous_tunnel| {
                     let current = current_tunnels
-                        .get(&(previous_tunnel.owner_app.as_str(), previous_tunnel.id.as_str()))
+                        .get(&(
+                            previous_tunnel.owner_app.as_str(),
+                            previous_tunnel.id.as_str(),
+                        ))
                         .copied();
                     record_revalidation(previous_tunnel, current);
                 });
@@ -6600,10 +6830,7 @@ impl CenteralService {
             ($enabled:expr, $field:ident) => {
                 if $enabled
                     && !effective.$field.is_empty()
-                    && revision_is_newer(
-                        &effective.$field,
-                        &state.account_state_revisions.$field,
-                    )
+                    && revision_is_newer(&effective.$field, &state.account_state_revisions.$field)
                 {
                     state.account_state_revisions.$field = effective.$field.clone();
                     changed = true;
@@ -6636,7 +6863,9 @@ impl CenteralService {
                     state_fingerprint(&state.connection_requests);
             }
             if change_mask.pending_connection_decisions {
-                state.account_state_fingerprints.pending_connection_decisions =
+                state
+                    .account_state_fingerprints
+                    .pending_connection_decisions =
                     state_fingerprint(&state.pending_connection_decisions);
             }
             if change_mask.pending_disconnects {
@@ -6703,11 +6932,19 @@ impl CenteralService {
                 });
             }
         }
-        self.teardown_closed_tunnel_sessions(closed_app_sessions).await;
-        self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
+        self.teardown_closed_tunnel_sessions(closed_app_sessions)
+            .await;
+        self.teardown_closed_tunnel_sessions(closed_tunnel_sessions)
+            .await;
         for (account, closed) in closed_account_routes {
             self.notify_account_route_closures(&account, closed).await;
-            if self.state.lock().await.pending_disconnects.contains_key(&account) {
+            if self
+                .state
+                .lock()
+                .await
+                .pending_disconnects
+                .contains_key(&account)
+            {
                 self.send_pending_disconnect_to_account(&account).await;
             } else {
                 self.disconnect_account_transports(&account).await;
@@ -6757,16 +6994,16 @@ impl CenteralService {
             if peers.is_empty() {
                 None
             } else {
-                Some(Self::encode_account_state_frame(&state).map(|bytes| {
-                    (peers, Arc::<[u8]>::from(bytes))
-                }))
+                Some(
+                    Self::encode_account_state_frame(&state)
+                        .map(|bytes| (peers, Arc::<[u8]>::from(bytes))),
+                )
             }
         };
         if let Some(Ok((peers, bytes))) = encoded {
             let _ = self.send_transport_bytes(peers, bytes).await;
         }
     }
-
 
     async fn apply_group_delete(&self, peer: [u8; 32], group_id: &str, revision: &str) {
         if group_id.is_empty() || group_id.len() > 1024 || revision.len() > 256 {
@@ -6843,7 +7080,8 @@ impl CenteralService {
             }
             drop(rollback);
             drop(state);
-            self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
+            self.teardown_closed_tunnel_sessions(closed_tunnel_sessions)
+                .await;
             if tunnel_acl_changed {
                 self.broadcast_current_account_state().await;
             }
@@ -6925,7 +7163,8 @@ impl CenteralService {
         drop(rollback);
         drop(event_rollback);
         drop(state);
-        self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
+        self.teardown_closed_tunnel_sessions(closed_tunnel_sessions)
+            .await;
         if tunnel_acl_changed {
             self.broadcast_current_account_state().await;
         }
@@ -6963,6 +7202,10 @@ impl CenteralService {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "arguments mirror the chunked resource-mutation wire frame and avoid an extra aggregate allocation"
+    )]
     async fn handle_resource_mutation_chunk(
         &self,
         peer: [u8; 32],
@@ -7004,9 +7247,10 @@ impl CenteralService {
                 .devices
                 .iter()
                 .any(|device| device.id == sender_device && !device.revoked);
-            let matching_group = state.groups.iter().find(|group| {
-                group.id == group_id && group.resources.contains(&resource.key)
-            });
+            let matching_group = state
+                .groups
+                .iter()
+                .find(|group| group.id == group_id && group.resources.contains(&resource.key));
             let sender_role = matching_group.and_then(|group| {
                 group
                     .members
@@ -7033,7 +7277,9 @@ impl CenteralService {
         let complete = {
             let mut pending = self.pending_resource_mutations.lock().await;
             let now = unix_millis();
-            pending.retain(|_, entry| now.saturating_sub(entry.updated_at) <= RESOURCE_MUTATION_ASSEMBLY_TTL_MS);
+            pending.retain(|_, entry| {
+                now.saturating_sub(entry.updated_at) <= RESOURCE_MUTATION_ASSEMBLY_TTL_MS
+            });
             if !pending.contains_key(&key) {
                 let peer_pending = pending
                     .keys()
@@ -7053,15 +7299,17 @@ impl CenteralService {
                 tracing::warn!(peer = %hex::encode(peer), "dropping resource chunk because the assembly byte budget was reached");
                 return;
             }
-            let entry = pending.entry(key.clone()).or_insert_with(|| PendingResourceMutation {
-                group_id: group_id.clone(),
-                resource: resource.clone(),
-                kind: kind.clone(),
-                total,
-                chunks: vec![None; total as usize],
-                received_bytes: 0,
-                updated_at: now,
-            });
+            let entry = pending
+                .entry(key.clone())
+                .or_insert_with(|| PendingResourceMutation {
+                    group_id: group_id.clone(),
+                    resource: resource.clone(),
+                    kind: kind.clone(),
+                    total,
+                    chunks: vec![None; total as usize],
+                    received_bytes: 0,
+                    updated_at: now,
+                });
             if entry.group_id != group_id
                 || entry.resource != resource
                 || entry.kind != kind
@@ -7106,9 +7354,10 @@ impl CenteralService {
         }
         let mutation = match complete.kind {
             ResourceMutationChunkKind::CoreBlock => ResourceMutation::CoreBlock { block: payload },
-            ResourceMutationChunkKind::FilePut { path } => {
-                ResourceMutation::FilePut { path, bytes: payload }
-            }
+            ResourceMutationChunkKind::FilePut { path } => ResourceMutation::FilePut {
+                path,
+                bytes: payload,
+            },
         };
         self.apply_resource_mutation(
             peer,
@@ -7172,8 +7421,7 @@ impl CenteralService {
             (
                 ResourceKind::Hyperdrive | ResourceKind::BlobStore,
                 ResourceMutation::FilePut { bytes, .. },
-            ) if bytes.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES =>
-            {
+            ) if bytes.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES => {
                 return;
             }
             _ => None,
@@ -7186,13 +7434,11 @@ impl CenteralService {
             .lock_owned()
             .await;
         let _file_mutation_guard = match &mutation {
-            ResourceMutation::FilePut { path, .. } | ResourceMutation::FileDelete { path } => {
-                Some(
-                    self.file_mutation_lock(&resource_storage_id, path)
-                        .lock_owned()
-                        .await,
-                )
-            }
+            ResourceMutation::FilePut { path, .. } | ResourceMutation::FileDelete { path } => Some(
+                self.file_mutation_lock(&resource_storage_id, path)
+                    .lock_owned()
+                    .await,
+            ),
             ResourceMutation::CoreBlock { .. } => None,
         };
         let (canonical_resource, missing_owner, resource_was_present_initially, bootstrap_guard) = {
@@ -7201,9 +7447,10 @@ impl CenteralService {
                 .devices
                 .iter()
                 .any(|device| device.id == sender_device && !device.revoked);
-            let matching_group = state.groups.iter().find(|group| {
-                group.id == group_id && group.resources.contains(&resource.key)
-            });
+            let matching_group = state
+                .groups
+                .iter()
+                .find(|group| group.id == group_id && group.resources.contains(&resource.key));
             let sender_role = matching_group.and_then(|group| {
                 group
                     .members
@@ -7243,10 +7490,7 @@ impl CenteralService {
                 };
                 Some((resource_entity, owner))
             };
-            let resource_present = state
-                .resources
-                .iter()
-                .any(|item| item.key == resource.key);
+            let resource_present = state.resources.iter().any(|item| item.key == resource.key);
             if preflight_resource_account_state(
                 &mut state,
                 (!resource_present).then_some(&resource),
@@ -7256,8 +7500,8 @@ impl CenteralService {
             {
                 return;
             }
-            if let ResourceMutation::FilePut { path, .. }
-            | ResourceMutation::FileDelete { path } = &mutation
+            if let ResourceMutation::FilePut { path, .. } | ResourceMutation::FileDelete { path } =
+                &mutation
             {
                 let revisions = state.file_revisions.get(&resource_storage_id);
                 if revisions.is_some_and(|revisions| {
@@ -7339,7 +7583,10 @@ impl CenteralService {
         // skips only the backend append: durable ordering/resource metadata still has to
         // converge after a prior registry-persistence failure.
         let core_already_applied = if matches!(&mutation, ResourceMutation::CoreBlock { .. }) {
-            match self.core_mutation_seen(&canonical_resource, mutation_id).await {
+            match self
+                .core_mutation_seen(&canonical_resource, mutation_id)
+                .await
+            {
                 Ok(seen) => seen,
                 Err(_) => return,
             }
@@ -7478,7 +7725,10 @@ impl CenteralService {
             .await;
         }
         let mut state = self.state.lock().await;
-        if state.pending_resource_deletions.contains(&canonical_resource.key) {
+        if state
+            .pending_resource_deletions
+            .contains(&canonical_resource.key)
+        {
             drop(state);
             if let Some(handle) = file_intent_handle.as_ref()
                 && let Err(error) = clear_file_mutation_intent(handle)
@@ -7488,9 +7738,12 @@ impl CenteralService {
             return;
         }
         if let Some((file_path, _)) = file_mutation.as_ref()
-            && state.file_revisions.get(&resource_storage_id).is_some_and(|revisions| {
-                !revisions.contains_key(file_path) && revisions.len() >= MAX_RESOURCE_FILE_PATHS
-            })
+            && state
+                .file_revisions
+                .get(&resource_storage_id)
+                .is_some_and(|revisions| {
+                    !revisions.contains_key(file_path) && revisions.len() >= MAX_RESOURCE_FILE_PATHS
+                })
         {
             tracing::error!(
                 %mutation_id,
@@ -7572,12 +7825,8 @@ impl CenteralService {
 
         let account_revision_ready = if account_changed {
             account_revision_rollback.as_mut().is_none_or(|previous| {
-                prepare_account_state_revision_scoped(
-                    &mut state,
-                    previous,
-                    account_revision_mask,
-                )
-                .is_ok()
+                prepare_account_state_revision_scoped(&mut state, previous, account_revision_mask)
+                    .is_ok()
             })
         } else {
             true
@@ -7612,7 +7861,9 @@ impl CenteralService {
                 state.resource_owners.remove(entity_id);
             }
             if !resource_was_present {
-                state.resources.retain(|item| item.key != canonical_resource.key);
+                state
+                    .resources
+                    .retain(|item| item.key != canonical_resource.key);
             }
             if let Some(previous_clock) = previous_clock {
                 match previous_clock {
@@ -7622,7 +7873,9 @@ impl CenteralService {
                             .insert(resource_storage_id.clone(), sequence);
                     }
                     None => {
-                        state.resource_mutation_sequences.remove(&resource_storage_id);
+                        state
+                            .resource_mutation_sequences
+                            .remove(&resource_storage_id);
                     }
                 }
             }
@@ -7980,7 +8233,11 @@ impl CenteralService {
             (
                 state.local_public_key.clone(),
                 Self::linked_device_peers(&state),
-                state.group_tombstones.get(&group.id).cloned().unwrap_or_default(),
+                state
+                    .group_tombstones
+                    .get(&group.id)
+                    .cloned()
+                    .unwrap_or_default(),
             )
         };
         let mut peers = self.resolve_account_transports(
@@ -8135,13 +8392,7 @@ impl CenteralService {
             peers.sort_unstable();
             peers.dedup();
             let _ = self
-                .send_resource_mutation_frame(
-                    &peers,
-                    &group_id,
-                    resource,
-                    mutation_id,
-                    mutation,
-                )
+                .send_resource_mutation_frame(&peers, &group_id, resource, mutation_id, mutation)
                 .await;
         }
     }
@@ -8312,10 +8563,7 @@ impl CenteralService {
                             for path in paths {
                                 let bytes = match self
                                     .backends
-                                    .file(
-                                        backend_path.clone(),
-                                        FileOperation::Get(path.clone()),
-                                    )
+                                    .file(backend_path.clone(), FileOperation::Get(path.clone()))
                                     .await
                                 {
                                     Ok(FileResult::Value(Some(bytes))) => bytes,
@@ -8362,7 +8610,8 @@ impl CenteralService {
                     loop {
                         let batch = {
                             let state = self.state.lock().await;
-                            let Some(paths) = state.file_tombstones.get(&resource_storage_id) else {
+                            let Some(paths) = state.file_tombstones.get(&resource_storage_id)
+                            else {
                                 break;
                             };
                             let revisions = state.file_revisions.get(&resource_storage_id);
@@ -8480,10 +8729,7 @@ impl CenteralService {
         lock
     }
 
-    async fn ensure_core_mutation_index(
-        &self,
-        resource: &ResourceRecord,
-    ) -> Result<(), String> {
+    async fn ensure_core_mutation_index(&self, resource: &ResourceRecord) -> Result<(), String> {
         let storage = storage_id(&resource.key);
         if self
             .core_mutation_indexes
@@ -8520,10 +8766,10 @@ impl CenteralService {
             }
             let count = blocks.len() as u64;
             for (offset, block) in blocks.into_iter().enumerate() {
-                let id =
-                    decode_core_entry_id_ref(&resource.key, start + offset as u64, &block);
+                let id = decode_core_entry_id_ref(&resource.key, start + offset as u64, &block);
                 if let Some(sequence) = mutation_sequence(id.as_ref()) {
-                    max_sequence = Some(max_sequence.map_or(sequence, |current| current.max(sequence)));
+                    max_sequence =
+                        Some(max_sequence.map_or(sequence, |current| current.max(sequence)));
                 }
                 // Strict ordering proves both ordering and uniqueness without retaining
                 // one fingerprint per historical block. Any duplicate necessarily creates
@@ -8555,7 +8801,10 @@ impl CenteralService {
         }
         if let Some(sequence) = max_sequence {
             let mut state = self.state.lock().await;
-            let clock = state.resource_mutation_sequences.entry(storage).or_default();
+            let clock = state
+                .resource_mutation_sequences
+                .entry(storage)
+                .or_default();
             *clock = (*clock).max(sequence);
         }
         Ok(())
@@ -8668,7 +8917,8 @@ impl CenteralService {
             self.state_key.as_ref(),
             &resource.key,
             path,
-        )? else {
+        )?
+        else {
             return Ok(());
         };
         if intent.resource != *resource {
@@ -8677,10 +8927,7 @@ impl CenteralService {
 
         let state = self.state.lock().await;
         let storage = storage_id(&resource.key);
-        let metadata_committed = state
-            .resources
-            .iter()
-            .any(|current| current == resource)
+        let metadata_committed = state.resources.iter().any(|current| current == resource)
             && state
                 .file_revisions
                 .get(&storage)
@@ -8809,7 +9056,9 @@ impl CenteralService {
                         .insert(resource_storage_id.to_string(), sequence);
                 }
                 None => {
-                    state.resource_mutation_sequences.remove(resource_storage_id);
+                    state
+                        .resource_mutation_sequences
+                        .remove(resource_storage_id);
                 }
             }
             if let Some(entity_id) = inserted_owner {
@@ -8854,7 +9103,9 @@ impl CenteralService {
             }
             match previous_tombstone {
                 Some(previous) => {
-                    state.group_tombstones.insert(group_id.to_string(), previous);
+                    state
+                        .group_tombstones
+                        .insert(group_id.to_string(), previous);
                 }
                 None => {
                     state.group_tombstones.remove(group_id);
@@ -8895,7 +9146,9 @@ impl CenteralService {
                         .insert(resource_storage_id, sequence);
                 }
                 None => {
-                    state.resource_mutation_sequences.remove(&resource_storage_id);
+                    state
+                        .resource_mutation_sequences
+                        .remove(&resource_storage_id);
                 }
             }
             return Err(error);
@@ -9016,12 +9269,9 @@ impl CenteralService {
             .insert(owner_id.clone(), local_public_key);
         let event_rollback =
             push_event_with_rollback(&mut state, app_id, Event::ResourceChanged(resource.clone()));
-        if let Err(error) = prepare_account_state_revision_scoped(
-            &mut state,
-            &mut revision_rollback,
-            revision_mask,
-        )
-        .and_then(|_| self.persist(&state))
+        if let Err(error) =
+            prepare_account_state_revision_scoped(&mut state, &mut revision_rollback, revision_mask)
+                .and_then(|_| self.persist(&state))
         {
             state.resources.truncate(previous_resource_len);
             state.resource_owners.remove(&owner_id);
@@ -9048,7 +9298,9 @@ impl CenteralService {
         match tokio::fs::remove_dir_all(&path).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(%error, path = %path.display(), "failed to remove uncommitted resource backend"),
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "failed to remove uncommitted resource backend")
+            }
         }
     }
 
@@ -9078,7 +9330,12 @@ impl CenteralService {
         match tokio::fs::remove_dir_all(&path).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("delete resource storage {}: {error}", path.display())),
+            Err(error) => {
+                return Err(format!(
+                    "delete resource storage {}: {error}",
+                    path.display()
+                ));
+            }
         }
 
         let storage = storage_id(key);
@@ -9167,17 +9424,16 @@ impl CenteralService {
                     .iter()
                     .find(|resource| resource.key == intent.resource.key)
                 {
-                    if existing != &intent.resource {
-                        0
-                    } else if state
-                        .file_revisions
-                        .get(&storage)
-                        .and_then(|revisions| revisions.get(&intent.path))
-                        .is_some_and(|current| !mutation_is_newer(&intent.mutation_id, current))
+                    if existing == &intent.resource
+                        && state
+                            .file_revisions
+                            .get(&storage)
+                            .and_then(|revisions| revisions.get(&intent.path))
+                            .is_none_or(|current| mutation_is_newer(&intent.mutation_id, current))
                     {
-                        0
-                    } else {
                         1
+                    } else {
+                        0
                     }
                 } else if intent.resource_was_present
                     || !file_mutation_bootstrap_guard_matches(&state, &intent)
@@ -9206,7 +9462,10 @@ impl CenteralService {
             }
 
             self.backends
-                .create(self.resource_path(&intent.resource.key), intent.resource.kind)
+                .create(
+                    self.resource_path(&intent.resource.key),
+                    intent.resource.kind,
+                )
                 .await
                 .map_err(|error| format!("open storage while recovering file mutation: {error}"))?;
             let actual = match self
@@ -9216,8 +9475,9 @@ impl CenteralService {
                     FileOperation::Get(intent.path.clone()),
                 )
                 .await
-                .map_err(|error| format!("inspect storage while recovering file mutation: {error}"))?
-            {
+                .map_err(|error| {
+                    format!("inspect storage while recovering file mutation: {error}")
+                })? {
                 FileResult::Value(value) => value,
                 FileResult::Applied => {
                     return Err("file read unexpectedly reported a mutation during recovery".into());
@@ -9250,7 +9510,10 @@ impl CenteralService {
             }
 
             let mut state = self.state.lock().await;
-            if state.pending_resource_deletions.contains(&intent.resource.key) {
+            if state
+                .pending_resource_deletions
+                .contains(&intent.resource.key)
+            {
                 drop(state);
                 if let Err(error) = clear_file_mutation_intent(&handle) {
                     tracing::warn!(%error, path = %intent.path, "failed to clear deletion-conflicted file-mutation intent");
@@ -9272,7 +9535,9 @@ impl CenteralService {
             if state.file_revisions.get(&storage).is_some_and(|revisions| {
                 !revisions.contains_key(&intent.path) && revisions.len() >= MAX_RESOURCE_FILE_PATHS
             }) {
-                return Err("cannot recover file mutation: resource file-path limit reached".into());
+                return Err(
+                    "cannot recover file mutation: resource file-path limit reached".into(),
+                );
             }
 
             let mut account_revision_mask = AccountStateSyncChangeMask::default();
@@ -9458,9 +9723,15 @@ impl CenteralService {
             let previous_invites = state.device_invites.clone();
             let previous_requests = state.device_pairing_requests.clone();
             let previous_commits = state.pending_pairing_commits.clone();
-            state.device_invites.retain(|invite| invite.code_hash != code_hash);
-            state.device_pairing_requests.retain(|request| request.code_hash != code_hash);
-            state.pending_pairing_commits.retain(|_, pending_hash| pending_hash != &code_hash);
+            state
+                .device_invites
+                .retain(|invite| invite.code_hash != code_hash);
+            state
+                .device_pairing_requests
+                .retain(|request| request.code_hash != code_hash);
+            state
+                .pending_pairing_commits
+                .retain(|_, pending_hash| pending_hash != &code_hash);
             let changed = state.device_invites != previous_invites
                 || state.device_pairing_requests != previous_requests
                 || state.pending_pairing_commits != previous_commits;
@@ -9528,7 +9799,7 @@ impl CenteralService {
             indexes
                 .get(&storage)
                 .filter(|index| index.key_fingerprint == key_fingerprint)
-                .map(|index| (index.scanned_length, index.latest.clone()))
+                .map(|index| (index.scanned_length, index.latest))
                 .unwrap_or((0, None))
         };
 
@@ -9546,8 +9817,8 @@ impl CenteralService {
                     .checked_add(offset as u64)
                     .ok_or_else(|| "key-value history index overflow".to_string())?;
                 let (_, payload) = decode_core_entry_ref(&resource.key, physical_index, &block);
-                let operation = centeral_core::kv::KvOp::decode(payload)
-                    .map_err(|error| error.to_string())?;
+                let operation =
+                    centeral_core::kv::KvOp::decode(payload).map_err(|error| error.to_string())?;
                 if operation.key != key
                     || latest
                         .as_ref()
@@ -9567,7 +9838,7 @@ impl CenteralService {
             KvReadIndex {
                 key_fingerprint,
                 scanned_length: start,
-                latest: latest.clone(),
+                latest,
             },
         );
 
@@ -9582,8 +9853,8 @@ impl CenteralService {
             .pop()
             .ok_or_else(|| format!("key-value block {physical_index} disappeared"))?;
         let (_, payload) = decode_core_entry_ref(&resource.key, physical_index, &block);
-        let operation = centeral_core::kv::KvOp::decode(payload)
-            .map_err(|error| error.to_string())?;
+        let operation =
+            centeral_core::kv::KvOp::decode(payload).map_err(|error| error.to_string())?;
         if operation.key != key || operation.revision != expected_revision {
             self.kv_read_indexes.lock().await.remove(&storage);
             return Err("key-value read index no longer matches storage history".into());
@@ -9621,8 +9892,7 @@ impl CenteralService {
                 let physical_index = physical_start
                     .checked_add(offset as u64)
                     .ok_or_else(|| "core history index overflow".to_string())?;
-                let (mutation_id, _) =
-                    decode_core_entry_ref(&resource.key, physical_index, &block);
+                let (mutation_id, _) = decode_core_entry_ref(&resource.key, physical_index, &block);
                 if after.is_some_and(|lower| mutation_id.as_ref() <= lower) {
                     continue;
                 }
@@ -9665,11 +9935,7 @@ impl CenteralService {
                 .min(u32::try_from(remaining).unwrap_or(u32::MAX));
             let blocks = self
                 .backends
-                .blocks(
-                    self.resource_path(&resource.key),
-                    start,
-                    snapshot_limit,
-                )
+                .blocks(self.resource_path(&resource.key), start, snapshot_limit)
                 .await?;
             return Self::decode_log_read_blocks(resource, start, blocks);
         }
@@ -9695,12 +9961,7 @@ impl CenteralService {
                     .saturating_add(take)
             };
             let candidates = self
-                .legacy_log_candidates(
-                    resource,
-                    physical_length,
-                    after.as_deref(),
-                    desired,
-                )
+                .legacy_log_candidates(resource, physical_length, after.as_deref(), desired)
                 .await?;
             if candidates.is_empty() {
                 return Ok(Vec::new());
@@ -9927,7 +10188,10 @@ impl CenteralService {
                     return rejected("path", "resource path exceeds 4096 bytes");
                 }
                 if bytes.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES {
-                    return rejected("payload_too_large", "file payload exceeds 3 MiB application IPC limit");
+                    return rejected(
+                        "payload_too_large",
+                        "file payload exceeds 3 MiB application IPC limit",
+                    );
                 }
             }
             FileOperation::Get(path) | FileOperation::Delete(path) => {
@@ -10044,7 +10308,9 @@ impl CenteralService {
                                 .insert(resource_storage_id.clone(), sequence);
                         }
                         None => {
-                            state.resource_mutation_sequences.remove(&resource_storage_id);
+                            state
+                                .resource_mutation_sequences
+                                .remove(&resource_storage_id);
                         }
                     }
                     return rejected("storage", &error);
@@ -10074,10 +10340,14 @@ impl CenteralService {
                                 "application resource was deleted while the mutation was being applied",
                             );
                         }
-                        if state.file_revisions.get(&resource_storage_id).is_some_and(|revisions| {
-                            !revisions.contains_key(&mutation_path)
-                                && revisions.len() >= MAX_RESOURCE_FILE_PATHS
-                        }) {
+                        if state
+                            .file_revisions
+                            .get(&resource_storage_id)
+                            .is_some_and(|revisions| {
+                                !revisions.contains_key(&mutation_path)
+                                    && revisions.len() >= MAX_RESOURCE_FILE_PATHS
+                            })
+                        {
                             tracing::error!(
                                 app_id,
                                 resource_id,
@@ -10144,15 +10414,22 @@ impl CenteralService {
                 Response::Applied
             }
             Ok(FileResult::Value(value)) => {
-                if value.as_ref().is_some_and(|bytes| bytes.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES) {
-                    rejected("payload_too_large", "file exceeds 3 MiB application IPC read limit")
+                if value
+                    .as_ref()
+                    .is_some_and(|bytes| bytes.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES)
+                {
+                    rejected(
+                        "payload_too_large",
+                        "file exceeds 3 MiB application IPC read limit",
+                    )
                 } else {
                     Response::Value(value)
                 }
-            },
-            Err(error) if direct_read && error.contains("resource limit exceeded") => {
-                rejected("payload_too_large", "file exceeds 3 MiB application IPC read limit")
             }
+            Err(error) if direct_read && error.contains("resource limit exceeded") => rejected(
+                "payload_too_large",
+                "file exceeds 3 MiB application IPC read limit",
+            ),
             Err(error) => {
                 if let Some(handle) = intent_handle.as_ref()
                     && let Err(clear_error) = clear_file_mutation_intent(handle)
@@ -10160,7 +10437,7 @@ impl CenteralService {
                     tracing::warn!(%clear_error, %error, "storage mutation failed and intent cleanup also failed");
                 }
                 rejected("storage", &error)
-            },
+            }
         }
     }
 
@@ -10296,8 +10573,10 @@ impl CenteralService {
     }
 
     fn same_live_session_request(existing: &SessionRecord, incoming: &SessionRecord) -> bool {
-        matches!(existing.status, SessionStatus::Requested | SessionStatus::Open)
-            && incoming.status == SessionStatus::Requested
+        matches!(
+            existing.status,
+            SessionStatus::Requested | SessionStatus::Open
+        ) && incoming.status == SessionStatus::Requested
             && Self::same_session_identity(existing, incoming)
     }
 
@@ -10313,17 +10592,30 @@ impl CenteralService {
     }
 
     fn aggregate_route_status(routes: &[SessionRoute]) -> SessionStatus {
-        if routes.iter().any(|route| route.status == SessionStatus::Open) {
+        if routes
+            .iter()
+            .any(|route| route.status == SessionStatus::Open)
+        {
             SessionStatus::Open
-        } else if routes.iter().any(|route| route.status == SessionStatus::Requested) {
+        } else if routes
+            .iter()
+            .any(|route| route.status == SessionStatus::Requested)
+        {
             SessionStatus::Requested
-        } else if routes.iter().any(|route| route.status == SessionStatus::Rejected) {
+        } else if routes
+            .iter()
+            .any(|route| route.status == SessionStatus::Rejected)
+        {
             SessionStatus::Rejected
         } else {
             SessionStatus::Closed
         }
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "Response is the protocol-native rejection value; boxing it would add allocation and complicate request dispatch"
+    )]
     fn update_session(
         state: &mut ServiceState,
         app_id: &str,
@@ -10335,11 +10627,17 @@ impl CenteralService {
             .iter()
             .position(|session| session.id == session_id && session.owner_app == app_id)
         else {
-            return Err(rejected("not_found", "session does not exist for this application"));
+            return Err(rejected(
+                "not_found",
+                "session does not exist for this application",
+            ));
         };
         let current = state.sessions[index].status;
         if !Self::valid_session_transition(current, status) {
-            return Err(rejected("session_state", "invalid session state transition"));
+            return Err(rejected(
+                "session_state",
+                "invalid session state transition",
+            ));
         }
         if current == status {
             return Ok((false, None));
@@ -10347,14 +10645,16 @@ impl CenteralService {
         state.sessions[index].status = status;
         if let Some(routes) = state.session_routes.get_mut(session_id) {
             for route in routes {
-                let locally_controls_route = !route.initiated_by_local || status == SessionStatus::Closed;
+                let locally_controls_route =
+                    !route.initiated_by_local || status == SessionStatus::Closed;
                 if locally_controls_route && Self::valid_session_transition(route.status, status) {
                     route.status = status;
                 }
             }
         }
         let session = state.sessions[index].clone();
-        let event_rollback = push_event_with_rollback(state, app_id, Event::SessionChanged(session));
+        let event_rollback =
+            push_event_with_rollback(state, app_id, Event::SessionChanged(session));
         Ok((true, Some(event_rollback)))
     }
 
@@ -10379,7 +10679,9 @@ impl CenteralService {
         let Some(rollback) = snapshot_existing_session_state(&state, app_id, session_id) else {
             return Ok(());
         };
-        let Ok((true, event_rollback)) = Self::update_session(&mut state, app_id, session_id, status) else {
+        let Ok((true, event_rollback)) =
+            Self::update_session(&mut state, app_id, session_id, status)
+        else {
             return Ok(());
         };
         if let Err(error) = self.persist(&state) {
@@ -10419,8 +10721,13 @@ impl CenteralService {
             let Some(rollback) = snapshot_existing_session_state(&state, app_id, session_id) else {
                 return rejected("not_found", "session does not exist for this application");
             };
-            let Ok((true, event_rollback)) = Self::update_session(&mut state, app_id, session_id, status) else {
-                return rejected("session_state", "session state changed while applying transition");
+            let Ok((true, event_rollback)) =
+                Self::update_session(&mut state, app_id, session_id, status)
+            else {
+                return rejected(
+                    "session_state",
+                    "session state changed while applying transition",
+                );
             };
             if let Err(error) = self.persist(&state) {
                 restore_existing_session_state(&mut state, rollback);
@@ -10610,7 +10917,8 @@ impl Handler for CenteralService {
                     apps: true,
                     ..Default::default()
                 };
-                let mut previous_revisions = AccountRevisionRollback::snapshot(&state, revision_mask);
+                let mut previous_revisions =
+                    AccountRevisionRollback::snapshot(&state, revision_mask);
                 if let Some(index) = existing_index {
                     state.apps[index] = app.clone();
                 } else {
@@ -10704,7 +11012,10 @@ impl Handler for CenteralService {
                     apps: true,
                     resources: removes_resources,
                     resource_owners: removes_resources,
-                    tunnels: state.tunnels.iter().any(|tunnel| tunnel.owner_app == app_id),
+                    tunnels: state
+                        .tunnels
+                        .iter()
+                        .any(|tunnel| tunnel.owner_app == app_id),
                     ..Default::default()
                 };
                 let mut account_revisions =
@@ -10721,7 +11032,9 @@ impl Handler for CenteralService {
                         continue;
                     }
                     let resource = state.resources.remove(index);
-                    let owner = state.resource_owners.remove(&resource_entity_id(&resource.key));
+                    let owner = state
+                        .resource_owners
+                        .remove(&resource_entity_id(&resource.key));
                     resource_rollbacks.push(RemovedAppResourceRollback {
                         index,
                         resource,
@@ -10865,7 +11178,8 @@ impl Handler for CenteralService {
                     connection_policy: true,
                     ..Default::default()
                 };
-                let mut revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
+                let mut revision_rollback =
+                    AccountRevisionRollback::snapshot(&state, revision_mask);
                 state.connection_policy = policy;
                 if let Err(error) = prepare_account_state_revision_scoped(
                     &mut state,
@@ -10964,14 +11278,16 @@ impl Handler for CenteralService {
                         &public_key,
                     ));
                     previous_person = snapshot_person(&state.people, &public_key);
-                    previous_decision = state.pending_connection_decisions.get(&public_key).copied();
+                    previous_decision =
+                        state.pending_connection_decisions.get(&public_key).copied();
                     revision_mask = AccountStateSyncChangeMask {
                         people: true,
                         connection_requests: true,
                         pending_connection_decisions: true,
                         ..Default::default()
                     };
-                    revision_rollback = Some(AccountRevisionRollback::snapshot(&state, revision_mask));
+                    revision_rollback =
+                        Some(AccountRevisionRollback::snapshot(&state, revision_mask));
                     state
                         .connection_requests
                         .retain(|request| request.public_key != public_key);
@@ -11001,7 +11317,8 @@ impl Handler for CenteralService {
                         connection_requests: true,
                         ..Default::default()
                     };
-                    revision_rollback = Some(AccountRevisionRollback::snapshot(&state, revision_mask));
+                    revision_rollback =
+                        Some(AccountRevisionRollback::snapshot(&state, revision_mask));
                     state.connection_requests.push(ConnectionRequestRecord {
                         id: new_id(),
                         public_key: public_key.clone(),
@@ -11014,12 +11331,9 @@ impl Handler for CenteralService {
                 let state_changed = removed_requests.is_some() || appended_request_len.is_some();
                 if state_changed
                     && let Some(previous) = revision_rollback.as_mut()
-                    && let Err(error) = prepare_account_state_revision_scoped(
-                        &mut state,
-                        previous,
-                        revision_mask,
-                    )
-                    .and_then(|_| self.persist(&state))
+                    && let Err(error) =
+                        prepare_account_state_revision_scoped(&mut state, previous, revision_mask)
+                            .and_then(|_| self.persist(&state))
                 {
                     if let Some(removed_requests) = removed_requests {
                         restore_connection_requests(
@@ -11063,7 +11377,8 @@ impl Handler for CenteralService {
                     }
                 }
                 if mutually_accepted {
-                    self.send_pending_connection_decision_to_account(&public_key).await;
+                    self.send_pending_connection_decision_to_account(&public_key)
+                        .await;
                 } else {
                     let _ = self
                         .send_single_account_frame(
@@ -11112,7 +11427,8 @@ impl Handler for CenteralService {
                     pending_connection_decisions: true,
                     ..Default::default()
                 };
-                let mut revision_rollback = AccountRevisionRollback::snapshot(&state, revision_mask);
+                let mut revision_rollback =
+                    AccountRevisionRollback::snapshot(&state, revision_mask);
                 let request = state.connection_requests.remove(index);
                 let event_rollback = if accept {
                     let account = upsert_person(
@@ -11156,7 +11472,12 @@ impl Handler for CenteralService {
                 }
                 let peer = match decode_public_key(&request.public_key) {
                     Ok(peer) => peer,
-                    Err(error) => return rejected("storage", &format!("invalid persisted request key: {error}")),
+                    Err(error) => {
+                        return rejected(
+                            "storage",
+                            &format!("invalid persisted request key: {error}"),
+                        );
+                    }
                 };
                 drop(revision_rollback);
                 drop(event_rollback);
@@ -11206,7 +11527,9 @@ impl Handler for CenteralService {
                     &public_key,
                     Some(&mut rollback.sessions),
                 );
-                state.pending_disconnects.insert(public_key.clone(), new_id());
+                state
+                    .pending_disconnects
+                    .insert(public_key.clone(), new_id());
                 if let Err(error) = prepare_account_state_revision_scoped(
                     &mut state,
                     &mut rollback.revisions,
@@ -11219,7 +11542,8 @@ impl Handler for CenteralService {
                 }
                 drop(rollback);
                 drop(state);
-                self.notify_account_route_closures(&public_key, closed).await;
+                self.notify_account_route_closures(&public_key, closed)
+                    .await;
                 self.broadcast_current_account_state().await;
                 self.send_pending_disconnect_to_account(&public_key).await;
                 Response::Applied
@@ -11237,7 +11561,9 @@ impl Handler for CenteralService {
                     return rejected("invite_expiry", "invite lifetime must be greater than zero");
                 }
                 let now = unix_millis();
-                let Some(expires_at) = now.checked_add(expires_in_ms.min(MAX_DEVICE_INVITE_LIFETIME_MS)) else {
+                let Some(expires_at) =
+                    now.checked_add(expires_in_ms.min(MAX_DEVICE_INVITE_LIFETIME_MS))
+                else {
                     return rejected("invite_expiry", "invite expiry overflowed the clock range");
                 };
                 let mut state = self.state.lock().await;
@@ -11277,7 +11603,9 @@ impl Handler for CenteralService {
                     let mut state = self.state.lock().await;
                     let rollback_invites = state.device_invites.clone();
                     let code_hash = hash_device_invite(&invite.code);
-                    state.device_invites.retain(|stored| stored.code_hash != code_hash);
+                    state
+                        .device_invites
+                        .retain(|stored| stored.code_hash != code_hash);
                     if let Err(storage_error) = self.persist(&state) {
                         state.device_invites = rollback_invites;
                         return rejected(
@@ -11318,7 +11646,10 @@ impl Handler for CenteralService {
                         if !state.device_invites.iter().any(|invite| {
                             invite.expires_at > now && invite.code_hash == request.code_hash
                         }) {
-                            return rejected("device_invite", "device invite expired before approval");
+                            return rejected(
+                                "device_invite",
+                                "device invite expired before approval",
+                            );
                         }
                         if state
                             .devices
@@ -11343,7 +11674,8 @@ impl Handler for CenteralService {
                                 "device invite is already reserved by another pairing",
                             );
                         }
-                        let adding_device = !state.devices.iter().any(|device| device.id == request.id);
+                        let adding_device =
+                            !state.devices.iter().any(|device| device.id == request.id);
                         if adding_device && state.devices.len() >= MAX_ACCOUNT_DEVICES {
                             return rejected("device_limit", "linked-device limit reached");
                         }
@@ -11459,9 +11791,8 @@ impl Handler for CenteralService {
                 }
                 let previous_devices = state.devices.clone();
                 state.devices[index].name = name.into();
-                state.devices[index].last_seen_at = unix_millis().max(
-                    state.devices[index].last_seen_at.saturating_add(1),
-                );
+                state.devices[index].last_seen_at =
+                    unix_millis().max(state.devices[index].last_seen_at.saturating_add(1));
                 let changed = state.devices[index].clone();
                 let event_rollback =
                     broadcast_event_with_rollback(&mut state, Event::DeviceChanged(changed));
@@ -11520,11 +11851,8 @@ impl Handler for CenteralService {
                 let mut route_rollback = SessionMutationRollback::default();
                 state.devices[index].revoked = true;
                 let changed = state.devices[index].clone();
-                let closed_sessions = Self::close_device_routes(
-                    &mut state,
-                    &device_id,
-                    Some(&mut route_rollback),
-                );
+                let closed_sessions =
+                    Self::close_device_routes(&mut state, &device_id, Some(&mut route_rollback));
                 let event_rollback =
                     broadcast_event_with_rollback(&mut state, Event::DeviceChanged(changed));
                 if let Err(error) = self.persist(&state) {
@@ -11539,10 +11867,10 @@ impl Handler for CenteralService {
                     return rejected("storage", &error);
                 }
                 drop(state);
-                if let (Some(network), Some(code)) = (&self.network, consumed_pairing_code) {
-                    if let Err(error) = network.unannounce_pairing_code(&code).await {
-                        tracing::debug!(%error, "failed to stop revoked pairing-code announcement");
-                    }
+                if let (Some(network), Some(code)) = (&self.network, consumed_pairing_code)
+                    && let Err(error) = network.unannounce_pairing_code(&code).await
+                {
+                    tracing::debug!(%error, "failed to stop revoked pairing-code announcement");
                 }
                 self.teardown_closed_tunnel_sessions(closed_sessions).await;
                 if let Ok(peer) = decode_public_key(&device_id) {
@@ -11610,18 +11938,14 @@ impl Handler for CenteralService {
                     .and_then(|_| self.persist(&state))
                 {
                     restore_app_event_push(&mut state, event_rollback);
-                    rollback.restore(
-                        &mut state,
-                        &group_id,
-                        &target,
-                        Some((index, removed)),
-                    );
+                    rollback.restore(&mut state, &group_id, &target, Some((index, removed)));
                     return rejected("storage", &error);
                 }
                 drop(rollback);
                 drop(event_rollback);
                 drop(state);
-                self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
+                self.teardown_closed_tunnel_sessions(closed_tunnel_sessions)
+                    .await;
                 self.broadcast_group_delete(&removed).await;
                 self.broadcast_current_account_state().await;
                 Response::Applied
@@ -11640,7 +11964,10 @@ impl Handler for CenteralService {
                     Err(response) => return *response,
                 };
                 if public_key == state.local_public_key && role != GroupRole::Admin {
-                    return rejected("permission_denied", "the local group admin cannot be demoted");
+                    return rejected(
+                        "permission_denied",
+                        "the local group admin cannot be demoted",
+                    );
                 }
                 let existing_member = state.groups[index]
                     .members
@@ -11753,7 +12080,8 @@ impl Handler for CenteralService {
                 drop(state);
                 self.notify_account_route_closures(&public_key, closed_routes)
                     .await;
-                self.teardown_closed_tunnel_sessions(closed_tunnel_sessions).await;
+                self.teardown_closed_tunnel_sessions(closed_tunnel_sessions)
+                    .await;
                 self.broadcast_group(&group_id).await;
                 Response::Applied
             }
@@ -11768,7 +12096,10 @@ impl Handler for CenteralService {
                     Err(response) => return *response,
                 };
                 if public_key == state.local_public_key && role != GroupRole::Admin {
-                    return rejected("permission_denied", "the local group admin cannot be demoted");
+                    return rejected(
+                        "permission_denied",
+                        "the local group admin cannot be demoted",
+                    );
                 }
                 let Some(member_index) = state.groups[index]
                     .members
@@ -11912,7 +12243,10 @@ impl Handler for CenteralService {
                     return rejected("key", "key must contain between 1 and 4096 bytes");
                 }
                 if value.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES {
-                    return rejected("payload_too_large", "value exceeds 3 MiB application IPC limit");
+                    return rejected(
+                        "payload_too_large",
+                        "value exceeds 3 MiB application IPC limit",
+                    );
                 }
                 let resource = match self
                     .owned_resource(app_id, &resource_id, &[ResourceKind::KeyValue])
@@ -11924,10 +12258,11 @@ impl Handler for CenteralService {
                 if let Err(response) = self.ensure_resource_write(&resource).await {
                     return *response;
                 }
-                let block = match encode_kv_operation(&self.state, &resource.key, key, Some(value)).await {
-                    Ok(block) => block,
-                    Err(error) => return rejected("storage", &error),
-                };
+                let block =
+                    match encode_kv_operation(&self.state, &resource.key, key, Some(value)).await {
+                        Ok(block) => block,
+                        Err(error) => return rejected("storage", &error),
+                    };
                 match self.append_local_core_mutation(&resource, block).await {
                     Ok(_) => Response::Applied,
                     Err(error) => rejected("storage", &error),
@@ -11946,8 +12281,14 @@ impl Handler for CenteralService {
                 };
                 match self.materialize_kv_resource(&resource, &key).await {
                     Ok(value) => {
-                        if value.as_ref().is_some_and(|bytes| bytes.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES) {
-                            rejected("payload_too_large", "value exceeds 3 MiB application IPC read limit")
+                        if value
+                            .as_ref()
+                            .is_some_and(|bytes| bytes.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES)
+                        {
+                            rejected(
+                                "payload_too_large",
+                                "value exceeds 3 MiB application IPC read limit",
+                            )
                         } else {
                             Response::Value(value)
                         }
@@ -11980,7 +12321,10 @@ impl Handler for CenteralService {
             }
             Request::LogAppend { resource_id, block } => {
                 if block.len() > MAX_LOCAL_BINARY_PAYLOAD_BYTES {
-                    return rejected("payload_too_large", "log block exceeds 3 MiB application IPC limit");
+                    return rejected(
+                        "payload_too_large",
+                        "log block exceeds 3 MiB application IPC limit",
+                    );
                 }
                 let resource = match self
                     .owned_resource(app_id, &resource_id, &[ResourceKind::AppendOnlyLog])
@@ -12019,8 +12363,12 @@ impl Handler for CenteralService {
                 path,
                 bytes,
             } => {
-                self.file_operation(app_id, resource_id, FileOperation::Put(path, Arc::new(bytes)))
-                    .await
+                self.file_operation(
+                    app_id,
+                    resource_id,
+                    FileOperation::Put(path, Arc::new(bytes)),
+                )
+                .await
             }
             Request::FileGet { resource_id, path } => {
                 self.file_operation(app_id, resource_id, FileOperation::Get(path))
@@ -12534,7 +12882,10 @@ impl Handler for CenteralService {
                         .as_ref()
                         .is_some_and(|tag| tag.len() > MAX_NOTIFICATION_TAG_BYTES)
                 {
-                    return rejected("notification", "notification fields are invalid or too large");
+                    return rejected(
+                        "notification",
+                        "notification fields are invalid or too large",
+                    );
                 }
                 let delivered = show_system_notification(app_id, notification.clone()).await;
                 if !delivered {
@@ -12684,11 +13035,14 @@ pub async fn start_with_pairing_identity_at(
 
 #[cfg(feature = "local-account")]
 pub fn load_ui_snapshot(base_path: &Path) -> UiSnapshot {
-    let state_key = crate::account::load_keypair().ok().flatten().map(|keypair| {
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&keypair.secret_key[..32]);
-        derive_state_key(&seed)
-    });
+    let state_key = crate::account::load_keypair()
+        .ok()
+        .flatten()
+        .map(|keypair| {
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&keypair.secret_key[..32]);
+            derive_state_key(&seed)
+        });
     snapshot_from_state(load_state(base_path, state_key.as_ref()).unwrap_or_default())
 }
 
@@ -12719,7 +13073,6 @@ fn snapshot_from_state(state: ServiceState) -> UiSnapshot {
             .collect(),
     }
 }
-
 
 #[derive(Debug)]
 struct ParsedPairingInvite {
@@ -12775,11 +13128,9 @@ fn normalize_pairing_code(code: &str) -> Result<String, String> {
     };
     let mut groups = rest.split('-');
     if !(0..5).all(|_| {
-        groups
-            .next()
-            .is_some_and(|group| {
-                group.len() == 4 && group.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
+        groups.next().is_some_and(|group| {
+            group.len() == 4 && group.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
     }) || groups.next().is_some()
     {
         return Err("invite contains an invalid Centeral pairing code".into());
@@ -13072,9 +13423,17 @@ pub fn import_paired_devices(
 }
 
 enum TunnelEntryRollback {
-    Inserted { index: usize },
-    Replaced { index: usize, previous: TunnelRecord },
-    Removed { index: usize, previous: TunnelRecord },
+    Inserted {
+        index: usize,
+    },
+    Replaced {
+        index: usize,
+        previous: TunnelRecord,
+    },
+    Removed {
+        index: usize,
+        previous: TunnelRecord,
+    },
 }
 
 struct TunnelMutationRollback {
@@ -13135,7 +13494,9 @@ impl TunnelMutationRollback {
                 }
             }
             TunnelEntryRollback::Removed { index, previous } => {
-                state.tunnels.insert(index.min(state.tunnels.len()), previous);
+                state
+                    .tunnels
+                    .insert(index.min(state.tunnels.len()), previous);
             }
         }
         self.revisions.restore(state);
@@ -13211,7 +13572,9 @@ fn restore_account_disconnect(
                 .insert(account_public_key.to_string(), decision);
         }
         None => {
-            state.pending_connection_decisions.remove(account_public_key);
+            state
+                .pending_connection_decisions
+                .remove(account_public_key);
         }
     }
     match rollback.pending_disconnect {
@@ -13297,7 +13660,11 @@ impl SessionMutationRollback {
         {
             return;
         }
-        if let Some(index) = state.sessions.iter().position(|session| session.id == session_id) {
+        if let Some(index) = state
+            .sessions
+            .iter()
+            .position(|session| session.id == session_id)
+        {
             self.snapshot_index(state, index);
         } else {
             self.routes_without_sessions.insert(
@@ -13518,10 +13885,7 @@ struct BroadcastEventRollback {
     queues: Vec<BroadcastQueueRollback>,
 }
 
-fn broadcast_event_with_rollback(
-    state: &mut ServiceState,
-    event: Event,
-) -> BroadcastEventRollback {
+fn broadcast_event_with_rollback(state: &mut ServiceState, event: Event) -> BroadcastEventRollback {
     let rollback_sequence = state.next_event_sequence;
     let previous_total_bytes = state.event_total_bytes;
     let mut queues = Vec::with_capacity(state.apps.len());
@@ -13577,7 +13941,10 @@ fn restore_broadcast_events(state: &mut ServiceState, rollback: BroadcastEventRo
 }
 
 fn is_transient_session_event(event: &Event) -> bool {
-    matches!(event, Event::SessionData { .. } | Event::SessionDatagram { .. })
+    matches!(
+        event,
+        Event::SessionData { .. } | Event::SessionDatagram { .. }
+    )
 }
 
 struct DurableEventQueue<'a>(&'a VecDeque<StoredEventRecord>);
@@ -13705,9 +14072,9 @@ fn rebuild_event_bytes(state: &mut ServiceState) {
     let mut event_bytes = HashMap::with_capacity(state.events.len());
     let mut event_total_bytes = 0usize;
     for (app_id, events) in &state.events {
-        let bytes = events
-            .iter()
-            .fold(0usize, |total, record| total.saturating_add(event_record_bytes(record)));
+        let bytes = events.iter().fold(0usize, |total, record| {
+            total.saturating_add(event_record_bytes(record))
+        });
         if bytes != 0 {
             event_total_bytes = event_total_bytes.saturating_add(bytes);
             event_bytes.insert(app_id.clone(), bytes);
@@ -13744,7 +14111,11 @@ fn enqueue_event_record_inner(
     let record_bytes = event_record_bytes(&record);
     // A single event that cannot ever fit must not evict the existing queue.
     if record_bytes > MAX_EVENT_BYTES_PER_APP {
-        tracing::warn!(app_id, record_bytes, "dropping event that exceeds the per-app queue byte budget");
+        tracing::warn!(
+            app_id,
+            record_bytes,
+            "dropping event that exceeds the per-app queue byte budget"
+        );
         return false;
     }
 
@@ -13860,6 +14231,10 @@ fn events_after(
     events
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "Response is the protocol-native size-limit rejection value"
+)]
 fn bounded_list_response<'a, T>(
     items: impl Iterator<Item = &'a T>,
     label: &str,
@@ -13892,8 +14267,7 @@ where
 }
 
 fn person_capacity_available(people: &[AccountRecord], public_key: &str) -> bool {
-    people.iter().any(|person| person.public_key == public_key)
-        || people.len() < MAX_ACCOUNT_PEOPLE
+    people.iter().any(|person| person.public_key == public_key) || people.len() < MAX_ACCOUNT_PEOPLE
 }
 
 fn connection_decision_capacity_available(
@@ -13924,10 +14298,7 @@ fn restore_connection_requests(
     }
 }
 
-fn snapshot_person(
-    people: &[AccountRecord],
-    public_key: &str,
-) -> Option<(usize, AccountRecord)> {
+fn snapshot_person(people: &[AccountRecord], public_key: &str) -> Option<(usize, AccountRecord)> {
     people
         .iter()
         .position(|person| person.public_key == public_key)
@@ -14023,11 +14394,7 @@ fn storage_id(key: &ResourceKey) -> String {
     hex::encode(storage_id_bytes(key))
 }
 
-fn stable_mutation_id_parts(
-    key: &ResourceKey,
-    index: u64,
-    payload_parts: &[&[u8]],
-) -> String {
+fn stable_mutation_id_parts(key: &ResourceKey, index: u64, payload_parts: &[&[u8]]) -> String {
     let mut hash = Blake2b512::new();
     hash.update(storage_id(key));
     hash.update(index.to_be_bytes());
@@ -14069,11 +14436,7 @@ fn core_entry_header<'a>(key: &ResourceKey, stored: &'a [u8]) -> Option<(&'a str
     valid_resource_mutation_id(id, &storage_id(key)).then_some((id, id_end))
 }
 
-fn decode_core_entry_id_ref<'a>(
-    key: &ResourceKey,
-    index: u64,
-    stored: &'a [u8],
-) -> Cow<'a, str> {
+fn decode_core_entry_id_ref<'a>(key: &ResourceKey, index: u64, stored: &'a [u8]) -> Cow<'a, str> {
     core_entry_header(key, stored)
         .map(|(id, _)| Cow::Borrowed(id))
         .unwrap_or_else(|| Cow::Owned(stable_mutation_id(key, index, stored)))
@@ -14209,12 +14572,7 @@ where
             .get(id.as_ref())
             .map(String::as_str)
             .unwrap_or(section_revision);
-        if account_sync_revision_wins(
-            revision,
-            id.as_ref(),
-            local_revisions,
-            local_tombstones,
-        ) {
+        if account_sync_revision_wins(revision, id.as_ref(), local_revisions, local_tombstones) {
             ids.insert(id.into_owned());
         }
     }
@@ -14342,9 +14700,7 @@ fn account_state_sync_touched_entities(
         &entities.connection_requests,
         &entities.connection_request_tombstones,
         &state.account_entity_revisions.connection_requests,
-        &state
-            .account_entity_revisions
-            .connection_request_tombstones,
+        &state.account_entity_revisions.connection_request_tombstones,
         &effective.connection_requests,
         |item| Cow::Owned(connection_request_entity_id(item)),
     );
@@ -14394,6 +14750,10 @@ fn account_state_sync_touched_entities(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parameters intentionally mirror the account-state sync sections for allocation-free comparison"
+)]
 fn account_state_sync_change_mask(
     state: &ServiceState,
     effective: &AccountStateRevisions,
@@ -14606,9 +14966,18 @@ fn connection_request_entity_id(request: &ConnectionRequestRecord) -> String {
 }
 
 fn tunnel_entity_id(tunnel: &TunnelRecord) -> String {
-    format!("{}:{}{}", tunnel.owner_app.len(), tunnel.owner_app, tunnel.id)
+    format!(
+        "{}:{}{}",
+        tunnel.owner_app.len(),
+        tunnel.owner_app,
+        tunnel.id
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic merge inputs keep revision and tombstone maps borrowed instead of packaging or cloning them"
+)]
 fn merge_account_entities<T, F>(
     local: &mut Vec<T>,
     incoming: Vec<T>,
@@ -14701,14 +15070,8 @@ where
     let accepted_tombstones = incoming_tombstones
         .iter()
         .filter(|(id, revision)| {
-            let current_revision = local_revisions
-                .get(*id)
-                .map(String::as_str)
-                .unwrap_or("");
-            let tombstone_revision = local_tombstones
-                .get(*id)
-                .map(String::as_str)
-                .unwrap_or("");
+            let current_revision = local_revisions.get(*id).map(String::as_str).unwrap_or("");
+            let tombstone_revision = local_tombstones.get(*id).map(String::as_str).unwrap_or("");
             revision_is_newer(revision, current_revision)
                 && revision_is_newer(revision, tombstone_revision)
         })
@@ -14734,7 +15097,7 @@ where
     {
         let stale_ids = local
             .iter()
-            .map(|item| key(item))
+            .map(&key)
             .filter(|id| {
                 incoming_keys
                     .binary_search_by(|candidate| candidate.as_str().cmp(id.as_ref()))
@@ -14772,6 +15135,10 @@ where
     changed
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic map merge keeps revision and tombstone maps borrowed instead of packaging or cloning them"
+)]
 fn merge_account_map_entities<V>(
     local: &mut BTreeMap<String, V>,
     incoming: BTreeMap<String, V>,
@@ -14796,10 +15163,7 @@ where
             .keys()
             .filter(|id| !incoming.contains_key(*id))
             .filter(|id| {
-                let current = local_revisions
-                    .get(*id)
-                    .map(String::as_str)
-                    .unwrap_or("");
+                let current = local_revisions.get(*id).map(String::as_str).unwrap_or("");
                 revision_is_newer(section_revision, current)
             })
             .cloned()
@@ -14878,18 +15242,25 @@ fn preflight_resource_account_state(
     }
     if let Some((entity_id, owner)) = missing_owner {
         debug_assert!(!state.resource_owners.contains_key(entity_id));
-        state.resource_owners.insert(entity_id.clone(), owner.clone());
+        state
+            .resource_owners
+            .insert(entity_id.clone(), owner.clone());
     }
 
-    let result = prepare_account_state_revision_scoped(state, &mut revision_rollback, revision_mask)
-        .map(|_| ());
+    let result =
+        prepare_account_state_revision_scoped(state, &mut revision_rollback, revision_mask)
+            .map(|_| ());
 
     if let Some((entity_id, _)) = missing_owner {
         state.resource_owners.remove(entity_id);
     }
     if let Some(resource) = resource {
         let removed = state.resources.pop();
-        debug_assert!(removed.as_ref().is_some_and(|item| item.key == resource.key));
+        debug_assert!(
+            removed
+                .as_ref()
+                .is_some_and(|item| item.key == resource.key)
+        );
     }
     revision_rollback.restore(state);
     result
@@ -15021,7 +15392,6 @@ fn apply_entity_revision_plan(
     Ok(changed_any)
 }
 
-
 fn refresh_account_entity_fingerprints_touched(
     state: &mut ServiceState,
     touched: &AccountSyncTouchedEntities,
@@ -15128,7 +15498,10 @@ fn refresh_account_entity_fingerprints_touched(
                     .insert(id.clone(), state_fingerprint(value));
             }
             None => {
-                state.account_entity_fingerprints.pending_disconnects.remove(id);
+                state
+                    .account_entity_fingerprints
+                    .pending_disconnects
+                    .remove(id);
             }
         }
     }
@@ -15204,7 +15577,9 @@ fn refresh_account_entity_fingerprints_scoped(
             .collect();
     }
     if mask.pending_connection_decisions {
-        state.account_entity_fingerprints.pending_connection_decisions = state
+        state
+            .account_entity_fingerprints
+            .pending_connection_decisions = state
             .pending_connection_decisions
             .iter()
             .map(|(id, value)| (id.clone(), state_fingerprint(value)))
@@ -15305,7 +15680,10 @@ fn refresh_account_state_revisions_scoped(
     }
     refresh!(mask.people, people);
     refresh!(mask.connection_requests, connection_requests);
-    refresh!(mask.pending_connection_decisions, pending_connection_decisions);
+    refresh!(
+        mask.pending_connection_decisions,
+        pending_connection_decisions
+    );
     refresh!(mask.pending_disconnects, pending_disconnects);
     refresh!(mask.tunnels, tunnels);
     Ok(changed)
@@ -15322,17 +15700,12 @@ fn refresh_account_entity_revisions_scoped(
             if $enabled {
                 let mut fingerprints =
                     std::mem::take(&mut state.account_entity_fingerprints.$fingerprints);
-                let mut revisions =
-                    std::mem::take(&mut state.account_entity_revisions.$revisions);
+                let mut revisions = std::mem::take(&mut state.account_entity_revisions.$revisions);
                 let mut tombstones =
                     std::mem::take(&mut state.account_entity_revisions.$tombstones);
                 let section = state.account_state_revisions.$section.clone();
-                let plan = plan_entity_revision_set(
-                    $current,
-                    &fingerprints,
-                    &revisions,
-                    &tombstones,
-                );
+                let plan =
+                    plan_entity_revision_set($current, &fingerprints, &revisions, &tombstones);
                 let entity_rollback = rollback
                     .as_deref_mut()
                     .map(|rollback| &mut rollback.$rollback);
@@ -15411,9 +15784,10 @@ fn refresh_account_entity_revisions_scoped(
     );
     refresh_section!(
         mask.pending_connection_decisions,
-        state.pending_connection_decisions.iter().map(|(id, value)| {
-            (Cow::Borrowed(id.as_str()), state_fingerprint(value))
-        }),
+        state
+            .pending_connection_decisions
+            .iter()
+            .map(|(id, value)| { (Cow::Borrowed(id.as_str()), state_fingerprint(value)) }),
         pending_connection_decisions,
         pending_connection_decisions,
         pending_connection_decision_tombstones,
@@ -15422,9 +15796,10 @@ fn refresh_account_entity_revisions_scoped(
     );
     refresh_section!(
         mask.pending_disconnects,
-        state.pending_disconnects.iter().map(|(id, value)| {
-            (Cow::Borrowed(id.as_str()), state_fingerprint(value))
-        }),
+        state
+            .pending_disconnects
+            .iter()
+            .map(|(id, value)| { (Cow::Borrowed(id.as_str()), state_fingerprint(value)) }),
         pending_disconnects,
         pending_disconnects,
         pending_disconnect_tombstones,
@@ -15433,9 +15808,10 @@ fn refresh_account_entity_revisions_scoped(
     );
     refresh_section!(
         mask.tunnels,
-        state.tunnels.iter().map(|item| {
-            (Cow::Owned(tunnel_entity_id(item)), state_fingerprint(item))
-        }),
+        state
+            .tunnels
+            .iter()
+            .map(|item| { (Cow::Owned(tunnel_entity_id(item)), state_fingerprint(item)) }),
         tunnels,
         tunnels,
         tunnel_tombstones,
@@ -15445,10 +15821,7 @@ fn refresh_account_entity_revisions_scoped(
     Ok(changed)
 }
 
-fn finish_account_state_revision(
-    state: &mut ServiceState,
-    changed: bool,
-) -> Result<bool, String> {
+fn finish_account_state_revision(state: &mut ServiceState, changed: bool) -> Result<bool, String> {
     if !changed {
         ensure_account_state_frame_encodable(state)?;
         return Ok(false);
@@ -15471,8 +15844,7 @@ fn prepare_account_state_revision_scoped(
 ) -> Result<bool, String> {
     let result = (|| {
         let state_changed = refresh_account_state_revisions_scoped(state, mask)?;
-        let entity_changed =
-            refresh_account_entity_revisions_scoped(state, mask, Some(previous))?;
+        let entity_changed = refresh_account_entity_revisions_scoped(state, mask, Some(previous))?;
         finish_account_state_revision(state, state_changed || entity_changed)
     })();
     if let Err(error) = result {
@@ -15671,7 +16043,10 @@ fn valid_app_record_shape(app: &AppRecord) -> bool {
         && !app.display_name.trim().is_empty()
         && app.display_name.len() <= MAX_DISPLAY_NAME_BYTES
         && app.protocols.len() <= MAX_APP_PROTOCOLS
-        && app.protocols.iter().all(|protocol| validate_protocol(protocol))
+        && app
+            .protocols
+            .iter()
+            .all(|protocol| validate_protocol(protocol))
 }
 
 fn valid_device_record_shape(device: &DeviceRecord) -> bool {
@@ -15684,7 +16059,9 @@ fn valid_device_record_shape(device: &DeviceRecord) -> bool {
 
 fn valid_device_records(devices: &[DeviceRecord]) -> bool {
     if devices.len() > MAX_ACCOUNT_DEVICES
-        || devices.iter().any(|device| !valid_device_record_shape(device))
+        || devices
+            .iter()
+            .any(|device| !valid_device_record_shape(device))
     {
         return false;
     }
@@ -15700,7 +16077,10 @@ fn valid_device_pairing_request(request: &StoredDevicePairingRequest) -> bool {
         && request.platform.len() <= MAX_DEVICE_PLATFORM_BYTES
         && request.requested_at <= request.expires_at
         && request.code_hash.len() == 64
-        && request.code_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && request
+            .code_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn valid_account_record_shape(account: &AccountRecord) -> bool {
@@ -15741,6 +16121,10 @@ fn valid_tunnel_record_shape(tunnel: &TunnelRecord) -> bool {
         && tunnel.allowed.iter().all(valid_target_shape)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the limit check streams borrowed active IDs and revision maps without building an intermediate state object"
+)]
 fn tombstone_union_within_limit<'a, L, I>(
     local_tombstones: &'a BTreeMap<String, String>,
     incoming_tombstones: &'a BTreeMap<String, String>,
@@ -15878,7 +16262,10 @@ fn account_tombstone_merge_within_limits(
     check_section!(
         &local.app_tombstones,
         &incoming.app_tombstones,
-        state.apps.iter().map(|item| Cow::Borrowed(item.id.as_str())),
+        state
+            .apps
+            .iter()
+            .map(|item| Cow::Borrowed(item.id.as_str())),
         apps.iter().map(|item| Cow::Borrowed(item.id.as_str())),
         &local.apps,
         &incoming.apps,
@@ -15978,15 +16365,10 @@ fn account_tombstone_merge_within_limits(
     true
 }
 
-fn revision_map_within_limits(
-    revisions: &BTreeMap<String, String>,
-    max_entries: usize,
-) -> bool {
+fn revision_map_within_limits(revisions: &BTreeMap<String, String>, max_entries: usize) -> bool {
     revisions.len() <= max_entries
         && revisions.iter().all(|(entity, revision)| {
-            !entity.is_empty()
-                && entity.len() <= 4096
-                && revision.len() <= MAX_REVISION_BYTES
+            !entity.is_empty() && entity.len() <= 4096 && revision.len() <= MAX_REVISION_BYTES
         })
 }
 
@@ -16014,15 +16396,9 @@ fn valid_account_revision_shape(
     revision_map_within_limits(&entities.apps, MAX_ACCOUNT_APPS)
         && revision_map_within_limits(&entities.app_tombstones, MAX_REPLICATION_TOMBSTONES)
         && revision_map_within_limits(&entities.resources, MAX_ACCOUNT_RESOURCES)
-        && revision_map_within_limits(
-            &entities.resource_tombstones,
-            MAX_REPLICATION_TOMBSTONES,
-        )
+        && revision_map_within_limits(&entities.resource_tombstones, MAX_REPLICATION_TOMBSTONES)
         && revision_map_within_limits(&entities.people, MAX_ACCOUNT_PEOPLE)
-        && revision_map_within_limits(
-            &entities.people_tombstones,
-            MAX_REPLICATION_TOMBSTONES,
-        )
+        && revision_map_within_limits(&entities.people_tombstones, MAX_REPLICATION_TOMBSTONES)
         && revision_map_within_limits(
             &entities.connection_requests,
             MAX_PENDING_CONNECTION_REQUESTS,
@@ -16048,10 +16424,7 @@ fn valid_account_revision_shape(
             MAX_REPLICATION_TOMBSTONES,
         )
         && revision_map_within_limits(&entities.tunnels, MAX_ACCOUNT_TUNNELS)
-        && revision_map_within_limits(
-            &entities.tunnel_tombstones,
-            MAX_REPLICATION_TOMBSTONES,
-        )
+        && revision_map_within_limits(&entities.tunnel_tombstones, MAX_REPLICATION_TOMBSTONES)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16090,9 +16463,10 @@ fn valid_account_state_shape(
     }
     {
         let mut keys = HashSet::with_capacity(resources.len());
-        if resources.iter().any(|resource| {
-            !valid_resource_record_shape(resource) || !keys.insert(&resource.key)
-        }) {
+        if resources
+            .iter()
+            .any(|resource| !valid_resource_record_shape(resource) || !keys.insert(&resource.key))
+        {
             return false;
         }
     }
@@ -16175,7 +16549,9 @@ fn valid_file_revision_state(
     }) && tombstones.iter().all(|(storage_id, paths)| {
         allowed_storage_id(storage_id, allowed_storage_ids)
             && paths.len() <= MAX_RESOURCE_FILE_PATHS
-            && paths.iter().all(|path| path.len() <= MAX_RESOURCE_PATH_BYTES)
+            && paths
+                .iter()
+                .all(|path| path.len() <= MAX_RESOURCE_PATH_BYTES)
     })
 }
 
@@ -16250,33 +16626,32 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
     }
     drop(deletion_keys);
 
-    if !state.device_pairing_requests.iter().all(valid_device_pairing_request)
-        || !state.pending_pairing_commits.iter().all(|(device_id, code_hash)| {
-            validate_public_key(device_id).is_ok()
-                && code_hash.len() == 64
-                && code_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
+    if !state
+        .device_pairing_requests
+        .iter()
+        .all(valid_device_pairing_request)
+        || !state
+            .pending_pairing_commits
+            .iter()
+            .all(|(device_id, code_hash)| {
+                validate_public_key(device_id).is_ok()
+                    && code_hash.len() == 64
+                    && code_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
         || state.group_revisions.len() > MAX_ACCOUNT_GROUPS
         || state.group_tombstones.len() > MAX_REPLICATION_TOMBSTONES
-        || state.group_revision_sequences.len()
-            > MAX_ACCOUNT_GROUPS + MAX_REPLICATION_TOMBSTONES
+        || state.group_revision_sequences.len() > MAX_ACCOUNT_GROUPS + MAX_REPLICATION_TOMBSTONES
         || state.group_revisions.iter().any(|(group_id, revision)| {
-            group_id.is_empty()
-                || group_id.len() > 1024
-                || revision.len() > MAX_REVISION_BYTES
+            group_id.is_empty() || group_id.len() > 1024 || revision.len() > MAX_REVISION_BYTES
         })
         || state.group_tombstones.iter().any(|(group_id, revision)| {
-            group_id.is_empty()
-                || group_id.len() > 1024
-                || revision.len() > MAX_REVISION_BYTES
+            group_id.is_empty() || group_id.len() > 1024 || revision.len() > MAX_REVISION_BYTES
         })
-        || state.group_revision_sequences.keys().any(|group_id| {
-            group_id.is_empty() || group_id.len() > 1024
-        })
-        || !valid_fingerprint_map(
-            &state.account_entity_fingerprints.apps,
-            MAX_ACCOUNT_APPS,
-        )
+        || state
+            .group_revision_sequences
+            .keys()
+            .any(|group_id| group_id.is_empty() || group_id.len() > 1024)
+        || !valid_fingerprint_map(&state.account_entity_fingerprints.apps, MAX_ACCOUNT_APPS)
         || !valid_fingerprint_map(
             &state.account_entity_fingerprints.resources,
             MAX_ACCOUNT_RESOURCES,
@@ -16290,7 +16665,9 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
             MAX_PENDING_CONNECTION_REQUESTS,
         )
         || !valid_fingerprint_map(
-            &state.account_entity_fingerprints.pending_connection_decisions,
+            &state
+                .account_entity_fingerprints
+                .pending_connection_decisions,
             MAX_PENDING_CONNECTION_REQUESTS,
         )
         || !valid_fingerprint_map(
@@ -16307,7 +16684,9 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
             &state.account_state_fingerprints.resources,
             &state.account_state_fingerprints.people,
             &state.account_state_fingerprints.connection_requests,
-            &state.account_state_fingerprints.pending_connection_decisions,
+            &state
+                .account_state_fingerprints
+                .pending_connection_decisions,
             &state.account_state_fingerprints.pending_disconnects,
             &state.account_state_fingerprints.tunnels,
         ]
@@ -16321,7 +16700,12 @@ fn valid_persisted_state_shape(state: &ServiceState) -> bool {
         .resources
         .iter()
         .map(|resource| storage_id_bytes(&resource.key))
-        .chain(state.pending_resource_deletions.iter().map(storage_id_bytes))
+        .chain(
+            state
+                .pending_resource_deletions
+                .iter()
+                .map(storage_id_bytes),
+        )
         .collect::<HashSet<_>>();
     let max_scoped_resources = MAX_ACCOUNT_RESOURCES + MAX_PENDING_RESOURCE_DELETIONS;
     let valid_clock_map = |map: &BTreeMap<String, u64>| {
@@ -16383,7 +16767,8 @@ fn extend_pending_resource_deletions(existing: &mut Vec<ResourceKey>, additions:
         let mut seen = existing.iter().collect::<HashSet<_>>();
         additions
             .iter()
-            .filter_map(|key| seen.insert(key).then(|| key.clone()))
+            .filter(|&key| seen.insert(key))
+            .cloned()
             .collect::<Vec<_>>()
     };
     existing.extend(to_add);
@@ -16501,16 +16886,14 @@ fn file_mutation_bootstrap_guard_matches(
                 == resource_tombstone_revision
         }
         Some(FileMutationBootstrapGuard::Group { group_id, revision }) => {
-            state
-                .groups
-                .iter()
-                .any(|group| group.id == *group_id && group.resources.contains(&intent.resource.key))
-                && state
-                    .group_revisions
-                    .get(group_id)
-                    .map(String::as_str)
-                    .unwrap_or("")
-                    == revision
+            state.groups.iter().any(|group| {
+                group.id == *group_id && group.resources.contains(&intent.resource.key)
+            }) && state
+                .group_revisions
+                .get(group_id)
+                .map(String::as_str)
+                .unwrap_or("")
+                == revision
         }
         None => false,
     }
@@ -16518,12 +16901,12 @@ fn file_mutation_bootstrap_guard_matches(
 
 fn valid_file_mutation_intent(intent: &FileMutationIntent) -> bool {
     if !valid_resource_record_shape(&intent.resource)
-        || !matches!(intent.resource.kind, ResourceKind::Hyperdrive | ResourceKind::BlobStore)
-        || intent.path.len() > MAX_RESOURCE_PATH_BYTES
-        || !valid_resource_mutation_id(
-            &intent.mutation_id,
-            &storage_id(&intent.resource.key),
+        || !matches!(
+            intent.resource.kind,
+            ResourceKind::Hyperdrive | ResourceKind::BlobStore
         )
+        || intent.path.len() > MAX_RESOURCE_PATH_BYTES
+        || !valid_resource_mutation_id(&intent.mutation_id, &storage_id(&intent.resource.key))
         || intent
             .owner_to_insert
             .as_ref()
@@ -16531,14 +16914,18 @@ fn valid_file_mutation_intent(intent: &FileMutationIntent) -> bool {
     {
         return false;
     }
-    if intent.bootstrap_guard.as_ref().is_some_and(|guard| match guard {
-        FileMutationBootstrapGuard::Account {
-            resource_tombstone_revision,
-        } => resource_tombstone_revision.len() > MAX_REVISION_BYTES,
-        FileMutationBootstrapGuard::Group { group_id, revision } => {
-            group_id.len() > 1024 || revision.len() > MAX_REVISION_BYTES
-        }
-    }) {
+    if intent
+        .bootstrap_guard
+        .as_ref()
+        .is_some_and(|guard| match guard {
+            FileMutationBootstrapGuard::Account {
+                resource_tombstone_revision,
+            } => resource_tombstone_revision.len() > MAX_REVISION_BYTES,
+            FileMutationBootstrapGuard::Group { group_id, revision } => {
+                group_id.len() > 1024 || revision.len() > MAX_REVISION_BYTES
+            }
+        })
+    {
         return false;
     }
     match &intent.operation {
@@ -16578,13 +16965,13 @@ fn encode_file_mutation_intent(
             .try_reserve_exact(TAG_BYTES)
             .map_err(|error| format!("reserve file-mutation intent tag: {error}"))?;
         let cipher = XChaCha20Poly1305::new(key.into());
-        let tag = cipher
-            .encrypt_in_place_detached(
-                XNonce::from_slice(&nonce),
-                FILE_MUTATION_INTENT_AAD,
-                &mut bytes[prefix.len()..],
-            )
-            .map_err(|_| "encrypt file-mutation intent".to_string())?;
+        let tag = xchacha_encrypt_detached(
+            &cipher,
+            &nonce,
+            FILE_MUTATION_INTENT_AAD,
+            &mut bytes[prefix.len()..],
+        )
+        .map_err(|_| "encrypt file-mutation intent".to_string())?;
         bytes.extend_from_slice(tag.as_slice());
         Ok(bytes)
     } else {
@@ -16610,14 +16997,14 @@ fn decode_file_mutation_intent(
         let mut tag = [0u8; TAG_BYTES];
         tag.copy_from_slice(&bytes[ciphertext_end..]);
         let cipher = XChaCha20Poly1305::new(key.into());
-        cipher
-            .decrypt_in_place_detached(
-                XNonce::from_slice(&nonce),
-                FILE_MUTATION_INTENT_AAD,
-                &mut bytes[header_bytes..ciphertext_end],
-                chacha20poly1305::Tag::from_slice(&tag),
-            )
-            .map_err(|_| "decrypt file-mutation intent: invalid account key".to_string())?;
+        xchacha_decrypt_detached(
+            &cipher,
+            &nonce,
+            FILE_MUTATION_INTENT_AAD,
+            &mut bytes[header_bytes..ciphertext_end],
+            &tag,
+        )
+        .map_err(|_| "decrypt file-mutation intent: invalid account key".to_string())?;
         let intent = serde_json::from_slice(&bytes[header_bytes..ciphertext_end])
             .map_err(|error| format!("decode file-mutation intent: {error}"))?;
         return Ok(intent);
@@ -16656,10 +17043,7 @@ fn missing_directory_chain(path: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(unix)]
-fn sync_created_directory_entries(
-    missing: &[PathBuf],
-    context: &str,
-) -> Result<(), String> {
+fn sync_created_directory_entries(missing: &[PathBuf], context: &str) -> Result<(), String> {
     for directory in missing.iter().rev() {
         let parent = directory
             .parent()
@@ -16769,10 +17153,8 @@ fn persist_file_mutation_intent(
     if temporary_created {
         let _ = std::fs::remove_file(&temporary);
     }
-    if result.is_err() && final_created {
-        if std::fs::remove_file(&final_path).is_ok() {
-            let _ = sync_file_mutation_intent_directory(&directory);
-        }
+    if result.is_err() && final_created && std::fs::remove_file(&final_path).is_ok() {
+        let _ = sync_file_mutation_intent_directory(&directory);
     }
     result?;
     Ok(FileMutationIntentHandle { path: final_path })
@@ -16853,9 +17235,7 @@ fn visit_file_mutation_intent_paths(
         }
         visit(entry.path(), path_key);
     }
-    if removed_temporary
-        && let Err(error) = sync_file_mutation_intent_directory(&directory)
-    {
+    if removed_temporary && let Err(error) = sync_file_mutation_intent_directory(&directory) {
         tracing::warn!(%error, "failed to sync cleanup of abandoned file-mutation temporaries");
     }
     Ok(())
@@ -16960,8 +17340,8 @@ fn load_state(base_path: &Path, key: Option<&[u8; 32]>) -> Result<ServiceState, 
     if !path.exists() {
         return Ok(ServiceState::default());
     }
-    let mut file = std::fs::File::open(&path)
-        .map_err(|error| format!("open service registry: {error}"))?;
+    let mut file =
+        std::fs::File::open(&path).map_err(|error| format!("open service registry: {error}"))?;
     let file_len = file
         .metadata()
         .map_err(|error| format!("inspect service registry: {error}"))?
@@ -16987,14 +17367,13 @@ fn load_state(base_path: &Path, key: Option<&[u8; 32]>) -> Result<ServiceState, 
     if prefix_len == prefix.len() && &prefix == ENCRYPTED_REGISTRY_V2_MAGIC {
         let key = key.ok_or_else(|| "service registry is locked".to_string())?;
         let mut nonce_prefix = [0_u8; ENCRYPTED_REGISTRY_V2_NONCE_PREFIX_BYTES];
-        file.read_exact(&mut nonce_prefix)
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                    "encrypted service registry is truncated".to_string()
-                } else {
-                    format!("read service registry header: {error}")
-                }
-            })?;
+        file.read_exact(&mut nonce_prefix).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                "encrypted service registry is truncated".to_string()
+            } else {
+                format!("read service registry header: {error}")
+            }
+        })?;
         let reader = EncryptedRegistryV2Reader::new(file, key, nonce_prefix);
         return serde_json::from_reader(reader)
             .map_err(|error| format!("decode service registry: {error}"));
@@ -17023,14 +17402,14 @@ fn load_state(base_path: &Path, key: Option<&[u8; 32]>) -> Result<ServiceState, 
         let mut tag = [0u8; TAG_BYTES];
         tag.copy_from_slice(&bytes[plaintext_end..]);
         let cipher = XChaCha20Poly1305::new(key.into());
-        cipher
-            .decrypt_in_place_detached(
-                XNonce::from_slice(&nonce),
-                b"",
-                &mut bytes[HEADER_BYTES..plaintext_end],
-                chacha20poly1305::Tag::from_slice(&tag),
-            )
-            .map_err(|_| "decrypt service registry: invalid account key".to_string())?;
+        xchacha_decrypt_detached(
+            &cipher,
+            &nonce,
+            b"",
+            &mut bytes[HEADER_BYTES..plaintext_end],
+            &tag,
+        )
+        .map_err(|_| "decrypt service registry: invalid account key".to_string())?;
         return serde_json::from_slice(&bytes[HEADER_BYTES..plaintext_end])
             .map_err(|error| format!("decode service registry: {error}"));
     }
@@ -17080,12 +17459,9 @@ fn persist_state(
             .map_err(|error| format!("create registry temporary file: {error}"))?;
         temporary_created = true;
         if let Some(key) = key {
-            let mut writer = EncryptedRegistryV2Writer::new(
-                &mut file,
-                key,
-                MAX_SERVICE_REGISTRY_BYTES,
-            )
-            .map_err(|error| format!("initialize encrypted registry: {error}"))?;
+            let mut writer =
+                EncryptedRegistryV2Writer::new(&mut file, key, MAX_SERVICE_REGISTRY_BYTES)
+                    .map_err(|error| format!("initialize encrypted registry: {error}"))?;
             serde_json::to_writer(&mut writer, state).map_err(|error| {
                 format!(
                     "encode encrypted registry within {} byte limit: {error}",
@@ -17149,8 +17525,7 @@ fn persist_state(
             }
         }
         #[cfg(not(windows))]
-        std::fs::rename(&temporary, &path)
-            .map_err(|error| format!("commit registry: {error}"))?;
+        std::fs::rename(&temporary, &path).map_err(|error| format!("commit registry: {error}"))?;
 
         if let Err(error) = sync_service_state_directory(base_path) {
             // rename(2) has already made the new registry authoritative. Directory fsync
@@ -17192,7 +17567,10 @@ async fn encode_kv_operation(
     let writer = decode_public_key(&writer_id)?;
     let storage = storage_id(resource);
     let legacy_floor = state.next_mutation_sequence;
-    let counter = state.kv_revision_sequences.entry(storage).or_insert(legacy_floor);
+    let counter = state
+        .kv_revision_sequences
+        .entry(storage)
+        .or_insert(legacy_floor);
     *counter = counter
         .checked_add(1)
         .ok_or_else(|| "kv mutation sequence exhausted".to_string())?;
@@ -17207,7 +17585,6 @@ async fn encode_kv_operation(
     .map_err(|error| error.to_string())?;
     operation.encode().map_err(|error| error.to_string())
 }
-
 
 fn encode_peer_frame(frame: &PeerFrame) -> Result<Vec<u8>, String> {
     serialize_with_limit(frame, centeral_core::protocol::MAX_FRAME_SIZE)
@@ -17395,7 +17772,7 @@ mod tests {
             small
         );
 
-        let oversized = vec!["x".repeat(MAX_LIST_RESPONSE_BYTES)];
+        let oversized = ["x".repeat(MAX_LIST_RESPONSE_BYTES)];
         assert!(matches!(
             bounded_list_response(oversized.iter(), "test list"),
             Err(Response::Error { code, .. }) if code == "response_limit"
@@ -17470,7 +17847,10 @@ mod tests {
             resources: Vec::new(),
             created_at: 1,
         });
-        state.legacy_mutation_clocks.insert_id("unrelated-mutation").unwrap();
+        state
+            .legacy_mutation_clocks
+            .insert_id("unrelated-mutation")
+            .unwrap();
         state.event_bytes.insert("app".into(), 4096);
         let resource = ResourceRecord {
             key: ResourceKey {
@@ -17497,8 +17877,10 @@ mod tests {
 
     #[test]
     fn borrowed_account_state_size_matches_real_peer_frame() {
-        let mut state = ServiceState::default();
-        state.account_state_revision = "01".repeat(48);
+        let mut state = ServiceState {
+            account_state_revision: "01".repeat(48),
+            ..ServiceState::default()
+        };
         state.apps.push(AppRecord {
             id: "app".into(),
             display_name: "App".into(),
@@ -17555,8 +17937,12 @@ mod tests {
         let mut state = ServiceState::default();
         state.resources.push(resource.clone());
         state.groups.push(group.clone());
-        state.resource_owners.insert(owner_key.clone(), owner.clone());
-        state.group_revisions.insert(group.id.clone(), "revision".into());
+        state
+            .resource_owners
+            .insert(owner_key.clone(), owner.clone());
+        state
+            .group_revisions
+            .insert(group.id.clone(), "revision".into());
 
         let owned = PeerFrame::GroupSync {
             group: group.clone(),
@@ -17671,7 +18057,8 @@ mod tests {
             datagram: false,
         };
         assert_eq!(
-            serialize_with_limit(&borrowed_session, centeral_core::protocol::MAX_FRAME_SIZE).unwrap(),
+            serialize_with_limit(&borrowed_session, centeral_core::protocol::MAX_FRAME_SIZE)
+                .unwrap(),
             encode_peer_frame(&owned_session).unwrap()
         );
     }
@@ -17702,7 +18089,10 @@ mod tests {
         );
         remember_resource_mutation(&mut state, "resource", &revision);
         assert_eq!(state.next_mutation_sequence, 7);
-        assert_eq!(state.resource_mutation_sequences.get("resource"), Some(&0xff));
+        assert_eq!(
+            state.resource_mutation_sequences.get("resource"),
+            Some(&0xff)
+        );
     }
 
     #[test]
@@ -17710,10 +18100,34 @@ mod tests {
         let first_storage = "aa".repeat(32);
         let second_storage = "bb".repeat(32);
         let ids = serde_json::json!([
-            format!("{:016x}{}{}{}", 3_u64, "11".repeat(32), first_storage, "22".repeat(8)),
-            format!("{:016x}{}{}{}", 9_u64, "33".repeat(32), first_storage, "44".repeat(8)),
-            format!("{:016x}{}{}{}", 4_u64, "55".repeat(32), first_storage, "66".repeat(8)),
-            format!("{:016x}{}{}{}", 7_u64, "77".repeat(32), second_storage, "88".repeat(8)),
+            format!(
+                "{:016x}{}{}{}",
+                3_u64,
+                "11".repeat(32),
+                first_storage,
+                "22".repeat(8)
+            ),
+            format!(
+                "{:016x}{}{}{}",
+                9_u64,
+                "33".repeat(32),
+                first_storage,
+                "44".repeat(8)
+            ),
+            format!(
+                "{:016x}{}{}{}",
+                4_u64,
+                "55".repeat(32),
+                first_storage,
+                "66".repeat(8)
+            ),
+            format!(
+                "{:016x}{}{}{}",
+                7_u64,
+                "77".repeat(32),
+                second_storage,
+                "88".repeat(8)
+            ),
             "99".repeat(32),
             "not-a-mutation-id",
         ]);
@@ -17800,7 +18214,11 @@ mod tests {
         let key = [9u8; 32];
         let encrypted = encode_file_mutation_intent(&intent, Some(&key)).unwrap();
         assert!(encrypted.starts_with(FILE_MUTATION_INTENT_MAGIC));
-        assert!(!encrypted.windows(intent.path.len()).any(|window| window == intent.path.as_bytes()));
+        assert!(
+            !encrypted
+                .windows(intent.path.len())
+                .any(|window| window == intent.path.as_bytes())
+        );
         let decoded = decode_file_mutation_intent(encrypted.clone(), Some(&key)).unwrap();
         assert_eq!(decoded.path, intent.path);
         assert_eq!(decoded.mutation_id, intent.mutation_id);
@@ -17817,14 +18235,21 @@ mod tests {
         let resource = test_file_resource_record(&"33".repeat(32));
         let first = test_file_intent(resource.clone(), 1);
         let handle = persist_file_mutation_intent(temp.path(), None, &first).unwrap();
-        assert_eq!(load_file_mutation_intents(temp.path(), None).unwrap().len(), 1);
+        assert_eq!(
+            load_file_mutation_intents(temp.path(), None).unwrap().len(),
+            1
+        );
 
         let second = test_file_intent(resource, 2);
         assert!(persist_file_mutation_intent(temp.path(), None, &second).is_err());
         clear_file_mutation_intent(&handle).unwrap();
         let second_handle = persist_file_mutation_intent(temp.path(), None, &second).unwrap();
         clear_file_mutation_intent(&second_handle).unwrap();
-        assert!(load_file_mutation_intents(temp.path(), None).unwrap().is_empty());
+        assert!(
+            load_file_mutation_intents(temp.path(), None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17907,14 +18332,20 @@ mod tests {
 
         service.recover_file_mutation_intents().await.unwrap();
         assert!(!backend_path.exists());
-        assert!(load_file_mutation_intents(temp.path(), None).unwrap().is_empty());
-        assert!(!service
-            .state
-            .lock()
-            .await
-            .resources
-            .iter()
-            .any(|item| item.key == resource.key));
+        assert!(
+            load_file_mutation_intents(temp.path(), None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !service
+                .state
+                .lock()
+                .await
+                .resources
+                .iter()
+                .any(|item| item.key == resource.key)
+        );
     }
 
     #[tokio::test]
@@ -17973,13 +18404,15 @@ mod tests {
         persist_file_mutation_intent(temp.path(), None, &valid).unwrap();
 
         service.recover_file_mutation_intents().await.unwrap();
-        assert!(service
-            .state
-            .lock()
-            .await
-            .resources
-            .iter()
-            .any(|item| item.key == resource.key));
+        assert!(
+            service
+                .state
+                .lock()
+                .await
+                .resources
+                .iter()
+                .any(|item| item.key == resource.key)
+        );
         assert!(backend_path.exists());
         match service
             .backends
@@ -17990,7 +18423,11 @@ mod tests {
             FileResult::Value(Some(bytes)) => assert_eq!(bytes, b"hello"),
             _ => panic!("valid sibling intent lost its backend"),
         }
-        assert!(load_file_mutation_intents(temp.path(), None).unwrap().is_empty());
+        assert!(
+            load_file_mutation_intents(temp.path(), None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -18007,10 +18444,10 @@ mod tests {
         // bootstrap. Only a tombstone for this resource generation does.
         state.account_state_revision = "unrelated-change".into();
         assert!(file_mutation_bootstrap_guard_matches(&state, &intent));
-        state.account_entity_revisions.resource_tombstones.insert(
-            resource_entity_id(&resource.key),
-            "deleted".into(),
-        );
+        state
+            .account_entity_revisions
+            .resource_tombstones
+            .insert(resource_entity_id(&resource.key), "deleted".into());
         assert!(!file_mutation_bootstrap_guard_matches(&state, &intent));
         state.account_entity_revisions.resource_tombstones.clear();
 
@@ -18074,7 +18511,11 @@ mod tests {
             .reconcile_committed_file_mutation_intent(&resource, &intent.path)
             .await
             .unwrap();
-        assert!(load_file_mutation_intents(temp.path(), None).unwrap().is_empty());
+        assert!(
+            load_file_mutation_intents(temp.path(), None)
+                .unwrap()
+                .is_empty()
+        );
         let persisted = load_state(temp.path(), None).unwrap();
         assert_eq!(
             persisted
@@ -18142,13 +18583,19 @@ mod tests {
                     .and_then(|paths| paths.get(&intent.path)),
                 Some(&mutation_id)
             );
-            assert!(!state
-                .file_tombstones
-                .get(&storage)
-                .is_some_and(|paths| paths.contains(&intent.path)));
+            assert!(
+                !state
+                    .file_tombstones
+                    .get(&storage)
+                    .is_some_and(|paths| paths.contains(&intent.path))
+            );
             assert_eq!(state.resource_mutation_sequences.get(&storage), Some(&7));
         }
-        assert!(load_file_mutation_intents(temp.path(), None).unwrap().is_empty());
+        assert!(
+            load_file_mutation_intents(temp.path(), None)
+                .unwrap()
+                .is_empty()
+        );
         match reopened
             .backends
             .file(backend_path, FileOperation::Get(intent.path))
@@ -18194,12 +18641,18 @@ mod tests {
         reopened.recover_file_mutation_intents().await.unwrap();
         let storage = storage_id(&resource.key);
         let state = reopened.state.lock().await;
-        assert!(state
-            .file_revisions
-            .get(&storage)
-            .is_none_or(|paths| !paths.contains_key(&intent.path)));
+        assert!(
+            state
+                .file_revisions
+                .get(&storage)
+                .is_none_or(|paths| !paths.contains_key(&intent.path))
+        );
         drop(state);
-        assert!(load_file_mutation_intents(temp.path(), None).unwrap().is_empty());
+        assert!(
+            load_file_mutation_intents(temp.path(), None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -18442,11 +18895,15 @@ mod tests {
         ));
         assert!(CenteralService::resource_chunk_kind_matches(
             ResourceKind::Hyperdrive,
-            &ResourceMutationChunkKind::FilePut { path: "file".into() },
+            &ResourceMutationChunkKind::FilePut {
+                path: "file".into()
+            },
         ));
         assert!(!CenteralService::resource_chunk_kind_matches(
             ResourceKind::AppendOnlyLog,
-            &ResourceMutationChunkKind::FilePut { path: "file".into() },
+            &ResourceMutationChunkKind::FilePut {
+                path: "file".into()
+            },
         ));
     }
 
@@ -18525,7 +18982,9 @@ mod tests {
         local_tombstones.insert("resurrect".into(), "1".into());
         local_tombstones.remove("dead-0");
         let local_active = ["replace".to_string()].into_iter().collect::<BTreeSet<_>>();
-        let incoming_active = ["resurrect".to_string()].into_iter().collect::<BTreeSet<_>>();
+        let incoming_active = ["resurrect".to_string()]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
         let local_revisions = [("replace".to_string(), "1".to_string())]
             .into_iter()
             .collect::<BTreeMap<_, _>>();
@@ -18570,12 +19029,7 @@ mod tests {
             next_mutation_sequence: 11,
             ..ServiceState::default()
         };
-        let revision = format!(
-            "{:016x}{}{}",
-            0x100_u64,
-            "bb".repeat(32),
-            "cc".repeat(8)
-        );
+        let revision = format!("{:016x}{}{}", 0x100_u64, "bb".repeat(32), "cc".repeat(8));
         advance_group_revision_clock(&mut state, "group", &revision);
         assert_eq!(state.next_mutation_sequence, 11);
         assert_eq!(state.group_revision_sequences.get("group"), Some(&0x100));
@@ -18591,53 +19045,61 @@ mod tests {
         });
         let events = state.events.entry("events.app".into()).or_default();
         for sequence in 0..=MAX_EVENTS_PER_APP as u64 {
-            events.push_back(EventRecord {
-                sequence,
-                created_at: sequence,
-                event: Event::NotificationDelivered { tag: None },
-            }.into());
+            events.push_back(
+                EventRecord {
+                    sequence,
+                    created_at: sequence,
+                    event: Event::NotificationDelivered { tag: None },
+                }
+                .into(),
+            );
         }
-        events.push_back(EventRecord {
-            sequence: 99_999,
-            created_at: 0,
-            event: Event::Message {
-                from: hex::encode([1u8; 32]),
-                target: Target::device(hex::encode([2u8; 32])),
-                protocol: "events.test".into(),
-                payload: vec![0; MAX_EVENT_BYTES_PER_APP + 1],
-            },
-        }.into());
+        events.push_back(
+            EventRecord {
+                sequence: 99_999,
+                created_at: 0,
+                event: Event::Message {
+                    from: hex::encode([1u8; 32]),
+                    target: Target::device(hex::encode([2u8; 32])),
+                    protocol: "events.test".into(),
+                    payload: vec![0; MAX_EVENT_BYTES_PER_APP + 1],
+                },
+            }
+            .into(),
+        );
         state.events.insert(
             "removed.app".into(),
             VecDeque::from([EventRecord {
                 sequence: 1,
                 created_at: 1,
                 event: Event::NotificationDelivered { tag: None },
-            }.into()]),
+            }
+            .into()]),
         );
 
         assert!(sanitize_persisted_events(&mut state));
         assert!(!state.events.contains_key("removed.app"));
         let events = state.events.get("events.app").unwrap();
-        assert!(!events.is_empty(), "oversized tail must not erase valid persisted history");
+        assert!(
+            !events.is_empty(),
+            "oversized tail must not erase valid persisted history"
+        );
         assert!(events.iter().all(|record| record.sequence != 99_999));
         assert!(events.len() <= MAX_EVENTS_PER_APP);
         let payload_bytes = events.iter().fold(0usize, |total, record| {
             total.saturating_add(event_record_bytes(record))
         });
         assert!(payload_bytes <= MAX_EVENT_BYTES_PER_APP);
-        assert_eq!(state.event_bytes.get("events.app").copied().unwrap_or(0), payload_bytes);
+        assert_eq!(
+            state.event_bytes.get("events.app").copied().unwrap_or(0),
+            payload_bytes
+        );
         assert_eq!(state.event_total_bytes, payload_bytes);
     }
 
     #[test]
     fn stored_event_record_preserves_sdk_wire_shape_and_cached_size() {
-        for (sequence, created_at) in [
-            (0, 0),
-            (9, 99),
-            (10, 100),
-            (u64::MAX, u64::MAX),
-        ] {
+        for (sequence, created_at) in [(0, 0), (9, 99), (10, 100), (u64::MAX, u64::MAX)] {
             let sdk = EventRecord {
                 sequence,
                 created_at,
@@ -18694,7 +19156,9 @@ mod tests {
         push_event(
             &mut state,
             "events.app",
-            Event::NotificationDelivered { tag: Some("keep".into()) },
+            Event::NotificationDelivered {
+                tag: Some("keep".into()),
+            },
         );
         let before = state.events.get("events.app").cloned().unwrap();
         let before_bytes = state.event_bytes.get("events.app").copied();
@@ -18752,7 +19216,9 @@ mod tests {
         push_event(
             &mut state,
             "events.app",
-            Event::NotificationDelivered { tag: Some("new".into()) },
+            Event::NotificationDelivered {
+                tag: Some("new".into()),
+            },
         );
 
         assert_eq!(state.event_total_bytes, MAX_EVENT_BYTES_TOTAL);
@@ -18766,7 +19232,9 @@ mod tests {
         push_event(
             &mut state,
             "producer.app",
-            Event::NotificationDelivered { tag: Some("old".into()) },
+            Event::NotificationDelivered {
+                tag: Some("old".into()),
+            },
         );
         let previous_events = state.events.get("producer.app").cloned().unwrap();
         let previous_bytes = state.event_bytes.get("producer.app").copied().unwrap();
@@ -18849,7 +19317,9 @@ mod tests {
             Event::SessionChanged(SessionRecord {
                 id: "session".into(),
                 owner_app: "app".into(),
-                target: Target::Account { public_key: "11".repeat(32) },
+                target: Target::Account {
+                    public_key: "11".repeat(32),
+                },
                 protocol: "app.test".into(),
                 transport: SessionTransport::ReliableStream,
                 status: SessionStatus::Open,
@@ -18880,38 +19350,47 @@ mod tests {
 
     #[test]
     fn session_capacity_prunes_oldest_terminal_history() {
-        let mut state = ServiceState::default();
-        state.sessions = (0..MAX_DURABLE_SESSIONS)
-            .map(|index| {
-                let status = if index == 3 {
-                    SessionStatus::Closed
-                } else {
-                    SessionStatus::Open
-                };
-                test_session(format!("session-{index}"), status, index as u64)
-            })
-            .collect();
+        let mut state = ServiceState {
+            sessions: (0..MAX_DURABLE_SESSIONS)
+                .map(|index| {
+                    let status = if index == 3 {
+                        SessionStatus::Closed
+                    } else {
+                        SessionStatus::Open
+                    };
+                    test_session(format!("session-{index}"), status, index as u64)
+                })
+                .collect(),
+            ..ServiceState::default()
+        };
         state.session_routes.insert("session-3".into(), Vec::new());
 
         assert!(CenteralService::ensure_session_capacity(&mut state).is_some());
         assert_eq!(state.sessions.len(), MAX_DURABLE_SESSIONS - 1);
-        assert!(!state.sessions.iter().any(|session| session.id == "session-3"));
+        assert!(
+            !state
+                .sessions
+                .iter()
+                .any(|session| session.id == "session-3")
+        );
         assert!(!state.session_routes.contains_key("session-3"));
     }
 
     #[test]
     fn new_session_rollback_restores_capacity_eviction_and_event_queue() {
-        let mut state = ServiceState::default();
-        state.sessions = (0..MAX_DURABLE_SESSIONS)
-            .map(|index| {
-                let status = if index == 3 {
-                    SessionStatus::Closed
-                } else {
-                    SessionStatus::Open
-                };
-                test_session(format!("session-{index}"), status, index as u64)
-            })
-            .collect();
+        let mut state = ServiceState {
+            sessions: (0..MAX_DURABLE_SESSIONS)
+                .map(|index| {
+                    let status = if index == 3 {
+                        SessionStatus::Closed
+                    } else {
+                        SessionStatus::Open
+                    };
+                    test_session(format!("session-{index}"), status, index as u64)
+                })
+                .collect(),
+            ..ServiceState::default()
+        };
         let removed_routes = vec![SessionRoute {
             account_public_key: "22".repeat(32),
             device_id: None,
@@ -18924,7 +19403,9 @@ mod tests {
         push_event(
             &mut state,
             "test.app",
-            Event::NotificationDelivered { tag: Some("old".into()) },
+            Event::NotificationDelivered {
+                tag: Some("old".into()),
+            },
         );
         let previous_sequence = state.next_event_sequence;
         let previous_events = state.events.get("test.app").cloned();
@@ -18970,11 +19451,7 @@ mod tests {
     #[test]
     fn session_mutation_rollback_restores_exact_prior_state() {
         let mut state = ServiceState::default();
-        let original_session = test_session(
-            "rollback-session".into(),
-            SessionStatus::Requested,
-            7,
-        );
+        let original_session = test_session("rollback-session".into(), SessionStatus::Requested, 7);
         let original_routes = vec![SessionRoute {
             account_public_key: "22".repeat(32),
             device_id: Some("33".repeat(32)),
@@ -18999,8 +19476,7 @@ mod tests {
         let mut rollback = SessionMutationRollback::default();
         rollback.snapshot(&state, &original_session.id);
         state.sessions[0].status = SessionStatus::Open;
-        state.session_routes.get_mut(&original_session.id).unwrap()[0].status =
-            SessionStatus::Open;
+        state.session_routes.get_mut(&original_session.id).unwrap()[0].status = SessionStatus::Open;
         let changed = state.sessions[0].clone();
         rollback.events.push(push_event_with_rollback(
             &mut state,
@@ -19082,12 +19558,22 @@ mod tests {
         let before_event_bytes = state.event_bytes.clone();
 
         let mut rollback = SessionMutationRollback::default();
-        let closed = CenteralService::close_account_routes(&mut state, &"55".repeat(32), Some(&mut rollback));
+        let closed = CenteralService::close_account_routes(
+            &mut state,
+            &"55".repeat(32),
+            Some(&mut rollback),
+        );
 
         assert_eq!(closed.len(), 1);
         assert_eq!(state.sessions[0].status, SessionStatus::Closed);
-        assert_eq!(state.session_routes["live-route"][0].status, SessionStatus::Closed);
-        assert_eq!(state.session_routes["orphan-route"][0].status, SessionStatus::Closed);
+        assert_eq!(
+            state.session_routes["live-route"][0].status,
+            SessionStatus::Closed
+        );
+        assert_eq!(
+            state.session_routes["orphan-route"][0].status,
+            SessionStatus::Closed
+        );
 
         rollback.restore(&mut state);
         assert_eq!(serde_json::to_value(&state).unwrap(), before);
@@ -19108,9 +19594,7 @@ mod tests {
         let duplicate = routes[0].clone();
         state.session_routes.insert("session".into(), routes);
         assert!(CenteralService::session_route_capacity_available(
-            &state,
-            "session",
-            &duplicate,
+            &state, "session", &duplicate,
         ));
         let new_route = SessionRoute {
             account_public_key: "ff".repeat(32),
@@ -19119,9 +19603,7 @@ mod tests {
             status: SessionStatus::Requested,
         };
         assert!(!CenteralService::session_route_capacity_available(
-            &state,
-            "session",
-            &new_route,
+            &state, "session", &new_route,
         ));
     }
 
@@ -19148,7 +19630,9 @@ mod tests {
         for terminal in [SessionStatus::Rejected, SessionStatus::Closed] {
             let mut existing = base.clone();
             existing.status = terminal;
-            assert!(!CenteralService::same_live_session_request(&existing, &base));
+            assert!(!CenteralService::same_live_session_request(
+                &existing, &base
+            ));
         }
 
         let mut changed = base.clone();
@@ -19205,9 +19689,15 @@ mod tests {
             .handle_connection_request(peer, Some("self request".into()))
             .await;
 
-        assert!(!service.state.lock().await.connection_requests.iter().any(|request| {
-            request.public_key == local_account
-        }));
+        assert!(
+            !service
+                .state
+                .lock()
+                .await
+                .connection_requests
+                .iter()
+                .any(|request| { request.public_key == local_account })
+        );
     }
 
     #[tokio::test]
@@ -19223,7 +19713,9 @@ mod tests {
             .insert(peer, account.clone());
         {
             let mut state = service.state.lock().await;
-            state.pending_connection_decisions.insert(account.clone(), true);
+            state
+                .pending_connection_decisions
+                .insert(account.clone(), true);
             service.persist(&state).unwrap();
         }
 
@@ -19239,12 +19731,14 @@ mod tests {
         );
 
         service.handle_connection_decision_ack(peer, true).await;
-        assert!(!service
-            .state
-            .lock()
-            .await
-            .pending_connection_decisions
-            .contains_key(&account));
+        assert!(
+            !service
+                .state
+                .lock()
+                .await
+                .pending_connection_decisions
+                .contains_key(&account)
+        );
         let reloaded = load_state(temp.path(), None).unwrap();
         assert!(!reloaded.pending_connection_decisions.contains_key(&account));
     }
@@ -19255,19 +19749,46 @@ mod tests {
         let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
         let peer = [8_u8; 32];
         let account = "33".repeat(32);
-        service.peer_accounts.write().unwrap().insert(peer, account.clone());
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(peer, account.clone());
         {
             let mut state = service.state.lock().await;
-            state.pending_disconnects.insert(account.clone(), "disconnect-1".into());
+            state
+                .pending_disconnects
+                .insert(account.clone(), "disconnect-1".into());
             service.persist(&state).unwrap();
         }
 
         service.handle_disconnect_ack(peer, "wrong").await;
-        assert_eq!(service.state.lock().await.pending_disconnects.get(&account).map(String::as_str), Some("disconnect-1"));
+        assert_eq!(
+            service
+                .state
+                .lock()
+                .await
+                .pending_disconnects
+                .get(&account)
+                .map(String::as_str),
+            Some("disconnect-1")
+        );
 
         service.handle_disconnect_ack(peer, "disconnect-1").await;
-        assert!(!service.state.lock().await.pending_disconnects.contains_key(&account));
-        assert!(!load_state(temp.path(), None).unwrap().pending_disconnects.contains_key(&account));
+        assert!(
+            !service
+                .state
+                .lock()
+                .await
+                .pending_disconnects
+                .contains_key(&account)
+        );
+        assert!(
+            !load_state(temp.path(), None)
+                .unwrap()
+                .pending_disconnects
+                .contains_key(&account)
+        );
     }
 
     #[tokio::test]
@@ -19347,7 +19868,13 @@ mod tests {
             Some(&account)
         );
         assert_eq!(
-            service.state.lock().await.pending_disconnects.get(&account).map(String::as_str),
+            service
+                .state
+                .lock()
+                .await
+                .pending_disconnects
+                .get(&account)
+                .map(String::as_str),
             Some("local-disconnect")
         );
     }
@@ -19392,9 +19919,15 @@ mod tests {
             .await;
 
         let state = service.state.lock().await;
-        assert_eq!(state.pending_connection_decisions.get(&local_account), Some(&true));
         assert_eq!(
-            state.pending_disconnects.get(&local_account).map(String::as_str),
+            state.pending_connection_decisions.get(&local_account),
+            Some(&true)
+        );
+        assert_eq!(
+            state
+                .pending_disconnects
+                .get(&local_account)
+                .map(String::as_str),
             Some("own-disconnect")
         );
     }
@@ -19404,7 +19937,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
         let account = "33".repeat(32);
-        service.inject_connection_request(&account, Some("hello".into())).await.unwrap();
+        service
+            .inject_connection_request(&account, Some("hello".into()))
+            .await
+            .unwrap();
 
         assert_eq!(
             service
@@ -19420,8 +19956,16 @@ mod tests {
         );
 
         let state = service.state.lock().await;
-        assert!(state.connection_requests.iter().all(|request| request.public_key != account));
-        assert_eq!(state.pending_connection_decisions.get(&account), Some(&true));
+        assert!(
+            state
+                .connection_requests
+                .iter()
+                .all(|request| request.public_key != account)
+        );
+        assert_eq!(
+            state.pending_connection_decisions.get(&account),
+            Some(&true)
+        );
         assert!(state.people.iter().any(|person| {
             person.public_key == account && person.status == ConnectionStatus::Connected
         }));
@@ -19458,7 +20002,9 @@ mod tests {
                 transport: TunnelTransport::Tcp,
                 host: "127.0.0.1".into(),
                 port: 22,
-                allowed: vec![Target::Group { group_id: "group".into() }],
+                allowed: vec![Target::Group {
+                    group_id: "group".into(),
+                }],
             });
             state.sessions.push(SessionRecord {
                 id: "incoming-tunnel".into(),
@@ -19549,7 +20095,9 @@ mod tests {
                 transport: TunnelTransport::Tcp,
                 host: "127.0.0.1".into(),
                 port: 22,
-                allowed: vec![Target::Group { group_id: "group".into() }],
+                allowed: vec![Target::Group {
+                    group_id: "group".into(),
+                }],
             });
             state.sessions.push(SessionRecord {
                 id: "incoming-tunnel".into(),
@@ -19636,7 +20184,9 @@ mod tests {
                 transport: TunnelTransport::Tcp,
                 host: "127.0.0.1".into(),
                 port: 22,
-                allowed: vec![Target::Group { group_id: "group".into() }],
+                allowed: vec![Target::Group {
+                    group_id: "group".into(),
+                }],
             });
             state.sessions.push(SessionRecord {
                 id: "incoming-tunnel".into(),
@@ -19701,12 +20251,16 @@ mod tests {
                 transport: TunnelTransport::Tcp,
                 host: "127.0.0.1".into(),
                 port: 22,
-                allowed: vec![Target::Group { group_id: "gone".into() }],
+                allowed: vec![Target::Group {
+                    group_id: "gone".into(),
+                }],
             });
             state.sessions.push(SessionRecord {
                 id: "incoming-tunnel".into(),
                 owner_app: "tunnel.app".into(),
-                target: Target::Account { public_key: local.clone() },
+                target: Target::Account {
+                    public_key: local.clone(),
+                },
                 protocol: "centeral.tunnel.tcp".into(),
                 transport: SessionTransport::ReliableStream,
                 status: SessionStatus::Open,
@@ -19856,7 +20410,10 @@ mod tests {
                 },
             )
             .await;
-        assert_eq!(input_rx.recv().await.unwrap().len(), MAX_TUNNEL_STREAM_CHUNK);
+        assert_eq!(
+            input_rx.recv().await.unwrap().len(),
+            MAX_TUNNEL_STREAM_CHUNK
+        );
     }
 
     #[tokio::test]
@@ -19885,7 +20442,9 @@ mod tests {
             state.sessions.push(SessionRecord {
                 id: "closed-tunnel".into(),
                 owner_app: "app".into(),
-                target: Target::Device { device_id: peer_id.clone() },
+                target: Target::Device {
+                    device_id: peer_id.clone(),
+                },
                 protocol: "centeral.tunnel.tcp".into(),
                 transport: SessionTransport::ReliableStream,
                 status: SessionStatus::Closed,
@@ -19907,7 +20466,10 @@ mod tests {
         let (input_tx, mut input_rx) = tokio::sync::mpsc::channel(1);
         service.tunnel_inputs.lock().await.insert(
             "closed-tunnel".into(),
-            TunnelInput { datagram: false, sender: input_tx },
+            TunnelInput {
+                datagram: false,
+                sender: input_tx,
+            },
         );
         let (status_tx, mut status_rx) = watch::channel(SessionStatus::Requested);
         service
@@ -19994,7 +20556,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            service.materialize_kv_resource(&resource, "theme").await.unwrap(),
+            service
+                .materialize_kv_resource(&resource, "theme")
+                .await
+                .unwrap(),
             Some(b"one".to_vec())
         );
         let storage = storage_id(&resource.key);
@@ -20002,7 +20567,10 @@ mod tests {
             let indexes = service.kv_read_indexes.lock().await;
             let index = &indexes[&storage];
             assert_eq!(index.scanned_length, 1);
-            assert_eq!(index.latest.as_ref().map(|(_, physical)| *physical), Some(0));
+            assert_eq!(
+                index.latest.as_ref().map(|(_, physical)| *physical),
+                Some(0)
+            );
         }
 
         assert_eq!(
@@ -20019,13 +20587,19 @@ mod tests {
             Response::Applied
         );
         assert_eq!(
-            service.materialize_kv_resource(&resource, "theme").await.unwrap(),
+            service
+                .materialize_kv_resource(&resource, "theme")
+                .await
+                .unwrap(),
             Some(b"two".to_vec())
         );
         let indexes = service.kv_read_indexes.lock().await;
         let index = &indexes[&storage];
         assert_eq!(index.scanned_length, 2);
-        assert_eq!(index.latest.as_ref().map(|(_, physical)| *physical), Some(1));
+        assert_eq!(
+            index.latest.as_ref().map(|(_, physical)| *physical),
+            Some(1)
+        );
     }
 
     #[tokio::test]
@@ -20077,13 +20651,15 @@ mod tests {
             .await;
         assert!(matches!(response, Response::Error { ref code, .. } if code == "storage"));
         assert!(!resource_path.exists());
-        assert!(!service
-            .state
-            .lock()
-            .await
-            .resources
-            .iter()
-            .any(|resource| resource.key == key));
+        assert!(
+            !service
+                .state
+                .lock()
+                .await
+                .resources
+                .iter()
+                .any(|resource| resource.key == key)
+        );
     }
 
     #[tokio::test]
@@ -20698,14 +21274,16 @@ mod tests {
                 .pending_pairing_commits
                 .insert(hex::encode([9_u8; 32]), "ab".repeat(32));
             for id in [&reservation_owner, &competing_device] {
-                state.device_pairing_requests.push(StoredDevicePairingRequest {
-                    id: id.clone(),
-                    device_name: "Secondary".into(),
-                    platform: "linux".into(),
-                    requested_at: now,
-                    expires_at: now + 60_000,
-                    code_hash: reserved_hash.clone(),
-                });
+                state
+                    .device_pairing_requests
+                    .push(StoredDevicePairingRequest {
+                        id: id.clone(),
+                        device_name: "Secondary".into(),
+                        platform: "linux".into(),
+                        requested_at: now,
+                        expires_at: now + 60_000,
+                        code_hash: reserved_hash.clone(),
+                    });
             }
         }
 
@@ -20747,15 +21325,19 @@ mod tests {
                 expires_at: now + 60_000,
                 code,
             });
-            state.pending_pairing_commits.insert(owner, code_hash.clone());
-            state.device_pairing_requests.push(StoredDevicePairingRequest {
-                id: competitor.clone(),
-                device_name: "Competitor".into(),
-                platform: "linux".into(),
-                requested_at: now,
-                expires_at: now + 60_000,
-                code_hash,
-            });
+            state
+                .pending_pairing_commits
+                .insert(owner, code_hash.clone());
+            state
+                .device_pairing_requests
+                .push(StoredDevicePairingRequest {
+                    id: competitor.clone(),
+                    device_name: "Competitor".into(),
+                    platform: "linux".into(),
+                    requested_at: now,
+                    expires_at: now + 60_000,
+                    code_hash,
+                });
         }
 
         let before = service.state.lock().await.clone();
@@ -20775,7 +21357,10 @@ mod tests {
         let after = service.state.lock().await.clone();
         assert!(after.device_invites == before.device_invites);
         assert!(after.device_pairing_requests == before.device_pairing_requests);
-        assert_eq!(after.pending_pairing_commits, before.pending_pairing_commits);
+        assert_eq!(
+            after.pending_pairing_commits,
+            before.pending_pairing_commits
+        );
         assert_eq!(after.devices, before.devices);
     }
 
@@ -20812,14 +21397,16 @@ mod tests {
                 .pending_pairing_commits
                 .insert(legacy_competitor.clone(), code_hash.clone());
             for id in [&device_id, &legacy_competitor] {
-                state.device_pairing_requests.push(StoredDevicePairingRequest {
-                    id: id.clone(),
-                    device_name: "Pending".into(),
-                    platform: "linux".into(),
-                    requested_at: now,
-                    expires_at: now + 60_000,
-                    code_hash: code_hash.clone(),
-                });
+                state
+                    .device_pairing_requests
+                    .push(StoredDevicePairingRequest {
+                        id: id.clone(),
+                        device_name: "Pending".into(),
+                        platform: "linux".into(),
+                        requested_at: now,
+                        expires_at: now + 60_000,
+                        code_hash: code_hash.clone(),
+                    });
             }
             service.persist(&state).unwrap();
         }
@@ -20836,23 +21423,31 @@ mod tests {
             Response::Applied
         );
         let state = service.state.lock().await;
-        assert!(state
-            .devices
-            .iter()
-            .find(|device| device.id == device_id)
-            .is_some_and(|device| device.revoked));
-        assert!(!state
-            .device_invites
-            .iter()
-            .any(|invite| invite.code_hash == code_hash));
-        assert!(!state
-            .device_pairing_requests
-            .iter()
-            .any(|request| request.code_hash == code_hash));
-        assert!(!state
-            .pending_pairing_commits
-            .values()
-            .any(|pending_hash| pending_hash == &code_hash));
+        assert!(
+            state
+                .devices
+                .iter()
+                .find(|device| device.id == device_id)
+                .is_some_and(|device| device.revoked)
+        );
+        assert!(
+            !state
+                .device_invites
+                .iter()
+                .any(|invite| invite.code_hash == code_hash)
+        );
+        assert!(
+            !state
+                .device_pairing_requests
+                .iter()
+                .any(|request| request.code_hash == code_hash)
+        );
+        assert!(
+            !state
+                .pending_pairing_commits
+                .values()
+                .any(|pending_hash| pending_hash == &code_hash)
+        );
     }
 
     #[test]
@@ -20929,7 +21524,12 @@ mod tests {
     #[test]
     fn pairing_invite_parser_rejects_wrong_type_and_bad_keys() {
         assert!(parse_pairing_invite(r#"{"type":"other","code":"CNT-A"}"#).is_err());
-        assert!(parse_pairing_invite(r#"{"type":"centeral_device_invite","code":"CNT-A","device_public_key":"00"}"#).is_err());
+        assert!(
+            parse_pairing_invite(
+                r#"{"type":"centeral_device_invite","code":"CNT-A","device_public_key":"00"}"#
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -20987,9 +21587,8 @@ mod tests {
             service.persist(&state).unwrap();
         }
         assert!(!linked.current);
-        // A linked device is a valid address even when it is offline. Transient
-        // messages are not durable session state, so an offline target reports a
-        // transport error rather than pretending the payload was delivered.
+        // A linked device remains a valid address while offline, but SendMessage
+        // is transient and has no durable reconnect queue. Do not claim delivery.
         assert!(matches!(
             service
                 .handle(
@@ -21203,14 +21802,18 @@ mod tests {
                 .unwrap();
         }
         service.ensure_core_mutation_index(&ordered).await.unwrap();
-        assert!(service
-            .core_mutation_seen(&ordered, &"22".repeat(32))
-            .await
-            .unwrap());
-        assert!(!service
-            .core_mutation_seen(&ordered, &"2f".repeat(32))
-            .await
-            .unwrap());
+        assert!(
+            service
+                .core_mutation_seen(&ordered, &"22".repeat(32))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !service
+                .core_mutation_seen(&ordered, &"2f".repeat(32))
+                .await
+                .unwrap()
+        );
         {
             let indexes = service.core_mutation_indexes.lock().await;
             let index = &indexes[&storage_id(&ordered.key)];
@@ -21242,14 +21845,18 @@ mod tests {
                 .unwrap();
         }
         service.ensure_core_mutation_index(&legacy).await.unwrap();
-        assert!(service
-            .core_mutation_seen(&legacy, &"11".repeat(32))
-            .await
-            .unwrap());
-        assert!(!service
-            .core_mutation_seen(&legacy, &"44".repeat(32))
-            .await
-            .unwrap());
+        assert!(
+            service
+                .core_mutation_seen(&legacy, &"11".repeat(32))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !service
+                .core_mutation_seen(&legacy, &"44".repeat(32))
+                .await
+                .unwrap()
+        );
         let indexes = service.core_mutation_indexes.lock().await;
         let index = &indexes[&storage_id(&legacy.key)];
         assert!(!index.physical_ids_sorted);
@@ -21285,7 +21892,12 @@ mod tests {
                 .unwrap();
         }
         service.ensure_core_mutation_index(&resource).await.unwrap();
-        assert!(service.core_mutation_seen(&resource, &repeated).await.unwrap());
+        assert!(
+            service
+                .core_mutation_seen(&resource, &repeated)
+                .await
+                .unwrap()
+        );
         let indexes = service.core_mutation_indexes.lock().await;
         assert!(!indexes[&storage_id(&resource.key)].physical_ids_sorted);
     }
@@ -21293,11 +21905,9 @@ mod tests {
     #[test]
     fn legacy_log_candidate_window_is_bounded_and_keeps_first_occurrence() {
         let mut candidates = BTreeMap::new();
-        for (index, mutation_id) in [
-            "09", "03", "01", "07", "03", "02", "00", "05",
-        ]
-        .into_iter()
-        .enumerate()
+        for (index, mutation_id) in ["09", "03", "01", "07", "03", "02", "00", "05"]
+            .into_iter()
+            .enumerate()
         {
             retain_legacy_log_candidate(
                 &mut candidates,
@@ -21377,10 +21987,17 @@ mod tests {
 
         service.ensure_core_mutation_index(&resource).await.unwrap();
         assert_eq!(
-            service.append_local_core_mutation(&resource, b"one".to_vec()).await.unwrap().len(),
+            service
+                .append_local_core_mutation(&resource, b"one".to_vec())
+                .await
+                .unwrap()
+                .len(),
             160
         );
-        service.append_local_core_mutation(&resource, b"two".to_vec()).await.unwrap();
+        service
+            .append_local_core_mutation(&resource, b"two".to_vec())
+            .await
+            .unwrap();
 
         assert_eq!(
             service.read_log_range(&resource, 1, 1).await.unwrap(),
@@ -21409,7 +22026,10 @@ mod tests {
             .owned_resource("log.app", "snapshot", &[ResourceKind::AppendOnlyLog])
             .await
             .unwrap();
-        service.append_local_core_mutation(&resource, b"one".to_vec()).await.unwrap();
+        service
+            .append_local_core_mutation(&resource, b"one".to_vec())
+            .await
+            .unwrap();
         service.ensure_core_mutation_index(&resource).await.unwrap();
 
         let unseen_id = "22".repeat(80);
@@ -21745,7 +22365,10 @@ mod tests {
         let state = service.state.lock().await;
         assert!(state.resources.iter().any(|item| item == &resource));
         assert_eq!(state.resource_mutation_sequences.get(&storage), Some(&9));
-        assert_eq!(state.kv_revision_sequences.get(&storage), Some(&remote_counter));
+        assert_eq!(
+            state.kv_revision_sequences.get(&storage),
+            Some(&remote_counter)
+        );
     }
 
     #[tokio::test]
@@ -21997,7 +22620,9 @@ mod tests {
             ..ServiceState::default()
         };
         persist_state(temp.path(), &state, None).unwrap();
-        let error = CenteralService::open(temp.path().to_path_buf()).err().expect("startup must fail");
+        let error = CenteralService::open(temp.path().to_path_buf())
+            .err()
+            .expect("startup must fail");
         assert!(error.contains("current device is revoked"));
     }
 
@@ -22016,7 +22641,9 @@ mod tests {
             ..ServiceState::default()
         };
         persist_state(temp.path(), &state, None).unwrap();
-        let error = CenteralService::open(temp.path().to_path_buf()).err().expect("startup must fail");
+        let error = CenteralService::open(temp.path().to_path_buf())
+            .err()
+            .expect("startup must fail");
         assert!(error.contains("service registry is malformed"));
     }
 
@@ -22028,7 +22655,9 @@ mod tests {
             .resource_mutation_sequences
             .insert(hex::encode([9_u8; 32]), 7);
         persist_state(temp.path(), &state, None).unwrap();
-        let error = CenteralService::open(temp.path().to_path_buf()).err().expect("startup must fail");
+        let error = CenteralService::open(temp.path().to_path_buf())
+            .err()
+            .expect("startup must fail");
         assert!(error.contains("service registry is malformed"));
     }
 
@@ -22052,7 +22681,9 @@ mod tests {
             ..ServiceState::default()
         };
         persist_state(temp.path(), &state, None).unwrap();
-        let error = CenteralService::open(temp.path().to_path_buf()).err().expect("startup must fail");
+        let error = CenteralService::open(temp.path().to_path_buf())
+            .err()
+            .expect("startup must fail");
         assert!(error.contains("device registry is malformed"));
     }
 
@@ -22110,20 +22741,12 @@ mod tests {
         let mut prefix = [0_u8; HEADER_BYTES];
         prefix[..6].copy_from_slice(b"CTRAL1");
         prefix[6..].copy_from_slice(&nonce);
-        let mut bytes = serialize_with_prefix_limit(
-            &state,
-            &prefix,
-            MAX_SERVICE_REGISTRY_BYTES - TAG_BYTES,
-        )
-        .unwrap();
+        let mut bytes =
+            serialize_with_prefix_limit(&state, &prefix, MAX_SERVICE_REGISTRY_BYTES - TAG_BYTES)
+                .unwrap();
         let cipher = XChaCha20Poly1305::new((&state_key).into());
-        let tag = cipher
-            .encrypt_in_place_detached(
-                XNonce::from_slice(&nonce),
-                b"",
-                &mut bytes[HEADER_BYTES..],
-            )
-            .unwrap();
+        let tag =
+            xchacha_encrypt_detached(&cipher, &nonce, b"", &mut bytes[HEADER_BYTES..]).unwrap();
         bytes.extend_from_slice(tag.as_slice());
         let path = state_path(temp.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -22195,7 +22818,9 @@ mod tests {
         let path = state_path(temp.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, serde_json::to_vec(&ServiceState::default()).unwrap()).unwrap();
-        let error = load_state(temp.path(), Some(&derive_state_key(&[91; 32]))).err().expect("load must fail");
+        let error = load_state(temp.path(), Some(&derive_state_key(&[91; 32])))
+            .err()
+            .expect("load must fail");
         assert!(error.contains("not authenticated"));
     }
 
@@ -22261,27 +22886,31 @@ mod tests {
             current: false,
             revoked: false,
         };
-        assert!(import_paired_devices(
-            temp.path(),
-            &[9u8; 32],
-            current_id.clone(),
-            "Laptop".into(),
-            "linux".into(),
-            vec![current.clone(), current.clone()],
-        )
-        .is_err());
+        assert!(
+            import_paired_devices(
+                temp.path(),
+                &[9u8; 32],
+                current_id.clone(),
+                "Laptop".into(),
+                "linux".into(),
+                vec![current.clone(), current.clone()],
+            )
+            .is_err()
+        );
 
         let mut revoked = current;
         revoked.revoked = true;
-        assert!(import_paired_devices(
-            temp.path(),
-            &[9u8; 32],
-            current_id,
-            "Laptop".into(),
-            "linux".into(),
-            vec![revoked],
-        )
-        .is_err());
+        assert!(
+            import_paired_devices(
+                temp.path(),
+                &[9u8; 32],
+                current_id,
+                "Laptop".into(),
+                "linux".into(),
+                vec![revoked],
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -22330,7 +22959,11 @@ mod tests {
             .await;
 
         let state = service.state.lock().await;
-        let target = state.devices.iter().find(|device| device.id == target_id).unwrap();
+        let target = state
+            .devices
+            .iter()
+            .find(|device| device.id == target_id)
+            .unwrap();
         assert!(target.revoked);
         assert_eq!(target.name, "New name");
         assert_eq!(target.platform, "linux");
@@ -22397,9 +23030,11 @@ mod tests {
 
     #[test]
     fn account_revision_rollback_records_only_changed_entity_metadata() {
-        let mut state = ServiceState::default();
-        state.local_public_key = hex::encode([1_u8; 32]);
-        state.current_device_id = hex::encode([2_u8; 32]);
+        let mut state = ServiceState {
+            local_public_key: hex::encode([1_u8; 32]),
+            current_device_id: hex::encode([2_u8; 32]),
+            ..ServiceState::default()
+        };
         state.apps.push(AppRecord {
             id: "app".into(),
             display_name: "Before".into(),
@@ -22429,7 +23064,10 @@ mod tests {
         assert_eq!(rollback.apps.entries.len(), 1);
         assert_eq!(rollback.apps.entries[0].id, "app");
         assert!(rollback.resources.entries.is_empty());
-        assert_ne!(state.account_entity_revisions.apps["app"], app_revision_before);
+        assert_ne!(
+            state.account_entity_revisions.apps["app"],
+            app_revision_before
+        );
 
         state
             .account_entity_revisions
@@ -22441,7 +23079,10 @@ mod tests {
             .insert("resource".into(), "resource-fingerprint-after".into());
         rollback.restore(&mut state);
 
-        assert_eq!(state.account_entity_revisions.apps["app"], app_revision_before);
+        assert_eq!(
+            state.account_entity_revisions.apps["app"],
+            app_revision_before
+        );
         assert_eq!(
             state.account_entity_fingerprints.apps["app"],
             app_fingerprint_before
@@ -22589,7 +23230,7 @@ mod tests {
             },
             &effective,
             &entities,
-            &[].as_slice(),
+            [].as_slice(),
             &[stable, inserted],
             &incoming_owners,
             &[],
@@ -22620,12 +23261,9 @@ mod tests {
         let before = vec![app("b", "B"), app("a", "A"), app("c", "C")];
         let mut local = before.clone();
         let touched = BTreeSet::from(["a".to_string(), "d".to_string()]);
-        let rollback = AccountVecSectionRollback::snapshot(
-            &local,
-            &touched,
-            true,
-            |item| Cow::Borrowed(item.id.as_str()),
-        );
+        let rollback = AccountVecSectionRollback::snapshot(&local, &touched, true, |item| {
+            Cow::Borrowed(item.id.as_str())
+        });
 
         local = vec![app("a", "A2"), app("b", "B"), app("c", "C"), app("d", "D")];
         rollback.restore(&mut local, |item| Cow::Borrowed(item.id.as_str()));
@@ -22643,12 +23281,9 @@ mod tests {
         let before = vec![app("c", "C"), app("b", "B"), app("a", "A")];
         let mut local = before.clone();
         let touched = BTreeSet::from(["a".to_string(), "d".to_string()]);
-        let rollback = AccountVecSectionRollback::snapshot(
-            &local,
-            &touched,
-            true,
-            |item| Cow::Borrowed(item.id.as_str()),
-        );
+        let rollback = AccountVecSectionRollback::snapshot(&local, &touched, true, |item| {
+            Cow::Borrowed(item.id.as_str())
+        });
         let old_revision = test_account_revision(1, 1);
         let new_revision = test_account_revision(2, 1);
         let mut local_revisions = BTreeMap::from([
@@ -22674,7 +23309,10 @@ mod tests {
             |item| Cow::Borrowed(item.id.as_str()),
         ));
         assert_eq!(
-            local.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            local
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["c", "b", "a", "d"]
         );
 
@@ -22715,7 +23353,10 @@ mod tests {
         ));
 
         assert_eq!(
-            local.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            local
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["a", "b", "c"]
         );
         assert_eq!(local[2].display_name, "C2");
@@ -22768,17 +23409,18 @@ mod tests {
                 .get(&keep_app.id)
                 .unwrap()
                 .clone();
-            let incoming_revision = test_account_revision(
-                state.next_mutation_sequence.saturating_add(100),
-                57,
-            );
+            let incoming_revision =
+                test_account_revision(state.next_mutation_sequence.saturating_add(100), 57);
             let connection_policy = state.connection_policy;
             service.persist(&state).unwrap();
             (keep_revision, incoming_revision, connection_policy)
         };
         let (before, before_event_bytes) = {
             let state = service.state.lock().await;
-            (serde_json::to_value(&*state).unwrap(), state.event_bytes.clone())
+            (
+                serde_json::to_value(&*state).unwrap(),
+                state.event_bytes.clone(),
+            )
         };
         let backup_path = block_service_persistence(temp.path());
         let mut entities = AccountEntityRevisions::default();
@@ -22838,10 +23480,7 @@ mod tests {
             ("untouched.app".into(), "keep".into()),
         ]);
         let touched = AccountSyncTouchedEntities {
-            apps: BTreeSet::from([
-                "changed.app".to_string(),
-                "deleted.app".to_string(),
-            ]),
+            apps: BTreeSet::from(["changed.app".to_string(), "deleted.app".to_string()]),
             ..AccountSyncTouchedEntities::default()
         };
 
@@ -22856,9 +23495,18 @@ mod tests {
                 .map(String::as_str),
             Some(changed_fingerprint.as_str())
         );
-        assert!(!state.account_entity_fingerprints.apps.contains_key("deleted.app"));
+        assert!(
+            !state
+                .account_entity_fingerprints
+                .apps
+                .contains_key("deleted.app")
+        );
         assert_eq!(
-            state.account_entity_fingerprints.apps.get("untouched.app").map(String::as_str),
+            state
+                .account_entity_fingerprints
+                .apps
+                .get("untouched.app")
+                .map(String::as_str),
             Some("keep")
         );
     }
@@ -22921,10 +23569,9 @@ mod tests {
         // Explicit metadata for another entity keeps this out of legacy whole-section
         // mode. The app still falls back to the section revision because it has no
         // per-entity revision in the incoming frame.
-        entities.app_tombstones.insert(
-            "other.app".into(),
-            test_account_revision(1, 3),
-        );
+        entities
+            .app_tombstones
+            .insert("other.app".into(), test_account_revision(1, 3));
 
         let mask = account_state_sync_change_mask(
             &state,
@@ -23084,10 +23731,10 @@ mod tests {
                 revoked: false,
             });
             state.apps.push(local.clone());
-            state.account_entity_revisions.apps.insert(
-                local.id.clone(),
-                test_account_revision(9, 9),
-            );
+            state
+                .account_entity_revisions
+                .apps
+                .insert(local.id.clone(), test_account_revision(9, 9));
             refresh_account_entity_fingerprints(&mut state);
         }
         let remote = AppRecord {
@@ -23156,10 +23803,10 @@ mod tests {
                 revoked: false,
             });
             state.connection_requests.push(local_request);
-            state.account_entity_revisions.connection_requests.insert(
-                semantic_id.clone(),
-                test_account_revision(9, 9),
-            );
+            state
+                .account_entity_revisions
+                .connection_requests
+                .insert(semantic_id.clone(), test_account_revision(9, 9));
             refresh_account_entity_fingerprints(&mut state);
         }
         let remote_request = ConnectionRequestRecord {
@@ -23233,7 +23880,7 @@ mod tests {
                 peer,
                 "",
                 AccountStateRevisions {
-                    apps: stale_revision.into(),
+                    apps: stale_revision,
                     ..AccountStateRevisions::default()
                 },
                 entities,
@@ -23623,9 +24270,27 @@ fn peer_account_binding_is_immutable_and_bounded() {
     let mut mappings = HashMap::new();
     let peer = [1_u8; 32];
 
-    assert!(bind_peer_account(&mut mappings, peer, &account, false, false));
-    assert!(bind_peer_account(&mut mappings, peer, &account, false, false));
-    assert!(!bind_peer_account(&mut mappings, peer, &other, false, false));
+    assert!(bind_peer_account(
+        &mut mappings,
+        peer,
+        &account,
+        false,
+        false
+    ));
+    assert!(bind_peer_account(
+        &mut mappings,
+        peer,
+        &account,
+        false,
+        false
+    ));
+    assert!(!bind_peer_account(
+        &mut mappings,
+        peer,
+        &other,
+        false,
+        false
+    ));
     assert_eq!(mappings.get(&peer), Some(&account));
 
     for index in 2..=MAX_REMOTE_ACCOUNT_TRANSPORTS {
@@ -23653,7 +24318,13 @@ fn unknown_same_account_transport_requires_enrollment() {
     let account = "33".repeat(32);
     let peer = [3_u8; 32];
     let mut mappings = HashMap::new();
-    assert!(!bind_peer_account(&mut mappings, peer, &account, true, false));
+    assert!(!bind_peer_account(
+        &mut mappings,
+        peer,
+        &account,
+        true,
+        false
+    ));
     assert!(mappings.is_empty());
     assert!(bind_peer_account(&mut mappings, peer, &account, true, true));
 }
@@ -23753,6 +24424,8 @@ async fn signed_unknown_same_account_transport_is_not_auto_enrolled() {
     let state = service.state.lock().await;
     assert!(!state.devices.iter().any(|entry| entry.id == device_id));
     drop(state);
-    assert_eq!(service.peer_account_id(device.public_key), hex::encode(device.public_key));
+    assert_eq!(
+        service.peer_account_id(device.public_key),
+        hex::encode(device.public_key)
+    );
 }
-

@@ -3,10 +3,10 @@
 use centeral_core::AccountStore;
 use centeral_sdk::protocol::{Request, Response};
 use jni::errors::ThrowRuntimeExAndDefault;
-use jni::{Env, EnvUnowned, jni_str};
-use jni::strings::JNIString;
 use jni::objects::{JClass, JString};
+use jni::strings::JNIString;
 use jni::sys::jstring;
+use jni::{Env, EnvUnowned, jni_str};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -130,8 +130,8 @@ impl MobileRuntime {
 }
 
 fn read_secret_seed(path: &Path, label: &str) -> Result<[u8; 32], String> {
-    let file = std::fs::File::open(path)
-        .map_err(|error| format!("failed to read {label}: {error}"))?;
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("failed to read {label}: {error}"))?;
     if file
         .metadata()
         .map_err(|error| format!("failed to inspect {label}: {error}"))?
@@ -232,10 +232,10 @@ fn write_secret_seed(path: &Path, seed: [u8; 32]) -> Result<(), String> {
         drop(file);
         std::fs::rename(&temporary, path).map_err(|error| error.to_string())?;
         #[cfg(unix)]
-        if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+        {
             // The rename already committed the new seed. Do not report a false
             // transactional failure after the destination became authoritative.
-            eprintln!("failed to sync device-seed directory after commit: {error}");
+            let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
         }
         Ok(())
     })();
@@ -344,10 +344,8 @@ fn java_string(env: &mut Env<'_>, value: Result<String, String>) -> jstring {
             .map(JString::into_raw)
             .unwrap_or(std::ptr::null_mut()),
         Err(error) => {
-            let _ = env.throw_new(
-                jni_str!("java/lang/IllegalStateException"),
-                JNIString::new(error),
-            );
+            let message = JNIString::new(error);
+            let _ = env.throw_new(jni_str!("java/lang/IllegalStateException"), &message);
             std::ptr::null_mut()
         }
     }
@@ -423,7 +421,6 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeBootstrap<
             Ok(response)
         });
         java_string(env, result)
-
     })
 }
 
@@ -443,7 +440,6 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeCreateAcco
             runtime.identity_json()
         });
         java_string(env, result)
-
     })
 }
 
@@ -475,7 +471,6 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRestoreAcc
             })
         });
         java_string(env, result)
-
     })
 }
 
@@ -528,7 +523,8 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                 match mobile.account_store().load() {
                     Ok(_) => {
                         return Err(
-                            "account state changed while pairing; retry after logging out".to_string(),
+                            "account state changed while pairing; retry after logging out"
+                                .to_string(),
                         );
                     }
                     Err(centeral_core::Error::AccountMissing(_)) => {}
@@ -536,7 +532,10 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
                 }
                 let device_seed_path = mobile.device_seed_path();
                 let previous_device_seed = if device_seed_path.exists() {
-                    Some(read_secret_seed(&device_seed_path, "device transport seed")?)
+                    Some(read_secret_seed(
+                        &device_seed_path,
+                        "device transport seed",
+                    )?)
                 } else {
                     None
                 };
@@ -577,7 +576,6 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
             commit
         });
         java_string(env, result)
-
     })
 }
 
@@ -588,7 +586,6 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeSnapshot<'
 ) -> jstring {
     jni_entry(&mut env, |env| {
         java_string(env, with_mobile(|runtime| runtime.snapshot_json()))
-
     })
 }
 
@@ -602,7 +599,8 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRequest<'c
     jni_entry(&mut env, |env| {
         let result = rust_string(env, &app_id).and_then(|app_id| {
             let json = rust_string(env, &request_json)?;
-            let request: Request = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+            let request: Request =
+                serde_json::from_str(&json).map_err(|error| error.to_string())?;
             with_mobile(|mobile| {
                 let response: Response = mobile.runtime.block_on(async {
                     centeral_sdk::Client::connect_to(app_id, &mobile.endpoint_path)
@@ -616,7 +614,6 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRequest<'c
             })
         });
         java_string(env, result)
-
     })
 }
 
@@ -635,7 +632,6 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeExportSecr
             Ok(hex::encode(&keypair.secret_key[..32]))
         });
         java_string(env, result)
-
     })
 }
 
@@ -656,7 +652,6 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLogout<'ca
             Ok(serde_json::json!({ "authenticated": false }).to_string())
         });
         java_string(env, result)
-
     })
 }
 

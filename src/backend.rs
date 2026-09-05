@@ -2,11 +2,11 @@
 
 use centeral_sdk::protocol::{FileEntry, ResourceKind};
 use hyperdrive_rs::{Hyperdrive, PutOptions};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 type Files = Vec<FileEntry>;
 type FilePaths = Vec<String>;
@@ -74,11 +74,6 @@ enum Command {
         max_entries: usize,
         reply: oneshot::Sender<BackendReply<Files>>,
     },
-    FilePaths {
-        path: PathBuf,
-        max_entries: usize,
-        reply: oneshot::Sender<BackendReply<FilePaths>>,
-    },
     ValidateFilePaths {
         path: PathBuf,
         max_entries: usize,
@@ -129,11 +124,18 @@ impl BackendPool {
         if let Some(existing) = self.entries.get(&path) {
             let compatible = matches!(
                 (&existing.backend, kind),
-                (Backend::Core(_), ResourceKind::KeyValue | ResourceKind::AppendOnlyLog)
-                    | (Backend::Drive(_), ResourceKind::Hyperdrive | ResourceKind::BlobStore)
+                (
+                    Backend::Core(_),
+                    ResourceKind::KeyValue | ResourceKind::AppendOnlyLog
+                ) | (
+                    Backend::Drive(_),
+                    ResourceKind::Hyperdrive | ResourceKind::BlobStore
+                )
             );
             if !compatible {
-                return Err("resource path is already open with an incompatible storage kind".into());
+                return Err(
+                    "resource path is already open with an incompatible storage kind".into(),
+                );
             }
         } else {
             if self.entries.len() >= MAX_OPEN_BACKENDS {
@@ -149,7 +151,10 @@ impl BackendPool {
             );
         }
 
-        let switched = self.active_path.as_ref().is_none_or(|active| active != &path);
+        let switched = self
+            .active_path
+            .as_ref()
+            .is_none_or(|active| active != &path);
         if switched {
             if let Some(previous) = self.active_path.take()
                 && let Some(entry) = self.entries.get_mut(&previous)
@@ -189,7 +194,7 @@ impl BackendPool {
     }
 }
 
-async fn open_backend(path: &PathBuf, kind: ResourceKind) -> Result<Backend, String> {
+async fn open_backend(path: &Path, kind: ResourceKind) -> Result<Backend, String> {
     match kind {
         ResourceKind::Hyperdrive | ResourceKind::BlobStore => Ok(Backend::Drive(Box::new(
             Hyperdrive::create(path.join("drive"))
@@ -238,7 +243,10 @@ impl BackendWorker {
                 runtime.block_on(async move {
                     let mut backends = BackendPool::default();
                     while let Some(queued) = receiver.recv().await {
-                        let QueuedCommand { command, byte_permit } = queued;
+                        let QueuedCommand {
+                            command,
+                            byte_permit,
+                        } = queued;
                         match command {
                             Command::Create { path, kind, reply } => {
                                 let result = ensure_backend(&mut backends, path, kind).await.map(
@@ -288,15 +296,8 @@ impl BackendWorker {
                                 max_entries,
                                 reply,
                             } => {
-                                let result = list_files(&mut backends, path, &prefix, max_entries).await;
-                                send_backend_reply(reply, result, byte_permit);
-                            }
-                            Command::FilePaths {
-                                path,
-                                max_entries,
-                                reply,
-                            } => {
-                                let result = list_file_paths(&mut backends, path, max_entries).await;
+                                let result =
+                                    list_files(&mut backends, path, &prefix, max_entries).await;
                                 send_backend_reply(reply, result, byte_permit);
                             }
                             Command::ValidateFilePaths {
@@ -304,7 +305,8 @@ impl BackendWorker {
                                 max_entries,
                                 reply,
                             } => {
-                                let result = validate_file_paths(&mut backends, path, max_entries).await;
+                                let result =
+                                    validate_file_paths(&mut backends, path, max_entries).await;
                                 send_backend_reply(reply, result, byte_permit);
                             }
                             Command::FilePathsPage {
@@ -393,19 +395,6 @@ impl BackendWorker {
         self.call(BACKEND_QUEUE_BYTES, |reply| Command::Files {
             path,
             prefix,
-            max_entries,
-            reply,
-        })
-        .await
-    }
-
-    pub async fn file_paths(
-        &self,
-        path: PathBuf,
-        max_entries: usize,
-    ) -> Result<FilePaths, String> {
-        self.call(BACKEND_QUEUE_BYTES, |reply| Command::FilePaths {
-            path,
             max_entries,
             reply,
         })
@@ -510,7 +499,9 @@ async fn read_blocks(
             .get(index)
             .await
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("core block {index} is missing below advertised length {core_len}"))?;
+            .ok_or_else(|| {
+                format!("core block {index} is missing below advertised length {core_len}")
+            })?;
         if block.len() > BACKEND_BLOCK_RESPONSE_BYTES {
             return Err(format!(
                 "core block {index} exceeds backend response budget of {BACKEND_BLOCK_RESPONSE_BYTES} bytes"
@@ -553,24 +544,6 @@ async fn file_operation(
     }
 }
 
-async fn list_file_paths(
-    backends: &mut BackendPool,
-    path: PathBuf,
-    max_entries: usize,
-) -> Result<FilePaths, String> {
-    let Backend::Drive(drive) = ensure_backend(backends, path, ResourceKind::Hyperdrive).await?
-    else {
-        return Err("resource is not a drive".into());
-    };
-    match drive
-        .paths_recursive_limited_bytes("/", max_entries, BACKEND_FILE_PATH_BYTES)
-        .await {
-        Ok(paths) => Ok(paths),
-        Err(error) if error.to_string().contains("tree has no root") => Ok(Vec::new()),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
 async fn validate_file_paths(
     backends: &mut BackendPool,
     path: PathBuf,
@@ -601,12 +574,7 @@ async fn list_file_paths_page(
         return Err("resource is not a drive".into());
     };
     match drive
-        .paths_recursive_page_limited_bytes(
-            "/",
-            after,
-            max_entries,
-            BACKEND_FILE_PATH_BYTES,
-        )
+        .paths_recursive_page_limited_bytes("/", after, max_entries, BACKEND_FILE_PATH_BYTES)
         .await
     {
         Ok(paths) => Ok(paths),

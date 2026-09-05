@@ -10,11 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 pub trait Handler: Send + Sync + 'static {
-    fn handle(
-        &self,
-        app_id: &str,
-        request: Request,
-    ) -> impl Future<Output = Response> + Send;
+    fn handle(&self, app_id: &str, request: Request) -> impl Future<Output = Response> + Send;
 }
 
 const MAX_CONNECTIONS: usize = 128;
@@ -67,8 +63,7 @@ impl<H: Handler> Server<H> {
         }
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let mut secret = [0; 32];
-        getrandom::fill(&mut secret)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        getrandom::fill(&mut secret).map_err(|error| std::io::Error::other(error.to_string()))?;
         let token = encode_hex(&secret);
         let endpoint = Endpoint {
             port: listener.local_addr()?.port(),
@@ -114,6 +109,7 @@ fn acquire_endpoint_lock(endpoint_path: &Path) -> Result<std::fs::File> {
     lock_path.push(".lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(std::path::PathBuf::from(lock_path))?;
@@ -126,10 +122,14 @@ fn acquire_endpoint_lock(endpoint_path: &Path) -> Result<std::fs::File> {
 
 impl<H> Drop for Server<H> {
     fn drop(&mut self) {
-        let expected_port = self.listener.local_addr().ok().map(|address| address.port());
+        let expected_port = self
+            .listener
+            .local_addr()
+            .ok()
+            .map(|address| address.port());
         let owns_endpoint = read_endpoint_sync(&self.endpoint_path).is_some_and(|endpoint| {
-                Some(endpoint.port) == expected_port && endpoint.token == self.token
-            });
+            Some(endpoint.port) == expected_port && endpoint.token == self.token
+        });
         if owns_endpoint {
             let _ = std::fs::remove_file(&self.endpoint_path);
         }
@@ -220,7 +220,6 @@ fn rejected(code: &str, message: &str) -> Response {
     }
 }
 
-
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -237,7 +236,9 @@ fn read_endpoint_sync(path: &Path) -> Option<Endpoint> {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_ENDPOINT_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    file.take(MAX_ENDPOINT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() as u64 > MAX_ENDPOINT_FILE_BYTES {
         return None;
     }
@@ -251,7 +252,10 @@ async fn endpoint_is_live(path: &Path) -> bool {
             return None;
         }
         let mut bytes = Vec::new();
-        file.take(MAX_ENDPOINT_FILE_BYTES + 1).read_to_end(&mut bytes).await.ok()?;
+        file.take(MAX_ENDPOINT_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
         if bytes.len() as u64 > MAX_ENDPOINT_FILE_BYTES {
             return None;
         }
@@ -262,7 +266,9 @@ async fn endpoint_is_live(path: &Path) -> bool {
         {
             return None;
         }
-        let mut stream = TcpStream::connect(("127.0.0.1", endpoint.port)).await.ok()?;
+        let mut stream = TcpStream::connect(("127.0.0.1", endpoint.port))
+            .await
+            .ok()?;
         let envelope = Envelope {
             token: endpoint.token,
             app_id: "centeral.sdk.probe".into(),
@@ -285,8 +291,7 @@ async fn write_endpoint(path: &Path, endpoint: &Endpoint) -> Result<()> {
     let mut temporary_file = None;
     for _ in 0..16 {
         let mut nonce = [0; 8];
-        getrandom::fill(&mut nonce)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        getrandom::fill(&mut nonce).map_err(|error| std::io::Error::other(error.to_string()))?;
         let temporary = path.with_extension(format!(
             "json.tmp-{}-{:016x}",
             std::process::id(),

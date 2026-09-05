@@ -44,7 +44,7 @@ impl CoreLog {
         type Blake2bMac256 = blake2::Blake2bMac<U32>;
         let key = self.key();
         let mut mac = <Blake2bMac256 as KeyInit>::new_from_slice(&key)
-            .expect("32-byte Hypercore key is a valid BLAKE2b MAC key");
+            .expect("32-byte Hypercore key is a valid Blake2b MAC key");
         mac.update(b"hypercore");
         mac.finalize().into_bytes().into()
     }

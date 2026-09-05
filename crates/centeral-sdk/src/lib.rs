@@ -195,7 +195,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let endpoint = temp.path().join("endpoint.json");
         std::fs::write(&endpoint, r#"{"port":1234,"token":"short"}"#).unwrap();
-        let error = Client::connect_to("com.example.app", &endpoint).await.err().unwrap();
+        let error = Client::connect_to("com.example.app", &endpoint)
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(error, Error::Protocol(_)));
     }
 
@@ -204,7 +207,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let endpoint = temp.path().join("endpoint.json");
         std::fs::write(&endpoint, vec![b'x'; 4 * 1024 + 1]).unwrap();
-        let error = Client::connect_to("com.example.app", &endpoint).await.err().unwrap();
+        let error = Client::connect_to("com.example.app", &endpoint)
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(error, Error::Protocol(_)));
     }
 }

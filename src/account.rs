@@ -70,7 +70,6 @@ pub fn logout() -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-
 const MAX_DEVICE_SEED_FILE_BYTES: u64 = 256;
 
 fn device_seed_path(base: &Path) -> PathBuf {
@@ -116,7 +115,10 @@ pub fn store_device_identity(base: &Path, seed: [u8; 32]) -> Result<(), String> 
     sync_created_directory_entries(&missing_directories)?;
     let path = device_seed_path(base);
     if path.exists() {
-        return Err(format!("device identity already exists: {}", path.display()));
+        return Err(format!(
+            "device identity already exists: {}",
+            path.display()
+        ));
     }
     let temporary = base.join(format!(
         ".device-seed-{}-{:032x}.tmp",
@@ -162,7 +164,10 @@ pub fn ensure_device_identity(base: &Path) -> Result<(), String> {
     let path = device_seed_path(base);
     if path.exists() {
         if !path.is_file() {
-            return Err(format!("device identity path is not a file: {}", path.display()));
+            return Err(format!(
+                "device identity path is not a file: {}",
+                path.display()
+            ));
         }
         load_device_identity(base)?;
         return Ok(());
@@ -184,23 +189,37 @@ pub fn load_device_identity(base: &Path) -> Result<KeyPair, String> {
         .map_err(|error| format!("failed to read device identity {}: {error}", path.display()))?;
     if file
         .metadata()
-        .map_err(|error| format!("failed to inspect device identity {}: {error}", path.display()))?
+        .map_err(|error| {
+            format!(
+                "failed to inspect device identity {}: {error}",
+                path.display()
+            )
+        })?
         .len()
         > MAX_DEVICE_SEED_FILE_BYTES
     {
-        return Err(format!("invalid device identity {}: file is too large", path.display()));
+        return Err(format!(
+            "invalid device identity {}: file is too large",
+            path.display()
+        ));
     }
     let mut value = String::new();
     file.take(MAX_DEVICE_SEED_FILE_BYTES + 1)
         .read_to_string(&mut value)
         .map_err(|error| format!("failed to read device identity {}: {error}", path.display()))?;
     if value.len() as u64 > MAX_DEVICE_SEED_FILE_BYTES {
-        return Err(format!("invalid device identity {}: file is too large", path.display()));
+        return Err(format!(
+            "invalid device identity {}: file is too large",
+            path.display()
+        ));
     }
     let bytes = hex::decode(value.trim())
         .map_err(|error| format!("invalid device identity {}: {error}", path.display()))?;
     let seed: [u8; 32] = bytes.try_into().map_err(|_| {
-        format!("invalid device identity {}: seed must be exactly 32 bytes", path.display())
+        format!(
+            "invalid device identity {}: seed must be exactly 32 bytes",
+            path.display()
+        )
     })?;
     Ok(KeyPair::from_seed(seed))
 }

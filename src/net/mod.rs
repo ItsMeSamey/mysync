@@ -42,8 +42,12 @@ fn connection_generation_is_current(
 
 #[derive(Debug)]
 pub enum NetworkEvent {
-    Connected { peer: [u8; 32] },
-    Disconnected { peer: [u8; 32] },
+    Connected {
+        peer: [u8; 32],
+    },
+    Disconnected {
+        peer: [u8; 32],
+    },
     Frame {
         peer: [u8; 32],
         bytes: Vec<u8>,
@@ -86,7 +90,9 @@ impl Swarm {
     }
 
     pub fn connection_count(&self) -> usize {
-        self.connections.lock().map_or(0, |connections| connections.len())
+        self.connections
+            .lock()
+            .map_or(0, |connections| connections.len())
     }
 
     pub fn local_public_key(&self) -> [u8; 32] {
@@ -208,11 +214,7 @@ impl Swarm {
         self.send_shared(peer, Arc::from(bytes)).await
     }
 
-    pub(crate) async fn send_shared(
-        &self,
-        peer: [u8; 32],
-        bytes: Arc<[u8]>,
-    ) -> Result<(), String> {
+    pub(crate) async fn send_shared(&self, peer: [u8; 32], bytes: Arc<[u8]>) -> Result<(), String> {
         validate_frame_size(bytes.len())?;
         let byte_permits = u32::try_from(bytes.len().max(1))
             .map_err(|_| "peer frame exceeds queue byte budget".to_string())?;
@@ -233,7 +235,11 @@ impl Swarm {
         let (ack_tx, ack_rx) = oneshot::channel();
         match tokio::time::timeout(
             PEER_SEND_TIMEOUT,
-            sender.send(OutgoingFrame { bytes, _byte_permit: byte_permit, ack: ack_tx }),
+            sender.send(OutgoingFrame {
+                bytes,
+                _byte_permit: byte_permit,
+                ack: ack_tx,
+            }),
         )
         .await
         {

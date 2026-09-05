@@ -27,15 +27,19 @@ pub struct Client {
 }
 
 async fn read_endpoint(path: &Path) -> Result<Endpoint> {
-    let file = tokio::fs::File::open(path).await.map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound => Error::NotRunning,
-        _ => Error::Io(error),
-    })?;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => Error::NotRunning,
+            _ => Error::Io(error),
+        })?;
     if file.metadata().await?.len() > MAX_ENDPOINT_FILE_BYTES {
         return Err(Error::Protocol("invalid endpoint file".into()));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_ENDPOINT_FILE_BYTES + 1).read_to_end(&mut bytes).await?;
+    file.take(MAX_ENDPOINT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await?;
     if bytes.len() as u64 > MAX_ENDPOINT_FILE_BYTES {
         return Err(Error::Protocol("invalid endpoint file".into()));
     }
@@ -65,7 +69,10 @@ impl Client {
             return Err(Error::InvalidAppId(app_id));
         }
         let endpoint_path = endpoint_path.as_ref().to_path_buf();
-        let client = Self { app_id, endpoint_path };
+        let client = Self {
+            app_id,
+            endpoint_path,
+        };
         match client.request(Request::Ping).await? {
             Response::Pong => Ok(client),
             response => unexpected(response),

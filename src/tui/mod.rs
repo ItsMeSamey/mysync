@@ -453,16 +453,13 @@ impl Provider {
     }
 
     fn poll_pairing(&mut self) -> Option<Result<KeyPair, String>> {
-        let result = self
-            .pairing_rx
-            .as_ref()
-            .and_then(|rx| match rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(Err("device pairing task stopped unexpectedly".into()))
-                }
-            });
+        let result = self.pairing_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("device pairing task stopped unexpectedly".into()))
+            }
+        });
         if result.is_some() {
             self.pairing_rx = None;
         }
@@ -550,7 +547,9 @@ impl Provider {
                         self.service = None;
                         model.provider_online = false;
                         model.notice(
-                            format!("Provider restart failed · {error}; local fallback: {local_error}"),
+                            format!(
+                                "Provider restart failed · {error}; local fallback: {local_error}"
+                            ),
                             true,
                         );
                     }
@@ -2582,7 +2581,6 @@ fn account_seed(keypair: &KeyPair) -> [u8; 32] {
     seed.copy_from_slice(&keypair.secret_key[..32]);
     seed
 }
-
 
 #[cfg(test)]
 mod tests {

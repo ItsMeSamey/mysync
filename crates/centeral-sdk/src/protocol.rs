@@ -304,7 +304,9 @@ pub enum Event {
     ConnectionChanged(AccountRecord),
     DeviceChanged(DeviceRecord),
     GroupChanged(GroupRecord),
-    GroupRemoved { group_id: String },
+    GroupRemoved {
+        group_id: String,
+    },
     ResourceChanged(ResourceRecord),
     Message {
         from: String,

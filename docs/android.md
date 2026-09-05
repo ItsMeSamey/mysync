@@ -8,7 +8,7 @@ through `RustBridge.nativeRequest` without waiting for a Kotlin-specific API.
 
 ## Requirements
 
-- Android Studio with Android SDK 37.1 and NDK installed
+- Android Studio with Android SDK 37.2 and NDK installed
 - JDK 17 through 26 (the app still targets Java 17 bytecode)
 - Gradle 9.7.1 or newer
 - Rust target for the ABI being built (`aarch64-linux-android` by default;

@@ -10,9 +10,9 @@ val centeralAndroidAbi = providers.gradleProperty("centeralAndroidAbi").orElse("
 android {
     namespace = "com.smallthingz.centeral"
     compileSdk {
-        version = release(37) { minorApiLevel = 1 }
+        version = release(37) { minorApiLevel = 2 }
     }
-    buildToolsVersion = "36.0.0"
+    buildToolsVersion = "37.0.0"
 
     defaultConfig {
         applicationId = "com.smallthingz.centeral"

@@ -19,6 +19,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: actions/setup-node@v7
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          node-version: '24'
+      - name: Install Linux JavaScript test oracles
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          (cd crates/hyperbee/tests/common/js && npm ci --no-audit --no-fund && node index.js)
+          (cd crates/peeroxide/tests/node && npm ci --no-audit --no-fund)
       - name: Check repository hygiene
         run: python scripts/check_repo_hygiene.py
       - name: Check formatting
@@ -47,12 +56,26 @@ jobs:
       # every feature at once is intentionally invalid in random-access-disk.
       - name: Check complete workspace
         run: cargo check --workspace --all-targets
+      # The imported Hyperbee JS fixture runner uses POSIX sh/flock. Execute the
+      # full JS-backed suite on Linux, while the other runners still compile,
+      # link, and execute Centeral's portable runtime tests.
       - name: Test complete workspace
+        if: matrix.os == 'ubuntu-latest'
         run: cargo test --workspace --all-targets
+      - name: Link complete workspace tests
+        if: matrix.os != 'ubuntu-latest'
+        run: cargo test --workspace --all-targets --no-run
+      - name: Test portable Centeral runtime
+        if: matrix.os != 'ubuntu-latest'
+        run: cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets
       - name: Check Peeroxide fork
         run: cargo check --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked
       - name: Test Peeroxide fork
+        if: matrix.os == 'ubuntu-latest'
         run: cargo test --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked
+      - name: Link Peeroxide fork tests
+        if: matrix.os != 'ubuntu-latest'
+        run: cargo test --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked --no-run
 
   compatibility:
     runs-on: ubuntu-latest

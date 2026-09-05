@@ -101,16 +101,26 @@ which implements its Hyperbee `files` database and Hyperblobs content feed.
 ## Develop
 
 ```bash
-cargo test --workspace --all-targets --all-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+# Portable checks used on Linux, macOS, and Windows.
+cargo check --workspace --all-targets
+cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets
+cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features --no-deps -- -D warnings
 cargo run
 
-# TUI only, without pulling the desktop renderer stack
+# TUI only, without pulling the desktop renderer stack.
 cargo run --no-default-features --features tui --bin centeral-tui
+
+# Linux: full workspace and pinned Holepunch JavaScript compatibility suites.
+cargo test --workspace --all-targets
+scripts/test-holepunch-compat.sh
 ```
 
-The CI matrix checks Linux, macOS, and Windows, plus a pinned ARM64 Android
-debug/release build that validates the packaged JNI ABI.
+Hypercore's Tokio and async-std runtime features are alternatives, so do not
+enable every workspace feature at once. The CI matrix checks Linux, macOS, and
+Windows; non-Linux runners compile and link the complete workspace and execute
+the portable Centeral runtime tests, while Linux also executes the JS-backed
+workspace and Peeroxide suites. CI additionally builds pinned ARM64 Android
+debug/release APKs and validates their packaged JNI ABI.
 
 ### Portable offline Cargo dependencies
 

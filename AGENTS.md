@@ -66,3 +66,18 @@ explicitly when network access is available:
 cargo test two_peeroxide_instances_exchange_encrypted_frames -- --ignored
 cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 ```
+
+## Tooling and cross-target notes
+
+- Desktop Commander may shadow `node` with Bun. For Node/UDX interop use real
+  Node by prepending `/home/a/.local/lib/node-v24.20.0-linux-x64/bin` to `PATH`;
+  Bun does not provide sufficient N-API/libuv compatibility for `udx-native`.
+- Android/JNI changes must be checked on `aarch64-linux-android`; host Rust checks
+  can miss code hidden behind `#[cfg(target_os = "android")]`. After JNI, AGP,
+  Kotlin, or CameraX changes, run both Gradle `assembleDebug` and `assembleRelease`.
+- AGP 9.4 registers some variant lifecycle tasks lazily. Attach Rust build tasks
+  with lazy task matching/configuration rather than eager `tasks.named(...)`.
+- Under Desktop Commander, Gradle can inherit a JVM user home different from
+  `$HOME`; use explicit writable Gradle/Android user-home state and keep generated
+  Android/Gradle files out of the repository.
+- Desktop UI changes must be checked at the 520x480 logical minimum; keep modal action rows visible without relying on content that clips below the window.

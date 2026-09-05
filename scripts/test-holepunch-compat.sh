@@ -52,7 +52,7 @@ install_oracle crates/hyperbee/tests/common/js
 install_oracle crates/hyperdrive/tests/js
 install_oracle crates/peeroxide/tests/node
 
-echo '==> Hypercore 11.35.3 + hypercore-storage 3.2.1 + Corestore 7.12.2'
+echo '==> Hypercore 11.35.4 + hypercore-storage 3.2.1 + Corestore 7.12.3'
 cargo test -p hypercore --features 'js_interop_tests,corestore' --all-targets
 
 echo '==> Hyperbee 2.27.3'

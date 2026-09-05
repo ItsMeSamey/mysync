@@ -10,7 +10,7 @@ use std::process::Command;
 
 use data_encoding::HEXLOWER;
 use hypercore::{
-    Corestore, CorestoreHandle, HypercoreBuilder, Storage,
+    Corestore, CorestoreGetOptions, CorestoreHandle, HypercoreBuilder, Storage,
     replication::{SessionOptions, SharedAtom, SharedCore},
 };
 
@@ -36,7 +36,7 @@ fn run_js(directory: &std::path::Path, mode: &str, key: Option<[u8; 32]>) -> Str
 }
 
 #[tokio::test]
-async fn high_level_corestore_factory_roundtrips_with_corestore_7_12_2() {
+async fn high_level_corestore_factory_roundtrips_with_corestore_7_12_3() {
     js::install();
     let directory = tempfile::tempdir().expect("temporary Corestore directory");
     let created: serde_json::Value = serde_json::from_str(&js::run_script(
@@ -44,7 +44,7 @@ async fn high_level_corestore_factory_roundtrips_with_corestore_7_12_2() {
         &["create", directory.path().to_str().unwrap()],
     ))
     .expect("Corestore JS create JSON");
-    assert_eq!(created["version"], "7.12.2");
+    assert_eq!(created["version"], "7.12.3");
 
     let store = Corestore::open(directory.path()).expect("open JS Corestore through Rust factory");
     let root = store.get_by_name("main").await.expect("open JS named root");
@@ -112,7 +112,7 @@ async fn corestore_key_derivation_matches_live_js_vectors() {
         &["vectors", directory.path().to_str().unwrap()],
     ))
     .unwrap();
-    assert_eq!(vectors["version"], "7.12.2");
+    assert_eq!(vectors["version"], "7.12.3");
 
     let rust_directory = tempfile::tempdir().unwrap();
     let handle = CorestoreHandle::open(rust_directory.path()).unwrap();
@@ -132,6 +132,67 @@ async fn corestore_key_derivation_matches_live_js_vectors() {
         HEXLOWER.encode(&app.public.to_bytes()),
         vectors["appPublicKey"].as_str().unwrap()
     );
+}
+
+#[tokio::test]
+async fn session_group_installation_matches_hypercore_11_35_4_and_corestore_7_12_3() {
+    js::install();
+    let js_directory = tempfile::tempdir().expect("temporary JS group directory");
+    let reference: serde_json::Value = serde_json::from_str(&js::run_script(
+        "corestore_api_interop.js",
+        &["group-session", js_directory.path().to_str().unwrap()],
+    ))
+    .expect("group-session reference JSON");
+    assert_eq!(reference["hypercoreVersion"], "11.35.4");
+    assert_eq!(reference["corestoreVersion"], "7.12.3");
+    assert_eq!(reference["sameCore"], true);
+
+    let raw_group = [0x71; 32];
+    let raw = SharedCore::from(
+        HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .build()
+            .await
+            .unwrap(),
+    );
+    let child = raw
+        .session(SessionOptions {
+            group: Some(raw_group),
+            ..SessionOptions::default()
+        })
+        .await
+        .expect("open grouped Hypercore session");
+    assert_eq!(raw.group().await.unwrap(), Some(raw_group));
+    assert_eq!(reference["rawGroup"], HEXLOWER.encode(&raw_group));
+    child.close().await.unwrap();
+    raw.close().await.unwrap();
+
+    let rust_directory = tempfile::tempdir().expect("temporary Rust group directory");
+    let store = Corestore::open(rust_directory.path()).expect("open Rust Corestore");
+    let first = store
+        .get(CorestoreGetOptions {
+            name: Some("group-session".into()),
+            ..CorestoreGetOptions::default()
+        })
+        .await
+        .expect("open ungrouped tracked core");
+    assert_eq!(first.group().await.unwrap(), None);
+
+    let store_group = [0x72; 32];
+    let second = store
+        .get(CorestoreGetOptions {
+            name: Some("group-session".into()),
+            group: Some(store_group),
+            ..CorestoreGetOptions::default()
+        })
+        .await
+        .expect("open grouped tracked core");
+    assert_eq!(second.key().await.unwrap(), first.key().await.unwrap());
+    assert_eq!(second.group().await.unwrap(), Some(store_group));
+    assert_eq!(first.group().await.unwrap(), Some(store_group));
+    assert_eq!(reference["corestoreGroup"], HEXLOWER.encode(&store_group));
+    second.close().await.unwrap();
+    first.close().await.unwrap();
+    store.close().await.unwrap();
 }
 
 fn create_v1_fixture(directory: &std::path::Path) -> [u8; 32] {

@@ -412,7 +412,7 @@ impl CorestoreHandle {
                 return Ok(Self { inner: existing });
             }
         }
-        // Pinned Corestore 7.12.2 permits a physical read-only root alongside an
+        // Pinned Corestore 7.12.3 permits a physical read-only root alongside an
         // already-open writable root for the same directory. Keep those allocations
         // distinct. Standard RocksDB documents Open + OpenForReadOnly as undefined,
         // so that concurrent case uses a supported secondary instance instead.
@@ -937,7 +937,7 @@ impl CorestoreHandle {
     /// Audit one stored default core using Hypercore 11.35.2's tree/block/bitfield rules.
     ///
     /// This deliberately operates on the default data namespace only, which is the surface
-    /// Corestore 7.12.2 exposes through `store.audit()`. Named Hypercore sessions are not
+    /// Corestore 7.12.3 exposes through `store.audit()`. Named Hypercore sessions are not
     /// enumerated by the JavaScript audit helper either.
     pub(crate) fn audit_core_data(
         &self,
@@ -2626,7 +2626,7 @@ impl CorestoreDb {
             ColumnFamilyDescriptor::new(COLUMN_FAMILY, cf_options),
         ];
         // RocksDB explicitly documents simultaneous Open + OpenForReadOnly as
-        // undefined behavior. Corestore 7.12.2, however, permits a physical
+        // undefined behavior. Corestore 7.12.3, however, permits a physical
         // read-only root beside an active writable root. Model that safely with
         // a RocksDB secondary, which is designed for concurrent read-only access
         // to a primary and never writes into the primary DB directory.

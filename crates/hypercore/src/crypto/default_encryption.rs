@@ -72,7 +72,7 @@ impl DefaultEncryption {
             hypercore_key,
             options.block,
             options.compat,
-            CompatibilityProfile::Js11_35_3Strict,
+            CompatibilityProfile::Js11_35_4Strict,
         )
     }
 

@@ -39,7 +39,7 @@ fn constructor_manifest_version(version: u64) -> u64 {
     if version == 0 { 1 } else { version }
 }
 
-/// Store-wide Merkle-node cache options matching Corestore 7.12.2 `treeCache`.
+/// Store-wide Merkle-node cache options matching Corestore 7.12.3 `treeCache`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CorestoreTreeCacheOptions {
     /// Xache generation-rotation threshold across all cores in this store.
@@ -61,7 +61,7 @@ impl Default for CorestoreTreeCacheOptions {
     }
 }
 
-/// Root Corestore constructor options corresponding to Corestore 7.12.2.
+/// Root Corestore constructor options corresponding to Corestore 7.12.3.
 #[derive(Debug, Clone)]
 pub struct CorestoreOptions {
     /// Optional persistent primary key. Supplying it requires [`Self::unsafe_primary_key`].
@@ -154,7 +154,7 @@ pub struct CorestoreGetOptions {
     /// Explicit signing keypair. A named core derives this automatically when omitted.
     pub key_pair: Option<PartialKeypair>,
     /// Explicit authentication manifest. Corestore forwards this to both the shared Core
-    /// and the returned Hypercore session, matching Corestore 7.12.2.
+    /// and the returned Hypercore session, matching Corestore 7.12.3.
     pub manifest: Option<Manifest>,
     /// Session-local custom encryption provider.
     pub encryption: Option<Arc<dyn EncryptionProvider>>,
@@ -162,7 +162,7 @@ pub struct CorestoreGetOptions {
     pub encryption_key: Option<[u8; 32]>,
     /// Interpret `encryption_key` as an already-derived block key.
     pub is_block_key: bool,
-    /// Session-local value codec. Corestore 7.12.2 forwards `valueEncoding` but not
+    /// Session-local value codec. Corestore 7.12.3 forwards `valueEncoding` but not
     /// Hypercore's separate `encodeBatch` constructor option.
     pub value_encoding: Option<Arc<dyn ValueEncoding>>,
     /// Request an exclusive returned Hypercore session.
@@ -564,7 +564,7 @@ pub struct CorestoreReplicationEvent {
 
 /// Aggregate Corestore Protomux state for one caller-owned encrypted duplex transport.
 ///
-/// This is the transport-agnostic Rust equivalent of Corestore 7.12.2 `replicate()`.
+/// This is the transport-agnostic Rust equivalent of Corestore 7.12.3 `replicate()`.
 /// The caller writes packets returned by [`Self::drain`] to one transport and feeds
 /// complete incoming Protomux packets to [`Self::receive`]. Multiple Hypercores are
 /// multiplexed over that same transport with independent local/remote channel ids.
@@ -896,7 +896,7 @@ pub struct Corestore {
 }
 
 impl Corestore {
-    /// Open a Corestore database with pinned 7.12.2 defaults.
+    /// Open a Corestore database with pinned 7.12.3 defaults.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HypercoreError> {
         Self::open_with_options(path, CorestoreOptions::default())
     }
@@ -1016,7 +1016,7 @@ impl Corestore {
     /// Watch for newly opened underlying cores in this shared Corestore.
     ///
     /// Existing tracked cores are not replayed, and opening another session for an
-    /// already-tracked core does not fire the callback, matching Corestore 7.12.2.
+    /// already-tracked core does not fire the callback, matching Corestore 7.12.3.
     pub fn watch(
         &self,
         callback: CorestoreWatchHook,
@@ -1085,7 +1085,7 @@ impl Corestore {
     /// Watch authenticated head updates for one Corestore group topic.
     ///
     /// Group notifier registrations are shared by Corestore sessions, matching the root-shared
-    /// `_groupNotifiers` map in Corestore 7.12.2.
+    /// `_groupNotifiers` map in Corestore 7.12.3.
     pub fn notify_group(&self, topic: [u8; 32]) -> CorestoreGroupNotifyHandle {
         let id = self
             .inner
@@ -1110,7 +1110,7 @@ impl Corestore {
 
     /// Create aggregate Hypercore Protomux state for one shared encrypted transport.
     ///
-    /// This is the caller-owned-transport equivalent of Corestore 7.12.2 `replicate()`.
+    /// This is the caller-owned-transport equivalent of Corestore 7.12.3 `replicate()`.
     pub fn create_protocol_mux(
         &self,
         is_initiator: bool,
@@ -1220,7 +1220,7 @@ impl Corestore {
 
     /// Create a namespaced Corestore session with explicit session constructor options.
     ///
-    /// This mirrors pinned Corestore 7.12.2 `namespace(name, opts)`: the options are
+    /// This mirrors pinned Corestore 7.12.3 `namespace(name, opts)`: the options are
     /// forwarded to `session(opts)`, but the namespace derived from the current namespace
     /// and `name` always wins over any `opts.namespace` value.
     pub fn namespace_with_options(
@@ -1243,7 +1243,7 @@ impl Corestore {
 
     /// Derive a deterministic keypair for an explicit Corestore namespace.
     ///
-    /// This is the typed Rust equivalent of Corestore 7.12.2
+    /// This is the typed Rust equivalent of Corestore 7.12.3
     /// `createKeyPair(name, ns = this.ns)`: callers can override `ns` without
     /// creating a temporary namespace session.
     pub fn create_key_pair_in_namespace(
@@ -1264,7 +1264,7 @@ impl Corestore {
 
     /// Read one stored core's authentication record without opening a Hypercore session.
     ///
-    /// This is the typed Rust equivalent of Corestore 7.12.2 `getAuth(discoveryKey)`.
+    /// This is the typed Rust equivalent of Corestore 7.12.3 `getAuth(discoveryKey)`.
     pub fn get_auth(
         &self,
         discovery_key: [u8; 32],
@@ -1273,7 +1273,7 @@ impl Corestore {
         self.inner.storage.get_auth(discovery_key)
     }
 
-    /// Audit every migrated stored core using Corestore 7.12.2's public helper semantics.
+    /// Audit every migrated stored core using Corestore 7.12.3's public helper semantics.
     ///
     /// JavaScript exposes this as an async iterator. Rust returns the bounded typed result
     /// vector in Corestore key order; each row contains the discovery key, Hypercore key,
@@ -1326,7 +1326,7 @@ impl Corestore {
 
     /// Create a static prologue-authenticated Corestore view over an existing core's data.
     ///
-    /// This matches Corestore 7.12.2 `staticify(core, opts)`: no blocks or tree nodes are
+    /// This matches Corestore 7.12.3 `staticify(core, opts)`: no blocks or tree nodes are
     /// copied. The new key is a zero-quorum manifest whose prologue authenticates the
     /// source storage head, and the new Corestore record reuses the source state pointer pair.
     /// The head/auth read is taken from one locked logical Corestore view, so sparse blocks are
@@ -1424,7 +1424,7 @@ impl Corestore {
 
     /// Evict idle underlying cores whose Corestore GC grace period has elapsed.
     ///
-    /// Corestore 7.12.2 keeps an idle core for roughly six seconds before closing it. Rust
+    /// Corestore 7.12.3 keeps an idle core for roughly six seconds before closing it. Rust
     /// runs the same close-before-delete reclamation automatically from a lazy root-scoped
     /// worker; callers that need deterministic reclamation can also invoke this sweep explicitly.
     pub async fn collect_garbage(&self) -> Result<usize, HypercoreError> {
@@ -1460,7 +1460,7 @@ impl Corestore {
 
     /// Resolve fallible Corestore `get` option overrides before selecting/opening a Core.
     ///
-    /// Corestore 7.12.2 awaits `opts.preload` before `_openCore`; a rejection therefore
+    /// Corestore 7.12.3 awaits `opts.preload` before `_openCore`; a rejection therefore
     /// aborts without opening or creating the requested Hypercore. The transformer can
     /// replace every option represented by [`CorestoreGetOptions`].
     pub async fn get_with_preload<F, Fut>(
@@ -1591,6 +1591,7 @@ impl Corestore {
 
         let session_options = SessionOptions {
             key_pair: session_key_pair,
+            group: options.group,
             writable: options.writable,
             wait: options.wait,
             timeout_ms: options.timeout_ms,
@@ -1615,16 +1616,9 @@ impl Corestore {
                 registry.roots.get(&dkey).cloned()
             };
             if let Some(root) = root {
-                if let Some(group) = options.group {
-                    // Corestore 7.12.2 resumes a tracked Core with
-                    // `resumeGroup(core, group).catch(noop)`: an ungrouped Core may
-                    // acquire the requested group, but a conflicting request against
-                    // an already-grouped Core is intentionally ignored and must not
-                    // prevent the new Hypercore session from opening.
-                    if root.group().await?.is_none() {
-                        let _ = root.set_group(group).await;
-                    }
-                }
+                // Corestore 7.12.3 forwards `group` into Hypercore.session().
+                // Hypercore 11.35.4 awaits installation for an ungrouped tracked
+                // Core before the returned session opens.
                 let session = if options.exclusive {
                     root.exclusive_session(session_options).await?
                 } else {
@@ -1789,7 +1783,7 @@ impl Corestore {
             std::mem::take(&mut registry.handles)
         };
         if self.root_session {
-            // Corestore 7.12.2 awaits every child store close before closing the
+            // Corestore 7.12.3 awaits every child store close before closing the
             // shared Core tracker and root HypercoreStorage. Drain each child's
             // session-local handles here while the opening barrier excludes new cores.
             let children = {
@@ -3255,7 +3249,7 @@ mod tests {
             .unwrap();
         assert_eq!(keyed.discovery_key().await.unwrap(), discovery_key);
 
-        // Discovery-key gets are different in Corestore 7.12.2: their preload
+        // Discovery-key gets are different in Corestore 7.12.3: their preload
         // path checks HypercoreStorage.hasCore() before `_openCore`, so deletion
         // remains observable through that selector while the live keyed family exists.
         assert!(
@@ -4459,7 +4453,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tracked_core_group_resume_ignores_conflicts_like_javascript() {
+    async fn tracked_core_group_session_option_is_awaited_and_conflicts_are_ignored_like_javascript()
+     {
         let directory = tempfile::tempdir().unwrap();
         let store = Corestore::open(directory.path()).unwrap();
         let first_group = [0x71; 32];
@@ -4479,9 +4474,9 @@ mod tests {
             .unwrap();
         assert_eq!(grouped.group().await.unwrap(), Some(first_group));
 
-        // Pinned CoreTracker.resume() runs resumeGroup(...).catch(noop). A
-        // conflicting later request therefore keeps the existing membership
-        // and still returns a usable Hypercore session.
+        // Corestore 7.12.3 forwards group into Hypercore.session(). Hypercore
+        // 11.35.4 ignores a conflicting option once the shared Core is grouped,
+        // so the later request keeps the existing membership and still opens.
         let conflicting = store
             .get(CorestoreGetOptions {
                 name: Some("group-resume".into()),

@@ -6,8 +6,8 @@
     "vectors": "node interop.js"
   },
   "dependencies": {
-    "hypercore": "11.35.3",
+    "hypercore": "11.35.4",
     "hypercore-storage": "3.2.1",
-    "corestore": "7.12.2"
+    "corestore": "7.12.3"
   }
 }

@@ -108,6 +108,10 @@ static CORESTORE_ATOM_TEST_STAGED: AtomicBool = AtomicBool::new(false);
 pub struct SessionOptions {
     /// Session-local signing key pair. It does not mutate the underlying core key pair.
     pub key_pair: Option<PartialKeypair>,
+    /// Persistent group to install on the shared Core while opening this session.
+    /// Hypercore 11.35.4 applies this before resolving the session key pair and
+    /// ignores it when the Core is already grouped.
+    pub group: Option<[u8; 32]>,
     /// Explicit writable policy. `None` inherits the parent session policy.
     pub writable: Option<bool>,
     /// Missing-data wait policy. `None` inherits the parent session policy.
@@ -4440,6 +4444,14 @@ impl SharedCore {
 
     async fn session_inner(&self, options: SessionOptions) -> Result<Self, HypercoreError> {
         self.validate_session_entry(&options)?;
+        // Hypercore 11.35.4 moved group installation into `_openSession()`. The
+        // operation is awaited before key-pair resolution, and an already-grouped
+        // Core ignores a later conflicting session option.
+        if let Some(group) = options.group
+            && self.group().await?.is_none()
+        {
+            self.set_group(group).await?;
+        }
         let atom = options.atom.clone();
         let atomic = options.atomic || atom.is_some();
         if options.push_only {
@@ -5056,6 +5068,7 @@ impl SharedCore {
         let admission_onwait = Some(onwait.clone().unwrap_or_else(|| SessionHook::new(|_| {})));
         let options = SessionOptions {
             key_pair: key_pair.clone(),
+            group: None,
             writable: Some(!self.readonly),
             wait: Some(self.wait),
             timeout_ms: Some(self.timeout_ms),

@@ -1,6 +1,8 @@
 'use strict'
 
 const Corestore = require('corestore')
+const Hypercore = require('hypercore')
+const path = require('path')
 
 async function collect (stream) {
   const out = []
@@ -27,6 +29,39 @@ async function main () {
     }) + '\n')
     await app.close()
     await fixed.close()
+    return
+  }
+
+  if (mode === 'group-session') {
+    const raw = new Hypercore(path.join(directory, 'raw'))
+    await raw.ready()
+    const rawGroup = Buffer.alloc(32, 0x71)
+    const rawSession = raw.session({ group: rawGroup })
+    await rawSession.ready()
+    const rawHeaderGroup = raw.core.header.group
+
+    const store = new Corestore(path.join(directory, 'store'))
+    await store.ready()
+    const first = store.get({ name: 'group-session' })
+    await first.ready()
+    const storeGroup = Buffer.alloc(32, 0x72)
+    const second = store.get({ name: 'group-session', group: storeGroup })
+    await second.ready()
+    const storeHeaderGroup = second.core.header.group
+
+    process.stdout.write(JSON.stringify({
+      hypercoreVersion: require('hypercore/package.json').version,
+      corestoreVersion: require('corestore/package.json').version,
+      rawGroup: rawHeaderGroup && rawHeaderGroup.key.toString('hex'),
+      corestoreGroup: storeHeaderGroup && storeHeaderGroup.key.toString('hex'),
+      sameCore: first.core === second.core
+    }) + '\n')
+
+    await second.close()
+    await first.close()
+    await store.close()
+    await rawSession.close()
+    await raw.close()
     return
   }
 

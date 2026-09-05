@@ -236,7 +236,7 @@ impl HypercoreOptions {
             not_downloading_linger_ms: None,
             min_inflight: 16,
             max_inflight: 512,
-            compatibility_profile: CompatibilityProfile::Js11_35_3Strict,
+            compatibility_profile: CompatibilityProfile::Js11_35_4Strict,
             #[cfg(feature = "cache")]
             node_cache_options: None,
         }
@@ -246,12 +246,16 @@ impl HypercoreOptions {
 /// Behavioral compatibility profile for observable Hypercore quirks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompatibilityProfile {
-    /// Reproduce observable Hypercore JS 11.35.3 behavior, excluding explicitly
+    /// Reproduce observable Hypercore JS 11.35.4 behavior, excluding explicitly
     /// documented upstream defects. This is the default compatibility target.
     #[default]
-    Js11_35_3Strict,
+    Js11_35_4Strict,
     /// Previous pinned spelling retained for source compatibility. Hypercore
-    /// 11.35.3 only changes mark-write serialization, which Rust already enforces.
+    /// 11.35.4 adds session-constructor group installation; callers selecting
+    /// this legacy spelling retain the same historical quirk profile otherwise.
+    Js11_35_3Strict,
+    /// Older pinned spelling retained for source compatibility. Hypercore 11.35.3
+    /// only changed mark-write serialization, which Rust already enforces.
     Js11_35_2Strict,
     /// Legacy spelling retained for source compatibility. It has exactly the
     /// same observable quirk profile as the current strict target.
@@ -264,7 +268,10 @@ impl CompatibilityProfile {
     pub(crate) const fn js_11_35_2_strict(self) -> bool {
         matches!(
             self,
-            Self::Js11_35_3Strict | Self::Js11_35_2Strict | Self::Js11_35_1Strict
+            Self::Js11_35_4Strict
+                | Self::Js11_35_3Strict
+                | Self::Js11_35_2Strict
+                | Self::Js11_35_1Strict
         )
     }
 }
@@ -5406,11 +5413,12 @@ pub(crate) mod tests {
     use crate::HypercoreBuilder;
 
     #[test]
-    fn compatibility_profile_defaults_to_pinned_11_35_3_and_keeps_legacy_aliases() {
+    fn compatibility_profile_defaults_to_pinned_11_35_4_and_keeps_legacy_aliases() {
         assert_eq!(
             CompatibilityProfile::default(),
-            CompatibilityProfile::Js11_35_3Strict
+            CompatibilityProfile::Js11_35_4Strict
         );
+        assert!(CompatibilityProfile::Js11_35_4Strict.js_11_35_2_strict());
         assert!(CompatibilityProfile::Js11_35_3Strict.js_11_35_2_strict());
         assert!(CompatibilityProfile::Js11_35_2Strict.js_11_35_2_strict());
         assert!(CompatibilityProfile::Js11_35_1Strict.js_11_35_2_strict());

@@ -55,7 +55,6 @@ pub struct Entry {
     pub value: FileValue,
 }
 
-
 /// Missing-data policy used by Hyperdrive read operations.
 ///
 /// JavaScript Hyperdrive defaults to waiting indefinitely for remote blocks.
@@ -135,7 +134,6 @@ impl Default for ListOptions {
     }
 }
 
-
 /// Sorted Hyperdrive entry range, matching Hyperbee's `gt`/`gte`/`lt`/`lte`
 /// bounds after the `files\0` sub-encoding has been removed.
 #[derive(Clone, Debug, Default)]
@@ -154,7 +152,6 @@ pub struct DiffEntry {
     pub left: Option<Entry>,
     pub right: Option<Entry>,
 }
-
 
 /// Combined range, missing-data and ignore controls for `drive.entries()`.
 #[derive(Clone, Debug, Default)]
@@ -250,6 +247,13 @@ pub type MirrorTransformer = std::sync::Arc<
         + Sync,
 >;
 
+pub type MirrorFilter = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+pub type MirrorMetadataEquals = std::sync::Arc<
+    dyn Fn(Option<&serde_json::Value>, Option<&serde_json::Value>) -> bool + Send + Sync,
+>;
+pub type MirrorChangeCallback = std::sync::Arc<dyn Fn(&MirrorChange) + Send + Sync>;
+pub type MirrorProgressCallback = std::sync::Arc<dyn Fn(&MirrorProgressSnapshot) + Send + Sync>;
+
 /// Rust mirror options corresponding to the meaningful `mirror-drive` controls.
 pub struct MirrorOptions {
     pub prefixes: Vec<String>,
@@ -261,12 +265,8 @@ pub struct MirrorOptions {
     pub entries: Option<Vec<String>>,
     /// Paths to exclude recursively.
     pub ignore: Vec<String>,
-    pub filter: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
-    pub metadata_equals: Option<
-        std::sync::Arc<
-            dyn Fn(Option<&serde_json::Value>, Option<&serde_json::Value>) -> bool + Send + Sync,
-        >,
-    >,
+    pub filter: Option<MirrorFilter>,
+    pub metadata_equals: Option<MirrorMetadataEquals>,
     pub transformers: Vec<MirrorTransformer>,
     /// Enable content-defined Rabin chunking plus Hyperblobs v0 block-map
     /// deduplication, matching `mirror-drive`'s `dedup` option.
@@ -277,10 +277,8 @@ pub struct MirrorOptions {
     /// Collect source transfer progress while mirroring. A progress callback
     /// also enables collection even when this flag is false.
     pub progress: bool,
-    pub on_change: Option<std::sync::Arc<dyn Fn(&MirrorChange) + Send + Sync>>,
-    pub on_progress: Option<
-        std::sync::Arc<dyn Fn(&MirrorProgressSnapshot) + Send + Sync>,
-    >,
+    pub on_change: Option<MirrorChangeCallback>,
+    pub on_progress: Option<MirrorProgressCallback>,
 }
 
 impl Default for MirrorOptions {
@@ -304,7 +302,6 @@ impl Default for MirrorOptions {
         }
     }
 }
-
 
 /// Transfer statistics exposed by [`crate::HyperdriveMonitor`].
 #[derive(Clone, Debug, Default, PartialEq)]

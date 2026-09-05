@@ -73,7 +73,9 @@ async fn javascript_corestore_and_rust_are_bidirectionally_compatible() {
 #[tokio::test]
 async fn current_javascript_feature_semantics_match_rust() {
     use futures::StreamExt;
-    use hyperdrive_rs::{EntriesOptions, ListOptions, ListReadOptions, ReadOptions, ReadStreamOptions};
+    use hyperdrive_rs::{
+        EntriesOptions, ListOptions, ListReadOptions, ReadOptions, ReadStreamOptions,
+    };
 
     let Ok(reference) = std::env::var("HYPERDRIVE_JS_DIR") else {
         eprintln!("skipping: set HYPERDRIVE_JS_DIR to a Hyperdrive 13.3.3 checkout");
@@ -164,7 +166,10 @@ async fn current_javascript_feature_semantics_match_rust() {
         streamed.extend_from_slice(&chunk.unwrap());
     }
 
-    drive.put("/dedup", b"old", PutOptions::default()).await.unwrap();
+    drive
+        .put("/dedup", b"old", PutOptions::default())
+        .await
+        .unwrap();
     let dedup_before = drive.content_core().length().await.unwrap();
     let mut dedup_writer = drive
         .create_write_stream_with_options(
@@ -260,30 +265,71 @@ async fn current_javascript_feature_semantics_match_rust() {
 
     let mirror_src = Hyperdrive::memory().await.unwrap();
     let mirror_dst = Hyperdrive::memory().await.unwrap();
-    mirror_src.put("/same", b"same", PutOptions::default()).await.unwrap();
-    mirror_dst.put("/same", b"same", PutOptions::default()).await.unwrap();
-    mirror_src.put("/change", b"new", PutOptions::default()).await.unwrap();
-    mirror_dst.put("/change", b"old", PutOptions::default()).await.unwrap();
-    mirror_src.put("/meta", b"payload", PutOptions { executable: true, metadata: Some(json!({"v": 2})) }).await.unwrap();
-    let old_meta = mirror_dst.put("/meta", b"payload", PutOptions { executable: false, metadata: Some(json!({"v": 1})) }).await.unwrap();
-    mirror_dst.put("/remove", b"remove", PutOptions::default()).await.unwrap();
+    mirror_src
+        .put("/same", b"same", PutOptions::default())
+        .await
+        .unwrap();
+    mirror_dst
+        .put("/same", b"same", PutOptions::default())
+        .await
+        .unwrap();
+    mirror_src
+        .put("/change", b"new", PutOptions::default())
+        .await
+        .unwrap();
+    mirror_dst
+        .put("/change", b"old", PutOptions::default())
+        .await
+        .unwrap();
+    mirror_src
+        .put(
+            "/meta",
+            b"payload",
+            PutOptions {
+                executable: true,
+                metadata: Some(json!({"v": 2})),
+            },
+        )
+        .await
+        .unwrap();
+    let old_meta = mirror_dst
+        .put(
+            "/meta",
+            b"payload",
+            PutOptions {
+                executable: false,
+                metadata: Some(json!({"v": 1})),
+            },
+        )
+        .await
+        .unwrap();
+    mirror_dst
+        .put("/remove", b"remove", PutOptions::default())
+        .await
+        .unwrap();
     mirror_src.symlink("/link", "/same", None).await.unwrap();
     let mirror_changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let changes_out = mirror_changes.clone();
-    let mirror_report = mirror_src.mirror(&mirror_dst, hyperdrive_rs::MirrorOptions {
-        batch: true,
-        include_equals: true,
-        on_change: Some(std::sync::Arc::new(move |change| {
-            let op = match change.operation {
-                hyperdrive_rs::MirrorOperation::Add => "add",
-                hyperdrive_rs::MirrorOperation::Remove => "remove",
-                hyperdrive_rs::MirrorOperation::Change => "change",
-                hyperdrive_rs::MirrorOperation::Equal => "equal",
-            };
-            changes_out.lock().unwrap().push(op.to_string());
-        })),
-        ..hyperdrive_rs::MirrorOptions::default()
-    }).await.unwrap();
+    let mirror_report = mirror_src
+        .mirror(
+            &mirror_dst,
+            hyperdrive_rs::MirrorOptions {
+                batch: true,
+                include_equals: true,
+                on_change: Some(std::sync::Arc::new(move |change| {
+                    let op = match change.operation {
+                        hyperdrive_rs::MirrorOperation::Add => "add",
+                        hyperdrive_rs::MirrorOperation::Remove => "remove",
+                        hyperdrive_rs::MirrorOperation::Change => "change",
+                        hyperdrive_rs::MirrorOperation::Equal => "equal",
+                    };
+                    changes_out.lock().unwrap().push(op.to_string());
+                })),
+                ..hyperdrive_rs::MirrorOptions::default()
+            },
+        )
+        .await
+        .unwrap();
     let mirrored_meta = mirror_dst.entry("/meta", false).await.unwrap().unwrap();
     let mut mirror_change_names = mirror_changes.lock().unwrap().clone();
     mirror_change_names.sort();
@@ -402,11 +448,13 @@ async fn current_javascript_feature_semantics_match_rust() {
     assert_eq!(rust, expected);
 
     // Keep the list/download facade in the oracle-enabled test graph too.
-    assert!(drive
-        .download("/", ListOptions::default())
-        .await
-        .unwrap()
-        .done()
-        .await
-        .unwrap());
+    assert!(
+        drive
+            .download("/", ListOptions::default())
+            .await
+            .unwrap()
+            .done()
+            .await
+            .unwrap()
+    );
 }

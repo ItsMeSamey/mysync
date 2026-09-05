@@ -40,19 +40,9 @@ jobs:
           --no-deps
           -- -D warnings
       - name: Reject production panic paths
-        run: >-
-          cargo clippy
-          --workspace
-          --lib
-          --bins
-          --
-          -A warnings
-          -D clippy::unwrap_used
-          -D clippy::expect_used
-          -D clippy::panic
-          -D clippy::unreachable
-          -D clippy::todo
-          -D clippy::unimplemented
+        run: |
+          cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge -p hypercore -p hyperbee -p hyperdrive-rs --lib --bins -- -A warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented
+          cargo clippy --manifest-path crates/peeroxide/Cargo.toml --workspace --lib --bins -- -A warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented
       # Hypercore exposes Tokio and async-std as alternative runtimes; enabling
       # every feature at once is intentionally invalid in random-access-disk.
       - name: Check complete workspace

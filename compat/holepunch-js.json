@@ -615,7 +615,7 @@
           "treeCache": {
             "status": "implemented-unverified",
             "rust": "CorestoreTreeCacheOptions / CorestoreConfig",
-            "note": "Pinned Corestore 7.12.3 forwards treeCache directly to hypercore-storage 3.2.0, whose Xache 1.2.1 defaults to maxSize 8192 only when the whole option is omitted. Rust exposes store-wide max_size plus max_age_ms, defaults to 8192/0, and mirrors Xache two-generation maxSize rotation, oldest-hit promotion, and timed rotation every ceil(2/3 * maxAge) milliseconds. The Rust typed option does not model JavaScript undefined/Infinity edge values, and executable JS differential validation is still pending."
+            "note": "Pinned Corestore 7.12.3 forwards treeCache directly to hypercore-storage 3.2.1, whose Xache 1.2.1 defaults to maxSize 8192 only when the whole option is omitted. Rust exposes store-wide max_size plus max_age_ms, defaults to 8192/0, and mirrors Xache two-generation maxSize rotation, oldest-hit promotion, and timed rotation every ceil(2/3 * maxAge) milliseconds. The Rust typed option does not model JavaScript undefined/Infinity edge values, and executable JS differential validation is still pending."
           },
           "globalCache": "implemented-unverified",
           "namespace": "implemented-unverified",

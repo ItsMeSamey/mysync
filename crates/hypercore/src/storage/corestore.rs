@@ -1188,7 +1188,7 @@ impl CorestoreHandle {
         Ok(repaired)
     }
 
-    /// Delete a core with HypercoreStorage 3.2.0's observable semantics.
+    /// Delete a core with HypercoreStorage 3.2.1's observable semantics.
     pub fn delete_core(&self, discovery_key: [u8; 32]) -> Result<bool, HypercoreError> {
         let Some(record) = read_core_record(self.inner.as_ref(), &discovery_key)? else {
             return Ok(false);
@@ -2944,7 +2944,7 @@ impl CorestoreDb {
         if let Some(secondary_path) = self.secondary_path.as_ref() {
             let _ = std::fs::remove_dir_all(secondary_path);
         }
-        // hypercore-storage 3.2.0 destroys the store-wide Xache after closing
+        // hypercore-storage 3.2.1 destroys the store-wide Xache after closing
         // RocksDB and closes DeviceFile last.
         self.tree_cache.destroy();
         drop(lock_unpoison(&self.device_file).take());

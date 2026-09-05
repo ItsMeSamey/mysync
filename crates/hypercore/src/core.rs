@@ -335,7 +335,7 @@ pub struct Hypercore {
     marks: Bitfield,
     marking: bool,
     repair_mode: bool,
-    // Hypercore 11 conflict freeze is process-local. hypercore-storage 3.2.0
+    // Hypercore 11 conflict freeze is process-local. hypercore-storage 3.2.1
     // has no persisted auth field for it, so reopening intentionally clears it.
     frozen: bool,
     closed: bool,
@@ -3191,8 +3191,8 @@ impl Hypercore {
     }
 
     /// Whether an authenticated same-fork conflict froze this in-memory core.
-    /// The flag deliberately does not survive reopen, matching Hypercore 11.35.2
-    /// with hypercore-storage 3.2.0.
+    /// The flag deliberately does not survive reopen, matching Hypercore 11.35.4
+    /// behavior (unchanged since 11.35.2) with hypercore-storage 3.2.1.
     #[cfg(feature = "replication")]
     pub(crate) const fn frozen(&self) -> bool {
         self.frozen

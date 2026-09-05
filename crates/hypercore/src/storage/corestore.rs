@@ -1796,7 +1796,7 @@ impl CorestoreSnapshotReader {
                             }
                             let _ = reply.send(failed.map_or_else(|| Ok(rows), Err));
                         }
-                        SnapshotCommand::Stop => unreachable!("stop handled before I/O gate"),
+                        SnapshotCommand::Stop => break,
                     }
                 }
             })?;
@@ -7573,6 +7573,13 @@ fn now_millis() -> u64 {
 // index-encoder keys. These are intentionally separate from compact-encoding:
 // index-encoder uses sortable big-endian integer tails.
 
+// Every production key component reaching this helper is bounded before use:
+// persisted Corestore pointers pass through `persisted_index_pointer`, newly
+// allocated pointers through `advance_index_pointer`, and Hypercore tree/block
+// indexes through the public JavaScript-safe-index checks. Keep the panic as an
+// internal corruption/invariant tripwire rather than silently emitting a key
+// that index-encoder could not represent compatibly.
+#[allow(clippy::panic)]
 fn index_uint(out: &mut Vec<u8>, n: u64) {
     match n {
         0..=0xfb => out.push(n as u8),

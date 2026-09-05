@@ -7617,7 +7617,7 @@ impl HyperDhtHandle {
             self.stats_counters.record_punch(kind);
         }
 
-        let timed_out = {
+        {
             let punch_fut = puncher.punch(&pool, runtime);
             tokio::pin!(punch_fut);
             let mut punch_done = false;
@@ -7662,20 +7662,14 @@ impl HyperDhtHandle {
                         punch_done = true;
                         tracing::debug!("local punch loop completed, awaiting Connected event");
                     }
-                    _ = deadline_sleep.as_mut() => {
-                        break true;
-                    }
+                    _ = deadline_sleep.as_mut() => break,
                 }
             }
-        };
-
-        if timed_out {
-            tracing::debug!("punch deadline elapsed");
-            puncher.destroy();
-            return Err(HyperDhtError::HolepunchProbeTimeout);
         }
 
-        unreachable!("holepunch select loop exited without return or timeout");
+        tracing::debug!("punch deadline elapsed");
+        puncher.destroy();
+        Err(HyperDhtError::HolepunchProbeTimeout)
     }
 
     /// Establish an encrypted connection to a peer via a relay node.

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import re
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parent
@@ -188,6 +189,27 @@ def compatible_java_home() -> Path:
     )
 
 
+def validate_android_apk(artifact: Path, expected_abi: str) -> None:
+    if not artifact.is_file():
+        fail(f"Android build completed without expected APK: {artifact}")
+    with zipfile.ZipFile(artifact) as apk:
+        native_libraries = [
+            name for name in apk.namelist()
+            if name.startswith("lib/") and name.endswith(".so")
+        ]
+    if not native_libraries:
+        fail(f"Android APK contains no native libraries: {artifact}")
+    packaged_abis = {name.split("/", 2)[1] for name in native_libraries}
+    if packaged_abis != {expected_abi}:
+        fail(
+            f"Android APK ABI mismatch: expected only {expected_abi}, "
+            f"found {', '.join(sorted(packaged_abis))}"
+        )
+    bridge = f"lib/{expected_abi}/libcenteral_android_bridge.so"
+    if bridge not in native_libraries:
+        fail(f"Android APK is missing {bridge}")
+
+
 def build_android() -> Path:
     sdk = android_sdk()
     validate_android_packages(sdk)
@@ -218,6 +240,7 @@ def build_android() -> Path:
         ROOT / "android",
         gradle_env,
     )
+    validate_android_apk(artifact, android_abi)
     return artifact
 
 

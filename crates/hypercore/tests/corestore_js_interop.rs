@@ -36,7 +36,6 @@ fn run_js(directory: &std::path::Path, mode: &str, key: Option<[u8; 32]>) -> Str
         .to_owned()
 }
 
-
 #[tokio::test]
 async fn high_level_corestore_factory_roundtrips_with_corestore_7_12_2() {
     js::install();
@@ -50,7 +49,9 @@ async fn high_level_corestore_factory_roundtrips_with_corestore_7_12_2() {
 
     let store = Corestore::open(directory.path()).expect("open JS Corestore through Rust factory");
     let root = store.get_by_name("main").await.expect("open JS named root");
-    let app = store.namespace("app").expect("derive JS-compatible namespace");
+    let app = store
+        .namespace("app")
+        .expect("derive JS-compatible namespace");
     let namespaced = app
         .get_by_name("main")
         .await

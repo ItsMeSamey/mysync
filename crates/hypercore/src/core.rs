@@ -1,12 +1,12 @@
 //! Hypercore's main abstraction. Exposes an append-only, secure log structure.
 use compact_encoding::CompactEncoding;
 use futures::future::Either;
-use std::{any::Any, fmt::Debug, future::Future, pin::Pin, sync::Arc};
 #[cfg(feature = "shared-core")]
 use std::sync::{
     Mutex as StdMutex, Weak,
     atomic::{AtomicU64, Ordering},
 };
+use std::{any::Any, fmt::Debug, future::Future, pin::Pin, sync::Arc};
 use tracing::instrument;
 
 #[cfg(feature = "cache")]
@@ -236,7 +236,7 @@ impl HypercoreOptions {
             not_downloading_linger_ms: None,
             min_inflight: 16,
             max_inflight: 512,
-            compatibility_profile: CompatibilityProfile::Js11_35_2Strict,
+            compatibility_profile: CompatibilityProfile::Js11_35_3Strict,
             #[cfg(feature = "cache")]
             node_cache_options: None,
         }
@@ -246,12 +246,15 @@ impl HypercoreOptions {
 /// Behavioral compatibility profile for observable Hypercore quirks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompatibilityProfile {
-    /// Reproduce observable Hypercore JS 11.35.2 behavior, excluding explicitly
+    /// Reproduce observable Hypercore JS 11.35.3 behavior, excluding explicitly
     /// documented upstream defects. This is the default compatibility target.
     #[default]
+    Js11_35_3Strict,
+    /// Previous pinned spelling retained for source compatibility. Hypercore
+    /// 11.35.3 only changes mark-write serialization, which Rust already enforces.
     Js11_35_2Strict,
     /// Legacy spelling retained for source compatibility. It has exactly the
-    /// same behavior as [`CompatibilityProfile::Js11_35_2Strict`].
+    /// same observable quirk profile as the current strict target.
     Js11_35_1Strict,
     /// Keep corrected Rust behavior where the pinned JS release has a known bug.
     Corrected,
@@ -259,24 +262,39 @@ pub enum CompatibilityProfile {
 
 impl CompatibilityProfile {
     pub(crate) const fn js_11_35_2_strict(self) -> bool {
-        matches!(self, Self::Js11_35_2Strict | Self::Js11_35_1Strict)
+        matches!(
+            self,
+            Self::Js11_35_3Strict | Self::Js11_35_2Strict | Self::Js11_35_1Strict
+        )
     }
 }
 
-#[cfg(feature = "shared-core")]
+#[cfg(all(
+    feature = "shared-core",
+    feature = "corestore",
+    not(target_arch = "wasm32")
+))]
 #[derive(Clone)]
 pub(crate) struct GroupUpdateHook(
     Arc<dyn Fn(crate::replication::events::GroupUpdate) + Send + Sync + 'static>,
 );
 
-#[cfg(feature = "shared-core")]
+#[cfg(all(
+    feature = "shared-core",
+    feature = "corestore",
+    not(target_arch = "wasm32")
+))]
 impl std::fmt::Debug for GroupUpdateHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("GroupUpdateHook").finish_non_exhaustive()
     }
 }
 
-#[cfg(feature = "shared-core")]
+#[cfg(all(
+    feature = "shared-core",
+    feature = "corestore",
+    not(target_arch = "wasm32")
+))]
 impl GroupUpdateHook {
     pub(crate) fn new(
         callback: impl Fn(crate::replication::events::GroupUpdate) + Send + Sync + 'static,
@@ -319,7 +337,11 @@ pub struct Hypercore {
     wait: bool,
     timeout_ms: u64,
     group: Option<[u8; 32]>,
-    #[cfg(feature = "shared-core")]
+    #[cfg(all(
+        feature = "shared-core",
+        feature = "corestore",
+        not(target_arch = "wasm32")
+    ))]
     group_update_hook: Option<GroupUpdateHook>,
     global_cache: Option<GlobalCache>,
     #[cfg(feature = "shared-core")]
@@ -780,7 +802,11 @@ impl Hypercore {
             manifest,
             key_pair,
             group,
-            #[cfg(feature = "shared-core")]
+            #[cfg(all(
+                feature = "shared-core",
+                feature = "corestore",
+                not(target_arch = "wasm32")
+            ))]
             group_update_hook: None,
             global_cache: options.global_cache.take(),
             #[cfg(feature = "shared-core")]
@@ -840,7 +866,11 @@ impl Hypercore {
         Ok(core)
     }
 
-    #[cfg(feature = "shared-core")]
+    #[cfg(all(
+        feature = "shared-core",
+        feature = "corestore",
+        not(target_arch = "wasm32")
+    ))]
     pub(crate) fn set_group_update_hook(&mut self, hook: Option<GroupUpdateHook>) {
         self.group_update_hook = hook;
     }
@@ -848,7 +878,8 @@ impl Hypercore {
     #[cfg(feature = "shared-core")]
     pub(crate) fn register_snapshot_reorg_limit(&self, limit: &Arc<AtomicU64>) {
         self.snapshot_reorg_limits
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(Arc::downgrade(limit));
     }
 
@@ -856,7 +887,8 @@ impl Hypercore {
     fn lower_snapshot_reorg_limits(&self, length: u64) {
         let mut limits = self
             .snapshot_reorg_limits
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         limits.retain(|limit| {
             let Some(limit) = limit.upgrade() else {
                 return false;
@@ -1121,7 +1153,11 @@ impl Hypercore {
         Self::new(storage, options).await
     }
 
-    #[cfg(feature = "shared-core")]
+    #[cfg(all(
+        feature = "shared-core",
+        feature = "corestore",
+        not(target_arch = "wasm32")
+    ))]
     fn dependency_branch_options(&self, open: bool) -> HypercoreOptions {
         let mut options = self.child_storage_options(open, false);
         options.manifest = self.manifest.clone();
@@ -1195,7 +1231,7 @@ impl Hypercore {
     ))]
     pub(crate) fn corestore_staticify_source(
         &self,
-    ) -> Result<(u64, u64, Option<(u64, [u8; 32])>), HypercoreError> {
+    ) -> Result<crate::storage::CorestoreStaticifySource, HypercoreError> {
         self.ensure_open()?;
         self.storage
             .corestore_staticify_source()?
@@ -1249,9 +1285,7 @@ impl Hypercore {
         feature = "corestore",
         not(target_arch = "wasm32")
     ))]
-    pub(crate) fn reload_corestore_bitfield_after_audit(
-        &mut self,
-    ) -> Result<(), HypercoreError> {
+    pub(crate) fn reload_corestore_bitfield_after_audit(&mut self) -> Result<(), HypercoreError> {
         self.ensure_open()?;
         let provider = self
             .storage
@@ -1968,11 +2002,12 @@ impl Hypercore {
         // branches intentionally keep the underlying Hypercore marked read-only
         // because they do not retain the parent's secret key; the session-local
         // key pair supplied below is what authorizes the mutation.
-        let effective_key_pair = options.key_pair.cloned().or_else(|| self.key_pair.clone());
+        let effective_key_pair = options.key_pair.or(self.key_pair.as_ref());
+        let matching_key_pair =
+            effective_key_pair.is_some_and(|key_pair| key_pair.public.to_bytes() == self.key);
         if options.signature.is_none()
             && !options.writable
             && effective_key_pair
-                .as_ref()
                 .and_then(|key_pair| key_pair.secret.as_ref())
                 .is_none()
         {
@@ -2001,7 +2036,7 @@ impl Hypercore {
                 byte_length: self.tree.byte_length,
             });
         }
-        let _ = self.stage_append_manifest_for_key_pair(effective_key_pair.as_ref())?;
+        let _ = self.stage_append_manifest_for_matching_key_pair(matching_key_pair)?;
         if batch.is_empty() {
             self.flush().await?;
             return Ok(AppendOutcome {
@@ -2073,11 +2108,10 @@ impl Hypercore {
             && effective_key_pair
                 .as_ref()
                 .is_some_and(|pair| pair.public.to_bytes() == self.key)
+            && self.stage_manifest(crate::crypto::default_signer_manifest(self.key), true)?
         {
-            if self.stage_manifest(crate::crypto::default_signer_manifest(self.key), true)? {
-                #[cfg(feature = "replication")]
-                let _ = self.events.send(crate::replication::events::DataUpgrade {});
-            }
+            #[cfg(feature = "replication")]
+            let _ = self.events.send(crate::replication::events::DataUpgrade {});
         }
 
         let verifier = self
@@ -2259,11 +2293,21 @@ impl Hypercore {
     }
 
     /// Get core info including physical disk allocation when the storage backend exposes it.
-    pub fn info_with_storage(&self) -> impl Future<Output = Info> + Send + 'static {
+    pub async fn info_with_storage(&self) -> Info {
+        self.info_with_storage_now()
+    }
+
+    /// Synchronous storage-info snapshot used while a shared-core lock is held.
+    ///
+    /// The operation performs no I/O: every backend reports cached allocation
+    /// counters, so making callers suspend here only makes otherwise-local
+    /// futures non-`Send`.
+    pub(crate) fn info_with_storage_now(&self) -> Info {
         let mut info = self.info();
-        if !self.closed
-            && let Some((oplog, tree, blocks, bitfield)) = self.storage.disk_usage()
-        {
+        if self.closed {
+            return info;
+        }
+        if let Some((oplog, tree, blocks, bitfield)) = self.storage.disk_usage() {
             info.storage = Some(StorageUsage {
                 oplog,
                 tree,
@@ -2271,7 +2315,7 @@ impl Hypercore {
                 bitfield,
             });
         }
-        async move { info }
+        info
     }
 
     /// Appends a data slice to the hypercore.
@@ -2316,11 +2360,12 @@ impl Hypercore {
         if self.readonly {
             return Err(HypercoreError::NotWritable);
         }
-        let effective_key_pair = options.key_pair.cloned().or_else(|| self.key_pair.clone());
+        let effective_key_pair = options.key_pair.or(self.key_pair.as_ref());
+        let matching_key_pair =
+            effective_key_pair.is_some_and(|key_pair| key_pair.public.to_bytes() == self.key);
         if options.signature.is_none()
             && !options.writable
             && effective_key_pair
-                .as_ref()
                 .and_then(|key_pair| key_pair.secret.as_ref())
                 .is_none()
         {
@@ -2385,7 +2430,7 @@ impl Hypercore {
             });
         }
 
-        let _ = self.stage_append_manifest_for_key_pair(effective_key_pair.as_ref())?;
+        let _ = self.stage_append_manifest_for_matching_key_pair(matching_key_pair)?;
 
         if batch.is_empty() {
             self.flush().await?;
@@ -2398,11 +2443,13 @@ impl Hypercore {
         if let Some(mut prepared) = prepared {
             let start = self.tree.length;
             let fork = encryption_fork.unwrap_or(self.header.tree.fork);
-            let encryption = self.encryption.as_ref().ok_or_else(|| {
-                HypercoreError::InvalidOperation {
-                    context: "Encrypted append lost its encryption provider during preappend".into(),
-                }
-            })?;
+            let encryption =
+                self.encryption
+                    .as_ref()
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "Encrypted append lost its encryption provider during preappend"
+                            .into(),
+                    })?;
             for (offset, block) in prepared.iter_mut().enumerate() {
                 encryption.encrypt(start + offset as u64, block, fork)?;
             }
@@ -2560,7 +2607,11 @@ impl Hypercore {
                 },
             };
             let _ = self.events.send(update.clone());
-            #[cfg(feature = "shared-core")]
+            #[cfg(all(
+                feature = "shared-core",
+                feature = "corestore",
+                not(target_arch = "wasm32")
+            ))]
             if let Some(hook) = &self.group_update_hook {
                 hook.call(update);
             }
@@ -3400,14 +3451,14 @@ impl Hypercore {
 
         if let Err(error) = result {
             self.oplog = oplog_checkpoint;
-            if self.storage.transaction_active() {
-                if let Err(rollback) = self.storage.rollback_transaction().await {
-                    return Err(HypercoreError::InvalidOperation {
-                        context: format!(
-                            "Authentication checkpoint failed ({error}) and rollback failed ({rollback})"
-                        ),
-                    });
-                }
+            if self.storage.transaction_active()
+                && let Err(rollback) = self.storage.rollback_transaction().await
+            {
+                return Err(HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Authentication checkpoint failed ({error}) and rollback failed ({rollback})"
+                    ),
+                });
             }
             return Err(error);
         }
@@ -3471,11 +3522,11 @@ impl Hypercore {
         Ok(true)
     }
 
-    pub(crate) fn stage_append_manifest_for_key_pair(
+    fn stage_append_manifest_for_matching_key_pair(
         &mut self,
-        effective_key_pair: Option<&PartialKeypair>,
+        matching_key_pair: bool,
     ) -> Result<bool, HypercoreError> {
-        self.stage_append_manifest_for_key_pair_inner(effective_key_pair, true)
+        self.stage_append_manifest_for_matching_key_pair_inner(matching_key_pair, true)
     }
 
     /// Stage append authentication only in live Core state.
@@ -3498,8 +3549,21 @@ impl Hypercore {
         effective_key_pair: Option<&PartialKeypair>,
         stage_durable_header: bool,
     ) -> Result<bool, HypercoreError> {
+        let matching_key_pair =
+            effective_key_pair.is_some_and(|key_pair| key_pair.public.to_bytes() == self.key);
+        self.stage_append_manifest_for_matching_key_pair_inner(
+            matching_key_pair,
+            stage_durable_header,
+        )
+    }
+
+    fn stage_append_manifest_for_matching_key_pair_inner(
+        &mut self,
+        matching_key_pair: bool,
+        stage_durable_header: bool,
+    ) -> Result<bool, HypercoreError> {
         let learned = self.verifier.is_none()
-            && effective_key_pair.is_some_and(|key_pair| key_pair.public.to_bytes() == self.key)
+            && matching_key_pair
             && self.stage_manifest_inner(
                 crate::crypto::default_signer_manifest(self.key),
                 true,
@@ -3548,6 +3612,10 @@ impl Hypercore {
     /// Corestore stores these as keyed records, so this returns an owned value
     /// and performs a point read instead of requiring the full user-data
     /// namespace to be materialized when the core opens.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "an async &self future would require Hypercore: Sync; &mut self keeps the future Send"
+    )]
     pub async fn get_user_data(&mut self, key: &str) -> Result<Option<Vec<u8>>, HypercoreError> {
         #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
         if self.storage.is_corestore() {
@@ -3574,6 +3642,10 @@ impl Hypercore {
     }
 
     #[cfg(feature = "shared-core")]
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "an async &self future would require Hypercore: Sync; &mut self keeps the future Send"
+    )]
     pub(crate) async fn user_data_entries(
         &mut self,
     ) -> Result<Vec<(String, Vec<u8>)>, HypercoreError> {
@@ -3610,7 +3682,8 @@ impl Hypercore {
         #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
         if self.storage.is_corestore() {
             return Err(HypercoreError::InvalidOperation {
-                context: "Cannot replace keyed Corestore user data through the legacy header".into(),
+                context: "Cannot replace keyed Corestore user data through the legacy header"
+                    .into(),
             });
         }
         self.header.replace_user_data_entries(entries);
@@ -3672,15 +3745,17 @@ impl Hypercore {
             }
 
             if parent_core.storage.is_corestore() {
-                parent_core.storage.corestore_for_each_user_data(&mut |key, value| {
-                    if touched_user_data.contains(key) {
-                        return Ok(());
-                    }
-                    if self.storage.corestore_get_user_data(key)?.as_deref() != Some(value) {
-                        self.storage.corestore_set_user_data(key, Some(value))?;
-                    }
-                    Ok(())
-                })?;
+                parent_core
+                    .storage
+                    .corestore_for_each_user_data(&mut |key, value| {
+                        if touched_user_data.contains(key) {
+                            return Ok(());
+                        }
+                        if self.storage.corestore_get_user_data(key)?.as_deref() != Some(value) {
+                            self.storage.corestore_set_user_data(key, Some(value))?;
+                        }
+                        Ok(())
+                    })?;
             } else {
                 for entry in &parent_core.header.user_data {
                     if touched_user_data.contains(&entry.key) {
@@ -3732,8 +3807,7 @@ impl Hypercore {
             .user_data
             .iter()
             .filter(|entry| {
-                !touched_user_data.contains(&entry.key)
-                    && !parent_keys.contains(entry.key.as_str())
+                !touched_user_data.contains(&entry.key) && !parent_keys.contains(entry.key.as_str())
             })
             .map(|entry| entry.key.clone())
             .collect();
@@ -3744,16 +3818,19 @@ impl Hypercore {
 
         #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
         if parent_core.storage.is_corestore() {
-            parent_core.storage.corestore_for_each_user_data(&mut |key, value| {
-                if touched_user_data.contains(key) {
-                    return Ok(());
-                }
-                if self.header.user_data(key) != Some(value) {
-                    self.header.set_user_data(key.to_owned(), Some(value.to_vec()));
-                    changed = true;
-                }
-                Ok(())
-            })?;
+            parent_core
+                .storage
+                .corestore_for_each_user_data(&mut |key, value| {
+                    if touched_user_data.contains(key) {
+                        return Ok(());
+                    }
+                    if self.header.user_data(key) != Some(value) {
+                        self.header
+                            .set_user_data(key.to_owned(), Some(value.to_vec()));
+                        changed = true;
+                    }
+                    Ok(())
+                })?;
         } else {
             for entry in &parent_core.header.user_data {
                 if touched_user_data.contains(&entry.key) {
@@ -3844,59 +3921,6 @@ impl Hypercore {
             return Err(error);
         }
         Ok(())
-    }
-
-    #[cfg(feature = "replication")]
-    async fn persisted_tree_hash(&mut self, length: u64) -> Result<[u8; 32], HypercoreError> {
-        let header_tree = HeaderTree {
-            fork: self.tree.fork,
-            length,
-            root_hash: Box::new([]),
-            signature: Box::new([]),
-        };
-        #[cfg(feature = "cache")]
-        let no_cache = None;
-        let instructions = match MerkleTree::open(
-            &header_tree,
-            None,
-            #[cfg(feature = "cache")]
-            &no_cache,
-        )? {
-            Either::Left(instructions) => instructions,
-            Either::Right(tree) => {
-                return hypercore_schema::Hash::tree(&tree.roots)
-                    .as_bytes()
-                    .try_into()
-                    .map_err(|_| HypercoreError::InvalidChecksum {
-                        context: "Stored tree hash was not 32 bytes".into(),
-                    });
-            }
-        };
-        let infos = self.storage.read_infos(&instructions).await?;
-        let tree = match MerkleTree::open(
-            &header_tree,
-            Some(&infos),
-            #[cfg(feature = "cache")]
-            &no_cache,
-        )? {
-            Either::Right(tree) => tree,
-            Either::Left(_) => {
-                return Err(HypercoreError::InvalidOperation {
-                    context: "Could not load persisted Merkle roots".into(),
-                });
-            }
-        };
-        if length != 0 && tree.roots.is_empty() {
-            return Err(HypercoreError::InvalidOperation {
-                context: "Persisted Merkle roots are unavailable".into(),
-            });
-        }
-        hypercore_schema::Hash::tree(&tree.roots)
-            .as_bytes()
-            .try_into()
-            .map_err(|_| HypercoreError::InvalidChecksum {
-                context: "Stored tree hash was not 32 bytes".into(),
-            })
     }
 
     /// Return the authenticated tree hash at `length`.
@@ -3992,9 +4016,11 @@ impl Hypercore {
                 context: "Partial signature requires an authenticated tree signature".into(),
             })?;
         let raw: [u8; 64] = if signature.len() == 64 {
-            signature.try_into().map_err(|_| HypercoreError::InvalidSignature {
-                context: "Partial signature has an invalid raw length".into(),
-            })?
+            signature
+                .try_into()
+                .map_err(|_| HypercoreError::InvalidSignature {
+                    context: "Partial signature has an invalid raw length".into(),
+                })?
         } else {
             MultiSignature::decode(signature)?
                 .proofs
@@ -4440,11 +4466,12 @@ impl Hypercore {
                 context: "Remote proof is shorter than its discovery key".into(),
             });
         }
-        let discovery_key: [u8; 32] = remote_proof[..32].try_into().map_err(|_| {
-            HypercoreError::BadArgument {
-                context: "Remote proof discovery key has an invalid length".into(),
-            }
-        })?;
+        let discovery_key: [u8; 32] =
+            remote_proof[..32]
+                .try_into()
+                .map_err(|_| HypercoreError::BadArgument {
+                    context: "Remote proof discovery key has an invalid length".into(),
+                })?;
         if discovery_key != self.discovery_key() {
             return Ok(false);
         }
@@ -4488,16 +4515,12 @@ impl Hypercore {
         self.storage.begin_transaction()?;
         if let Err(error) = self.storage.flush_infos(&infos).await {
             #[cfg(feature = "shared-core")]
-            if let Err(rollback_error) = self.storage.rollback_transaction().await {
-                return Err(rollback_error);
-            }
+            self.storage.rollback_transaction().await?;
             return Err(error);
         }
         #[cfg(feature = "shared-core")]
         if let Err(error) = self.storage.commit_transaction() {
-            if let Err(rollback_error) = self.storage.rollback_transaction().await {
-                return Err(rollback_error);
-            }
+            self.storage.rollback_transaction().await?;
             return Err(error);
         }
         drop(verified);
@@ -4566,21 +4589,15 @@ impl Hypercore {
         // successful repair cannot accidentally consume an unrelated flush.
         self.tree = tree_checkpoint.clone();
         #[cfg(feature = "shared-core")]
-        if let Err(error) = self.storage.begin_transaction() {
-            return Err(error);
-        }
+        self.storage.begin_transaction()?;
         if let Err(error) = self.storage.flush_infos(&infos).await {
             #[cfg(feature = "shared-core")]
-            if let Err(rollback_error) = self.storage.rollback_transaction().await {
-                return Err(rollback_error);
-            }
+            self.storage.rollback_transaction().await?;
             return Err(error);
         }
         #[cfg(feature = "shared-core")]
         if let Err(error) = self.storage.commit_transaction() {
-            if let Err(rollback_error) = self.storage.rollback_transaction().await {
-                return Err(rollback_error);
-            }
+            self.storage.rollback_transaction().await?;
             return Err(error);
         }
         Ok(true)
@@ -4591,6 +4608,59 @@ impl Hypercore {
     /// Hypercore JS uses a boolean return both for "ignore this invalid conflict
     /// proof" and for a real conflict whose side effects have already run. Keep
     /// those states distinct here so callers cannot report a false conflict.
+    #[cfg(feature = "replication")]
+    async fn persisted_tree_hash(&mut self, length: u64) -> Result<[u8; 32], HypercoreError> {
+        let header_tree = HeaderTree {
+            fork: self.tree.fork,
+            length,
+            root_hash: Box::new([]),
+            signature: Box::new([]),
+        };
+        #[cfg(feature = "cache")]
+        let no_cache = None;
+        let instructions = match MerkleTree::open(
+            &header_tree,
+            None,
+            #[cfg(feature = "cache")]
+            &no_cache,
+        )? {
+            Either::Left(instructions) => instructions,
+            Either::Right(tree) => {
+                return hypercore_schema::Hash::tree(&tree.roots)
+                    .as_bytes()
+                    .try_into()
+                    .map_err(|_| HypercoreError::InvalidChecksum {
+                        context: "Stored tree hash was not 32 bytes".into(),
+                    });
+            }
+        };
+        let infos = self.storage.read_infos(&instructions).await?;
+        let tree = match MerkleTree::open(
+            &header_tree,
+            Some(&infos),
+            #[cfg(feature = "cache")]
+            &no_cache,
+        )? {
+            Either::Right(tree) => tree,
+            Either::Left(_) => {
+                return Err(HypercoreError::InvalidOperation {
+                    context: "Could not load persisted Merkle roots".into(),
+                });
+            }
+        };
+        if length != 0 && tree.roots.is_empty() {
+            return Err(HypercoreError::InvalidOperation {
+                context: "Persisted Merkle roots are unavailable".into(),
+            });
+        }
+        hypercore_schema::Hash::tree(&tree.roots)
+            .as_bytes()
+            .try_into()
+            .map_err(|_| HypercoreError::InvalidChecksum {
+                context: "Stored tree hash was not 32 bytes".into(),
+            })
+    }
+
     #[cfg(feature = "replication")]
     pub(crate) async fn check_conflict(
         &mut self,
@@ -4623,9 +4693,8 @@ impl Hypercore {
             Err(_) => return Ok(ConflictCheck::Invalid),
         }
 
-        // Pinned Hypercore compares the remote root hash with roots read directly
-        // from storage. In repair mode the live Merkle state intentionally keeps
-        // an empty root set even after the repair atom publishes those roots.
+        // Pinned Hypercore compares against roots read directly from storage.
+        // Repair mode intentionally keeps the live root set sparse after publication.
         let local_hash = self.persisted_tree_hash(upgrade.length).await?;
         let remote_hash: [u8; 32] = hypercore_schema::Hash::tree(&upgrade.nodes)
             .as_bytes()
@@ -4681,12 +4750,12 @@ impl Hypercore {
         )?;
         batch.changeset.hash = Some(batch.changeset.hash());
 
-        if self.manifest.is_none() {
-            if let Some(manifest) = proof.manifest.as_ref() {
-                let strict = crate::crypto::manifest_hash(manifest)? == self.key;
-                let compat = !strict && manifest.is_compat(&self.key);
-                self.install_manifest(manifest.clone(), compat).await?;
-            }
+        if self.manifest.is_none()
+            && let Some(manifest) = proof.manifest.as_ref()
+        {
+            let strict = crate::crypto::manifest_hash(manifest)? == self.key;
+            let compat = !strict && manifest.is_compat(&self.key);
+            self.install_manifest(manifest.clone(), compat).await?;
         }
 
         Ok(batch)
@@ -4809,10 +4878,11 @@ impl Hypercore {
         Self::validate_prologue_upgrade(proof, &verifier_for_shape)?;
         let mut changeset = self.verify_proof(proof).await?;
 
-        if changeset.upgraded && changeset.length <= self.tree.length {
-            if !self.downgrade_changeset(&mut changeset).await? {
-                return Ok(false);
-            }
+        if changeset.upgraded
+            && changeset.length <= self.tree.length
+            && !self.downgrade_changeset(&mut changeset).await?
+        {
+            return Ok(false);
         }
 
         if !self.tree.commitable(&changeset) {
@@ -4826,11 +4896,13 @@ impl Hypercore {
             // Shared proofs are authenticated by an existing local Merkle root, but
             // JS still refuses to persist a supplied manifest whose hash is not the
             // core key. Compat manifests are not persisted on this path.
-            let manifest = proof.manifest.as_ref().ok_or_else(|| {
-                HypercoreError::InvalidOperation {
-                    context: "Proof learned a manifest without carrying one".into(),
-                }
-            })?;
+            let manifest =
+                proof
+                    .manifest
+                    .as_ref()
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "Proof learned a manifest without carrying one".into(),
+                    })?;
             if crate::crypto::manifest_hash(manifest)? != self.key {
                 return Err(HypercoreError::InvalidChecksum {
                     context: "Manifest hash does not match core key".into(),
@@ -5016,9 +5088,12 @@ impl Hypercore {
         let header_key_pair_checkpoint = self.header.key_pair.clone();
         let writable_checkpoint = self.writable;
 
-        let key_pair = self.key_pair.as_mut().ok_or_else(|| HypercoreError::InvalidOperation {
-            context: "Writable core lost its key pair during key-pair removal".into(),
-        })?;
+        let key_pair = self
+            .key_pair
+            .as_mut()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Writable core lost its key pair during key-pair removal".into(),
+            })?;
         key_pair.secret = None;
         // Hypercore 11 oplog headers only carry `keyPair` when the writable
         // secret is present. Keep the public-only pair in this Rust session, but
@@ -5310,13 +5385,15 @@ fn repair_contiguous_length(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::HypercoreBuilder;
 
     #[test]
-    fn compatibility_profile_defaults_to_pinned_11_35_2_and_keeps_legacy_alias() {
+    fn compatibility_profile_defaults_to_pinned_11_35_3_and_keeps_legacy_aliases() {
         assert_eq!(
             CompatibilityProfile::default(),
-            CompatibilityProfile::Js11_35_2Strict
+            CompatibilityProfile::Js11_35_3Strict
         );
+        assert!(CompatibilityProfile::Js11_35_3Strict.js_11_35_2_strict());
         assert!(CompatibilityProfile::Js11_35_2Strict.js_11_35_2_strict());
         assert!(CompatibilityProfile::Js11_35_1Strict.js_11_35_2_strict());
         assert!(!CompatibilityProfile::Corrected.js_11_35_2_strict());
@@ -5344,13 +5421,21 @@ pub(crate) mod tests {
             .build()
             .await?;
 
-        assert_eq!(core.get_user_data("one").await?.as_deref(), Some(b"second".as_slice()));
-        assert_eq!(core.get_user_data("two").await?.as_deref(), Some(b"other".as_slice()));
+        assert_eq!(
+            core.get_user_data("one").await?.as_deref(),
+            Some(b"second".as_slice())
+        );
+        assert_eq!(
+            core.get_user_data("two").await?.as_deref(),
+            Some(b"other".as_slice())
+        );
         Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
+    #[cfg(any(feature = "tokio", feature = "async-std"))]
+    #[cfg_attr(feature = "tokio", tokio::test)]
+    #[cfg_attr(all(not(feature = "tokio"), feature = "async-std"), async_std::test)]
     async fn builder_user_data_merges_with_persisted_entries_on_reopen()
     -> Result<(), HypercoreError> {
         let temp = tempfile::tempdir()?;
@@ -5371,14 +5456,22 @@ pub(crate) mod tests {
             .user_data("other", b"another")
             .build()
             .await?;
-        assert_eq!(reopened.get_user_data("hello").await?.as_deref(), Some(b"world".as_slice()));
-        assert_eq!(reopened.get_user_data("other").await?.as_deref(), Some(b"another".as_slice()));
+        assert_eq!(
+            reopened.get_user_data("hello").await?.as_deref(),
+            Some(b"world".as_slice())
+        );
+        assert_eq!(
+            reopened.get_user_data("other").await?.as_deref(),
+            Some(b"another".as_slice())
+        );
         reopened.close().await?;
         Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
+    #[cfg(any(feature = "tokio", feature = "async-std"))]
+    #[cfg_attr(feature = "tokio", tokio::test)]
+    #[cfg_attr(all(not(feature = "tokio"), feature = "async-std"), async_std::test)]
     async fn overwrite_replaces_existing_disk_core() -> Result<(), HypercoreError> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("overwrite-core");
@@ -5414,8 +5507,8 @@ pub(crate) mod tests {
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     #[async_std::test]
-    async fn overwrite_rebinds_corestore_to_replacement_discovery_key()
-    -> Result<(), HypercoreError> {
+    async fn overwrite_rebinds_corestore_to_replacement_discovery_key() -> Result<(), HypercoreError>
+    {
         let temp = tempfile::tempdir()?;
         let handle = crate::CorestoreHandle::open(temp.path())?;
 
@@ -5450,7 +5543,9 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
+    #[cfg(any(feature = "tokio", feature = "async-std"))]
+    #[cfg_attr(feature = "tokio", tokio::test)]
+    #[cfg_attr(all(not(feature = "tokio"), feature = "async-std"), async_std::test)]
     async fn force_only_overwrites_on_explicit_key_mismatch() -> Result<(), HypercoreError> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("force-core");
@@ -5486,7 +5581,9 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
+    #[cfg(any(feature = "tokio", feature = "async-std"))]
+    #[cfg_attr(feature = "tokio", tokio::test)]
+    #[cfg_attr(all(not(feature = "tokio"), feature = "async-std"), async_std::test)]
     async fn overwrite_with_open_existing_is_non_destructive_storage_empty()
     -> Result<(), HypercoreError> {
         let temp = tempfile::tempdir()?;
@@ -5914,8 +6011,9 @@ pub(crate) mod tests {
     }
 
     #[async_std::test]
-    async fn encrypted_append_validates_padded_size_before_max_length() -> Result<(), HypercoreError> {
-        let mut hypercore = crate::HypercoreBuilder::new(Storage::new_memory().await?)
+    async fn encrypted_append_validates_padded_size_before_max_length() -> Result<(), HypercoreError>
+    {
+        let mut hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
             .encryption_key([31u8; 32])
             .build()
             .await?;
@@ -6068,8 +6166,8 @@ pub(crate) mod tests {
 
     #[cfg(feature = "shared-core")]
     #[async_std::test]
-    async fn finishing_recovery_clears_and_persists_the_recovery_hint()
-    -> Result<(), HypercoreError> {
+    async fn finishing_recovery_clears_and_persists_the_recovery_hint() -> Result<(), HypercoreError>
+    {
         let mut core = create_hypercore_with_data(2).await?;
         core.header.hints.recovering = 1;
         core.flush().await?;
@@ -7112,7 +7210,10 @@ pub(crate) mod tests {
                 None,
                 None,
                 None,
-                Some(RequestUpgrade { start: 0, length: 1 }),
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: 1,
+                }),
                 true,
             )
             .await?
@@ -7126,10 +7227,7 @@ pub(crate) mod tests {
 
         // The injected failure is one-shot. A retry must rotate the same
         // logical header checkpoint successfully and only then report conflict.
-        assert_eq!(
-            local.check_conflict(&proof).await?,
-            ConflictCheck::Conflict
-        );
+        assert_eq!(local.check_conflict(&proof).await?, ConflictCheck::Conflict);
         assert!(local.frozen());
         Ok(())
     }

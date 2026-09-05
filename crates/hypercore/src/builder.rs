@@ -6,12 +6,12 @@ use tracing::instrument;
 
 #[cfg(feature = "cache")]
 use crate::common::cache::CacheOptions;
+#[cfg(feature = "shared-core")]
+use crate::replication::SessionGcHook;
 use crate::{
     Hypercore, HypercoreError, Manifest, PartialKeypair, Storage,
     core::{CompatibilityProfile, GlobalCache, HypercoreOptions, PreopenFuture},
 };
-#[cfg(feature = "shared-core")]
-use crate::replication::SessionGcHook;
 
 /// Build CacheOptions.
 #[cfg(feature = "cache")]
@@ -511,5 +511,4 @@ mod preload_tests {
         ));
         assert!(!preopen_ran.load(Ordering::Acquire));
     }
-
 }

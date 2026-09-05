@@ -5,8 +5,7 @@ use crate::messages::{
 };
 use crate::{
     AppendOptions, AppendOutcome, GlobalCache, Hypercore, HypercoreError, Info, PartialKeypair,
-    TruncateOptions,
-    VerifiedTree,
+    TruncateOptions, VerifiedTree,
 };
 use async_broadcast::{InactiveReceiver, Receiver, Sender, broadcast};
 use async_lock::{Mutex, MutexGuardArc};
@@ -198,7 +197,10 @@ impl RequestContext {
             request.cancel();
             return Err(HypercoreError::RequestCancelled);
         }
-        let mut requests = self.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut requests = self
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         requests.retain(RequestCancel::active);
         requests.push(request);
         Ok(())
@@ -206,7 +208,10 @@ impl RequestContext {
 
     /// Detach every active waiter created with this context.
     pub fn clear(&self) {
-        let mut requests = self.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut requests = self
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for request in requests.iter() {
             request.cancel();
         }
@@ -227,7 +232,10 @@ impl RequestContext {
 
     /// Whether no live waiter remains in this context.
     pub fn is_empty(&self) -> bool {
-        let mut requests = self.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut requests = self
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         requests.retain(RequestCancel::active);
         requests.is_empty()
     }
@@ -357,9 +365,7 @@ type PostAppendFuture = Pin<Box<dyn Future<Output = Result<(), HypercoreError>> 
 /// Async callback run after append storage/state publication but before the
 /// session's public append event, matching Hypercore JS `append({ postappend })`.
 #[derive(Clone)]
-pub struct PostAppendHook(
-    Arc<dyn Fn(Vec<Vec<u8>>) -> PostAppendFuture + Send + Sync + 'static>,
-);
+pub struct PostAppendHook(Arc<dyn Fn(Vec<Vec<u8>>) -> PostAppendFuture + Send + Sync + 'static>);
 
 impl std::fmt::Debug for PostAppendHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -584,7 +590,8 @@ impl BranchState {
     fn is_cleared(&self, index: u64) -> bool {
         let ranges = self
             .cleared_ranges
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let pos = ranges.partition_point(|&(start, _)| start <= index);
         pos != 0 && index < ranges[pos - 1].1
     }
@@ -595,7 +602,8 @@ impl BranchState {
         }
         let ranges = self
             .cleared_ranges
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let pos = ranges.partition_point(|&(_, range_end)| range_end <= start);
         pos < ranges.len() && ranges[pos].0 < end
     }
@@ -606,7 +614,8 @@ impl BranchState {
         }
         let mut ranges = self
             .cleared_ranges
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut insert = ranges.partition_point(|&(range_start, _)| range_start < start);
         let mut merged_start = start;
         let mut merged_end = end;
@@ -631,7 +640,8 @@ impl BranchState {
         }
         let mut ranges = self
             .cleared_ranges
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let first = ranges.partition_point(|&(_, range_end)| range_end <= start);
         let mut last = first;
         let mut replacement = Vec::with_capacity(2);
@@ -652,7 +662,8 @@ impl BranchState {
 
     fn cleared_ranges_snapshot(&self) -> Vec<(u64, u64)> {
         self.cleared_ranges
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
@@ -663,7 +674,8 @@ impl BranchState {
         let appends = end - start;
         let mut pending = self
             .pending_tree_event
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         match pending.as_mut() {
             None => {
                 *pending = Some(PendingAtomicTreeEvent {
@@ -694,7 +706,8 @@ impl BranchState {
     fn record_atomic_truncate(&self, start: u64, previous_end: u64) {
         let mut pending = self
             .pending_tree_event
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(event) = pending.as_ref() {
             let expected_end = event.start.saturating_add(event.appends);
             if previous_end != expected_end {
@@ -735,7 +748,8 @@ impl BranchState {
     fn pending_atomic_tree_event(&self) -> Option<PendingAtomicTreeEvent> {
         *self
             .pending_tree_event
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     async fn finish_atomic_epoch(&self, length: u64, fork: u64, parent_generation: u64) {
@@ -743,13 +757,16 @@ impl BranchState {
         self.parent_generation
             .store(parent_generation, Ordering::Release);
         self.pending_user_data
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         *self
             .pending_tree_event
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.cleared_ranges
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.core.lock().await.storage.replace_journal(Vec::new());
     }
@@ -757,7 +774,8 @@ impl BranchState {
     fn finish_named_commit(&self, length: u64, parent_generation: u64) {
         let mut clears = self
             .cleared_ranges
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for range in clears.iter_mut() {
             range.0 = range.0.max(length);
         }
@@ -879,7 +897,8 @@ async fn rebase_atomic_branch_locked(
         // the rebase while untouched keys continue to follow the live parent.
         let touched = branch
             .pending_user_data
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         for key in touched {
             let value = source.get_user_data(&key).await?;
@@ -932,10 +951,7 @@ struct SessionLocal {
 
 impl SessionLocal {
     fn fire_corestore_tracker_close(&self) {
-        if self
-            .corestore_tracker_closed
-            .swap(true, Ordering::AcqRel)
-        {
+        if self.corestore_tracker_closed.swap(true, Ordering::AcqRel) {
             return;
         }
         let tracker = self
@@ -954,7 +970,8 @@ impl SessionLocal {
         }
         let ongc = self
             .ongc
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(ongc) = ongc {
             ongc.call();
@@ -964,7 +981,8 @@ impl SessionLocal {
     fn close_event_streams(&self) {
         let mut subscribers = self
             .event_subscribers
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         subscribers.retain(|sender| sender.unbounded_send(HypercoreEvent::Close).is_ok());
         subscribers.clear();
     }
@@ -1031,7 +1049,8 @@ impl Extension {
     fn live(&self) -> Result<(Arc<SessionFamily>, Arc<SessionLocal>), HypercoreError> {
         let binding = self
             .binding
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let family = binding
             .family
@@ -1052,7 +1071,8 @@ impl Extension {
         }
         let current = local
             .extensions
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&self.name)
             .cloned();
         if current.as_ref().is_none_or(|state| state.id != self.id) {
@@ -1073,7 +1093,8 @@ impl Extension {
             .extension(peer, &self.name, message)?;
         family
             .replication_outgoing
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push_back((peer, wire));
         Ok(())
     }
@@ -1093,7 +1114,8 @@ impl Extension {
         drop(replicator);
         family
             .replication_outgoing
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .extend(outgoing);
         Ok(())
     }
@@ -1103,7 +1125,8 @@ impl Extension {
     pub fn destroy(&self) {
         let binding = self
             .binding
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let Some(local) = binding.local.upgrade() else {
             return;
@@ -1111,7 +1134,8 @@ impl Extension {
         let removed = {
             let mut extensions = local
                 .extensions
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if extensions
                 .get(&self.name)
                 .is_some_and(|state| state.id == self.id)
@@ -1122,9 +1146,7 @@ impl Extension {
                 false
             }
         };
-        if removed
-            && let Some(family) = binding.family.upgrade()
-        {
+        if removed && let Some(family) = binding.family.upgrade() {
             family.remove_extension_route(&local, &self.name, self.id);
         }
     }
@@ -1187,6 +1209,10 @@ struct SessionFamily {
 /// Append/truncate events are scoped to sessions sharing the changed SessionState, while
 /// peer and transfer events are emitted to every live session backed by the same core.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "core events stay inline so common replication notifications do not allocate"
+)]
 pub enum HypercoreEvent {
     /// The session state gained a newer authenticated head.
     Append,
@@ -1351,10 +1377,12 @@ impl SessionFamily {
         }
         let mut monitors = self
             .extension_monitors
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        monitors.retain(|weak| weak.upgrade().is_some_and(|candidate| {
-            !candidate.closed.load(Ordering::Acquire)
-        }));
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        monitors.retain(|weak| {
+            weak.upgrade()
+                .is_some_and(|candidate| !candidate.closed.load(Ordering::Acquire))
+        });
         if monitors.iter().any(|weak| {
             weak.upgrade()
                 .is_some_and(|candidate| Arc::ptr_eq(&candidate, local))
@@ -1367,7 +1395,8 @@ impl SessionFamily {
     fn configure_extension_peer(&self, peer: PeerId) {
         let monitors = self
             .extension_monitors
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let mut peer_routes = HashMap::new();
         // JS `_onpeerupdate(true, peer)` walks monitors newest-to-oldest and
@@ -1382,7 +1411,8 @@ impl SessionFamily {
             }
             let extensions = local
                 .extensions
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for (name, state) in extensions.iter() {
                 peer_routes.insert(
                     name.clone(),
@@ -1394,16 +1424,12 @@ impl SessionFamily {
             }
         }
         self.extension_routes
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(peer, peer_routes);
     }
 
-    fn update_extension_route(
-        &self,
-        local: &Arc<SessionLocal>,
-        name: &str,
-        id: u64,
-    ) {
+    fn update_extension_route(&self, local: &Arc<SessionLocal>, name: &str, id: u64) {
         self.ensure_extension_monitor(local);
         let route = ExtensionRoute {
             local: Arc::downgrade(local),
@@ -1411,7 +1437,8 @@ impl SessionFamily {
         };
         for peer in self
             .extension_routes
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values_mut()
         {
             peer.insert(name.to_owned(), route.clone());
@@ -1421,7 +1448,8 @@ impl SessionFamily {
     fn remove_extension_route(&self, local: &Arc<SessionLocal>, name: &str, id: u64) {
         let mut routes = self
             .extension_routes
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for peer in routes.values_mut() {
             let remove = peer.get(name).is_some_and(|route| {
                 route.id == id
@@ -1439,7 +1467,8 @@ impl SessionFamily {
     fn retire_extension_local(&self, local: &Arc<SessionLocal>) {
         let mut routes = self
             .extension_routes
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for peer in routes.values_mut() {
             peer.retain(|_, route| {
                 route
@@ -1452,14 +1481,16 @@ impl SessionFamily {
 
     fn remove_extension_peer(&self, peer: PeerId) {
         self.extension_routes
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&peer);
     }
 
     fn extension_callback(&self, peer: PeerId, name: &str) -> Option<ExtensionHandler> {
         let route = self
             .extension_routes
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&peer)
             .and_then(|routes| routes.get(name))
             .cloned()?;
@@ -1467,19 +1498,25 @@ impl SessionFamily {
         if local.closed.load(Ordering::Acquire) {
             return None;
         }
-        let callback = local
+
+        local
             .extensions
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(name)
             .filter(|state| state.id == route.id)
-            .and_then(|state| state.on_message.clone());
-        callback
+            .and_then(|state| state.on_message.clone())
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers construct temporary events and the value itself has no heap allocation"
+    )]
     fn broadcast_all(&self, event: HypercoreEvent) {
         let mut handles = self
             .handles
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         handles.retain(|weak| {
             let Some(local) = weak.upgrade() else {
                 return false;
@@ -1489,17 +1526,23 @@ impl SessionFamily {
             }
             let mut subscribers = local
                 .event_subscribers
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             subscribers.retain(|sender| sender.unbounded_send(event.clone()).is_ok());
             true
         });
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers construct temporary events and the value itself has no heap allocation"
+    )]
     fn broadcast_state(&self, state: &Arc<Mutex<Hypercore>>, event: HypercoreEvent) {
         let state = Arc::downgrade(state);
         let mut handles = self
             .handles
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         handles.retain(|weak| {
             let Some(local) = weak.upgrade() else {
                 return false;
@@ -1510,7 +1553,8 @@ impl SessionFamily {
             if Weak::ptr_eq(&local.event_state, &state) {
                 let mut subscribers = local
                     .event_subscribers
-                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 subscribers.retain(|sender| sender.unbounded_send(event.clone()).is_ok());
             }
             true
@@ -1524,18 +1568,19 @@ impl SessionFamily {
         previous_length: u64,
         fork: u64,
     ) {
-        if let Some(event) = pending {
-            if event.truncated && event.start < previous_length {
-                self.broadcast_state(
-                    state,
-                    HypercoreEvent::Truncate {
-                        ancestors: event.start,
-                        fork,
-                    },
-                );
-                if event.appends == 0 {
-                    return;
-                }
+        if let Some(event) = pending
+            && event.truncated
+            && event.start < previous_length
+        {
+            self.broadcast_state(
+                state,
+                HypercoreEvent::Truncate {
+                    ancestors: event.start,
+                    fork,
+                },
+            );
+            if event.appends == 0 {
+                return;
             }
         }
         // Hypercore's SessionState._oncommit emits append after every successful
@@ -1613,7 +1658,8 @@ impl SessionFamily {
             handles.clear();
         }
         self.extension_routes
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
 
         let _ = self.shutdown.try_broadcast(());
@@ -1630,7 +1676,8 @@ impl SessionFamily {
         let handles = {
             let mut handles = self
                 .handles
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut live = Vec::with_capacity(handles.len());
             handles.retain(|weak| {
                 let Some(local) = weak.upgrade() else {
@@ -1657,7 +1704,8 @@ impl SessionFamily {
         for local in handles {
             let encryption = local
                 .encryption
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             let padding = match encryption {
                 SessionEncryption::Disabled => 0,
@@ -1669,12 +1717,9 @@ impl SessionFamily {
                     }
                 }
                 SessionEncryption::Inherit => {
-                    let encrypted = local
-                        .event_state
-                        .upgrade()
-                        .map(|state| async move {
-                            state.lock().await.encryption_configuration().is_some()
-                        });
+                    let encrypted = local.event_state.upgrade().map(|state| async move {
+                        state.lock().await.encryption_configuration().is_some()
+                    });
                     let encrypted = match encrypted {
                         Some(encrypted) => encrypted.await,
                         None => false,
@@ -1715,23 +1760,31 @@ impl SessionFamily {
             };
             let mut subscribers = local
                 .event_subscribers
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             subscribers.retain(|sender| sender.unbounded_send(event.clone()).is_ok());
         }
     }
 
     fn record_transfer(&self, uploaded: bool, index: u64, bytes: u64) {
         let (blocks, total_bytes) = if uploaded {
-            (&self.transfer_uploaded_blocks, &self.transfer_uploaded_bytes)
+            (
+                &self.transfer_uploaded_blocks,
+                &self.transfer_uploaded_bytes,
+            )
         } else {
-            (&self.transfer_downloaded_blocks, &self.transfer_downloaded_bytes)
+            (
+                &self.transfer_downloaded_blocks,
+                &self.transfer_downloaded_bytes,
+            )
         };
         blocks.fetch_add(1, Ordering::Relaxed);
         total_bytes.fetch_add(bytes, Ordering::Relaxed);
 
         let mut monitors = self
             .transfer_monitors
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         monitors.retain(|weak| {
             let Some(monitor) = weak.upgrade() else {
                 return false;
@@ -1752,7 +1805,10 @@ impl SessionFamily {
 }
 
 fn register_branch(family: &SessionFamily, branch: &Arc<BranchState>) {
-    let mut registry = family.branches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut registry = family
+        .branches
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut present = false;
     registry.retain(|weak| {
         let Some(existing) = weak.upgrade() else {
@@ -1815,7 +1871,10 @@ impl FindingPeers {
         let (Some(family), Some(local)) = (self.family.upgrade(), self.local.upgrade()) else {
             return;
         };
-        let _lifecycle = family.lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lifecycle = family
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if local.closed.load(Ordering::Acquire) || family.closing.load(Ordering::Acquire) {
             return;
         }
@@ -1873,7 +1932,10 @@ impl SharedAtom {
     }
 
     fn register(&self, entry: AtomEntry) {
-        let mut entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if entries
             .iter()
             .any(|existing| Arc::ptr_eq(&existing.branch, &entry.branch))
@@ -1896,7 +1958,8 @@ impl SharedAtom {
                 })?;
         let mut atoms = self
             .corestore_atoms
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(atom) = atoms.get(&identity) {
             return Ok(atom.clone());
         }
@@ -1915,7 +1978,11 @@ impl SharedAtom {
 
     async fn flush_inner(&self) -> Result<(), HypercoreError> {
         let _flush = self.flush_lock.lock().await;
-        let entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let mut live = Vec::with_capacity(entries.len());
         for entry in entries {
             let Some(local) = entry.local.upgrade() else {
@@ -1928,7 +1995,8 @@ impl SharedAtom {
             }
             let key_pair = local
                 .key_pair
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             live.push((entry, key_pair));
         }
@@ -2032,12 +2100,13 @@ impl SharedAtom {
             }
             let mut prepared = Vec::with_capacity(branches.len());
             for (core, _, _, _, _, _, _) in &branches {
-                let transaction = core
-                    .storage
-                    .prepared_corestore_transaction()
-                    .ok_or_else(|| HypercoreError::InvalidOperation {
-                        context: "Corestore atom participant lost its staged transaction".into(),
-                    })?;
+                let transaction =
+                    core.storage
+                        .prepared_corestore_transaction()
+                        .ok_or_else(|| HypercoreError::InvalidOperation {
+                            context: "Corestore atom participant lost its staged transaction"
+                                .into(),
+                        })?;
                 prepared.push(transaction);
             }
             if let Err(error) = crate::storage::commit_prepared_corestore(&prepared) {
@@ -2054,15 +2123,8 @@ impl SharedAtom {
             // state and immediately open a fresh private transaction so the
             // same atomized session can continue to accumulate another epoch.
             let mut published = Vec::with_capacity(branches.len());
-            for (
-                mut core,
-                branch,
-                target,
-                family,
-                pending,
-                published_length,
-                published_fork,
-            ) in branches
+            for (mut core, branch, target, family, pending, published_length, published_fork) in
+                branches
             {
                 core.storage
                     .finalize_corestore_transaction_after_external_commit()?;
@@ -2088,28 +2150,21 @@ impl SharedAtom {
             drop(roots);
 
             let mut publications = Vec::with_capacity(published.len());
-            for (
-                branch,
-                target,
-                family,
-                pending,
-                published_length,
-                published_fork,
-            ) in published
-            {
+            for (branch, target, family, pending, published_length, published_fork) in published {
                 let target_id = Arc::as_ptr(&target) as usize;
-                let parent_generation = parent_generations
-                    .get(&target_id)
-                    .copied()
-                    .ok_or_else(|| HypercoreError::InvalidOperation {
-                        context: "Missing parent generation after Corestore atom publication"
-                            .into(),
+                let parent_generation =
+                    parent_generations.get(&target_id).copied().ok_or_else(|| {
+                        HypercoreError::InvalidOperation {
+                            context: "Missing parent generation after Corestore atom publication"
+                                .into(),
+                        }
                     })?;
-                let previous_length = previous_lengths
-                    .get(&target_id)
-                    .copied()
-                    .ok_or_else(|| HypercoreError::InvalidOperation {
-                        context: "Missing parent length after Corestore atom publication".into(),
+                let previous_length =
+                    previous_lengths.get(&target_id).copied().ok_or_else(|| {
+                        HypercoreError::InvalidOperation {
+                            context: "Missing parent length after Corestore atom publication"
+                                .into(),
+                        }
                     })?;
                 branch
                     .finish_atomic_epoch(published_length, published_fork, parent_generation)
@@ -2132,14 +2187,7 @@ impl SharedAtom {
         // Keep every undo log until all participating cores have published. If a
         // later core fails, restore earlier cores in reverse order so `flush()`
         // has true all-or-nothing semantics across the shared atom.
-        let mut applied: Vec<(
-            Arc<Mutex<Hypercore>>,
-            Arc<BranchState>,
-            AppliedAtomicState,
-            Weak<SessionFamily>,
-            Option<PendingAtomicTreeEvent>,
-            u64,
-        )> = Vec::with_capacity(live.len());
+        let mut applied: Vec<AppliedAtomicPublication> = Vec::with_capacity(live.len());
         for (entry, key_pair) in live {
             let previous_length = entry.target.lock().await.length();
             let pending = entry.branch.pending_atomic_tree_event();
@@ -2156,7 +2204,8 @@ impl SharedAtom {
                 Err(error) => {
                     let mut rollback_error = None;
                     for (target, branch, state, _, _, _) in applied.drain(..).rev() {
-                        if let Err(err) = rollback_atomic_storage_state(&target, &branch, state).await
+                        if let Err(err) =
+                            rollback_atomic_storage_state(&target, &branch, state).await
                             && rollback_error.is_none()
                         {
                             rollback_error = Some(err);
@@ -2312,9 +2361,7 @@ impl ProtocolChannel {
                     self.closed.store(true, Ordering::Release);
                     self.core.remove_replication_peer(self.peer).await?;
                 }
-                Frame::Close { channel_id }
-                    if self.remote_channel_id() == Some(*channel_id) =>
-                {
+                Frame::Close { channel_id } if self.remote_channel_id() == Some(*channel_id) => {
                     self.closed.store(true, Ordering::Release);
                     self.core.remove_replication_peer(self.peer).await?;
                 }
@@ -2506,6 +2553,15 @@ struct AppliedAtomicState {
     parent_generation: u64,
 }
 
+type AppliedAtomicPublication = (
+    Arc<Mutex<Hypercore>>,
+    Arc<BranchState>,
+    AppliedAtomicState,
+    Weak<SessionFamily>,
+    Option<PendingAtomicTreeEvent>,
+    u64,
+);
+
 async fn rollback_transaction_error(
     core: &mut Hypercore,
     error: HypercoreError,
@@ -2554,7 +2610,8 @@ async fn apply_atomic_storage_state_locked(
     let recovering = dst.recovering();
     let touched_user_data = branch
         .pending_user_data
-        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
 
     let mut src = branch.core.lock().await;
@@ -2650,7 +2707,9 @@ async fn rollback_atomic_storage_state(
     applied: AppliedAtomicState,
 ) -> Result<(), HypercoreError> {
     let AppliedAtomicState {
-        undo, journal_delta, ..
+        undo,
+        journal_delta,
+        ..
     } = applied;
     let result = {
         let mut dst = target.lock().await;
@@ -2839,6 +2898,7 @@ impl SharedCore {
     /// Descendant Hypercore sessions inherit this tracker automatically. It is
     /// deliberately separate from `ongc`, matching JS's shared `sessions`
     /// membership which remains effective even when a child overrides `ongc`.
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) fn install_corestore_session_tracker(
         &self,
         on_open: impl Fn(SharedCore) + Send + Sync + 'static,
@@ -2864,10 +2924,7 @@ impl SharedCore {
         core.into()
     }
 
-    async fn enqueue_replication(
-        &self,
-        messages: impl IntoIterator<Item = (PeerId, WireMessage)>,
-    ) {
+    async fn enqueue_replication(&self, messages: impl IntoIterator<Item = (PeerId, WireMessage)>) {
         let messages = messages.into_iter().collect::<Vec<_>>();
         for (peer, message) in &messages {
             if let WireMessage::Data(data) = message
@@ -2883,7 +2940,8 @@ impl SharedCore {
         }
         self.family
             .replication_outgoing
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .extend(messages);
     }
 
@@ -2960,7 +3018,8 @@ impl SharedCore {
         let id = self
             .family
             .ranges
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .attach(start, end, linear, blocks);
         let range = RangeRef::new(id, &self.family.ranges);
         if let Err(error) = context
@@ -3108,7 +3167,8 @@ impl SharedCore {
                 Vec::new()
             };
             drop(replicator);
-            self.enqueue_replication(opened.into_iter().map(|message| (peer, message))).await;
+            self.enqueue_replication(opened.into_iter().map(|message| (peer, message)))
+                .await;
             (newly_opened, repair_requests)
         };
         if newly_opened {
@@ -3224,12 +3284,13 @@ impl SharedCore {
         if let Some(response) = received_data {
             for event in &step.events {
                 if let PeerEvent::InvalidData { request, error } = event {
-                    self.family.broadcast_all(HypercoreEvent::VerificationError {
-                        error: error.clone(),
-                        request: *request,
-                        response: response.clone(),
-                        peer,
-                    });
+                    self.family
+                        .broadcast_all(HypercoreEvent::VerificationError {
+                            error: error.clone(),
+                            request: *request,
+                            response: response.clone(),
+                            peer,
+                        });
                 }
             }
         }
@@ -3270,9 +3331,10 @@ impl SharedCore {
                 .broadcast_state(&self.family.root, HypercoreEvent::Append);
         }
         if after_remote_contiguous != before_remote_contiguous {
-            self.family.broadcast_all(HypercoreEvent::RemoteContiguousLength {
-                length: after_remote_contiguous,
-            });
+            self.family
+                .broadcast_all(HypercoreEvent::RemoteContiguousLength {
+                    length: after_remote_contiguous,
+                });
         }
         if learned_manifest {
             self.family.broadcast_all(HypercoreEvent::Manifest);
@@ -3282,8 +3344,11 @@ impl SharedCore {
                 // JS's repair-mode session installs a `peer-add` handler and removes
                 // it on `repaired`. Keep `_repairMode` semantics intact while preventing
                 // future peers from receiving redundant automatic repair probes.
-                self.family.auto_repair_probes.store(false, Ordering::Release);
-                self.family.broadcast_all(HypercoreEvent::Repaired { proof });
+                self.family
+                    .auto_repair_probes
+                    .store(false, Ordering::Release);
+                self.family
+                    .broadcast_all(HypercoreEvent::Repaired { proof });
             } else {
                 self.family.broadcast_all(HypercoreEvent::RepairFailed);
             }
@@ -3315,7 +3380,8 @@ impl SharedCore {
         let mut extensions = self
             .local
             .extensions
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (id, binding) = if let Some(existing) = extensions.get_mut(&name) {
             existing.on_message = callback;
             (existing.id, Arc::clone(&existing.binding))
@@ -3341,11 +3407,7 @@ impl SharedCore {
         };
         drop(extensions);
         self.family.update_extension_route(&self.local, &name, id);
-        Ok(Extension {
-            binding,
-            name,
-            id,
-        })
+        Ok(Extension { binding, name, id })
     }
 
     /// Remove an attached peer. Any logical request it owned remains pending
@@ -3359,7 +3421,8 @@ impl SharedCore {
         if removed {
             self.family.remove_extension_peer(peer);
             if was_open {
-                self.family.broadcast_all(HypercoreEvent::PeerRemove { peer });
+                self.family
+                    .broadcast_all(HypercoreEvent::PeerRemove { peer });
             }
             self.schedule_replication().await?;
         }
@@ -3431,13 +3494,12 @@ impl SharedCore {
 
     /// Drain wire messages produced by the high-level Replicator.
     pub fn replication_outgoing(&self) -> Vec<(PeerId, WireMessage)> {
-        let outgoing = self
-            .family
+        self.family
             .replication_outgoing
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .drain(..)
-            .collect::<Vec<_>>();
-        outgoing
+            .collect::<Vec<_>>()
     }
 
     /// Drain only messages belonging to one attached peer. Multi-transport
@@ -3446,7 +3508,8 @@ impl SharedCore {
         let mut queue = self
             .family
             .replication_outgoing
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut keep = VecDeque::with_capacity(queue.len());
         let mut outgoing = Vec::new();
         while let Some((id, message)) = queue.pop_front() {
@@ -3466,15 +3529,18 @@ impl SharedCore {
         self.family.replicator.lock().await.stats()
     }
 
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) fn corestore_runtime_id(&self) -> usize {
         Arc::as_ptr(&self.family) as usize
     }
 
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) fn corestore_downloading_snapshot(&self) -> (bool, u64) {
         let state = self.family.downloading_state.load(Ordering::Acquire);
         (state & 1 != 0, state >> 1)
     }
 
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) async fn refresh_corestore_downloading_snapshot(&self) -> (bool, u64) {
         let downloading = self.family.replicator.lock().await.corestore_downloading();
         self.publish_downloading_state(downloading);
@@ -3507,18 +3573,20 @@ impl SharedCore {
         ReplicationTransferStats {
             uploaded_blocks: self.family.transfer_uploaded_blocks.load(Ordering::Acquire),
             uploaded_bytes: self.family.transfer_uploaded_bytes.load(Ordering::Acquire),
-            downloaded_blocks: self.family.transfer_downloaded_blocks.load(Ordering::Acquire),
-            downloaded_bytes: self.family.transfer_downloaded_bytes.load(Ordering::Acquire),
+            downloaded_blocks: self
+                .family
+                .transfer_downloaded_blocks
+                .load(Ordering::Acquire),
+            downloaded_bytes: self
+                .family
+                .transfer_downloaded_bytes
+                .load(Ordering::Acquire),
         }
     }
 
     /// Monitor payload traffic for a half-open block range. The monitor uses
     /// constant memory and is automatically detached when all handles drop.
-    pub fn monitor_replication_range(
-        &self,
-        start: u64,
-        end: u64,
-    ) -> ReplicationTransferMonitor {
+    pub fn monitor_replication_range(&self, start: u64, end: u64) -> ReplicationTransferMonitor {
         let counters = Arc::new(TransferMonitorCounters {
             start,
             end: end.max(start),
@@ -3530,7 +3598,8 @@ impl SharedCore {
         let mut monitors = self
             .family
             .transfer_monitors
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         monitors.retain(|weak| weak.strong_count() != 0);
         monitors.push(Arc::downgrade(&counters));
         ReplicationTransferMonitor { counters }
@@ -3633,7 +3702,8 @@ impl SharedCore {
     fn encryption_mode(&self) -> SessionEncryption {
         self.local
             .encryption
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
@@ -3646,7 +3716,8 @@ impl SharedCore {
             (*core.key(), core.compat())
         };
         let mut encryption = encryption
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         encryption.reload(&key, compat);
         encryption.clone()
     }
@@ -3663,7 +3734,8 @@ impl SharedCore {
         *self
             .local
             .encryption
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = match provider {
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = match provider {
             Some(provider) => SessionEncryption::Custom(provider),
             None => SessionEncryption::Disabled,
         };
@@ -3705,7 +3777,8 @@ impl SharedCore {
         *self
             .local
             .encryption
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             SessionEncryption::Builtin(Arc::new(StdMutex::new(encryption)));
         Ok(())
     }
@@ -3716,7 +3789,8 @@ impl SharedCore {
         *self
             .local
             .encryption
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = SessionEncryption::Inherit;
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = SessionEncryption::Inherit;
         Ok(())
     }
 
@@ -3729,7 +3803,8 @@ impl SharedCore {
         *self
             .local
             .onseq
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
     }
 
     /// Replace or clear the session-level missing-data wait callback.
@@ -3738,7 +3813,8 @@ impl SharedCore {
         *self
             .local
             .onwait
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
     }
 
     /// Replace or clear this session's value codec. Like pinned Hypercore JS,
@@ -3752,7 +3828,8 @@ impl SharedCore {
         *self
             .local
             .value_encoding
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = encoding;
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = encoding;
         Ok(())
     }
 
@@ -3765,7 +3842,8 @@ impl SharedCore {
         *self
             .local
             .encode_batch
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = encoding;
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = encoding;
         Ok(())
     }
 
@@ -3836,7 +3914,8 @@ impl SharedCore {
         let mut subscribers = self
             .local
             .event_subscribers
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.local.closed.load(Ordering::Acquire) {
             let _ = sender.unbounded_send(HypercoreEvent::Close);
         } else {
@@ -3919,7 +3998,8 @@ impl SharedCore {
             let _lifecycle = self
                 .family
                 .lifecycle
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.family.closing.load(Ordering::Acquire) {
                 0
             } else {
@@ -3944,7 +4024,8 @@ impl SharedCore {
             let _lifecycle = self
                 .family
                 .lifecycle
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             // JS `setActive()` is a no-op once closing has started rather than a
             // SESSION_CLOSED error. Preserve the previous local active bit too.
             if self.closed() || self.family.closing.load(Ordering::Acquire) {
@@ -3970,7 +4051,8 @@ impl SharedCore {
             let _lifecycle = self
                 .family
                 .lifecycle
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.closed() || self.family.closing.load(Ordering::Acquire) {
                 false
             } else {
@@ -3999,7 +4081,8 @@ impl SharedCore {
     pub fn key_pair(&self) -> Option<PartialKeypair> {
         self.local
             .key_pair
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
@@ -4010,14 +4093,13 @@ impl SharedCore {
         *self
             .local
             .key_pair
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = key_pair;
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = key_pair;
         Ok(())
     }
 
-    pub(crate) async fn set_group_update_hook(
-        &self,
-        hook: Option<crate::core::GroupUpdateHook>,
-    ) {
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    pub(crate) async fn set_group_update_hook(&self, hook: Option<crate::core::GroupUpdateHook>) {
         self.family.root.lock().await.set_group_update_hook(hook);
     }
 
@@ -4045,6 +4127,7 @@ impl SharedCore {
         self.family.active_sessions.load(Ordering::Acquire)
     }
 
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) fn idle_for_corestore_gc(&self) -> bool {
         // The Corestore-owned hidden root is one strong session. Any additional
         // strong session created from a watch callback or other direct SharedCore
@@ -4166,7 +4249,8 @@ impl SharedCore {
             let key_pair = self
                 .local
                 .key_pair
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             return rebase_atomic_branch(&parent, branch, key_pair.as_ref()).await;
         }
@@ -4237,7 +4321,8 @@ impl SharedCore {
         let mut snapshots = self
             .family
             .snapshots
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         snapshots.retain(|registration| {
             let Some(source) = registration.source.upgrade() else {
                 return false;
@@ -4283,10 +4368,7 @@ impl SharedCore {
     /// constructor instead of adding another required public struct field. Ordinary
     /// sessions remain available while an exclusive session is open; only other
     /// exclusive sessions wait for the guard to be released.
-    pub async fn exclusive_session(
-        &self,
-        options: SessionOptions,
-    ) -> Result<Self, HypercoreError> {
+    pub async fn exclusive_session(&self, options: SessionOptions) -> Result<Self, HypercoreError> {
         // `session()` performs its synchronous checkout admission before the child
         // exists. Preserve that ordering here as well, before either pushOnly or
         // exclusive-lock side effects.
@@ -4326,7 +4408,8 @@ impl SharedCore {
         let inherited_atom = self
             .local
             .atom_registry
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .and_then(Weak::upgrade);
         if let (Some(atom), Some(existing)) = (atom.as_ref(), inherited_atom.as_ref())
@@ -4364,17 +4447,16 @@ impl SharedCore {
         let header_key_pair = self
             .family
             .header_key_pair
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let inherited_key_pair = self
             .local
             .key_pair
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let key_pair = options
-            .key_pair
-            .or(header_key_pair)
-            .or(inherited_key_pair);
+        let key_pair = options.key_pair.or(header_key_pair).or(inherited_key_pair);
         let marking = self.local.marking.load(Ordering::Acquire);
         let corestore_tracker = self
             .local
@@ -4385,19 +4467,22 @@ impl SharedCore {
         let ongc = options.ongc.or_else(|| {
             self.local
                 .ongc
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         });
         let onseq = options.onseq.or_else(|| {
             self.local
                 .onseq
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         });
         let onwait = options.onwait.or_else(|| {
             self.local
                 .onwait
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         });
         // Unlike wait/timeout/hooks/weakness, Hypercore JS does not synthesize
@@ -4408,14 +4493,14 @@ impl SharedCore {
         let inherited_session_encryption = self
             .local
             .encryption
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         // With no child encryption override, `_openSession()` simply carries
-        // the creating session's encryption policy forward. Do not consult the
-        // shared core merely to rediscover that fact: besides being unnecessary,
-        // taking the root/state lock here lets purge win before lifecycle
-        // admission for an otherwise synchronous default session.
-        let session_encryption = if options.encryption_key.is_none() && options.encryption.is_none() {
+        // the creating session's encryption policy forward. Avoid taking the
+        // async state lock before synchronous lifecycle admission.
+        let session_encryption = if options.encryption_key.is_none() && options.encryption.is_none()
+        {
             inherited_session_encryption
         } else {
             let parent_has_encryption = match &inherited_session_encryption {
@@ -4473,7 +4558,10 @@ impl SharedCore {
             } else {
                 let atomic_default = self.kind == SessionKind::Default
                     || (self.kind == SessionKind::Atomic
-                        && self.branch.as_ref().is_some_and(|branch| branch.atomic_default));
+                        && self
+                            .branch
+                            .as_ref()
+                            .is_some_and(|branch| branch.atomic_default));
                 let mut parent = self.state.lock().await;
                 let base_length = parent.length();
                 #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
@@ -4695,7 +4783,8 @@ impl SharedCore {
             let _lifecycle = self
                 .family
                 .lifecycle
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.ensure_open()?;
             if register_snapshot {
                 let compat_length = snapshot_compat_length.as_ref().ok_or_else(|| {
@@ -4710,16 +4799,19 @@ impl SharedCore {
                 };
                 self.family
                     .snapshots
-                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(SnapshotRegistration {
                         source: Arc::downgrade(snapshot_source),
                         compat_length: Arc::downgrade(compat_length),
                     });
             }
             if kind == SessionKind::Atomic {
-                let branch = branch.as_ref().ok_or_else(|| HypercoreError::InvalidOperation {
-                    context: "Atomic session is missing branch state".into(),
-                })?;
+                let branch = branch
+                    .as_ref()
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "Atomic session is missing branch state".into(),
+                    })?;
                 register_branch(&self.family, branch);
             }
             if !weak {
@@ -4729,7 +4821,8 @@ impl SharedCore {
                 active && self.family.active_sessions.fetch_add(1, Ordering::AcqRel) == 0;
             self.family
                 .handles
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(Arc::downgrade(&local));
             activate_root
         };
@@ -4774,7 +4867,13 @@ impl SharedCore {
             }
         }
         if let Some(manifest) = options.manifest {
-            let installed = session.family.root.lock().await.set_manifest(manifest).await;
+            let installed = session
+                .family
+                .root
+                .lock()
+                .await
+                .set_manifest(manifest)
+                .await;
             match installed {
                 Ok(true) => session.family.broadcast_all(HypercoreEvent::Manifest),
                 Ok(false) => {}
@@ -4785,15 +4884,19 @@ impl SharedCore {
             }
         }
         if let Some(atom) = atom {
-            let branch = session.branch.as_ref().ok_or_else(|| {
-                HypercoreError::InvalidOperation {
+            let branch = session
+                .branch
+                .as_ref()
+                .ok_or_else(|| HypercoreError::InvalidOperation {
                     context: "Atom session is missing branch state".into(),
-                }
-            })?.clone();
+                })?
+                .clone();
             *session
                 .local
                 .atom_registry
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::downgrade(&atom.entries));
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(Arc::downgrade(&atom.entries));
             atom.register(AtomEntry {
                 target: self.state.clone(),
                 branch,
@@ -4848,62 +4951,61 @@ impl SharedCore {
         let key_pair = self
             .local
             .key_pair
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let writable = self.local.writable.load(Ordering::Acquire);
         let waits = self.local.waits.load(Ordering::Acquire);
         let ongc = self
             .local
             .ongc
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let corestore_tracker = self
             .local
             .corestore_tracker
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let onseq = self
             .local
             .onseq
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let onwait = self
             .local
             .onwait
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let value_encoding = self
             .local
             .value_encoding
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let encode_batch = self
             .local
             .encode_batch
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let extensions = self
             .local
             .extensions
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let next_extension_id = self.local.next_extension_id.load(Ordering::Acquire);
         // `session()` treats `None` hooks as inheritance. transferSession is a
         // mutation of an existing JS object, so use temporary no-op sentinels
         // during destination admission when the source property is explicitly empty.
         // The exact `None` values are restored immediately after admission.
-        let admission_ongc = Some(
-            ongc.clone()
-                .unwrap_or_else(|| SessionGcHook::new(|| {})),
-        );
-        let admission_onseq = Some(
-            onseq.clone()
-                .unwrap_or_else(|| SessionHook::new(|_| {})),
-        );
-        let admission_onwait = Some(
-            onwait.clone()
-                .unwrap_or_else(|| SessionHook::new(|_| {})),
-        );
+        let admission_ongc = Some(ongc.clone().unwrap_or_else(|| SessionGcHook::new(|| {})));
+        let admission_onseq = Some(onseq.clone().unwrap_or_else(|| SessionHook::new(|_| {})));
+        let admission_onwait = Some(onwait.clone().unwrap_or_else(|| SessionHook::new(|_| {})));
         let options = SessionOptions {
             key_pair: key_pair.clone(),
             writable: Some(!self.readonly),
@@ -4961,21 +5063,25 @@ impl SharedCore {
         *moved
             .local
             .key_pair
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = key_pair;
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = key_pair;
         moved.local.writable.store(writable, Ordering::Release);
         moved.local.waits.store(waits, Ordering::Release);
         *moved
             .local
             .ongc
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = ongc;
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ongc;
         *moved
             .local
             .onseq
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = onseq;
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = onseq;
         *moved
             .local
             .onwait
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = onwait;
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = onwait;
         moved
             .local
             .next_extension_id
@@ -4984,13 +5090,15 @@ impl SharedCore {
             let mut destination_extensions = moved
                 .local
                 .extensions
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             *destination_extensions = extensions.clone();
         }
         for (name, state) in &extensions {
             *state
                 .binding
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = ExtensionBinding {
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = ExtensionBinding {
                 family: Arc::downgrade(&moved.family),
                 local: Arc::downgrade(&moved.local),
             };
@@ -5006,7 +5114,8 @@ impl SharedCore {
                 *moved
                     .local
                     .encryption
-                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     SessionEncryption::Builtin(provider);
             }
             SessionEncryption::Custom(provider) => moved.set_encryption(Some(provider))?,
@@ -5026,11 +5135,13 @@ impl SharedCore {
             let mut source = self
                 .local
                 .event_subscribers
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut destination = moved
                 .local
                 .event_subscribers
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             destination.extend(source.drain(..));
             destination.retain(|sender| {
                 sender
@@ -5079,11 +5190,12 @@ impl SharedCore {
             let mut named = self
                 .family
                 .named
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(branch) = named.get(name).and_then(Weak::upgrade) {
-                if branch.open_handles.load(Ordering::Acquire) != 0 {
-                    return Ok(branch);
-                }
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(branch) = named.get(name).and_then(Weak::upgrade)
+                && branch.open_handles.load(Ordering::Acquire) != 0
+            {
+                return Ok(branch);
             }
             named.remove(name);
         }
@@ -5134,9 +5246,7 @@ impl SharedCore {
         let fork_metadata_path = dir.as_ref().map(|path| path.join("session-fork"));
         #[cfg(not(target_arch = "wasm32"))]
         let persisted_base = if existing {
-            metadata_path
-                .as_deref()
-                .and_then(read_session_u64_metadata)
+            metadata_path.as_deref().and_then(read_session_u64_metadata)
         } else {
             None
         };
@@ -5158,14 +5268,12 @@ impl SharedCore {
             {
                 // Reopening a persisted named state does not need to hold the
                 // parent mutex while the filesystem and oplog are opened.
-                let dir = dir.as_ref().ok_or_else(|| HypercoreError::InvalidOperation {
-                    context: "Existing named session has no storage directory".into(),
-                })?;
-                let storage = crate::Storage::new_disk(
-                    dir,
-                    false,
-                )
-                .await?;
+                let dir = dir
+                    .as_ref()
+                    .ok_or_else(|| HypercoreError::InvalidOperation {
+                        context: "Existing named session has no storage directory".into(),
+                    })?;
+                let storage = crate::Storage::new_disk(dir, false).await?;
                 let mut builder = crate::HypercoreBuilder::new(storage)
                     .key(parent_key)
                     .open(true)
@@ -5325,12 +5433,14 @@ impl SharedCore {
             let _lifecycle = self
                 .family
                 .lifecycle
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.ensure_open()?;
             register_branch(&self.family, &branch);
             self.family
                 .named
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(name.to_owned(), Arc::downgrade(&branch));
         }
         Ok(branch)
@@ -5416,12 +5526,14 @@ impl SharedCore {
             let _lifecycle = self
                 .family
                 .lifecycle
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.ensure_open()?;
             register_branch(&self.family, &branch);
             self.family
                 .named
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(name.to_owned(), Arc::downgrade(&branch));
         }
         Ok(branch)
@@ -5445,7 +5557,13 @@ impl SharedCore {
         // branch/snapshot heads session-local while rooting physical allocation.
         let mut info = self.state.lock().await.info();
         if include_storage {
-            info.storage = self.family.root.lock().await.info_with_storage().await.storage;
+            info.storage = self
+                .family
+                .root
+                .lock()
+                .await
+                .info_with_storage_now()
+                .storage;
         }
         if self.snapshotted() {
             // `_snapshot.length` is a public frozen-head value in JS.
@@ -5483,6 +5601,14 @@ impl SharedCore {
 
     /// Return the current block length.
     pub async fn length(&self) -> Result<u64, HypercoreError> {
+        // A Corestore/root shutdown invalidates the retained family. This differs
+        // from closing only this JS session handle, whose readonly getters remain
+        // queryable with their closed-session compatibility values.
+        if self.family.closing.load(Ordering::Acquire) {
+            return Err(HypercoreError::SessionClosed {
+                context: "Hypercore session is closed".into(),
+            });
+        }
         // JS returns the frozen `_snapshot.length` even after the session closes.
         if let Some(length) = self.snapshot_length {
             return Ok(length);
@@ -5814,7 +5940,8 @@ impl SharedCore {
         let onseq = self
             .local
             .onseq
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(onseq) = onseq {
             onseq.call(index);
@@ -5825,7 +5952,8 @@ impl SharedCore {
         let value_encoding = options.value_encoding.clone().or_else(|| {
             self.local
                 .value_encoding
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         });
         match self.encryption_mode() {
@@ -5894,7 +6022,10 @@ impl SharedCore {
                 let padding = crate::crypto::DefaultEncryption::PADDING.min(block.len());
                 block.drain(..padding);
             }
-            return Ok(Some(Self::decode_owned_value(value_encoding.as_ref(), block)?));
+            return Ok(Some(Self::decode_owned_value(
+                value_encoding.as_ref(),
+                block,
+            )?));
         }
         self.ensure_open()?;
         let wait = options.wait.unwrap_or(self.wait);
@@ -5978,7 +6109,8 @@ impl SharedCore {
             let onwait = self
                 .local
                 .onwait
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             if let Some(onwait) = onwait {
                 onwait.call(index);
@@ -6034,7 +6166,8 @@ impl SharedCore {
         let onseq = self
             .local
             .onseq
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(onseq) = onseq {
             onseq.call(index);
@@ -6115,7 +6248,8 @@ impl SharedCore {
             let onwait = self
                 .local
                 .onwait
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             if let Some(onwait) = onwait {
                 onwait.call(index);
@@ -6686,7 +6820,8 @@ impl SharedCore {
     }
 
     async fn wait_for_recovery_length(&self, original_length: u64) -> Result<(), HypercoreError> {
-        self.wait_for_recovery_length_inner(original_length, false).await
+        self.wait_for_recovery_length_inner(original_length, false)
+            .await
     }
 
     async fn wait_for_recovery_length_inner(
@@ -6711,16 +6846,11 @@ impl SharedCore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             let selected_public_keys = recovery_peer_public_keys();
-            let ready = self
-                .family
-                .replicator
-                .lock()
-                .await
-                .recovery_peers_ready(
-                    original_length,
-                    selected.as_ref(),
-                    selected_public_keys.as_ref(),
-                );
+            let ready = self.family.replicator.lock().await.recovery_peers_ready(
+                original_length,
+                selected.as_ref(),
+                selected_public_keys.as_ref(),
+            );
             if !ready {
                 Delay::new(RECOVERY_RETRY_DELAY).await;
                 continue;
@@ -6748,17 +6878,11 @@ impl SharedCore {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
                 let selected_public_keys = recovery_peer_public_keys();
-                if !self
-                    .family
-                    .replicator
-                    .lock()
-                    .await
-                    .recovery_peers_ready(
-                        original_length,
-                        selected.as_ref(),
-                        selected_public_keys.as_ref(),
-                    )
-                {
+                if !self.family.replicator.lock().await.recovery_peers_ready(
+                    original_length,
+                    selected.as_ref(),
+                    selected_public_keys.as_ref(),
+                ) {
                     stable = false;
                     break;
                 }
@@ -6842,7 +6966,8 @@ impl SharedCore {
         let session_key_pair = self
             .local
             .key_pair
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         // Hypercore JS deliberately does not default named-session appends to
         // `this.keyPair`: named SessionState heads are local/unsigned unless the
@@ -6876,12 +7001,14 @@ impl SharedCore {
         let encoder = self
             .local
             .encode_batch
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let value_encoding = self
             .local
             .value_encoding
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let mode = self.encryption_mode();
         let append_start = self.state.lock().await.length();
@@ -6889,10 +7016,7 @@ impl SharedCore {
         let (outcome, postappend_values) = if let Some(encoder) = encoder {
             // Batch encoders own their API input, so this is the one path where
             // an input copy is unavoidable before application encoding.
-            let values: Vec<Vec<u8>> = batch
-                .iter()
-                .map(|value| value.as_ref().to_vec())
-                .collect();
+            let values: Vec<Vec<u8>> = batch.iter().map(|value| value.as_ref().to_vec()).collect();
             let encoded = encoder.encode_batch(&values)?;
             self.append_prepared_batch(
                 &encoded,
@@ -6957,7 +7081,9 @@ impl SharedCore {
         }
         if outcome.length > append_start {
             if let Some(postappend) = postappend {
-                postappend.call(postappend_values.unwrap_or_default()).await?;
+                postappend
+                    .call(postappend_values.unwrap_or_default())
+                    .await?;
             }
             self.family
                 .broadcast_state(&self.state, HypercoreEvent::Append);
@@ -6967,6 +7093,10 @@ impl SharedCore {
         Ok(outcome)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parameters mirror distinct session encoding, encryption, padding, and hook stages"
+    )]
     async fn append_prepared_batch<A: AsRef<[u8]>>(
         &self,
         encoded: &[A],
@@ -6979,11 +7109,16 @@ impl SharedCore {
     ) -> Result<(AppendOutcome, Option<Vec<Vec<u8>>>), HypercoreError> {
         let manifest_known = self.family.root.lock().await.manifest().is_some();
         let inherited_encryption = match &mode {
-            SessionEncryption::Inherit => self.state.lock().await.encryption_configuration().is_some(),
+            SessionEncryption::Inherit => {
+                self.state.lock().await.encryption_configuration().is_some()
+            }
             _ => false,
         };
         let needs_encryption = inherited_encryption
-            || matches!(&mode, SessionEncryption::Builtin(_) | SessionEncryption::Custom(_));
+            || matches!(
+                &mode,
+                SessionEncryption::Builtin(_) | SessionEncryption::Custom(_)
+            );
 
         // Hypercore._encode() applies session padding before the public 15 MiB
         // size check. `encodeBatch`, however, bypasses _encode entirely and owns
@@ -7065,14 +7200,16 @@ impl SharedCore {
         // SessionState.append checks maxLength only after Hypercore.append has
         // encoded and size-validated the entire batch, and before _setManifest or
         // the preappend encryption hook can have side effects.
-        let batch_blocks = u64::try_from(encoded.len()).map_err(|_| HypercoreError::BadArgument {
-            context: "Append batch length does not fit in u64".into(),
-        })?;
-        let new_length = append_start.checked_add(batch_blocks).ok_or_else(|| {
-            HypercoreError::BadArgument {
-                context: "Hypercore length overflow".into(),
-            }
-        })?;
+        let batch_blocks =
+            u64::try_from(encoded.len()).map_err(|_| HypercoreError::BadArgument {
+                context: "Append batch length does not fit in u64".into(),
+            })?;
+        let new_length =
+            append_start
+                .checked_add(batch_blocks)
+                .ok_or_else(|| HypercoreError::BadArgument {
+                    context: "Hypercore length overflow".into(),
+                })?;
         if core_options.max_length.is_some_and(|max| new_length > max) {
             return Ok((
                 AppendOutcome {
@@ -7189,13 +7326,9 @@ impl SharedCore {
         let outcome = match append_result {
             Ok(outcome) => outcome,
             Err(error) if default_auth_transaction => {
-                return Err(
-                    self.rollback_default_append_transaction(
-                        error,
-                        core_options.key_pair,
-                    )
-                    .await,
-                );
+                return Err(self
+                    .rollback_default_append_transaction(error, core_options.key_pair)
+                    .await);
             }
             Err(error) if named_auth_transaction => {
                 return Err(self.rollback_named_append_transaction(error).await);
@@ -7213,13 +7346,9 @@ impl SharedCore {
             }
             .await;
             if let Err(error) = checkpoint_result {
-                return Err(
-                    self.rollback_default_append_transaction(
-                        error,
-                        core_options.key_pair,
-                    )
-                    .await,
-                );
+                return Err(self
+                    .rollback_default_append_transaction(error, core_options.key_pair)
+                    .await);
             }
         }
 
@@ -7267,7 +7396,10 @@ impl SharedCore {
         let postappend_values = if capture_postappend {
             Some(match owned.as_ref() {
                 Some(blocks) => blocks.clone(),
-                None => encoded.iter().map(|block| block.as_ref().to_vec()).collect(),
+                None => encoded
+                    .iter()
+                    .map(|block| block.as_ref().to_vec())
+                    .collect(),
             })
         } else {
             None
@@ -7318,10 +7450,7 @@ impl SharedCore {
         error
     }
 
-    async fn rollback_named_append_transaction(
-        &self,
-        error: HypercoreError,
-    ) -> HypercoreError {
+    async fn rollback_named_append_transaction(&self, error: HypercoreError) -> HypercoreError {
         {
             let mut state = self.state.lock().await;
             if let Err(rollback) = state.storage.rollback_transaction().await {
@@ -7395,7 +7524,8 @@ impl SharedCore {
         let session_key_pair = self
             .local
             .key_pair
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let key_pair = options.key_pair.or(session_key_pair.as_ref());
         let mut core = self.state.lock().await;
@@ -7448,7 +7578,8 @@ impl SharedCore {
         {
             let touched = branch
                 .pending_user_data
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains(key);
             if touched {
                 return self.state.lock().await.get_user_data(key).await;
@@ -7487,7 +7618,8 @@ impl SharedCore {
             {
                 branch
                     .pending_user_data
-                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(key);
             }
             return Ok(());
@@ -7505,7 +7637,8 @@ impl SharedCore {
             // second potentially multi-megabyte copy here is unnecessary.
             branch
                 .pending_user_data
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(key);
         }
         Ok(())
@@ -7572,15 +7705,18 @@ impl SharedCore {
         }
         self.wait_for_recovery_if_needed().await?;
 
-        let branch_state = branch.branch.as_ref().ok_or_else(|| {
-            HypercoreError::InvalidOperation {
-                context: "Branch session is missing branch state".into(),
-            }
-        })?;
+        let branch_state =
+            branch
+                .branch
+                .as_ref()
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "Branch session is missing branch state".into(),
+                })?;
         let session_key_pair = self
             .local
             .key_pair
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let key_pair = options.key_pair.as_ref().or(session_key_pair.as_ref());
 
@@ -7723,12 +7859,12 @@ impl SharedCore {
     ) -> Result<Option<crate::storage::CorestoreDataAuditStats>, HypercoreError> {
         let mut root = self.family.root.lock().await;
         let audit = root.audit_corestore_data(options)?;
-        if !options.dry_run {
-            if let Some(stats) = audit.as_ref() {
-                root.reconcile_corestore_audit_tree_ranges(&stats.dropped_tree_ranges)?;
-                if stats.dropped_bits > 0 {
-                    root.reload_corestore_bitfield_after_audit()?;
-                }
+        if !options.dry_run
+            && let Some(stats) = audit.as_ref()
+        {
+            root.reconcile_corestore_audit_tree_ranges(&stats.dropped_tree_ranges)?;
+            if stats.dropped_bits > 0 {
+                root.reload_corestore_bitfield_after_audit()?;
             }
         }
         Ok(audit)
@@ -7744,7 +7880,8 @@ impl SharedCore {
             let mut registry = self
                 .family
                 .branches
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut live = Vec::with_capacity(registry.len());
             registry.retain(|weak| {
                 if let Some(branch) = weak.upgrade() {
@@ -7774,7 +7911,8 @@ impl SharedCore {
             let _lifecycle = self
                 .family
                 .lifecycle
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.ensure_open()?;
             self.family.closing.store(true, Ordering::Release);
             self.family.finding_peers.store(0, Ordering::Release);
@@ -7782,7 +7920,8 @@ impl SharedCore {
         let branches: Vec<Arc<BranchState>> = self
             .family
             .branches
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .filter_map(Weak::upgrade)
             .collect();
@@ -7791,20 +7930,24 @@ impl SharedCore {
         }
         self.family
             .named
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.family
             .branches
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.family
             .snapshots
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         for handle in self
             .family
             .handles
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
         {
             if let Some(local) = handle.upgrade() {
@@ -7825,17 +7968,20 @@ impl SharedCore {
         }
         self.family
             .handles
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.family
             .extension_routes
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         {
             let _lifecycle = self
                 .family
                 .lifecycle
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.family.strong_sessions.store(0, Ordering::Release);
             self.family.active_sessions.store(0, Ordering::Release);
         }
@@ -7863,7 +8009,8 @@ impl SharedCore {
             let _lifecycle = self
                 .family
                 .lifecycle
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let local_finding_peers = self.local.finding_peers.swap(0, Ordering::AcqRel);
             subtract_saturating(&self.family.finding_peers, local_finding_peers);
             let update_root_active = self.local.active.swap(false, Ordering::AcqRel);
@@ -7875,7 +8022,8 @@ impl SharedCore {
             let mut handles = self
                 .family
                 .handles
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             handles.retain(|handle| {
                 handle
                     .upgrade()
@@ -7924,7 +8072,8 @@ impl SharedCore {
             let mut named = self
                 .family
                 .named
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             named.retain(|_, weak| {
                 weak.upgrade()
                     .is_some_and(|candidate| !Arc::ptr_eq(&candidate, branch))
@@ -7933,12 +8082,14 @@ impl SharedCore {
         if last_strong {
             self.family
                 .extension_routes
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
             let branches: Vec<Arc<BranchState>> = self
                 .family
                 .branches
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .iter()
                 .filter_map(Weak::upgrade)
                 .collect();
@@ -7951,15 +8102,18 @@ impl SharedCore {
             }
             self.family
                 .named
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
             self.family
                 .branches
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
             self.family
                 .snapshots
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
             let _ = self.family.shutdown.try_broadcast(());
             if let Err(error) = self.family.root.lock().await.close().await
@@ -8206,7 +8360,8 @@ mod tests {
     impl EncryptionProvider for OrderedPaddingEncryption {
         fn padding(&self, _context: EncryptionContext, _index: u64) -> usize {
             self.0
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push("padding");
             0
         }
@@ -8219,7 +8374,8 @@ mod tests {
             _context: EncryptionContext,
         ) -> Result<(), HypercoreError> {
             self.0
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push("encrypt");
             Ok(())
         }
@@ -8240,7 +8396,8 @@ mod tests {
     impl ValueEncoding for OrderedValueEncoding {
         fn encode(&self, value: &[u8]) -> Result<Vec<u8>, HypercoreError> {
             self.0
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push("encode");
             Ok(value.to_vec())
         }
@@ -8371,12 +8528,14 @@ mod tests {
         let callback_events = Arc::clone(&events);
         let callback_seen = Arc::clone(&seen);
         let hook = PostAppendHook::new(move |values| {
-            assert!(callback_events
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recv()
-                .now_or_never()
-                .is_none());
+            assert!(
+                callback_events
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .recv()
+                    .now_or_never()
+                    .is_none()
+            );
             *callback_seen
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = values;
@@ -8513,10 +8672,8 @@ mod tests {
     async fn child_sessions_do_not_inherit_parent_codecs_like_javascript() {
         let core = SharedCore::from(core_with(&[]).await);
         let order = Arc::new(StdMutex::new(Vec::new()));
-        core.set_value_encoding(Some(Arc::new(OrderedValueEncoding(Arc::clone(
-            &order,
-        )))))
-        .unwrap();
+        core.set_value_encoding(Some(Arc::new(OrderedValueEncoding(Arc::clone(&order)))))
+            .unwrap();
         core.set_batch_encoding(Some(Arc::new(FirstOnlyBatchEncoding)))
             .unwrap();
 
@@ -8528,7 +8685,8 @@ mod tests {
         assert_eq!(outcome.length, 2);
         assert!(
             order
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_empty(),
             "parent valueEncoding must not be synthesized into child options"
         );
@@ -8549,14 +8707,17 @@ mod tests {
         // encodeBatch takes precedence over valueEncoding in pinned Hypercore.
         assert!(
             order
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_empty()
         );
 
         explicit.set_batch_encoding(None).unwrap();
         explicit.append(b"e").await.unwrap();
         assert_eq!(
-            *order.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            *order
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
             vec!["encode"]
         );
     }
@@ -8565,14 +8726,10 @@ mod tests {
     async fn value_encoding_reads_padding_before_encoding_each_block() {
         let core = SharedCore::from(core_with(&[]).await);
         let order = Arc::new(StdMutex::new(Vec::new()));
-        core.set_encryption(Some(Arc::new(OrderedPaddingEncryption(Arc::clone(
-            &order,
-        )))))
-        .unwrap();
-        core.set_value_encoding(Some(Arc::new(OrderedValueEncoding(Arc::clone(
-            &order,
-        )))))
-        .unwrap();
+        core.set_encryption(Some(Arc::new(OrderedPaddingEncryption(Arc::clone(&order)))))
+            .unwrap();
+        core.set_value_encoding(Some(Arc::new(OrderedValueEncoding(Arc::clone(&order)))))
+            .unwrap();
 
         let outcome = core
             .append_batch_with_options(
@@ -8587,7 +8744,9 @@ mod tests {
 
         assert_eq!(outcome.length, 0);
         assert_eq!(
-            *order.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            *order
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
             vec!["padding", "encode", "padding", "encode"]
         );
     }
@@ -8671,7 +8830,10 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(RequestUpgrade { start: 0, length: 1 }),
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: 1,
+                }),
             )
             .await
             .unwrap()
@@ -8703,7 +8865,10 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(RequestUpgrade { start: 0, length: 1 }),
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: 1,
+                }),
                 false,
             )
             .await
@@ -8770,7 +8935,9 @@ mod tests {
                 assert_eq!(data.request, 0);
                 assert_eq!(data.fork, 0);
                 assert_eq!(
-                    data.upgrade.as_ref().map(|upgrade| (upgrade.start, upgrade.length)),
+                    data.upgrade
+                        .as_ref()
+                        .map(|upgrade| (upgrade.start, upgrade.length)),
                     Some((0, 1))
                 );
             }
@@ -8781,8 +8948,16 @@ mod tests {
         let sibling_conflict = sibling_events.recv().await.unwrap();
         let (root_proof, sibling_proof) = match (root_conflict, sibling_conflict) {
             (
-                HypercoreEvent::Conflict { length: 1, fork: 0, proof: a },
-                HypercoreEvent::Conflict { length: 1, fork: 0, proof: b },
+                HypercoreEvent::Conflict {
+                    length: 1,
+                    fork: 0,
+                    proof: a,
+                },
+                HypercoreEvent::Conflict {
+                    length: 1,
+                    fork: 0,
+                    proof: b,
+                },
             ) => (a, b),
             other => panic!("expected matching conflict events, got {other:?}"),
         };
@@ -8816,7 +8991,10 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(RequestUpgrade { start: 0, length: 1 }),
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: 1,
+                }),
                 false,
             )
             .await
@@ -8865,13 +9043,14 @@ mod tests {
             root.storage.fail_flush_after_for_test(0);
         }
 
-        assert!(core
-            .replication_message(
+        assert!(
+            core.replication_message(
                 peer,
                 WireMessage::Data(WireData::from_proof(0, proof.clone())),
             )
             .await
-            .is_err());
+            .is_err()
+        );
         assert!(core.family.root.lock().await.frozen());
         assert!(!core.closed());
         assert!(!sibling.closed());
@@ -8894,11 +9073,19 @@ mod tests {
         assert!(sibling.closed());
         assert!(matches!(
             root_events.recv().await,
-            Some(HypercoreEvent::Conflict { length: 1, fork: 0, .. })
+            Some(HypercoreEvent::Conflict {
+                length: 1,
+                fork: 0,
+                ..
+            })
         ));
         assert!(matches!(
             sibling_events.recv().await,
-            Some(HypercoreEvent::Conflict { length: 1, fork: 0, .. })
+            Some(HypercoreEvent::Conflict {
+                length: 1,
+                fork: 0,
+                ..
+            })
         ));
         assert_eq!(root_events.recv().await, Some(HypercoreEvent::Close));
         assert_eq!(sibling_events.recv().await, Some(HypercoreEvent::Close));
@@ -8914,8 +9101,14 @@ mod tests {
             fork: 0,
             block: Some(RequestBlock { index: 0, nodes: 0 }),
             hash: None,
-            seek: Some(RequestSeek { bytes: 1, padding: 1 }),
-            upgrade: Some(RequestUpgrade { start: 0, length: 1 }),
+            seek: Some(RequestSeek {
+                bytes: 1,
+                padding: 1,
+            }),
+            upgrade: Some(RequestUpgrade {
+                start: 0,
+                length: 1,
+            }),
             manifest: false,
             priority: 0,
         };
@@ -8929,7 +9122,11 @@ mod tests {
             PeerEvent::InvalidRequest { request: seen, .. } if seen == &request
         )));
         match events.recv().await.unwrap() {
-            HypercoreEvent::InvalidRequest { request: seen, peer: source, .. } => {
+            HypercoreEvent::InvalidRequest {
+                request: seen,
+                peer: source,
+                ..
+            } => {
                 assert_eq!(seen, request);
                 assert_eq!(source, peer);
             }
@@ -8957,18 +9154,29 @@ mod tests {
             fork: 0,
             block: Some(RequestBlock { index: 0, nodes: 0 }),
             hash: None,
-            seek: Some(RequestSeek { bytes: 1, padding: 1 }),
-            upgrade: Some(RequestUpgrade { start: 0, length: 1 }),
+            seek: Some(RequestSeek {
+                bytes: 1,
+                padding: 1,
+            }),
+            upgrade: Some(RequestUpgrade {
+                start: 0,
+                length: 1,
+            }),
             manifest: false,
             priority: 0,
         };
 
-        assert!(core
-            .replication_message(peer, WireMessage::Request(request.clone()))
-            .await
-            .is_err());
+        assert!(
+            core.replication_message(peer, WireMessage::Request(request.clone()))
+                .await
+                .is_err()
+        );
         match events.recv().await.unwrap() {
-            HypercoreEvent::InvalidRequest { request: seen, peer: source, .. } => {
+            HypercoreEvent::InvalidRequest {
+                request: seen,
+                peer: source,
+                ..
+            } => {
                 assert_eq!(seen, request);
                 assert_eq!(source, peer);
             }
@@ -9004,7 +9212,10 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(RequestUpgrade { start: 0, length: 1 }),
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: 1,
+                }),
                 false,
             )
             .await
@@ -9038,10 +9249,14 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
+    #[cfg(any(feature = "tokio", feature = "async-std"))]
+    #[cfg_attr(feature = "tokio", tokio::test)]
+    #[cfg_attr(all(not(feature = "tokio"), feature = "async-std"), async_std::test)]
     async fn shared_info_can_include_storage_estimates() {
         let temp = tempfile::tempdir().unwrap();
-        let storage = Storage::new_disk(temp.path(), false).await.unwrap();
+        let storage = Storage::new_disk(&temp.path().to_path_buf(), false)
+            .await
+            .unwrap();
         let mut raw = HypercoreBuilder::new(storage).build().await.unwrap();
         raw.append(b"storage-info").await.unwrap();
         let core = SharedCore::from(raw);
@@ -9052,10 +9267,14 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
+    #[cfg(any(feature = "tokio", feature = "async-std"))]
+    #[cfg_attr(feature = "tokio", tokio::test)]
+    #[cfg_attr(all(not(feature = "tokio"), feature = "async-std"), async_std::test)]
     async fn closed_child_info_keeps_shared_storage_estimates() {
         let temp = tempfile::tempdir().unwrap();
-        let storage = Storage::new_disk(temp.path(), false).await.unwrap();
+        let storage = Storage::new_disk(&temp.path().to_path_buf(), false)
+            .await
+            .unwrap();
         let mut raw = HypercoreBuilder::new(storage).build().await.unwrap();
         raw.append(b"storage-info").await.unwrap();
         let core = SharedCore::from(raw);
@@ -9090,12 +9309,24 @@ mod tests {
         core.append(b"default").await.unwrap();
         assert_eq!(root_events.recv().await.unwrap(), HypercoreEvent::Append);
         assert_eq!(sibling_events.recv().await.unwrap(), HypercoreEvent::Append);
-        assert!(async_std::future::timeout(std::time::Duration::from_millis(1), named_events.recv()).await.is_err());
+        assert!(
+            async_std::future::timeout(std::time::Duration::from_millis(1), named_events.recv())
+                .await
+                .is_err()
+        );
 
         named.append(b"named").await.unwrap();
         assert_eq!(named_events.recv().await.unwrap(), HypercoreEvent::Append);
-        assert!(async_std::future::timeout(std::time::Duration::from_millis(1), root_events.recv()).await.is_err());
-        assert!(async_std::future::timeout(std::time::Duration::from_millis(1), sibling_events.recv()).await.is_err());
+        assert!(
+            async_std::future::timeout(std::time::Duration::from_millis(1), root_events.recv())
+                .await
+                .is_err()
+        );
+        assert!(
+            async_std::future::timeout(std::time::Duration::from_millis(1), sibling_events.recv())
+                .await
+                .is_err()
+        );
 
         let fork = named.fork().await.unwrap() + 1;
         named
@@ -9112,7 +9343,11 @@ mod tests {
             named_events.recv().await.unwrap(),
             HypercoreEvent::Truncate { ancestors: 1, fork }
         );
-        assert!(async_std::future::timeout(std::time::Duration::from_millis(1), root_events.recv()).await.is_err());
+        assert!(
+            async_std::future::timeout(std::time::Duration::from_millis(1), root_events.recv())
+                .await
+                .is_err()
+        );
 
         sibling.close().await.unwrap();
         assert_eq!(sibling_events.recv().await.unwrap(), HypercoreEvent::Close);
@@ -9207,7 +9442,11 @@ mod tests {
             .add_replication_peer(true, handshake_hash)
             .await
             .unwrap();
-        assert!(async_std::future::timeout(std::time::Duration::from_millis(1), events.recv()).await.is_err());
+        assert!(
+            async_std::future::timeout(std::time::Duration::from_millis(1), events.recv())
+                .await
+                .is_err()
+        );
 
         let remote_handshake = {
             let root = core.family.root.lock().await;
@@ -9593,10 +9832,7 @@ mod tests {
         sparse_state.clear(0, 1).await.unwrap();
         let sparse = SharedCore::from(sparse_state);
 
-        assert_eq!(
-            sparse.tree_hash_from_storage(None).await.unwrap(),
-            expected
-        );
+        assert_eq!(sparse.tree_hash_from_storage(None).await.unwrap(), expected);
         assert_eq!(sparse.waits(), 0);
     }
 
@@ -9733,11 +9969,15 @@ mod tests {
         core.set_user_data("same", Some(b"value".to_vec()))
             .await
             .unwrap();
-        assert!(core
-            .set_user_data("same", Some(b"different".to_vec()))
-            .await
-            .is_err());
-        assert_eq!(core.user_data("same").await.unwrap(), Some(b"value".to_vec()));
+        assert!(
+            core.set_user_data("same", Some(b"different".to_vec()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            core.user_data("same").await.unwrap(),
+            Some(b"value".to_vec())
+        );
     }
 
     #[async_std::test]
@@ -9750,8 +9990,14 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(child.user_data("shared").await.unwrap().as_deref(), Some(b"child".as_slice()));
-        assert_eq!(core.user_data("shared").await.unwrap().as_deref(), Some(b"child".as_slice()));
+        assert_eq!(
+            child.user_data("shared").await.unwrap().as_deref(),
+            Some(b"child".as_slice())
+        );
+        assert_eq!(
+            core.user_data("shared").await.unwrap().as_deref(),
+            Some(b"child".as_slice())
+        );
 
         let named = core
             .session(SessionOptions {
@@ -9761,7 +10007,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(named.user_data("local").await.unwrap().as_deref(), Some(b"named".as_slice()));
+        assert_eq!(
+            named.user_data("local").await.unwrap().as_deref(),
+            Some(b"named".as_slice())
+        );
         assert_eq!(core.user_data("local").await.unwrap(), None);
     }
 
@@ -9776,7 +10025,10 @@ mod tests {
                 ..SessionOptions::default()
             })
             .await;
-        assert!(matches!(result, Err(HypercoreError::InvalidOperation { .. })));
+        assert!(matches!(
+            result,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
         assert_eq!(core.active_sessions(), before);
     }
 
@@ -9977,7 +10229,13 @@ mod tests {
 
         // Legacy named-session storage persists the shared auth checkpoint on
         // the root, so rebuilding root indexes must retain the manifest.
-        core.family.root.lock().await.reload_from_storage().await.unwrap();
+        core.family
+            .root
+            .lock()
+            .await
+            .reload_from_storage()
+            .await
+            .unwrap();
         assert_eq!(core.manifest().await.unwrap(), root_manifest);
     }
 
@@ -10142,7 +10400,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(named.length().await.unwrap(), 1);
-        assert_eq!(named.get(0).await.unwrap().as_deref(), Some(b"branch".as_slice()));
+        assert_eq!(
+            named.get(0).await.unwrap().as_deref(),
+            Some(b"branch".as_slice())
+        );
     }
 
     #[async_std::test]
@@ -10240,7 +10501,10 @@ mod tests {
 
         named.append(b"branch").await.unwrap();
         assert!(named.state.lock().await.manifest().is_some());
-        assert_eq!(named.get(0).await.unwrap().as_deref(), Some(b"branch".as_slice()));
+        assert_eq!(
+            named.get(0).await.unwrap().as_deref(),
+            Some(b"branch".as_slice())
+        );
     }
 
     #[async_std::test]
@@ -10282,7 +10546,10 @@ mod tests {
         let manifest = core.manifest().await.unwrap();
         assert!(manifest.is_some());
         assert_eq!(named.manifest().await.unwrap(), manifest);
-        assert_eq!(named.manifest_raw().await.unwrap(), core.manifest_raw().await.unwrap());
+        assert_eq!(
+            named.manifest_raw().await.unwrap(),
+            core.manifest_raw().await.unwrap()
+        );
         assert_eq!(core.length().await.unwrap(), 0);
     }
 
@@ -10318,7 +10585,10 @@ mod tests {
         named.set_encryption_key([9u8; 32]).await.unwrap();
         let outcome = named.append(b"branch").await.unwrap();
         assert_eq!(outcome.length, 1);
-        assert_eq!(named.get(0).await.unwrap().as_deref(), Some(b"branch".as_slice()));
+        assert_eq!(
+            named.get(0).await.unwrap().as_deref(),
+            Some(b"branch".as_slice())
+        );
     }
 
     #[async_std::test]
@@ -10625,13 +10895,19 @@ mod tests {
         let expected_manifest = child.manifest().await.unwrap();
         let expected_key_pair = child.key_pair();
         let expected_tree_hash = child.tree_hash(2).await.unwrap();
-        let expected_signable = child.signable(2, child.fork().await.unwrap()).await.unwrap();
+        let expected_signable = child
+            .signable(2, child.fork().await.unwrap())
+            .await
+            .unwrap();
         let proof = child
             .create_proof(
                 None,
                 None,
                 None,
-                Some(RequestUpgrade { start: 0, length: 2 }),
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: 2,
+                }),
             )
             .await
             .unwrap()
@@ -10665,13 +10941,19 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(RequestUpgrade { start: 0, length: 2 }),
+                Some(RequestUpgrade {
+                    start: 0,
+                    length: 2,
+                }),
             )
             .await
             .unwrap()
             .unwrap();
         assert_eq!(closed_proof, proof);
-        assert_eq!(child.verify_fully_remote(&proof).await.unwrap(), expected_verified);
+        assert_eq!(
+            child.verify_fully_remote(&proof).await.unwrap(),
+            expected_verified
+        );
         assert_eq!(child.missing_nodes(0).await.unwrap(), expected_missing);
         assert_eq!(
             child.key_pair().as_ref().map(|pair| pair.public),
@@ -10687,7 +10969,6 @@ mod tests {
         assert!(child.has_range(0, 2).await.unwrap());
         assert!(child.has_range(2, 1).await.unwrap());
         assert!(!child.has_range(0, 3).await.unwrap());
-
         assert_eq!(
             child
                 .seek_with_options(
@@ -10986,7 +11267,10 @@ mod tests {
         assert_eq!(snapshot_request.fork, 0);
         assert_eq!(
             snapshot_request.upgrade.unwrap(),
-            RequestUpgrade { start: 0, length: 2 }
+            RequestUpgrade {
+                start: 0,
+                length: 2
+            }
         );
 
         ordinary.close().await.unwrap();
@@ -11004,7 +11288,10 @@ mod tests {
         assert_eq!(ordinary_request.fork, 0);
         assert_eq!(
             ordinary_request.upgrade.unwrap(),
-            RequestUpgrade { start: 0, length: 0 }
+            RequestUpgrade {
+                start: 0,
+                length: 0
+            }
         );
     }
 
@@ -11075,21 +11362,24 @@ mod tests {
             moved
                 .local
                 .ongc
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_none()
         );
         assert!(
             moved
                 .local
                 .onseq
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_none()
         );
         assert!(
             moved
                 .local
                 .onwait
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_none()
         );
 
@@ -11114,7 +11404,8 @@ mod tests {
             moved
                 .local
                 .extensions
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains_key("migrated")
         );
 
@@ -11125,7 +11416,8 @@ mod tests {
             !moved
                 .local
                 .extensions
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains_key("migrated")
         );
 
@@ -11174,7 +11466,10 @@ mod tests {
         ordinary.close().await.unwrap();
 
         first.close().await.unwrap();
-        assert!(first.exclusive(), "JS retains the exclusive property after close");
+        assert!(
+            first.exclusive(),
+            "JS retains the exclusive property after close"
+        );
         let second = async_std::future::timeout(Duration::from_secs(1), second)
             .await
             .expect("second exclusive session should acquire after close");
@@ -12135,7 +12430,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(core.get(1).await.unwrap().as_deref(), Some(b"atom block 2".as_slice()));
+        assert_eq!(
+            core.get(1).await.unwrap().as_deref(),
+            Some(b"atom block 2".as_slice())
+        );
     }
 
     #[async_std::test]
@@ -13013,7 +13311,8 @@ mod tests {
         let seen_indices = Arc::clone(&seq_indices);
         core.set_onseq(Some(SessionHook::new(move |index| {
             seen_indices
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(index);
             seq_counter.fetch_add(1, Ordering::AcqRel);
         })));
@@ -13025,7 +13324,10 @@ mod tests {
 
         assert_eq!(core.get(0).await.unwrap().as_deref(), Some(b"a".as_slice()));
         let child = core.session(SessionOptions::default()).await.unwrap();
-        assert_eq!(child.get(0).await.unwrap().as_deref(), Some(b"a".as_slice()));
+        assert_eq!(
+            child.get(0).await.unwrap().as_deref(),
+            Some(b"a".as_slice())
+        );
         let _ = child
             .get_with_options(
                 1,
@@ -13039,7 +13341,9 @@ mod tests {
 
         assert_eq!(seq_calls.load(Ordering::Acquire), 3);
         assert_eq!(
-            *seq_indices.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            *seq_indices
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
             vec![0, 0, 1]
         );
         assert_eq!(wait_calls.load(Ordering::Acquire), 1);
@@ -13047,7 +13351,10 @@ mod tests {
         core.set_onseq(None);
         core.set_onwait(None);
         let no_hooks = core.session(SessionOptions::default()).await.unwrap();
-        assert_eq!(no_hooks.get(0).await.unwrap().as_deref(), Some(b"a".as_slice()));
+        assert_eq!(
+            no_hooks.get(0).await.unwrap().as_deref(),
+            Some(b"a".as_slice())
+        );
         assert_eq!(seq_calls.load(Ordering::Acquire), 3);
     }
 

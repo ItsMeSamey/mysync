@@ -981,7 +981,12 @@ impl CompactEncoding for WireBitfield {
                 "bitfield output buffer too small",
             ));
         }
-        for (chunk, word) in rest[..byte_len].chunks_exact_mut(4).zip(&self.bitfield) {
+        for (chunk, word) in rest[..byte_len]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&self.bitfield)
+        {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
         Ok(&mut rest[byte_len..])
@@ -998,10 +1003,8 @@ impl CompactEncoding for WireBitfield {
             return Err(EncodingError::invalid_data("invalid uint32array"));
         }
         let mut bitfield = Vec::with_capacity(count);
-        for chunk in rest[..byte_len].chunks_exact(4) {
-            let mut bytes = [0u8; 4];
-            bytes.copy_from_slice(chunk);
-            bitfield.push(u32::from_le_bytes(bytes));
+        for chunk in rest[..byte_len].as_chunks::<4>().0 {
+            bitfield.push(u32::from_le_bytes(*chunk));
         }
         Ok((Self { start, bitfield }, &rest[byte_len..]))
     }

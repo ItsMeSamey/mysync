@@ -155,7 +155,8 @@ impl Download {
     pub async fn done(&self) -> Result<bool, HypercoreError> {
         if let Some(settled) = *self
             .settled
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
         {
             return Ok(settled);
         }
@@ -163,7 +164,8 @@ impl Download {
             if matches!(error, HypercoreError::RequestCancelled) {
                 *self
                     .settled
-                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
                 return Ok(false);
             }
             return Err(error);
@@ -171,24 +173,28 @@ impl Download {
         if self.cancelled.load(Ordering::Acquire) {
             *self
                 .settled
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
             return Ok(false);
         }
         let result = self.done_inner().await;
         self.range
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         match result {
             Ok(()) => {
                 *self
                     .settled
-                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(true);
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(true);
                 Ok(true)
             }
             Err(HypercoreError::RequestCancelled) => {
                 *self
                     .settled
-                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
                 Ok(false)
             }
             Err(error) => Err(error),
@@ -208,11 +214,9 @@ impl Download {
             loop {
                 self.check_cancelled()?;
                 let head = self.core.length().await?;
-                if cursor < head {
-                    if self.core.has_range(cursor, head).await? {
-                        cursor = head;
-                        continue;
-                    }
+                if cursor < head && self.core.has_range(cursor, head).await? {
+                    cursor = head;
+                    continue;
                 }
 
                 let mut cancel = self.cancel_rx.activate_cloned();
@@ -233,7 +237,8 @@ impl Download {
     async fn ensure_range_registered(&self) -> Result<(), HypercoreError> {
         if self
             .range
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_some()
         {
             return Ok(());
@@ -249,7 +254,10 @@ impl Download {
                 self.options.context.as_ref(),
             )
             .await?;
-        let mut slot = self.range.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slot = self
+            .range
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if slot.is_none() {
             *slot = Some(range);
         }
@@ -264,14 +272,13 @@ impl Download {
             None => Ok((
                 self.options.start,
                 match (self.options.length, self.options.end) {
-                    (Some(length), _) => Some(
-                        self.options
-                            .start
-                            .checked_add(length)
-                            .ok_or_else(|| HypercoreError::BadArgument {
+                    (Some(length), _) => {
+                        Some(self.options.start.checked_add(length).ok_or_else(|| {
+                            HypercoreError::BadArgument {
                                 context: "Download range overflows u64".into(),
-                            })?,
-                    ),
+                            }
+                        })?)
+                    }
                     (None, end) => end,
                 },
             )),
@@ -282,7 +289,8 @@ impl Download {
         if self.cancelled.load(Ordering::Acquire)
             || self
                 .range
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_some()
         {
             return;
@@ -299,7 +307,10 @@ impl Download {
         ) else {
             return;
         };
-        let mut slot = self.range.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slot = self
+            .range
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if slot.is_none() {
             *slot = Some(range);
         }
@@ -361,14 +372,16 @@ impl Download {
     pub fn destroy(&self) {
         if self
             .settled
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_some()
         {
             return;
         }
         self.cancelled.store(true, Ordering::Release);
         self.range
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         let _ = self.cancel_tx.try_broadcast(());
     }
@@ -615,8 +628,7 @@ impl SharedCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HypercoreBuilder, Storage};
-    use crate::replication::SessionOptions;
+    use crate::{HypercoreBuilder, Storage, replication::SessionOptions};
 
     async fn core() -> SharedCore {
         let mut core = HypercoreBuilder::new(Storage::new_memory().await.unwrap())

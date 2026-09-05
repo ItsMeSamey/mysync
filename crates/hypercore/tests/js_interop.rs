@@ -47,10 +47,10 @@ fn assert_js_decodes<T: CompactEncoding>(encoded: &str) -> Result<()> {
 
 #[test]
 #[cfg_attr(not(feature = "js_interop_tests"), ignore)]
-fn hypercore_11_35_2_vectors_match_js() -> Result<()> {
+fn hypercore_11_35_3_vectors_match_js() -> Result<()> {
     init();
     let js = vectors();
-    assert_eq!(js.get("VERSION").map(String::as_str), Some("11.35.2"));
+    assert_eq!(js.get("VERSION").map(String::as_str), Some("11.35.3"));
 
     let public_key = core::array::from_fn(|i| i as u8);
     let manifest = Manifest {

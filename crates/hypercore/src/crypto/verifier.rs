@@ -283,15 +283,14 @@ impl Verifier {
     ) -> Result<(), HypercoreError> {
         if self.manifest.version != 0
             && let Some(p) = &self.manifest.prologue
+            && batch.length <= p.length
         {
-            if batch.length <= p.length {
-                if batch.length == p.length && batch.hash().as_ref() == p.hash {
-                    return Ok(());
-                }
-                return Err(HypercoreError::InvalidSignature {
-                    context: "Tree does not match manifest prologue".into(),
-                });
+            if batch.length == p.length && batch.hash().as_ref() == p.hash {
+                return Ok(());
             }
+            return Err(HypercoreError::InvalidSignature {
+                context: "Tree does not match manifest prologue".into(),
+            });
         }
 
         if self.compat

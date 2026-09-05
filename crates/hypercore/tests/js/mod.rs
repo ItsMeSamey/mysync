@@ -2,6 +2,22 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
+fn package_runner() -> &'static str {
+    if Command::new("npm").arg("--version").output().is_ok() {
+        "npm"
+    } else {
+        "bun"
+    }
+}
+
+fn js_runtime() -> &'static str {
+    if Command::new("node").arg("--version").output().is_ok() {
+        "node"
+    } else {
+        "bun"
+    }
+}
+
 pub fn cleanup() {}
 
 pub fn install() {
@@ -10,19 +26,20 @@ pub fn install() {
     if hypercore.exists() && corestore.exists() {
         return;
     }
-    let status = Command::new("npm")
+    let runner = package_runner();
+    let status = Command::new(runner)
         .current_dir("tests/js")
         .args(["install", "--ignore-scripts", "--offline"])
         .status()
-        .expect("Unable to run npm install");
+        .unwrap_or_else(|error| panic!("Unable to run {runner} install: {error}"));
     assert!(
         status.success(),
-        "offline npm install did not run successfully"
+        "offline {runner} install did not run successfully"
     );
 }
 
 pub fn run_script(script: &str, args: &[&str]) -> String {
-    let mut command = Command::new("node");
+    let mut command = Command::new(js_runtime());
     command.current_dir("tests/js").arg(script).args(args);
     let output = command.output().expect("Unable to run Hypercore JS script");
     assert!(
@@ -34,11 +51,14 @@ pub fn run_script(script: &str, args: &[&str]) -> String {
 }
 
 pub fn vectors() -> HashMap<String, String> {
-    let output = Command::new("npm")
+    let runner = package_runner();
+    let output = Command::new(runner)
         .current_dir("tests/js")
         .args(["run", "--silent", "vectors"])
         .output()
-        .expect("Unable to run Hypercore JS vector generator");
+        .unwrap_or_else(|error| {
+            panic!("Unable to run Hypercore JS vector generator with {runner}: {error}")
+        });
     assert!(
         output.status.success(),
         "JS vector generation failed: {}",

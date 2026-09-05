@@ -30,6 +30,10 @@ const MAX_INVALID_REQUESTS: usize = 64;
 
 /// Observations returned to the application while processing peer messages.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "replication events stay inline to avoid heap allocation on the message hot path"
+)]
 pub enum PeerEvent {
     /// Remote synchronization state changed.
     Sync,
@@ -311,10 +315,7 @@ impl RemoteAvailability {
             self.ranges.remove(&s);
         }
 
-        loop {
-            let Some((&s, &e)) = self.ranges.range(start..).next() else {
-                break;
-            };
+        while let Some((&s, &e)) = self.ranges.range(start..).next() {
             if s > end {
                 break;
             }
@@ -398,7 +399,10 @@ impl RemoteAvailability {
     /// Replace the covered range with an authoritative wire bitfield.
     pub fn insert_bitfield(&mut self, start: u64, words: &[u32]) {
         // A bitfield message is authoritative for its covered range.
-        let Some(len) = u64::try_from(words.len()).ok().and_then(|len| len.checked_mul(32)) else {
+        let Some(len) = u64::try_from(words.len())
+            .ok()
+            .and_then(|len| len.checked_mul(32))
+        else {
             return;
         };
         self.remove(start, len);
@@ -426,10 +430,10 @@ impl RemoteAvailability {
                 }
             }
         }
-        if let Some(s) = run {
-            if let Some(end) = start.checked_add(len) {
-                self.add(s, end - s);
-            }
+        if let Some(s) = run
+            && let Some(end) = start.checked_add(len)
+        {
+            self.add(s, end - s);
         }
     }
 }
@@ -678,7 +682,11 @@ impl Peer {
             return *handle;
         }
         let mut handle = self.next_want_handle.max(1);
-        while self.want_handles.values().any(|existing| *existing == handle) {
+        while self
+            .want_handles
+            .values()
+            .any(|existing| *existing == handle)
+        {
             handle = handle.checked_add(1).unwrap_or(1);
         }
         self.next_want_handle = handle.checked_add(1).unwrap_or(1);
@@ -906,6 +914,10 @@ impl Peer {
             .next())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "these flags are independent Hypercore request-scheduler controls; bundling them would obscure the wire contract"
+    )]
     pub(crate) async fn request_event_batch(
         &mut self,
         core: &mut Hypercore,
@@ -1051,8 +1063,7 @@ impl Peer {
                     // intentionally `>` rather than `>=`, so `end` itself can
                     // be probed for some random offsets even though ByteSeeker
                     // otherwise describes an end-exclusive span.
-                    let relative = ((offset - seek.start) as u128 + step as u128)
-                        % len as u128;
+                    let relative = ((offset - seek.start) as u128 + step as u128) % len as u128;
                     let candidate = seek.start + relative as u64;
                     if !self.remote_has_block(candidate) {
                         continue;
@@ -1223,7 +1234,7 @@ impl Peer {
         let upgrade = if index >= remote_length {
             Some(RequestUpgrade {
                 start: remote_length,
-                length: core.length().checked_sub(remote_length).unwrap_or(0),
+                length: core.length().saturating_sub(remote_length),
             })
         } else {
             None
@@ -1333,7 +1344,7 @@ impl Peer {
 
     fn conflict_probe(&self, core: &Hypercore) -> Option<WireMessage> {
         let length = core.length().min(self.remote_length);
-        (length != 0).then(|| {
+        (length != 0).then_some({
             WireMessage::Request(WireRequest {
                 id: 0,
                 fork: self.remote_fork,
@@ -1480,17 +1491,17 @@ impl Peer {
             let info = core.info();
 
             let mut request = request;
-            if self.remote_allow_push {
-                if let Some(upgrade) = request.upgrade.as_mut() {
-                    let end = upgrade.start.checked_add(upgrade.length).ok_or_else(|| {
-                        HypercoreError::BadArgument {
-                            context: "Upgrade request length overflow".into(),
-                        }
-                    })?;
-                    if self.pushed_length < end {
-                        upgrade.start = self.pushed_length;
-                        upgrade.length = end - self.pushed_length;
+            if self.remote_allow_push
+                && let Some(upgrade) = request.upgrade.as_mut()
+            {
+                let end = upgrade.start.checked_add(upgrade.length).ok_or_else(|| {
+                    HypercoreError::BadArgument {
+                        context: "Upgrade request length overflow".into(),
                     }
+                })?;
+                if self.pushed_length < end {
+                    upgrade.start = self.pushed_length;
+                    upgrade.length = end - self.pushed_length;
                 }
             }
 
@@ -1818,17 +1829,16 @@ impl Peer {
                     return Ok(step);
                 }
 
-                if let Some(pending) = &pending {
-                    if !self.allow_push
-                        && (pending.fork != data.fork || !matches_pending(pending, &data))
-                    {
-                        // JS `_matchingRequest` failures are local response
-                        // mismatches, not malformed remote requests. They feed
-                        // `_onnodata(..., 0)`, which retries without incrementing
-                        // INVALID_REQUEST backoff counters or pausing the peer.
-                        step.events.push(PeerEvent::NoData { request, reason: 0 });
-                        return Ok(step);
-                    }
+                if let Some(pending) = &pending
+                    && !self.allow_push
+                    && (pending.fork != data.fork || !matches_pending(pending, &data))
+                {
+                    // JS `_matchingRequest` failures are local response
+                    // mismatches, not malformed remote requests. They feed
+                    // `_onnodata(..., 0)`, which retries without incrementing
+                    // INVALID_REQUEST backoff counters or pausing the peer.
+                    step.events.push(PeerEvent::NoData { request, reason: 0 });
+                    return Ok(step);
                 }
 
                 let proof = data.into_proof();
@@ -1904,10 +1914,10 @@ impl Peer {
                     self.availability.add(range.start, range.length);
                 }
 
-                if !range.drop {
-                    if let Some(next) = self.request_reorg_hash(core) {
-                        step.outgoing.push(next);
-                    }
+                if !range.drop
+                    && let Some(next) = self.request_reorg_hash(core)
+                {
+                    step.outgoing.push(next);
                 }
             }
             WireMessage::Extension(mut extension) => {
@@ -2040,17 +2050,14 @@ fn local_availability(
 ) -> Result<Vec<WireMessage>, HypercoreError> {
     let contig = core.contiguous_length().min(core.length());
 
-    let want_end = want
-        .start
-        .checked_add(want.length)
-        .ok_or_else(|| HypercoreError::BadArgument {
-            context: "Want range overflow".into(),
-        })?;
+    let want_end =
+        want.start
+            .checked_add(want.length)
+            .ok_or_else(|| HypercoreError::BadArgument {
+                context: "Want range overflow".into(),
+            })?;
 
-    if want_end < contig
-        || core.length() == contig
-        || (want.any && want.start < contig)
-    {
+    if want_end < contig || core.length() == contig || (want.any && want.start < contig) {
         return Ok(vec![WireMessage::Range(WireRange {
             drop: false,
             start: 0,

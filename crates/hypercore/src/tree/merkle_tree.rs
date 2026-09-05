@@ -2,7 +2,7 @@ use compact_encoding::{
     EncodingError, FixedWidthEncoding, FixedWidthU64, as_array, map_decode, to_encoded_bytes,
 };
 use futures::future::Either;
-use intmap::IntMap;
+type IntMap<V> = intmap::IntMap<u64, V>;
 #[cfg(feature = "cache")]
 use moka::sync::Cache;
 
@@ -30,7 +30,7 @@ pub(crate) struct MerkleTree {
     pub(crate) byte_length: u64,
     pub(crate) fork: u64,
     pub(crate) signature: Option<Box<[u8]>>,
-    unflushed: IntMap<u64, Node>,
+    unflushed: IntMap<Node>,
     truncated: bool,
     truncate_to: u64,
     #[cfg(feature = "cache")]
@@ -44,7 +44,7 @@ pub(crate) const MAX_TREE_INDEX: u64 = u64::MAX / NODE_SIZE;
 
 #[derive(Debug)]
 pub(crate) struct MerkleTreeFlushCheckpoint {
-    unflushed: IntMap<u64, Node>,
+    unflushed: IntMap<Node>,
     truncated: bool,
     truncate_to: u64,
 }
@@ -240,9 +240,8 @@ impl MerkleTree {
     pub(crate) fn encode_flush_checkpoint(
         checkpoint: &MerkleTreeFlushCheckpoint,
     ) -> Result<Box<[StoreInfo]>, HypercoreError> {
-        let mut infos_to_flush = Vec::with_capacity(
-            checkpoint.unflushed.len() + usize::from(checkpoint.truncated),
-        );
+        let mut infos_to_flush =
+            Vec::with_capacity(checkpoint.unflushed.len() + usize::from(checkpoint.truncated));
         if checkpoint.truncated {
             let offset = if checkpoint.truncate_to == 0 {
                 0
@@ -259,11 +258,12 @@ impl MerkleTree {
                     hash
                 ))
             })()?;
-            let offset = node.index.checked_mul(NODE_SIZE).ok_or_else(|| {
-                HypercoreError::BadArgument {
-                    context: "Merkle tree flush offset overflow".into(),
-                }
-            })?;
+            let offset =
+                node.index
+                    .checked_mul(NODE_SIZE)
+                    .ok_or_else(|| HypercoreError::BadArgument {
+                        context: "Merkle tree flush offset overflow".into(),
+                    })?;
             infos_to_flush.push(StoreInfo::new_content_owned(Store::Tree, offset, buffer));
         }
         Ok(infos_to_flush.into_boxed_slice())
@@ -388,7 +388,7 @@ impl MerkleTree {
     ) -> Result<Either<Box<[StoreInfoInstruction]>, NodeByteRange>, HypercoreError> {
         let index = self.validate_hypercore_index(hypercore_index)?;
         // Get nodes out of incoming infos
-        let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
+        let nodes: IntMap<Option<Node>> = self.infos_to_nodes(infos)?;
 
         // Start with getting the requested node, which will get the length
         // of the byte range
@@ -576,11 +576,12 @@ impl MerkleTree {
                     hash
                 ))
             })()?;
-            let offset = node.index.checked_mul(NODE_SIZE).ok_or_else(|| {
-                HypercoreError::BadArgument {
-                    context: "Merkle tree repair offset overflow".into(),
-                }
-            })?;
+            let offset =
+                node.index
+                    .checked_mul(NODE_SIZE)
+                    .ok_or_else(|| HypercoreError::BadArgument {
+                        context: "Merkle tree repair offset overflow".into(),
+                    })?;
             infos.push(StoreInfo::new_content_owned(Store::Tree, offset, buffer));
         }
         Ok(infos)
@@ -606,9 +607,12 @@ impl MerkleTree {
         }
 
         let Some(node) = node else {
-            let offset = index.checked_mul(NODE_SIZE).ok_or_else(|| HypercoreError::BadArgument {
-                context: "Merkle tree clear offset overflow".into(),
-            })?;
+            let offset =
+                index
+                    .checked_mul(NODE_SIZE)
+                    .ok_or_else(|| HypercoreError::BadArgument {
+                        context: "Merkle tree clear offset overflow".into(),
+                    })?;
             return Ok(StoreInfo::new_delete(Store::Tree, offset, NODE_SIZE));
         };
         let blank = Node::new(index, vec![0; 32], node.length);
@@ -616,9 +620,11 @@ impl MerkleTree {
             let hash = as_array::<32>(&blank.hash)?;
             Ok::<Box<[u8]>, EncodingError>(to_encoded_bytes!(blank.length.as_fixed_width(), hash))
         })()?;
-        let offset = index.checked_mul(NODE_SIZE).ok_or_else(|| HypercoreError::BadArgument {
-            context: "Merkle tree clear offset overflow".into(),
-        })?;
+        let offset = index
+            .checked_mul(NODE_SIZE)
+            .ok_or_else(|| HypercoreError::BadArgument {
+                context: "Merkle tree clear offset overflow".into(),
+            })?;
         Ok(StoreInfo::new_content_owned(Store::Tree, offset, buffer))
     }
 
@@ -651,7 +657,7 @@ impl MerkleTree {
         }
         let mut full_roots = vec![];
         flat_tree::full_roots(head, &mut full_roots);
-        let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
+        let nodes: IntMap<Option<Node>> = self.infos_to_nodes(infos)?;
         let mut changeset = self.changeset();
 
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
@@ -704,7 +710,7 @@ impl MerkleTree {
         upgrade: Option<&RequestUpgrade>,
         infos: Option<&[StoreInfo]>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, ValuelessProof>, HypercoreError> {
-        let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
+        let nodes: IntMap<Option<Node>> = self.infos_to_nodes(infos)?;
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let fork = self.fork;
         let signature = self.signature.clone();
@@ -959,7 +965,7 @@ impl MerkleTree {
         proof: &Proof,
         infos: Option<&[StoreInfo]>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, MerkleTreeChangeset>, HypercoreError> {
-        let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
+        let nodes: IntMap<Option<Node>> = self.infos_to_nodes(infos)?;
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let mut changeset = self.changeset();
 
@@ -1138,7 +1144,7 @@ impl MerkleTree {
         &self,
         batch: &mut ReorgBatch,
         proof_nodes: &[Node],
-        stored: &IntMap<u64, Option<Node>>,
+        stored: &IntMap<Option<Node>>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, bool>, HypercoreError> {
         let Some(current_diff) = batch.diff.clone() else {
             return Ok(Either::Right(batch.finished()));
@@ -1227,7 +1233,7 @@ impl MerkleTree {
             return Ok(Either::Right(0));
         }
 
-        let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
+        let nodes: IntMap<Option<Node>> = self.infos_to_nodes(infos)?;
         let mut count: u64 = 0;
         while !iter.contains(head) {
             match self.optional_node(iter.index(), &nodes)? {
@@ -1351,11 +1357,12 @@ impl MerkleTree {
                     hash
                 ))
             })()?;
-            let offset = node.index.checked_mul(NODE_SIZE).ok_or_else(|| {
-                HypercoreError::BadArgument {
-                    context: "Merkle tree flush offset overflow".into(),
-                }
-            })?;
+            let offset =
+                node.index
+                    .checked_mul(NODE_SIZE)
+                    .ok_or_else(|| HypercoreError::BadArgument {
+                        context: "Merkle tree flush offset overflow".into(),
+                    })?;
             infos_to_flush.push(StoreInfo::new_content_owned(Store::Tree, offset, buffer));
         }
         Ok(infos_to_flush)
@@ -1397,7 +1404,7 @@ impl MerkleTree {
         infos: Option<&[StoreInfo]>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, u64>, HypercoreError> {
         // Get nodes out of incoming infos
-        let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
+        let nodes: IntMap<Option<Node>> = self.infos_to_nodes(infos)?;
         // Get offset
         let offset_result = self.byte_offset_from_nodes(index, &nodes)?;
         // Get offset
@@ -1412,7 +1419,7 @@ impl MerkleTree {
     fn byte_offset_from_nodes(
         &self,
         index: u64,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, u64>, HypercoreError> {
         let index = if (index & 1) == 1 {
             flat_tree::left_span(index)
@@ -1484,7 +1491,7 @@ impl MerkleTree {
     fn required_node(
         &self,
         index: u64,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
     ) -> Result<Either<StoreInfoInstruction, Node>, HypercoreError> {
         match self.node(index, nodes, false)? {
             Either::Left(value) => Ok(Either::Left(value)),
@@ -1503,7 +1510,7 @@ impl MerkleTree {
     fn required_storage_node(
         &self,
         index: u64,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
     ) -> Result<Either<StoreInfoInstruction, Node>, HypercoreError> {
         match self.raw_node(index, nodes, true)? {
             Either::Left(value) => Ok(Either::Left(value)),
@@ -1517,7 +1524,7 @@ impl MerkleTree {
     fn optional_node(
         &self,
         index: u64,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
     ) -> Result<Either<StoreInfoInstruction, Option<Node>>, HypercoreError> {
         self.node(index, nodes, true)
     }
@@ -1525,7 +1532,7 @@ impl MerkleTree {
     fn node(
         &self,
         index: u64,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
         allow_miss: bool,
     ) -> Result<Either<StoreInfoInstruction, Option<Node>>, HypercoreError> {
         match self.raw_node(index, nodes, allow_miss)? {
@@ -1552,7 +1559,7 @@ impl MerkleTree {
     fn raw_node(
         &self,
         index: u64,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
         allow_miss: bool,
     ) -> Result<Either<StoreInfoInstruction, Option<Node>>, HypercoreError> {
         if index > MAX_TREE_INDEX {
@@ -1606,7 +1613,7 @@ impl MerkleTree {
         head: u64,
         bytes: u64,
         padding: u64,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, u64>, HypercoreError> {
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let mut roots = vec![];
@@ -1654,7 +1661,7 @@ impl MerkleTree {
         root: u64,
         bytes: u64,
         padding: u64,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, u64>, HypercoreError> {
         if bytes == 0 {
             return Ok(Either::Right(root));
@@ -1705,7 +1712,7 @@ impl MerkleTree {
         root: u64,
         bytes: u64,
         padding: u64,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, u64>, HypercoreError> {
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let offset_or_instructions = self.byte_offset_from_nodes(root, nodes)?;
@@ -1767,7 +1774,7 @@ impl MerkleTree {
         seek_root: u64,
         root: u64,
         p: &mut LocalProof,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, ()>, HypercoreError> {
         if let Some(indexed) = indexed {
             let mut iter = flat_tree::Iterator::new(indexed.index);
@@ -1823,7 +1830,7 @@ impl MerkleTree {
         seek_root: u64,
         root: u64,
         p: &mut LocalProof,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, ()>, HypercoreError> {
         let mut iter = flat_tree::Iterator::new(seek_root);
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
@@ -1868,7 +1875,7 @@ impl MerkleTree {
         to: u64,
         sub_tree: u64,
         p: &mut LocalProof,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, ()>, HypercoreError> {
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let mut upgrade: Vec<Node> = Vec::new();
@@ -1975,7 +1982,7 @@ impl MerkleTree {
         from: u64,
         to: u64,
         p: &mut LocalProof,
-        nodes: &IntMap<u64, Option<Node>>,
+        nodes: &IntMap<Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, ()>, HypercoreError> {
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let mut additional_upgrade: Vec<Node> = Vec::new();
@@ -2053,17 +2060,22 @@ impl MerkleTree {
     fn infos_to_nodes(
         &self,
         infos: Option<&[StoreInfo]>,
-    ) -> Result<IntMap<u64, Option<Node>>, HypercoreError> {
+    ) -> Result<IntMap<Option<Node>>, HypercoreError> {
         match infos {
             Some(infos) => {
-                let mut nodes: IntMap<u64, Option<Node>> = IntMap::with_capacity(infos.len());
+                let mut nodes: IntMap<Option<Node>> = IntMap::with_capacity(infos.len());
                 for info in infos {
                     let index = index_from_info(info);
                     if !info.miss {
-                        let data = info.data.as_ref().ok_or_else(|| HypercoreError::CorruptStorage {
-                            store: Store::Tree,
-                            context: Some(format!("tree node {index} read returned no data")),
-                        })?;
+                        let data =
+                            info.data
+                                .as_ref()
+                                .ok_or_else(|| HypercoreError::CorruptStorage {
+                                    store: Store::Tree,
+                                    context: Some(format!(
+                                        "tree node {index} read returned no data"
+                                    )),
+                                })?;
                         let node = node_from_bytes(&index, data)?;
                         #[cfg(feature = "cache")]
                         if !node.blank

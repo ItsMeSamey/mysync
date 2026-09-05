@@ -1,7 +1,6 @@
 use anyhow::Result;
 use ed25519_dalek::{PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
-use std::fmt::Write as FmtWrite;
 use std::io::prelude::*;
 use std::path::Path;
 
@@ -69,11 +68,18 @@ pub fn hash_file(file: String) -> Option<String> {
     if !path.exists() {
         None
     } else {
-        let hash_bytes = Sha256::digest(std::fs::read(path).unwrap());
-        let mut hash = String::with_capacity(hash_bytes.len() * 2);
-        for byte in hash_bytes {
-            write!(&mut hash, "{byte:02X}").expect("writing to String cannot fail");
+        let mut hasher = Sha256::new();
+        let mut file = std::fs::File::open(path).unwrap();
+        let mut buffer = [0u8; 8192];
+        loop {
+            let read = file.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
         }
+        let hash_bytes = hasher.finalize();
+        let hash = data_encoding::HEXUPPER.encode(hash_bytes.as_ref());
         // Empty file has this hash, don't make a difference between missing and empty file. Rust
         // is much easier and performant to write if the empty file is created.
         if hash == *"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855" {

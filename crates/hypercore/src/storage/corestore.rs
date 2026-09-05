@@ -48,7 +48,7 @@ use crate::{
 };
 use hypercore_schema::{Hash, Node};
 
-use super::{Storage, map_random_access_err};
+use super::{CorestoreStaticifySource, CorestoreUserDataVisitor, Storage, map_random_access_err};
 use random_access_storage::{RandomAccess, RandomAccessError};
 
 const COLUMN_FAMILY: &str = "corestore";
@@ -65,6 +65,12 @@ const LEGACY_OPLOG_MAX_BYTES: u64 = 8_192 + MAX_OPLOG_ENTRIES_BYTE_SIZE;
 const MAX_DEVICE_FILE_BYTES: u64 = 1024 * 1024;
 const SNAPSHOT_COMMAND_QUEUE: usize = 64;
 const SNAPSHOT_PREFIX_PAGE_ROWS: usize = 256;
+
+type CorestoreRows = Vec<(Box<[u8]>, Box<[u8]>)>;
+type CorestoreKeyValueVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError> + 'a;
+type SnapshotRows = Vec<(Vec<u8>, Vec<u8>)>;
+type SnapshotRowsReply = mpsc::SyncSender<Result<SnapshotRows, String>>;
+type CorestoreUserDataMap = Arc<HashMap<String, Arc<[u8]>>>;
 
 const TL_HEAD: u64 = 0;
 const TL_CORE_BY_DKEY: u64 = 1;
@@ -89,9 +95,10 @@ const DATA_LOCAL: u64 = 7;
 const DATA_MARK: u64 = 8;
 
 fn lock_unpoison<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
-
 
 /// RocksDB settings used by the native Corestore backend.
 #[derive(Debug, Clone)]
@@ -256,8 +263,7 @@ impl DiscoveryKeyCursor {
         let db = self.db.access()?;
         let cf = db.cf()?;
         let start = self.after.as_deref().unwrap_or(&self.prefix);
-        for row in db.iterator_cf(cf, IteratorMode::From(start, Direction::Forward))
-        {
+        for row in db.iterator_cf(cf, IteratorMode::From(start, Direction::Forward)) {
             let (key, _) = row.map_err(rocks_error)?;
             if !key.starts_with(&self.prefix) {
                 self.done = true;
@@ -303,8 +309,7 @@ impl AliasCursor {
         let db = self.db.access()?;
         let cf = db.cf()?;
         let start = self.after.as_deref().unwrap_or(&self.prefix);
-        for row in db.iterator_cf(cf, IteratorMode::From(start, Direction::Forward))
-        {
+        for row in db.iterator_cf(cf, IteratorMode::From(start, Direction::Forward)) {
             let (key, value) = row.map_err(rocks_error)?;
             if !key.starts_with(&self.prefix) {
                 self.done = true;
@@ -337,6 +342,10 @@ impl CorestoreHandle {
     }
 
     /// Open with explicit RocksDB durability/storage settings.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public options constructors intentionally accept owned config values"
+    )]
     pub fn open_with_config(
         path: impl AsRef<Path>,
         config: CorestoreConfig,
@@ -407,7 +416,11 @@ impl CorestoreHandle {
         // already-open writable root for the same directory. Keep those allocations
         // distinct. Standard RocksDB documents Open + OpenForReadOnly as undefined,
         // so that concurrent case uses a supported secondary instance instead.
-        let db = Arc::new(CorestoreDb::open(root.clone(), &config, concurrent_primary)?);
+        let db = Arc::new(CorestoreDb::open(
+            root.clone(),
+            &config,
+            concurrent_primary,
+        )?);
         registry.insert(registry_key, Arc::downgrade(&db));
         Ok(Self { inner: db })
     }
@@ -504,9 +517,11 @@ impl CorestoreHandle {
         if head.default_discovery_key.is_none() || overwrite {
             head.default_discovery_key = Some(discovery_key);
         }
-        let result = head.default_discovery_key.ok_or_else(|| HypercoreError::InvalidOperation {
-            context: "Corestore default discovery key update produced no key".into(),
-        })?;
+        let result =
+            head.default_discovery_key
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "Corestore default discovery key update produced no key".into(),
+                })?;
         let mut batch = CorestoreBatch::default();
         batch.put_cf(self.inner.cf()?, key_store_head(), encode_store_head(&head));
         self.inner.write(&batch)?;
@@ -805,11 +820,15 @@ impl CorestoreHandle {
                 && old_record.alias.as_ref() == Some(&alias)
             {
                 old_record.alias = None;
-                batch.put_cf(cf, key_core_by_dkey(&existing), encode_core_record(&old_record));
+                batch.put_cf(
+                    cf,
+                    key_core_by_dkey(&existing),
+                    encode_core_record(&old_record),
+                );
             }
         }
         record.alias = Some(alias.clone());
-        batch.put_cf(cf, key_core_by_alias(&alias), discovery_key.to_vec());
+        batch.put_cf(cf, key_core_by_alias(&alias), discovery_key);
         batch.put_cf(
             cf,
             key_core_by_dkey(&discovery_key),
@@ -855,9 +874,9 @@ impl CorestoreHandle {
                 .len()
                 .checked_add(8)
                 .ok_or_else(|| overflow("group update timestamp offset"))?;
-            let timestamp_bytes = key.get(prefix.len()..timestamp_end).ok_or_else(|| {
-                corrupt_key("group update key is missing its timestamp")
-            })?;
+            let timestamp_bytes = key
+                .get(prefix.len()..timestamp_end)
+                .ok_or_else(|| corrupt_key("group update key is missing its timestamp"))?;
             let timestamp = u64::from_be_bytes(
                 timestamp_bytes
                     .try_into()
@@ -927,7 +946,10 @@ impl CorestoreHandle {
     ) -> Result<Option<CorestoreDataAuditStats>, HypercoreError> {
         let Some(record) = read_core_record(self.inner.as_ref(), &discovery_key)? else {
             return Err(HypercoreError::InvalidOperation {
-                context: format!("Corestore has no core for discovery key {}", hex_key(&discovery_key)),
+                context: format!(
+                    "Corestore has no core for discovery key {}",
+                    hex_key(&discovery_key)
+                ),
             });
         };
         if record.version < 1 {
@@ -935,7 +957,10 @@ impl CorestoreHandle {
         }
         let binding = lookup_core(self.inner.as_ref(), discovery_key)?.ok_or_else(|| {
             HypercoreError::InvalidOperation {
-                context: format!("Corestore has no core for discovery key {}", hex_key(&discovery_key)),
+                context: format!(
+                    "Corestore has no core for discovery key {}",
+                    hex_key(&discovery_key)
+                ),
             }
         })?;
         let head = read_head(self.inner.as_ref(), &binding)?.unwrap_or_default();
@@ -968,14 +993,10 @@ impl CorestoreHandle {
                 if index & 1 == 0 {
                     continue;
                 }
-                let left_index = flat_tree::left_child(index).ok_or_else(|| HypercoreError::CorruptStorage {
-                    store: Store::Tree,
-                    context: Some(format!("Corestore audit internal node {index} has no left child")),
-                })?;
-                let right_index = flat_tree::right_child(index).ok_or_else(|| HypercoreError::CorruptStorage {
-                    store: Store::Tree,
-                    context: Some(format!("Corestore audit internal node {index} has no right child")),
-                })?;
+                let mut left = flat_tree::Iterator::new(index);
+                let left_index = left.left_child();
+                let mut right = flat_tree::Iterator::new(index);
+                let right_index = right.right_child();
                 let left = audit_tree_meta(self.inner.as_ref(), data_pointer, left_index)?;
                 let right = audit_tree_meta(self.inner.as_ref(), data_pointer, right_index)?;
                 if audit_bad_tree(parent, left_index, left, right_index, right)? {
@@ -1273,9 +1294,8 @@ struct CorestoreDbRegistryKey {
     read_only: bool,
 }
 
-static DB_REGISTRY: OnceLock<
-    StdMutex<HashMap<CorestoreDbRegistryKey, Weak<CorestoreDb>>>,
-> = OnceLock::new();
+static DB_REGISTRY: OnceLock<StdMutex<HashMap<CorestoreDbRegistryKey, Weak<CorestoreDb>>>> =
+    OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CorestoreIoPhase {
@@ -1532,12 +1552,12 @@ struct CorestoreCf;
 
 trait CorestoreReader: Send + Sync + fmt::Debug {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError>;
-    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError>;
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<CorestoreRows, HypercoreError>;
 
     fn for_each_prefix(
         &self,
         prefix: &[u8],
-        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError>,
+        visitor: &mut CorestoreKeyValueVisitor<'_>,
     ) -> Result<(), HypercoreError> {
         for (key, value) in self.scan_prefix(prefix)? {
             visitor(&key, &value)?;
@@ -1582,7 +1602,7 @@ impl BitfieldPageProvider for CorestoreBitfieldProvider {
 
     fn for_each_page(
         &self,
-        visitor: &mut dyn FnMut(u64, &[u8]) -> Result<(), HypercoreError>,
+        visitor: &mut crate::bitfield::BitfieldPageVisitor<'_>,
     ) -> Result<(), HypercoreError> {
         let prefix = if self.mark {
             key_mark_prefix(self.data_pointer)
@@ -1601,11 +1621,12 @@ impl BitfieldPageProvider for CorestoreBitfieldProvider {
             };
             if value.len() != BITFIELD_PAGE_BYTES as usize {
                 return Err(HypercoreError::CorruptStorage {
-                    store: if self.mark { Store::Mark } else { Store::Bitfield },
-                    context: Some(format!(
-                        "Corestore page {index} has {} bytes",
-                        value.len()
-                    )),
+                    store: if self.mark {
+                        Store::Mark
+                    } else {
+                        Store::Bitfield
+                    },
+                    context: Some(format!("Corestore page {index} has {} bytes", value.len())),
                 });
             }
             visitor(index, value)
@@ -1621,13 +1642,13 @@ enum SnapshotCommand {
     },
     ScanPrefix {
         prefix: Vec<u8>,
-        reply: mpsc::SyncSender<Result<Vec<(Vec<u8>, Vec<u8>)>, String>>,
+        reply: SnapshotRowsReply,
     },
     ScanPrefixPage {
         prefix: Vec<u8>,
         after: Option<Vec<u8>>,
         limit: usize,
-        reply: mpsc::SyncSender<Result<Vec<(Vec<u8>, Vec<u8>)>, String>>,
+        reply: SnapshotRowsReply,
     },
     Stop,
 }
@@ -1663,10 +1684,10 @@ impl fmt::Debug for CorestoreSnapshotReader {
 }
 
 impl CorestoreSnapshotReader {
-    fn new(db: Arc<CorestoreDb>) -> Result<Arc<Self>, HypercoreError> {
+    fn new(db: &Arc<CorestoreDb>) -> Result<Arc<Self>, HypercoreError> {
         let (tx, rx) = mpsc::sync_channel(SNAPSHOT_COMMAND_QUEUE);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let worker_db = Arc::clone(&db);
+        let worker_db = Arc::clone(db);
         let worker = std::thread::Builder::new()
             .name("hypercore-corestore-snapshot".into())
             .spawn(move || {
@@ -1825,7 +1846,7 @@ impl CorestoreReader for CorestoreSnapshotReader {
         })
     }
 
-    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<CorestoreRows, HypercoreError> {
         let rows = self.request(|reply| SnapshotCommand::ScanPrefix {
             prefix: prefix.to_vec(),
             reply,
@@ -1839,7 +1860,7 @@ impl CorestoreReader for CorestoreSnapshotReader {
     fn for_each_prefix(
         &self,
         prefix: &[u8],
-        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError>,
+        visitor: &mut CorestoreKeyValueVisitor<'_>,
     ) -> Result<(), HypercoreError> {
         let mut after = None;
         loop {
@@ -1891,12 +1912,7 @@ pub(crate) struct CorestoreBatch {
 }
 
 impl CorestoreBatch {
-    fn put_cf<C, K: AsRef<[u8]>, V: AsRef<[u8]>>(
-        &mut self,
-        _cf: C,
-        key: K,
-        value: V,
-    ) {
+    fn put_cf<C, K: AsRef<[u8]>, V: AsRef<[u8]>>(&mut self, _cf: C, key: K, value: V) {
         Arc::make_mut(&mut self.ops).push(CorestoreOp::Put(
             Arc::from(key.as_ref()),
             Arc::from(value.as_ref()),
@@ -2016,6 +2032,7 @@ impl CorestoreOverlayReader {
         }
     }
 
+    #[cfg(test)]
     fn append(&self, owner: u64, batch: CorestoreBatch) {
         match Arc::try_unwrap(batch.ops) {
             Ok(ops) => self.append_ops(owner, ops),
@@ -2086,9 +2103,18 @@ impl CorestoreOverlayReader {
 
 impl CorestoreReader for CorestoreOverlayReader {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, HypercoreError> {
-        let batches = self.batches.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let batches = self
+            .batches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (_, entry) in batches.by_sequence.values().rev() {
-            for op in entry.direct.ops.iter().rev().chain(entry.staged.ops.iter().rev()) {
+            for op in entry
+                .direct
+                .ops
+                .iter()
+                .rev()
+                .chain(entry.staged.ops.iter().rev())
+            {
                 match op {
                     CorestoreOp::Put(candidate, value) if candidate.as_ref() == key => {
                         return Ok(Some(value.to_vec()));
@@ -2109,7 +2135,7 @@ impl CorestoreReader for CorestoreOverlayReader {
         self.base.get(key)
     }
 
-    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<CorestoreRows, HypercoreError> {
         let mut rows = Vec::new();
         self.for_each_prefix(prefix, &mut |key, value| {
             rows.push((Box::from(key), Box::from(value)));
@@ -2121,7 +2147,7 @@ impl CorestoreReader for CorestoreOverlayReader {
     fn for_each_prefix(
         &self,
         prefix: &[u8],
-        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError>,
+        visitor: &mut CorestoreKeyValueVisitor<'_>,
     ) -> Result<(), HypercoreError> {
         #[derive(Debug)]
         struct Exact {
@@ -2177,9 +2203,12 @@ impl CorestoreReader for CorestoreOverlayReader {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for (_, entry) in batches.by_sequence.values() {
                 for op in entry.staged.ops.iter().chain(entry.direct.ops.iter()) {
-                    order = order.checked_add(1).ok_or_else(|| HypercoreError::InvalidOperation {
-                        context: "Corestore overlay operation order overflow".into(),
-                    })?;
+                    order =
+                        order
+                            .checked_add(1)
+                            .ok_or_else(|| HypercoreError::InvalidOperation {
+                                context: "Corestore overlay operation order overflow".into(),
+                            })?;
                     match op {
                         CorestoreOp::Put(key, value) if key.starts_with(prefix) => {
                             exact.insert(
@@ -2208,23 +2237,17 @@ impl CorestoreReader for CorestoreOverlayReader {
                 }
             }
         }
-        ranges.sort_unstable_by(|a, b| {
-            a.start
-                .cmp(&b.start)
-                .then_with(|| a.order.cmp(&b.order))
-        });
+        ranges.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.order.cmp(&b.order)));
         let mut ranges = RangeDeletes {
             pending: ranges.into_iter().peekable(),
             active: BinaryHeap::new(),
         };
         let mut exact = exact.into_iter().peekable();
 
-        let emit_exact = |
-            key: &Arc<[u8]>,
-            exact: &Exact,
-            ranges: &mut RangeDeletes,
-            visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError>,
-        |
+        let emit_exact = |key: &Arc<[u8]>,
+                          exact: &Exact,
+                          ranges: &mut RangeDeletes,
+                          visitor: &mut CorestoreKeyValueVisitor<'_>|
          -> Result<(), HypercoreError> {
             if ranges
                 .latest(key)
@@ -2238,38 +2261,36 @@ impl CorestoreReader for CorestoreOverlayReader {
             Ok(())
         };
 
-        self.base.for_each_prefix(prefix, &mut |base_key, base_value| {
-            while exact
-                .peek()
-                .is_some_and(|(key, _)| key.as_ref() < base_key)
-            {
-                let Some((key, value)) = exact.next() else {
-                    break;
-                };
-                emit_exact(&key, &value, &mut ranges, visitor)?;
-            }
+        self.base
+            .for_each_prefix(prefix, &mut |base_key, base_value| {
+                while exact.peek().is_some_and(|(key, _)| key.as_ref() < base_key) {
+                    let Some((key, value)) = exact.next() else {
+                        break;
+                    };
+                    emit_exact(&key, &value, &mut ranges, visitor)?;
+                }
 
-            if exact
-                .peek()
-                .is_some_and(|(key, _)| key.as_ref() == base_key)
-            {
-                let Some((key, value)) = exact.next() else {
-                    return Ok(());
-                };
-                let range_order = ranges.latest(base_key);
-                if range_order.is_none_or(|range_order| value.order > range_order) {
-                    if let Some(overlay_value) = value.value.as_deref() {
+                if exact
+                    .peek()
+                    .is_some_and(|(key, _)| key.as_ref() == base_key)
+                {
+                    let Some((key, value)) = exact.next() else {
+                        return Ok(());
+                    };
+                    let range_order = ranges.latest(base_key);
+                    if range_order.is_none_or(|range_order| value.order > range_order)
+                        && let Some(overlay_value) = value.value.as_deref()
+                    {
                         visitor(&key, overlay_value)?;
                     }
+                    return Ok(());
                 }
-                return Ok(());
-            }
 
-            if ranges.latest(base_key).is_none() {
-                visitor(base_key, base_value)?;
-            }
-            Ok(())
-        })?;
+                if ranges.latest(base_key).is_none() {
+                    visitor(base_key, base_value)?;
+                }
+                Ok(())
+            })?;
 
         for (key, value) in exact {
             emit_exact(&key, &value, &mut ranges, visitor)?;
@@ -2450,7 +2471,8 @@ impl CorestoreDeviceFile {
         }
         let mut text = String::new();
         file.seek(SeekFrom::Start(0))?;
-        file.take(MAX_DEVICE_FILE_BYTES + 1).read_to_string(&mut text)?;
+        file.take(MAX_DEVICE_FILE_BYTES + 1)
+            .read_to_string(&mut text)?;
         if text.len() as u64 > MAX_DEVICE_FILE_BYTES {
             return Err(device_file_error("file is too large"));
         }
@@ -2632,7 +2654,7 @@ impl CorestoreDb {
                 if let Some(secondary_path) = secondary_path.as_ref() {
                     let _ = std::fs::remove_dir_all(secondary_path);
                 } else if !config.read_only {
-                    maybe_recover_later(&db_path, &error.to_string(), config.always_recover)?;
+                    maybe_recover_later(&db_path, error.as_ref(), config.always_recover)?;
                 }
                 return Err(rocks_error(error));
             }
@@ -2672,12 +2694,12 @@ impl CorestoreDb {
             // migrated lazily when that core is resumed below.
             this.migrate_legacy_store_v0()?;
         }
-        if let Some(head) = this.read_store_head()? {
-            if head.version != SCHEMA_VERSION {
-                return Err(HypercoreError::InvalidOperation {
-                    context: format!("Unsupported Corestore schema version {}", head.version),
-                });
-            }
+        if let Some(head) = this.read_store_head()?
+            && head.version != SCHEMA_VERSION
+        {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!("Unsupported Corestore schema version {}", head.version),
+            });
         }
         Ok(this)
     }
@@ -2843,7 +2865,7 @@ impl CorestoreDb {
             };
             batch.put_cf(cf, key_core_by_dkey(&dkey), encode_core_record(&record));
             if let Some(alias) = &alias {
-                batch.put_cf(cf, key_core_by_alias(alias), dkey.to_vec());
+                batch.put_cf(cf, key_core_by_alias(alias), dkey);
             }
         }
         // Migration 0 always materializes the target store head, including
@@ -2899,7 +2921,10 @@ impl CorestoreDb {
         // guard that removes the physical DB from this still-shared allocation.
         let snapshots = {
             let mut registered = lock_unpoison(&self.snapshots);
-            let live = registered.iter().filter_map(Weak::upgrade).collect::<Vec<_>>();
+            let live = registered
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect::<Vec<_>>();
             registered.clear();
             live
         };
@@ -3021,9 +3046,7 @@ impl CorestoreDb {
         for batch in &batches_for_cache {
             for op in batch.ops.iter() {
                 match op {
-                    CorestoreOp::Put(key, value) => {
-                        rocks.put_cf(cf, key.as_ref(), value.as_ref())
-                    }
+                    CorestoreOp::Put(key, value) => rocks.put_cf(cf, key.as_ref(), value.as_ref()),
                     CorestoreOp::Delete(key) => rocks.delete_cf(cf, key.as_ref()),
                     CorestoreOp::DeleteRange(from, to) => {
                         rocks.delete_range_cf(cf, from.as_ref(), to.as_ref())
@@ -3065,21 +3088,7 @@ impl CorestoreDb {
         Ok(())
     }
 
-    fn config(&self) -> CorestoreConfig {
-        CorestoreConfig {
-            sync: self.sync,
-            blob_file_size: self.blob_file_size,
-            id: self.id.clone(),
-            wait: false,
-            read_only: self.read_only,
-            allow_backup: self.allow_backup,
-            always_recover: false,
-            tree_cache_max_size: self.tree_cache.max_size(),
-            tree_cache_max_age_ms: self.tree_cache.max_age_ms(),
-        }
-    }
-
-    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<CorestoreRows, HypercoreError> {
         let _io = self.enter_io()?;
         let db = self.access()?;
         let cf = db.cf()?;
@@ -3133,7 +3142,6 @@ impl CorestoreDb {
         std::fs::remove_file(marker)?;
         Ok(())
     }
-
 }
 
 fn should_recover(error: &str) -> bool {
@@ -3166,20 +3174,19 @@ impl CorestoreReader for CorestoreDb {
         CorestoreDb::get(self, key)
     }
 
-    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<CorestoreRows, HypercoreError> {
         CorestoreDb::scan_prefix(self, prefix)
     }
 
     fn for_each_prefix(
         &self,
         prefix: &[u8],
-        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<(), HypercoreError>,
+        visitor: &mut CorestoreKeyValueVisitor<'_>,
     ) -> Result<(), HypercoreError> {
         let _io = self.enter_io()?;
         let db = self.access()?;
         let cf = db.cf()?;
-        for row in db.iterator_cf(cf, IteratorMode::From(prefix, Direction::Forward))
-        {
+        for row in db.iterator_cf(cf, IteratorMode::From(prefix, Direction::Forward)) {
             let (key, value) = row.map_err(rocks_error)?;
             if !key.starts_with(prefix) {
                 break;
@@ -3297,23 +3304,21 @@ impl DataOverlay {
         let mut trailing = None;
         if let Some((&segment_start, &(segment_end, segment_patch))) =
             self.segments.range(..=start).next_back()
+            && segment_end > start
         {
-            if segment_end > start {
-                self.segments.remove(&segment_start);
-                let keep_left = segment_start < start;
-                let keep_tail = segment_end > end;
-                if keep_left {
-                    self.segments
-                        .insert(segment_start, (start, segment_patch));
-                }
-                if keep_tail {
-                    trailing = Some((end, segment_end, segment_patch));
-                }
-                match (keep_left, keep_tail) {
-                    (false, false) => self.drop_visible_segment(segment_patch),
-                    (true, true) => self.visible_segments[segment_patch] += 1,
-                    _ => {}
-                }
+            self.segments.remove(&segment_start);
+            let keep_left = segment_start < start;
+            let keep_tail = segment_end > end;
+            if keep_left {
+                self.segments.insert(segment_start, (start, segment_patch));
+            }
+            if keep_tail {
+                trailing = Some((end, segment_end, segment_patch));
+            }
+            match (keep_left, keep_tail) {
+                (false, false) => self.drop_visible_segment(segment_patch),
+                (true, true) => self.visible_segments[segment_patch] += 1,
+                _ => {}
             }
         }
 
@@ -3323,9 +3328,7 @@ impl DataOverlay {
         let protected_prefix = self.protected_prefix;
         let visible_segments = &mut self.visible_segments;
         let patches = &mut self.patches;
-        for (_, (segment_end, segment_patch)) in
-            self.segments.extract_if(start..end, |_, _| true)
-        {
+        for (_, (segment_end, segment_patch)) in self.segments.extract_if(start..end, |_, _| true) {
             if segment_end > end {
                 // One visible segment is replaced by its right tail, so the
                 // patch's reference count is unchanged.
@@ -3378,12 +3381,12 @@ impl DataOverlay {
     }
 
     fn add_coverage(&mut self, mut start: u64, mut end: u64) {
-        if let Some((&prev_start, &prev_end)) = self.coverage.range(..=start).next_back() {
-            if prev_end >= start {
-                start = prev_start;
-                end = end.max(prev_end);
-                self.coverage.remove(&prev_start);
-            }
+        if let Some((&prev_start, &prev_end)) = self.coverage.range(..=start).next_back()
+            && prev_end >= start
+        {
+            start = prev_start;
+            end = end.max(prev_end);
+            self.coverage.remove(&prev_start);
         }
 
         while let Some((&range_start, _)) = self.coverage.range(start..=end).next() {
@@ -3394,6 +3397,7 @@ impl DataOverlay {
         self.coverage.insert(start, end);
     }
 
+    #[cfg(test)]
     fn covers(&self, start: u64, end: u64) -> bool {
         if start >= end {
             return true;
@@ -3462,10 +3466,9 @@ impl DataOverlay {
 
         if let Some((&segment_start, &(segment_end, patch_index))) =
             self.segments.range(..offset).next_back()
+            && segment_end > offset
         {
-            if segment_end > offset {
-                push_segment(segment_start, segment_end, patch_index)?;
-            }
+            push_segment(segment_start, segment_end, patch_index)?;
         }
         for (&segment_start, &(segment_end, patch_index)) in self.segments.range(offset..end) {
             push_segment(segment_start, segment_end, patch_index)?;
@@ -3515,34 +3518,19 @@ impl DataOverlay {
 
     #[cfg(test)]
     fn apply(&self, offset: u64, bytes: &mut [u8]) {
-        let end = offset.checked_add(bytes.len() as u64).unwrap_or(u64::MAX);
+        let end = offset.saturating_add(bytes.len() as u64);
         if offset >= end {
             return;
         }
 
         if let Some((&segment_start, &(segment_end, patch_index))) =
             self.segments.range(..offset).next_back()
+            && segment_end > offset
         {
-            if segment_end > offset {
-                self.apply_segment(
-                    segment_start,
-                    segment_end,
-                    patch_index,
-                    offset,
-                    end,
-                    bytes,
-                );
-            }
+            self.apply_segment(segment_start, segment_end, patch_index, offset, end, bytes);
         }
         for (&segment_start, &(segment_end, patch_index)) in self.segments.range(offset..end) {
-            self.apply_segment(
-                segment_start,
-                segment_end,
-                patch_index,
-                offset,
-                end,
-                bytes,
-            );
+            self.apply_segment(segment_start, segment_end, patch_index, offset, end, bytes);
         }
     }
 }
@@ -3690,9 +3678,9 @@ impl CorestoreDataView {
             offset,
             base_end,
             |index, block_start, block_size| {
-                let block_end = block_start.checked_add(block_size).ok_or_else(|| {
-                    random_access_error(overflow("data block end"))
-                })?;
+                let block_end = block_start
+                    .checked_add(block_size)
+                    .ok_or_else(|| random_access_error(overflow("data block end")))?;
                 if overlay.covers(block_start, block_end) {
                     return Ok(());
                 }
@@ -3743,7 +3731,8 @@ impl RandomAccess for CorestoreDataView {
                 end: None,
                 length: self
                     .overlay
-                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .len,
             })?;
         let mut overlay = self
@@ -3856,6 +3845,10 @@ fn data_overlay_read_error(context: &str) -> RandomAccessError {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "map_err adapters receive and consume owned error values"
+)]
 fn random_access_error(error: HypercoreError) -> RandomAccessError {
     RandomAccessError::IO {
         return_code: None,
@@ -3871,10 +3864,7 @@ fn effective_tree_meta(
     cache: &CorestoreTreeView,
     index: u64,
 ) -> Result<Option<TreeMeta>, HypercoreError> {
-    if let Some(node) = lock_unpoison(cache)
-        .get(&index)
-        .copied()
-    {
+    if let Some(node) = lock_unpoison(cache).get(&index).copied() {
         return Ok(Some(node));
     }
     let pointer = find_tree_dependency(dependencies, index)
@@ -3920,11 +3910,15 @@ fn tree_node_size_lazy(
     }
     let left = flat_tree::left_child(index).ok_or_else(|| HypercoreError::CorruptStorage {
         store: Store::Tree,
-        context: Some(format!("Corestore internal tree node {index} has no left child")),
+        context: Some(format!(
+            "Corestore internal tree node {index} has no left child"
+        )),
     })?;
     let right = flat_tree::right_child(index).ok_or_else(|| HypercoreError::CorruptStorage {
         store: Store::Tree,
-        context: Some(format!("Corestore internal tree node {index} has no right child")),
+        context: Some(format!(
+            "Corestore internal tree node {index} has no right child"
+        )),
     })?;
     tree_node_size_lazy(reader, data_pointer, dependencies, cache, left)?
         .checked_add(tree_node_size_lazy(
@@ -4051,8 +4045,13 @@ fn tree_block_span_for_offset_lazy(
             let block_end = byte_offset
                 .checked_add(size)
                 .ok_or_else(|| overflow("tree block end"))?;
-            return Ok((size != 0 && offset >= byte_offset && offset < block_end)
-                .then_some((block_index, byte_offset, size)));
+            return Ok(
+                (size != 0 && offset >= byte_offset && offset < block_end).then_some((
+                    block_index,
+                    byte_offset,
+                    size,
+                )),
+            );
         }
 
         byte_offset = root_end;
@@ -4064,6 +4063,10 @@ fn tree_block_span_for_offset_lazy(
     Ok(None)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot lazy-data traversal keeps scalar state explicit and allocation-free"
+)]
 fn for_each_data_span_lazy(
     reader: &dyn CorestoreReader,
     data_pointer: u64,
@@ -4102,14 +4105,8 @@ fn for_each_data_span_lazy(
             .ok_or_else(|| random_access_error(overflow("block index")))?;
         block_start = block_end;
         if index < tree_length && block_start < end {
-            size = tree_node_size_lazy(
-                reader,
-                data_pointer,
-                dependencies,
-                cache,
-                index * 2,
-            )
-            .map_err(random_access_error)?;
+            size = tree_node_size_lazy(reader, data_pointer, dependencies, cache, index * 2)
+                .map_err(random_access_error)?;
         }
     }
     Ok(())
@@ -4122,6 +4119,10 @@ fn absolute_path(path: &Path) -> Result<PathBuf, HypercoreError> {
     Ok(std::env::current_dir()?.join(path))
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "map_err adapters receive and consume owned RocksDB errors"
+)]
 fn rocks_error(error: rocksdb::Error) -> HypercoreError {
     HypercoreError::IO {
         context: Some("RocksDB/Corestore operation failed".into()),
@@ -4311,14 +4312,16 @@ impl CorestoreTreeCache {
             let weak = Arc::downgrade(&cache);
             let worker = std::thread::Builder::new()
                 .name("corestore-tree-cache-gc".into())
-                .spawn(move || loop {
-                    match stop_rx.recv_timeout(Duration::from_millis(tick_ms.max(1))) {
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let Some(cache) = weak.upgrade() else {
-                                break;
-                            };
-                            cache.gc_auto();
+                .spawn(move || {
+                    loop {
+                        match stop_rx.recv_timeout(Duration::from_millis(tick_ms.max(1))) {
+                            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                let Some(cache) = weak.upgrade() else {
+                                    break;
+                                };
+                                cache.gc_auto();
+                            }
                         }
                     }
                 })
@@ -4379,8 +4382,8 @@ impl CorestoreTreeCache {
         if self.generation() != generation {
             return;
         }
-        state.latest.insert(key.clone(), node);
         state.oldest.remove(&key);
+        state.latest.insert(key, node);
         if state.latest.len() >= self.max_size {
             Self::gc_locked(&mut state);
         }
@@ -4515,9 +4518,12 @@ impl CorestoreRuntime {
         &self,
         options: CorestoreDataAuditOptions,
     ) -> Result<Option<CorestoreDataAuditStats>, HypercoreError> {
-        let binding = self.binding.as_ref().ok_or_else(|| HypercoreError::InvalidOperation {
-            context: "Corestore audit requires an opened core binding".into(),
-        })?;
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Corestore audit requires an opened core binding".into(),
+            })?;
         CorestoreHandle {
             inner: self.db.clone(),
         }
@@ -4619,20 +4625,21 @@ impl CorestoreRuntime {
         })
     }
 
-    pub(crate) fn staticify_source(
-        &self,
-    ) -> Result<(u64, u64, Option<(u64, [u8; 32])>), HypercoreError> {
-        let binding = self.binding.as_ref().ok_or_else(|| HypercoreError::InvalidOperation {
-            context: "Staticify requires an opened Corestore binding".into(),
-        })?;
+    pub(crate) fn staticify_source(&self) -> Result<CorestoreStaticifySource, HypercoreError> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Staticify requires an opened Corestore binding".into(),
+            })?;
         let auth = read_auth(self.reader.as_ref(), binding)?;
         if auth.manifest.is_none() {
             return Err(HypercoreError::InvalidOperation {
                 context: "Staticify requires source manifest authentication".into(),
             });
         }
-        let head = read_head(self.reader.as_ref(), binding)?
-            .map(|head| (head.length, head.root_hash));
+        let head =
+            read_head(self.reader.as_ref(), binding)?.map(|head| (head.length, head.root_hash));
         Ok((binding.core_pointer, binding.data_pointer, head))
     }
 
@@ -4671,7 +4678,8 @@ impl CorestoreRuntime {
             })?
             .clone();
         let owner = atom.view.allocate_owner();
-        let mut runtime = Self::from_binding(self.db.clone(), atom.view.clone(), binding, false, false)?;
+        let mut runtime =
+            Self::from_binding(self.db.clone(), atom.view.clone(), binding, false, false)?;
         runtime.atom_view = Some(atom.view.clone());
         runtime.atom_owner = Some(owner);
         let mut storage = open_runtime_storage(runtime).await?;
@@ -4726,13 +4734,16 @@ impl CorestoreRuntime {
             });
         }
         if self.transaction.is_some() {
-            let binding = self.binding.as_ref().ok_or_else(|| {
-                HypercoreError::InvalidOperation {
+            let binding =
+                self.binding
+                    .as_ref()
+                    .ok_or_else(|| {
+                        HypercoreError::InvalidOperation {
                     context:
                         "Cannot stage a transactional Corestore block before core initialization"
                             .into(),
                 }
-            })?;
+                    })?;
             return self.push_transaction_direct_op(CorestoreOp::Put(
                 Arc::from(key_block(binding.data_pointer, index)),
                 Arc::from(value),
@@ -4754,13 +4765,16 @@ impl CorestoreRuntime {
             });
         }
         if self.transaction.is_some() {
-            let binding = self.binding.as_ref().ok_or_else(|| {
-                HypercoreError::InvalidOperation {
+            let binding =
+                self.binding
+                    .as_ref()
+                    .ok_or_else(|| {
+                        HypercoreError::InvalidOperation {
                     context:
                         "Cannot stage a transactional Corestore block before core initialization"
                             .into(),
                 }
-            })?;
+                    })?;
             return self.push_transaction_direct_op(CorestoreOp::Put(
                 Arc::from(key_block(binding.data_pointer, index)),
                 Arc::from(value),
@@ -4781,13 +4795,16 @@ impl CorestoreRuntime {
             });
         }
         if self.transaction.is_some() {
-            let binding = self.binding.as_ref().ok_or_else(|| {
-                HypercoreError::InvalidOperation {
+            let binding =
+                self.binding
+                    .as_ref()
+                    .ok_or_else(|| {
+                        HypercoreError::InvalidOperation {
                     context:
                         "Cannot stage a transactional Corestore block before core initialization"
                             .into(),
                 }
-            })?;
+                    })?;
             return self.push_transaction_direct_op(CorestoreOp::DeleteRange(
                 Arc::from(key_block(binding.data_pointer, start)),
                 Arc::from(end.map_or_else(
@@ -4810,12 +4827,12 @@ impl CorestoreRuntime {
         if let (Some(view), Some(owner)) = (&self.atom_view, self.atom_owner) {
             view.append_op(owner, op.clone());
         }
-        let transaction = self
-            .transaction
-            .as_mut()
-            .ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "No Corestore storage transaction is active".into(),
-            })?;
+        let transaction =
+            self.transaction
+                .as_mut()
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "No Corestore storage transaction is active".into(),
+                })?;
         Arc::make_mut(&mut transaction.direct.ops).push(op);
         Ok(())
     }
@@ -4863,7 +4880,7 @@ impl CorestoreRuntime {
 
     pub(crate) fn for_each_user_data(
         &self,
-        visitor: &mut dyn FnMut(&str, &[u8]) -> Result<(), HypercoreError>,
+        visitor: &mut CorestoreUserDataVisitor<'_>,
     ) -> Result<(), HypercoreError> {
         let binding = self
             .binding
@@ -5170,7 +5187,7 @@ impl CorestoreRuntime {
             .ok_or_else(|| HypercoreError::InvalidOperation {
                 context: "Cannot snapshot an uninitialized Corestore core".into(),
             })?;
-        let physical: Arc<dyn CorestoreReader> = CorestoreSnapshotReader::new(self.db.clone())?;
+        let physical: Arc<dyn CorestoreReader> = CorestoreSnapshotReader::new(&self.db)?;
         // HypercoreStorage snapshots the logical View as well as the physical
         // RocksDB sequence point. Freeze the current atom/transaction overlay
         // onto the snapshot base so later writes cannot leak in while staged
@@ -5322,8 +5339,7 @@ impl CorestoreRuntime {
 
         self.db.write(&batch)?;
         self.binding = None;
-        lock_unpoison(&self.tree)
-            .clear();
+        lock_unpoison(&self.tree).clear();
         self.data_overlay = None;
         self.user_data = Arc::new(HashMap::new());
         self.group = None;
@@ -5356,7 +5372,8 @@ impl CorestoreRuntime {
             pending_len: self.pending.len(),
             data_overlay_checkpoint: self.data_overlay.as_ref().map(|overlay| {
                 overlay
-                    .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .checkpoint()
             }),
             staged: None,
@@ -5552,9 +5569,13 @@ impl CorestoreRuntime {
         &mut self,
         storage: &mut Storage,
     ) -> Result<(), HypercoreError> {
-        let binding = self.binding.as_ref().ok_or_else(|| HypercoreError::InvalidOperation {
-            context: "Corestore materialize requires an established binding".into(),
-        })?.clone();
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: "Corestore materialize requires an established binding".into(),
+            })?
+            .clone();
         let auth = read_auth(self.reader.as_ref(), &binding)?;
         if auth.discovery_key != binding.discovery_key
             || discovery_key(&auth.key) != binding.discovery_key
@@ -5588,8 +5609,7 @@ impl CorestoreRuntime {
                 tree_rows.push((index, node));
             }
         }
-        *lock_unpoison(&self.tree) =
-            tree_rows.iter().copied().collect();
+        *lock_unpoison(&self.tree) = tree_rows.iter().copied().collect();
         *self
             .tree_length
             .lock()
@@ -5859,12 +5879,15 @@ impl CorestoreRuntime {
             }
             match info.info_type {
                 StoreInfoType::Content if !info.miss => {
-                    let data = info.data.as_deref().ok_or_else(|| {
-                        HypercoreError::InvalidOperation {
-                            context: "Corestore tree write is missing its data".into(),
-                        }
-                    })?;
-                    if info.index % TREE_NODE_SIZE != 0 || data.len() as u64 % TREE_NODE_SIZE != 0 {
+                    let data =
+                        info.data
+                            .as_deref()
+                            .ok_or_else(|| HypercoreError::InvalidOperation {
+                                context: "Corestore tree write is missing its data".into(),
+                            })?;
+                    if info.index % TREE_NODE_SIZE != 0
+                        || !(data.len() as u64).is_multiple_of(TREE_NODE_SIZE)
+                    {
                         return Err(HypercoreError::CorruptStorage {
                             store: Store::Tree,
                             context: Some("unaligned Corestore tree write".into()),
@@ -5879,7 +5902,12 @@ impl CorestoreRuntime {
                     }
                     let mut tree = lock_unpoison(&self.tree);
                     let mut transaction = self.transaction.as_mut();
-                    for (slot, record) in data.chunks_exact(TREE_NODE_SIZE as usize).enumerate() {
+                    for (slot, record) in data
+                        .as_chunks::<{ TREE_NODE_SIZE as usize }>()
+                        .0
+                        .iter()
+                        .enumerate()
+                    {
                         let index = base + slot as u64;
                         let mut size_bytes = [0u8; 8];
                         size_bytes.copy_from_slice(&record[..8]);
@@ -5968,7 +5996,7 @@ impl CorestoreRuntime {
         binding: &CoreBinding,
         header: &Header,
         timestamp: u64,
-    ) -> Result<Arc<HashMap<String, Arc<[u8]>>>, HypercoreError> {
+    ) -> Result<CorestoreUserDataMap, HypercoreError> {
         let auth = AuthRecord {
             key: header.key,
             discovery_key: binding.discovery_key,
@@ -6047,7 +6075,12 @@ impl CorestoreRuntime {
                         continue;
                     };
                     let base = info.index / TREE_NODE_SIZE;
-                    for (slot, _) in data.chunks_exact(TREE_NODE_SIZE as usize).enumerate() {
+                    for (slot, _) in data
+                        .as_chunks::<{ TREE_NODE_SIZE as usize }>()
+                        .0
+                        .iter()
+                        .enumerate()
+                    {
                         let index = base + slot as u64;
                         let Some(node) = tree.get(&index) else {
                             continue;
@@ -6126,7 +6159,7 @@ impl CorestoreRuntime {
                         continue;
                     };
                     if info.index % BITFIELD_PAGE_BYTES != 0
-                        || data.len() as u64 % BITFIELD_PAGE_BYTES != 0
+                        || !(data.len() as u64).is_multiple_of(BITFIELD_PAGE_BYTES)
                     {
                         return Err(HypercoreError::CorruptStorage {
                             store: info.store.clone(),
@@ -6134,7 +6167,11 @@ impl CorestoreRuntime {
                         });
                     }
                     let base = info.index / BITFIELD_PAGE_BYTES;
-                    for (slot, page) in data.chunks_exact(BITFIELD_PAGE_BYTES as usize).enumerate()
+                    for (slot, page) in data
+                        .as_chunks::<{ BITFIELD_PAGE_BYTES as usize }>()
+                        .0
+                        .iter()
+                        .enumerate()
                     {
                         let index = base + slot as u64;
                         if page.iter().any(|b| *b != 0) {
@@ -6180,6 +6217,12 @@ impl CorestoreRuntime {
         // offset forward from the previous block.
         let mut ranges = Vec::with_capacity(infos.len());
         let mut truncate_offset = None;
+        #[cfg(test)]
+        if infos.iter().any(|info| info.store == Store::Data) {
+            eprintln!(
+                "DEBUG collect_block_changes logical_length={logical_length} infos={infos:?}"
+            );
+        }
         for info in infos.iter().filter(|info| info.store == Store::Data) {
             match info.info_type {
                 StoreInfoType::Content => {
@@ -6248,31 +6291,27 @@ impl CorestoreRuntime {
                 continue;
             }
 
-            if let Some(last) = last_candidate {
-                if index <= last {
-                    index = last
-                        .checked_add(1)
-                        .ok_or_else(|| overflow("block index"))?;
-                    if index >= logical_length {
-                        continue;
-                    }
-                    block_start = tree_prefix_byte_length_lazy(
-                        self.reader.as_ref(),
-                        data_pointer,
-                        &dependencies,
-                        &self.tree,
-                        index,
-                    )?;
-                    size = tree_node_size_lazy(
-                        self.reader.as_ref(),
-                        data_pointer,
-                        &dependencies,
-                        &self.tree,
-                        index
-                            .checked_mul(2)
-                            .ok_or_else(|| overflow("tree index"))?,
-                    )?;
+            if let Some(last) = last_candidate
+                && index <= last
+            {
+                index = last.checked_add(1).ok_or_else(|| overflow("block index"))?;
+                if index >= logical_length {
+                    continue;
                 }
+                block_start = tree_prefix_byte_length_lazy(
+                    self.reader.as_ref(),
+                    data_pointer,
+                    &dependencies,
+                    &self.tree,
+                    index,
+                )?;
+                size = tree_node_size_lazy(
+                    self.reader.as_ref(),
+                    data_pointer,
+                    &dependencies,
+                    &self.tree,
+                    index.checked_mul(2).ok_or_else(|| overflow("tree index"))?,
+                )?;
             }
 
             while index < logical_length && block_start < range.end {
@@ -6306,9 +6345,7 @@ impl CorestoreRuntime {
                         data_pointer,
                         &dependencies,
                         &self.tree,
-                        index
-                            .checked_mul(2)
-                            .ok_or_else(|| overflow("tree index"))?,
+                        index.checked_mul(2).ok_or_else(|| overflow("tree index"))?,
                     )?;
                 }
             }
@@ -6344,6 +6381,10 @@ impl CorestoreRuntime {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "group-record commit path keeps borrowed transaction state explicit"
+    )]
     fn write_group_record(
         &self,
         batch: &mut CorestoreBatch,
@@ -6393,8 +6434,7 @@ impl CorestoreRuntime {
         );
         if let Some(old) = self.group.as_ref()
             && self.head_timestamp != 0
-            && (old.pointer != group.pointer
-                || (tree_changed && self.head_timestamp != timestamp))
+            && (old.pointer != group.pointer || (tree_changed && self.head_timestamp != timestamp))
         {
             batch.delete_cf(
                 cf,
@@ -6437,7 +6477,7 @@ impl CorestoreRuntime {
         if instruction.store != Store::Tree
             || instruction.info_type != StoreInfoType::Content
             || instruction.length != Some(TREE_NODE_SIZE)
-            || instruction.index % TREE_NODE_SIZE != 0
+            || !instruction.index.is_multiple_of(TREE_NODE_SIZE)
         {
             return Ok(None);
         }
@@ -6555,26 +6595,29 @@ async fn apply_memory_info(storage: &mut Storage, info: &StoreInfo) -> Result<()
     let target = storage.get_random_access_mut(&info.store);
     match info.info_type {
         StoreInfoType::Content if !info.miss => {
-            let data = info.data.as_deref().ok_or_else(|| {
-                HypercoreError::InvalidOperation {
+            let data = info
+                .data
+                .as_deref()
+                .ok_or_else(|| HypercoreError::InvalidOperation {
                     context: format!(
                         "Corestore memory write for {} at index {} is missing its data",
                         info.store, info.index
                     ),
-                }
-            })?;
+                })?;
             target
                 .write(info.index, data)
                 .await
                 .map_err(map_random_access_err)?;
         }
         StoreInfoType::Content => {
-            let length = info.length.ok_or_else(|| HypercoreError::InvalidOperation {
-                context: format!(
-                    "Corestore memory delete for {} at index {} is missing its length",
-                    info.store, info.index
-                ),
-            })?;
+            let length = info
+                .length
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: format!(
+                        "Corestore memory delete for {} at index {} is missing its length",
+                        info.store, info.index
+                    ),
+                })?;
             target
                 .del(info.index, length)
                 .await
@@ -6610,7 +6653,7 @@ fn lookup_core(db: &CorestoreDb, dkey: [u8; 32]) -> Result<Option<CoreBinding>, 
                 encode_core_record(&record),
             );
             if let Some(alias) = &record.alias {
-                batch.put_cf(db.cf()?, key_core_by_alias(alias), dkey.to_vec());
+                batch.put_cf(db.cf()?, key_core_by_alias(alias), dkey);
             }
             db.write(&batch)?;
         }
@@ -6640,9 +6683,7 @@ fn read_core_record(
         .transpose()
 }
 
-fn read_legacy_oplog(
-    directory: &Path,
-) -> Result<Option<(Header, Box<[crate::oplog::Entry]>)>, HypercoreError> {
+fn read_legacy_oplog(directory: &Path) -> Result<crate::oplog::LegacyOplogOpen, HypercoreError> {
     let oplog_path = directory.join("oplog");
     let oplog_file = match File::open(&oplog_path) {
         Ok(file) => file,
@@ -7298,10 +7339,7 @@ fn read_user_data(
     let prefix = key_user_data_prefix(data);
     let mut rows = Vec::new();
     db.for_each_prefix(&prefix, &mut |key, value| {
-        rows.push((
-            decode_index_string_tail(key, prefix.len())?,
-            value.to_vec(),
-        ));
+        rows.push((decode_index_string_tail(key, prefix.len())?, value.to_vec()));
         Ok(())
     })?;
     Ok(rows)
@@ -7402,10 +7440,14 @@ fn audit_bitfield_set(
         }
         return Ok(());
     };
-    let byte = page.get_mut((local / 8) as usize).ok_or_else(|| HypercoreError::CorruptStorage {
-        store: Store::Bitfield,
-        context: Some(format!("Corestore audit bitfield page {page_index} is short")),
-    })?;
+    let byte =
+        page.get_mut((local / 8) as usize)
+            .ok_or_else(|| HypercoreError::CorruptStorage {
+                store: Store::Bitfield,
+                context: Some(format!(
+                    "Corestore audit bitfield page {page_index} is short"
+                )),
+            })?;
     if value {
         *byte |= 1u8 << (local & 7);
     } else {
@@ -7420,7 +7462,10 @@ fn audit_set_bits(pages: &BTreeMap<u64, Vec<u8>>) -> Result<Vec<u64>, HypercoreE
         if page.len() != BITFIELD_PAGE_BYTES as usize {
             return Err(HypercoreError::CorruptStorage {
                 store: Store::Bitfield,
-                context: Some(format!("Corestore audit bitfield page {page_index} has {} bytes", page.len())),
+                context: Some(format!(
+                    "Corestore audit bitfield page {page_index} has {} bytes",
+                    page.len()
+                )),
             });
         }
         let base = page_index
@@ -8249,10 +8294,7 @@ mod tests {
             Ok(None)
         }
 
-        fn scan_prefix(
-            &self,
-            _prefix: &[u8],
-        ) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+        fn scan_prefix(&self, _prefix: &[u8]) -> Result<CorestoreRows, HypercoreError> {
             Ok(Vec::new())
         }
     }
@@ -8265,10 +8307,7 @@ mod tests {
             Ok(self.0.get(key).cloned())
         }
 
-        fn scan_prefix(
-            &self,
-            prefix: &[u8],
-        ) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, HypercoreError> {
+        fn scan_prefix(&self, prefix: &[u8]) -> Result<CorestoreRows, HypercoreError> {
             Ok(self
                 .0
                 .iter()
@@ -8288,9 +8327,9 @@ mod tests {
         assert_eq!(
             derive_corestore_namespace([0; 32], b"app").unwrap(),
             [
-                0xa8, 0xc7, 0x00, 0xf2, 0x2d, 0xe9, 0x33, 0x41, 0x62, 0xce, 0xa2, 0xd3, 0xe1,
-                0x2d, 0xee, 0x09, 0xef, 0xfb, 0x48, 0x97, 0x20, 0x74, 0x3f, 0x6e, 0x49, 0x8a,
-                0x3c, 0x16, 0xe9, 0x81, 0x4d, 0x8a,
+                0xa8, 0xc7, 0x00, 0xf2, 0x2d, 0xe9, 0x33, 0x41, 0x62, 0xce, 0xa2, 0xd3, 0xe1, 0x2d,
+                0xee, 0x09, 0xef, 0xfb, 0x48, 0x97, 0x20, 0x74, 0x3f, 0x6e, 0x49, 0x8a, 0x3c, 0x16,
+                0xe9, 0x81, 0x4d, 0x8a,
             ]
         );
     }
@@ -8337,9 +8376,9 @@ mod tests {
         assert_eq!(
             pair.public.to_bytes(),
             [
-                0x78, 0x76, 0x0b, 0xfd, 0x42, 0x92, 0xa0, 0xb1, 0x77, 0x7d, 0xea, 0x34, 0x64,
-                0xb6, 0x24, 0x23, 0x80, 0xce, 0xb9, 0x95, 0xf5, 0x6a, 0xf3, 0x3f, 0x0c, 0x90,
-                0xd3, 0x39, 0x23, 0x2c, 0x22, 0x41,
+                0x78, 0x76, 0x0b, 0xfd, 0x42, 0x92, 0xa0, 0xb1, 0x77, 0x7d, 0xea, 0x34, 0x64, 0xb6,
+                0x24, 0x23, 0x80, 0xce, 0xb9, 0x95, 0xf5, 0x6a, 0xf3, 0x3f, 0x0c, 0x90, 0xd3, 0x39,
+                0x23, 0x2c, 0x22, 0x41,
             ]
         );
     }
@@ -8483,27 +8522,45 @@ mod tests {
         overlay.replace_staged(
             owner,
             CorestoreBatch {
-                ops: Arc::new(vec![CorestoreOp::Put(Arc::from(&b"staged"[..]), Arc::from(&b"old"[..]))]),
+                ops: Arc::new(vec![CorestoreOp::Put(
+                    Arc::from(&b"staged"[..]),
+                    Arc::from(&b"old"[..]),
+                )]),
             },
         );
         overlay.append(
             owner,
             CorestoreBatch {
-                ops: Arc::new(vec![CorestoreOp::Put(Arc::from(&b"direct"[..]), Arc::from(&b"kept"[..]))]),
+                ops: Arc::new(vec![CorestoreOp::Put(
+                    Arc::from(&b"direct"[..]),
+                    Arc::from(&b"kept"[..]),
+                )]),
             },
         );
         let frozen = overlay.frozen(Arc::new(EmptyCorestoreReader));
         overlay.replace_staged(
             owner,
             CorestoreBatch {
-                ops: Arc::new(vec![CorestoreOp::Put(Arc::from(&b"staged"[..]), Arc::from(&b"new"[..]))]),
+                ops: Arc::new(vec![CorestoreOp::Put(
+                    Arc::from(&b"staged"[..]),
+                    Arc::from(&b"new"[..]),
+                )]),
             },
         );
 
-        assert_eq!(overlay.get(b"staged").unwrap().as_deref(), Some(&b"new"[..]));
-        assert_eq!(overlay.get(b"direct").unwrap().as_deref(), Some(&b"kept"[..]));
+        assert_eq!(
+            overlay.get(b"staged").unwrap().as_deref(),
+            Some(&b"new"[..])
+        );
+        assert_eq!(
+            overlay.get(b"direct").unwrap().as_deref(),
+            Some(&b"kept"[..])
+        );
         assert_eq!(frozen.get(b"staged").unwrap().as_deref(), Some(&b"old"[..]));
-        assert_eq!(frozen.get(b"direct").unwrap().as_deref(), Some(&b"kept"[..]));
+        assert_eq!(
+            frozen.get(b"direct").unwrap().as_deref(),
+            Some(&b"kept"[..])
+        );
     }
 
     #[test]
@@ -8514,7 +8571,10 @@ mod tests {
         let error = read_legacy_oplog(directory.path()).unwrap_err();
         assert!(matches!(
             error,
-            HypercoreError::CorruptStorage { store: Store::Oplog, .. }
+            HypercoreError::CorruptStorage {
+                store: Store::Oplog,
+                ..
+            }
         ));
     }
 
@@ -8523,13 +8583,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         File::create(directory.path().join("oplog")).unwrap();
         let header = File::create(directory.path().join("header")).unwrap();
-        header
-            .set_len(MAX_EXTERNAL_HEADER_BYTES + 1)
-            .unwrap();
+        header.set_len(MAX_EXTERNAL_HEADER_BYTES + 1).unwrap();
         let error = read_legacy_oplog(directory.path()).unwrap_err();
         assert!(matches!(
             error,
-            HypercoreError::CorruptStorage { store: Store::Header, .. }
+            HypercoreError::CorruptStorage {
+                store: Store::Header,
+                ..
+            }
         ));
     }
 
@@ -8537,8 +8598,10 @@ mod tests {
     fn failed_device_file_initialization_removes_created_file() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("CORESTORE");
-        let mut config = CorestoreConfig::default();
-        config.id = Some("x".repeat(MAX_DEVICE_FILE_BYTES as usize));
+        let config = CorestoreConfig {
+            id: Some("x".repeat(MAX_DEVICE_FILE_BYTES as usize)),
+            ..CorestoreConfig::default()
+        };
 
         let error = CorestoreDeviceFile::open(directory.path(), &config).unwrap_err();
         assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
@@ -8553,8 +8616,8 @@ mod tests {
         file.set_len(MAX_DEVICE_FILE_BYTES + 1).unwrap();
         drop(file);
 
-        let error = CorestoreDeviceFile::open(directory.path(), &CorestoreConfig::default())
-            .unwrap_err();
+        let error =
+            CorestoreDeviceFile::open(directory.path(), &CorestoreConfig::default()).unwrap_err();
         assert!(matches!(error, HypercoreError::InvalidOperation { .. }));
     }
 
@@ -8565,7 +8628,10 @@ mod tests {
         let error = decode_sessions(&writer.finish()).unwrap_err();
         assert!(matches!(
             error,
-            HypercoreError::CorruptStorage { store: Store::Oplog, .. }
+            HypercoreError::CorruptStorage {
+                store: Store::Oplog,
+                ..
+            }
         ));
     }
 
@@ -8648,7 +8714,10 @@ mod tests {
                     }
                     start = end;
                 }
-                assert_eq!(actual, expected, "case {case}, offset {offset}, sizes {sizes:?}");
+                assert_eq!(
+                    actual, expected,
+                    "case {case}, offset {offset}, sizes {sizes:?}"
+                );
             }
         }
     }
@@ -8754,8 +8823,7 @@ mod tests {
                             let dst = (start - offset) as usize;
                             let src = (start - patch_start) as usize;
                             let amount = (stop - start) as usize;
-                            bytes[dst..dst + amount]
-                                .copy_from_slice(&data[src..src + amount]);
+                            bytes[dst..dst + amount].copy_from_slice(&data[src..src + amount]);
                         }
                     }
                     DataPatch::Zero {
@@ -9272,7 +9340,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let handle = CorestoreHandle::open(directory.path()).unwrap();
         handle.primary_key().unwrap();
-        let snapshot = CorestoreSnapshotReader::new(Arc::clone(&handle.inner)).unwrap();
+        let snapshot = CorestoreSnapshotReader::new(&handle.inner).unwrap();
 
         assert!(snapshot.get(&key_store_head()).unwrap().is_some());
         handle.close().unwrap();
@@ -9299,7 +9367,10 @@ mod tests {
         barrier.wait();
         // The writer cannot flip the generation while a lookup/insert owns state.
         assert_eq!(cache.generation(), 0);
-        assert!(matches!(entered_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(
+            entered_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
         drop(state);
 
         let odd = entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();

@@ -215,8 +215,7 @@ impl FixedBitfield {
             return 0;
         }
         let end = start
-            .checked_add(length)
-            .unwrap_or(u32::MAX)
+            .saturating_add(length)
             .min(FIXED_BITFIELD_BITS_LENGTH as u32);
         let mut word = (start / 32) as usize;
         let last_word = ((end - 1) / 32) as usize;

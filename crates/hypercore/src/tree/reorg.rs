@@ -27,8 +27,9 @@ impl ReorgBatch {
         let Some(want) = self.want.as_mut() else {
             return;
         };
-        let left = flat_tree::left_span(diff.index);
-        let right = flat_tree::right_span(diff.index);
+        let diff_index = diff.index;
+        let left = flat_tree::left_span(diff_index);
+        let right = flat_tree::right_span(diff_index);
         let start = left / 2;
         let end = self.changeset.original_tree_length.min(right / 2 + 1);
         let Some(length) = end.checked_sub(start) else {
@@ -37,15 +38,15 @@ impl ReorgBatch {
         };
 
         self.changeset.ancestors = start;
-        self.diff = Some(diff.clone());
+        self.diff = Some(diff);
 
-        if diff.index & 1 == 0 || want.start >= self.changeset.original_tree_length || length == 0 {
+        if diff_index & 1 == 0 || want.start >= self.changeset.original_tree_length || length == 0 {
             self.want = None;
             return;
         }
 
         want.start = start;
         want.end = end;
-        want.nodes = diff.index.trailing_ones() as u64;
+        want.nodes = diff_index.trailing_ones() as u64;
     }
 }

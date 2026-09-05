@@ -13,12 +13,11 @@ pub mod wire;
 #[cfg(feature = "shared-core")]
 pub use shared_core::{
     BatchEncoding, CommitOptions, EncryptionContext, EncryptionProvider, Extension,
-    ExtensionHandler, FindingPeers, HypercoreEvent, HypercoreEventReceiver, ProtocolChannel,
-    PostAppendHook, ReadOptions, ReplicationTransferMonitor, ReplicationTransferStats,
-    RequestContext, SessionGcHook, SessionHook, SessionOptions, SharedAtom, SharedCore, SweepOptions,
-    UpdateOptions,
-    ValueEncoding,
-    clear_recovery_peers, set_recovery_peers, tree_hash_from_storage,
+    ExtensionHandler, FindingPeers, HypercoreEvent, HypercoreEventReceiver, PostAppendHook,
+    ProtocolChannel, ReadOptions, ReplicationTransferMonitor, ReplicationTransferStats,
+    RequestContext, SessionGcHook, SessionHook, SessionOptions, SharedAtom, SharedCore,
+    SweepOptions, UpdateOptions, ValueEncoding, clear_recovery_peers, set_recovery_peers,
+    tree_hash_from_storage,
 };
 #[cfg(feature = "shared-core")]
 pub use streams::{ByteStreamOptions, Download, DownloadOptions, ReadStreamOptions, WriteStream};

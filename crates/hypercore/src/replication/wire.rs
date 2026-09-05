@@ -14,6 +14,10 @@ use crate::messages::{
 
 /// Hypercore 11's Protomux message indices, in protocol order.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "wire messages stay inline to avoid one heap allocation per replication frame"
+)]
 pub enum WireMessage {
     /// Synchronization state.
     Sync(WireSync),
@@ -163,19 +167,17 @@ impl WireMessage {
 mod tests {
     use super::*;
 
-    fn roundtrip(message: WireMessage) {
+    fn roundtrip(message: &WireMessage) {
         let mut payload = vec![0; message.encoded_payload_size().unwrap()];
         let rest = message.encode_payload(&mut payload).unwrap();
         assert!(rest.is_empty());
-        assert_eq!(
-            WireMessage::decode(message.message_id(), &payload).unwrap(),
-            message
-        );
+        let decoded = WireMessage::decode(message.message_id(), &payload).unwrap();
+        assert_eq!(&decoded, message);
     }
 
     #[test]
     fn all_small_messages_roundtrip() {
-        roundtrip(WireMessage::Sync(WireSync {
+        roundtrip(&WireMessage::Sync(WireSync {
             fork: 2,
             length: 17,
             remote_length: 9,
@@ -185,27 +187,27 @@ mod tests {
             has_manifest: true,
             allow_push: false,
         }));
-        roundtrip(WireMessage::Cancel(WireCancel { request: 91 }));
-        roundtrip(WireMessage::Want(WireWant {
+        roundtrip(&WireMessage::Cancel(WireCancel { request: 91 }));
+        roundtrip(&WireMessage::Want(WireWant {
             start: 4,
             length: 8,
             any: true,
         }));
-        roundtrip(WireMessage::Unwant(WireWant {
+        roundtrip(&WireMessage::Unwant(WireWant {
             start: 4,
             length: 8,
             any: false,
         }));
-        roundtrip(WireMessage::Range(WireRange {
+        roundtrip(&WireMessage::Range(WireRange {
             drop: false,
             start: 12,
             length: 1,
         }));
-        roundtrip(WireMessage::NoData(WireNoData {
+        roundtrip(&WireMessage::NoData(WireNoData {
             request: 7,
             reason: 2,
         }));
-        roundtrip(WireMessage::Extension(WireExtension {
+        roundtrip(&WireMessage::Extension(WireExtension {
             name: "x".into(),
             message: vec![1, 2, 3],
         }));

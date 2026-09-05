@@ -23,6 +23,8 @@ const SEGMENT_GROWTH_FACTOR: usize = 4;
 // Corestore handle retain an unbounded availability namespace.
 const PROVIDER_CLEAN_PAGE_CACHE_MAX: usize = 256;
 
+pub(crate) type BitfieldPageVisitor<'a> = dyn FnMut(u64, &[u8]) -> Result<(), HypercoreError> + 'a;
+
 /// Dynamic sized bitfield, uses a map of `FixedBitfield` elements.
 /// See:
 /// https://github.com/hypercore-protocol/hypercore/blob/master/lib/bitfield.js
@@ -31,10 +33,7 @@ pub(crate) trait BitfieldPageProvider: Debug + Send + Sync {
     fn load_page(&self, page: u64) -> Result<Option<Vec<u8>>, HypercoreError>;
     fn load_all_pages(&self) -> Result<Vec<(u64, Vec<u8>)>, HypercoreError>;
 
-    fn for_each_page(
-        &self,
-        visitor: &mut dyn FnMut(u64, &[u8]) -> Result<(), HypercoreError>,
-    ) -> Result<(), HypercoreError> {
+    fn for_each_page(&self, visitor: &mut BitfieldPageVisitor<'_>) -> Result<(), HypercoreError> {
         for (page, data) in self.load_all_pages()? {
             visitor(page, &data)?;
         }
@@ -86,10 +85,11 @@ impl DynamicBitfield {
             None => Ok(Either::Left(StoreInfoInstruction::new_size(store, 0))),
             Some(info) => {
                 if info.info_type == StoreInfoType::Size {
-                    let bitfield_store_length = info.length.ok_or_else(|| HypercoreError::CorruptStorage {
-                        store: store.clone(),
-                        context: Some("bitfield size read returned no length".into()),
-                    })?;
+                    let bitfield_store_length =
+                        info.length.ok_or_else(|| HypercoreError::CorruptStorage {
+                            store: store.clone(),
+                            context: Some("bitfield size read returned no length".into()),
+                        })?;
                     // Read only multiples of 4 bytes.
                     let length = bitfield_store_length - (bitfield_store_length & 3);
                     return Ok(Either::Left(StoreInfoInstruction::new_content(
@@ -361,11 +361,7 @@ impl DynamicBitfield {
         let j = index & (DYNAMIC_BITFIELD_PAGE_SIZE as u64 - 1);
         let i = (index - j) / DYNAMIC_BITFIELD_PAGE_SIZE as u64;
         self.ensure_page_loaded(i)?;
-        let value = self
-            .pages
-            .borrow()
-            .get(&i)
-            .is_some_and(|p| p.get(j as u32));
+        let value = self.pages.borrow().get(&i).is_some_and(|p| p.get(j as u32));
         self.trim_provider_cache(Some(i));
         Ok(value)
     }
@@ -383,10 +379,12 @@ impl DynamicBitfield {
             }
         }
         let mut pages = self.pages.borrow_mut();
-        let p = pages.get_mut(&i).ok_or_else(|| HypercoreError::CorruptStorage {
-            store: self.store.clone(),
-            context: Some(format!("bitfield page {i} disappeared during update")),
-        })?;
+        let p = pages
+            .get_mut(&i)
+            .ok_or_else(|| HypercoreError::CorruptStorage {
+                store: self.store.clone(),
+                context: Some(format!("bitfield page {i} disappeared during update")),
+            })?;
         let changed = p.set(j as u32, value);
 
         if changed && !p.dirty {
@@ -438,10 +436,14 @@ impl DynamicBitfield {
                 self.pages.borrow_mut().insert(page, FixedBitfield::new());
             }
             let mut pages = self.pages.borrow_mut();
-            let p = pages.get_mut(&page).ok_or_else(|| HypercoreError::CorruptStorage {
-                store: self.store.clone(),
-                context: Some(format!("bitfield page {page} disappeared during range update")),
-            })?;
+            let p = pages
+                .get_mut(&page)
+                .ok_or_else(|| HypercoreError::CorruptStorage {
+                    store: self.store.clone(),
+                    context: Some(format!(
+                        "bitfield page {page} disappeared during range update"
+                    )),
+                })?;
             let changed = p.set_range(offset as u32, chunk as u32, value);
             if changed && !p.dirty {
                 p.dirty = true;
@@ -628,7 +630,8 @@ mod tests {
     }
 
     fn get_dynamic_bitfield() -> DynamicBitfield {
-        match DynamicBitfield::open(Some(StoreInfo::new_content(Store::Bitfield, 0, &[]))).unwrap() {
+        match DynamicBitfield::open(Some(StoreInfo::new_content(Store::Bitfield, 0, &[]))).unwrap()
+        {
             Either::Left(_) => panic!("Could not open bitfield"),
             Either::Right(bitfield) => bitfield,
         }
@@ -665,22 +668,29 @@ mod tests {
         let mut bitfield = DynamicBitfield::with_provider(Store::Bitfield, provider);
 
         for page in 0..(PROVIDER_CLEAN_PAGE_CACHE_MAX as u64 + 80) {
-            assert!(bitfield.get(page * DYNAMIC_BITFIELD_PAGE_SIZE as u64).unwrap());
+            assert!(
+                bitfield
+                    .get(page * DYNAMIC_BITFIELD_PAGE_SIZE as u64)
+                    .unwrap()
+            );
         }
         assert!(bitfield.pages.borrow().len() <= PROVIDER_CLEAN_PAGE_CACHE_MAX);
 
         let dirty_page = PROVIDER_CLEAN_PAGE_CACHE_MAX as u64 + 79;
-        assert!(bitfield
-            .set(dirty_page * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + 1, true)
-            .unwrap());
+        assert!(
+            bitfield
+                .set(dirty_page * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + 1, true)
+                .unwrap()
+        );
         for page in 0..(PROVIDER_CLEAN_PAGE_CACHE_MAX as u64 + 80) {
-            let _ = bitfield.get(page * DYNAMIC_BITFIELD_PAGE_SIZE as u64).unwrap();
+            let _ = bitfield
+                .get(page * DYNAMIC_BITFIELD_PAGE_SIZE as u64)
+                .unwrap();
         }
         let cached = bitfield.pages.borrow();
         assert!(cached.get(&dirty_page).is_some_and(|page| page.dirty));
         assert!(
-            cached.values().filter(|page| !page.dirty).count()
-                <= PROVIDER_CLEAN_PAGE_CACHE_MAX
+            cached.values().filter(|page| !page.dirty).count() <= PROVIDER_CLEAN_PAGE_CACHE_MAX
         );
     }
 
@@ -817,7 +827,9 @@ mod tests {
         }
 
         let resumed =
-            match DynamicBitfield::open(Some(StoreInfo::new_content(Store::Bitfield, 0, &data))).unwrap() {
+            match DynamicBitfield::open(Some(StoreInfo::new_content(Store::Bitfield, 0, &data)))
+                .unwrap()
+            {
                 Either::Right(bitfield) => bitfield,
                 Either::Left(_) => panic!("content should resume immediately"),
             };

@@ -32,10 +32,7 @@ pub(crate) fn uint_encoded_size(value: u64) -> Result<usize, EncodingError> {
     value.encoded_size()
 }
 
-pub(crate) fn encode_uint<'a>(
-    value: u64,
-    buffer: &'a mut [u8],
-) -> Result<&'a mut [u8], EncodingError> {
+pub(crate) fn encode_uint(value: u64, buffer: &mut [u8]) -> Result<&mut [u8], EncodingError> {
     if value > JS_MAX_SAFE_UINT {
         return Err(EncodingError::invalid_data(
             "uint is greater than the JavaScript maximum safe integer",

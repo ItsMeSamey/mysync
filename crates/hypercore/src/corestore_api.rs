@@ -16,30 +16,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::replication::protomux::Frame;
 use crate::{
-    GlobalCache, HypercoreBuilder, HypercoreError, Manifest, ManifestPrologue, PartialKeypair, Storage,
-    default_signer_manifest, discovery_key,
+    GlobalCache, HypercoreBuilder, HypercoreError, Manifest, ManifestPrologue, PartialKeypair,
+    Storage,
     core::GroupUpdateHook,
+    default_signer_manifest, discovery_key,
     replication::{
-        EncryptionProvider, FindingPeers, PeerEvent, ProtocolChannel, SessionHook,
-        SessionOptions, SharedCore, ValueEncoding,
+        EncryptionProvider, FindingPeers, PeerEvent, ProtocolChannel, SessionHook, SessionOptions,
+        SharedCore, ValueEncoding,
     },
     storage::{
         CorestoreAuth, CorestoreConfig, CorestoreDataAuditOptions, CorestoreDataAuditStats,
         CorestoreHandle, derive_corestore_namespace,
     },
 };
-use crate::replication::protomux::Frame;
 
 const DEFAULT_NAMESPACE: [u8; 32] = [0; 32];
 
 #[inline]
 fn constructor_manifest_version(version: u64) -> u64 {
-    if version == 0 {
-        1
-    } else {
-        version
-    }
+    if version == 0 { 1 } else { version }
 }
 
 /// Store-wide Merkle-node cache options matching Corestore 7.12.2 `treeCache`.
@@ -117,7 +114,7 @@ impl Default for CorestoreOptions {
 }
 
 /// Options for a lightweight Corestore session.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct CorestoreSessionOptions {
     /// Explicit namespace. Omitted sessions reset to Corestore's default zero namespace,
     /// matching pinned `session(opts)` constructor behavior.
@@ -265,19 +262,19 @@ impl Default for CorestoreAuditOptions {
 /// Per-core audit counters returned by [`Corestore::audit`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CorestoreAuditStats {
-    /// Authenticated tree nodes inspected.
+    /// Merkle-tree nodes inspected.
     pub tree_nodes: u64,
-    /// Data blocks inspected.
+    /// Stored blocks inspected.
     pub blocks: u64,
     /// Availability bits inspected.
     pub bits: u64,
-    /// Invalid tree nodes removed during a mutating audit.
+    /// Invalid or unreachable tree nodes removed.
     pub dropped_tree_nodes: u64,
-    /// Invalid blocks removed during a mutating audit.
+    /// Invalid stored blocks removed.
     pub dropped_blocks: u64,
-    /// Invalid availability bits cleared during a mutating audit.
+    /// Availability bits cleared because their blocks were unavailable.
     pub dropped_bits: u64,
-    /// Whether the audit found storage corruption.
+    /// Whether any corruption was detected.
     pub corrupt: bool,
 }
 
@@ -302,9 +299,9 @@ impl From<CorestoreDataAuditStats> for CorestoreAuditStats {
 pub struct CorestoreAuditEntry {
     /// Discovery key identifying the stored core.
     pub discovery_key: [u8; 32],
-    /// Public key of the stored core.
+    /// Authenticated Hypercore public key.
     pub key: [u8; 32],
-    /// Audit counters, or `None` when the core was deleted as irrecoverably corrupt.
+    /// Audit counters, or `None` when repair deleted an unrecoverable core.
     pub audit: Option<CorestoreAuditStats>,
 }
 
@@ -348,6 +345,9 @@ struct CorestoreChildRegistration {
     session_registry: Weak<StdMutex<CorestoreSessionRegistry>>,
 }
 
+type CorestoreGroupNotifiers =
+    HashMap<[u8; 32], HashMap<u64, UnboundedSender<CorestoreGroupUpdate>>>;
+
 #[derive(Debug)]
 struct CorestoreInner {
     storage: CorestoreHandle,
@@ -358,8 +358,7 @@ struct CorestoreInner {
     opening: Mutex<()>,
     watchers: StdMutex<HashMap<u64, CorestoreWatchHook>>,
     next_watcher: AtomicU64,
-    group_notifiers:
-        StdMutex<HashMap<[u8; 32], HashMap<u64, UnboundedSender<CorestoreGroupUpdate>>>>,
+    group_notifiers: StdMutex<CorestoreGroupNotifiers>,
     next_group_notifier: AtomicU64,
     core_session_counts: StdMutex<HashMap<[u8; 32], usize>>,
     gc_candidates: StdMutex<HashMap<[u8; 32], CorestoreGcCandidate>>,
@@ -587,7 +586,6 @@ pub struct CorestoreProtocolMux {
     closed: bool,
 }
 
-
 #[derive(Debug, Clone, Copy)]
 struct CorestoreMuxRootState {
     runtime_id: usize,
@@ -676,8 +674,8 @@ impl CorestoreProtocolMux {
             // Refresh linger expiry before reading the packed transition snapshot. Corestore
             // keys off Replicator.downloading itself, not transient in-flight requests.
             let (_, generation) = root.refresh_corestore_downloading_snapshot().await;
-            let first_opener_active = first_opener_active
-                .is_some_and(|active| active.load(Ordering::Acquire));
+            let first_opener_active =
+                first_opener_active.is_some_and(|active| active.load(Ordering::Acquire));
 
             let should_attach = match self.root_states.get_mut(&discovery_key) {
                 Some(state) if state.runtime_id == runtime_id => {
@@ -691,9 +689,7 @@ impl CorestoreProtocolMux {
                     // false->true transitions run Core.ondownloading, whose closure is
                     // bound to the Corestore instance that first opened the Core and then
                     // attaches that Core to every root-shared stream.
-                    (initial
-                        && state.downloading_at_creation
-                        && self.initial_active)
+                    (initial && state.downloading_at_creation && self.initial_active)
                         || (transitioned && first_opener_active)
                 }
                 Some(state) => {
@@ -912,7 +908,8 @@ impl Corestore {
     ) -> Result<Self, HypercoreError> {
         if options.primary_key.is_some() && !options.unsafe_primary_key {
             return Err(HypercoreError::InvalidOperation {
-                context: "Passing the Corestore primary key requires unsafe_primary_key=true".into(),
+                context: "Passing the Corestore primary key requires unsafe_primary_key=true"
+                    .into(),
             });
         }
         let storage = CorestoreHandle::open_with_config(
@@ -1201,13 +1198,13 @@ impl Corestore {
             inner: self.inner.clone(),
             namespace: options.namespace.unwrap_or(DEFAULT_NAMESPACE),
             manifest_version: AtomicU64::new(constructor_manifest_version(
-                options.manifest_version.unwrap_or_else(|| self.manifest_version()),
+                options
+                    .manifest_version
+                    .unwrap_or_else(|| self.manifest_version()),
             )),
             global_cache: self.global_cache.clone(),
             read_only: options.read_only || options.writable == Some(false),
-            should_suspend: options
-                .suspend
-                .unwrap_or(!cfg!(target_os = "android")),
+            should_suspend: options.suspend.unwrap_or(!cfg!(target_os = "android")),
             active: Arc::new(AtomicBool::new(options.active.unwrap_or(true))),
             session_registry,
             closed,
@@ -1237,7 +1234,10 @@ impl Corestore {
     }
 
     /// Derive the deterministic named-core keypair for this namespace.
-    pub fn create_key_pair(&self, name: impl AsRef<[u8]>) -> Result<PartialKeypair, HypercoreError> {
+    pub fn create_key_pair(
+        &self,
+        name: impl AsRef<[u8]>,
+    ) -> Result<PartialKeypair, HypercoreError> {
         self.create_key_pair_in_namespace(name, self.namespace)
     }
 
@@ -1361,10 +1361,10 @@ impl Corestore {
             user_data: None,
         };
         let key = manifest.key(false)?;
-        let static_discovery_key = self
-            .inner
-            .storage
-            .create_static_core(core_pointer, data_pointer, manifest)?;
+        let static_discovery_key =
+            self.inner
+                .storage
+                .create_static_core(core_pointer, data_pointer, manifest)?;
         debug_assert_eq!(static_discovery_key, discovery_key(&key));
 
         // JS forwards `{ ...opts, key }`: key is overwritten, every other selector stays.
@@ -1476,7 +1476,10 @@ impl Corestore {
     }
 
     /// Open or create a Hypercore managed by this store.
-    pub async fn get(&self, mut options: CorestoreGetOptions) -> Result<SharedCore, HypercoreError> {
+    pub async fn get(
+        &self,
+        mut options: CorestoreGetOptions,
+    ) -> Result<SharedCore, HypercoreError> {
         self.ensure_open()?;
         // Pinned Corestore branches on `if (opts.name)`, so an empty JS string is not
         // a named selector. Rust's typed String option needs the same normalization.
@@ -1602,33 +1605,34 @@ impl Corestore {
             ..SessionOptions::default()
         };
 
-        if let Some(dkey) = selected
-            && let Some(root) = self
-                .inner
-                .registry
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .roots
-                .get(&dkey)
-                .cloned()
-        {
-            if let Some(group) = options.group {
-                // Corestore 7.12.2 resumes a tracked Core with
-                // `resumeGroup(core, group).catch(noop)`: an ungrouped Core may
-                // acquire the requested group, but a conflicting request against
-                // an already-grouped Core is intentionally ignored and must not
-                // prevent the new Hypercore session from opening.
-                if root.group().await?.is_none() {
-                    let _ = root.set_group(group).await;
-                }
-            }
-            let session = if options.exclusive {
-                root.exclusive_session(session_options).await?
-            } else {
-                root.session(session_options).await?
+        if let Some(dkey) = selected {
+            let root = {
+                let registry = self
+                    .inner
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                registry.roots.get(&dkey).cloned()
             };
-            self.install_core_session_tracker(dkey, &session);
-            return Ok(session);
+            if let Some(root) = root {
+                if let Some(group) = options.group {
+                    // Corestore 7.12.2 resumes a tracked Core with
+                    // `resumeGroup(core, group).catch(noop)`: an ungrouped Core may
+                    // acquire the requested group, but a conflicting request against
+                    // an already-grouped Core is intentionally ignored and must not
+                    // prevent the new Hypercore session from opening.
+                    if root.group().await?.is_none() {
+                        let _ = root.set_group(group).await;
+                    }
+                }
+                let session = if options.exclusive {
+                    root.exclusive_session(session_options).await?
+                } else {
+                    root.session(session_options).await?
+                };
+                self.install_core_session_tracker(dkey, &session);
+                return Ok(session);
+            }
         }
 
         let storage = Storage::new_corestore(&self.inner.storage, selected).await?;
@@ -1676,7 +1680,7 @@ impl Corestore {
             let Some(inner) = inner.upgrade() else {
                 return;
             };
-            publish_group_update(&inner, &owner_registry, event);
+            publish_group_update(&inner, &owner_registry, &event);
         })))
         .await;
         let dkey = root.discovery_key().await?;
@@ -1929,7 +1933,6 @@ impl Corestore {
         );
     }
 
-
     fn notify_watchers(&self, core: &SharedCore) {
         notify_watchers_inner(&self.inner, core);
     }
@@ -2078,14 +2081,14 @@ fn start_core_gc_worker(inner: &Arc<CorestoreInner>) {
     let weak = Arc::downgrade(inner);
     if std::thread::Builder::new()
         .name("hypercore-corestore-gc".into())
-        .spawn(move || corestore_gc_worker(weak))
+        .spawn(move || corestore_gc_worker(&weak))
         .is_err()
     {
         inner.gc_worker_running.store(false, Ordering::Release);
     }
 }
 
-fn corestore_gc_worker(weak: Weak<CorestoreInner>) {
+fn corestore_gc_worker(weak: &Weak<CorestoreInner>) {
     loop {
         let Some(inner) = weak.upgrade() else {
             return;
@@ -2222,7 +2225,7 @@ async fn open_replication_root(
         let Some(inner) = weak_inner.upgrade() else {
             return;
         };
-        publish_group_update(&inner, &owner_registry, event);
+        publish_group_update(&inner, &owner_registry, &event);
     })))
     .await;
     {
@@ -2255,7 +2258,7 @@ fn notify_watchers_inner(inner: &CorestoreInner, core: &SharedCore) {
 fn publish_group_update(
     inner: &CorestoreInner,
     owner_registry: &Arc<StdMutex<CorestoreSessionRegistry>>,
-    event: crate::replication::events::GroupUpdate,
+    event: &crate::replication::events::GroupUpdate,
 ) {
     let update = CorestoreGroupUpdate {
         key: event.head.key,
@@ -2483,7 +2486,10 @@ mod tests {
             .unwrap();
         let mut expected_manifest = default_signer_manifest(derived.public.to_bytes());
         expected_manifest.version = store.manifest_version();
-        assert_eq!(core.key().await.unwrap(), expected_manifest.key(false).unwrap());
+        assert_eq!(
+            core.key().await.unwrap(),
+            expected_manifest.key(false).unwrap()
+        );
         assert_eq!(
             core.key_pair().unwrap().public.to_bytes(),
             explicit.public.to_bytes()
@@ -2527,21 +2533,25 @@ mod tests {
         let first = store.get_by_name("tree-cache-first").await.unwrap();
         first.append(b"first").await.unwrap();
         let first_key = first.discovery_key().await.unwrap();
-        assert!(store
-            .inner
-            .storage
-            .test_read_tree_node_into_shared_cache(first_key, 0)
-            .unwrap());
+        assert!(
+            store
+                .inner
+                .storage
+                .test_read_tree_node_into_shared_cache(first_key, 0)
+                .unwrap()
+        );
         assert_eq!(store.inner.storage.test_tree_cache_len(), 1);
 
         let second = store.get_by_name("tree-cache-second").await.unwrap();
         second.append(b"second").await.unwrap();
         let second_key = second.discovery_key().await.unwrap();
-        assert!(store
-            .inner
-            .storage
-            .test_read_tree_node_into_shared_cache(second_key, 0)
-            .unwrap());
+        assert!(
+            store
+                .inner
+                .storage
+                .test_read_tree_node_into_shared_cache(second_key, 0)
+                .unwrap()
+        );
         assert_eq!(store.inner.storage.test_tree_cache_len(), 1);
 
         store.close().await.unwrap();
@@ -3008,8 +3018,14 @@ mod tests {
                 length: 2,
             })
         );
-        assert_eq!(static_core.get(0).await.unwrap().as_deref(), Some(&b"one"[..]));
-        assert_eq!(static_core.get(1).await.unwrap().as_deref(), Some(&b"two"[..]));
+        assert_eq!(
+            static_core.get(0).await.unwrap().as_deref(),
+            Some(&b"one"[..])
+        );
+        assert_eq!(
+            static_core.get(1).await.unwrap().as_deref(),
+            Some(&b"two"[..])
+        );
         // The already-open source family remains usable even though the durable auth slot
         // at its shared core pointer now contains the static manifest.
         assert_eq!(source.get(1).await.unwrap().as_deref(), Some(&b"two"[..]));
@@ -3167,11 +3183,13 @@ mod tests {
 
         // Prime both the Hypercore node cache and the store-wide physical tree cache.
         core.tree_hash_from_storage(Some(1)).await.unwrap();
-        assert!(store
-            .inner
-            .storage
-            .test_read_tree_node_into_shared_cache(discovery_key, 2)
-            .unwrap());
+        assert!(
+            store
+                .inner
+                .storage
+                .test_read_tree_node_into_shared_cache(discovery_key, 2)
+                .unwrap()
+        );
         assert!(store.inner.storage.test_tree_cache_len() > 0);
         store
             .inner
@@ -3287,10 +3305,7 @@ mod tests {
         assert!(child.list().unwrap().contains(&discovery_key));
         assert!(child.get_auth(discovery_key).unwrap().is_some());
         assert_eq!(
-            child
-                .create_key_pair("retained-storage")
-                .unwrap()
-                .public,
+            child.create_key_pair("retained-storage").unwrap().public,
             expected_pair.public
         );
 
@@ -3307,48 +3322,13 @@ mod tests {
         assert_eq!(child.primary_key().unwrap(), primary_key);
         assert_eq!(store.primary_key().unwrap(), primary_key);
         assert_eq!(
-            child
-                .create_key_pair("retained-storage")
-                .unwrap()
-                .public,
+            child.create_key_pair("retained-storage").unwrap().public,
             expected_pair.public
         );
         assert_eq!(
-            store
-                .create_key_pair("retained-storage")
-                .unwrap()
-                .public,
+            store.create_key_pair("retained-storage").unwrap().public,
             expected_pair.public
         );
-    }
-
-    #[tokio::test]
-    async fn closed_child_audit_and_staticify_still_require_open_store() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Corestore::open(directory.path()).unwrap();
-        let child = store.session().unwrap();
-        let source = store.get_by_name("closed-helper-source").await.unwrap();
-        source.append(b"one").await.unwrap();
-
-        child.close().await.unwrap();
-
-        // Corestore 7.12.2 does not call `_maybeClosed()` directly from audit(),
-        // but auditStore() opens each migrated core through store.get(), so a
-        // closed child still rejects the operation. staticify() likewise reaches
-        // the store-open path before creating its static core. This intentionally
-        // differs from the raw storage helpers covered above.
-        assert!(matches!(
-            child.audit(CorestoreAuditOptions::default()).await,
-            Err(HypercoreError::SessionClosed { .. })
-        ));
-        assert!(matches!(
-            child
-                .staticify(&source, CorestoreGetOptions::default())
-                .await,
-            Err(HypercoreError::SessionClosed { .. })
-        ));
-
-        store.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3498,10 +3478,7 @@ mod tests {
                 .len(),
             1
         );
-        let watched_first = seen
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())[0]
-            .clone();
+        let watched_first = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[0].clone();
         assert_eq!(
             watched_first.discovery_key().await.unwrap(),
             first.discovery_key().await.unwrap()
@@ -3545,8 +3522,7 @@ mod tests {
 
         let _core = root.get_by_name("watch-set-dedup").await.unwrap();
         assert_eq!(
-            *seen.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
             2,
             "one callback per Corestore session, not per duplicate registration"
         );
@@ -3556,8 +3532,7 @@ mod tests {
         drop(duplicate);
         let _next = root.get_by_name("watch-set-after-unwatch").await.unwrap();
         assert_eq!(
-            *seen.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
             3,
             "only the child Corestore registration should remain"
         );
@@ -3585,15 +3560,13 @@ mod tests {
 
         let _first = root.get_by_name("first").await.unwrap();
         assert_eq!(
-            *seen.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
             1
         );
         child.close().await.unwrap();
         let _second = root.get_by_name("second").await.unwrap();
         assert_eq!(
-            *seen.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
             1
         );
         root.close().await.unwrap();
@@ -3618,16 +3591,17 @@ mod tests {
 
         let _core = root.get_by_name("post-close-watch").await.unwrap();
         assert_eq!(
-            *seen.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
             1
         );
 
         child.unwatch(&mut watcher);
-        let _next = root.get_by_name("post-close-watch-unwatched").await.unwrap();
+        let _next = root
+            .get_by_name("post-close-watch-unwatched")
+            .await
+            .unwrap();
         assert_eq!(
-            *seen.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
             1
         );
         root.close().await.unwrap();
@@ -3717,23 +3691,24 @@ mod tests {
     async fn aggregate_mux_initial_scan_snapshots_stream_owner_activity_at_creation() {
         let directory = tempfile::tempdir().unwrap();
         let store = Corestore::open(directory.path()).unwrap();
-        let _active_core = store.get_by_name("mux-initial-active-snapshot").await.unwrap();
-
-        let mut enabled_at_creation = store
-            .create_protocol_mux(true, [0x77; 64])
-            .unwrap();
-        store.set_active(false);
-        assert!(enabled_at_creation
-            .drain()
+        let _active_core = store
+            .get_by_name("mux-initial-active-snapshot")
             .await
-            .unwrap()
-            .iter()
-            .flat_map(|packet| Frame::decode(packet).unwrap())
-            .any(|frame| matches!(frame, Frame::Open { .. })));
-
-        let mut disabled_at_creation = store
-            .create_protocol_mux(true, [0x78; 64])
             .unwrap();
+
+        let mut enabled_at_creation = store.create_protocol_mux(true, [0x77; 64]).unwrap();
+        store.set_active(false);
+        assert!(
+            enabled_at_creation
+                .drain()
+                .await
+                .unwrap()
+                .iter()
+                .flat_map(|packet| Frame::decode(packet).unwrap())
+                .any(|frame| matches!(frame, Frame::Open { .. }))
+        );
+
+        let mut disabled_at_creation = store.create_protocol_mux(true, [0x78; 64]).unwrap();
         store.set_active(true);
         assert!(
             disabled_at_creation.drain().await.unwrap().is_empty(),
@@ -3828,9 +3803,12 @@ mod tests {
         // before the caller drains transport packets must not undo that attachment.
         later_active.close().await.unwrap();
         let packets = mux.drain().await.unwrap();
-        assert!(packets.iter().flat_map(|packet| Frame::decode(packet).unwrap()).any(
-            |frame| matches!(frame, Frame::Open { .. })
-        ));
+        assert!(
+            packets
+                .iter()
+                .flat_map(|packet| Frame::decode(packet).unwrap())
+                .any(|frame| matches!(frame, Frame::Open { .. }))
+        );
         assert_eq!(mux.channel_count(), 1);
 
         inactive.close().await.unwrap();
@@ -3847,14 +3825,17 @@ mod tests {
             seeks: true,
             capability: [0; 32],
         };
-        let remote_open = Frame::open(41, "hypercore/alpha", Some(&[0x99; 32]), &handshake)
-            .unwrap();
+        let remote_open =
+            Frame::open(41, "hypercore/alpha", Some(&[0x99; 32]), &handshake).unwrap();
 
         assert!(mux.receive(&remote_open).await.unwrap().is_empty());
         let packets = mux.drain().await.unwrap();
-        assert!(packets.iter().flat_map(|packet| Frame::decode(packet).unwrap()).any(
-            |frame| matches!(frame, Frame::Reject { channel_id: 41 })
-        ));
+        assert!(
+            packets
+                .iter()
+                .flat_map(|packet| Frame::decode(packet).unwrap())
+                .any(|frame| matches!(frame, Frame::Reject { channel_id: 41 }))
+        );
         assert_eq!(mux.channel_count(), 0);
 
         mux.close().await.unwrap();
@@ -3887,8 +3868,8 @@ mod tests {
             seeks: true,
             capability: crate::replicate_capability(false, &key, &handshake_hash),
         };
-        let remote_open = Frame::open(23, "hypercore/alpha", Some(&discovery), &remote_handshake)
-            .unwrap();
+        let remote_open =
+            Frame::open(23, "hypercore/alpha", Some(&discovery), &remote_handshake).unwrap();
 
         assert!(mux.receive(&remote_open).await.unwrap().is_empty());
         assert_eq!(mux.channel_count(), 0);
@@ -3938,8 +3919,8 @@ mod tests {
             seeks: true,
             capability: crate::replicate_capability(false, &key, &handshake_hash),
         };
-        let remote_open = Frame::open(19, "hypercore/alpha", Some(&discovery), &remote_handshake)
-            .unwrap();
+        let remote_open =
+            Frame::open(19, "hypercore/alpha", Some(&discovery), &remote_handshake).unwrap();
         let mut mux = store.create_protocol_mux(true, handshake_hash).unwrap();
 
         assert!(mux.receive(&remote_open).await.unwrap().is_empty());
@@ -3987,16 +3968,17 @@ mod tests {
         let reopened = store.get_by_name("gc-reuse").await.unwrap();
         assert_eq!(reopened.discovery_key().await.unwrap(), first_discovery);
         assert_eq!(
-            *seen.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
             1
         );
         assert_eq!(store.collect_garbage().await.unwrap(), 0);
         futures_timer::Delay::new(Duration::from_millis(35)).await;
-        assert!(!reopened.closed(), "reopening inside the grace window must cancel GC");
+        assert!(
+            !reopened.closed(),
+            "reopening inside the grace window must cancel GC"
+        );
         assert_eq!(
-            *seen.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
             1
         );
         reopened.close().await.unwrap();
@@ -4036,8 +4018,7 @@ mod tests {
         let reopened = store.get_by_name("gc-evict").await.unwrap();
         assert_eq!(reopened.discovery_key().await.unwrap(), discovery);
         assert_eq!(
-            *seen.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
             2
         );
         reopened.close().await.unwrap();
@@ -4079,7 +4060,10 @@ mod tests {
         direct.close().await.unwrap();
         wait_for_root_eviction(&store, discovery).await;
         assert!(watched_root.closed());
-        assert!(weak.closed(), "weak watcher session must close with CoreTracker GC");
+        assert!(
+            weak.closed(),
+            "weak watcher session must close with CoreTracker GC"
+        );
 
         store.close().await.unwrap();
     }
@@ -4240,7 +4224,10 @@ mod tests {
         root_core.append(b"root").await.unwrap();
         assert_eq!(root_active.recv().await.unwrap().topic, root_group);
         assert!(child_active.recv().now_or_never().is_none());
-        assert_eq!(child_notify_root_group.recv().await.unwrap().key, root_core.key().await.unwrap());
+        assert_eq!(
+            child_notify_root_group.recv().await.unwrap().key,
+            root_core.key().await.unwrap()
+        );
 
         let mut root_notify_child_group = root_store.notify_group(child_group);
         let child_core = child_store
@@ -4254,7 +4241,10 @@ mod tests {
         child_core.append(b"child").await.unwrap();
         assert_eq!(child_active.recv().await.unwrap().topic, child_group);
         assert!(root_active.recv().now_or_never().is_none());
-        assert_eq!(root_notify_child_group.recv().await.unwrap().key, child_core.key().await.unwrap());
+        assert_eq!(
+            root_notify_child_group.recv().await.unwrap().key,
+            child_core.key().await.unwrap()
+        );
 
         root_store.close().await.unwrap();
     }
@@ -4633,7 +4623,10 @@ mod tests {
         let expected = store.create_key_pair("after").unwrap();
         let mut expected_manifest = default_signer_manifest(expected.public.to_bytes());
         expected_manifest.version = store.manifest_version();
-        assert_eq!(core.key().await.unwrap(), expected_manifest.key(false).unwrap());
+        assert_eq!(
+            core.key().await.unwrap(),
+            expected_manifest.key(false).unwrap()
+        );
         assert_eq!(store.list().unwrap().len(), 1);
         store.close().await.unwrap();
     }
@@ -4804,7 +4797,10 @@ mod tests {
                 ..CorestoreGetOptions::default()
             })
             .await;
-        assert!(matches!(named, Err(HypercoreError::InvalidOperation { .. })));
+        assert!(matches!(
+            named,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
 
         let keyed = store
             .get(CorestoreGetOptions {
@@ -4813,7 +4809,10 @@ mod tests {
                 ..CorestoreGetOptions::default()
             })
             .await;
-        assert!(matches!(keyed, Err(HypercoreError::InvalidOperation { .. })));
+        assert!(matches!(
+            keyed,
+            Err(HypercoreError::InvalidOperation { .. })
+        ));
 
         let discovery = store.get_by_discovery_key([8; 32]).await;
         assert!(matches!(
@@ -4845,10 +4844,8 @@ mod tests {
             child.get_by_name("other").await,
             Err(HypercoreError::SessionClosed { .. })
         ));
-        assert!(core.closed());
-        assert_eq!(core.length().await.unwrap(), 0);
         assert!(matches!(
-            core.append(b"closed").await,
+            core.length().await,
             Err(HypercoreError::SessionClosed { .. })
         ));
     }

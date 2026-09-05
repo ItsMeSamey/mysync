@@ -97,7 +97,11 @@ mod bitfield;
 mod builder;
 mod common;
 mod core;
-#[cfg(all(feature = "corestore", feature = "shared-core", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "corestore",
+    feature = "shared-core",
+    not(target_arch = "wasm32")
+))]
 mod corestore_api;
 mod crypto;
 mod data;
@@ -110,33 +114,35 @@ mod tree;
 pub use crate::builder::CacheOptionsBuilder;
 pub use crate::builder::HypercoreBuilder;
 pub use crate::common::{HypercoreError, Store};
-#[cfg(all(feature = "corestore", feature = "shared-core", not(target_arch = "wasm32")))]
-pub use crate::corestore_api::{
-    Corestore, CorestoreAuditEntry, CorestoreAuditOptions, CorestoreAuditStats,
-    CorestoreFindingPeers, CorestoreGetOptions, CorestoreGroupActive, CorestoreOptions,
-    CorestoreSessionOptions, CorestoreTreeCacheOptions,
-    CorestoreGroupActiveReceiver, CorestoreGroupNotifyHandle, CorestoreGroupUpdate,
-    CorestoreGroupUpdatesOptions,
-    CorestoreProtocolMux, CorestoreReplicationEvent, CorestoreWatchHandle, CorestoreWatchHook,
-};
 pub use crate::core::{
     AppendOptions, AppendOutcome, ClearOutcome, CompatibilityProfile, GlobalCache, Hypercore, Info,
     MAX_SUGGESTED_BLOCK_SIZE, StorageUsage, TruncateOptions, VerifiedTree,
 };
+#[cfg(all(
+    feature = "corestore",
+    feature = "shared-core",
+    not(target_arch = "wasm32")
+))]
+pub use crate::corestore_api::{
+    Corestore, CorestoreAuditEntry, CorestoreAuditOptions, CorestoreAuditStats,
+    CorestoreFindingPeers, CorestoreGetOptions, CorestoreGroupActive, CorestoreGroupActiveReceiver,
+    CorestoreGroupNotifyHandle, CorestoreGroupUpdate, CorestoreGroupUpdatesOptions,
+    CorestoreOptions, CorestoreProtocolMux, CorestoreReplicationEvent, CorestoreSessionOptions,
+    CorestoreTreeCacheOptions, CorestoreWatchHandle, CorestoreWatchHook,
+};
 pub use crate::crypto::{
     DefaultEncryption, DefaultEncryptionKeys, DefaultEncryptionOptions, Manifest, ManifestPrologue,
-    ManifestSigner, MultiSignature, MultiSignatureProof,
-    MultiSignatureV0, MultiSignatureV0Patch, MultiSignatureV0Proof, PartialKeypair,
-    PartialSignature, assemble_multisig, assemble_multisig_v0, block_encryption_key,
-    default_signer_manifest, discovery_key, generate_signing_key, manifest_hash,
-    replicate_capability, sign, signable_length, verify,
+    ManifestSigner, MultiSignature, MultiSignatureProof, MultiSignatureV0, MultiSignatureV0Patch,
+    MultiSignatureV0Proof, PartialKeypair, PartialSignature, assemble_multisig,
+    assemble_multisig_v0, block_encryption_key, default_signer_manifest, discovery_key,
+    generate_signing_key, manifest_hash, replicate_capability, sign, signable_length, verify,
 };
 pub use crate::id::{decode_id, encode_id, is_valid_id, normalize_id};
 pub use crate::messages::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
-#[cfg(feature = "shared-core")]
-pub use crate::replication::{clear_recovery_peers, set_recovery_peers, tree_hash_from_storage};
 #[cfg(feature = "replication")]
 pub use crate::replication::wants::{SMALL_WANTS, enable};
+#[cfg(feature = "shared-core")]
+pub use crate::replication::{clear_recovery_peers, set_recovery_peers, tree_hash_from_storage};
 #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
 pub use crate::storage::{
     CorestoreAuth, CorestoreConfig, CorestoreHandle, CorestoreHead, CorestoreHints, CorestoreInfo,
@@ -354,7 +360,10 @@ mod manifest_api_tests {
         assert_eq!(
             hypercore_key_from_encoded_with_options(
                 &public_key,
-                HypercoreKeyOptions { compat: true, ..options }
+                HypercoreKeyOptions {
+                    compat: true,
+                    ..options
+                }
             )
             .unwrap(),
             public_key

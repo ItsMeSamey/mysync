@@ -31,6 +31,8 @@ const CRC_SIZE: usize = 4;
 const LEN_PARTIAL_AND_HEADER_INFO_SIZE: usize = 4;
 const LEADER_SIZE: usize = CRC_SIZE + LEN_PARTIAL_AND_HEADER_INFO_SIZE;
 
+type InsertHeaderOutcome = ([bool; 2], Box<[StoreInfo]>, u64);
+
 /// Oplog.
 ///
 /// There are two memory areas for an `Header` in `RandomAccessStorage`: one is the current
@@ -110,16 +112,20 @@ struct ValidateLeaderOutcome<'a> {
 // they change.
 const INITIAL_HEADER_BITS: [bool; 2] = [true, false];
 
+#[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+pub(crate) type LegacyOplogOpen = Option<(Header, Box<[Entry]>)>;
+
 impl Oplog {
     /// Decode the legacy filesystem oplog used by hypercore-storage migration 0.
     ///
     /// The JS migration intentionally ignores the old CRC words and stops at
     /// the first incomplete/invalid entry. Normal core open remains strict and
     /// continues validating checksums through [`Oplog::open`].
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) fn open_legacy_migration(
         oplog: &[u8],
         external_headers: &[u8],
-    ) -> Result<Option<(Header, Box<[Entry]>)>, HypercoreError> {
+    ) -> Result<LegacyOplogOpen, HypercoreError> {
         fn decode_leader(buffer: &[u8]) -> Option<ValidateLeaderOutcome<'_>> {
             let leader = buffer.get(..LEADER_SIZE)?;
             let combined = u32::from_le_bytes(leader[CRC_SIZE..LEADER_SIZE].try_into().ok()?);
@@ -191,6 +197,7 @@ impl Oplog {
     /// legacy Rust/RandomAccess oplog pages. The native Corestore adapter uses
     /// this helper to materialize the existing in-memory storage interface
     /// without duplicating the oplog framing format.
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
     pub(crate) fn materialize_header_infos(
         header: &Header,
     ) -> Result<Box<[StoreInfo]>, HypercoreError> {
@@ -433,9 +440,12 @@ impl Oplog {
     ) -> Result<Entry, HypercoreError> {
         let tree_nodes: Vec<Node> = changeset.nodes.clone();
         let entry: Entry = if changeset.upgraded {
-            let hash = changeset.hash.as_ref().ok_or_else(|| HypercoreError::InvalidOperation {
-                context: "upgraded changeset has no root hash".into(),
-            })?;
+            let hash = changeset
+                .hash
+                .as_ref()
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: "upgraded changeset has no root hash".into(),
+                })?;
             // JS permits the advanced `append(..., { writable: true })` path to
             // commit an unsigned local head. `c.buffer` represents a null signature
             // as a zero-length field, which is the empty boxed slice here.
@@ -629,7 +639,7 @@ impl Oplog {
         current_header_bits: [bool; 2],
         clear_traces: bool,
         external_header_length: u64,
-    ) -> Result<([bool; 2], Box<[StoreInfo]>, u64), HypercoreError> {
+    ) -> Result<InsertHeaderOutcome, HypercoreError> {
         let (oplog_slot, header_bit) =
             Oplog::get_next_header_oplog_slot_and_bit_value(&current_header_bits);
         let mut new_header_bits = current_header_bits;

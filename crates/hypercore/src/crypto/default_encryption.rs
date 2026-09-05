@@ -72,7 +72,7 @@ impl DefaultEncryption {
             hypercore_key,
             options.block,
             options.compat,
-            CompatibilityProfile::Js11_35_2Strict,
+            CompatibilityProfile::Js11_35_3Strict,
         )
     }
 
@@ -136,10 +136,7 @@ impl DefaultEncryption {
     }
 
     /// Derive Hypercore's non-compat block-encryption key.
-    pub fn block_encryption_key(
-        hypercore_key: &[u8; 32],
-        encryption_key: &[u8; 32],
-    ) -> [u8; 32] {
+    pub fn block_encryption_key(hypercore_key: &[u8; 32], encryption_key: &[u8; 32]) -> [u8; 32] {
         hash_batch(&[&DEFAULT_ENCRYPTION_NAMESPACE, hypercore_key, encryption_key])
     }
 
@@ -230,12 +227,7 @@ impl DefaultEncryption {
     }
 
     /// Encrypt one padded Hypercore block in place.
-    pub fn encrypt(
-        &self,
-        index: u64,
-        block: &mut [u8],
-        fork: u64,
-    ) -> Result<(), HypercoreError> {
+    pub fn encrypt(&self, index: u64, block: &mut [u8], fork: u64) -> Result<(), HypercoreError> {
         if self.reload_broken {
             return Err(HypercoreError::InvalidOperation {
                 context: "DefaultEncryption reload produced invalid JS 11.35.2 keys".into(),

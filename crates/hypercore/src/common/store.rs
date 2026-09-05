@@ -43,7 +43,6 @@ pub(crate) enum StoreInfoType {
     Size,
 }
 
-
 /// Immutable storage payload with cheap clones for journals and rollback state.
 /// The boxed slice remains recoverable without copying when the last logical
 /// owner consumes a read result.

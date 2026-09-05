@@ -72,6 +72,10 @@ impl CompactEncoding for ExternalHeader {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "header descriptors are short-lived open-time values; boxing the common inline header would add an unnecessary allocation"
+)]
 pub(crate) enum HeaderDescriptor {
     Inline(Header),
     External(ExternalHeader),
@@ -270,7 +274,8 @@ impl Header {
                 }
             }
             UserDataUndo::Removed { index, entry } => {
-                self.user_data.insert(index.min(self.user_data.len()), entry);
+                self.user_data
+                    .insert(index.min(self.user_data.len()), entry);
             }
             UserDataUndo::Inserted { index } => {
                 if index < self.user_data.len() {

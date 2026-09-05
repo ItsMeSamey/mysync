@@ -3,7 +3,7 @@ use hypercore_schema::Node;
 
 use crate::{HypercoreError, tree::MAX_TREE_INDEX};
 
-//// One signer proof in Hypercore's version 1+ multisignature encoding.
+/// One signer proof in Hypercore's version 1+ multisignature encoding.
 const MAX_COMPACT_ARRAY_LEN: usize = 0x100000;
 
 /// One signer proof in Hypercore's version 1+ multisignature encoding.

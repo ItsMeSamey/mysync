@@ -192,7 +192,7 @@ impl RangeRegistry {
     }
 
     #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.ranges.len()
     }
 }
@@ -323,9 +323,11 @@ impl RequestLease {
         }
         let request = *self
             .request
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.requests
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .detach(request, self.force);
     }
 
@@ -335,10 +337,12 @@ impl RequestLease {
         }
         let mut request = self
             .request
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut requests = self
             .requests
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(next) = requests.update_seek(*request, start, end) else {
             return false;
         };
@@ -438,7 +442,8 @@ impl RangeLease {
             return;
         }
         self.ranges
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .detach(self.id);
     }
 }
@@ -696,7 +701,8 @@ impl Replicator {
     ) -> RequestRef {
         let request = self
             .requests
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .attach_seek(bytes, padding, start, end, force);
         RequestRef::new(request, force, &self.requests)
     }
@@ -709,6 +715,7 @@ impl Replicator {
         self.ranges.clone()
     }
 
+    #[cfg(feature = "corestore")]
     pub(crate) fn idle_for_corestore_gc(&self) -> bool {
         self.peers.is_empty()
             && self.assigned.is_empty()
@@ -731,7 +738,8 @@ impl Replicator {
 
     fn request(&self, request: PendingRequest, force: bool) -> RequestRef {
         self.requests
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .attach(request, force);
         RequestRef::new(request, force, &self.requests)
     }
@@ -742,7 +750,8 @@ impl Replicator {
     ) -> Result<Vec<PendingRequest>, HypercoreError> {
         let mut pending = self
             .requests
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pending();
         let mut seen = pending.iter().copied().collect::<BTreeSet<_>>();
         if self.options.eager_upgrade {
@@ -772,7 +781,8 @@ impl Replicator {
             .unwrap_or(core.length());
         let mut ranges = self
             .ranges
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clamp(core)?;
         if ranges.is_empty() {
             return Ok(pending);
@@ -1055,7 +1065,7 @@ impl Replicator {
     /// Build the final request-id-zero conflict responses Hypercore 11 sends
     /// before closing every opened conflicting channel.
     pub(crate) async fn conflict_responses(
-        &mut self,
+        &self,
         core: &mut Hypercore,
     ) -> Result<Vec<(PeerId, WireMessage)>, HypercoreError> {
         let fork = core.fork();
@@ -1082,10 +1092,7 @@ impl Replicator {
             else {
                 continue;
             };
-            outgoing.push((
-                peer,
-                WireMessage::Data(WireData::from_proof(0, proof)),
-            ));
+            outgoing.push((peer, WireMessage::Data(WireData::from_proof(0, proof))));
         }
         Ok(outgoing)
     }
@@ -1250,6 +1257,7 @@ impl Replicator {
         self.options.push_only = push_only;
     }
 
+    #[cfg(test)]
     pub(crate) fn push_only(&self) -> bool {
         self.options.push_only
     }
@@ -1423,7 +1431,8 @@ impl Replicator {
     /// Mirror JS `replicator.onupgrade()` for a locally published head change.
     pub(crate) fn on_local_upgrade(&mut self, core: &Hypercore) -> Vec<(PeerId, WireMessage)> {
         self.requests
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .complete(PendingRequest::Upgrade);
         self.upgrade_sync_frames(core)
     }
@@ -1474,17 +1483,24 @@ impl Replicator {
         self.options.eager_upgrade
             || self
                 .requests
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .explicit(PendingRequest::Upgrade)
     }
 
     pub(crate) fn stage_completed_reorg(&mut self, batch: ReorgBatch) {
         let fork = batch.changeset.fork;
         self.reorg_owner = None;
-        if self.pending_reorgs.range((fork.saturating_add(1))..).next().is_some() {
+        if self
+            .pending_reorgs
+            .range((fork.saturating_add(1))..)
+            .next()
+            .is_some()
+        {
             return;
         }
-        self.pending_reorgs.retain(|pending_fork, _| *pending_fork >= fork);
+        self.pending_reorgs
+            .retain(|pending_fork, _| *pending_fork >= fork);
         self.pending_reorgs.insert(fork, batch);
     }
 
@@ -1511,7 +1527,8 @@ impl Replicator {
             return Ok(None);
         }
         self.ranges
-            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .reset_after_reorg();
         Ok(Some((new_length, truncated)))
     }
@@ -1558,7 +1575,7 @@ impl Replicator {
         self.peers
             .iter()
             .filter_map(|(id, peer)| {
-                peer.opened.then(|| {
+                peer.opened.then_some({
                     (
                         *id,
                         WireMessage::Request(WireRequest {
@@ -1567,10 +1584,7 @@ impl Replicator {
                             block: None,
                             hash: None,
                             seek: None,
-                            upgrade: Some(RequestUpgrade {
-                                start: 0,
-                                length,
-                            }),
+                            upgrade: Some(RequestUpgrade { start: 0, length }),
                             manifest: false,
                             priority: 0,
                         }),
@@ -1853,7 +1867,8 @@ impl Replicator {
                         }
                     }
                     self.requests
-                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .complete(request);
                 }
 
@@ -1954,7 +1969,8 @@ impl Replicator {
         let include_latest_block = self.options.always_latest_block
             || self
                 .ranges
-                .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .wants_latest_block();
 
         for request in pending.iter().copied() {
@@ -1970,7 +1986,8 @@ impl Replicator {
                 let forced_block = matches!(request, PendingRequest::Get(_))
                     && self
                         .requests
-                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .forced(request);
                 if !forced_block {
                     continue;
@@ -1991,7 +2008,8 @@ impl Replicator {
                 let block_priority = if matches!(request, PendingRequest::Get(_))
                     && self
                         .requests
-                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .explicit(request)
                 {
                     1
@@ -2134,7 +2152,8 @@ impl Replicator {
 
                     let block_priority = if self
                         .requests
-                        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .explicit(*request)
                     {
                         1
@@ -2395,8 +2414,8 @@ mod tests {
 
     #[async_std::test]
     async fn pending_reorg_applies_only_when_explicitly_driven() -> Result<(), HypercoreError> {
-        use crate::{HypercoreBuilder, PartialKeypair, Storage, generate_signing_key};
         use crate::messages::RequestBlock;
+        use crate::{HypercoreBuilder, PartialKeypair, Storage, generate_signing_key};
 
         let signing_key = generate_signing_key();
         let key_pair = PartialKeypair {
@@ -2493,9 +2512,23 @@ mod tests {
         );
         replicator.stage_completed_reorg(batch(2));
         replicator.stage_completed_reorg(batch(1));
-        assert_eq!(replicator.pending_reorgs.keys().copied().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(
+            replicator
+                .pending_reorgs
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
         replicator.stage_completed_reorg(batch(3));
-        assert_eq!(replicator.pending_reorgs.keys().copied().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(
+            replicator
+                .pending_reorgs
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
     }
 
     #[test]

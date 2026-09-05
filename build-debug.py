@@ -18,6 +18,7 @@ APP_NAME = "centeral"
 TUI_APP_NAME = "centeral-tui"
 ANDROID_PLATFORM = "37.2"
 ANDROID_BUILD_TOOLS = "37.0.0"
+ANDROID_NDK_VERSION = "29.0.14206865"
 BUILD_ARCH = "aarch64"
 
 
@@ -97,6 +98,8 @@ def validate_android_packages(sdk: Path) -> None:
         missing.append(f"platforms;android-{ANDROID_PLATFORM}")
     if not (sdk / "build-tools" / ANDROID_BUILD_TOOLS).is_dir():
         missing.append(f"build-tools;{ANDROID_BUILD_TOOLS}")
+    if not (sdk / "ndk" / ANDROID_NDK_VERSION).is_dir():
+        missing.append(f"ndk;{ANDROID_NDK_VERSION}")
     license_file = sdk / "licenses" / "android-sdk-license"
     if missing or not license_file.is_file():
         sdkmanager = next(
@@ -189,13 +192,7 @@ def build_android() -> Path:
     sdk = android_sdk()
     validate_android_packages(sdk)
     java_home = compatible_java_home()
-    configured_ndk = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT")
-    bundled_ndks = sdk / "ndk"
-    has_ndk = bool(configured_ndk and Path(configured_ndk).is_dir()) or (
-        bundled_ndks.is_dir() and any(path.is_dir() for path in bundled_ndks.iterdir())
-    ) or (sdk / "ndk-bundle").is_dir()
-    if not has_ndk:
-        fail("Android NDK not found; install it with Android SDK Manager or set ANDROID_NDK_HOME")
+    ndk_home = sdk / "ndk" / ANDROID_NDK_VERSION
     require("cargo", "Install Rust from https://rustup.rs")
     result = subprocess.run(
         ["cargo", "ndk", "--version"], capture_output=True, text=True
@@ -208,6 +205,8 @@ def build_android() -> Path:
     gradle_env = os.environ.copy()
     gradle_env["ANDROID_HOME"] = str(sdk)
     gradle_env["ANDROID_SDK_ROOT"] = str(sdk)
+    gradle_env["ANDROID_NDK_HOME"] = str(ndk_home)
+    gradle_env["ANDROID_NDK_ROOT"] = str(ndk_home)
     gradle_env["JAVA_HOME"] = str(java_home)
     gradle_env["PATH"] = str(java_home / "bin") + os.pathsep + gradle_env.get("PATH", "")
     artifact = ROOT / "android" / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"

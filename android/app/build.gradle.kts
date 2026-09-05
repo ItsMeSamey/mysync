@@ -6,6 +6,7 @@ plugins {
 }
 
 val centeralAndroidAbi = providers.gradleProperty("centeralAndroidAbi").orElse("arm64-v8a")
+val centeralNdkVersion = "29.0.14206865"
 
 android {
     namespace = "com.smallthingz.centeral"
@@ -13,6 +14,7 @@ android {
         version = release(37) { minorApiLevel = 2 }
     }
     buildToolsVersion = "37.0.0"
+    ndkVersion = centeralNdkVersion
 
     defaultConfig {
         applicationId = "com.smallthingz.centeral"
@@ -48,6 +50,7 @@ android {
 
 val rustJniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
 val repositoryDir = rootProject.projectDir.parentFile
+val selectedNdkDirectory = androidComponents.sdkComponents.ndkDirectory
 val selectedAndroidAbi = centeralAndroidAbi.get()
 val staleRustJniDirs = listOf(
     rustJniLibsDir.dir("arm64-v8a").asFile,
@@ -56,7 +59,15 @@ val staleRustJniDirs = listOf(
 
 fun registerRustBuildTask(name: String, profileArgs: List<String>) =
     tasks.register<Exec>(name) {
-        doFirst { staleRustJniDirs.forEach { it.deleteRecursively() } }
+        doFirst {
+            staleRustJniDirs.forEach { it.deleteRecursively() }
+            val ndkHome = selectedNdkDirectory.get().asFile
+            check(ndkHome.name == centeralNdkVersion) {
+                "Expected Android NDK $centeralNdkVersion, got ${ndkHome.name}"
+            }
+            environment("ANDROID_NDK_HOME", ndkHome.absolutePath)
+            environment("ANDROID_NDK_ROOT", ndkHome.absolutePath)
+        }
         workingDir(repositoryDir)
         commandLine(
             listOf(

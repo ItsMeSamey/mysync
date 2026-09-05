@@ -80,4 +80,6 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 - Under Desktop Commander, Gradle can inherit a JVM user home different from
   `$HOME`; use explicit writable Gradle/Android user-home state and keep generated
   Android/Gradle files out of the repository.
+- Android builds pin stable NDK 29.0.14206865. Feed cargo-ndk the AGP-selected
+  `sdkComponents.ndkDirectory`; do not inherit an arbitrary host NDK override.
 - Desktop UI changes must be checked at the 520x480 logical minimum; keep modal action rows visible without relying on content that clips below the window.

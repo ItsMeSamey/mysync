@@ -1846,6 +1846,61 @@ fn named_creation_shard(name: &str) -> usize {
     (hash as usize) & 15
 }
 
+fn increment_nonzero(counter: &AtomicUsize) -> bool {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            if current == 0 {
+                None
+            } else {
+                current.checked_add(1)
+            }
+        })
+        .is_ok()
+}
+
+#[derive(Debug)]
+struct NamedBranchReservation {
+    family: Arc<SessionFamily>,
+    name: String,
+    branch: Arc<BranchState>,
+    active: bool,
+}
+
+impl NamedBranchReservation {
+    fn new(family: Arc<SessionFamily>, name: &str, branch: Arc<BranchState>) -> Self {
+        Self {
+            family,
+            name: name.to_owned(),
+            branch,
+            active: true,
+        }
+    }
+
+    fn commit(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for NamedBranchReservation {
+    fn drop(&mut self) {
+        if !self.active || decrement_nonzero(&self.branch.open_handles) != Some(0) {
+            return;
+        }
+        let mut named = self
+            .family
+            .named
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if named
+            .get(&self.name)
+            .and_then(Weak::upgrade)
+            .is_some_and(|candidate| Arc::ptr_eq(&candidate, &self.branch))
+        {
+            named.remove(&self.name);
+        }
+    }
+}
+
 fn decrement_nonzero(counter: &AtomicUsize) -> Option<usize> {
     counter
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -4588,6 +4643,7 @@ impl SharedCore {
         // Hypercore JS gives an explicit storage atom precedence over `name` and
         // `snapshot`. Reusing the same atom must share the already atomized state
         // instead of creating a chained clone whose head would be flushed twice.
+        let mut named_reservation = None;
         let (
             state,
             kind,
@@ -4666,7 +4722,8 @@ impl SharedCore {
         } else if let Some(name) = options.name.as_deref() {
             // In JS, `snapshot` is a session capability layered on top of a
             // named state. It must not discard the name/state selection.
-            let branch = self.named_branch(name, options.overwrite).await?;
+            let (branch, reservation) = self.named_branch(name, options.overwrite).await?;
+            named_reservation = Some(reservation);
             if options.snapshot {
                 let core = branch.core.lock().await;
                 let length = core.length();
@@ -4894,10 +4951,12 @@ impl SharedCore {
                 context: "Hypercore session is closed".into(),
             });
         }
-        if kind == SessionKind::Named
-            && let Some(branch) = branch.as_ref()
-        {
-            branch.open_handles.fetch_add(1, Ordering::AcqRel);
+        if kind == SessionKind::Named {
+            if let Some(reservation) = named_reservation.take() {
+                reservation.commit();
+            } else if let Some(branch) = branch.as_ref() {
+                branch.open_handles.fetch_add(1, Ordering::AcqRel);
+            }
         }
         let session_name = if kind == SessionKind::Named {
             options.name.clone()
@@ -5242,7 +5301,7 @@ impl SharedCore {
         &self,
         name: &str,
         overwrite: bool,
-    ) -> Result<Arc<BranchState>, HypercoreError> {
+    ) -> Result<(Arc<BranchState>, NamedBranchReservation), HypercoreError> {
         let _creation = self.family.named_creation[named_creation_shard(name)]
             .lock()
             .await;
@@ -5254,16 +5313,21 @@ impl SharedCore {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(branch) = named.get(name).and_then(Weak::upgrade)
-                && branch.open_handles.load(Ordering::Acquire) != 0
+                && increment_nonzero(&branch.open_handles)
             {
-                return Ok(branch);
+                let reservation =
+                    NamedBranchReservation::new(self.family.clone(), name, branch.clone());
+                return Ok((branch, reservation));
             }
             named.remove(name);
         }
 
         #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
         if self.state.lock().await.storage.is_corestore() {
-            return self.named_corestore_branch(name, overwrite).await;
+            let branch = self.named_corestore_branch(name, overwrite).await?;
+            let reservation =
+                NamedBranchReservation::new(self.family.clone(), name, branch.clone());
+            return Ok((branch, reservation));
         }
 
         let (
@@ -5401,7 +5465,7 @@ impl SharedCore {
         let branch = Arc::new(BranchState {
             core: Arc::new(Mutex::new(core)),
             native_corestore: false,
-            open_handles: AtomicUsize::new(0),
+            open_handles: AtomicUsize::new(1),
             atomic_default: false,
             // An existing named branch without readable dependency metadata must not
             // inherit the parent's current length. The parent may have advanced on a
@@ -5504,7 +5568,8 @@ impl SharedCore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(name.to_owned(), Arc::downgrade(&branch));
         }
-        Ok(branch)
+        let reservation = NamedBranchReservation::new(self.family.clone(), name, branch.clone());
+        Ok((branch, reservation))
     }
 
     #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
@@ -5569,7 +5634,7 @@ impl SharedCore {
         let branch = Arc::new(BranchState {
             core: Arc::new(Mutex::new(core)),
             native_corestore: true,
-            open_handles: AtomicUsize::new(0),
+            open_handles: AtomicUsize::new(1),
             atomic_default: false,
             base_length: AtomicU64::new(base_length),
             base_fork: AtomicU64::new(base_fork),
@@ -13917,6 +13982,38 @@ mod tests {
 
         first.append(b"shared").await.unwrap();
         assert_eq!(second.get(1).await.unwrap(), Some(b"shared".to_vec()));
+    }
+
+    #[cfg(all(feature = "corestore", not(target_arch = "wasm32")))]
+    #[async_std::test]
+    async fn concurrent_corestore_named_sessions_share_one_branch() {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = crate::CorestoreHandle::open(directory.path()).unwrap();
+        let storage = Storage::new_corestore(&handle, None).await.unwrap();
+        let core = SharedCore::from(HypercoreBuilder::new(storage).build().await.unwrap());
+
+        let root_guard = core.family.root.lock().await;
+        let create = |core: SharedCore| async move {
+            core.session(SessionOptions {
+                name: Some("same-corestore".into()),
+                ..SessionOptions::default()
+            })
+            .await
+            .unwrap()
+        };
+        let first = async_std::task::spawn(create(core.clone()));
+        let second = async_std::task::spawn(create(core.clone()));
+        for _ in 0..32 {
+            async_std::task::yield_now().await;
+        }
+        drop(root_guard);
+
+        let first = first.await;
+        let second = second.await;
+        assert!(Arc::ptr_eq(
+            first.branch.as_ref().unwrap(),
+            second.branch.as_ref().unwrap()
+        ));
     }
 
     #[async_std::test]

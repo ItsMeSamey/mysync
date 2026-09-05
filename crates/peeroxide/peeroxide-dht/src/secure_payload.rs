@@ -12,9 +12,9 @@
 
 #![allow(missing_docs)]
 
+use crypto_secretbox::aead::{AeadInPlace, KeyInit as AeadKeyInit};
+use crypto_secretbox::{Nonce, Tag, XSalsa20Poly1305};
 use rand::Rng;
-use xsalsa20poly1305::aead::{AeadInPlace, KeyInit as AeadKeyInit};
-use xsalsa20poly1305::{Nonce, Tag, XSalsa20Poly1305};
 
 use crate::compact_encoding::EncodingError;
 use crate::hyperdht_messages::{self, HolepunchPayload};

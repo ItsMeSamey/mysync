@@ -23,12 +23,12 @@ use std::time::Duration;
 use blake2::Blake2bMac;
 use blake2::digest::consts::U32;
 use blake2::digest::{KeyInit as BlakeKeyInit, Mac};
+use crypto_secretbox::aead::{AeadInPlace, KeyInit as AeadKeyInit};
+use crypto_secretbox::{Nonce, Tag, XSalsa20Poly1305};
 use rand::Rng;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tracing::debug;
-use xsalsa20poly1305::aead::{AeadInPlace, KeyInit as AeadKeyInit};
-use xsalsa20poly1305::{Nonce, Tag, XSalsa20Poly1305};
 
 use crate::crypto;
 use crate::noise::{self, Keypair, NoiseError};

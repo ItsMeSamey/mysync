@@ -13175,6 +13175,14 @@ fn parse_pairing_invite(payload: &str) -> Result<ParsedPairingInvite, String> {
                 .and_then(|value| value.as_str())
                 .ok_or_else(|| "invite is missing its code".to_string())?,
         )?;
+        if let Some(expires_at) = value.get("expires_at") {
+            let expires_at = expires_at
+                .as_u64()
+                .ok_or_else(|| "invite contains an invalid expiration time".to_string())?;
+            if expires_at <= unix_millis() {
+                return Err("device invite has expired".into());
+            }
+        }
         let endpoints = value
             .get("endpoints")
             .and_then(|value| value.as_array())
@@ -21507,14 +21515,15 @@ mod tests {
         let code = parse_pairing_invite("CNT-AAAA-BBBB-CCCC-DDDD-EEEE").unwrap();
         assert_eq!(code.code, "CNT-AAAA-BBBB-CCCC-DDDD-EEEE");
         assert!(code.account_key.is_none());
-        let payload = serde_json::json!({
-            "type": "centeral_device_invite",
-            "account_public_key": hex::encode([1u8; 32]),
-            "device_public_key": hex::encode([2u8; 32]),
-            "code": "cnt-dddd-eeee-ffff-0000-1111",
-            "endpoints": ["127.0.0.1:1234"]
-        })
-        .to_string();
+        let payload = DeviceInvite {
+            account_public_key: hex::encode([1u8; 32]),
+            device_public_key: hex::encode([2u8; 32]),
+            code: "CNT-DDDD-EEEE-FFFF-0000-1111".into(),
+            expires_at: unix_millis() + 60_000,
+            endpoints: vec!["127.0.0.1:1234".into()],
+        }
+        .pairing_payload()
+        .unwrap();
         let parsed = parse_pairing_invite(&payload).unwrap();
         assert_eq!(parsed.account_key, Some([1u8; 32]));
         assert_eq!(parsed.device_key, Some([2u8; 32]));
@@ -21557,6 +21566,31 @@ mod tests {
                 r#"{"type":"centeral_device_invite","code":"CNT-A","device_public_key":"00"}"#
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn pairing_invite_parser_rejects_expired_or_malformed_expiration() {
+        let expired = serde_json::json!({
+            "type": "centeral_device_invite",
+            "code": "CNT-AAAA-BBBB-CCCC-DDDD-EEEE",
+            "expires_at": unix_millis().saturating_sub(1),
+        })
+        .to_string();
+        assert_eq!(
+            parse_pairing_invite(&expired).unwrap_err(),
+            "device invite has expired"
+        );
+
+        let malformed = serde_json::json!({
+            "type": "centeral_device_invite",
+            "code": "CNT-AAAA-BBBB-CCCC-DDDD-EEEE",
+            "expires_at": "later",
+        })
+        .to_string();
+        assert_eq!(
+            parse_pairing_invite(&malformed).unwrap_err(),
+            "invite contains an invalid expiration time"
         );
     }
 

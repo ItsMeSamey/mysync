@@ -121,6 +121,33 @@ pub struct DeviceInvite {
     pub endpoints: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct DeviceInvitePayload<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    account_public_key: &'a str,
+    device_public_key: &'a str,
+    code: &'a str,
+    expires_at: u64,
+    endpoints: &'a [String],
+}
+
+impl DeviceInvite {
+    /// Serializes the canonical payload used by QR codes, copy/paste pairing,
+    /// and all Centeral frontends. Keep this in the SDK so UIs cannot drift
+    /// into subtly different invite formats.
+    pub fn pairing_payload(&self) -> serde_json::Result<String> {
+        serde_json::to_string(&DeviceInvitePayload {
+            kind: "centeral_device_invite",
+            account_public_key: &self.account_public_key,
+            device_public_key: &self.device_public_key,
+            code: &self.code,
+            expires_at: self.expires_at,
+            endpoints: &self.endpoints,
+        })
+    }
+}
+
 /// A device waiting for explicit approval from an existing account device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DevicePairingRequestRecord {
@@ -581,6 +608,25 @@ mod tests {
         assert!(validate_resource_id("../../still-not-a-path"));
         assert!(!validate_app_id(""));
         assert!(!validate_resource_id(""));
+    }
+
+    #[test]
+    fn device_invite_pairing_payload_has_one_canonical_wire_shape() {
+        let invite = DeviceInvite {
+            account_public_key: "aa".repeat(32),
+            device_public_key: "bb".repeat(32),
+            code: "CNT-AAAA-BBBB-CCCC-DDDD-EEEE".into(),
+            expires_at: 42,
+            endpoints: vec!["127.0.0.1:1234".into()],
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(&invite.pairing_payload().unwrap()).unwrap();
+        assert_eq!(payload["type"], "centeral_device_invite");
+        assert_eq!(payload["account_public_key"], invite.account_public_key);
+        assert_eq!(payload["device_public_key"], invite.device_public_key);
+        assert_eq!(payload["code"], invite.code);
+        assert_eq!(payload["expires_at"], 42);
+        assert_eq!(payload["endpoints"][0], "127.0.0.1:1234");
     }
 
     #[test]

@@ -168,14 +168,9 @@ async fn live_physical_android_device_pairs_with_host() {
         .unwrap();
     eprintln!("Pairing endpoint hints: {:?}", invite.endpoints);
 
-    let invite_json = serde_json::json!({
-        "type": "centeral_device_invite",
-        "account_public_key": invite.account_public_key,
-        "device_public_key": invite.device_public_key,
-        "code": invite.code,
-        "endpoints": invite.endpoints,
-    })
-    .to_string();
+    let invite_json = invite
+        .pairing_payload()
+        .expect("device invite should serialize to canonical pairing payload");
 
     let invite_b64 = base64_encode(invite_json.as_bytes());
 

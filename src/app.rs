@@ -2923,27 +2923,50 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 .on_press_maybe(state.pending_operation.is_none().then_some(Message::Logout)),
         ),
     };
-    let mut content = column![text(title).size(18), rule::horizontal(1), body,].spacing(12);
+    let mut modal_body = column![body].spacing(12);
     if let Some(error) = &state.modal_error {
-        content = content.push(
+        modal_body = modal_body.push(
             container(text(error).size(12).style(text::danger))
                 .padding([8, 10])
                 .width(Length::Fill)
                 .style(inline_error_style),
         );
     }
-    content = content.push(rule::horizontal(1)).push(
-        row![
-            Space::new().width(Length::Fill),
-            button("Cancel")
-                .style(button::text)
-                .on_press(Message::CloseModal),
-            primary
+    let footer = row![
+        Space::new().width(Length::Fill),
+        button("Cancel")
+            .style(button::text)
+            .on_press(Message::CloseModal),
+        primary
+    ]
+    .spacing(8)
+    .align_y(alignment::Vertical::Center);
+    let content = if matches!(modal, Modal::AddDevice) {
+        column![
+            text(title).size(18),
+            rule::horizontal(1),
+            scrollable(modal_body).height(Length::Fill),
+            rule::horizontal(1),
+            footer
         ]
-        .spacing(8)
-        .align_y(alignment::Vertical::Center),
-    );
-    mouse_area(container(content).padding(16).width(440).style(modal_style)).into()
+        .spacing(12)
+    } else {
+        column![
+            text(title).size(18),
+            rule::horizontal(1),
+            modal_body,
+            rule::horizontal(1),
+            footer
+        ]
+        .spacing(12)
+    };
+    let panel = container(content).padding(16).width(440).style(modal_style);
+    let panel = if matches!(modal, Modal::AddDevice) {
+        panel.height(Length::Fill).max_height(600)
+    } else {
+        panel
+    };
+    mouse_area(panel).into()
 }
 
 fn export_secret_modal(state: &State) -> Element<'_, Message> {

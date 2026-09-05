@@ -1,19 +1,19 @@
 //! Native management interface for the Centeral provider.
 
 use centeral_sdk::protocol::{
-    ConnectionPolicy, ConnectionStatus, DeviceRecord, GroupRecord, GroupRole, ResourceKind, Target,
-    TunnelTransport,
+    ConnectionPolicy, ConnectionStatus, DeviceInvite as ProtocolDeviceInvite, DeviceRecord,
+    GroupRecord, GroupRole, ResourceKind, Target, TunnelTransport,
 };
 use futures::{SinkExt, StreamExt};
 use iced::widget::{
     Space, button, column, container, mouse_area, opaque, qr_code, responsive, row, rule,
-    scrollable, stack, text, text_input,
+    scrollable, stack, svg, text, text_input,
 };
 use iced::{
     Border, Color, Element, Length, Shadow, Subscription, Task, Theme, Vector, alignment,
     theme::Palette,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use centeral::{account, net, service};
 
@@ -77,18 +77,48 @@ pub enum Modal {
 #[derive(Clone, Debug)]
 pub struct SystemAppearance {
     dark: bool,
+    high_contrast: bool,
+    reduced_motion: bool,
     accent: Color,
 }
 
 pub struct DeviceInvite {
     payload: String,
+    code: String,
+    expires_at: u64,
     qr: Option<qr_code::Data>,
 }
 
 impl DeviceInvite {
-    fn new(payload: String) -> Self {
+    fn from_protocol(invite: ProtocolDeviceInvite) -> Result<Self, String> {
+        let payload = invite
+            .pairing_payload()
+            .map_err(|error| error.to_string())?;
         let qr = qr_code::Data::new(payload.as_bytes()).ok();
-        Self { payload, qr }
+        Ok(Self {
+            payload,
+            code: invite.code,
+            expires_at: invite.expires_at,
+            qr,
+        })
+    }
+
+    fn expired(&self) -> bool {
+        self.expires_at <= unix_millis()
+    }
+
+    fn remaining_label(&self) -> String {
+        let seconds = self
+            .expires_at
+            .saturating_sub(unix_millis())
+            .div_ceil(1_000);
+        if seconds == 0 {
+            "Expired".into()
+        } else if seconds >= 60 {
+            format!("Expires in {}m {:02}s", seconds / 60, seconds % 60)
+        } else {
+            format!("Expires in {seconds}s")
+        }
     }
 }
 
@@ -116,6 +146,8 @@ pub struct State {
     pub modal_error: Option<String>,
     pub theme_mode: ThemeMode,
     pub system_dark: bool,
+    pub high_contrast: bool,
+    pub reduced_motion: bool,
     pub accent: Color,
     pub status: Option<(String, bool)>,
     pub selected_app: Option<String>,
@@ -191,6 +223,7 @@ pub enum Message {
     CreateGroup,
     ExposeTunnel,
     CreateDeviceInvite,
+    DeviceInviteCreated(Result<ProtocolDeviceInvite, String>),
     JoinDevice,
     RestoreAccount,
     RevealSecret,
@@ -224,6 +257,12 @@ async fn start_account_swarm(
 }
 
 pub fn boot() -> (State, Task<Message>) {
+    let appearance = mundy::Preferences::once_blocking(
+        mundy::Interest::All,
+        std::time::Duration::from_millis(150),
+    )
+    .map(system_appearance)
+    .unwrap_or_else(default_system_appearance);
     let data_root = directories::BaseDirs::new()
         .map(|dirs| dirs.data_dir().join("centeral"))
         .unwrap_or_else(|| std::path::PathBuf::from("./data"));
@@ -277,8 +316,10 @@ pub fn boot() -> (State, Task<Message>) {
         modal: None,
         modal_error: None,
         theme_mode: ThemeMode::System,
-        system_dark: true,
-        accent: Theme::Dark.palette().primary,
+        system_dark: appearance.dark,
+        high_contrast: appearance.high_contrast,
+        reduced_motion: appearance.reduced_motion,
+        accent: appearance.accent,
         status: account_error.map(|error| (format!("Account: {error}"), false)),
         app_search: String::new(),
         account_search: String::new(),
@@ -528,7 +569,14 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::SystemAppearance(appearance) => {
             state.system_dark = appearance.dark;
+            state.high_contrast = appearance.high_contrast;
+            state.reduced_motion = appearance.reduced_motion;
             state.accent = appearance.accent;
+            if state.reduced_motion {
+                state.page_transition = 1.0;
+                state.navigation_transition = 1.0;
+                sync_navigation_highlights(state);
+            }
             Task::none()
         }
         Message::AnimationTick => {
@@ -550,12 +598,18 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::NavigationHovered(tab) => {
             state.hovered_navigation = tab;
+            if state.reduced_motion {
+                sync_navigation_highlights(state);
+            }
             Task::none()
         }
         Message::TabChanged(tab) => {
             state.tab = tab;
             state.navigation_open = false;
-            state.page_transition = 0.0;
+            state.page_transition = if state.reduced_motion { 1.0 } else { 0.0 };
+            if state.reduced_motion {
+                sync_navigation_highlights(state);
+            }
             Task::none()
         }
         Message::ThemeChanged(mode) => {
@@ -565,7 +619,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::ToggleNavigation => {
             state.navigation_open = !state.navigation_open;
             if state.navigation_open {
-                state.navigation_transition = 0.0;
+                state.navigation_transition = if state.reduced_motion { 1.0 } else { 0.0 };
             }
             Task::none()
         }
@@ -676,13 +730,28 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 ),
             )
         }
-        Message::CreateDeviceInvite => begin_management_operation(
-            state,
-            "Creating device invite",
-            Task::perform(create_device_invite(), |result| {
-                Message::AsyncFinished(result.map(|code| format!("INVITE:{code}")))
-            }),
-        ),
+        Message::CreateDeviceInvite => {
+            if state.swarm.is_none() || state.service_runtime.is_none() {
+                return validation_error(
+                    state,
+                    "Peer networking must be online before creating a device invite",
+                );
+            }
+            state.pending_operation = Some("Creating device invite");
+            state.modal_error = None;
+            Task::perform(create_device_invite(), Message::DeviceInviteCreated)
+        }
+        Message::DeviceInviteCreated(result) => {
+            state.pending_operation = None;
+            match result.and_then(DeviceInvite::from_protocol) {
+                Ok(invite) => {
+                    state.modal_error = None;
+                    state.current_invite = Some(invite);
+                }
+                Err(error) => state.modal_error = Some(error),
+            }
+            Task::none()
+        }
         Message::JoinDevice => {
             if state.pending_operation.is_some() {
                 return Task::none();
@@ -856,12 +925,8 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             match result {
                 Ok(message) => {
                     state.modal_error = None;
-                    if let Some(code) = message.strip_prefix("INVITE:") {
-                        state.current_invite = Some(DeviceInvite::new(code.into()));
-                    } else {
-                        state.modal = None;
-                        state.status = Some((message, true));
-                    }
+                    state.modal = None;
+                    state.status = Some((message, true));
                     state.snapshot = service::load_ui_snapshot(&state.base_path);
                     state.peer_key_input.clear();
                     state.peer_name_input.clear();
@@ -1058,21 +1123,12 @@ async fn expose_tunnel(
     Ok(format!("{name} exposed"))
 }
 
-async fn create_device_invite() -> Result<String, String> {
-    let invite = management_client()
+async fn create_device_invite() -> Result<ProtocolDeviceInvite, String> {
+    management_client()
         .await?
         .create_device_invite(std::time::Duration::from_secs(15 * 60))
         .await
-        .map_err(|error| error.to_string())?;
-    serde_json::to_string(&serde_json::json!({
-        "type": "centeral_device_invite",
-        "account_public_key": invite.account_public_key,
-        "device_public_key": invite.device_public_key,
-        "code": invite.code,
-        "expires_at": invite.expires_at,
-        "endpoints": invite.endpoints,
-    }))
-    .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())
 }
 
 async fn join_device(
@@ -1445,9 +1501,7 @@ fn navigation_button<'a>(state: &State, tab: Tab, label: &'a str) -> Element<'a,
     let highlight = state.navigation_highlights[tab.index()];
     let control = button(
         row![
-            container(text(tab_symbol(tab)).size(13))
-                .width(22)
-                .center_x(22),
+            container(tab_icon(tab, highlight)).width(22).center_x(22),
             text(label).size(13)
         ]
         .spacing(8)
@@ -1465,14 +1519,36 @@ fn navigation_button<'a>(state: &State, tab: Tab, label: &'a str) -> Element<'a,
         .into()
 }
 
-fn tab_symbol(tab: Tab) -> &'static str {
-    match tab {
-        Tab::Overview => "⌂",
-        Tab::Apps => "▦",
-        Tab::People => "♙",
-        Tab::Tunnels => "⇄",
-        Tab::Account => "●",
-    }
+fn tab_icon(tab: Tab, highlight: f32) -> Element<'static, Message> {
+    static OVERVIEW: OnceLock<svg::Handle> = OnceLock::new();
+    static APPS: OnceLock<svg::Handle> = OnceLock::new();
+    static PEOPLE: OnceLock<svg::Handle> = OnceLock::new();
+    static TUNNELS: OnceLock<svg::Handle> = OnceLock::new();
+    static ACCOUNT: OnceLock<svg::Handle> = OnceLock::new();
+    let (slot, source): (&OnceLock<svg::Handle>, &'static [u8]) = match tab {
+        Tab::Overview => (&OVERVIEW, br#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round' d='M3.5 10.5 12 3.5l8.5 7v9h-6v-5h-5v5h-6z'/></svg>"#),
+        Tab::Apps => (&APPS, br#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><g fill='none' stroke='black' stroke-width='1.8'><rect x='3.5' y='3.5' width='6.5' height='6.5' rx='1.2'/><rect x='14' y='3.5' width='6.5' height='6.5' rx='1.2'/><rect x='3.5' y='14' width='6.5' height='6.5' rx='1.2'/><rect x='14' y='14' width='6.5' height='6.5' rx='1.2'/></g></svg>"#),
+        Tab::People => (&PEOPLE, br#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><g fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'><circle cx='9' cy='8' r='3.2'/><path d='M3.5 19.5c.4-4 2.4-6 5.5-6s5.1 2 5.5 6'/><circle cx='17.3' cy='9.2' r='2.3'/><path d='M15.7 14.2c2.8-.4 4.5 1.2 4.8 4.1'/></g></svg>"#),
+        Tab::Tunnels => (&TUNNELS, br#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><g fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 8h13'/><path d='m14 4 4 4-4 4'/><path d='M20 16H7'/><path d='m10 12-4 4 4 4'/></g></svg>"#),
+        Tab::Account => (&ACCOUNT, br#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><g fill='none' stroke='black' stroke-width='1.8'><circle cx='12' cy='8' r='3.5'/><path stroke-linecap='round' d='M5 20c.5-4.5 2.8-6.8 7-6.8s6.5 2.3 7 6.8'/></g></svg>"#),
+    };
+    let handle = slot
+        .get_or_init(|| svg::Handle::from_memory(source))
+        .clone();
+    svg(handle)
+        .width(16)
+        .height(16)
+        .style(move |theme, _| {
+            let tones = ui_tones(theme);
+            svg::Style {
+                color: Some(mix_color(
+                    tones.muted,
+                    tones.text,
+                    highlight.clamp(0.0, 1.0),
+                )),
+            }
+        })
+        .into()
 }
 
 fn view_page_header(state: &State) -> Element<'_, Message> {
@@ -2729,24 +2805,32 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                     .then_some(Message::ExposeTunnel),
             ),
         ),
-        Modal::AddDevice => (
-            "Add Device",
-            add_device_modal(state),
-            if state.current_invite.is_some() {
-                button("Done")
+        Modal::AddDevice => {
+            let active_invite = state
+                .current_invite
+                .as_ref()
+                .is_some_and(|invite| !invite.expired());
+            let can_create = state.pending_operation.is_none()
+                && state.swarm.is_some()
+                && state.service_runtime.is_some();
+            (
+                "Add Device",
+                add_device_modal(state),
+                if active_invite {
+                    button("Done")
+                        .style(button::primary)
+                        .on_press(Message::CloseModal)
+                } else {
+                    button(if state.current_invite.is_some() {
+                        "Create new invite"
+                    } else {
+                        "Create invite"
+                    })
                     .style(button::primary)
-                    .on_press(Message::CloseModal)
-            } else {
-                button("Create Invite")
-                    .style(button::primary)
-                    .on_press_maybe(
-                        state
-                            .pending_operation
-                            .is_none()
-                            .then_some(Message::CreateDeviceInvite),
-                    )
-            },
-        ),
+                    .on_press_maybe(can_create.then_some(Message::CreateDeviceInvite))
+                },
+            )
+        }
         Modal::JoinDevice => (
             if matches!(state.screen, Screen::Welcome) {
                 "Connect to a Device"
@@ -2836,7 +2920,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 .on_press_maybe(state.pending_operation.is_none().then_some(Message::Logout)),
         ),
     };
-    let mut content = column![text(title).size(18), rule::horizontal(1), body,].spacing(18);
+    let mut content = column![text(title).size(18), rule::horizontal(1), body,].spacing(12);
     if let Some(error) = &state.modal_error {
         content = content.push(
             container(text(error).size(12).style(text::danger))
@@ -2856,7 +2940,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
         .spacing(8)
         .align_y(alignment::Vertical::Center),
     );
-    mouse_area(container(content).padding(24).width(440).style(modal_style)).into()
+    mouse_area(container(content).padding(16).width(440).style(modal_style)).into()
 }
 
 fn export_secret_modal(state: &State) -> Element<'_, Message> {
@@ -2887,45 +2971,72 @@ fn export_secret_modal(state: &State) -> Element<'_, Message> {
 fn add_device_modal(state: &State) -> Element<'_, Message> {
     if let Some(invite) = &state.current_invite {
         let qr: Element<'_, Message> = match &invite.qr {
-            Some(data) => container(qr_code(data).total_size(196))
-                .padding(12)
+            Some(data) => container(qr_code(data).total_size(120))
+                .padding(8)
                 .style(qr_style)
                 .into(),
             None => empty("Could not render the QR code."),
         };
+        let expired = invite.expired();
         column![
             container(qr).width(Length::Fill).center_x(Length::Fill),
-            container(
-                text(invite_display_code(&invite.payload))
-                    .font(iced::Font::MONOSPACE)
-                    .size(16)
-            )
-            .width(Length::Fill)
-            .padding(18)
-            .center_x(Length::Fill)
-            .style(surface_style),
-            text("Single use · expires in 15 minutes")
+            container(text(&invite.code).font(iced::Font::MONOSPACE).size(15))
+                .width(Length::Fill)
+                .padding(14)
+                .center_x(Length::Fill)
+                .style(surface_style),
+            row![
+                text(invite.remaining_label()).size(11).style(if expired {
+                    text::danger
+                } else {
+                    text::secondary
+                }),
+                Space::new().width(Length::Fill),
+                text("Single use").size(11).style(text::secondary),
+            ]
+            .align_y(alignment::Vertical::Center),
+            row![
+                button("Copy code")
+                    .style(subtle_button_style)
+                    .on_press_maybe((!expired).then(|| Message::CopyText(invite.code.clone()))),
+                button("Copy invite")
+                    .style(subtle_button_style)
+                    .on_press_maybe((!expired).then(|| Message::CopyText(invite.payload.clone()))),
+            ]
+            .spacing(8),
+            if expired {
+                text("This invite has expired. Create a new one before pairing.")
+                    .size(11)
+                    .style(text::danger)
+            } else {
+                text(
+                    "Scan the QR for direct endpoint hints, or enter the code on the other device.",
+                )
                 .size(11)
                 .style(text::secondary)
+            },
         ]
-        .spacing(14)
+        .spacing(8)
+        .into()
+    } else if state.swarm.is_none() || state.service_runtime.is_none() {
+        column![
+            text("Peer networking is not ready yet.").size(12),
+            text("Device invites are only created when the peer network is online, so every displayed QR is immediately usable.")
+                .size(11)
+                .style(text::secondary),
+        ]
+        .spacing(8)
         .into()
     } else {
         column![
-            text("Create a single-use pairing QR.")
-                .size(12)
-                .style(text::secondary)
+            text("Create a single-use invite for another device.").size(12),
+            text("It expires after 15 minutes and includes authenticated direct endpoint hints plus DHT fallback.")
+                .size(11)
+                .style(text::secondary),
         ]
-        .spacing(10)
+        .spacing(8)
         .into()
     }
-}
-
-fn invite_display_code(payload: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(payload)
-        .ok()
-        .and_then(|value| value.get("code")?.as_str().map(str::to_owned))
-        .unwrap_or_else(|| payload.to_string())
 }
 
 fn split_layout<'a>(
@@ -2951,7 +3062,7 @@ fn split_layout<'a>(
                 .padding(16)
                 .style(elevated_surface_style)
         ]
-        .spacing(40)
+        .spacing(16)
         .align_y(alignment::Vertical::Top)
         .into()
     }
@@ -3200,39 +3311,27 @@ fn policy_button(
 
 #[derive(Clone, Copy)]
 struct UiTones {
-    canvas: Color,
     surface: Color,
     raised: Color,
     soft: Color,
-    pressed: Color,
     text: Color,
     muted: Color,
     line: Color,
 }
 
 fn ui_tones(theme: &Theme) -> UiTones {
-    if theme.extended_palette().is_dark {
-        UiTones {
-            canvas: Color::from_rgb8(0x11, 0x12, 0x14),
-            surface: Color::from_rgb8(0x18, 0x19, 0x1c),
-            raised: Color::from_rgb8(0x1d, 0x1f, 0x23),
-            soft: Color::from_rgb8(0x23, 0x25, 0x2a),
-            pressed: Color::from_rgb8(0x2a, 0x2d, 0x33),
-            text: Color::from_rgb8(0xe7, 0xe8, 0xeb),
-            muted: Color::from_rgb8(0x92, 0x95, 0x9d),
-            line: Color::from_rgb8(0x2b, 0x2e, 0x34),
-        }
-    } else {
-        UiTones {
-            canvas: Color::from_rgb8(0xee, 0xf0, 0xf3),
-            surface: Color::from_rgb8(0xf8, 0xf9, 0xfb),
-            raised: Color::WHITE,
-            soft: Color::from_rgb8(0xf0, 0xf2, 0xf5),
-            pressed: Color::from_rgb8(0xe6, 0xe9, 0xee),
-            text: Color::from_rgb8(0x24, 0x27, 0x2d),
-            muted: Color::from_rgb8(0x73, 0x77, 0x80),
-            line: Color::from_rgb8(0xd9, 0xdd, 0xe4),
-        }
+    let palette = theme.extended_palette();
+    let canvas = palette.background.base.color;
+    let text = palette.background.base.text;
+    let muted = mix_color(text, canvas, if palette.is_dark { 0.44 } else { 0.48 });
+    let line = mix_color(text, canvas, if palette.is_dark { 0.80 } else { 0.84 });
+    UiTones {
+        surface: palette.background.weakest.color,
+        raised: palette.background.weaker.color,
+        soft: palette.background.weak.color,
+        text,
+        muted,
+        line,
     }
 }
 
@@ -3245,39 +3344,30 @@ fn muted_text_style(theme: &Theme) -> text::Style {
 fn surface_style(theme: &Theme) -> container::Style {
     let tones = ui_tones(theme);
     container::Style {
-        background: Some(tones.soft.into()),
+        background: Some(tones.surface.into()),
         border: Border {
-            radius: 12.into(),
+            radius: 8.into(),
             width: 1.0,
             color: tones.line,
-        },
-        shadow: Shadow {
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
-            color: shadow_color(theme, 0.10),
         },
         ..Default::default()
     }
 }
 
 fn selected_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let palette = theme.extended_palette();
     let tones = ui_tones(theme);
-    let color = match status {
-        button::Status::Hovered | button::Status::Pressed => tones.pressed,
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed => palette.primary.weak.color,
         button::Status::Active | button::Status::Disabled => tones.surface,
     };
     button::Style {
-        background: Some(color.into()),
+        background: Some(background.into()),
         text_color: tones.text,
         border: Border {
             radius: 6.into(),
             width: 1.0,
-            color: tones.line,
-        },
-        shadow: Shadow {
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 7.0,
-            color: shadow_color(theme, 0.11),
+            color: palette.primary.base.color.scale_alpha(0.35),
         },
         ..Default::default()
     }
@@ -3289,29 +3379,26 @@ fn animated_navigation_button_style(
     highlight: f32,
     selected: bool,
 ) -> button::Style {
+    let palette = theme.extended_palette();
     let tones = ui_tones(theme);
     let interaction = match status {
-        button::Status::Hovered | button::Status::Pressed => 0.12,
+        button::Status::Hovered | button::Status::Pressed => 0.16,
         button::Status::Active | button::Status::Disabled => 0.0,
     };
     let progress = (highlight + interaction).min(1.0);
-    let border_color = Color {
-        a: tones.line.a * progress,
-        ..tones.line
-    };
+    let selected_strength = if selected { 0.22 } else { 0.0 };
+    let background = mix_color(
+        tones.surface,
+        palette.primary.weak.color,
+        (progress * 0.24).max(selected_strength),
+    );
     button::Style {
-        background: (progress > 0.01 || selected)
-            .then(|| mix_color(tones.surface, tones.pressed, progress * 0.72).into()),
+        background: (progress > 0.01 || selected).then(|| background.into()),
         text_color: mix_color(tones.muted, tones.text, progress),
         border: Border {
-            radius: 8.into(),
-            width: progress,
-            color: border_color,
-        },
-        shadow: Shadow {
-            offset: Vector::new(0.0, 1.0 + progress),
-            blur_radius: 5.0 * progress,
-            color: shadow_color(theme, 0.16 * progress),
+            radius: 7.into(),
+            width: 0.0,
+            color: Color::TRANSPARENT,
         },
         ..Default::default()
     }
@@ -3330,8 +3417,8 @@ fn mix_color(from: Color, to: Color, amount: f32) -> Color {
 fn subtle_button_style(theme: &Theme, status: button::Status) -> button::Style {
     let tones = ui_tones(theme);
     let color = match status {
-        button::Status::Hovered | button::Status::Pressed => tones.pressed,
-        button::Status::Active | button::Status::Disabled => tones.soft,
+        button::Status::Hovered | button::Status::Pressed => tones.soft,
+        button::Status::Active | button::Status::Disabled => tones.surface,
     };
     button::Style {
         background: Some(color.into()),
@@ -3341,42 +3428,24 @@ fn subtle_button_style(theme: &Theme, status: button::Status) -> button::Style {
             width: 1.0,
             color: tones.line,
         },
-        shadow: Shadow {
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 6.0,
-            color: shadow_color(theme, 0.08),
-        },
         ..Default::default()
     }
 }
 
 fn account_button_style(theme: &Theme, status: button::Status, active: bool) -> button::Style {
+    let palette = theme.extended_palette();
     let tones = ui_tones(theme);
-    let (background, text_color) = if active {
-        let color = match status {
-            button::Status::Hovered | button::Status::Pressed => tones.pressed,
-            button::Status::Active | button::Status::Disabled => tones.surface,
-        };
-        (color, tones.text)
-    } else {
-        let color = match status {
-            button::Status::Hovered | button::Status::Pressed => tones.soft,
-            button::Status::Active | button::Status::Disabled => tones.surface,
-        };
-        (color, tones.muted)
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed => tones.soft,
+        button::Status::Active | button::Status::Disabled => tones.surface,
     };
     button::Style {
         background: Some(background.into()),
-        text_color,
+        text_color: if active { tones.text } else { tones.muted },
         border: Border {
-            radius: 8.into(),
-            width: if active { 1.0 } else { 0.0 },
-            color: if active { tones.line } else { tones.canvas },
-        },
-        shadow: Shadow {
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 7.0,
-            color: shadow_color(theme, 0.10),
+            radius: 7.into(),
+            width: f32::from(active),
+            color: palette.primary.base.color.scale_alpha(0.28),
         },
         ..Default::default()
     }
@@ -3387,14 +3456,9 @@ fn topbar_style(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(tones.surface.into()),
         border: Border {
-            radius: 10.into(),
+            radius: 0.into(),
             width: 1.0,
             color: tones.line,
-        },
-        shadow: Shadow {
-            offset: Vector::new(0.0, 5.0),
-            blur_radius: 18.0,
-            color: shadow_color(theme, 0.12),
         },
         ..Default::default()
     }
@@ -3403,16 +3467,11 @@ fn topbar_style(theme: &Theme) -> container::Style {
 fn elevated_surface_style(theme: &Theme) -> container::Style {
     let tones = ui_tones(theme);
     container::Style {
-        background: Some(tones.raised.into()),
+        background: Some(tones.surface.into()),
         border: Border {
-            radius: 12.into(),
+            radius: 8.into(),
             width: 1.0,
             color: tones.line,
-        },
-        shadow: Shadow {
-            offset: Vector::new(0.0, 5.0),
-            blur_radius: 16.0,
-            color: shadow_color(theme, 0.14),
         },
         ..Default::default()
     }
@@ -3426,11 +3485,6 @@ fn sidebar_style(theme: &Theme) -> container::Style {
             width: 1.0,
             color: tones.line,
             ..Default::default()
-        },
-        shadow: Shadow {
-            offset: Vector::new(5.0, 0.0),
-            blur_radius: 18.0,
-            color: shadow_color(theme, 0.14),
         },
         ..Default::default()
     }
@@ -3467,14 +3521,14 @@ fn modal_style(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(tones.raised.into()),
         border: Border {
-            radius: 12.into(),
+            radius: 10.into(),
             width: 1.0,
             color: tones.line,
         },
         shadow: Shadow {
-            offset: Vector::new(0.0, 12.0),
-            blur_radius: 36.0,
-            color: shadow_color(theme, 0.22),
+            offset: Vector::new(0.0, 8.0),
+            blur_radius: 24.0,
+            color: shadow_color(theme, 0.18),
         },
         ..Default::default()
     }
@@ -3489,12 +3543,13 @@ fn modal_overlay_style(theme: &Theme) -> container::Style {
 
 fn runtime_banner_style(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();
+    let tones = ui_tones(theme);
     container::Style {
-        background: Some(palette.warning.weak.color.into()),
+        background: Some(tones.surface.into()),
         border: Border {
-            color: palette.warning.base.color.scale_alpha(0.35),
+            color: palette.warning.base.color.scale_alpha(0.28),
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 8.0.into(),
         },
         ..container::Style::default()
     }
@@ -3517,14 +3572,14 @@ fn qr_style(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Color::WHITE.into()),
         border: Border {
-            radius: 8.into(),
+            radius: 6.into(),
             width: 1.0,
             color: Color::BLACK.scale_alpha(0.14),
         },
         shadow: Shadow {
-            offset: Vector::new(0.0, 5.0),
-            blur_radius: 16.0,
-            color: shadow_color(theme, 0.12),
+            offset: Vector::new(0.0, 3.0),
+            blur_radius: 10.0,
+            color: shadow_color(theme, 0.10),
         },
         ..Default::default()
     }
@@ -3643,19 +3698,47 @@ fn ease_out(value: f32) -> f32 {
     1.0 - (1.0 - value.clamp(0.0, 1.0)).powi(3)
 }
 
+fn sync_navigation_highlights(state: &mut State) {
+    for tab in Tab::ALL {
+        state.navigation_highlights[tab.index()] =
+            f32::from(state.tab == tab || state.hovered_navigation == Some(tab));
+    }
+}
+
+fn default_system_appearance() -> SystemAppearance {
+    SystemAppearance {
+        dark: false,
+        high_contrast: false,
+        reduced_motion: false,
+        accent: Theme::Light.palette().primary,
+    }
+}
+
+fn system_appearance(preferences: mundy::Preferences) -> SystemAppearance {
+    let dark = preferences.color_scheme.is_dark();
+    let fallback_accent = if dark {
+        Theme::Dark.palette().primary
+    } else {
+        Theme::Light.palette().primary
+    };
+    let accent = preferences.accent_color.0.map_or(fallback_accent, |color| {
+        Color::from_rgba(color.red as f32, color.green as f32, color.blue as f32, 1.0)
+    });
+    SystemAppearance {
+        dark,
+        high_contrast: matches!(
+            preferences.contrast,
+            mundy::Contrast::More | mundy::Contrast::Custom
+        ),
+        reduced_motion: preferences.reduced_motion.is_reduce(),
+        accent,
+    }
+}
+
 fn system_preference_stream() -> impl futures::Stream<Item = Message> {
-    mundy::Preferences::stream(mundy::Interest::All).map(|preferences| {
-        let accent = preferences
-            .accent_color
-            .0
-            .map_or(Theme::Dark.palette().primary, |color| {
-                Color::from_rgba(color.red as f32, color.green as f32, color.blue as f32, 1.0)
-            });
-        Message::SystemAppearance(SystemAppearance {
-            dark: preferences.color_scheme.is_dark(),
-            accent,
-        })
-    })
+    mundy::Preferences::stream(mundy::Interest::All)
+        .map(system_appearance)
+        .map(Message::SystemAppearance)
 }
 
 fn provider_event_stream() -> impl futures::Stream<Item = Message> {
@@ -3687,25 +3770,16 @@ pub fn theme(state: &State) -> Theme {
         ThemeMode::Light => false,
         ThemeMode::Dark => true,
     };
-    let base = if dark {
-        Palette {
-            background: Color::from_rgb8(0x11, 0x12, 0x14),
-            text: Color::from_rgb8(0xe7, 0xe8, 0xeb),
-            primary: state.accent,
-            success: Color::from_rgb8(0x7d, 0xb8, 0x8b),
-            warning: Color::from_rgb8(0xd4, 0x9a, 0x55),
-            danger: Color::from_rgb8(0xd9, 0x6f, 0x76),
-        }
-    } else {
-        Palette {
-            background: Color::from_rgb8(0xee, 0xf0, 0xf3),
-            text: Color::from_rgb8(0x24, 0x27, 0x2d),
-            primary: state.accent,
-            success: Color::from_rgb8(0x48, 0x7c, 0x56),
-            warning: Color::from_rgb8(0x9a, 0x69, 0x24),
-            danger: Color::from_rgb8(0xb5, 0x4f, 0x58),
-        }
-    };
+    // Start from Iced's neutral system-facing palette instead of carrying a
+    // separate Centeral color scheme. The XDG portal (via Mundy) supplies the
+    // tone, accent, contrast and motion preferences used across GTK, Qt and
+    // COSMIC sessions.
+    let mut base = if dark { Palette::DARK } else { Palette::LIGHT };
+    base.primary = state.accent;
+    if state.high_contrast {
+        base.background = if dark { Color::BLACK } else { Color::WHITE };
+        base.text = if dark { Color::WHITE } else { Color::BLACK };
+    }
     Theme::custom(if dark { "System Dark" } else { "System Light" }, base)
 }
 
@@ -3723,9 +3797,10 @@ pub fn subscription(state: &State) -> Subscription<Message> {
         };
         (state.navigation_highlights[tab.index()] - target).abs() >= 0.01
     });
-    let animation = if state.page_transition < 1.0
-        || (state.navigation_open && state.navigation_transition < 1.0)
-        || navigation_highlight_animating
+    let animation = if !state.reduced_motion
+        && (state.page_transition < 1.0
+            || (state.navigation_open && state.navigation_transition < 1.0)
+            || navigation_highlight_animating)
     {
         iced::time::every(std::time::Duration::from_millis(16)).map(|_| Message::AnimationTick)
     } else {
@@ -3773,8 +3848,20 @@ mod tests {
     }
 
     #[test]
-    fn pairing_invite_precomputes_qr_data() {
-        assert!(DeviceInvite::new("CNT-TEST".into()).qr.is_some());
+    fn pairing_invite_precomputes_qr_data_and_keeps_expiry_metadata() {
+        let expires_at = unix_millis() + 60_000;
+        let invite = DeviceInvite::from_protocol(ProtocolDeviceInvite {
+            account_public_key: "aa".repeat(32),
+            device_public_key: "bb".repeat(32),
+            code: "CNT-AAAA-BBBB-CCCC-DDDD-EEEE".into(),
+            expires_at,
+            endpoints: vec!["127.0.0.1:4242".into()],
+        })
+        .unwrap();
+        assert!(invite.qr.is_some());
+        assert_eq!(invite.expires_at, expires_at);
+        assert!(!invite.expired());
+        assert!(invite.payload.contains("centeral_device_invite"));
     }
 
     #[test]

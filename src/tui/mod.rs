@@ -1139,17 +1139,20 @@ fn create_account(model: &mut Model, provider: &mut Provider) {
 }
 
 fn create_invite(model: &mut Model, provider: &Provider) {
+    if !model.dht_online {
+        model.notice(
+            "Peer networking must be online before creating a device invite",
+            true,
+        );
+        return;
+    }
     let result = provider.management(|client| async move {
-        let invite = client
+        client
             .create_device_invite(Duration::from_secs(15 * 60))
             .await
-            .map_err(|error| error.to_string())?;
-        serde_json::to_string(&serde_json::json!({
-            "type": "centeral_device_invite", "account_public_key": invite.account_public_key,
-            "device_public_key": invite.device_public_key, "code": invite.code,
-            "expires_at": invite.expires_at, "endpoints": invite.endpoints,
-        }))
-        .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?
+            .pairing_payload()
+            .map_err(|error| error.to_string())
     });
     match result {
         Ok(invite) => model.overlay = Some(Overlay::Invite(invite)),
@@ -1444,12 +1447,12 @@ impl Palette {
         if light {
             Self {
                 canvas: Color::Reset,
-                raised: Color::Indexed(255),
+                raised: Color::Reset,
                 elevated: Color::Indexed(254),
-                shadow: Color::Indexed(250),
-                text: Color::Indexed(234),
-                soft: Color::Indexed(241),
-                faint: Color::Indexed(245),
+                shadow: Color::Reset,
+                text: Color::Reset,
+                soft: Color::DarkGray,
+                faint: Color::Gray,
                 accent: Color::Blue,
                 danger: Color::Red,
                 ok: Color::Green,
@@ -1457,12 +1460,12 @@ impl Palette {
         } else {
             Self {
                 canvas: Color::Reset,
-                raised: Color::Indexed(236),
-                elevated: Color::Indexed(238),
-                shadow: Color::Indexed(233),
-                text: Color::Indexed(255),
-                soft: Color::Indexed(252),
-                faint: Color::Indexed(245),
+                raised: Color::Reset,
+                elevated: Color::Indexed(236),
+                shadow: Color::Reset,
+                text: Color::Reset,
+                soft: Color::Gray,
+                faint: Color::DarkGray,
                 accent: Color::LightBlue,
                 danger: Color::LightRed,
                 ok: Color::LightGreen,
@@ -2491,7 +2494,7 @@ fn draw_toast(frame: &mut Frame<'_>, area: Rect, message: &str, error: bool, pal
 }
 
 fn shadow(frame: &mut Frame<'_>, area: Rect, palette: Palette) {
-    if area.width == 0 || area.height == 0 {
+    if area.width == 0 || area.height == 0 || palette.shadow == Color::Reset {
         return;
     }
     let shadow = Rect::new(

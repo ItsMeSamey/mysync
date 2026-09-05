@@ -1,6 +1,6 @@
 # Hypercore 11.35.2 compatibility delta
 
-The active JavaScript oracle is pinned to `hypercore@11.35.2` and
+At the time of this delta, the JavaScript oracle was pinned to `hypercore@11.35.2` and
 `hypercore-storage@3.2.1`.
 
 ## Hypercore 11.35.1 to 11.35.2

@@ -5,14 +5,24 @@ const readline = require('readline')
 const path = require('path')
 const fs = require('fs')
 
-const root = process.env.HYPERCORE_JS_REF || '/mnt/data/hypercore-js-ref/hypercore'
+const root = process.env.HYPERCORE_JS_REF || path.resolve(__dirname, '../tests/js/node_modules/hypercore')
+const resolveFromRoot = specifier => require.resolve(specifier, { paths: [root] })
+function packageJson(specifier) {
+  let directory = path.dirname(resolveFromRoot(specifier))
+  while (directory !== path.dirname(directory)) {
+    const manifest = path.join(directory, 'package.json')
+    if (fs.existsSync(manifest)) return require(manifest)
+    directory = path.dirname(directory)
+  }
+  throw new Error(`Cannot find package.json for ${specifier}`)
+}
 const Hypercore = require(path.join(root, 'index.js'))
-const HypercoreStorage = require(path.join(root, 'node_modules/hypercore-storage/index.js'))
+const HypercoreStorage = require(resolveFromRoot('hypercore-storage'))
 const hcPkg = require(path.join(root, 'package.json'))
-const storagePkg = require(path.join(root, 'node_modules/hypercore-storage/package.json'))
-const rocksPkg = require(path.join(root, 'node_modules/rocksdb-native/package.json'))
-const protomuxPkg = require(path.join(root, 'node_modules/protomux/package.json'))
-const secretPkg = require(path.join(root, 'node_modules/@hyperswarm/secret-stream/package.json'))
+const storagePkg = packageJson('hypercore-storage')
+const rocksPkg = packageJson('rocksdb-native')
+const protomuxPkg = packageJson('protomux')
+const secretPkg = packageJson('@hyperswarm/secret-stream')
 
 const handles = new Map()
 let next = 1

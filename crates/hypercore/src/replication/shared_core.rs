@@ -59,7 +59,7 @@ const RECOVERY_STABILITY_CHECKS: usize = 32;
 #[cfg(test)]
 const RECOVERY_STABILITY_CHECKS: usize = 2;
 
-// Hypercore 11.35.2 stores `SessionState.RECOVERY_PEERS` process-wide. Entries
+// Hypercore 11.35.4 stores `SessionState.RECOVERY_PEERS` process-wide. Entries
 // are Noise remote public keys, not Hypercore-local peer identifiers.
 static RECOVERY_PEER_PUBLIC_KEYS: StdMutex<Option<BTreeSet<[u8; 32]>>> = StdMutex::new(None);
 
@@ -3201,7 +3201,7 @@ impl SharedCore {
         peer: PeerId,
         message: WireMessage,
     ) -> Result<Vec<PeerEvent>, HypercoreError> {
-        // Hypercore 11.35.2 stops draining requests, push work, ranges, and
+        // Hypercore 11.35.4 stops draining requests, push work, ranges, and
         // background updates as soon as Core.close() starts. Our scheduler is
         // synchronous rather than queue-driven, so dropping every late frame
         // at the family closing boundary is the equivalent behavior: no new
@@ -3912,7 +3912,7 @@ impl SharedCore {
         Ok(self.family.root.lock().await.contiguous_length())
     }
 
-    /// Hypercore 11.35.2 currently exposes `contiguousByteLength` as a
+    /// Hypercore 11.35.4 currently exposes `contiguousByteLength` as a
     /// placeholder getter that always returns zero, including after close.
     pub async fn contiguous_byte_length(&self) -> Result<u64, HypercoreError> {
         Ok(0)
@@ -6353,7 +6353,7 @@ impl SharedCore {
 
     /// Return the authenticated tree hash using only the session's current storage view.
     ///
-    /// This is Hypercore 11.35.2's static `Hypercore.treeHashFromStorage(session, length)`
+    /// This is Hypercore 11.35.4's static `Hypercore.treeHashFromStorage(session, length)`
     /// surface. Unlike [`SharedCore::tree_hash`], it does not fetch `length - 1` first and
     /// therefore never turns a sparse tree-hash query into a replication request.
     pub async fn tree_hash_from_storage(
@@ -6852,7 +6852,7 @@ impl SharedCore {
 
     /// Clear locally stored blocks and return Hypercore 11's public `diff` result.
     ///
-    /// Hypercore JS 11.35.2 currently leaves `cleared.blocks` at zero even when blocks are
+    /// Hypercore JS 11.35.4 currently leaves `cleared.blocks` at zero even when blocks are
     /// removed, so this public compatibility method deliberately preserves that observable quirk.
     pub async fn clear_with_diff(
         &self,

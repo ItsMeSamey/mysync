@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Parity with JS Hyperbee
 
 The compatibility baseline is JavaScript Hyperbee **2.27.3** with Hypercore
-**11.35.2**. New disk stores use HypercoreStorage/Corestore; legacy seven-file
+**11.35.4**. New disk stores use HypercoreStorage/Corestore; legacy seven-file
 Hypercore stores remain readable.
 
 - [x] full functional interoperability with JS Hyperbee files

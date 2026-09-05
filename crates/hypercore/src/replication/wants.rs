@@ -16,7 +16,7 @@ static SMALL_WANTS_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Enable Hypercore process-global feature flags for subsequently created want trackers.
 ///
-/// Pinned Hypercore 11.35.2 currently defines only [`SMALL_WANTS`]. Passing a
+/// Pinned Hypercore 11.35.4 currently defines only [`SMALL_WANTS`]. Passing a
 /// value without that bit restores the historical compatibility batch width.
 pub fn enable(flag: u32) {
     SMALL_WANTS_ENABLED.store(flag & SMALL_WANTS != 0, Ordering::Release);
@@ -215,7 +215,7 @@ impl LocalWants {
     }
 
     /// Remove any-range subscriptions for `handle` whose *stored* coordinates
-    /// differ from the caller's raw span. Hypercore 11.35.2 compares these
+    /// differ from the caller's raw span. Hypercore 11.35.4 compares these
     /// before COMPAT normalization, so a non-aligned span can intentionally
     /// churn Unwant/Want frames on a later scheduler pass.
     pub fn remove_other_any_ranges(

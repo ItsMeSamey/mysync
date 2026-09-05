@@ -100,7 +100,7 @@ impl HypercoreBuilder {
         self
     }
 
-    /// Select strict JS 11.35.2-compatible behavior or corrected behavior.
+    /// Select strict JS 11.35.4-compatible behavior or corrected behavior.
     pub fn compatibility_profile(mut self, profile: CompatibilityProfile) -> Self {
         self.options.compatibility_profile = profile;
         self

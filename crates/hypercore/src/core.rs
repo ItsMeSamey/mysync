@@ -2986,7 +2986,7 @@ impl Hypercore {
 
     /// Clear local block data using Hypercore JS's current `{ diff: true }` semantics.
     ///
-    /// Hypercore 11.35.2 initializes the returned diff to `{ blocks: 0 }` but does not
+    /// Hypercore 11.35.4 initializes the returned diff to `{ blocks: 0 }` but does not
     /// update it in `SessionState.clear`, so the observable block count is always zero.
     #[instrument(err, skip(self))]
     pub async fn clear_with_diff(
@@ -6939,7 +6939,7 @@ pub(crate) mod tests {
             .expect("signed upgrade");
         signature[0] ^= 0x80;
 
-        // Hypercore JS 11.35.2 rejects this shape in MerkleTree.verify before it
+        // Hypercore JS 11.35.4 rejects this shape in MerkleTree.verify before it
         // reaches downgrade/signature verification: `Expected node 5, got node 0`.
         let error = local
             .verify_and_apply_proof(&proof)

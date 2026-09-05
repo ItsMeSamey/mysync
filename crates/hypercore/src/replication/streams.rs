@@ -619,7 +619,7 @@ impl SharedCore {
 
     /// Deprecated Hypercore JS `cancel(request)` compatibility helper.
     ///
-    /// Pinned 11.35.2 intentionally does nothing here. Keep the argument generic
+    /// Pinned 11.35.4 intentionally does nothing here. Keep the argument generic
     /// so callers can preserve old control flow without granting this shim any
     /// ownership or cancellation semantics.
     pub fn cancel<T: ?Sized>(&self, _request: &T) {}

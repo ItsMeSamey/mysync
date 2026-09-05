@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${HYPERCORE_JS_REF:?set HYPERCORE_JS_REF to the bundled Hypercore 11.35.2 directory}"
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+CRATE_ROOT=$(dirname "$SCRIPT_DIR")
+cd "$CRATE_ROOT"
+
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/hypercore-oracle-smoke.XXXXXX")
 trap 'rm -rf "$ROOT"' EXIT
 OUT="$ROOT/out.jsonl"
@@ -32,9 +35,9 @@ for ident in range(1, 12):
     assert by_id[ident]['ok'], by_id[ident]
 versions = by_id[1]['result']
 assert versions == {
-    'hypercore': '11.35.2',
+    'hypercore': '11.35.4',
     'storage': '3.2.1',
-    'rocksdbNative': '3.17.3',
+    'rocksdbNative': '3.17.4',
     'protomux': '3.11.0',
     'secretStream': '6.9.1',
 }, versions

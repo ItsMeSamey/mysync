@@ -4,7 +4,7 @@
 
 Hypercore is a secure, distributed append-only log. This crate is a Rust port of
 [holepunchto/hypercore](https://github.com/holepunchto/hypercore), targeting
-interoperability with Hypercore JS 11.35.2. It includes current manifest,
+interoperability with Hypercore JS 11.35.4. It includes current manifest,
 proof/message encoding, replication primitives, encryption, and compatible
 Merkle/oplog semantics alongside the original storage API.
 
@@ -17,7 +17,7 @@ for historical seven-file Rust stores.
 
 Strict compatibility work is tracked in `compat/ledger.json`. A row is marked
 `exact` only after an oracle-backed differential test passes against the bundled
-Hypercore JS 11.35.2 reference.
+Hypercore JS 11.35.4 reference.
 
 - [Documentation][8]
 - [Crates.io][2]
@@ -124,10 +124,11 @@ To test interoperability with Javascript, enable the `js_interop_tests` feature:
 cargo test --features js_interop_tests
 ```
 
-The strict compatibility oracle is `tools/js-oracle.js`; it resolves the pinned
-Hypercore JS 11.35.2 tree supplied with the compatibility test fixture. The
-legacy `tools/corestore-bridge.js` utility is not used by native compatibility
-tests or runtime code.
+The executable compatibility oracle lives under `tests/js` and is pinned to
+Hypercore JS 11.35.4, hypercore-storage 3.2.1, and Corestore 7.12.3. The legacy
+external `tools/js-oracle.js` smoke utility and `tools/corestore-bridge.js` are
+diagnostic tools only; native compatibility tests and runtime code do not depend
+on them.
 
 The public logical `byte_length()`/`Info::byte_length` is signed so it can match
 Hypercore JS when encryption is enabled over pre-existing short plaintext. Use

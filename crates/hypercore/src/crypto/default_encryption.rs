@@ -42,7 +42,7 @@ pub struct DefaultEncryptionKeys {
 
 /// Hypercore's built-in block encryption provider.
 ///
-/// This is the typed Rust counterpart of Hypercore 11.35.2's public
+/// This is the typed Rust counterpart of Hypercore 11.35.4's public
 /// `Hypercore.DefaultEncryption` class.
 #[derive(Debug, Clone)]
 pub struct DefaultEncryption {
@@ -61,7 +61,7 @@ impl DefaultEncryption {
 
     /// Create Hypercore's default encryption provider.
     ///
-    /// The default compatibility profile reproduces observable Hypercore 11.35.2 behavior.
+    /// The default compatibility profile reproduces observable Hypercore 11.35.4 behavior.
     pub fn new(
         encryption_key: [u8; 32],
         hypercore_key: &[u8; 32],
@@ -113,7 +113,7 @@ impl DefaultEncryption {
             return;
         }
         if self.profile.js_11_35_2_strict() {
-            // Hypercore 11.35.2 `_reload()` destructures `{ block, blinding }`
+            // Hypercore 11.35.4 `_reload()` destructures `{ block, blinding }`
             // but assigns `keys.blockKey`/`keys.blindingKey`. Those properties
             // are undefined, so the provider becomes unusable on the next
             // crypt operation. Preserve that observable bug in strict mode.
@@ -230,7 +230,7 @@ impl DefaultEncryption {
     pub fn encrypt(&self, index: u64, block: &mut [u8], fork: u64) -> Result<(), HypercoreError> {
         if self.reload_broken {
             return Err(HypercoreError::InvalidOperation {
-                context: "DefaultEncryption reload produced invalid JS 11.35.2 keys".into(),
+                context: "DefaultEncryption reload produced invalid JS 11.35.4 keys".into(),
             });
         }
         Self::encrypt_with_keys(index, block, fork, &self.block_key, &self.blinding_key)
@@ -240,7 +240,7 @@ impl DefaultEncryption {
     pub fn decrypt(&self, index: u64, block: &mut [u8]) -> Result<(), HypercoreError> {
         if self.reload_broken {
             return Err(HypercoreError::InvalidOperation {
-                context: "DefaultEncryption reload produced invalid JS 11.35.2 keys".into(),
+                context: "DefaultEncryption reload produced invalid JS 11.35.4 keys".into(),
             });
         }
         Self::decrypt_with_key(index, block, &self.block_key)

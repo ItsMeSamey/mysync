@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "checked_at": "2026-09-05",
+  "checked_at": "2026-09-06",
   "policy": {
     "target": "Every Rust replacement must be wire/storage compatible with current Holepunch JavaScript and cover every meaningful public feature, or provide a documented stronger Rust equivalent.",
     "statuses": {

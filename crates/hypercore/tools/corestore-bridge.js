@@ -2,7 +2,7 @@
 'use strict'
 
 // Bidirectional offline bridge between this port's seven-file RandomAccess
-// storage layout and Hypercore JS 11.35.2 hypercore-storage/Corestore.
+// storage layout and Hypercore JS 11.35.4 hypercore-storage/Corestore.
 //
 // The bridge intentionally uses the exact hypercore-storage 3.2.1 + encoding
 // implementation vendored with this repository. It is a semantic conversion,

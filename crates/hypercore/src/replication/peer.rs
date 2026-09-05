@@ -1059,7 +1059,7 @@ impl Peer {
                 let handle = self.want_handle(request);
                 let offset = seek.start + self.rng.random_range(0..len);
                 for step in 0..len {
-                    // Preserve Hypercore 11.35.2's exact wrap condition. It is
+                    // Preserve Hypercore 11.35.4's exact wrap condition. It is
                     // intentionally `>` rather than `>=`, so `end` itself can
                     // be probed for some random offsets even though ByteSeeker
                     // otherwise describes an end-exclusive span.

@@ -1,6 +1,6 @@
 //! Hypercore 11 wire messages.
 //!
-//! These types mirror `lib/messages.js` in Hypercore 11.35.2.  The encoding is
+//! These types mirror `lib/messages.js` in Hypercore 11.35.4.  The encoding is
 //! deliberately kept in this crate instead of depending on the old
 //! `hypercore_schema` request/proof model, because the Hypercore 11 protocol
 //! added manifest exchange, request priorities, seek padding and additional

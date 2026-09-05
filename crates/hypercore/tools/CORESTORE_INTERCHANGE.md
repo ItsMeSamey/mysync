@@ -1,4 +1,4 @@
-# Hypercore JS 11.35.2 Corestore interchange
+# Hypercore JS 11.35.4 Corestore interchange
 
 The normal compatibility path is native. With the `corestore` feature,
 `CorestoreHandle` opens the `hypercore-storage` 3.2.1 `corestore` column family

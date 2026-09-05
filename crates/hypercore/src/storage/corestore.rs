@@ -934,7 +934,7 @@ impl CorestoreHandle {
         Ok(recovering)
     }
 
-    /// Audit one stored default core using Hypercore 11.35.2's tree/block/bitfield rules.
+    /// Audit one stored default core using Hypercore 11.35.4's tree/block/bitfield rules.
     ///
     /// This deliberately operates on the default data namespace only, which is the surface
     /// Corestore 7.12.3 exposes through `store.audit()`. Named Hypercore sessions are not
@@ -6126,7 +6126,7 @@ impl CorestoreRuntime {
         infos: &[StoreInfo],
     ) -> Result<(), HypercoreError> {
         if !binding.is_default() {
-            // Hypercore 11.35.2 does not persist bitfield/mark pages for named
+            // Hypercore 11.35.4 does not persist bitfield/mark pages for named
             // SessionState storage; its keyed suffix blocks remain directly
             // readable through SessionState.getBlock.
             return Ok(());

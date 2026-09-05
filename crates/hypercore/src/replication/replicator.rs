@@ -493,7 +493,7 @@ pub struct ReplicatorOptions {
     /// Keep the latest block eligible for eager requesting.
     pub always_latest_block: bool,
     /// Delay before an inactive core stops advertising `downloading`.
-    /// `None` selects Hypercore 11.35.2's randomized 20-40 second default.
+    /// `None` selects Hypercore 11.35.4's randomized 20-40 second default.
     pub not_downloading_linger_ms: Option<u64>,
 }
 

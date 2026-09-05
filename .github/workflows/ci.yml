@@ -12,7 +12,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -44,3 +44,18 @@ jobs:
         run: cargo check --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked
       - name: Test Peeroxide fork
         run: cargo test --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked
+
+  compatibility:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check Android-only Rust cfg
+        run: |
+          rustup target add aarch64-linux-android
+          cargo check -p centeral-android-bridge --target aarch64-linux-android
+      - name: Test pinned Holepunch JavaScript compatibility
+        run: scripts/test-holepunch-compat.sh

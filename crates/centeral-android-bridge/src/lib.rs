@@ -3,6 +3,8 @@
 use centeral_core::AccountStore;
 use centeral_sdk::protocol::{Request, Response};
 use jni::errors::ThrowRuntimeExAndDefault;
+#[cfg(target_os = "android")]
+use jni::jni_sig;
 use jni::objects::{JClass, JString};
 use jni::strings::JNIString;
 use jni::sys::jstring;
@@ -301,38 +303,32 @@ fn install_notification_handler(env: &mut Env<'_>) -> Result<(), String> {
 
     let vm = Arc::new(env.get_java_vm().map_err(|error| error.to_string())?);
     let class = env
-        .find_class("com/smallthingz/centeral/RustBridge")
+        .find_class(jni_str!("com/smallthingz/centeral/RustBridge"))
         .and_then(|class| env.new_global_ref(class))
         .map_err(|error| error.to_string())?;
     centeral::service::set_android_notification_handler(move |app_id, notification| {
-        let Ok(mut env) = vm.attach_current_thread() else {
-            return false;
-        };
-        let Ok(app_id) = env.new_string(app_id) else {
-            return false;
-        };
-        let Ok(title) = env.new_string(&notification.title) else {
-            return false;
-        };
-        let Ok(body) = env.new_string(&notification.body) else {
-            return false;
-        };
-        let class: &JClass = class.as_ref();
-        let result = env.call_static_method(
-            class,
-            "showNotification",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z",
-            &[
-                JValue::Object(app_id.as_ref()),
-                JValue::Object(title.as_ref()),
-                JValue::Object(body.as_ref()),
-                JValue::Bool(matches!(
-                    notification.urgency,
-                    centeral_sdk::protocol::NotificationUrgency::Critical
-                ) as u8),
-            ],
-        );
-        matches!(result, Ok(JValueOwned::Bool(value)) if value != 0)
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            let app_id = env.new_string(app_id)?;
+            let title = env.new_string(&notification.title)?;
+            let body = env.new_string(&notification.body)?;
+            let class: &JClass = class.as_ref();
+            let result = env.call_static_method(
+                class,
+                jni_str!("showNotification"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z"),
+                &[
+                    JValue::Object(app_id.as_ref()),
+                    JValue::Object(title.as_ref()),
+                    JValue::Object(body.as_ref()),
+                    JValue::Bool(matches!(
+                        notification.urgency,
+                        centeral_sdk::protocol::NotificationUrgency::Critical
+                    )),
+                ],
+            )?;
+            Ok(matches!(result, JValueOwned::Bool(true)))
+        })
+        .unwrap_or(false)
     });
     Ok(())
 }
@@ -361,6 +357,21 @@ fn jni_entry<'local>(
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<jstring> { Ok(operation(env)) })
         .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+fn response_json(response: &Response) -> Result<String, String> {
+    let mut value = serde_json::to_value(response).map_err(|error| error.to_string())?;
+    if let Response::DeviceInvite(invite) = response {
+        let payload = invite
+            .pairing_payload()
+            .map_err(|error| error.to_string())?;
+        value
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(|| "device invite response has no data object".to_string())?
+            .insert("pairing_payload".into(), serde_json::Value::String(payload));
+    }
+    serde_json::to_string(&value).map_err(|error| error.to_string())
 }
 
 fn with_mobile<T>(
@@ -610,7 +621,7 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRequest<'c
                         .await
                         .map_err(|error| error.to_string())
                 })?;
-                serde_json::to_string(&response).map_err(|error| error.to_string())
+                response_json(&response)
             })
         });
         java_string(env, result)
@@ -692,6 +703,24 @@ mod tests {
         assert_eq!(
             account_path(Path::new("/data/user/0/app/files")),
             Path::new("/data/user/0/app/files/account.json")
+        );
+    }
+
+    #[test]
+    fn device_invite_response_exposes_the_sdk_canonical_pairing_payload() {
+        let invite = centeral_sdk::protocol::DeviceInvite {
+            account_public_key: "aa".repeat(32),
+            device_public_key: "bb".repeat(32),
+            code: "CNT-AAAA-BBBB-CCCC-DDDD-EEEE".into(),
+            expires_at: 1234,
+            endpoints: vec!["127.0.0.1:4242".into()],
+        };
+        let encoded = response_json(&Response::DeviceInvite(invite.clone())).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let payload = value["data"]["pairing_payload"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&invite.pairing_payload().unwrap()).unwrap()
         );
     }
 

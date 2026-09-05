@@ -2,6 +2,7 @@ package com.smallthingz.centeral
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -63,10 +64,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -372,7 +373,7 @@ private fun DashboardScreen(
     debugInitialTab: String? = null,
     debugConfirmLogout: Boolean = false,
 ) {
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     var tab by rememberSaveable {
         mutableStateOf(
             MobileTab.entries.firstOrNull { it.name.equals(debugInitialTab, ignoreCase = true) }
@@ -500,15 +501,9 @@ private fun DashboardScreen(
                                                 put("expires_in_ms", 900_000)
                                             },
                                         )
-                                        val invite = response.getJSONObject("data")
-                                        JSONObject().apply {
-                                            put("type", "centeral_device_invite")
-                                            put("account_public_key", invite.getString("account_public_key"))
-                                            put("device_public_key", invite.getString("device_public_key"))
-                                            put("code", invite.getString("code"))
-                                            put("expires_at", invite.getLong("expires_at"))
-                                            put("endpoints", invite.optJSONArray("endpoints") ?: org.json.JSONArray())
-                                        }.toString()
+                                        response
+                                            .getJSONObject("data")
+                                            .getString("pairing_payload")
                                     }
                                 }.onSuccess { invitePayload = it }
                                     .onFailure { localError = it.message ?: "Could not create invite" }
@@ -536,7 +531,13 @@ private fun DashboardScreen(
                         },
                         onExport = { secretOpen = true },
                         onLogout = onLogout,
-                        onCopy = { clipboard.setText(AnnotatedString(it)) },
+                        onCopy = { value ->
+                            scope.launch {
+                                clipboard.setClipEntry(
+                                    ClipEntry(ClipData.newPlainText("Centeral", value)),
+                                )
+                            }
+                        },
                         debugConfirmLogout = debugConfirmLogout,
                     )
                 }
@@ -860,7 +861,8 @@ private fun CenteralQrCode(payload: String) {
 
 @Composable
 private fun SecretDialog(onDismiss: () -> Unit) {
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
     var secret by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -880,8 +882,13 @@ private fun SecretDialog(onDismiss: () -> Unit) {
         },
         confirmButton = {
             if (secret != null) Button(onClick = {
-                clipboard.setText(AnnotatedString(secret.orEmpty()))
-                onDismiss()
+                val value = secret.orEmpty()
+                scope.launch {
+                    clipboard.setClipEntry(
+                        ClipEntry(ClipData.newPlainText("Centeral recovery key", value)),
+                    )
+                    onDismiss()
+                }
             }) { Text("Copy") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } },

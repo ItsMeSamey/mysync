@@ -93,7 +93,8 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 - Android builds pin stable NDK 29.0.14206865. Feed cargo-ndk the AGP-selected
   `sdkComponents.ndkDirectory`; do not inherit an arbitrary host NDK override.
 - Desktop UI changes must be checked at the 520x480 logical minimum; keep modal action rows visible without relying on content that clips below the window.
-- TUI recovery keys may be displayed only in the alternate-screen secret overlay; never send them through OSC 52 or another terminal clipboard channel because the TUI cannot safely compare-and-expire clipboard contents without overwriting newer user data.
+- TUI recovery keys and device-pairing capabilities may be displayed only in alternate-screen overlays; never send either through OSC 52 or another terminal clipboard channel because the TUI cannot safely compare-and-expire clipboard contents without overwriting newer user data.
+- Desktop pairing-capability clipboard copies must use the same hash-only compare-before-clear expiry as recovery keys; never leave invite codes or payloads indefinitely in the system clipboard.
 - Android delayed recovery-clipboard cleanup may retain only a cryptographic digest of the copied key; never capture the plaintext recovery key in a delayed `Handler`/coroutine just to compare clipboard contents before clearing.
 - Android pairing-capability screens, including manual/QR join and generated invite display, must use `FLAG_SECURE`; the scanner preview can itself contain the live pairing QR.
 - Debug-only Android command surfaces that stay exported for ADB integration must require `android.permission.DUMP`; debug manifests must never export the QR scanner.

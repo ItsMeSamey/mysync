@@ -238,6 +238,7 @@ pub enum Message {
         expected_hash: [u8; 32],
         current: Option<String>,
     },
+    CopyPairingCapability(String),
     CopyText(String),
     SetConnectionPolicy(ConnectionPolicy),
     SetGroupRole(String, String, GroupRole),
@@ -846,6 +847,23 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             } else {
                 Task::none()
             }
+        }
+        Message::CopyPairingCapability(value) => {
+            state.status = Some((
+                "Pairing capability copied; clipboard will clear in one minute".into(),
+                true,
+            ));
+            let expected_hash = secret_hash(&value);
+            Task::batch([
+                iced::clipboard::write(value),
+                Task::perform(
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        expected_hash
+                    },
+                    Message::SecretClipboardExpiry,
+                ),
+            ])
         }
         Message::CopyText(value) => {
             state.status = Some(("Copied to clipboard".into(), true));
@@ -3097,10 +3115,15 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
             row![
                 button("Copy code")
                     .style(subtle_button_style)
-                    .on_press_maybe((!expired).then(|| Message::CopyText(invite.code.clone()))),
+                    .on_press_maybe(
+                        (!expired).then(|| { Message::CopyPairingCapability(invite.code.clone()) })
+                    ),
                 button("Copy invite")
                     .style(subtle_button_style)
-                    .on_press_maybe((!expired).then(|| Message::CopyText(invite.payload.clone()))),
+                    .on_press_maybe(
+                        (!expired)
+                            .then(|| { Message::CopyPairingCapability(invite.payload.clone()) })
+                    ),
             ]
             .spacing(8),
             if expired {

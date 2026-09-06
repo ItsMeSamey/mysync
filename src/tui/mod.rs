@@ -1363,16 +1363,14 @@ fn execute_delete(action: DeleteAction, model: &mut Model, provider: &mut Provid
 }
 
 fn copy_overlay(model: &mut Model) {
-    let value = match model.overlay.as_ref() {
+    match model.overlay.as_ref() {
         Some(Overlay::Secret(_)) => {
             model.notice("Recovery key copy is disabled in terminal mode", true);
-            return;
         }
-        Some(Overlay::Invite(value)) => Some(value.clone()),
-        _ => None,
-    };
-    if let Some(value) = value {
-        copy_value(&value, model);
+        Some(Overlay::Invite(_)) => {
+            model.notice("Device invite copy is disabled in terminal mode", true);
+        }
+        _ => {}
     }
 }
 
@@ -2449,7 +2447,7 @@ fn draw_overlay(frame: &mut Frame<'_>, area: Rect, overlay: &Overlay, palette: P
             inner,
             "DEVICE INVITE",
             invite,
-            "C copy   Enter close",
+            "Clipboard disabled   Enter close",
             palette,
         ),
     }
@@ -2608,6 +2606,22 @@ mod tests {
         ));
         assert!(model.toast.as_ref().is_some_and(|(message, _, is_error)| {
             message == "Recovery key copy is disabled in terminal mode" && *is_error
+        }));
+    }
+
+    #[test]
+    fn invite_overlay_refuses_terminal_clipboard_copy() {
+        let mut model = Model::new();
+        model.overlay = Some(Overlay::Invite("pairing-capability".into()));
+
+        copy_overlay(&mut model);
+
+        assert!(matches!(
+            model.overlay.as_ref(),
+            Some(Overlay::Invite(value)) if value == "pairing-capability"
+        ));
+        assert!(model.toast.as_ref().is_some_and(|(message, _, is_error)| {
+            message == "Device invite copy is disabled in terminal mode" && *is_error
         }));
     }
 

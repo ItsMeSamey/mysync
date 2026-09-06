@@ -231,6 +231,12 @@ pub enum Message {
     JoinDevice,
     RestoreAccount,
     RevealSecret,
+    CopySecret,
+    SecretClipboardExpiry(String),
+    SecretClipboardContents {
+        expected: String,
+        current: Option<String>,
+    },
     CopyText(String),
     SetConnectionPolicy(ConnectionPolicy),
     SetGroupRole(String, String, GroupRole),
@@ -797,6 +803,38 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 Err(error) => state.modal_error = Some(error),
             }
             Task::none()
+        }
+        Message::CopySecret => {
+            let Some(secret) = state.exported_secret.clone() else {
+                return Task::none();
+            };
+            state.status = Some((
+                "Recovery key copied; clipboard will clear in one minute".into(),
+                true,
+            ));
+            Task::batch([
+                iced::clipboard::write(secret.clone()),
+                Task::perform(
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        secret
+                    },
+                    Message::SecretClipboardExpiry,
+                ),
+            ])
+        }
+        Message::SecretClipboardExpiry(expected) => {
+            iced::clipboard::read().map(move |current| Message::SecretClipboardContents {
+                expected: expected.clone(),
+                current,
+            })
+        }
+        Message::SecretClipboardContents { expected, current } => {
+            if clipboard_still_contains_secret(current.as_deref(), &expected) {
+                iced::clipboard::write(String::new())
+            } else {
+                Task::none()
+            }
         }
         Message::CopyText(value) => {
             state.status = Some(("Copied to clipboard".into(), true));
@@ -2887,10 +2925,10 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
         Modal::ExportSecret => (
             "Secret recovery key",
             export_secret_modal(state),
-            if let Some(secret) = &state.exported_secret {
+            if state.exported_secret.is_some() {
                 button("Copy secret")
                     .style(button::primary)
-                    .on_press(Message::CopyText(secret.clone()))
+                    .on_press(Message::CopySecret)
             } else {
                 button("Reveal")
                     .style(button::primary)
@@ -3882,6 +3920,10 @@ pub fn subscription(state: &State) -> Subscription<Message> {
     ])
 }
 
+fn clipboard_still_contains_secret(current: Option<&str>, expected: &str) -> bool {
+    current == Some(expected)
+}
+
 fn wrapped_key(value: &str) -> String {
     value
         .as_bytes()
@@ -3918,6 +3960,13 @@ mod tests {
         assert!(invite.usable(true));
         assert!(!invite.usable(false));
         assert!(invite.payload.contains("centeral_device_invite"));
+    }
+
+    #[test]
+    fn secret_clipboard_expiry_never_overwrites_newer_contents() {
+        assert!(clipboard_still_contains_secret(Some("secret"), "secret"));
+        assert!(!clipboard_still_contains_secret(Some("newer"), "secret"));
+        assert!(!clipboard_still_contains_secret(None, "secret"));
     }
 
     #[test]

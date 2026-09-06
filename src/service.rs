@@ -9698,22 +9698,28 @@ impl CenteralService {
                 .device_invites
                 .iter()
                 .filter(|invite| invite.expires_at > now && !invite.code.is_empty())
-                .map(|invite| (invite.code.clone(), invite.expires_at))
+                .map(|invite| {
+                    (
+                        invite.code.clone(),
+                        invite.code_hash.clone(),
+                        invite.expires_at,
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         let Some(network) = &self.network else {
             return;
         };
-        for (code, expires_at) in codes {
+        for (code, code_hash, expires_at) in codes {
             if let Err(error) = network.announce_pairing_code(&code).await {
                 tracing::warn!(%error, "failed to reannounce active device invite");
                 continue;
             }
-            self.schedule_pairing_invite_expiry(code, expires_at);
+            self.schedule_pairing_invite_expiry(code_hash, expires_at);
         }
     }
 
-    fn schedule_pairing_invite_expiry(&self, code: String, expires_at: u64) {
+    fn schedule_pairing_invite_expiry(&self, code_hash: String, expires_at: u64) {
         let service = self.clone();
         tokio::spawn(async move {
             let delay_ms = expires_at.saturating_sub(unix_millis());
@@ -9721,8 +9727,12 @@ impl CenteralService {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             }
 
-            let code_hash = hash_device_invite(&code);
             let mut state = service.state.lock().await;
+            let code = state
+                .device_invites
+                .iter()
+                .find(|invite| invite.code_hash == code_hash)
+                .map(|invite| invite.code.clone());
             let previous_invites = state.device_invites.clone();
             let previous_requests = state.device_pairing_requests.clone();
             let previous_commits = state.pending_pairing_commits.clone();
@@ -9746,7 +9756,7 @@ impl CenteralService {
             }
             drop(state);
 
-            if let Some(network) = &service.network
+            if let (Some(network), Some(code)) = (&service.network, code)
                 && let Err(error) = network.unannounce_pairing_code(&code).await
             {
                 tracing::debug!(%error, "failed to stop expired pairing-code announcement");
@@ -11593,8 +11603,9 @@ impl Handler for CenteralService {
                     expires_at,
                     endpoints: Vec::new(),
                 };
+                let code_hash = hash_device_invite(&invite.code);
                 state.device_invites.push(StoredDeviceInvite {
-                    code_hash: hash_device_invite(&invite.code),
+                    code_hash: code_hash.clone(),
                     expires_at: invite.expires_at,
                     code: invite.code.clone(),
                 });
@@ -11606,7 +11617,6 @@ impl Handler for CenteralService {
                 if let Err(error) = network.announce_pairing_code(&invite.code).await {
                     let mut state = self.state.lock().await;
                     let rollback_invites = state.device_invites.clone();
-                    let code_hash = hash_device_invite(&invite.code);
                     state
                         .device_invites
                         .retain(|stored| stored.code_hash != code_hash);
@@ -11621,7 +11631,7 @@ impl Handler for CenteralService {
                     }
                     return rejected("network", &error);
                 }
-                self.schedule_pairing_invite_expiry(invite.code.clone(), invite.expires_at);
+                self.schedule_pairing_invite_expiry(code_hash, invite.expires_at);
                 invite.endpoints = network.local_endpoints().await;
                 Response::DeviceInvite(invite)
             }
@@ -21296,6 +21306,41 @@ mod tests {
             Response::Error { ref code, .. } if code == "network"
         ));
         assert!(service.state.lock().await.device_invites == before);
+    }
+
+    #[tokio::test]
+    async fn pairing_invite_expiry_task_keys_off_hash_not_plaintext() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let code = "CNT-ABCD-1234-5678-9ABC-DEF0".to_string();
+        let code_hash = hash_device_invite(&code);
+        {
+            let mut state = service.state.lock().await;
+            state.device_invites.push(StoredDeviceInvite {
+                code_hash: code_hash.clone(),
+                expires_at: unix_millis(),
+                code,
+            });
+        }
+
+        service.schedule_pairing_invite_expiry(code_hash.clone(), unix_millis());
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if service
+                    .state
+                    .lock()
+                    .await
+                    .device_invites
+                    .iter()
+                    .all(|invite| invite.code_hash != code_hash)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

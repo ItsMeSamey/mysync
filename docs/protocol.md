@@ -14,6 +14,12 @@ Every message is `u32be length || JSON`, capped at 16 MiB. An application keeps
 the connection open for multiple request/response pairs. A blocking event loop
 should use a second connection obtained with `Client::event_client`.
 
+On desktop, the endpoint token authenticates the current OS-user boundary only.
+`app_id` is caller-supplied and is not independently attested by the operating
+system, so mutually untrusted processes running as the same user must not rely
+on application IDs as an isolation boundary. Android is stricter: the provider
+binds `app_id` to the Binder calling package.
+
 The envelope contains:
 
 - `token`: the endpoint authentication secret;

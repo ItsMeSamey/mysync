@@ -24,6 +24,12 @@ JSON string content. Centeral hashes IDs before using them in filesystem paths.
 The resource key is always `(app_id, resource_id)`, so two calendar apps can
 both own a resource called `events`.
 
+On desktop, the endpoint token authenticates access at the current OS-user
+boundary; `app_id` itself is caller-supplied and is not a security boundary
+between mutually untrusted processes running as that same user. Android calls
+through the exported provider instead, which binds `app_id` to the Binder
+calling package.
+
 ```rust
 use centeral_sdk::{
     Client,

@@ -98,6 +98,8 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 - Debug-only Android command surfaces that stay exported for ADB integration must require `android.permission.DUMP`; debug manifests must never export the QR scanner.
 - SDK protocol mismatch errors must identify only the response variant; never `Debug`-format a whole response because values, blocks, events, and device invites can contain private payloads or capabilities.
 - SDK endpoint `Debug` output must redact the IPC bearer token; the endpoint JSON is a credential file, not safe diagnostic data.
+- Desktop IPC authenticates the OS-user boundary, not `app_id`; do not describe caller-supplied desktop application IDs as an isolation boundary. Android is separately package-bound by Binder caller identity.
+- CI Android release APKs are unsigned qualification artifacts; keep signing credentials and distribution signing outside the repository.
 - SDK device-invite `Debug` output must redact the single-use pairing code while preserving non-secret diagnostic fields.
 - Device-invite expiry tasks may retain only the hashed pairing capability while sleeping; resolve the plaintext code from live state only when unannouncing it.
 - Desktop pairing codes are capabilities: clear join input when opening/closing the join modal and after a successful join, and discard generated device invites when their modal closes instead of retaining plaintext codes in UI state.

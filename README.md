@@ -120,7 +120,10 @@ enable every workspace feature at once. The CI matrix checks Linux, macOS, and
 Windows; non-Linux runners compile and link the complete workspace and execute
 the portable Centeral runtime tests, while Linux also executes the JS-backed
 workspace and Peeroxide suites. CI additionally builds pinned ARM64 Android
-debug/release APKs and validates their packaged JNI ABI.
+debug/release APKs and validates their packaged JNI ABI. The release APK built
+in CI is an unsigned qualification artifact; production distribution must sign
+it through the release channel rather than storing signing credentials in this
+repository.
 
 ### Portable offline Cargo dependencies
 

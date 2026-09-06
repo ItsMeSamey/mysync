@@ -172,6 +172,8 @@ pub struct State {
     pub restore_seed_input: String,
     pub current_invite: Option<DeviceInvite>,
     pub exported_secret: Option<String>,
+    pub sensitive_clipboard_hash: Option<[u8; 32]>,
+    pub sensitive_clipboard_generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,9 +235,20 @@ pub enum Message {
     RestoreAccount,
     RevealSecret,
     CopySecret,
-    SecretClipboardExpiry([u8; 32]),
+    SecretClipboardExpiry {
+        expected_hash: [u8; 32],
+        generation: u64,
+    },
     SecretClipboardContents {
         expected_hash: [u8; 32],
+        generation: u64,
+        current: Option<String>,
+    },
+    WindowCloseRequested(iced::window::Id),
+    SensitiveClipboardShutdownContents {
+        window: iced::window::Id,
+        expected_hash: [u8; 32],
+        generation: u64,
         current: Option<String>,
     },
     CopyPairingCapability(String),
@@ -347,6 +360,8 @@ pub fn boot() -> (State, Task<Message>) {
         restore_seed_input: String::new(),
         current_invite: None,
         exported_secret: None,
+        sensitive_clipboard_hash: None,
+        sensitive_clipboard_generation: 0,
     };
 
     let mut tasks = Vec::new();
@@ -821,31 +836,92 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 true,
             ));
             let expected_hash = secret_hash(&secret);
+            let generation = state.sensitive_clipboard_generation.wrapping_add(1);
+            state.sensitive_clipboard_generation = generation;
+            state.sensitive_clipboard_hash = Some(expected_hash);
             Task::batch([
                 iced::clipboard::write(secret),
                 Task::perform(
                     async move {
                         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                        expected_hash
+                        (expected_hash, generation)
                     },
-                    Message::SecretClipboardExpiry,
+                    |(expected_hash, generation)| Message::SecretClipboardExpiry {
+                        expected_hash,
+                        generation,
+                    },
                 ),
             ])
         }
-        Message::SecretClipboardExpiry(expected_hash) => {
+        Message::SecretClipboardExpiry {
+            expected_hash,
+            generation,
+        } => {
+            if !sensitive_clipboard_is_current(
+                state.sensitive_clipboard_hash,
+                state.sensitive_clipboard_generation,
+                &expected_hash,
+                generation,
+            ) {
+                return Task::none();
+            }
             iced::clipboard::read().map(move |current| Message::SecretClipboardContents {
                 expected_hash,
+                generation,
                 current,
             })
         }
         Message::SecretClipboardContents {
             expected_hash,
+            generation,
             current,
         } => {
+            if !sensitive_clipboard_is_current(
+                state.sensitive_clipboard_hash,
+                state.sensitive_clipboard_generation,
+                &expected_hash,
+                generation,
+            ) {
+                return Task::none();
+            }
+            state.sensitive_clipboard_hash = None;
             if clipboard_still_contains_secret(current.as_deref(), &expected_hash) {
                 iced::clipboard::write(String::new())
             } else {
                 Task::none()
+            }
+        }
+        Message::WindowCloseRequested(window) => close_after_sensitive_clipboard_cleanup(
+            window,
+            state
+                .sensitive_clipboard_hash
+                .map(|hash| (hash, state.sensitive_clipboard_generation)),
+        ),
+        Message::SensitiveClipboardShutdownContents {
+            window,
+            expected_hash,
+            generation,
+            current,
+        } => {
+            if !sensitive_clipboard_is_current(
+                state.sensitive_clipboard_hash,
+                state.sensitive_clipboard_generation,
+                &expected_hash,
+                generation,
+            ) {
+                return close_after_sensitive_clipboard_cleanup(
+                    window,
+                    state
+                        .sensitive_clipboard_hash
+                        .map(|hash| (hash, state.sensitive_clipboard_generation)),
+                );
+            }
+            state.sensitive_clipboard_hash = None;
+            let close = iced::window::close(window);
+            if clipboard_still_contains_secret(current.as_deref(), &expected_hash) {
+                iced::clipboard::write(String::new()).chain(close)
+            } else {
+                close
             }
         }
         Message::CopyPairingCapability(value) => {
@@ -854,14 +930,20 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 true,
             ));
             let expected_hash = secret_hash(&value);
+            let generation = state.sensitive_clipboard_generation.wrapping_add(1);
+            state.sensitive_clipboard_generation = generation;
+            state.sensitive_clipboard_hash = Some(expected_hash);
             Task::batch([
                 iced::clipboard::write(value),
                 Task::perform(
                     async move {
                         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                        expected_hash
+                        (expected_hash, generation)
                     },
-                    Message::SecretClipboardExpiry,
+                    |(expected_hash, generation)| Message::SecretClipboardExpiry {
+                        expected_hash,
+                        generation,
+                    },
                 ),
             ])
         }
@@ -3945,11 +4027,13 @@ pub fn subscription(state: &State) -> Subscription<Message> {
     } else {
         Subscription::none()
     };
+    let close_requests = iced::window::close_requests().map(Message::WindowCloseRequested);
     Subscription::batch([
         provider_events,
         live_refresh,
         runtime_retry,
         animation,
+        close_requests,
         Subscription::run(system_preference_stream),
     ])
 }
@@ -3964,6 +4048,32 @@ fn secret_hash(secret: &str) -> [u8; 32] {
 
 fn clipboard_still_contains_secret(current: Option<&str>, expected_hash: &[u8; 32]) -> bool {
     current.is_some_and(|value| secret_hash(value) == *expected_hash)
+}
+
+fn sensitive_clipboard_is_current(
+    active_hash: Option<[u8; 32]>,
+    active_generation: u64,
+    expected_hash: &[u8; 32],
+    expected_generation: u64,
+) -> bool {
+    active_hash == Some(*expected_hash) && active_generation == expected_generation
+}
+
+fn close_after_sensitive_clipboard_cleanup(
+    window: iced::window::Id,
+    expected: Option<([u8; 32], u64)>,
+) -> Task<Message> {
+    match expected {
+        Some((expected_hash, generation)) => iced::clipboard::read().map(move |current| {
+            Message::SensitiveClipboardShutdownContents {
+                window,
+                expected_hash,
+                generation,
+                current,
+            }
+        }),
+        None => iced::window::close(window),
+    }
 }
 
 fn wrapped_key(value: &str) -> String {
@@ -4023,6 +4133,18 @@ mod tests {
             &expected_hash
         ));
         assert!(!clipboard_still_contains_secret(None, &expected_hash));
+        assert!(sensitive_clipboard_is_current(
+            Some(expected_hash),
+            2,
+            &expected_hash,
+            2
+        ));
+        assert!(!sensitive_clipboard_is_current(
+            Some(expected_hash),
+            2,
+            &expected_hash,
+            1
+        ));
     }
 
     #[test]

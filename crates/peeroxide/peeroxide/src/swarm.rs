@@ -1278,6 +1278,7 @@ struct SwarmActor {
     dht_destroyed: bool,
     suspended: bool,
     network_generation: u64,
+    last_network_notification: u64,
     next_topic_generation: u64,
     next_discovery_session_id: u64,
     next_connection_id: u64,
@@ -1290,6 +1291,15 @@ struct SwarmActor {
     // materialization/arbitration events and applies swarm admission policy.
     passive_hp_event_tx: mpsc::UnboundedSender<ServerRouteEvent>,
     server_establishment_slots: Arc<Semaphore>,
+}
+
+fn accept_network_notification(generation: u64, observed: &mut u64, dial_epoch: &mut u64) -> bool {
+    if generation <= *observed {
+        return false;
+    }
+    *observed = generation;
+    *dial_epoch = dial_epoch.wrapping_add(1).max(1);
+    true
 }
 
 struct ConnectAttemptResult {
@@ -1415,6 +1425,7 @@ pub async fn spawn(
         dht_destroyed: false,
         suspended: false,
         network_generation: 1,
+        last_network_notification: 1,
         next_topic_generation: 1,
         next_discovery_session_id: 1,
         next_connection_id: 1,
@@ -1931,18 +1942,20 @@ impl SwarmActor {
         generation: u64,
         connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
     ) -> Result<(), SwarmError> {
-        if self.suspended {
-            self.network_generation = self.network_generation.max(generation);
-            return Ok(());
-        }
-        if generation <= self.network_generation {
+        // Interface notifications and local suspend cycles have independent
+        // counters. A previous suspend must not hide the next real handover.
+        if !accept_network_notification(
+            generation,
+            &mut self.last_network_notification,
+            &mut self.network_generation,
+        ) || self.suspended
+        {
             return Ok(());
         }
 
         // A network-change notification is a refresh, not a full suspend.
         // Existing encrypted connections remain alive while network-dependent
         // dial/cache state is invalidated and discovery gets a fresh pass.
-        self.network_generation = generation;
         self.dht.clear_reusable_routes();
         self.destroy_inflight_holepunches();
 
@@ -3692,6 +3705,34 @@ mod tests {
     use super::*;
     use peeroxide_dht::hyperdht_messages::FIREWALL_CONSISTENT;
     use peeroxide_dht::rpc::DhtConfig;
+
+    #[test]
+    fn network_notifications_remain_fresh_after_suspend_epochs() {
+        let mut observed = 1;
+        let mut dial_epoch = 7; // Initial epoch plus six suspension cycles.
+        assert!(accept_network_notification(
+            2,
+            &mut observed,
+            &mut dial_epoch
+        ));
+        assert_eq!((observed, dial_epoch), (2, 8));
+        assert!(!accept_network_notification(
+            2,
+            &mut observed,
+            &mut dial_epoch
+        ));
+        assert!(!accept_network_notification(
+            1,
+            &mut observed,
+            &mut dial_epoch
+        ));
+        assert!(accept_network_notification(
+            3,
+            &mut observed,
+            &mut dial_epoch
+        ));
+        assert_eq!((observed, dial_epoch), (3, 9));
+    }
 
     fn offline_swarm_config() -> SwarmConfig {
         let mut config = SwarmConfig::default();

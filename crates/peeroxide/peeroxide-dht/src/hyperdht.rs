@@ -997,6 +997,37 @@ impl FinalizedConnectAttempt {
     }
 }
 
+// Selecting a Noise handshake stops new forwarding probes. Unlaunched
+// candidates are no longer pending work once the in-flight routes drain.
+fn connect_routes_exhausted(finalized: bool, active: usize, next: usize, total: usize) -> bool {
+    active == 0 && (finalized || next >= total)
+}
+
+// An authenticated traversal failure controls Hyperswarm's relay retry.
+// A slower DHT forwarding timeout must not erase it.
+fn remember_connect_error(last: &mut HyperDhtError, error: HyperDhtError) {
+    let traversal_failed = matches!(
+        last,
+        HyperDhtError::HolepunchFailed
+            | HyperDhtError::HolepunchAborted
+            | HyperDhtError::HolepunchProbeTimeout
+            | HyperDhtError::HolepunchDoubleRandomizedNats
+            | HyperDhtError::CannotHolepunch
+            | HyperDhtError::RemoteNotHolepunching
+            | HyperDhtError::RemoteNotHolepunchable
+    );
+    let stale_route = matches!(
+        error,
+        HyperDhtError::Dht(DhtError::RequestFailed(_))
+            | HyperDhtError::NoRelayNodes
+            | HyperDhtError::PeerNotFound
+            | HyperDhtError::HandshakeFailed(_)
+    );
+    if !traversal_failed || !stale_route {
+        *last = error;
+    }
+}
+
 fn collect_connect_route_result(
     joined: std::result::Result<
         (
@@ -1016,7 +1047,7 @@ fn collect_connect_route_result(
                 err = %err,
                 "shared HyperDHT handshake route failed"
             );
-            *last_err = err;
+            remember_connect_error(last_err, err);
         }
         Err(err) => {
             tracing::debug!(%err, "HyperDHT route forwarding task was cancelled");
@@ -6001,13 +6032,13 @@ impl HyperDhtHandle {
                     Err(err) => {
                         tracing::debug!(%err, "cached reusable route completion failed");
                         self.invalidate_reusable_route(&remote_public_key, route.generation);
-                        last_err = err;
+                        remember_connect_error(&mut last_err, err);
                     }
                 },
                 Err(err) => {
                     tracing::debug!(%err, "cached reusable route handshake failed");
                     self.invalidate_reusable_route(&remote_public_key, route.generation);
-                    last_err = err;
+                    remember_connect_error(&mut last_err, err);
                 }
             }
             attempted_relay_hints.push(route.address);
@@ -6043,7 +6074,7 @@ impl HyperDhtHandle {
             {
                 Ok(conn) => return Ok(conn),
                 Err(err) => {
-                    last_err = err;
+                    remember_connect_error(&mut last_err, err);
                     attempted_relay_hints.extend(preconnect.iter().cloned());
                 }
             }
@@ -6110,7 +6141,7 @@ impl HyperDhtHandle {
             {
                 Ok(conn) => return Ok(conn),
                 Err(err) => {
-                    last_err = err;
+                    remember_connect_error(&mut last_err, err);
                     attempted_relay_hints.extend(peer_candidates.iter().cloned());
                 }
             }
@@ -6123,11 +6154,13 @@ impl HyperDhtHandle {
             table_size,
             "connect_with_nodes: routing table size before FIND_NODE"
         );
-        let node_replies = self
-            .dht
-            .find_node(target)
-            .await
-            .map_err(HyperDhtError::Dht)?;
+        let node_replies = match self.dht.find_node(target).await {
+            Ok(replies) => replies,
+            Err(error) => {
+                remember_connect_error(&mut last_err, error.into());
+                return Err(last_err);
+            }
+        };
         tracing::debug!(
             reply_count = node_replies.len(),
             "connect_with_nodes: FIND_NODE completed"
@@ -6172,7 +6205,7 @@ impl HyperDhtHandle {
                 .await
             {
                 Ok(conn) => return Ok(conn),
-                Err(err) => last_err = err,
+                Err(err) => remember_connect_error(&mut last_err, err),
             }
         }
 
@@ -6282,11 +6315,11 @@ impl HyperDhtHandle {
                     ));
 
                     loop {
-                        if routes.is_empty() && next >= candidates.len() {
+                        if connect_routes_exhausted(true, routes.len(), next, candidates.len()) {
                             match completion.await {
                                 Ok(conn) => return Ok(conn),
                                 Err(err) => {
-                                    last_err = err;
+                                    remember_connect_error(&mut last_err, err);
                                     break;
                                 }
                             }
@@ -6300,7 +6333,7 @@ impl HyperDhtHandle {
                                         return Ok(conn);
                                     }
                                     Err(err) => {
-                                        last_err = err;
+                                        remember_connect_error(&mut last_err, err);
                                         break;
                                     }
                                 }
@@ -6320,7 +6353,7 @@ impl HyperDhtHandle {
                 }
             }
 
-            if routes.is_empty() && next >= candidates.len() {
+            if connect_routes_exhausted(finalized.is_some(), routes.len(), next, candidates.len()) {
                 break;
             }
 
@@ -13166,6 +13199,48 @@ mod tests {
             classify_holepunch_reply(ERROR_ABORTED, true, true),
             Err(HyperDhtError::RemoteAborted)
         ));
+    }
+
+    #[test]
+    fn finalized_connect_route_race_finishes_after_launched_requests_drain() {
+        assert!(connect_routes_exhausted(true, 0, 3, 5));
+        assert!(!connect_routes_exhausted(true, 1, 3, 5));
+        assert!(!connect_routes_exhausted(false, 0, 3, 5));
+        assert!(connect_routes_exhausted(false, 0, 5, 5));
+    }
+
+    #[test]
+    fn holepunch_failure_survives_late_forwarder_timeout() {
+        let mut error = HyperDhtError::HolepunchAborted;
+        let mut ready = std::collections::VecDeque::new();
+        collect_connect_route_result(
+            Ok((
+                Ipv4Peer {
+                    host: "127.0.0.1".into(),
+                    port: 1234,
+                },
+                Err(HyperDhtError::Dht(DhtError::RequestFailed(
+                    "timeout".into(),
+                ))),
+            )),
+            &mut ready,
+            &mut error,
+        );
+        assert!(
+            matches!(error, HyperDhtError::HolepunchAborted),
+            "late route erased traversal failure: {error}"
+        );
+        assert!(ready.is_empty());
+    }
+
+    #[test]
+    fn holepunch_failure_does_not_hide_shutdown_or_rejection() {
+        let mut error = HyperDhtError::HolepunchFailed;
+        remember_connect_error(&mut error, HyperDhtError::Destroyed);
+        assert!(matches!(error, HyperDhtError::Destroyed));
+        error = HyperDhtError::HolepunchFailed;
+        remember_connect_error(&mut error, HyperDhtError::FirewallRejected);
+        assert!(matches!(error, HyperDhtError::FirewallRejected));
     }
 
     #[test]

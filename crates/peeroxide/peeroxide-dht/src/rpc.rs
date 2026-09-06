@@ -1931,7 +1931,9 @@ impl DhtNode {
         });
 
         let value = self.local_port.to_le_bytes().to_vec();
-        let server_socket = self.io.server_socket();
+        // Probe from the client socket, like dht-rpc. Sending from the
+        // server socket would open its NAT mapping and mistake solicited
+        // replies for proof that the server accepts unsolicited traffic.
         for peer in peers {
             let params = RequestParams {
                 to: peer,
@@ -1945,7 +1947,7 @@ impl DhtNode {
                 ttl: None,
                 force: false,
             };
-            if let Some(tid) = self.io.send_request_via_socket(params, &server_socket) {
+            if let Some(tid) = self.io.create_request(params) {
                 if let Some(probe) = self.adaptive_probe.as_mut() {
                     probe.pending += 1;
                 }
@@ -3673,6 +3675,80 @@ mod tests {
             Some(observed)
         );
         assert!(public_remote_address(false, 49_737, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn firewall_probe_never_opens_the_port_it_is_testing() {
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut responders = tokio::task::JoinSet::new();
+        let mut bootstrap = Vec::new();
+        for _ in 0..4 {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            bootstrap.push(address.to_string());
+            let probe_tx = probe_tx.clone();
+            responders.spawn(async move {
+                let mut buffer = [0; 2048];
+                loop {
+                    let (length, from) = socket.recv_from(&mut buffer).await.unwrap();
+                    let Ok(crate::messages::Message::Request(request)) =
+                        crate::messages::decode_message(&buffer[..length])
+                    else {
+                        continue;
+                    };
+                    let mut to = from;
+                    if request.command == CMD_PING_NAT {
+                        let value = request.value.as_ref().unwrap();
+                        let server_port = u16::from_le_bytes([value[0], value[1]]);
+                        probe_tx.send((from.port(), server_port)).unwrap();
+                        to.set_port(server_port);
+                    }
+                    let response = crate::messages::Response {
+                        tid: request.tid,
+                        to: Ipv4Peer {
+                            host: to.ip().to_string(),
+                            port: to.port(),
+                        },
+                        id: Some(peer_id(&address.ip().to_string(), address.port())),
+                        token: None,
+                        closer_nodes: Vec::new(),
+                        error: 0,
+                        value: None,
+                    };
+                    socket
+                        .send_to(
+                            &crate::messages::encode_response_to_bytes(&response).unwrap(),
+                            to,
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+        }
+        let runtime = UdxRuntime::new().unwrap();
+        let (task, handle) = spawn(
+            &runtime,
+            DhtConfig {
+                bootstrap,
+                host: "127.0.0.1".into(),
+                ephemeral: Some(true),
+                ..DhtConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        handle.bootstrapped().await.unwrap();
+        let (source, destination) = tokio::time::timeout(Duration::from_secs(5), probe_rx.recv())
+            .await
+            .expect("firewall probe must run")
+            .unwrap();
+        handle.destroy().await.unwrap();
+        task.await.unwrap().unwrap();
+        responders.abort_all();
+        assert_ne!(
+            source, destination,
+            "probing from the server port opens a NAT mapping and falsely marks it reachable"
+        );
     }
 
     #[tokio::test]

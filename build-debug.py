@@ -264,6 +264,49 @@ def compatible_java_home() -> Path:
     )
 
 
+def validate_android_packaged_manifest(artifact: Path, sdk: Path) -> None:
+    apkanalyzer = sdk / "cmdline-tools" / "latest" / "bin" / "apkanalyzer"
+    if not apkanalyzer.is_file():
+        fail(f"apkanalyzer not found at {apkanalyzer}")
+    result = subprocess.run(
+        [str(apkanalyzer), "manifest", "print", str(artifact)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    root = ET.fromstring(result.stdout)
+    android = f"{{{ANDROID_XML_NAMESPACE}}}"
+    permission = next(
+        (
+            item
+            for item in root.findall("permission")
+            if item.get(android + "name") == ANDROID_PROVIDER_PERMISSION
+        ),
+        None,
+    )
+    if permission is None or permission.get(android + "protectionLevel") not in {"0x1", "dangerous"}:
+        fail("release APK weakens the Centeral provider permission")
+    application = root.find("application")
+    if application is None or application.get(android + "allowBackup") != "false":
+        fail("release APK must keep Android backup disabled")
+    if not application.get(android + "dataExtractionRules"):
+        fail("release APK is missing Android data extraction rules")
+    if not application.get(android + "fullBackupContent"):
+        fail("release APK is missing legacy Android backup rules")
+    if application.get(android + "debuggable") == "true":
+        fail("release APK must not be debuggable")
+    provider = next(
+        (
+            item
+            for item in application.findall("provider")
+            if item.get(android + "name") == "com.smallthingz.centeral.CenteralProvider"
+        ),
+        None,
+    )
+    if provider is None or provider.get(android + "permission") != ANDROID_PROVIDER_PERMISSION:
+        fail("release APK does not protect CenteralProvider with USE_PROVIDER")
+
+
 def validate_android_apk(artifact: Path, expected_abi: str) -> None:
     if not artifact.is_file():
         fail(f"Android build completed without expected APK: {artifact}")

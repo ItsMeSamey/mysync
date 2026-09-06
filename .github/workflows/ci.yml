@@ -143,8 +143,10 @@ jobs:
           import runpy
 
           build = runpy.run_path('build-debug.py')
-          build['validate_android_apk'](
-              Path('android/app/build/outputs/apk/release/app-release-unsigned.apk'),
-              'arm64-v8a',
+          artifact = Path('android/app/build/outputs/apk/release/app-release-unsigned.apk')
+          build['validate_android_apk'](artifact, 'arm64-v8a')
+          build['validate_android_packaged_manifest'](
+              artifact,
+              build['android_sdk'](),
           )
           PY

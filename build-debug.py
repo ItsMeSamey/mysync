@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import re
+import xml.etree.ElementTree as ET
 import zipfile
 
 
@@ -20,6 +21,8 @@ TUI_APP_NAME = "centeral-tui"
 ANDROID_PLATFORM = "37.2"
 ANDROID_BUILD_TOOLS = "37.0.0"
 ANDROID_NDK_VERSION = "29.0.14206865"
+ANDROID_PROVIDER_PERMISSION = "com.smallthingz.centeral.permission.USE_PROVIDER"
+ANDROID_XML_NAMESPACE = "http://schemas.android.com/apk/res/android"
 BUILD_ARCH = "aarch64"
 
 
@@ -91,6 +94,34 @@ def android_sdk() -> Path:
                 if root.is_dir():
                     return root
     fail("Android SDK not found; set ANDROID_SDK_ROOT or android/local.properties")
+
+
+def validate_android_manifest() -> None:
+    manifest = ROOT / "android" / "app" / "src" / "main" / "AndroidManifest.xml"
+    root = ET.parse(manifest).getroot()
+    android = f"{{{ANDROID_XML_NAMESPACE}}}"
+    permission = next(
+        (
+            item
+            for item in root.findall("permission")
+            if item.get(android + "name") == ANDROID_PROVIDER_PERMISSION
+        ),
+        None,
+    )
+    if permission is None or permission.get(android + "protectionLevel") != "dangerous":
+        fail(
+            f"{ANDROID_PROVIDER_PERMISSION} must remain a user-granted dangerous permission"
+        )
+    provider = next(
+        (
+            item
+            for item in root.findall("application/provider")
+            if item.get(android + "name") == ".CenteralProvider"
+        ),
+        None,
+    )
+    if provider is None or provider.get(android + "permission") != ANDROID_PROVIDER_PERMISSION:
+        fail("CenteralProvider must remain protected by the provider permission")
 
 
 def validate_android_packages(sdk: Path) -> None:
@@ -211,6 +242,7 @@ def validate_android_apk(artifact: Path, expected_abi: str) -> None:
 
 
 def build_android() -> Path:
+    validate_android_manifest()
     sdk = android_sdk()
     validate_android_packages(sdk)
     java_home = compatible_java_home()

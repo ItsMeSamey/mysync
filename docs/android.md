@@ -43,8 +43,13 @@ pending connection request; the receiving device must accept it.
 
 Installed Android apps call the exported `content://com.smallthingz.centeral.ipc`
 provider with method `request`. Its bundle contains `app_id` and serialized
-`request`; the result contains serialized `response`. Centeral requires the app
-ID to exactly match the Android caller package, preventing namespace
-impersonation. Native Rust apps can depend directly on `centeral-sdk`; it is
-checked for `aarch64-linux-android` during development. This provider and the
-Serde request schema are alpha APIs and may break without negotiation.
+`request`; the result contains serialized `response`. Client applications must
+declare `com.smallthingz.centeral.permission.USE_PROVIDER` and request that
+dangerous permission at runtime; provider calls are unavailable until the user
+grants it. The grant covers Centeral's local control plane, including account,
+group, and linked-device operations, so clients should request it only when the
+user enables Centeral integration. Centeral also requires the app ID to exactly
+match the Android caller package, preventing namespace impersonation. Native
+Rust apps can depend directly on `centeral-sdk`; it is checked for
+`aarch64-linux-android` during development. This provider and the Serde request
+schema are alpha APIs and may break without negotiation.

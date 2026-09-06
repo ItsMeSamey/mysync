@@ -75,6 +75,10 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 - Android/JNI changes must be checked on `aarch64-linux-android`; host Rust checks
   can miss code hidden behind `#[cfg(target_os = "android")]`. After JNI, AGP,
   Kotlin, or CameraX changes, run both Gradle `assembleDebug` and `assembleRelease`.
+- The exported Android `CenteralProvider` is a control-plane boundary. Keep it
+  guarded by the user-granted dangerous `USE_PROVIDER` permission and keep
+  `callingPackage` bound to the request app ID; a normal permission is not an
+  authorization boundary for third-party Android applications.
 - AGP 9.4 registers some variant lifecycle tasks lazily. Attach Rust build tasks
   with lazy task matching/configuration rather than eager `tasks.named(...)`.
 - Under Desktop Commander, Gradle can inherit a JVM user home different from

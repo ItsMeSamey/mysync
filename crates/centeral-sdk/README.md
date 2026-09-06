@@ -166,6 +166,9 @@ loop {
 On Linux/BSD, macOS, and Windows this is backed by `notify-rust`.
 
 On Android, installed applications send the same serialized alpha requests to
-`content://com.smallthingz.centeral.ipc`. The caller must declare
-`com.smallthingz.centeral.permission.USE_PROVIDER`; Android then binds the app
-ID to the calling package so applications cannot impersonate another namespace.
+`content://com.smallthingz.centeral.ipc`. The caller must declare and obtain the
+user-granted dangerous permission `com.smallthingz.centeral.permission.USE_PROVIDER`
+before calling the provider. This permission grants access to Centeral's local
+control plane, including account, group, and linked-device operations. Android
+then binds the app ID to the calling package so applications cannot impersonate
+another namespace.

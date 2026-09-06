@@ -61,7 +61,10 @@ async function main () {
   })
 
   const server = dht.createServer(function (socket) {
-    relayServer.accept(socket, { id: socket.remotePublicKey })
+    // One disconnected client must not terminate the shared test relay.
+    socket.on('error', (err) => process.stderr.write(`relay transport: ${err.message}\n`))
+    const session = relayServer.accept(socket, { id: socket.remotePublicKey })
+    session.on('error', (err) => process.stderr.write(`relay session: ${err.message}\n`))
   })
 
   const keyPair = opts.keySeed

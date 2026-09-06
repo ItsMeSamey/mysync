@@ -114,3 +114,6 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 
 - Keep application, UI, and protocol/storage libraries `forbid(unsafe_code)`. JNI export attributes are explicit exceptions; their implementation closures forbid unsafe code. Raw RocksDB calls stay private to `rocksdb-background` with operation-local safety proofs.
 - Drive encrypted read/write halves independently. Cancel framed I/O only when permanently closing the connection, and retain its generation until disconnect publication so local close/timeouts cannot bypass service cleanup. Connection tasks must be owned, not detached.
+
+- Use `scripts/qualify-network.sh` for opt-in isolated NAT/relay/recovery checks. Require payload integrity, lifecycle events and full worker completion markers; never substitute manually invoked connection handlers or connection counters. The private WAN has no external default route, and all route/firewall changes stay in private mount/network namespaces.
+- Observe underlying transport closure independently of application queue capacity. A suspended/closed UDX stream must close admission even while its read loop is waiting to publish a frame.

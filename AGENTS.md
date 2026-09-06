@@ -54,9 +54,10 @@ application resources, sessions, notifications, and TCP/UDP tunnels.
 ## Validation
 
 ```bash
-cargo test --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
-cargo check -p centeral-sdk --target aarch64-linux-android
+cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge
+cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features --no-deps -- -D warnings
+cargo check -p centeral-android-bridge --target aarch64-linux-android
+scripts/test-holepunch-compat.sh
 ```
 
 Real public-HyperDHT tests are ignored in the offline default suite. Run them
@@ -108,4 +109,5 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 - Android JitPack resolution is restricted to `com.github.markusfisch`; do not let JitPack satisfy unrelated dependency groups.
 - SDK device-invite `Debug` output must redact the single-use pairing code while preserving non-secret diagnostic fields.
 - Device-invite expiry tasks may retain only the hashed pairing capability while sleeping; resolve the plaintext code from live state only when unannouncing it.
-- Desktop pairing codes are capabilities: clear join input when opening/closing the join modal and after a successful join, and discard generated device invites when their modal closes instead of retaining plaintext codes in UI state.
+- Desktop pairing codes are capabilities: clear join input when opening/closing the join modal and after a successful join, and discard generated device invites when their modal closes instead of retaining plaintext codes in UI state. Late invite-generation completions must not repopulate a closed modal.
+- Test the final Desktop application window settings, not only clipboard helpers: Iced `.window(...)` replaces earlier `.exit_on_close_request(...)` settings. Keep automatic exit disabled in the final settings.

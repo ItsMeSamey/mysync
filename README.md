@@ -102,16 +102,15 @@ which implements its Hyperbee `files` database and Hyperblobs content feed.
 
 ```bash
 # Portable checks used on Linux, macOS, and Windows.
-cargo check --workspace --all-targets
-cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets
+cargo check -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features
+cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge
 cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features --no-deps -- -D warnings
 cargo run
 
 # TUI only, without pulling the desktop renderer stack.
 cargo run --no-default-features --features tui --bin centeral-tui
 
-# Linux: full workspace and pinned Holepunch JavaScript compatibility suites.
-cargo test --workspace --all-targets
+# Linux: pinned Holepunch compatibility, including direct Corestore storage.
 scripts/test-holepunch-compat.sh
 ```
 

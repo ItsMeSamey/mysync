@@ -100,6 +100,8 @@ jobs:
         with:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: clippy
       - name: Check Hypercore async-std runtime
         run: >-
           cargo check

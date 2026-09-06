@@ -13,6 +13,7 @@ use iced::{
     Border, Color, Element, Length, Shadow, Subscription, Task, Theme, Vector, alignment,
     theme::Palette,
 };
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
 
 use centeral::{account, net, service};
@@ -232,9 +233,9 @@ pub enum Message {
     RestoreAccount,
     RevealSecret,
     CopySecret,
-    SecretClipboardExpiry(String),
+    SecretClipboardExpiry([u8; 32]),
     SecretClipboardContents {
-        expected: String,
+        expected_hash: [u8; 32],
         current: Option<String>,
     },
     CopyText(String),
@@ -812,25 +813,29 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 "Recovery key copied; clipboard will clear in one minute".into(),
                 true,
             ));
+            let expected_hash = secret_hash(&secret);
             Task::batch([
-                iced::clipboard::write(secret.clone()),
+                iced::clipboard::write(secret),
                 Task::perform(
                     async move {
                         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                        secret
+                        expected_hash
                     },
                     Message::SecretClipboardExpiry,
                 ),
             ])
         }
-        Message::SecretClipboardExpiry(expected) => {
+        Message::SecretClipboardExpiry(expected_hash) => {
             iced::clipboard::read().map(move |current| Message::SecretClipboardContents {
-                expected: expected.clone(),
+                expected_hash,
                 current,
             })
         }
-        Message::SecretClipboardContents { expected, current } => {
-            if clipboard_still_contains_secret(current.as_deref(), &expected) {
+        Message::SecretClipboardContents {
+            expected_hash,
+            current,
+        } => {
+            if clipboard_still_contains_secret(current.as_deref(), &expected_hash) {
                 iced::clipboard::write(String::new())
             } else {
                 Task::none()
@@ -3920,8 +3925,12 @@ pub fn subscription(state: &State) -> Subscription<Message> {
     ])
 }
 
-fn clipboard_still_contains_secret(current: Option<&str>, expected: &str) -> bool {
-    current == Some(expected)
+fn secret_hash(secret: &str) -> [u8; 32] {
+    Sha256::digest(secret.as_bytes()).into()
+}
+
+fn clipboard_still_contains_secret(current: Option<&str>, expected_hash: &[u8; 32]) -> bool {
+    current.is_some_and(|value| secret_hash(value) == *expected_hash)
 }
 
 fn wrapped_key(value: &str) -> String {
@@ -3964,9 +3973,16 @@ mod tests {
 
     #[test]
     fn secret_clipboard_expiry_never_overwrites_newer_contents() {
-        assert!(clipboard_still_contains_secret(Some("secret"), "secret"));
-        assert!(!clipboard_still_contains_secret(Some("newer"), "secret"));
-        assert!(!clipboard_still_contains_secret(None, "secret"));
+        let expected_hash = secret_hash("secret");
+        assert!(clipboard_still_contains_secret(
+            Some("secret"),
+            &expected_hash
+        ));
+        assert!(!clipboard_still_contains_secret(
+            Some("newer"),
+            &expected_hash
+        ));
+        assert!(!clipboard_still_contains_secret(None, &expected_hash));
     }
 
     #[test]

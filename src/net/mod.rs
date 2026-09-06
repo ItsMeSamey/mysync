@@ -14,10 +14,11 @@ const NETWORK_INCOMING_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TRANSPORT_CONNECTIONS: usize = 32_768;
 const MAX_DIRECT_ENDPOINTS: usize = 32;
 const PEER_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-#[derive(Clone)]
 struct ConnectionEntry {
     generation: u64,
     sender: mpsc::Sender<OutgoingFrame>,
+    // Retain the generation until Disconnected is queued; None stops admission.
+    stop: Option<oneshot::Sender<()>>,
 }
 
 struct OutgoingFrame {
@@ -36,7 +37,7 @@ fn connection_generation_is_current(
     connections.lock().is_ok_and(|registry| {
         registry
             .get(peer)
-            .is_some_and(|entry| entry.generation == generation)
+            .is_some_and(|entry| entry.generation == generation && entry.stop.is_some())
     })
 }
 
@@ -79,20 +80,30 @@ impl Swarm {
     pub fn connected_keys(&self) -> Vec<[u8; 32]> {
         self.connections
             .lock()
-            .map(|connections| connections.keys().copied().collect())
+            .map(|connections| {
+                connections
+                    .iter()
+                    .filter_map(|(peer, entry)| entry.stop.is_some().then_some(*peer))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     pub fn is_connected(&self, peer: &[u8; 32]) -> bool {
-        self.connections
-            .lock()
-            .is_ok_and(|connections| connections.contains_key(peer))
+        self.connections.lock().is_ok_and(|connections| {
+            connections
+                .get(peer)
+                .is_some_and(|entry| entry.stop.is_some())
+        })
     }
 
     pub fn connection_count(&self) -> usize {
-        self.connections
-            .lock()
-            .map_or(0, |connections| connections.len())
+        self.connections.lock().map_or(0, |connections| {
+            connections
+                .values()
+                .filter(|entry| entry.stop.is_some())
+                .count()
+        })
     }
 
     pub fn local_public_key(&self) -> [u8; 32] {
@@ -230,6 +241,7 @@ impl Swarm {
             .lock()
             .map_err(|_| "peer connection registry is unavailable".to_string())?
             .get(&peer)
+            .filter(|entry| entry.stop.is_some())
             .map(|entry| (entry.generation, entry.sender.clone()))
             .ok_or_else(|| "peer is not connected".to_string())?;
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -261,28 +273,13 @@ impl Swarm {
     }
 
     fn disconnect_generation(&self, peer: [u8; 32], generation: u64) -> bool {
-        self.connections
-            .lock()
-            .map(|mut connections| {
-                if connections
-                    .get(&peer)
-                    .is_some_and(|entry| entry.generation == generation)
-                {
-                    connections.remove(&peer);
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false)
+        request_connection_stop(&self.connections, peer, Some(generation))
     }
 
-    /// Closes the retained encrypted stream to a peer immediately.
+    /// Stops admitting traffic and closes the encrypted stream. The consumer
+    /// receives Disconnected unless a newer connection has already replaced it.
     pub fn disconnect(&self, peer: [u8; 32]) -> bool {
-        self.connections
-            .lock()
-            .map(|mut connections| connections.remove(&peer).is_some())
-            .unwrap_or(false)
+        request_connection_stop(&self.connections, peer, None)
     }
 
     pub async fn receive(&self) -> Option<NetworkEvent> {
@@ -308,12 +305,20 @@ pub async fn start_for_account(
     keypair: peeroxide::KeyPair,
     account_public_key: [u8; 32],
 ) -> Result<Arc<Swarm>, String> {
-    let local_public_key = keypair.public_key;
     let mut config = SwarmConfig::with_public_bootstrap();
     config.key_pair = Some(keypair);
+    start_with_config(config, account_public_key).await
+}
+
+async fn start_with_config(
+    config: SwarmConfig,
+    account_public_key: [u8; 32],
+) -> Result<Arc<Swarm>, String> {
     let (swarm_task, handle, mut connection_rx) = spawn(config)
         .await
         .map_err(|error| format!("swarm spawn: {error}"))?;
+
+    let local_public_key = handle.key_pair().public_key;
 
     // Device invites carry direct endpoint hints for same-LAN pairing. Make
     // this transport identity resolvable through HyperDHT's explicit-peer
@@ -340,13 +345,20 @@ pub async fn start_for_account(
     let incoming_bytes = Arc::new(Semaphore::new(NETWORK_INCOMING_QUEUE_BYTES));
     let outgoing_bytes = Arc::new(Semaphore::new(NETWORK_OUTGOING_QUEUE_BYTES));
     let connection_task = tokio::spawn(async move {
-        while let Some(connection) = connection_rx.recv().await {
-            spawn_connection(
-                connection,
-                connection_registry.clone(),
-                incoming_tx.clone(),
-                incoming_bytes.clone(),
-            );
+        // Dropping the accept task also aborts its connection tasks. Never
+        // detach streams that can outlive the owning account's Swarm.
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                connection = connection_rx.recv() => {
+                    let Some(connection) = connection else { break };
+                    spawn_connection(
+                        connection, connection_registry.clone(),
+                        incoming_tx.clone(), incoming_bytes.clone(), &mut tasks,
+                    );
+                }
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
+            }
         }
     });
 
@@ -361,14 +373,37 @@ pub async fn start_for_account(
     }))
 }
 
+fn request_connection_stop(
+    connections: &ConnectionRegistry,
+    peer: [u8; 32],
+    generation: Option<u64>,
+) -> bool {
+    let Ok(mut registry) = connections.lock() else {
+        return false;
+    };
+    let Some(entry) = registry
+        .get_mut(&peer)
+        .filter(|entry| generation.is_none_or(|generation| entry.generation == generation))
+    else {
+        return false;
+    };
+    let Some(stop) = entry.stop.take() else {
+        return false;
+    };
+    let _ = stop.send(());
+    true
+}
+
 fn spawn_connection(
-    mut connection: SwarmConnection,
+    connection: SwarmConnection,
     connections: ConnectionRegistry,
     incoming: mpsc::Sender<NetworkEvent>,
     incoming_bytes: Arc<Semaphore>,
+    tasks: &mut tokio::task::JoinSet<()>,
 ) {
     let peer = *connection.remote_public_key();
-    let (outgoing_tx, mut outgoing_rx) = mpsc::channel(CONNECTION_QUEUE);
+    let (outgoing_tx, outgoing_rx) = mpsc::channel(CONNECTION_QUEUE);
+    let (stop_tx, stop_rx) = oneshot::channel();
     let generation = rand::random::<u64>();
     if let Ok(mut registry) = connections.lock() {
         if !registry.contains_key(&peer) && registry.len() >= MAX_TRANSPORT_CONNECTIONS {
@@ -379,117 +414,165 @@ fn spawn_connection(
             ConnectionEntry {
                 generation,
                 sender: outgoing_tx,
+                stop: Some(stop_tx),
             },
         );
     } else {
         return;
     }
-    tokio::spawn(async move {
-        let connected_permit = match incoming.reserve().await {
+    tasks.spawn(async move {
+        // Pass the whole connection, not just its stream, so the socket,
+        // relay lease and private runtime owner live until both halves stop.
+        drive_connection(
+            connection,
+            &connections,
+            &incoming,
+            incoming_bytes,
+            outgoing_rx,
+            stop_rx,
+            generation,
+        )
+        .await;
+        finish_connection(&connections, &incoming, peer, generation).await;
+    });
+}
+
+async fn drive_connection(
+    connection: SwarmConnection,
+    connections: &ConnectionRegistry,
+    incoming: &mpsc::Sender<NetworkEvent>,
+    incoming_bytes: Arc<Semaphore>,
+    mut outgoing: mpsc::Receiver<OutgoingFrame>,
+    mut stop: oneshot::Receiver<()>,
+    generation: u64,
+) {
+    let peer = *connection.remote_public_key();
+    let connected_permit = tokio::select! {
+        result = incoming.reserve() => match result {
             Ok(permit) => permit,
-            Err(_) => {
-                if let Ok(mut registry) = connections.lock()
-                    && registry
-                        .get(&peer)
-                        .is_some_and(|entry| entry.generation == generation)
-                {
-                    registry.remove(&peer);
-                }
-                return;
-            }
-        };
-        if !connection_generation_is_current(&connections, &peer, generation) {
-            return;
-        }
-        connected_permit.send(NetworkEvent::Connected { peer });
-        loop {
-            tokio::select! {
-                outgoing = outgoing_rx.recv() => {
-                    let Some(OutgoingFrame { bytes, _byte_permit, ack }) = outgoing else {
-                        break;
-                    };
-                    if !connection_generation_is_current(&connections, &peer, generation) {
-                        let _ = ack.send(Err("peer connection was replaced".into()));
-                        break;
-                    }
-                    match tokio::time::timeout(
-                        PEER_SEND_TIMEOUT,
-                        connection.peer.stream.write(&bytes),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {
-                            let _ = ack.send(Ok(()));
-                        }
-                        Ok(Err(error)) => {
-                            let message = format!("peer stream write failed: {error}");
-                            let _ = ack.send(Err(message));
-                            break;
-                        }
-                        Err(_) => {
-                            let _ = ack.send(Err("peer stream write timed out".into()));
-                            break;
-                        }
-                    }
-                }
-                result = connection.peer.stream.read() => {
-                    match result {
-                        Ok(Some(bytes)) => {
-                            if validate_frame_size(bytes.len()).is_err() {
-                                break;
-                            }
-                            let byte_permits = match u32::try_from(bytes.len().max(1)) {
-                                Ok(permits) => permits,
-                                Err(_) => break,
-                            };
-                            let byte_permit = match incoming_bytes
-                                .clone()
-                                .acquire_many_owned(byte_permits)
-                                .await
-                            {
-                                Ok(permit) => permit,
-                                Err(_) => break,
-                            };
-                            let permit = match incoming.reserve().await {
-                                Ok(permit) => permit,
-                                Err(_) => break,
-                            };
-                            let current = connections.lock().is_ok_and(|registry| {
-                                if registry
-                                    .get(&peer)
-                                    .is_some_and(|entry| entry.generation == generation)
-                                {
-                                    permit.send(NetworkEvent::Frame {
-                                        peer,
-                                        bytes,
-                                        _byte_permit: byte_permit,
-                                    });
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                            if !current {
-                                break;
-                            }
-                        }
-                        Ok(None) | Err(_) => break,
-                    }
-                }
-            }
-        }
-        let Ok(disconnected_permit) = incoming.reserve().await else {
-            return;
-        };
-        if let Ok(mut registry) = connections.lock()
-            && registry
-                .get(&peer)
-                .is_some_and(|entry| entry.generation == generation)
+            Err(_) => return,
+        },
+        _ = &mut stop => return,
+    };
+    let connected = connections.lock().is_ok_and(|registry| {
+        if registry
+            .get(&peer)
+            .is_some_and(|entry| entry.generation == generation && entry.stop.is_some())
         {
-            registry.remove(&peer);
-            disconnected_permit.send(NetworkEvent::Disconnected { peer });
+            connected_permit.send(NetworkEvent::Connected { peer });
+            true
+        } else {
+            false
         }
     });
+    if !connected {
+        return;
+    }
+
+    let control = connection.peer.transport_control();
+    let (mut reader, mut writer) = connection.peer.stream.into_split();
+    let read = async {
+        while let Ok(Some(bytes)) = reader.read().await {
+            if validate_frame_size(bytes.len()).is_err() {
+                break;
+            }
+            let Ok(byte_permits) = u32::try_from(bytes.len().max(1)) else {
+                break;
+            };
+            let Ok(byte_permit) = incoming_bytes
+                .clone()
+                .acquire_many_owned(byte_permits)
+                .await
+            else {
+                break;
+            };
+            let Ok(permit) = incoming.reserve().await else {
+                break;
+            };
+            let current = connections.lock().is_ok_and(|registry| {
+                if registry
+                    .get(&peer)
+                    .is_some_and(|entry| entry.generation == generation && entry.stop.is_some())
+                {
+                    permit.send(NetworkEvent::Frame {
+                        peer,
+                        bytes,
+                        _byte_permit: byte_permit,
+                    });
+                    true
+                } else {
+                    false
+                }
+            });
+            if !current {
+                break;
+            }
+        }
+    };
+    let write = async {
+        while let Some(OutgoingFrame {
+            bytes,
+            _byte_permit,
+            ack,
+        }) = outgoing.recv().await
+        {
+            if !connection_generation_is_current(connections, &peer, generation) {
+                let _ = ack.send(Err("peer connection was closed or replaced".into()));
+                break;
+            }
+            let result = match tokio::time::timeout(PEER_SEND_TIMEOUT, writer.write(&bytes)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(format!("peer stream write failed: {error}")),
+                Err(_) => Err("peer stream write timed out".into()),
+            };
+            let failed = result.is_err();
+            let _ = ack.send(result);
+            if failed {
+                break;
+            }
+        }
+    };
+    // Race whole I/O loops, not individual framed reads against each write.
+    // Partial reads survive outbound traffic; backpressured writes do not
+    // prevent reads. Cancellation is terminal: neither half is reused.
+    tokio::select! {
+        _ = read => {},
+        _ = write => {},
+        _ = &mut stop => {},
+        _ = incoming.closed() => {},
+    }
+    control.destroy();
+}
+
+async fn finish_connection(
+    connections: &ConnectionRegistry,
+    incoming: &mpsc::Sender<NetworkEvent>,
+    peer: [u8; 32],
+    generation: u64,
+) {
+    // Superseded tasks have no lifecycle event to publish.
+    if !connections.lock().is_ok_and(|registry| {
+        registry
+            .get(&peer)
+            .is_some_and(|entry| entry.generation == generation)
+    }) {
+        return;
+    }
+    // EOF/errors close admission before waiting for a slow event consumer.
+    request_connection_stop(connections, peer, Some(generation));
+    let permit = incoming.reserve().await.ok();
+    if let Ok(mut registry) = connections.lock()
+        && registry
+            .get(&peer)
+            .is_some_and(|entry| entry.generation == generation)
+    {
+        registry.remove(&peer);
+        // Removal and publication share the registry lock, so a new
+        // Connected event can never precede this generation's Disconnected.
+        if let Some(permit) = permit {
+            permit.send(NetworkEvent::Disconnected { peer });
+        }
+    }
 }
 
 fn validate_frame_size(len: usize) -> Result<(), String> {
@@ -527,11 +610,13 @@ mod tests {
     fn replaced_connection_generation_is_not_current() {
         let peer = [7_u8; 32];
         let (sender, _receiver) = mpsc::channel(1);
+        let (stop, _closed) = oneshot::channel();
         let connections = Arc::new(Mutex::new(HashMap::from([(
             peer,
             ConnectionEntry {
                 generation: 2,
                 sender,
+                stop: Some(stop),
             },
         )])));
         assert!(connection_generation_is_current(&connections, &peer, 2));
@@ -637,3 +722,6 @@ mod tests {
         assert!(first.connected_keys().contains(&second_public));
     }
 }
+
+#[cfg(test)]
+mod transport_tests;

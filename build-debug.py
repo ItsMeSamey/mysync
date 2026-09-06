@@ -116,10 +116,19 @@ def validate_android_manifest() -> None:
         fail(
             f"{ANDROID_PROVIDER_PERMISSION} must remain a user-granted dangerous permission"
         )
+    application = root.find("application")
+    if application is None:
+        fail("Android manifest is missing the application element")
+    if application.get(android + "allowBackup") != "false":
+        fail("Android backups must remain disabled for Centeral private state")
+    if application.get(android + "dataExtractionRules") != "@xml/data_extraction_rules":
+        fail("Android dataExtractionRules must reference @xml/data_extraction_rules")
+    if application.get(android + "fullBackupContent") != "@xml/backup_rules":
+        fail("Android fullBackupContent must reference @xml/backup_rules")
     provider = next(
         (
             item
-            for item in root.findall("application/provider")
+            for item in application.findall("provider")
             if item.get(android + "name") == ".CenteralProvider"
         ),
         None,

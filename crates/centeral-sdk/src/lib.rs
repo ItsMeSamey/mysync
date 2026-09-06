@@ -156,7 +156,10 @@ mod tests {
         // Give the accept loop a scheduling point before probing it.
         tokio::task::yield_now().await;
         let error = Server::bind(&endpoint, TestHandler).await.err().unwrap();
-        assert!(matches!(error, Error::AlreadyRunning));
+        assert!(
+            matches!(error, Error::AlreadyRunning),
+            "wrong bind error: {error:?}"
+        );
         task.abort();
     }
 
@@ -167,7 +170,10 @@ mod tests {
         let first = Server::bind(&endpoint, TestHandler).await.unwrap();
 
         let error = Server::bind(&endpoint, TestHandler).await.err().unwrap();
-        assert!(matches!(error, Error::AlreadyRunning));
+        assert!(
+            matches!(error, Error::AlreadyRunning),
+            "wrong bind error: {error:?}"
+        );
         drop(first);
 
         Server::bind(&endpoint, TestHandler).await.unwrap();

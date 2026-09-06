@@ -115,7 +115,9 @@ fn acquire_endpoint_lock(endpoint_path: &Path) -> Result<std::fs::File> {
         .open(std::path::PathBuf::from(lock_path))?;
     match fs2::FileExt::try_lock_exclusive(&file) {
         Ok(()) => Ok(file),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err(Error::AlreadyRunning),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Err(Error::AlreadyRunning)
+        }
         Err(error) => Err(error.into()),
     }
 }

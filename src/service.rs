@@ -2795,10 +2795,43 @@ impl CenteralService {
         }
     }
 
+    async fn restore_account_discovery(&self) {
+        let Some(network) = &self.network else { return };
+        let targets = {
+            let state = self.state.lock().await;
+            state
+                .people
+                .iter()
+                .filter(|person| person.status == ConnectionStatus::Connected)
+                .map(|person| &person.public_key)
+                .chain(
+                    state
+                        .connection_requests
+                        .iter()
+                        .filter(|request| !request.incoming)
+                        .map(|request| &request.public_key),
+                )
+                .chain(state.pending_connection_decisions.keys())
+                .chain(state.pending_disconnects.keys())
+                .filter(|key| *key != &state.local_public_key)
+                .filter_map(|key| decode_public_key(key).ok())
+                .collect::<BTreeSet<_>>()
+        };
+        for public_key in targets {
+            if let Err(error) = network.connect_account(public_key).await {
+                tracing::warn!(%error, "failed to restore persisted account discovery");
+            }
+        }
+    }
+
     async fn run_peer_events(self) {
         let Some(network) = &self.network else {
             return;
         };
+        // This task is owned by ServiceRuntime and starts only after IPC binds.
+        // Restore dialing intent, not trust: the normal handshake/ACL path
+        // still decides which incoming frames are authorized.
+        self.restore_account_discovery().await;
         while let Some(incoming) = network.receive().await {
             match incoming {
                 crate::net::NetworkEvent::Connected { peer } => {
@@ -3169,13 +3202,32 @@ impl CenteralService {
             if input.datagram != datagram {
                 return;
             }
-            match input.sender.try_send(payload) {
+            let delivery = if datagram {
+                input.sender.try_send(payload)
+            } else {
+                // Reliable streams must apply bounded backpressure, not reset
+                // healthy connections when a short burst fills the small queue.
+                match input
+                    .sender
+                    .send_timeout(payload, std::time::Duration::from_secs(30))
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(payload)) => {
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(payload))
+                    }
+                    Err(tokio::sync::mpsc::error::SendTimeoutError::Closed(payload)) => {
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(payload))
+                    }
+                }
+            };
+            match delivery {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) if datagram => {
                     tracing::debug!(%session_id, "dropping congested UDP tunnel datagram");
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!(%session_id, "closing reliable tunnel because the local relay queue is full");
+                    tracing::warn!(%session_id, "closing reliable tunnel after local relay backpressure timed out");
                     match self
                         .record_session_status(&app_id, &session_id, SessionStatus::Closed)
                         .await
@@ -17510,6 +17562,20 @@ fn persist_state(
         #[cfg(windows)]
         {
             let backup = path.with_extension("json.bak");
+            // Unlike the Unix atomic replacement, the Windows backup dance
+            // can rename a directory out of the way. Never move an unexpected
+            // filesystem object or overwrite its location with a registry.
+            for candidate in [&path, &backup] {
+                match std::fs::symlink_metadata(candidate) {
+                    Ok(metadata) if !metadata.is_file() => {
+                        return Err("registry or backup is not a regular file".into());
+                    }
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(format!("inspect registry before replacement: {error}"));
+                    }
+                    _ => {}
+                }
+            }
             if backup.exists() {
                 if path.exists() {
                     // Both files can only remain after the new registry was
@@ -20351,8 +20417,12 @@ mod tests {
         assert_eq!(state.group_tombstones.get("gone"), Some(&"1".to_string()));
     }
 
-    #[tokio::test]
-    async fn reliable_tunnel_payloads_are_capped_to_socket_chunk_size() {
+    async fn reliable_tunnel_fixture() -> (
+        tempfile::TempDir,
+        CenteralService,
+        [u8; 32],
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let service = CenteralService::open(temp.path().to_path_buf()).unwrap();
         let peer = [7_u8; 32];
@@ -20397,7 +20467,7 @@ mod tests {
             );
         }
 
-        let (input_tx, mut input_rx) = tokio::sync::mpsc::channel(2);
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel(2);
         service.tunnel_inputs.lock().await.insert(
             "open-tunnel".into(),
             TunnelInput {
@@ -20406,6 +20476,55 @@ mod tests {
             },
         );
 
+        (temp, service, peer, input_rx)
+    }
+
+    #[tokio::test]
+    async fn reliable_tunnel_bursts_wait_for_queue_space() {
+        let (_temp, service, peer, mut input_rx) = reliable_tunnel_fixture().await;
+        let sender = service.tunnel_inputs.lock().await["open-tunnel"]
+            .sender
+            .clone();
+        sender.send(vec![1]).await.unwrap();
+        sender.send(vec![2]).await.unwrap();
+        let delivery = service.handle_peer_frame(
+            peer,
+            PeerFrame::SessionPayload {
+                app_id: "app".into(),
+                session_id: "open-tunnel".into(),
+                payload: vec![3],
+                datagram: false,
+            },
+        );
+        tokio::pin!(delivery);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut delivery)
+                .await
+                .is_err(),
+            "a transiently full reliable queue must backpressure, not close the session"
+        );
+        assert_eq!(input_rx.recv().await.unwrap(), vec![1]);
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut delivery)
+            .await
+            .unwrap();
+        assert_eq!(input_rx.recv().await.unwrap(), vec![2]);
+        assert_eq!(input_rx.recv().await.unwrap(), vec![3]);
+        assert_eq!(
+            service.state.lock().await.sessions[0].status,
+            SessionStatus::Open
+        );
+        assert!(
+            service
+                .tunnel_inputs
+                .lock()
+                .await
+                .contains_key("open-tunnel")
+        );
+    }
+
+    #[tokio::test]
+    async fn reliable_tunnel_payloads_are_capped_to_socket_chunk_size() {
+        let (_temp, service, peer, mut input_rx) = reliable_tunnel_fixture().await;
         service
             .handle_peer_frame(
                 peer,
@@ -20695,6 +20814,11 @@ mod tests {
             .handle("app", Request::RegisterResource(registration))
             .await;
         assert!(matches!(response, Response::Error { ref code, .. } if code == "storage"));
+        assert!(
+            registry.is_dir(),
+            "failed replacement must preserve the unexpected directory"
+        );
+        assert!(!registry.with_extension("json.bak").exists());
         assert!(!resource_path.exists());
         assert!(
             !service

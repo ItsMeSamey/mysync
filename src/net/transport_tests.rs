@@ -4,7 +4,10 @@ use std::time::Duration;
 use tokio::time::timeout;
 
 async fn local_swarm() -> Arc<Swarm> {
-    let keypair = peeroxide::KeyPair::from_seed(rand::random());
+    local_swarm_with_identity(peeroxide::KeyPair::from_seed(rand::random())).await
+}
+
+async fn local_swarm_with_identity(keypair: peeroxide::KeyPair) -> Arc<Swarm> {
     let account = keypair.public_key;
     let mut config = SwarmConfig::default();
     config.key_pair = Some(keypair);
@@ -252,4 +255,103 @@ async fn cleanup_waits_for_queue_space_without_closing_a_replacement() {
         events.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_restart_restores_pending_account_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = dir.path().join("endpoint.json");
+    let identity = peeroxide::KeyPair::from_seed(rand::random());
+    let public = hex::encode(identity.public_key);
+    let remote = peeroxide::KeyPair::from_seed(rand::random()).public_key;
+    let swarm = local_swarm_with_identity(identity.clone()).await;
+    let provider = crate::service::start_with_identity_at(
+        dir.path().join("data"),
+        Some(swarm.clone()),
+        Some(public.clone()),
+        &endpoint,
+    )
+    .await
+    .unwrap();
+    let client = centeral_sdk::Client::connect_to("qa.restart", &endpoint)
+        .await
+        .unwrap();
+    client
+        .request(centeral_sdk::protocol::Request::Connect {
+            public_key: hex::encode(remote),
+            message: Some("persist this request".into()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        swarm
+            .handle
+            .status(account_discovery_key(&remote))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let weak = Arc::downgrade(&swarm);
+    drop(client);
+    drop(provider);
+    drop(swarm);
+    timeout(Duration::from_secs(3), async {
+        while weak.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("old provider did not stop");
+    let swarm = local_swarm_with_identity(identity).await;
+    let _provider = crate::service::start_with_identity_at(
+        dir.path().join("data"),
+        Some(swarm.clone()),
+        Some(public),
+        &endpoint,
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while swarm
+            .handle
+            .status(account_discovery_key(&remote))
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("provider restart forgot persisted account discovery");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suspended_transport_closes_admission_with_full_event_queue() {
+    let (first, second) = connected_pair().await;
+    let peer = second.local_public_key();
+    for _ in 0..INCOMING_QUEUE + 2 {
+        second
+            .send(first.local_public_key(), vec![42])
+            .await
+            .unwrap();
+    }
+    timeout(Duration::from_secs(5), async {
+        while first.incoming.lock().await.len() != INCOMING_QUEUE {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("fixture did not fill the incoming event queue");
+    first.handle.suspend().await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while first.is_connected(&peer) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("transport closure left peer admission open behind a full event queue");
+    // Draining accepted frames must eventually deliver the normal lifecycle
+    // notification, not silently discard the closed generation.
+    wait_disconnected(&first, peer).await;
 }

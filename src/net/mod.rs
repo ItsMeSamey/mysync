@@ -447,12 +447,14 @@ async fn drive_connection(
     generation: u64,
 ) {
     let peer = *connection.remote_public_key();
+    let control = connection.peer.transport_control();
     let connected_permit = tokio::select! {
         result = incoming.reserve() => match result {
             Ok(permit) => permit,
             Err(_) => return,
         },
         _ = &mut stop => return,
+        _ = control.closed() => return,
     };
     let connected = connections.lock().is_ok_and(|registry| {
         if registry
@@ -469,7 +471,6 @@ async fn drive_connection(
         return;
     }
 
-    let control = connection.peer.transport_control();
     let (mut reader, mut writer) = connection.peer.stream.into_split();
     let read = async {
         while let Ok(Some(bytes)) = reader.read().await {
@@ -540,6 +541,9 @@ async fn drive_connection(
         _ = write => {},
         _ = &mut stop => {},
         _ = incoming.closed() => {},
+        // Suspension/outage can close UDX while a completed frame waits for
+        // application queue capacity. That wait must not keep admission open.
+        _ = control.closed() => {},
     }
     control.destroy();
 }
@@ -725,3 +729,6 @@ mod tests {
 
 #[cfg(test)]
 mod transport_tests;
+
+#[cfg(test)]
+mod qualification_worker;

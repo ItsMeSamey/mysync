@@ -15,10 +15,20 @@ pub use server::{Handler, Server};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Endpoint {
     pub port: u16,
     pub token: String,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Endpoint")
+            .field("port", &self.port)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 pub fn default_endpoint_path() -> PathBuf {
@@ -48,6 +58,19 @@ pub fn default_endpoint_path() -> PathBuf {
 mod tests {
     use super::*;
     use protocol::{AppRecord, AppRegistration, Request, Response};
+
+    #[test]
+    fn endpoint_debug_redacts_bearer_token() {
+        let token = "a".repeat(64);
+        let endpoint = Endpoint {
+            port: 41001,
+            token: token.clone(),
+        };
+        let debug = format!("{endpoint:?}");
+
+        assert_eq!(debug, "Endpoint { port: 41001, token: \"<redacted>\" }");
+        assert!(!debug.contains(&token));
+    }
 
     struct TestHandler;
 

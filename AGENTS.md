@@ -97,3 +97,4 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 - Android delayed recovery-clipboard cleanup may retain only a cryptographic digest of the copied key; never capture the plaintext recovery key in a delayed `Handler`/coroutine just to compare clipboard contents before clearing.
 - Debug-only Android command surfaces that stay exported for ADB integration must require `android.permission.DUMP`; debug manifests must never export the QR scanner.
 - SDK protocol mismatch errors must identify only the response variant; never `Debug`-format a whole response because values, blocks, events, and device invites can contain private payloads or capabilities.
+- SDK endpoint `Debug` output must redact the IPC bearer token; the endpoint JSON is a credential file, not safe diagnostic data.

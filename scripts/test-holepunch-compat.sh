@@ -63,11 +63,5 @@ cargo test \
   --no-default-features \
   --features 'hypercore/tokio,hypercore/sparse,hypercore/replication,hypercore/shared-core,hypercore/cache,hypercore/js_interop_tests,hypercore/corestore,hyperbee/corestore,hyperdrive-rs/corestore,hyperdrive-rs/js_interop_tests'
 
-echo '==> udx-native 1.21.1'
-(cd crates/peeroxide && cargo test -p libudx --locked)
-
-echo '==> HyperDHT 6.34.0'
-(cd crates/peeroxide && cargo test -p peeroxide-dht --locked)
-
-echo '==> Hyperswarm 4.17.0'
-(cd crates/peeroxide && cargo test -p peeroxide --locked)
+echo '==> udx-native 1.21.1 + HyperDHT 6.34.0 + Hyperswarm 4.17.0'
+(cd crates/peeroxide && cargo test -p libudx -p peeroxide-dht -p peeroxide --locked)

@@ -89,10 +89,23 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.security.MessageDigest
 
 private const val PROVIDER_APP_ID = "com.smallthingz.centeral.android"
 private const val CLIPBOARD_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
 private const val RECOVERY_CLIPBOARD_CLEAR_DELAY_MS = 60_000L
+
+private fun recoveryClipboardDigest(value: CharSequence): ByteArray =
+    MessageDigest.getInstance("SHA-256").digest(value.toString().toByteArray(Charsets.UTF_8))
+
+private fun clipboardStillContainsRecoveryKey(
+    current: ClipData?,
+    expectedDigest: ByteArray,
+): Boolean {
+    if (current?.itemCount != 1) return false
+    val text = current.getItemAt(0).text ?: return false
+    return MessageDigest.isEqual(recoveryClipboardDigest(text), expectedDigest)
+}
 
 private data class Identity(val authenticated: Boolean, val publicId: String = "")
 private enum class ThemeMode { System, Light, Dark }
@@ -967,6 +980,7 @@ private fun SecretDialog(onDismiss: () -> Unit) {
             if (secret != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 Button(onClick = {
                     val value = secret.orEmpty()
+                    val expectedDigest = recoveryClipboardDigest(value)
                     val clipboard = context.getSystemService(ClipboardManager::class.java)
                     val clip = ClipData.newPlainText("Centeral recovery key", value)
                     clip.description.extras = PersistableBundle().apply {
@@ -976,9 +990,7 @@ private fun SecretDialog(onDismiss: () -> Unit) {
                     Handler(Looper.getMainLooper()).postDelayed({
                         runCatching {
                             val current = clipboard.primaryClip
-                            if (current?.itemCount == 1 &&
-                                current.getItemAt(0).text?.toString() == value
-                            ) {
+                            if (clipboardStillContainsRecoveryKey(current, expectedDigest)) {
                                 clipboard.clearPrimaryClip()
                             }
                         }

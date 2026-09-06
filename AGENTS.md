@@ -99,3 +99,4 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 - SDK protocol mismatch errors must identify only the response variant; never `Debug`-format a whole response because values, blocks, events, and device invites can contain private payloads or capabilities.
 - SDK endpoint `Debug` output must redact the IPC bearer token; the endpoint JSON is a credential file, not safe diagnostic data.
 - Device-invite expiry tasks may retain only the hashed pairing capability while sleeping; resolve the plaintext code from live state only when unannouncing it.
+- Desktop pairing codes are capabilities: clear join input when opening/closing the join modal and after a successful join, and discard generated device invites when their modal closes instead of retaining plaintext codes in UI state.

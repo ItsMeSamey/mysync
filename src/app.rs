@@ -429,6 +429,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::DeviceJoined(result) => match result {
             Ok(keypair) => {
                 state.pending_operation = None;
+                discard_pairing_capability(&mut state.invite_code_input);
                 state.public_key = account::public_key_hex(&keypair);
                 state.base_path = account_data_path(&state.data_root, &state.public_key);
                 state.snapshot = service::load_ui_snapshot(&state.base_path);
@@ -642,6 +643,9 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             if modal == Modal::AddDevice {
                 state.current_invite = None;
             }
+            if modal == Modal::JoinDevice {
+                discard_pairing_capability(&mut state.invite_code_input);
+            }
             if modal == Modal::RestoreAccount {
                 state.restore_seed_input.clear();
             }
@@ -656,6 +660,8 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             state.modal = None;
             state.modal_error = None;
             state.pending_destructive = None;
+            state.current_invite = None;
+            discard_pairing_capability(&mut state.invite_code_input);
             state.restore_seed_input.clear();
             state.exported_secret = None;
             Task::none()
@@ -3925,6 +3931,10 @@ pub fn subscription(state: &State) -> Subscription<Message> {
     ])
 }
 
+fn discard_pairing_capability(code: &mut String) {
+    code.clear();
+}
+
 fn secret_hash(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
 }
@@ -3969,6 +3979,13 @@ mod tests {
         assert!(invite.usable(true));
         assert!(!invite.usable(false));
         assert!(invite.payload.contains("centeral_device_invite"));
+    }
+
+    #[test]
+    fn pairing_capability_is_discarded_when_join_ui_exits() {
+        let mut code = "CNT-AAAA-BBBB-CCCC-DDDD-EEEE".to_string();
+        discard_pairing_capability(&mut code);
+        assert!(code.is_empty());
     }
 
     #[test]

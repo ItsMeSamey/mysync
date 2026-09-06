@@ -44,6 +44,12 @@ Account credentials, transport identities, encrypted registries, and provider
 state must move between devices only through Centeral's explicit pairing flow;
 they are never copied by Android backup or restore.
 
+Recovery-key entry and export temporarily block screenshots and screen capture.
+Copying an exported key is available only on Android 10 and newer, marks the
+clipboard content as sensitive, and attempts to clear it after one minute without
+overwriting a newer clipboard entry. Older Android releases keep the key out of the system
+clipboard because background applications can read it.
+
 ## SDK interoperability
 
 Installed Android apps call the exported `content://com.smallthingz.centeral.ipc`

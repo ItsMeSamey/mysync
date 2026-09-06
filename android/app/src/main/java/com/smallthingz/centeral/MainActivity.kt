@@ -3,11 +3,18 @@ package com.smallthingz.centeral
 import android.Manifest
 import android.app.Activity
 import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PersistableBundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,6 +38,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -53,6 +61,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -69,6 +78,8 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.google.zxing.BarcodeFormat
@@ -80,6 +91,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private const val PROVIDER_APP_ID = "com.smallthingz.centeral.android"
+private const val CLIPBOARD_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
+private const val RECOVERY_CLIPBOARD_CLEAR_DELAY_MS = 60_000L
 
 private data class Identity(val authenticated: Boolean, val publicId: String = "")
 private enum class ThemeMode { System, Light, Dark }
@@ -90,6 +103,30 @@ private fun parseIdentity(json: String): Identity {
         authenticated = objectValue.optBoolean("authenticated"),
         publicId = objectValue.optString("public_id"),
     )
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+@Composable
+private fun SensitiveScreenGuard() {
+    val context = LocalContext.current
+    DisposableEffect(context) {
+        val window = context.findActivity()?.window
+        if (window == null) {
+            onDispose {}
+        } else {
+            val secureFlag = WindowManager.LayoutParams.FLAG_SECURE
+            val wasSecure = window.attributes.flags.and(secureFlag) != 0
+            if (!wasSecure) window.addFlags(secureFlag)
+            onDispose {
+                if (!wasSecure) window.clearFlags(secureFlag)
+            }
+        }
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -261,6 +298,7 @@ private fun RecoveryDialog(
     onRestore: (String) -> Unit,
     externalError: String? = null,
 ) {
+    SensitiveScreenGuard()
     var secret by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
     AlertDialog(
@@ -275,6 +313,8 @@ private fun RecoveryDialog(
                     label = { Text("Recovery key") },
                     isError = localError != null || externalError != null,
                     supportingText = { (localError ?: externalError)?.let { Text(it) } },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     minLines = 2,
                 )
             }
@@ -897,8 +937,8 @@ private fun CenteralQrCode(payload: String) {
 
 @Composable
 private fun SecretDialog(onDismiss: () -> Unit) {
-    val clipboard = LocalClipboard.current
-    val scope = rememberCoroutineScope()
+    SensitiveScreenGuard()
+    val context = LocalContext.current
     var secret by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -913,19 +953,39 @@ private fun SecretDialog(onDismiss: () -> Unit) {
                     }
                 } else {
                     Text(secret.orEmpty(), fontFamily = FontFamily.Monospace)
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            "Copy is disabled on Android 8–9 because other apps can read the system clipboard.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         },
         confirmButton = {
-            if (secret != null) Button(onClick = {
-                val value = secret.orEmpty()
-                scope.launch {
-                    clipboard.setClipEntry(
-                        ClipEntry(ClipData.newPlainText("Centeral recovery key", value)),
-                    )
+            if (secret != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Button(onClick = {
+                    val value = secret.orEmpty()
+                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                    val clip = ClipData.newPlainText("Centeral recovery key", value)
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean(CLIPBOARD_IS_SENSITIVE, true)
+                    }
+                    clipboard.setPrimaryClip(clip)
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        runCatching {
+                            val current = clipboard.primaryClip
+                            if (current?.itemCount == 1 &&
+                                current.getItemAt(0).text?.toString() == value
+                            ) {
+                                clipboard.clearPrimaryClip()
+                            }
+                        }
+                    }, RECOVERY_CLIPBOARD_CLEAR_DELAY_MS)
                     onDismiss()
-                }
-            }) { Text("Copy") }
+                }) { Text("Copy") }
+            }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } },
     )

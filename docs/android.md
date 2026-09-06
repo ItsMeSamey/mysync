@@ -39,6 +39,11 @@ created the still-valid invite returns the account seed, and it does so over the
 encrypted peeroxide stream. A public account ID by itself can only create a
 pending connection request; the receiving device must accept it.
 
+Android backup and device-transfer rules exclude every app-private data domain.
+Account credentials, transport identities, encrypted registries, and provider
+state must move between devices only through Centeral's explicit pairing flow;
+they are never copied by Android backup or restore.
+
 ## SDK interoperability
 
 Installed Android apps call the exported `content://com.smallthingz.centeral.ipc`

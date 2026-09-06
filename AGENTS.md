@@ -79,6 +79,9 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
   guarded by the user-granted dangerous `USE_PROVIDER` permission and keep
   `callingPackage` bound to the request app ID; a normal permission is not an
   authorization boundary for third-party Android applications.
+- Android account/device secrets must never enter platform backup or device
+  transfer. Keep every credential-encrypted and device-protected backup domain
+  excluded; `root` alone does not cover the separately traversed `file` domain.
 - AGP 9.4 registers some variant lifecycle tasks lazily. Attach Rust build tasks
   with lazy task matching/configuration rather than eager `tasks.named(...)`.
 - Under Desktop Commander, Gradle can inherit a JVM user home different from

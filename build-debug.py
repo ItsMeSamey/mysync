@@ -23,6 +23,10 @@ ANDROID_BUILD_TOOLS = "37.0.0"
 ANDROID_NDK_VERSION = "29.0.14206865"
 ANDROID_PROVIDER_PERMISSION = "com.smallthingz.centeral.permission.USE_PROVIDER"
 ANDROID_XML_NAMESPACE = "http://schemas.android.com/apk/res/android"
+ANDROID_BACKUP_DOMAINS = frozenset({
+    "root", "file", "database", "sharedpref", "external",
+    "device_root", "device_file", "device_database", "device_sharedpref",
+})
 BUILD_ARCH = "aarch64"
 
 
@@ -122,6 +126,37 @@ def validate_android_manifest() -> None:
     )
     if provider is None or provider.get(android + "permission") != ANDROID_PROVIDER_PERMISSION:
         fail("CenteralProvider must remain protected by the provider permission")
+
+
+def validate_android_backup_rules() -> None:
+    resource_dir = ROOT / "android" / "app" / "src" / "main" / "res" / "xml"
+
+    def excluded_domains(node: ET.Element) -> set[str]:
+        return {
+            item.get("domain", "")
+            for item in node.findall("exclude")
+            if item.get("path") == "."
+        }
+
+    data_rules = ET.parse(resource_dir / "data_extraction_rules.xml").getroot()
+    for section_name in ("cloud-backup", "device-transfer"):
+        section = data_rules.find(section_name)
+        if section is None:
+            fail(f"Android data extraction rules are missing {section_name}")
+        missing = ANDROID_BACKUP_DOMAINS - excluded_domains(section)
+        if missing:
+            fail(
+                f"Android {section_name} must exclude every private-data domain; "
+                f"missing: {', '.join(sorted(missing))}"
+            )
+
+    legacy_rules = ET.parse(resource_dir / "backup_rules.xml").getroot()
+    missing = ANDROID_BACKUP_DOMAINS - excluded_domains(legacy_rules)
+    if missing:
+        fail(
+            "Android legacy backup rules must exclude every private-data domain; "
+            f"missing: {', '.join(sorted(missing))}"
+        )
 
 
 def validate_android_packages(sdk: Path) -> None:
@@ -243,6 +278,7 @@ def validate_android_apk(artifact: Path, expected_abi: str) -> None:
 
 def build_android() -> Path:
     validate_android_manifest()
+    validate_android_backup_rules()
     sdk = android_sdk()
     validate_android_packages(sdk)
     java_home = compatible_java_home()

@@ -1364,7 +1364,11 @@ fn execute_delete(action: DeleteAction, model: &mut Model, provider: &mut Provid
 
 fn copy_overlay(model: &mut Model) {
     let value = match model.overlay.as_ref() {
-        Some(Overlay::Secret(value) | Overlay::Invite(value)) => Some(value.clone()),
+        Some(Overlay::Secret(_)) => {
+            model.notice("Recovery key copy is disabled in terminal mode", true);
+            return;
+        }
+        Some(Overlay::Invite(value)) => Some(value.clone()),
         _ => None,
     };
     if let Some(value) = value {
@@ -2437,7 +2441,7 @@ fn draw_overlay(frame: &mut Frame<'_>, area: Rect, overlay: &Overlay, palette: P
             inner,
             "SECRET ACCOUNT SEED",
             secret,
-            "C copy   Enter close",
+            "Clipboard disabled   Enter close",
             palette,
         ),
         Overlay::Invite(invite) => draw_code(
@@ -2590,6 +2594,22 @@ mod tests {
     use super::*;
     use centeral_sdk::protocol::{AppRecord, ResourceKey, ResourceKind, ResourceRecord};
     use ratatui::{backend::TestBackend, buffer::Buffer};
+
+    #[test]
+    fn secret_overlay_refuses_terminal_clipboard_copy() {
+        let mut model = Model::new();
+        model.overlay = Some(Overlay::Secret("secret".into()));
+
+        copy_overlay(&mut model);
+
+        assert!(matches!(
+            model.overlay.as_ref(),
+            Some(Overlay::Secret(value)) if value == "secret"
+        ));
+        assert!(model.toast.as_ref().is_some_and(|(message, _, is_error)| {
+            message == "Recovery key copy is disabled in terminal mode" && *is_error
+        }));
+    }
 
     #[test]
     fn osc52_base64_encoder_matches_rfc4648_examples() {

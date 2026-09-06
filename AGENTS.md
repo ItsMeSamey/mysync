@@ -93,3 +93,4 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 - Android builds pin stable NDK 29.0.14206865. Feed cargo-ndk the AGP-selected
   `sdkComponents.ndkDirectory`; do not inherit an arbitrary host NDK override.
 - Desktop UI changes must be checked at the 520x480 logical minimum; keep modal action rows visible without relying on content that clips below the window.
+- TUI recovery keys may be displayed only in the alternate-screen secret overlay; never send them through OSC 52 or another terminal clipboard channel because the TUI cannot safely compare-and-expire clipboard contents without overwriting newer user data.

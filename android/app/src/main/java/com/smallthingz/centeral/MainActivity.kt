@@ -349,6 +349,7 @@ private fun DeviceScanDialog(
     externalError: String? = null,
     waitingForApproval: Boolean = false,
 ) {
+    SensitiveScreenGuard()
     var invite by remember { mutableStateOf("") }
     var scanned by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -886,6 +887,7 @@ private fun inviteExpiryLabel(expiresAt: Long, now: Long): String {
 
 @Composable
 private fun DeviceInviteDialog(payload: String, onDismiss: () -> Unit) {
+    SensitiveScreenGuard()
     val invite = remember(payload) { JSONObject(payload) }
     val code = remember(payload) { invite.getString("code") }
     val expiresAt = remember(payload) { invite.getLong("expires_at") }

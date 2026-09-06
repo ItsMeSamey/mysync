@@ -104,6 +104,7 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 - Desktop IPC authenticates the OS-user boundary, not `app_id`; do not describe caller-supplied desktop application IDs as an isolation boundary. Android is separately package-bound by Binder caller identity.
 - CI Android release APKs are unsigned qualification artifacts; keep signing credentials and distribution signing outside the repository.
 - GitHub Actions in release/CI workflows must be pinned to immutable full commit SHAs; keep the human-readable release/channel in a trailing comment so Dependabot can update the pin.
+- Normal workspace CI must keep imported Corestore/RocksDB defaults disabled; exercise RocksDB explicitly in one unified Hypercore/Hyperbee/Hyperdrive feature graph in the Holepunch compatibility lane; Corestore Clippy must reuse that exact static native build via its emitted metadata rather than compiling RocksDB again. Use `cargo check --all-targets` to compile benches, never `cargo test --all-targets` for correctness/compatibility because it executes Criterion benchmarks.
 - Android JitPack resolution is restricted to `com.github.markusfisch`; do not let JitPack satisfy unrelated dependency groups.
 - SDK device-invite `Debug` output must redact the single-use pairing code while preserving non-secret diagnostic fields.
 - Device-invite expiry tasks may retain only the hashed pairing capability while sleeping; resolve the plaintext code from live state only when unannouncing it.

@@ -55,20 +55,19 @@ install_oracle crates/peeroxide/tests/node
 echo '==> Hypercore storage oracle smoke'
 crates/hypercore/tools/oracle-smoke.sh
 
-echo '==> Hypercore 11.35.4 + hypercore-storage 3.2.1 + Corestore 7.12.3'
-cargo test -p hypercore --features 'js_interop_tests,corestore' --all-targets
-
-echo '==> Hyperbee 2.27.3'
-cargo test -p hyperbee --all-targets
-
-echo '==> Hyperdrive 13.3.3'
-cargo test -p hyperdrive-rs --features js_interop_tests --all-targets
+# `cargo test --all-targets` executes Criterion benches. Compatibility is a
+# correctness gate; all-target compilation belongs to CI `cargo check`.
+echo '==> Hypercore 11.35.4 + Corestore 7.12.3 + Hyperbee 2.27.3 + Hyperdrive 13.3.3'
+cargo test \
+  -p hypercore -p hyperbee -p hyperdrive-rs \
+  --no-default-features \
+  --features 'hypercore/tokio,hypercore/sparse,hypercore/replication,hypercore/shared-core,hypercore/cache,hypercore/js_interop_tests,hypercore/corestore,hyperbee/corestore,hyperdrive-rs/corestore,hyperdrive-rs/js_interop_tests'
 
 echo '==> udx-native 1.21.1'
-(cd crates/peeroxide && cargo test -p libudx --all-targets --locked)
+(cd crates/peeroxide && cargo test -p libudx --locked)
 
 echo '==> HyperDHT 6.34.0'
-(cd crates/peeroxide && cargo test -p peeroxide-dht --all-targets --locked)
+(cd crates/peeroxide && cargo test -p peeroxide-dht --locked)
 
 echo '==> Hyperswarm 4.17.0'
-(cd crates/peeroxide && cargo test -p peeroxide --all-targets --locked)
+(cd crates/peeroxide && cargo test -p peeroxide --locked)

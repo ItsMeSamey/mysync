@@ -137,7 +137,7 @@ Use it from a matching Centeral source tree:
   2. Run Cargo with both --offline and --locked, for example:
 
        cargo fetch --offline --locked
-       cargo test --workspace --all-targets --offline --locked
+       cargo test --workspace --offline --locked
        cargo run --offline --locked
 
 The archive supplies:

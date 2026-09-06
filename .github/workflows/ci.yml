@@ -50,32 +50,43 @@ jobs:
           -- -D warnings
       - name: Reject production panic paths
         run: |
-          cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge -p hypercore -p hyperbee -p hyperdrive-rs --lib --bins --no-deps -- -A warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented
+          cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --lib --bins --no-deps -- -A warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented
+          cargo clippy -p hypercore -p hyperbee -p hyperdrive-rs --lib --no-default-features --features hypercore/tokio,hypercore/sparse,hypercore/replication,hypercore/shared-core,hypercore/cache --no-deps -- -A warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented
           cargo clippy --manifest-path crates/peeroxide/Cargo.toml --workspace --lib --bins --locked -- -A warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented
       # Hypercore exposes Tokio and async-std as alternative runtimes; enabling
       # every feature at once is intentionally invalid in random-access-disk.
-      - name: Check complete workspace
-        run: cargo check --workspace --all-targets
-      # The imported Hyperbee JS fixture runner uses POSIX sh/flock. Execute the
-      # full JS-backed suite on Linux, while the other runners still compile,
-      # link, and execute Centeral's portable runtime tests.
-      - name: Test complete workspace
+      - name: Check lean workspace
+        run: |
+          cargo check -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features
+          cargo check -p hypercore --all-targets --no-default-features --features tokio,sparse,replication,shared-core,cache
+          cargo check -p hyperbee -p hyperdrive-rs --all-targets --no-default-features
+      # Keep the normal OS matrix on the lightweight storage paths. The dedicated
+      # compatibility job below owns Corestore/RocksDB and the JS-backed fixtures.
+      - name: Test lean workspace
         if: matrix.os == 'ubuntu-latest'
-        run: cargo test --workspace --all-targets
-      - name: Link complete workspace tests
+        run: |
+          cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-features
+          cargo test -p hypercore --no-default-features --features tokio,sparse,replication,shared-core,cache
+          cargo test -p hyperbee --lib --no-default-features
+          cargo test -p hyperdrive-rs --no-default-features
+      - name: Link lean workspace tests
         if: matrix.os != 'ubuntu-latest'
-        run: cargo test --workspace --all-targets --no-run
+        run: |
+          cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-features --no-run
+          cargo test -p hypercore --no-default-features --features tokio,sparse,replication,shared-core,cache --no-run
+          cargo test -p hyperbee --lib --no-default-features --no-run
+          cargo test -p hyperdrive-rs --no-default-features --no-run
       - name: Test portable Centeral runtime
         if: matrix.os != 'ubuntu-latest'
-        run: cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets
+        run: cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge
       - name: Check Peeroxide fork
         run: cargo check --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked
       - name: Test Peeroxide fork
         if: matrix.os == 'ubuntu-latest'
-        run: cargo test --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked
+        run: cargo test --manifest-path crates/peeroxide/Cargo.toml --workspace --locked
       - name: Link Peeroxide fork tests
         if: matrix.os != 'ubuntu-latest'
-        run: cargo test --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked --no-run
+        run: cargo test --manifest-path crates/peeroxide/Cargo.toml --workspace --locked --no-run
       - name: Build desktop release
         run: cargo build --release --no-default-features --features desktop --bin centeral
       - name: Build TUI release
@@ -101,6 +112,29 @@ jobs:
           cargo check -p centeral-android-bridge --target aarch64-linux-android
       - name: Test pinned Holepunch JavaScript compatibility
         run: scripts/test-holepunch-compat.sh
+      - name: Reject Corestore panic paths
+        shell: bash
+        run: |
+          rocksdb_build=$(find target/debug/build -maxdepth 3 -path '*/rust-librocksdb-sys-*/out/librocksdb.a' -printf '%T@ %h\n' | sort -nr | head -1 | cut -d' ' -f2-)
+          test -n "$rocksdb_build"
+          rocksdb_meta=${rocksdb_build%/out}/output
+          export ROCKSDB_LIB_DIR=$(grep '^cargo::metadata=root=' "$rocksdb_meta" | tail -1 | sed 's/^cargo::metadata=root=//')
+          export ROCKSDB_INCLUDE_DIR=$(grep '^cargo::metadata=include=' "$rocksdb_meta" | tail -1 | sed 's/^cargo::metadata=include=//')
+          export ROCKSDB_STATIC=1
+          test -f "$ROCKSDB_LIB_DIR/librocksdb.a"
+          test -f "$ROCKSDB_INCLUDE_DIR/rocksdb/c.h"
+          cargo clippy \
+            -p hypercore -p hyperbee -p hyperdrive-rs \
+            --lib --no-default-features --no-deps \
+            --features hypercore/tokio,hypercore/sparse,hypercore/replication,hypercore/shared-core,hypercore/cache,hypercore/corestore,hyperbee/corestore,hyperdrive-rs/corestore \
+            -- \
+            -A warnings \
+            -D clippy::unwrap_used \
+            -D clippy::expect_used \
+            -D clippy::panic \
+            -D clippy::unreachable \
+            -D clippy::todo \
+            -D clippy::unimplemented
 
   android:
     runs-on: ubuntu-latest

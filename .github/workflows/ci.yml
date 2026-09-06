@@ -126,7 +126,7 @@ jobs:
           test -f "$ROCKSDB_LIB_DIR/librocksdb.a"
           test -f "$ROCKSDB_INCLUDE_DIR/rocksdb/c.h"
           cargo clippy \
-            -p hypercore -p hyperbee -p hyperdrive-rs \
+            -p hypercore -p hyperbee -p hyperdrive-rs -p rocksdb-background \
             --lib --no-default-features --no-deps \
             --features hypercore/tokio,hypercore/sparse,hypercore/replication,hypercore/shared-core,hypercore/cache,hypercore/corestore,hyperbee/corestore,hyperdrive-rs/corestore \
             -- \

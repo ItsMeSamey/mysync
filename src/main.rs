@@ -5,10 +5,15 @@
 mod app;
 
 fn main() -> iced::Result {
+    application().run()
+}
+
+fn application() -> iced::Application<
+    impl iced::Program<State = app::State, Message = app::Message, Theme = iced::Theme>,
+> {
     iced::application(app::boot, app::update, app::view)
         .theme(app::theme)
         .subscription(app::subscription)
-        .exit_on_close_request(false)
         // Iced already multiplies this by the compositor scale. Centeral uses
         // a deliberately roomier 1.5x application scale on top so controls
         // remain comfortably sized on high-density desktop displays.
@@ -18,7 +23,17 @@ fn main() -> iced::Result {
         .window(iced::window::Settings {
             size: iced::Size::new(1080.0, 760.0),
             min_size: Some(iced::Size::new(520.0, 480.0)),
+            exit_on_close_request: false,
             ..iced::window::Settings::default()
         })
-        .run()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn window_close_waits_for_sensitive_clipboard_cleanup() {
+        let settings = iced::Program::window(&super::application()).unwrap();
+        assert!(!settings.exit_on_close_request);
+        assert_eq!(settings.min_size, Some(iced::Size::new(520.0, 480.0)));
+    }
 }

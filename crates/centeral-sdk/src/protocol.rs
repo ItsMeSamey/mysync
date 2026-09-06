@@ -106,7 +106,7 @@ pub struct DeviceRecord {
 }
 
 /// A short-lived, single-use invitation for linking another device.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInvite {
     /// Account to contact when redeeming this invite on another device.
     pub account_public_key: String,
@@ -119,6 +119,19 @@ pub struct DeviceInvite {
     /// short-lived rendezvous hints, not stable account addresses.
     #[serde(default)]
     pub endpoints: Vec<String>,
+}
+
+impl std::fmt::Debug for DeviceInvite {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeviceInvite")
+            .field("account_public_key", &self.account_public_key)
+            .field("device_public_key", &self.device_public_key)
+            .field("code", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("endpoints", &self.endpoints)
+            .finish()
+    }
 }
 
 #[derive(Serialize)]
@@ -608,6 +621,22 @@ mod tests {
         assert!(validate_resource_id("../../still-not-a-path"));
         assert!(!validate_app_id(""));
         assert!(!validate_resource_id(""));
+    }
+
+    #[test]
+    fn device_invite_debug_redacts_pairing_capability() {
+        let code = "CNT-AAAA-BBBB-CCCC-DDDD-EEEE".to_string();
+        let invite = DeviceInvite {
+            account_public_key: "aa".repeat(32),
+            device_public_key: "bb".repeat(32),
+            code: code.clone(),
+            expires_at: 42,
+            endpoints: vec!["127.0.0.1:1234".into()],
+        };
+        let debug = format!("{invite:?}");
+
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(&code));
     }
 
     #[test]

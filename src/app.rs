@@ -397,6 +397,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.screen = Screen::Dashboard;
                 state.modal = None;
                 state.modal_error = None;
+                state.restore_seed_input.clear();
                 if let Err(error) = account::ensure_device_identity(&base_path) {
                     state.status = Some((
                         format!("Account restored, but peer identity setup failed: {error}"),
@@ -634,6 +635,9 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             if modal == Modal::AddDevice {
                 state.current_invite = None;
             }
+            if modal == Modal::RestoreAccount {
+                state.restore_seed_input.clear();
+            }
             if modal == Modal::ExportSecret {
                 state.exported_secret = None;
             }
@@ -645,6 +649,8 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             state.modal = None;
             state.modal_error = None;
             state.pending_destructive = None;
+            state.restore_seed_input.clear();
+            state.exported_secret = None;
             Task::none()
         }
         Message::PrimaryAction => {

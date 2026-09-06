@@ -684,9 +684,38 @@ impl Client {
     }
 }
 
+fn response_kind(response: &Response) -> &'static str {
+    match response {
+        Response::Pong => "pong",
+        Response::Identity { .. } => "identity",
+        Response::App(_) => "app",
+        Response::Resource(_) => "resource",
+        Response::Resources(_) => "resources",
+        Response::ConnectionPolicy(_) => "connection_policy",
+        Response::People(_) => "people",
+        Response::ConnectionRequests(_) => "connection_requests",
+        Response::Device(_) => "device",
+        Response::Devices(_) => "devices",
+        Response::DeviceInvite(_) => "device_invite",
+        Response::Group(_) => "group",
+        Response::Groups(_) => "groups",
+        Response::Session(_) => "session",
+        Response::Tunnel(_) => "tunnel",
+        Response::LocalForward(_) => "local_forward",
+        Response::Tunnels(_) => "tunnels",
+        Response::Events(_) => "events",
+        Response::Value(_) => "value",
+        Response::Files(_) => "files",
+        Response::Blocks(_) => "blocks",
+        Response::Applied => "applied",
+        Response::Error { .. } => "error",
+    }
+}
+
 fn unexpected<T>(response: Response) -> Result<T> {
     Err(Error::Protocol(format!(
-        "unexpected response: {response:?}"
+        "unexpected response type: {}",
+        response_kind(&response)
     )))
 }
 
@@ -695,5 +724,24 @@ fn ensure_protocol(protocol: &str) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Protocol("invalid application protocol id".into()))
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[test]
+    fn unexpected_response_errors_do_not_echo_payloads() {
+        let secret = "sensitive-response-value";
+        let error = unexpected::<()>(Response::Value(Some(secret.as_bytes().to_vec())))
+            .expect_err("mismatched response must fail");
+        let message = error.to_string();
+
+        assert_eq!(
+            message,
+            "IPC protocol error: unexpected response type: value"
+        );
+        assert!(!message.contains(secret));
     }
 }

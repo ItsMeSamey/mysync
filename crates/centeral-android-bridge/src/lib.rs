@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 //! Android JNI facade over the same Centeral provider and IPC protocol used by desktop.
 
 use centeral_core::AccountStore;
@@ -386,13 +388,18 @@ fn with_mobile<T>(
     operation(runtime)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "Required JNI symbol export; implementation uses safe JNI APIs"
+)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeBootstrap<'caller>(
     mut env: EnvUnowned<'caller>,
     _: JClass<'caller>,
     files_dir: JString<'caller>,
 ) -> jstring {
-    jni_entry(&mut env, |env| {
+    #[forbid(unsafe_code)]
+    let operation = |env: &mut Env<'caller>| {
         #[cfg(target_os = "android")]
         if let Err(error) = install_notification_handler(env) {
             return java_string(env, Err(error));
@@ -432,15 +439,21 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeBootstrap<
             Ok(response)
         });
         java_string(env, result)
-    })
+    };
+    jni_entry(&mut env, operation)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "Required JNI symbol export; implementation uses safe JNI APIs"
+)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeCreateAccount<'caller>(
     mut env: EnvUnowned<'caller>,
     _: JClass<'caller>,
 ) -> jstring {
-    jni_entry(&mut env, |env| {
+    #[forbid(unsafe_code)]
+    let operation = |env: &mut Env<'caller>| {
         let result = with_mobile(|runtime| {
             let identity = runtime
                 .account_store()
@@ -451,16 +464,22 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeCreateAcco
             runtime.identity_json()
         });
         java_string(env, result)
-    })
+    };
+    jni_entry(&mut env, operation)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "Required JNI symbol export; implementation uses safe JNI APIs"
+)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRestoreAccount<'caller>(
     mut env: EnvUnowned<'caller>,
     _: JClass<'caller>,
     seed_hex: JString<'caller>,
 ) -> jstring {
-    jni_entry(&mut env, |env| {
+    #[forbid(unsafe_code)]
+    let operation = |env: &mut Env<'caller>| {
         let result = rust_string(env, &seed_hex).and_then(|seed_hex| {
             let decoded = hex::decode(seed_hex).map_err(|error| error.to_string())?;
             let seed: [u8; 32] = decoded
@@ -482,9 +501,14 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRestoreAcc
             })
         });
         java_string(env, result)
-    })
+    };
+    jni_entry(&mut env, operation)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "Required JNI symbol export; implementation uses safe JNI APIs"
+)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDeviceInvite<'caller>(
     mut env: EnvUnowned<'caller>,
@@ -493,7 +517,8 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
     device_name: JString<'caller>,
     platform: JString<'caller>,
 ) -> jstring {
-    jni_entry(&mut env, |env| {
+    #[forbid(unsafe_code)]
+    let operation = |env: &mut Env<'caller>| {
         let result = rust_string(env, &payload).and_then(|payload| {
             let device_name = rust_string(env, &device_name)?;
             let platform = rust_string(env, &platform)?;
@@ -587,19 +612,29 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeJoinDevice
             commit
         });
         java_string(env, result)
-    })
+    };
+    jni_entry(&mut env, operation)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "Required JNI symbol export; implementation uses safe JNI APIs"
+)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeSnapshot<'caller>(
     mut env: EnvUnowned<'caller>,
     _: JClass<'caller>,
 ) -> jstring {
-    jni_entry(&mut env, |env| {
-        java_string(env, with_mobile(|runtime| runtime.snapshot_json()))
-    })
+    #[forbid(unsafe_code)]
+    let operation =
+        |env: &mut Env<'caller>| java_string(env, with_mobile(|runtime| runtime.snapshot_json()));
+    jni_entry(&mut env, operation)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "Required JNI symbol export; implementation uses safe JNI APIs"
+)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRequest<'caller>(
     mut env: EnvUnowned<'caller>,
@@ -607,7 +642,8 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRequest<'c
     app_id: JString<'caller>,
     request_json: JString<'caller>,
 ) -> jstring {
-    jni_entry(&mut env, |env| {
+    #[forbid(unsafe_code)]
+    let operation = |env: &mut Env<'caller>| {
         let result = rust_string(env, &app_id).and_then(|app_id| {
             let json = rust_string(env, &request_json)?;
             let request: Request =
@@ -625,15 +661,21 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeRequest<'c
             })
         });
         java_string(env, result)
-    })
+    };
+    jni_entry(&mut env, operation)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "Required JNI symbol export; implementation uses safe JNI APIs"
+)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeExportSecret<'caller>(
     mut env: EnvUnowned<'caller>,
     _: JClass<'caller>,
 ) -> jstring {
-    jni_entry(&mut env, |env| {
+    #[forbid(unsafe_code)]
+    let operation = |env: &mut Env<'caller>| {
         let result = with_mobile(|runtime| {
             let keypair = runtime
                 .account_store()
@@ -643,15 +685,21 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeExportSecr
             Ok(hex::encode(&keypair.secret_key[..32]))
         });
         java_string(env, result)
-    })
+    };
+    jni_entry(&mut env, operation)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "Required JNI symbol export; implementation uses safe JNI APIs"
+)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLogout<'caller>(
     mut env: EnvUnowned<'caller>,
     _: JClass<'caller>,
 ) -> jstring {
-    jni_entry(&mut env, |env| {
+    #[forbid(unsafe_code)]
+    let operation = |env: &mut Env<'caller>| {
         let result = with_mobile(|runtime| {
             runtime.provider = None;
             runtime.swarm = None;
@@ -663,7 +711,8 @@ pub extern "system" fn Java_com_smallthingz_centeral_RustBridge_nativeLogout<'ca
             Ok(serde_json::json!({ "authenticated": false }).to_string())
         });
         java_string(env, result)
-    })
+    };
+    jni_entry(&mut env, operation)
 }
 
 pub fn account_path(files_dir: &Path) -> PathBuf {

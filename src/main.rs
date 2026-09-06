@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Centeral — P2P account creation, entry sync, and sharing over HyperDHT.
 //!
 //! Stack: Iced (GUI) + peeroxide (HyperDHT) + hypercore (syncable logs).

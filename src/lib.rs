@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Platform-neutral Centeral provider runtime.
 
 pub mod account;

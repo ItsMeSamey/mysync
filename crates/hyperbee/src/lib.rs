@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Rust version of [hyperbee](https://github.com/holepunchto/hyperbee)
 //! A [B-tree](https://en.wikipedia.org/wiki/B-tree) built on top of [Hypercore](https://docs.pears.com/building-blocks/hypercore).
 

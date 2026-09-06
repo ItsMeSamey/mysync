@@ -111,3 +111,6 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 - Device-invite expiry tasks may retain only the hashed pairing capability while sleeping; resolve the plaintext code from live state only when unannouncing it.
 - Desktop pairing codes are capabilities: clear join input when opening/closing the join modal and after a successful join, and discard generated device invites when their modal closes instead of retaining plaintext codes in UI state. Late invite-generation completions must not repopulate a closed modal.
 - Test the final Desktop application window settings, not only clipboard helpers: Iced `.window(...)` replaces earlier `.exit_on_close_request(...)` settings. Keep automatic exit disabled in the final settings.
+
+- Keep application, UI, and protocol/storage libraries `forbid(unsafe_code)`. JNI export attributes are explicit exceptions; their implementation closures forbid unsafe code. Raw RocksDB calls stay private to `rocksdb-background` with operation-local safety proofs.
+- Drive encrypted read/write halves independently. Cancel framed I/O only when permanently closing the connection, and retain its generation until disconnect publication so local close/timeouts cannot bypass service cleanup. Connection tasks must be owned, not detached.

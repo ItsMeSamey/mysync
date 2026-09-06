@@ -782,6 +782,9 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::DeviceInviteCreated(result) => {
             state.pending_operation = None;
+            if state.modal != Some(Modal::AddDevice) {
+                return Task::none();
+            }
             match result.and_then(DeviceInvite::from_protocol) {
                 Ok(invite) => {
                     state.modal_error = None;
@@ -4088,6 +4091,120 @@ fn wrapped_key(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_state() -> State {
+        State {
+            screen: Screen::Welcome,
+            public_key: String::new(),
+            base_path: std::path::PathBuf::new(),
+            data_root: std::path::PathBuf::new(),
+            ipc_port: None,
+            service_runtime: None,
+            service_starting: false,
+            swarm: None,
+            swarm_starting: false,
+            pending_operation: None,
+            pending_destructive: None,
+            peer_keys: Vec::new(),
+            snapshot: service::UiSnapshot::default(),
+            tab: Tab::Overview,
+            navigation_open: false,
+            page_transition: 1.0,
+            navigation_transition: 1.0,
+            hovered_navigation: None,
+            navigation_highlights: [0.0; 5],
+            modal: None,
+            modal_error: None,
+            theme_mode: ThemeMode::System,
+            system_dark: false,
+            high_contrast: false,
+            reduced_motion: true,
+            accent: Color::BLACK,
+            status: None,
+            selected_app: None,
+            selected_social: None,
+            selected_tunnel: None,
+            app_search: String::new(),
+            account_search: String::new(),
+            peer_key_input: String::new(),
+            peer_name_input: String::new(),
+            group_name_input: String::new(),
+            tunnel_name_input: String::new(),
+            tunnel_host_input: String::new(),
+            tunnel_port_input: String::new(),
+            tunnel_transport: TunnelTransport::Tcp,
+            device_name_input: String::new(),
+            invite_code_input: String::new(),
+            restore_seed_input: String::new(),
+            current_invite: None,
+            exported_secret: None,
+            sensitive_clipboard_hash: None,
+            sensitive_clipboard_generation: 0,
+        }
+    }
+
+    fn test_invite() -> ProtocolDeviceInvite {
+        ProtocolDeviceInvite {
+            account_public_key: "aa".repeat(32),
+            device_public_key: "bb".repeat(32),
+            code: "CNT-AAAA-BBBB-CCCC-DDDD-EEEE".into(),
+            expires_at: unix_millis() + 60_000,
+            endpoints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn closed_invite_dialog_discards_late_completion() {
+        for result in [Ok(test_invite()), Err("late failure".into())] {
+            let mut state = empty_state();
+            state.modal = Some(Modal::AddDevice);
+            state.pending_operation = Some("Creating device invite");
+            let _ = update(&mut state, Message::CloseModal);
+            let _ = update(&mut state, Message::DeviceInviteCreated(result));
+            assert!(state.current_invite.is_none());
+            assert!(state.modal_error.is_none());
+            assert!(state.pending_operation.is_none());
+        }
+    }
+
+    #[test]
+    fn visible_invite_dialog_accepts_completion_then_discards_on_close() {
+        let mut state = empty_state();
+        state.modal = Some(Modal::AddDevice);
+        let _ = update(&mut state, Message::DeviceInviteCreated(Ok(test_invite())));
+        assert!(state.current_invite.is_some());
+        let _ = update(&mut state, Message::CloseModal);
+        assert!(state.current_invite.is_none());
+    }
+
+    #[test]
+    fn clipboard_update_ignores_an_older_copy_of_identical_text() {
+        let mut state = empty_state();
+        state.exported_secret = Some("synthetic-recovery-key".into());
+        let _ = update(&mut state, Message::CopySecret);
+        let expected_hash = state.sensitive_clipboard_hash.unwrap();
+        let generation = state.sensitive_clipboard_generation;
+        let _ = update(&mut state, Message::CopySecret);
+        assert_ne!(state.sensitive_clipboard_generation, generation);
+        let expiry = update(
+            &mut state,
+            Message::SecretClipboardExpiry {
+                expected_hash,
+                generation,
+            },
+        );
+        assert_eq!(expiry.units(), 0);
+        let read = update(
+            &mut state,
+            Message::SecretClipboardContents {
+                expected_hash,
+                generation,
+                current: Some("synthetic-recovery-key".into()),
+            },
+        );
+        assert_eq!(read.units(), 0);
+        assert_eq!(state.sensitive_clipboard_hash, Some(expected_hash));
+    }
 
     #[test]
     fn blank_optional_names_receive_readable_fallbacks() {

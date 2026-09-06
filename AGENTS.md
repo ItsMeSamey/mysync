@@ -95,3 +95,4 @@ cargo test two_real_peers_replicate_kv_and_relay_tcp -- --ignored
 - Desktop UI changes must be checked at the 520x480 logical minimum; keep modal action rows visible without relying on content that clips below the window.
 - TUI recovery keys may be displayed only in the alternate-screen secret overlay; never send them through OSC 52 or another terminal clipboard channel because the TUI cannot safely compare-and-expire clipboard contents without overwriting newer user data.
 - Android delayed recovery-clipboard cleanup may retain only a cryptographic digest of the copied key; never capture the plaintext recovery key in a delayed `Handler`/coroutine just to compare clipboard contents before clearing.
+- Debug-only Android command surfaces that stay exported for ADB integration must require `android.permission.DUMP`; debug manifests must never export the QR scanner.

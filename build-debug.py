@@ -22,6 +22,7 @@ ANDROID_PLATFORM = "37.2"
 ANDROID_BUILD_TOOLS = "37.0.0"
 ANDROID_NDK_VERSION = "29.0.14206865"
 ANDROID_PROVIDER_PERMISSION = "com.smallthingz.centeral.permission.USE_PROVIDER"
+ANDROID_DEBUG_COMMAND_PERMISSION = "android.permission.DUMP"
 ANDROID_XML_NAMESPACE = "http://schemas.android.com/apk/res/android"
 ANDROID_BACKUP_DOMAINS = frozenset({
     "root", "file", "database", "sharedpref", "external",
@@ -135,6 +136,39 @@ def validate_android_manifest() -> None:
     )
     if provider is None or provider.get(android + "permission") != ANDROID_PROVIDER_PERMISSION:
         fail("CenteralProvider must remain protected by the provider permission")
+
+
+def validate_android_debug_manifest() -> None:
+    manifest = ROOT / "android" / "app" / "src" / "debug" / "AndroidManifest.xml"
+    root = ET.parse(manifest).getroot()
+    android = f"{{{ANDROID_XML_NAMESPACE}}}"
+    application = root.find("application")
+    if application is None:
+        fail("Android debug manifest is missing the application element")
+    debug_command = next(
+        (
+            item
+            for item in application.findall("activity")
+            if item.get(android + "name") == ".DebugCommandActivity"
+        ),
+        None,
+    )
+    if (
+        debug_command is None
+        or debug_command.get(android + "exported") != "true"
+        or debug_command.get(android + "permission") != ANDROID_DEBUG_COMMAND_PERMISSION
+    ):
+        fail("Android debug command activity must require android.permission.DUMP")
+    scanner = next(
+        (
+            item
+            for item in application.findall("activity")
+            if item.get(android + "name") == ".QrScannerActivity"
+        ),
+        None,
+    )
+    if scanner is not None and scanner.get(android + "exported") == "true":
+        fail("Android debug manifest must not export QrScannerActivity")
 
 
 def validate_android_backup_rules() -> None:
@@ -307,6 +341,37 @@ def validate_android_packaged_manifest(artifact: Path, sdk: Path) -> None:
         fail("release APK does not protect CenteralProvider with USE_PROVIDER")
 
 
+def validate_android_debug_packaged_manifest(artifact: Path, sdk: Path) -> None:
+    apkanalyzer = sdk / "cmdline-tools" / "latest" / "bin" / "apkanalyzer"
+    if not apkanalyzer.is_file():
+        fail(f"apkanalyzer not found at {apkanalyzer}")
+    result = subprocess.run(
+        [str(apkanalyzer), "manifest", "print", str(artifact)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    root = ET.fromstring(result.stdout)
+    android = f"{{{ANDROID_XML_NAMESPACE}}}"
+    application = root.find("application")
+    if application is None:
+        fail("debug APK is missing the application element")
+    activities = {
+        item.get(android + "name"): item
+        for item in application.findall("activity")
+    }
+    debug_command = activities.get("com.smallthingz.centeral.DebugCommandActivity")
+    if (
+        debug_command is None
+        or debug_command.get(android + "exported") != "true"
+        or debug_command.get(android + "permission") != ANDROID_DEBUG_COMMAND_PERMISSION
+    ):
+        fail("debug APK exposes DebugCommandActivity without android.permission.DUMP")
+    scanner = activities.get("com.smallthingz.centeral.QrScannerActivity")
+    if scanner is None or scanner.get(android + "exported") != "false":
+        fail("debug APK must keep QrScannerActivity private")
+
+
 def validate_android_apk(artifact: Path, expected_abi: str) -> None:
     if not artifact.is_file():
         fail(f"Android build completed without expected APK: {artifact}")
@@ -330,6 +395,7 @@ def validate_android_apk(artifact: Path, expected_abi: str) -> None:
 
 def build_android() -> Path:
     validate_android_manifest()
+    validate_android_debug_manifest()
     validate_android_backup_rules()
     sdk = android_sdk()
     validate_android_packages(sdk)
@@ -361,6 +427,7 @@ def build_android() -> Path:
         gradle_env,
     )
     validate_android_apk(artifact, android_abi)
+    validate_android_debug_packaged_manifest(artifact, sdk)
     return artifact
 
 

@@ -47,11 +47,15 @@ pub(crate) const MTU_MAX_PROBES: u32 = 3;
 /// Initial retransmission timeout (ms) — matches C libudx.
 const INITIAL_RTO_MS: u32 = 1_000;
 
-/// Maximum retransmission timeout (ms) — matches C libudx `UDX_RTO_MAX_MS`.
-const MAX_RTO_MS: u32 = 30_000;
+/// Maximum retransmission timeout (ms) — matches current native libudx.
+///
+/// udx-native 1.21.1 reaches RTO #1 at ~1s, then every ~2s thereafter.
+const MAX_RTO_MS: u32 = 2_000;
 
-/// Maximum consecutive RTO timeouts before stream failure.
-const MAX_RTO_TIMEOUTS: u32 = 6;
+/// RTO counter value at which native libudx closes the stream.
+///
+/// The reference increments through 1..=7 and closes on the seventh timeout.
+const MAX_RTO_TIMEOUTS: u32 = 7;
 const RTT_MIN_WINDOW: Duration = Duration::from_secs(300);
 /// Retry interval for zero-window probes (ms).
 const ZERO_WINDOW_PROBE_INTERVAL_MS: u64 = 1_000;

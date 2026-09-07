@@ -110,10 +110,10 @@ Subsequent samples:
   srtt = (7 * srtt + rtt) / 8
 
 RTO = max(srtt + 4 * rttvar, 1000ms)
-RTO capped at 30,000ms
+RTO capped at 2,000ms
 ```
 
-Maximum consecutive RTO timeouts before giving up: 6.
+Maximum consecutive RTO timeouts before giving up: 7.
 
 ## MTU Path Discovery
 
@@ -162,8 +162,8 @@ Both streams must be on the same `UdxRuntime`.
 | MAGIC | 0xFF | Magic byte |
 | VERSION | 1 | Protocol version |
 | DEFAULT_RWND_MAX | 4,194,304 | Default max receive window (~4MB) |
-| RTO_MAX_MS | 30,000 | Maximum RTO |
-| MAX_RTO_TIMEOUTS | 6 | Consecutive RTO timeouts before giving up |
+| RTO_MAX_MS | 2,000 | Maximum RTO |
+| MAX_RTO_TIMEOUTS | 7 | Consecutive RTO timeouts before giving up |
 
 ## Known Limitations
 

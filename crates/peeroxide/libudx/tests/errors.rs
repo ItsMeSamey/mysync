@@ -99,9 +99,9 @@ async fn create_destroy_loop() {
 /// Connect to a port where no peer is listening. The write should eventually
 /// fail with a timeout error after RTO retries are exhausted.
 ///
-/// Drive Tokio's clock explicitly instead of spending about a minute of wall
-/// time waiting through the production backoff. This tests the same timer
-/// sequence deterministically and keeps the error suite practical to run.
+/// Drive Tokio's clock explicitly through the native udx timeout schedule.
+/// udx-native 1.21.1 fires at ~1s, then at ~2s intervals, and closes when
+/// `rtoCount` reaches 7 (~13s total).
 #[tokio::test(start_paused = true)]
 async fn connect_unreachable() {
     let rt = create_runtime();
@@ -121,13 +121,18 @@ async fn connect_unreachable() {
     });
     tokio::task::yield_now().await;
 
-    // RTO escalation is 1, 2, 4, 8, 16, 30 seconds. Advance each stage
-    // separately because every timeout schedules the next deadline from the
-    // current Tokio instant.
-    for seconds in [1, 2, 4, 8, 16, 30] {
+    // The first timeout is 1s; native libudx caps later RTOs at 2s and
+    // keeps the stream alive through counter value 6.
+    for seconds in [1, 2, 2, 2, 2, 2] {
         tokio::time::advance(Duration::from_secs(seconds)).await;
         tokio::task::yield_now().await;
+        assert!(
+            !write_task.is_finished(),
+            "stream closed before native libudx RTO count 7"
+        );
     }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
 
     let result = write_task.await.expect("writer task");
     assert!(
@@ -156,13 +161,17 @@ async fn rto_exhaustion_closes_async_read_and_close_receiver() {
         stream.flush().await
     });
 
-    // RTO escalation is 1, 2, 4, 8, 16, 30 seconds. Advance each stage
-    // separately because every timeout schedules the next deadline from the
-    // current Tokio instant.
-    for seconds in [1, 2, 4, 8, 16, 30] {
+    // Match native libudx: 1s, then 2s intervals, closing on RTO count 7.
+    for seconds in [1, 2, 2, 2, 2, 2] {
         tokio::time::advance(Duration::from_secs(seconds)).await;
         tokio::task::yield_now().await;
+        assert!(
+            !io_task.is_finished(),
+            "stream closed before native libudx RTO count 7"
+        );
     }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
 
     let io_result = io_task.await.expect("writer task");
     assert!(io_result.is_err(), "flush should fail after RTO exhaustion");

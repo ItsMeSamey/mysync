@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Retransmission timeout exhaustion now matches udx-native 1.21.1: a 1-second initial RTO, 2-second cap, and close on RTO count 7 instead of stretching a blackholed reliable write to roughly a minute.
 - Forced stream destruction now emits a UDX `DESTROY`, terminates pending writes, wakes readers, and resolves the stream close signal. Raw receive accounting counts only first delivery, not retransmits.
 
 ## [1.7.3](https://github.com/Rightbracket/peeroxide/compare/libudx-v1.7.2...libudx-v1.7.3) - 2026-07-12

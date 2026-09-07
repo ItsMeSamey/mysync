@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Normal dht-rpc queries now supplement sparse routing tables from configured bootstrap nodes, restoring discovery after prolonged outages; interface-change notifications no longer launch a redundant bootstrap query.
 - Client/server Noise payloads now match HyperDHT defaults for advertised firewall state, LAN-address exposure, and `reusableSocket`; malformed server handshakes return the reference error codes.
 - Server handshake and holepunch forwarding can originate the routed reply leg from the staged punch socket, matching HyperDHT `replyFromPuncher`/holepunch socket selection so relays observe and report the NAT mapping being exercised.
 - Relay sends using an override socket omit the DHT node id unless that socket is the actual server socket.

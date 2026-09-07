@@ -2178,6 +2178,13 @@ impl DhtNode {
         );
         self.query_total = self.query_total.saturating_add(1);
         q.add_from_table();
+        let bootstrap_nodes = self
+            .config
+            .bootstrap
+            .iter()
+            .filter_map(|node| parse_bootstrap_str(node))
+            .collect::<Vec<_>>();
+        q.add_bootstrap_nodes(&bootstrap_nodes);
 
         let reqs = q.poll_requests();
         if !q.is_finished() {
@@ -2479,21 +2486,17 @@ impl DhtNode {
             }
 
             DhtCommand::NetworkChanged { reply_tx } => {
-                // Interface/address changes invalidate NAT samples and should
-                // force routing/bootstrap maintenance, but existing sockets
-                // remain usable on platforms where the route itself survives.
+                // dht-rpc treats an interface change as an event, not a second
+                // bootstrap. Preserve the live routing table and let HyperDHT
+                // server/discovery refreshes reuse it on the new network.
+                // Starting another bootstrap here can race those refreshes and
+                // transiently replace a usable route set with an empty result.
                 self.addr_samples.clear();
                 self.nat = Nat::new(self.config.firewalled);
                 self.refresh_ticks = 0;
                 self.tick = tick_after_wakeup(self.tick);
                 self.last_tick_time = Instant::now();
                 self.reset_adaptive_after_network_change();
-                if !self.suspended {
-                    let own_id = self.table.lock().ok().map(|table| *table.id());
-                    if let Some(own_id) = own_id {
-                        self.start_bootstrap(own_id);
-                    }
-                }
                 let _ = reply_tx.send(Ok(()));
             }
 
@@ -2632,8 +2635,19 @@ impl DhtNode {
             q.add_replies(&closest_replies);
         }
         q.set_only_closest_nodes(only_closest_nodes);
-        if nodes.is_empty() && closest_replies.is_empty() && !only_closest_nodes {
+        if !only_closest_nodes {
+            // Query::_open in dht-rpc always supplements explicit seeds with
+            // the live routing table and, if fewer than k candidates remain,
+            // configured bootstrap nodes. This is also the recovery path when
+            // a long outage has drained the routing table completely.
             q.add_from_table();
+            let bootstrap_nodes = self
+                .config
+                .bootstrap
+                .iter()
+                .filter_map(|node| parse_bootstrap_str(node))
+                .collect::<Vec<_>>();
+            q.add_bootstrap_nodes(&bootstrap_nodes);
         }
 
         let reqs = q.poll_requests();
@@ -3749,6 +3763,84 @@ mod tests {
             source, destination,
             "probing from the server port opens a NAT mapping and falsely marks it reachable"
         );
+    }
+
+    #[tokio::test]
+    async fn normal_query_reseeds_from_bootstrap_after_routing_table_is_empty() {
+        let bootstrap_runtime = UdxRuntime::new().unwrap();
+        let (bootstrap_task, bootstrap) = spawn(
+            &bootstrap_runtime,
+            DhtConfig {
+                bootstrap: Vec::new(),
+                host: "127.0.0.1".into(),
+                ephemeral: Some(false),
+                firewalled: false,
+                ..DhtConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        bootstrap.bootstrapped().await.unwrap();
+        let bootstrap_addr = format!("127.0.0.1:{}", bootstrap.local_port().await.unwrap());
+
+        let runtime = UdxRuntime::new().unwrap();
+        let (task, handle) = spawn(
+            &runtime,
+            DhtConfig {
+                bootstrap: vec![bootstrap_addr],
+                host: "127.0.0.1".into(),
+                ephemeral: Some(true),
+                ..DhtConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        handle.bootstrapped().await.unwrap();
+        {
+            let mut table = handle.table.lock().unwrap();
+            let id = *table.id();
+            *table = RoutingTable::new(id);
+            assert!(table.is_empty());
+        }
+
+        let replies = tokio::time::timeout(Duration::from_secs(2), handle.find_node([0xA5; 32]))
+            .await
+            .expect("bootstrap-reseeded query timed out")
+            .unwrap();
+        assert!(
+            !replies.is_empty(),
+            "normal queries must recover from an empty routing table via configured bootstrap nodes"
+        );
+
+        handle.destroy().await.unwrap();
+        task.await.unwrap().unwrap();
+        bootstrap.destroy().await.unwrap();
+        bootstrap_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_change_does_not_start_a_second_bootstrap_query() {
+        let runtime = UdxRuntime::new().unwrap();
+        let (task, handle) = spawn(
+            &runtime,
+            DhtConfig {
+                bootstrap: Vec::new(),
+                host: "127.0.0.1".into(),
+                ephemeral: Some(false),
+                firewalled: false,
+                ..DhtConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        handle.bootstrapped().await.unwrap();
+        let before = handle.stats().await.unwrap().queries.total;
+        handle.network_changed().await.unwrap();
+        tokio::task::yield_now().await;
+        let after = handle.stats().await.unwrap().queries.total;
+        assert_eq!(before, after, "network change must reuse routing state");
+        handle.destroy().await.unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

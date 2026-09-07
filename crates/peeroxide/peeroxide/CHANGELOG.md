@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Network changes now refresh the explicit HyperDHT listener announcement, and intentional suspend/resume starts a fresh retry epoch for topic-discovered peers instead of exhausting stale retry state.
 - Aligned topic announce/unannounce lifecycle, reconnect scheduling, peer priority/GC, outgoing caps, flush behavior, duplicate arbitration/accounting, incoming connection metadata, listener lifetime, NAT firewall advertisement, FE-holder relay advertisement, and blind-relay negotiation with Hyperswarm 4.17 semantics.
 - Incoming and outgoing connection-close signals now release peer slots and drive retry state; duplicate losers and swarm shutdown actively destroy their underlying UDX transports.
 - Firewalled server handshakes retain the FE-holder's real observed-address tuple, advertise the punch socket, and use HyperDHT `replyFromPuncher` routing instead of confusing blind-relay addresses with DHT forwarding relays.

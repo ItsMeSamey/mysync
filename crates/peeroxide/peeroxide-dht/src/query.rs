@@ -265,6 +265,36 @@ impl Query {
         }
     }
 
+    /// Fill any remaining Kademlia query slots from configured bootstrap nodes.
+    ///
+    /// dht-rpc does this when opening every normal query, not only during the
+    /// process-wide bootstrap. This lets a node recover after maintenance has
+    /// evicted every routing-table entry during a prolonged outage.
+    pub(crate) fn add_bootstrap_nodes(&mut self, nodes: &[(String, u16)]) {
+        if self.only_closest_nodes {
+            return;
+        }
+        for (host, port) in nodes {
+            if self.pending.len() >= self.k {
+                break;
+            }
+            let Ok(id) = try_peer_id(host, *port) else {
+                continue;
+            };
+            if id == self.own_id {
+                continue;
+            }
+            self.add_pending_impl(
+                QueryNode {
+                    id,
+                    host: host.clone(),
+                    port: *port,
+                },
+                None,
+            );
+        }
+    }
+
     /// Add explicit starting nodes in caller order. Pending is a LIFO stack,
     /// so seed in reverse to match dht-rpc Query constructor semantics.
     pub(crate) fn add_seed_nodes(&mut self, nodes: &[(String, u16)]) {

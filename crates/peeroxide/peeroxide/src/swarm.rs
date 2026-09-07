@@ -1269,6 +1269,7 @@ struct SwarmActor {
     server_registered: bool,
     listen_requested: bool,
     listener_cancel_tx: Option<oneshot::Sender<()>>,
+    listener_refresh_tx: Option<mpsc::UnboundedSender<()>>,
     listener_task: Option<JoinHandle<()>>,
 
     active_connects: usize,
@@ -1417,6 +1418,7 @@ pub async fn spawn(
         server_registered: false,
         listen_requested: false,
         listener_cancel_tx: None,
+        listener_refresh_tx: None,
         listener_task: None,
         active_connects: 0,
         client_connections: 0,
@@ -1800,26 +1802,14 @@ impl SwarmActor {
         let dht = self.dht.clone();
         let key_pair = self.key_pair.clone();
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel();
         self.listener_cancel_tx = Some(cancel_tx);
+        self.listener_refresh_tx = Some(refresh_tx);
         self.listener_task = Some(tokio::spawn(async move {
             let mut healthy_rounds = 0usize;
+            let mut refresh_requested = false;
             loop {
-                let relays = dht.current_relays();
-                let live_check = count_live_relays(&dht);
-                tokio::pin!(live_check);
-                let active = tokio::select! {
-                    _ = &mut cancel_rx => break,
-                    active = &mut live_check => active,
-                };
-
-                // Node HyperDHT pings every active forwarding relay every
-                // three seconds, refreshing immediately if any of the first
-                // three expected relays disappears. Even a healthy set gets a
-                // full refresh after 100 rounds (~5 minutes).
-                healthy_rounds = healthy_rounds.saturating_add(1);
-                let refresh =
-                    announcer_needs_refresh(active, relays.len()) || healthy_rounds >= 100;
-                if refresh {
+                if refresh_requested {
                     let announce = dht.announce_self(&key_pair);
                     tokio::pin!(announce);
                     tokio::select! {
@@ -1827,12 +1817,44 @@ impl SwarmActor {
                         _ = &mut announce => {}
                     }
                     healthy_rounds = 0;
+                    refresh_requested = false;
+                    continue;
+                }
+
+                let relays = dht.current_relays();
+                let live_check = count_live_relays(&dht);
+                tokio::pin!(live_check);
+                let active = tokio::select! {
+                    _ = &mut cancel_rx => break,
+                    refresh = refresh_rx.recv() => {
+                        if refresh.is_none() { break; }
+                        refresh_requested = true;
+                        0
+                    },
+                    active = &mut live_check => active,
+                };
+
+                // Node HyperDHT pings every active forwarding relay every
+                // three seconds, refreshing immediately if any of the first
+                // three expected relays disappears. A network-change signal
+                // also forces a full reannouncement so forwarding relays learn
+                // the transport's new public endpoint.
+                healthy_rounds = healthy_rounds.saturating_add(1);
+                let refresh = refresh_requested
+                    || announcer_needs_refresh(active, relays.len())
+                    || healthy_rounds >= 100;
+                if refresh {
+                    refresh_requested = true;
                     continue;
                 }
 
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(3)) => {}
                     _ = &mut cancel_rx => break,
+                    refresh = refresh_rx.recv() => {
+                        if refresh.is_none() { break; }
+                        refresh_requested = true;
+                    },
                 }
             }
             let _ = dht.unannounce(target, &key_pair).await;
@@ -1841,6 +1863,7 @@ impl SwarmActor {
     }
 
     async fn stop_listening(&mut self) {
+        self.listener_refresh_tx.take();
         if let Some(cancel) = self.listener_cancel_tx.take() {
             let _ = cancel.send(());
         }
@@ -1921,11 +1944,19 @@ impl SwarmActor {
         }
 
         for (pk, info) in self.peers.iter_mut() {
-            let wanted = info.explicit
-                || info
-                    .topics
-                    .iter()
-                    .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
+            let discovered = info
+                .topics
+                .iter()
+                .any(|topic| self.topics.get(topic).is_some_and(|state| state.is_client));
+            let wanted = info.explicit || discovered;
+            if discovered {
+                // Suspending is an intentional local lifecycle transition, not
+                // a failed peer attempt. A rapid resume can race the remote
+                // peer's fresh announcement; stale attempt accounting must not
+                // exhaust the discovered peer before the next refresh.
+                info.reset();
+                info.set_waiting(false);
+            }
             if wanted && !info.banned && info.update_priority() {
                 info.queued = true;
                 if !self.queue.contains(pk) {
@@ -1958,6 +1989,14 @@ impl SwarmActor {
         // dial/cache state is invalidated and discovery gets a fresh pass.
         self.dht.clear_reusable_routes();
         self.destroy_inflight_holepunches();
+        // HyperDHT refreshes every listening server when the local network
+        // changes. Topic discovery alone is insufficient: PEER_HANDSHAKE
+        // forwarders also cache this transport identity's public endpoint.
+        if self.listen_requested
+            && let Some(refresh) = self.listener_refresh_tx.as_ref()
+        {
+            let _ = refresh.send(());
+        }
 
         let topics: Vec<[u8; 32]> = self.topics.keys().copied().collect();
         for topic in topics {
@@ -3809,6 +3848,26 @@ mod tests {
     }
 
     #[test]
+    fn discovered_peer_resume_resets_exhausted_retry_state() {
+        let mut info = PeerInfo::new([9u8; 32], vec![]);
+        info.proven = true;
+        info.client = true;
+        info.attempts = 4;
+        info.priority = Priority::VeryLow;
+        info.set_waiting(true);
+
+        info.reset();
+        info.set_waiting(false);
+
+        assert_eq!(info.attempts, 0);
+        assert!(!info.proven);
+        assert!(!info.client);
+        assert!(!info.is_waiting());
+        assert!(info.update_priority());
+        assert_eq!(info.priority, Priority::Normal);
+    }
+
+    #[test]
     fn retry_delay_many_attempts() {
         let mut info = PeerInfo::new([0u8; 32], vec![]);
         info.attempts = 10;
@@ -4381,6 +4440,80 @@ mod tests {
         client.close().await.unwrap();
         observer.destroy().await.unwrap();
         swarm.destroy().await.unwrap();
+        bootstrap.destroy().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_change_refreshes_explicit_listener_announcement() {
+        let bootstrap_runtime = UdxRuntime::new().unwrap();
+        let mut bootstrap_dht = DhtConfig::default();
+        bootstrap_dht.host = "127.0.0.1".to_string();
+        bootstrap_dht.firewalled = false;
+        bootstrap_dht.ephemeral = Some(false);
+        let mut bootstrap_config = HyperDhtConfig::default();
+        bootstrap_config.dht = bootstrap_dht;
+        bootstrap_config.network_watch_interval = None;
+        let (_bootstrap_task, bootstrap, _bootstrap_rx) =
+            hyperdht::spawn(&bootstrap_runtime, bootstrap_config)
+                .await
+                .unwrap();
+        let bootstrap_addr = format!("127.0.0.1:{}", bootstrap.local_port().await.unwrap());
+
+        let mut server_config = SwarmConfig::default();
+        server_config.dht.dht.bootstrap = vec![bootstrap_addr.clone()];
+        server_config.dht.dht.port = 0;
+        server_config.dht.dht.ephemeral = Some(true);
+        server_config.dht.network_watch_interval = None;
+        let (_server_task, server, _server_rx) = crate::spawn(server_config).await.unwrap();
+        server.listen().await.unwrap();
+        let server_key = server.key_pair().public_key;
+        let target = hash(&server_key);
+
+        server
+            .dht()
+            .unannounce(target, server.key_pair())
+            .await
+            .unwrap();
+
+        let observer_runtime = UdxRuntime::new().unwrap();
+        let mut observer_config = HyperDhtConfig::default();
+        observer_config.dht.bootstrap = vec![bootstrap_addr];
+        observer_config.dht.port = 0;
+        observer_config.dht.ephemeral = Some(true);
+        observer_config.network_watch_interval = None;
+        let (_observer_task, observer, _observer_rx) =
+            hyperdht::spawn(&observer_runtime, observer_config)
+                .await
+                .unwrap();
+        observer.bootstrapped().await.unwrap();
+        let absent = observer.lookup(target).await.unwrap();
+        assert!(
+            absent
+                .iter()
+                .flat_map(|record| record.peers.iter())
+                .all(|peer| peer.public_key != server_key),
+            "fixture must remove the explicit listener route before refresh"
+        );
+
+        server.network_changed().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let records = observer.lookup(target).await.unwrap();
+                if records
+                    .iter()
+                    .flat_map(|record| record.peers.iter())
+                    .any(|peer| peer.public_key == server_key)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("network change did not refresh the explicit listener announcement");
+
+        observer.destroy().await.unwrap();
+        server.destroy().await.unwrap();
         bootstrap.destroy().await.unwrap();
     }
 

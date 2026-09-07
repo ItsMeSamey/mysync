@@ -24,6 +24,7 @@ export TMPDIR=$CENTERAL_QA_DIR/tmp
 export HOLEPUNCH_NODE=${HOLEPUNCH_NODE:-$(command -v node)}
 "$HOLEPUNCH_NODE" -e 'if (process.release.name !== "node" || process.versions.bun) throw Error("Set HOLEPUNCH_NODE to real Node, not Bun")'
 export CENTERAL_QA_FORCE_RELAY=${CENTERAL_QA_FORCE_RELAY:-0}
+export CENTERAL_QA_FILE_TIMEOUT=${CENTERAL_QA_FILE_TIMEOUT:-120}
 export CENTERAL_QA_HOST_NETNS=$(readlink /proc/self/ns/net)
 
 git rev-parse HEAD > "$CENTERAL_QA_DIR/source-head.txt"

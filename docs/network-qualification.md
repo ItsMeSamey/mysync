@@ -40,8 +40,11 @@ internal connected/disconnected handlers or supply reconnect address hints.
 Cases cover file integrity, simultaneous 8 MiB TCP tunnels in both directions,
 loss during active traffic, offline writes and resume, repeated recovery with
 bounded peer/task/file-descriptor counts, individual/both-provider restart,
-idle outages, and automatic local-address change. Session requested/open/closed
-events and exact payload hashes are checked, not only connection counts.
+idle outages, and automatic network handover. For translated topologies the
+handover changes both the peer LAN address and its upstream public NAT identity,
+so stale conntrack state cannot masquerade as the new network. Session
+requested/open/closed events and exact payload hashes are checked, not only
+connection counts.
 
 `CENTERAL_QA_CASES` accepts comma-separated case names from the Python runner.
 The initial account-connection gate always runs. Set `CENTERAL_QA_UPGRADE=1`
@@ -52,7 +55,11 @@ Idle crash detection is allowed to follow UDX's real six retransmission
 backoffs, capped at 30 seconds each, plus the idle keepalive interval. A
 60-second observation alone is shorter than the nominal retransmission
 sequence and must not be confused with an unbounded stale connection.
-The observed detection interval is recorded separately.
+The observed detection interval is recorded separately. File visibility timing
+is also recorded. `CENTERAL_QA_FILE_TIMEOUT` defaults to 120 seconds so a
+post-handover replay can traverse that full stale-route detection window; a
+slow pass remains visible in the timing evidence rather than being relabeled as
+baseline performance.
 
 These are functional checks, not benchmarks. Optimized builds avoid making
 large JSON-encoded debug transfers an accidental throughput gate. Debug

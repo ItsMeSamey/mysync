@@ -110,7 +110,19 @@ fn namespace_peer() {
                     let records = swarm.connections.lock().unwrap().iter().map(|(key, entry)| json!({"key":hex::encode(key),"generation":entry.generation,"closing":entry.stop.is_none(),"queued":entry.sender.max_capacity()-entry.sender.capacity()})).collect::<Vec<_>>();
                     let routes = swarm.handle.connections().snapshot().await.map_err(|e|e.to_string())?.iter().map(|c|json!({"key":hex::encode(c.public_key),"connected":c.connected(),"remote":c.remote_addr().map(|a|a.to_string())})).collect::<Vec<_>>();
                     let peers = swarm.handle.peers().snapshot().await.map_err(|e|e.to_string())?;
-                    Ok(json!({"peers":swarm.connected_keys().iter().map(hex::encode).collect::<Vec<_>>(),"connections":records,"routes":routes,"tracked":peers.len(),"forced":peers.iter().filter(|p|p.force_relaying).count(),"tasks":tokio::runtime::Handle::current().metrics().num_alive_tasks(),"fds":std::fs::read_dir("/proc/self/fd").map(|d|d.count()).ok()}))
+                    let peer_details = peers.iter().map(|p| json!({
+                        "key":hex::encode(p.public_key),
+                        "attempts":p.attempts,
+                        "priority":format!("{:?}", p.priority),
+                        "queued":p.queued,
+                        "connecting":p.connecting,
+                        "client":p.client,
+                        "proven":p.proven,
+                        "explicit":p.explicit,
+                        "waiting":p.is_waiting(),
+                        "force_relaying":p.force_relaying,
+                    })).collect::<Vec<_>>();
+                    Ok(json!({"peers":swarm.connected_keys().iter().map(hex::encode).collect::<Vec<_>>(),"connections":records,"routes":routes,"tracked":peers.len(),"peer_details":peer_details,"forced":peers.iter().filter(|p|p.force_relaying).count(),"tasks":tokio::runtime::Handle::current().metrics().num_alive_tasks(),"fds":std::fs::read_dir("/proc/self/fd").map(|d|d.count()).ok()}))
                 },
                 "suspend" => swarm.handle.suspend().await.map(|_|json!(true)).map_err(|e|e.to_string()),
                 "resume" => swarm.handle.resume().await.map(|_|json!(true)).map_err(|e|e.to_string()),

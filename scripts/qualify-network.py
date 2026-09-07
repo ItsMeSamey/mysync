@@ -174,8 +174,16 @@ def configure(a,b):
 def transfer(a,b,phase):
  a.req('kv_put',resource_id='kv',key=phase,value=[4,5,6])
  until(lambda:b.req('kv_get',resource_id='kv',key=phase).get('data')==[4,5,6],phase+' convergence')
+ started=time.monotonic()
  a.call('file_put',path='/'+phase,size=1024*1024,tag=19)
- until(lambda:b.call('file_check',path='/'+phase,size=1024*1024,tag=19),phase+' file integrity')
+ submitted=time.monotonic()
+ # A stale UDX route can require the full ~61-second retransmission schedule before reconnect replay.
+ timeout_seconds=int(os.environ.get('CENTERAL_QA_FILE_TIMEOUT','120'))
+ until(lambda:b.call('file_check',path='/'+phase,size=1024*1024,tag=19),phase+' file integrity',timeout_seconds)
+ visible=time.monotonic()
+ timing={'file_put_seconds':submitted-started,'visibility_seconds_after_put':visible-submitted,'total_seconds':visible-started}
+ (RUN/('file-transfer-'+phase+'.json')).write_text(json.dumps(timing,indent=2)+'\n')
+ print('FILE_TRANSFER_TIMING',phase,timing,flush=True)
 def tunnels(a,b):
  target={'type':'account','public_key':a.ready['key']}
  b.req('register_tunnel',id='echo',display_name='Echo',transport='tcp',host='127.0.0.1',port=b.ready['tcp_port'])
@@ -230,7 +238,11 @@ def suspended(a,b,cycle=0):
  finally:
   (RUN/f'suspended-status-{cycle}.json').write_text(json.dumps({w.name:w.call('status') for w in(a,b)},indent=2))
   a.call('resume');b.call('resume')
- until(lambda:b.req('kv_get',resource_id='kv',key='offline-a').get('data')==[8,cycle] and a.req('kv_get',resource_id='kv',key='offline-b').get('data')==[9,cycle],'resume convergence',60)
+ try:
+  until(lambda:b.req('kv_get',resource_id='kv',key='offline-a').get('data')==[8,cycle] and a.req('kv_get',resource_id='kv',key='offline-b').get('data')==[9,cycle],'resume convergence',60)
+ except Exception:
+  (RUN/f'resume-failure-status-{cycle}.json').write_text(json.dumps({w.name:w.call('status') for w in(a,b)},indent=2))
+  raise
  (RUN/f'resumed-status-{cycle}.json').write_text(json.dumps({w.name:w.call('status') for w in(a,b)},indent=2))
 def outage(a,b,seconds):
  started=time.monotonic()
@@ -247,12 +259,39 @@ def outage(a,b,seconds):
 
 def handover(a,b):
  (RUN/'handover-before.json').write_text(json.dumps({w.name:w.call('status') for w in(a,b)},indent=2))
+ translated = MODE!='routed'
+ cone_mapping = MODE=='cone' or os.environ.get('CENTERAL_QA_RELAY_CONE')=='1'
+ if translated:
+  (RUN/'handover-nat-before.txt').write_text(ns('nat1','nft','list','ruleset'))
+  # A network handover gets a new upstream/NAT identity. Keeping the same
+  # public address would make Linux conntrack preserve the old .2 endpoint,
+  # which models an address rename behind one NAT rather than changing networks.
+  ns('nat1','ip','addr','add','198.18.0.10/24','dev','wan')
+  ns('nat1','ip','addr','del','198.18.0.1/24','dev','wan')
+  if cone_mapping:
+   ns('nat1','nft','flush','set','ip','qa','ports')
+   ns('nat1','nft','flush','map','ip','qa','endpoints')
+   ns('nat1','nft','flush','chain','ip','qa','nat')
+   ns('nat1','nft','add','rule','ip','qa','nat','ip','saddr','10.70.1.0/24','oifname','wan','counter','snat','to','198.18.0.10')
+  if MODE=='relay':
+   # Preserve the direct-path block after A's public address changes.
+   ns('nat2','nft','add','rule','inet','blockdirect','forward','ip','daddr','198.18.0.10','counter','drop')
  ns('a','ip','addr','del','10.70.1.2/24','dev','eth0');ns('a','ip','addr','add','10.70.1.3/24','dev','eth0');ns('a','ip','route','replace','default','via','10.70.1.1')
+ if translated:
+  (RUN/'handover-nat-invalidated.txt').write_text(ns('nat1','nft','list','ruleset'))
  time.sleep(3)
  (RUN/'handover-after.json').write_text(json.dumps({w.name:w.call('status') for w in(a,b)},indent=2))
  a.req('kv_put',resource_id='kv',key='handover',value=[4,5,6])
- until(lambda:b.req('kv_get',resource_id='kv',key='handover').get('data')==[4,5,6],'handover convergence',180)
- transfer(a,b,'handover-file')
+ try:
+  until(lambda:b.req('kv_get',resource_id='kv',key='handover').get('data')==[4,5,6],'handover convergence',180)
+ except Exception:
+  (RUN/'handover-failure-status.json').write_text(json.dumps({w.name:w.call('status') for w in(a,b)},indent=2))
+  raise
+ try:
+  transfer(a,b,'handover-file')
+ except Exception:
+  (RUN/'handover-file-failure-status.json').write_text(json.dumps({w.name:w.call('status') for w in(a,b)},indent=2))
+  raise
 def upgrade(a,b):
  assert MODE=='relay'
  before={w.name:w.call('status') for w in(a,b)}
@@ -307,7 +346,7 @@ def restarted(a,b):
 try:
  setup();capture=capture_test_packets();boots=[Worker('bootstrap'+str(i)) for i in range(1,5)]
  relay=Relay() if MODE=='relay' else None
- relaycfg={'relay_key':relay.ready['publicKey'],'relay_address':'198.18.0.250:49738','force_relay':os.environ.get('CENTERAL_QA_FORCE_RELAY','1')=='1'} if relay else None
+ relaycfg={'relay_key':relay.ready['publicKey'],'relay_address':'198.18.0.250:49738','force_relay':os.environ.get('CENTERAL_QA_FORCE_RELAY','0')=='1'} if relay else None
  a=Worker('a',relay=relaycfg);b=Worker('b',relay=relaycfg)
  if gate('cross-network-account-connection',lambda:configure(a,b)):
   (RUN/'connected-status.json').write_text(json.dumps({w.name:w.call('status') for w in(a,b)},indent=2))

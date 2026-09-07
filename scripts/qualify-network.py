@@ -45,6 +45,7 @@ def setup():
   iifname "wan" ip protocol udp udp dport @ports counter dnat ip to udp dport map @endpoints;
  }}
  chain nat {{ type nat hook postrouting priority srcnat;
+  ip saddr 10.70.{n}.0/24 oifname "wan" ip protocol udp counter snat ip to 198.18.0.{n} : udp sport;
   ip saddr 10.70.{n}.0/24 oifname "wan" counter snat to 198.18.0.{n};
  }}
  chain forward {{ type filter hook forward priority filter; policy drop;
@@ -177,7 +178,7 @@ def transfer(a,b,phase):
  started=time.monotonic()
  a.call('file_put',path='/'+phase,size=1024*1024,tag=19)
  submitted=time.monotonic()
- # A stale UDX route can require the full ~61-second retransmission schedule before reconnect replay.
+ # Keep a generous functional bound around the ~13-second native UDX blackhole window plus reconnect/replay.
  timeout_seconds=int(os.environ.get('CENTERAL_QA_FILE_TIMEOUT','120'))
  until(lambda:b.call('file_check',path='/'+phase,size=1024*1024,tag=19),phase+' file integrity',timeout_seconds)
  visible=time.monotonic()
@@ -272,6 +273,7 @@ def handover(a,b):
    ns('nat1','nft','flush','set','ip','qa','ports')
    ns('nat1','nft','flush','map','ip','qa','endpoints')
    ns('nat1','nft','flush','chain','ip','qa','nat')
+   ns('nat1','nft','add','rule','ip','qa','nat','ip','saddr','10.70.1.0/24','oifname','wan','ip','protocol','udp','counter','snat','ip','to','198.18.0.10',':','udp','sport')
    ns('nat1','nft','add','rule','ip','qa','nat','ip','saddr','10.70.1.0/24','oifname','wan','counter','snat','to','198.18.0.10')
   if MODE=='relay':
    # Preserve the direct-path block after A's public address changes.
@@ -328,10 +330,10 @@ def single_restart(a):
  before=a.call('status')
  b.close()
  stopped=time.monotonic()
- # UDX has six exponential RTOs capped at 30 seconds, plus idle keepalive.
- # Sixty seconds is below even the nominal 1+2+4+8+16+30 timeout sequence.
- until(lambda:not a.call('status')['peers'],'peer exit disconnect event',240)
- (RUN/'peer-exit-detection.json').write_text(json.dumps({'seconds':time.monotonic()-stopped,'upper_bound_seconds':240,'status':a.call('status')}))
+ # Native UDX closes on RTO count 7: ~1s then six ~2s intervals. An idle
+ # connection may first wait for the next encrypted keepalive to start that clock.
+ until(lambda:not a.call('status')['peers'],'peer exit disconnect event',60)
+ (RUN/'peer-exit-detection.json').write_text(json.dumps({'seconds':time.monotonic()-stopped,'upper_bound_seconds':60,'status':a.call('status')}))
  a.req('kv_put',resource_id='kv',key='peer-offline',value=[117])
  b=Worker('b',restart=True)
  until(lambda:b.req('kv_get',resource_id='kv',key='peer-offline').get('data')==[117],'one provider restart automatic replay',90)

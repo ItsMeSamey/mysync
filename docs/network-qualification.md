@@ -49,17 +49,16 @@ connection counts.
 `CENTERAL_QA_CASES` accepts comma-separated case names from the Python runner.
 The initial account-connection gate always runs. Set `CENTERAL_QA_UPGRADE=1`
 with relay mode to test opportunistic relay-to-direct upgrade after removing
-the direct-traffic block. Set `CENTERAL_QA_RELAY_CONE=1` to use endpoint-independent mapping under that block, the topology in which direct upgrade was observed. The default stateful masquerade topology can change source ports across destinations and must not be mislabeled as cone NAT. A retained relay is not an upgrade pass.
+the direct-traffic block. Set `CENTERAL_QA_RELAY_CONE=1` to use endpoint-independent mapping under that block, the topology in which direct upgrade was observed. The explicit cone topology forces a stable, port-preserving public UDP mapping so the admitted endpoint is the one actually exposed on the WAN. The default stateful masquerade topology can change source ports across destinations and must not be mislabeled as cone NAT. A retained relay is not an upgrade pass.
 
-Idle crash detection is allowed to follow UDX's real six retransmission
-backoffs, capped at 30 seconds each, plus the idle keepalive interval. A
-60-second observation alone is shorter than the nominal retransmission
-sequence and must not be confused with an unbounded stale connection.
-The observed detection interval is recorded separately. File visibility timing
-is also recorded. `CENTERAL_QA_FILE_TIMEOUT` defaults to 120 seconds so a
-post-handover replay can traverse that full stale-route detection window; a
-slow pass remains visible in the timing evidence rather than being relabeled as
-baseline performance.
+Idle crash detection follows native UDX's retransmission schedule: the first
+RTO is about one second, later RTOs cap at two seconds, and the stream closes
+when the RTO counter reaches seven, about 13 seconds after an unacknowledged
+reliable write. An idle connection can additionally wait for its next encrypted
+keepalive before that clock starts. The observed detection interval is recorded
+separately. File visibility timing is also recorded; the 120-second file bound
+remains deliberately larger than the expected reconnect/replay window so slow
+recovery stays visible as timing evidence instead of being mislabeled as loss.
 
 These are functional checks, not benchmarks. Optimized builds avoid making
 large JSON-encoded debug transfers an accidental throughput gate. Debug

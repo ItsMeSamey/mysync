@@ -237,6 +237,28 @@ struct UdxOrderedWriter {
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// Cloneable writer for an immediate encrypted SecretStream keepalive.
+///
+/// HyperDHT/Hyperswarm connection managers use this when the local network
+/// changes to promptly test whether an existing reliable route is still live.
+/// The handle shares the stream's cipher state and ordered-write gate, so a
+/// keepalive cannot race application writes or reuse a secretstream nonce.
+#[derive(Clone)]
+pub struct SecretStreamKeepAlive {
+    writer: UdxOrderedWriter,
+    encrypt: Arc<Mutex<secretstream::Push>>,
+    last_write: Arc<Mutex<tokio::time::Instant>>,
+}
+
+impl SecretStreamKeepAlive {
+    /// Send one encrypted empty SecretStream frame immediately.
+    pub async fn send(&self) -> Result<(), SecretStreamError> {
+        self.writer
+            .write_plaintext(&self.encrypt, &self.last_write, &[])
+            .await
+    }
+}
+
 impl UdxOrderedWriter {
     async fn write_plaintext(
         &self,
@@ -608,6 +630,27 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
 }
 
 impl SecretStream<libudx::UdxAsyncStream> {
+    fn ensure_udx_writer(&mut self) -> UdxOrderedWriter {
+        self.udx_writer
+            .get_or_insert_with(|| UdxOrderedWriter {
+                control: self.raw.control(),
+                gate: Arc::new(tokio::sync::Mutex::new(())),
+            })
+            .clone()
+    }
+
+    /// Return a cloneable handle that can send an encrypted keepalive now.
+    ///
+    /// Unlike the periodic background timer, this is intended for explicit
+    /// liveness probes such as Hyperswarm's network-change handling.
+    pub fn keep_alive_handle(&mut self) -> SecretStreamKeepAlive {
+        SecretStreamKeepAlive {
+            writer: self.ensure_udx_writer(),
+            encrypt: Arc::clone(&self.encrypt),
+            last_write: Arc::clone(&self.last_write),
+        }
+    }
+
     /// Configure an independent encrypted keepalive writer for UDX-backed
     /// SecretStreams. Unlike [`Self::set_keep_alive`], this timer does not
     /// depend on a read future being polled and survives [`Self::into_split`].
@@ -616,15 +659,11 @@ impl SecretStream<libudx::UdxAsyncStream> {
         self.keep_alive = interval.filter(|interval| !interval.is_zero());
         *self.last_write.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
 
-        let writer = self.udx_writer.get_or_insert_with(|| UdxOrderedWriter {
-            control: self.raw.control(),
-            gate: Arc::new(tokio::sync::Mutex::new(())),
-        });
+        let writer = self.ensure_udx_writer();
         let Some(interval) = self.keep_alive else {
             return;
         };
 
-        let writer = writer.clone();
         let encrypt = Arc::clone(&self.encrypt);
         let last_write = Arc::clone(&self.last_write);
         let task = tokio::spawn(async move {
@@ -1042,6 +1081,58 @@ mod tests {
             len, ABYTES,
             "empty plaintext encrypts to one secretstream tag"
         );
+    }
+
+    #[tokio::test]
+    async fn immediate_keep_alive_shares_cipher_order_with_split_writer() {
+        let runtime = libudx::UdxRuntime::new().expect("create UDX runtime");
+        let socket_a = runtime.create_socket().await.expect("create socket A");
+        let socket_b = runtime.create_socket().await.expect("create socket B");
+        socket_a.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        socket_b.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr_a = socket_a.local_addr().await.unwrap();
+        let addr_b = socket_b.local_addr().await.unwrap();
+        let stream_a = runtime.create_stream(11).await.expect("stream A");
+        let stream_b = runtime.create_stream(12).await.expect("stream B");
+        stream_a.connect(&socket_a, 12, addr_b).await.unwrap();
+        stream_b.connect(&socket_b, 11, addr_a).await.unwrap();
+
+        let (mut client, mut server) = tokio::try_join!(
+            SecretStream::new(
+                true,
+                stream_a.into_async_stream(),
+                noise::generate_keypair()
+            ),
+            SecretStream::new(
+                false,
+                stream_b.into_async_stream(),
+                noise::generate_keypair()
+            ),
+        )
+        .expect("secretstream handshake");
+
+        let keep_alive = client.keep_alive_handle();
+        let before = server.transport_control().raw_bytes_read();
+        let (_client_read, mut client_write) = client.into_split();
+        keep_alive.send().await.expect("immediate keepalive");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while server.transport_control().raw_bytes_read() <= before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("immediate keepalive transport delivery");
+
+        client_write
+            .write(b"after immediate keepalive")
+            .await
+            .unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(1), server.read())
+            .await
+            .expect("server read timeout")
+            .expect("server read")
+            .expect("expected application message");
+        assert_eq!(message, b"after immediate keepalive");
     }
 
     #[tokio::test]

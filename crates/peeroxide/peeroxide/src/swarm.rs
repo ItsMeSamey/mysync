@@ -20,6 +20,7 @@ use peeroxide_dht::hyperdht_messages::{
     HolepunchMessage, NoisePayload, RelayThroughInfo, SecretStreamInfo, UdxInfo,
 };
 use peeroxide_dht::messages::Ipv4Peer;
+use peeroxide_dht::secret_stream::SecretStreamKeepAlive;
 
 use crate::connection_set::{ConnectionInfo, ConnectionSet};
 use crate::error::SwarmError;
@@ -1313,6 +1314,7 @@ enum ConnectionEvent {
     ServerOpened {
         public_key: [u8; 32],
         control: libudx::UdxStreamControl,
+        keep_alive: SecretStreamKeepAlive,
         accepted_tx: oneshot::Sender<Option<(u64, Vec<[u8; 32]>)>>,
     },
     Closed {
@@ -1989,6 +1991,15 @@ impl SwarmActor {
         // dial/cache state is invalidated and discovery gets a fresh pass.
         self.dht.clear_reusable_routes();
         self.destroy_inflight_holepunches();
+
+        // Hyperswarm immediately writes an encrypted empty frame on every
+        // live connection before refreshing discovery. This starts UDX's
+        // reliable liveness detection now instead of waiting for the next
+        // periodic keepalive tick on a stale route.
+        for keep_alive in self.connections.keep_alive_handles() {
+            let _ = keep_alive.send().await;
+        }
+
         // HyperDHT refreshes every listening server when the local network
         // changes. Topic discovery alone is insufficient: PEER_HANDSHAKE
         // forwarders also cache this transport identity's public endpoint.
@@ -2557,6 +2568,7 @@ impl SwarmActor {
         is_initiator: bool,
         opened: bool,
         control: Option<libudx::UdxStreamControl>,
+        keep_alive: Option<SecretStreamKeepAlive>,
     ) -> Option<u64> {
         let mut replaced_open_client = false;
         if let Some((existing_is_initiator, existing_opened, existing_control)) =
@@ -2623,6 +2635,7 @@ impl SwarmActor {
                 id: connection_id,
                 opened,
                 control,
+                keep_alive,
             },
         );
         Some(connection_id)
@@ -2813,8 +2826,9 @@ impl SwarmActor {
                 // Hyperswarm's deterministic tie-break prefers the connection
                 // whose initiator is the lexicographically larger public key.
                 let control = conn.transport_control();
+                let keep_alive = conn.keep_alive_handle();
                 let Some(connection_id) =
-                    self.reserve_connection_slot(pk, true, true, Some(control))
+                    self.reserve_connection_slot(pk, true, true, Some(control), Some(keep_alive))
                 else {
                     tracing::debug!(pk = %short_hex(&pk), "dedup: keeping existing");
                     conn.transport_control().destroy();
@@ -2904,6 +2918,7 @@ impl SwarmActor {
             ConnectionEvent::ServerOpened {
                 public_key,
                 control,
+                keep_alive,
                 accepted_tx,
             } => {
                 if !self.can_accept_server_connection(&public_key) {
@@ -2917,9 +2932,13 @@ impl SwarmActor {
                 // because a preferred candidate later fails during UDX,
                 // relay, or SecretStream establishment.
                 let cleanup_control = control.clone();
-                let Some(connection_id) =
-                    self.reserve_connection_slot(public_key, false, true, Some(control))
-                else {
+                let Some(connection_id) = self.reserve_connection_slot(
+                    public_key,
+                    false,
+                    true,
+                    Some(control),
+                    Some(keep_alive),
+                ) else {
                     cleanup_control.destroy();
                     let _ = accepted_tx.send(None);
                     return;
@@ -3390,6 +3409,7 @@ impl SwarmActor {
                             .send(ConnectionEvent::ServerOpened {
                                 public_key: remote_pk,
                                 control: conn.transport_control(),
+                                keep_alive: conn.keep_alive_handle(),
                                 accepted_tx,
                             })
                             .await
@@ -3471,6 +3491,7 @@ impl SwarmActor {
                             .send(ConnectionEvent::ServerOpened {
                                 public_key: remote_pk,
                                 control: conn.transport_control(),
+                                keep_alive: conn.keep_alive_handle(),
                                 accepted_tx,
                             })
                             .await
@@ -3577,6 +3598,7 @@ impl SwarmActor {
         &mut self,
         remote_pk: [u8; 32],
         control: libudx::UdxStreamControl,
+        keep_alive: SecretStreamKeepAlive,
     ) -> Option<(u64, Vec<[u8; 32]>)> {
         if !self.can_accept_server_connection(&remote_pk) {
             control.destroy();
@@ -3585,7 +3607,7 @@ impl SwarmActor {
 
         let cleanup_control = control.clone();
         let Some(connection_id) =
-            self.reserve_connection_slot(remote_pk, false, true, Some(control))
+            self.reserve_connection_slot(remote_pk, false, true, Some(control), Some(keep_alive))
         else {
             cleanup_control.destroy();
             return None;
@@ -3626,8 +3648,9 @@ impl SwarmActor {
                 }
 
                 let control = conn.transport_control();
+                let keep_alive = conn.keep_alive_handle();
                 let Some((connection_id, topics)) =
-                    self.prepare_server_connection(remote_pk, control.clone())
+                    self.prepare_server_connection(remote_pk, control.clone(), keep_alive)
                 else {
                     self.server_engine.remove_passive_holepunch(id);
                     return;
@@ -3706,8 +3729,9 @@ impl SwarmActor {
                     "passive direct route landed"
                 );
                 let control = conn.transport_control();
+                let keep_alive = conn.keep_alive_handle();
                 let Some((connection_id, topics)) =
-                    self.prepare_server_connection(remote_pk, control)
+                    self.prepare_server_connection(remote_pk, control, keep_alive)
                 else {
                     return;
                 };
@@ -4440,6 +4464,68 @@ mod tests {
         client.close().await.unwrap();
         observer.destroy().await.unwrap();
         swarm.destroy().await.unwrap();
+        bootstrap.destroy().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_change_probes_each_live_connection_immediately() {
+        let bootstrap_runtime = UdxRuntime::new().unwrap();
+        let mut bootstrap_dht = DhtConfig::default();
+        bootstrap_dht.host = "127.0.0.1".to_string();
+        bootstrap_dht.firewalled = false;
+        bootstrap_dht.ephemeral = Some(false);
+        let mut bootstrap_config = HyperDhtConfig::default();
+        bootstrap_config.dht = bootstrap_dht;
+        bootstrap_config.network_watch_interval = None;
+        let (_bootstrap_task, bootstrap, _bootstrap_rx) =
+            hyperdht::spawn(&bootstrap_runtime, bootstrap_config)
+                .await
+                .unwrap();
+        let bootstrap_addr = format!("127.0.0.1:{}", bootstrap.local_port().await.unwrap());
+
+        let mut server_config = SwarmConfig::default();
+        server_config.dht.dht.bootstrap = vec![bootstrap_addr.clone()];
+        server_config.dht.dht.port = 0;
+        server_config.dht.dht.firewalled = false;
+        server_config.dht.dht.ephemeral = Some(false);
+        server_config.dht.connection_keep_alive = None;
+        server_config.dht.network_watch_interval = None;
+        let (_server_task, server, mut server_rx) = crate::spawn(server_config).await.unwrap();
+        server.listen().await.unwrap();
+
+        let mut client_config = SwarmConfig::default();
+        client_config.dht.dht.bootstrap = vec![bootstrap_addr];
+        client_config.dht.dht.port = 0;
+        client_config.dht.dht.firewalled = false;
+        client_config.dht.dht.ephemeral = Some(false);
+        client_config.dht.connection_keep_alive = None;
+        client_config.dht.network_watch_interval = None;
+        let (_client_task, client, mut client_rx) = crate::spawn(client_config).await.unwrap();
+        client
+            .join_peer(server.key_pair().public_key)
+            .await
+            .unwrap();
+
+        let client_connection = tokio::time::timeout(Duration::from_secs(5), client_rx.recv())
+            .await
+            .expect("client connection timeout")
+            .expect("client connection channel closed");
+        let _server_connection = tokio::time::timeout(Duration::from_secs(5), server_rx.recv())
+            .await
+            .expect("server connection timeout")
+            .expect("server connection channel closed");
+        let control = client_connection.peer.transport_control();
+        let before = control.stats().raw_bytes_written;
+
+        client.network_changed().await.unwrap();
+        let after = control.stats().raw_bytes_written;
+        assert!(
+            after > before,
+            "network change must immediately queue an encrypted reliable keepalive"
+        );
+
+        client.destroy().await.unwrap();
+        server.destroy().await.unwrap();
         bootstrap.destroy().await.unwrap();
     }
 

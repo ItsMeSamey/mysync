@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SecretStreamKeepAlive` and `PeerConnection::keep_alive_handle()` provide a cloneable, cipher-ordered encrypted keepalive writer for connection managers.
 - `ConnectOpts::relay_through` for HyperDHT/Hyperswarm-compatible proactive blind-relay requests.
 - Self-announcement state now exposes both advertised relay addresses and FE-holder/reflexive-address tuples used by HyperDHT holepunch replies.
 

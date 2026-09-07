@@ -1304,6 +1304,14 @@ impl PeerConnection {
         self.stream.transport_control()
     }
 
+    /// Return a cloneable writer for an immediate encrypted keepalive.
+    ///
+    /// Connection managers use this to probe liveness after a local network
+    /// change without taking ownership of the application stream.
+    pub fn keep_alive_handle(&mut self) -> crate::secret_stream::SecretStreamKeepAlive {
+        self.stream.keep_alive_handle()
+    }
+
     /// Whether this side initiated the authenticated Noise/SecretStream
     /// connection. This is the role bit HyperDHT's connection pool uses for
     /// deterministic duplicate arbitration.

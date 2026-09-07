@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use libudx::UdxStreamControl;
+use peeroxide_dht::secret_stream::SecretStreamKeepAlive;
 
 #[derive(Clone)]
 pub(crate) struct ConnectionInfo {
@@ -10,6 +11,8 @@ pub(crate) struct ConnectionInfo {
     pub opened: bool,
     /// Control handle for actively closing the winning/losing transport.
     pub control: Option<UdxStreamControl>,
+    /// Encrypted writer used to probe the live route after network changes.
+    pub keep_alive: Option<SecretStreamKeepAlive>,
 }
 
 pub(crate) struct ConnectionSet {
@@ -66,6 +69,13 @@ impl ConnectionSet {
             .filter_map(|info| info.control.clone())
             .collect()
     }
+
+    pub fn keep_alive_handles(&self) -> Vec<SecretStreamKeepAlive> {
+        self.by_public_key
+            .values()
+            .filter_map(|info| info.keep_alive.clone())
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -84,6 +94,7 @@ mod tests {
                 id: 1,
                 opened: true,
                 control: None,
+                keep_alive: None,
             },
         );
         assert!(set.has(&pk));
@@ -101,6 +112,7 @@ mod tests {
                 id: 2,
                 opened: true,
                 control: None,
+                keep_alive: None,
             },
         );
         assert!(set.remove(&pk));
@@ -119,6 +131,7 @@ mod tests {
                 id: 1,
                 opened: true,
                 control: None,
+                keep_alive: None,
             },
         );
         let info = set.get(&pk).expect("should exist");
@@ -136,6 +149,7 @@ mod tests {
                 id: 10,
                 opened: true,
                 control: None,
+                keep_alive: None,
             },
         );
         set.add(
@@ -145,6 +159,7 @@ mod tests {
                 id: 11,
                 opened: false,
                 control: None,
+                keep_alive: None,
             },
         );
 

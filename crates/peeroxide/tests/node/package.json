@@ -15,7 +15,7 @@
     "compact-encoding": "3.4.0",
     "dht-rpc": "6.27.0",
     "hyperdht": "6.34.0",
-    "hyperswarm": "4.17.0",
+    "hyperswarm": "4.17.1",
     "protomux": "3.11.0",
     "udx-native": "1.21.1"
   }

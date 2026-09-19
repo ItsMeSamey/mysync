@@ -7,7 +7,7 @@
   },
   "dependencies": {
     "hypercore": "11.35.4",
-    "hypercore-storage": "3.2.1",
+    "hypercore-storage": "3.3.1",
     "corestore": "7.12.3"
   }
 }

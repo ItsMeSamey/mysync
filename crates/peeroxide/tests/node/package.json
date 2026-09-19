@@ -10,7 +10,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "@hyperswarm/secret-stream": "6.9.1",
+    "@hyperswarm/secret-stream": "6.9.2",
     "blind-relay": "1.6.1",
     "compact-encoding": "3.4.0",
     "dht-rpc": "6.27.0",

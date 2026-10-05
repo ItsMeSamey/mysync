@@ -183,10 +183,14 @@ pub fn view(state: &State) -> Element<'_, Message> {
         "Centeral offline"
     })
     .size(11)
-    .color(if state.online {
-        state.accent
-    } else {
-        Color::from_rgb8(215, 91, 79)
+    .style(move |theme| {
+        if state.online {
+            text::Style {
+                color: Some(state.accent),
+            }
+        } else {
+            danger_text_style(theme)
+        }
     });
     let actions = row![
         connection.width(if compact {
@@ -284,7 +288,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
     let status: Element<'_, Message> = if let Some(error) = &state.error {
         text(error)
             .size(12)
-            .color(Color::from_rgb8(215, 91, 79))
+            .style(danger_text_style)
             .width(Length::Fill)
             .into()
     } else if let Some(notice) = &state.notice {
@@ -411,12 +415,7 @@ fn host_view(state: &State, index: usize) -> Element<'_, Message> {
     };
     let error: Element<'_, Message> = state.error.as_ref().map_or_else(
         || Space::new().height(0).into(),
-        |error| {
-            text(error)
-                .size(12)
-                .color(Color::from_rgb8(215, 91, 79))
-                .into()
-        },
+        |error| text(error).size(12).style(danger_text_style).into(),
     );
     let content = column![
         text(&host.name).size(29),
@@ -465,12 +464,7 @@ fn create_view(state: &State) -> Element<'_, Message> {
     }
     let error: Element<'_, Message> = state.error.as_ref().map_or_else(
         || Space::new().height(0).into(),
-        |error| {
-            text(error)
-                .size(12)
-                .color(Color::from_rgb8(215, 91, 79))
-                .into()
-        },
+        |error| text(error).size(12).style(danger_text_style).into(),
     );
     let fields = column![
         text("Expose this system shell").size(27),
@@ -507,11 +501,28 @@ fn metric<'a>(label: &'a str, value: &'a str) -> Element<'a, Message> {
         .spacing(4)
         .into()
 }
+fn danger_text_style(theme: &Theme) -> text::Style {
+    let palette = theme.palette();
+    // Keep the theme's danger hue while giving small text contrast on every neutral surface.
+    let amount = if theme.extended_palette().is_dark {
+        0.10
+    } else {
+        0.15
+    };
+    text::Style {
+        color: Some(Color::from_rgb(
+            palette.danger.r + (palette.text.r - palette.danger.r) * amount,
+            palette.danger.g + (palette.text.g - palette.danger.g) * amount,
+            palette.danger.b + (palette.text.b - palette.danger.b) * amount,
+        )),
+    }
+}
+
 fn muted(state: &State) -> Color {
     if state.dark {
         Color::from_rgb8(0x92, 0x95, 0x9d)
     } else {
-        Color::from_rgb8(0x73, 0x77, 0x80)
+        Color::from_rgb8(0x63, 0x67, 0x70)
     }
 }
 
@@ -661,7 +672,7 @@ fn muted_from_theme(theme: &Theme) -> Color {
     if theme.extended_palette().is_dark {
         Color::from_rgb8(0x92, 0x95, 0x9d)
     } else {
-        Color::from_rgb8(0x73, 0x77, 0x80)
+        Color::from_rgb8(0x63, 0x67, 0x70)
     }
 }
 

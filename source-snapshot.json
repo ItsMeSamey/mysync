@@ -2956,11 +2956,11 @@
       "sha256": "c491bac1d3057ff59c97b7ccdd97d98bc715edc218eb5cf49614149a6f076e56"
     },
     {
-      "bytes": 145515,
+      "bytes": 146337,
       "executable": false,
       "path": "centeral/src/app.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "4e368e679f595de684211003f63bf66439b1ede3d1ac5e48bbc54053c2387863"
+      "sha256": "40798cc1aff08cd1ea0cc3403c985e7a1cd77abc6fe79ccdf781722d4518a1da"
     },
     {
       "bytes": 26249,
@@ -3348,11 +3348,11 @@
       "sha256": "c7187f1cd3e1a7905b38bb0496421f871013fc55033f1b7b455b77c896a4cec9"
     },
     {
-      "bytes": 41030,
+      "bytes": 41532,
       "executable": false,
       "path": "centeralssh/src/ui.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "95ac84832144b0e1527a75f50b617fcfee9685d33cd18609e4183cc03df25117"
+      "sha256": "d3184b3dc7f757aedcb64e13faea09cea227e9ab9969ad526bb95e66f1264a6b"
     },
     {
       "bytes": 738,
@@ -3600,11 +3600,11 @@
       "sha256": "f626dd1f6d431a5933f17e6bea347e1443d3250d5e2ab50e254380ab6934cec7"
     },
     {
-      "bytes": 9191,
+      "bytes": 9454,
       "executable": false,
       "path": "centeralsync/crates/centeralsync-core/src/storage.rs",
       "provenance": "explicit additional source input",
-      "sha256": "cb51722a26581b151ea6fa45c4b75df4b5bfd5152a145f554c76e70c168fc954"
+      "sha256": "b598cdc738b546c2d883de0cd6259175830a9952230329b46521ece50367412d"
     },
     {
       "bytes": 2431,
@@ -3633,11 +3633,11 @@
   "projects": {
     "centeral": {
       "head": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
-      "tracked_diff_sha256": "882c2a0d94f1bf17997be2088e591fb2cb914745159cc8bfdcaf0426a8985fe7"
+      "tracked_diff_sha256": "37853a772ab52d3ab18fc99b92ba63329eb1b1a87964179b69ead043f6fbdb41"
     },
     "centeralssh": {
       "head": "b25b6d0b83d668844ecbc57b1e00345cd951c825",
-      "tracked_diff_sha256": "e60311eefb260249dba3dda80f31c90acf9ec8383e27d45cd52b4bfebb867e9d"
+      "tracked_diff_sha256": "43458ba857247d517df9ce1b4daa102c561f5430fa89c015f778e2a20c272ca7"
     },
     "centeralsync": {
       "head": "7cefe507202f827b2f1e1043b70476360d473b7c",

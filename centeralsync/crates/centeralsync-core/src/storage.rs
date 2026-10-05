@@ -27,6 +27,16 @@ pub(crate) fn directory(path: &Path, create: bool) -> Result<Dir> {
     Ok(dir)
 }
 
+#[cfg(unix)]
+fn sync_directory(dir: &Dir) -> std::io::Result<()> {
+    // A cloned capability directory may retain Linux O_PATH, which fsync
+    // rejects. Reopen the pinned directory itself for reading; resolving "."
+    // relative to its handle stays anchored even if its former name changes.
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    dir.open_with(".", &options)?.sync_all()
+}
+
 fn child_directory(parent: &Dir, name: &std::ffi::OsStr, create: bool) -> Result<Dir> {
     match parent.open_dir_nofollow(name) {
         Ok(dir) => Ok(dir),
@@ -153,10 +163,7 @@ fn claim_unchecked(dir: &Dir, name: &str, prefix: &str) -> Result<Claim> {
         // The recovery entry must reach durable storage before another file is
         // published under the original name. On failure, keep the claimed bytes
         // and expose their location instead of continuing the replacement.
-        let synced = backup
-            .try_clone()
-            .and_then(|dir| dir.into_std_file().sync_all())
-            .and_then(|()| dir.try_clone()?.into_std_file().sync_all());
+        let synced = sync_directory(&backup).and_then(|()| sync_directory(dir));
         if let Err(error) = synced {
             return Err(Error::Preserved {
                 message: format!("cannot make retained recovery entry durable: {error}"),
@@ -176,7 +183,7 @@ impl Claim {
         // Hard-link creation cannot overwrite a target another writer recreated.
         self.dir.hard_link(&self.name, dir, &self.name)?;
         #[cfg(unix)]
-        dir.try_clone()?.into_std_file().sync_all()?;
+        sync_directory(dir)?;
         Ok(())
     }
 }
@@ -219,7 +226,7 @@ impl Temporary {
         check_target(&self.dir, target)?;
         self.dir.rename(&self.name, &self.dir, target)?;
         #[cfg(unix)]
-        self.dir.try_clone()?.into_std_file().sync_all()?;
+        sync_directory(&self.dir)?;
         Ok(())
     }
 
@@ -251,7 +258,7 @@ impl Temporary {
         self.dir.hard_link(&self.name, &self.dir, target)?;
         self.file.take();
         #[cfg(unix)]
-        self.dir.try_clone()?.into_std_file().sync_all()?;
+        sync_directory(&self.dir)?;
         Ok(())
     }
 }

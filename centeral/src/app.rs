@@ -2019,6 +2019,7 @@ fn view_apps(state: &State, compact: bool) -> Element<'_, Message> {
         );
     }
     let search = text_input("Search apps…", &state.app_search)
+        .style(text_input_style)
         .on_input(Message::AppSearchChanged)
         .padding(10);
     let query = state.app_search.to_lowercase();
@@ -2690,6 +2691,7 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
             .style(muted_text_style),
         ],
         text_input("Search requests…", &state.account_search)
+            .style(text_input_style)
             .on_input(Message::AccountSearchChanged)
             .padding(9),
     ]
@@ -2896,11 +2898,14 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 field(
                     "Public key",
                     text_input("32-byte Ed25519 key", &state.peer_key_input)
+                        .style(text_input_style)
                         .on_input(Message::PeerKeyChanged)
                 ),
                 field(
                     "Display name · optional",
-                    text_input("Alice", &state.peer_name_input).on_input(Message::PeerNameChanged)
+                    text_input("Alice", &state.peer_name_input)
+                        .style(text_input_style)
+                        .on_input(Message::PeerNameChanged)
                 )
             ]
             .spacing(12)
@@ -2916,7 +2921,9 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             "Create Group",
             column![field(
                 "Group name · optional",
-                text_input("Family", &state.group_name_input).on_input(Message::GroupNameChanged)
+                text_input("Family", &state.group_name_input)
+                    .style(text_input_style)
+                    .on_input(Message::GroupNameChanged)
             )]
             .spacing(12)
             .into(),
@@ -2933,11 +2940,13 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 field(
                     "Service name · optional",
                     text_input("Secure shell", &state.tunnel_name_input)
+                        .style(text_input_style)
                         .on_input(Message::TunnelNameChanged)
                 ),
                 field(
                     "Target host",
                     text_input("127.0.0.1", &state.tunnel_host_input)
+                        .style(text_input_style)
                         .on_input(Message::TunnelHostChanged)
                 ),
                 row![
@@ -2951,6 +2960,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                     field(
                         "Port",
                         text_input("22", &state.tunnel_port_input)
+                            .style(text_input_style)
                             .on_input(Message::TunnelPortChanged)
                     )
                 ]
@@ -3000,11 +3010,13 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 field(
                     "Pairing code or scanned QR payload",
                     text_input("CNT-XXXX-XXXX-XXXX-XXXX-XXXX", &state.invite_code_input)
+                        .style(text_input_style)
                         .on_input(Message::InviteCodeChanged)
                 ),
                 field(
                     "Device name · optional",
                     text_input("Work laptop", &state.device_name_input)
+                        .style(text_input_style)
                         .on_input(Message::DeviceNameChanged)
                 )
             ]
@@ -3022,6 +3034,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             column![field(
                 "Secret seed",
                 text_input("64 hexadecimal characters", &state.restore_seed_input)
+                    .style(text_input_style)
                     .on_input(Message::RestoreSeedChanged)
                     .secure(true)
             )]
@@ -3529,6 +3542,14 @@ fn ui_tones(theme: &Theme) -> UiTones {
         muted,
         line,
     }
+}
+
+fn text_input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let mut style = text_input::default(theme, status);
+    if !matches!(status, text_input::Status::Disabled) {
+        style.placeholder = ui_tones(theme).muted;
+    }
+    style
 }
 
 fn muted_text_style(theme: &Theme) -> text::Style {

@@ -51,9 +51,9 @@
       "sha256": "5df435a195dbb23f88530ebbfb02a9aef5b8c751e9ce0086190a73810e95d8c8"
     },
     {
-      "bytes": 7309,
+      "bytes": 7880,
       "path": ".ci/runtime/android_dependency_receipts.init.gradle",
-      "sha256": "7a45fa994c7d419a78f21f4a5735db52b366c395128ee4a7f0f618d4c927cdee"
+      "sha256": "ad9d0baa3642b14b648620536bc0de8a92878e637ee0dc9358bafc3e99787714"
     }
   ],
   "dependency_provenance": {

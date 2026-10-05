@@ -51,9 +51,9 @@
       "sha256": "ff2b1eee28fe0e7cd148d666faeade8fa20188c1a23073a7887f2aa724e33e81"
     },
     {
-      "bytes": 6486,
+      "bytes": 6664,
       "path": ".ci/runtime/android_dependency_receipts.init.gradle",
-      "sha256": "2c48ae5539825851eb28140725482ac60260413aa6dd822601b9824aba09c3b9"
+      "sha256": "1012f8883b919c00af42b32f1bc54b53bb445cd1963f784ffc686448f550656e"
     }
   ],
   "dependency_provenance": {
@@ -198,11 +198,11 @@
       "sha256": "402a186204a0946924c1db459b606f119e722ebcaaded832168e9f9ae85a6fd8"
     },
     {
-      "bytes": 50553,
+      "bytes": 51379,
       "executable": false,
       "path": "centeral/android/app/src/main/java/com/smallthingz/centeral/MainActivity.kt",
       "provenance": "tracked live working-tree source",
-      "sha256": "57342c8c097f39e3c151e10a2a5eb9e8e5d3bbab9420870db59ebcc64a386ad3"
+      "sha256": "19c31efc4d6080531e1e4f484158f635693b352c536a02bd008929efa5afeeb8"
     },
     {
       "bytes": 6243,
@@ -3103,11 +3103,11 @@
       "sha256": "4806d5d029305922bd0a4dd4377decfebef2a2109121897235d176df7d407cfb"
     },
     {
-      "bytes": 760,
+      "bytes": 861,
       "executable": false,
       "path": "centeralssh/android/app/src/main/AndroidManifest.xml",
       "provenance": "tracked live working-tree source",
-      "sha256": "7327fa0e2071dd574983774d28e145eee349cd0256757227efffc5a12f3d0e77"
+      "sha256": "1f33b786ed2c6497219eca16d74f7540de8fcdfedcaf737e3520bb442009d91f"
     },
     {
       "bytes": 1261,
@@ -3145,32 +3145,32 @@
       "sha256": "fae72445d1b619c44df6d232aab841c0e05a120856581932a677930007d55cbf"
     },
     {
-      "bytes": 2213,
+      "bytes": 2284,
       "executable": false,
       "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/LocalShellServer.kt",
       "provenance": "tracked live working-tree source",
-      "sha256": "6368a50d171c948ce42c335df98b9a67765b34de6fc9bdddb059781f5be75bb2"
+      "sha256": "39b3df8e823fa3f57144f9555614067816027c8450e89e6862a31317bde992d4"
     },
     {
-      "bytes": 11325,
+      "bytes": 16117,
       "executable": false,
       "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/MainActivity.kt",
       "provenance": "tracked live working-tree source",
-      "sha256": "e9e34a0c4e666e64a5d52d2ffb144f3f23512829fb3b766e0caf490b61646b75"
+      "sha256": "d8c0c0f38ca528c807fda6330eee7beb0edf5d806b0501a28926b8913ee617f0"
     },
     {
-      "bytes": 2362,
+      "bytes": 3041,
       "executable": false,
       "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/ShellPublication.kt",
       "provenance": "explicit additional source input",
-      "sha256": "5336182b87605c1669008139738cca6bded85acf6ae85c84e84fd24dcd424366"
+      "sha256": "5d560ca81e5bb9ff879941e2b3c63f879153c3abb4102bc99d9ed45a711a44b2"
     },
     {
-      "bytes": 3834,
+      "bytes": 3926,
       "executable": false,
       "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/ShellPublicationController.kt",
       "provenance": "explicit additional source input",
-      "sha256": "773ec59353582565f5adf787e74e1a892a77edf185b94a6a8771214a41b33af8"
+      "sha256": "dfd1a90d44826ac9695e47fe62aa6d000151da1054c5d905e210b6b22045140e"
     },
     {
       "bytes": 2230,
@@ -3222,11 +3222,11 @@
       "sha256": "0f5b526c2e0bbdaa8b3f41b1d499b7181bce8341b214e2a62bfcc899fd1cb2f9"
     },
     {
-      "bytes": 5513,
+      "bytes": 8000,
       "executable": false,
       "path": "centeralssh/android/app/src/test/java/com/smallthingz/centeralssh/ShellPublicationControllerTest.kt",
       "provenance": "explicit additional source input",
-      "sha256": "036a6cc7a44ad7073d7cab963a1caeff72af4731db1222e833ae039537d53fb9"
+      "sha256": "91e17b64f564165fb6940f758780299f785e965c48aed8cfbf1048f7426c56e4"
     },
     {
       "bytes": 3880,
@@ -3341,11 +3341,11 @@
       "sha256": "cb38759bdd49f9f1d03a06dfaee7fa3afb55110c3889767a0f19176ba771266d"
     },
     {
-      "bytes": 8270,
+      "bytes": 10144,
       "executable": false,
       "path": "centeralssh/src/shell.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "0835740371ebd758aae89d43f46d5af4651015101d6ed02b52d0ba73570474f1"
+      "sha256": "c7187f1cd3e1a7905b38bb0496421f871013fc55033f1b7b455b77c896a4cec9"
     },
     {
       "bytes": 39020,
@@ -3411,6 +3411,13 @@
       "sha256": "b2353386a22aa55194dd708a109c5741339b6560ae842d02231188e1cc54eeeb"
     },
     {
+      "bytes": 4255,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/java/com/smallthingz/centeralsync/CenteralAccessGate.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "6d86fa0c885264907c3cdd93b4e7633bac84bb5f2a2445984885dc7a87abd0b0"
+    },
+    {
       "bytes": 6147,
       "executable": false,
       "path": "centeralsync/android/app/src/main/java/com/smallthingz/centeralsync/CenteralClient.kt",
@@ -3418,11 +3425,25 @@
       "sha256": "1e4c57f6623bcc934a6ccb4187ec8f3f783a90c89e68d303a89346f731c267eb"
     },
     {
-      "bytes": 13479,
+      "bytes": 16105,
       "executable": false,
       "path": "centeralsync/android/app/src/main/java/com/smallthingz/centeralsync/MainActivity.kt",
       "provenance": "tracked live working-tree source",
-      "sha256": "3f230e64d56f063e11cf1a5edcdf89b7bcb35b7ad0bfbd8c66ad72fbcccd35c7"
+      "sha256": "7c6a52144831ba22b729c942994f007d59dd275dec10095255db5d6256500563"
+    },
+    {
+      "bytes": 4377,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/java/com/smallthingz/centeralsync/PendingFolderPicker.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "dbca4a5bf77ddf73d968d90fc22a2b1129def8cd6eb2b2464a4901b2b567c9a6"
+    },
+    {
+      "bytes": 1881,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/java/com/smallthingz/centeralsync/ProviderAccess.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "8756c7bbd7db8dae5ed10a0d077c66665282e83f3ac8d775faacfc137def3b9a"
     },
     {
       "bytes": 53038,
@@ -3432,11 +3453,11 @@
       "sha256": "35aca1a94f4411d3d7972d35e34535991cc159b6cbe81ed327bcc57d99e15816"
     },
     {
-      "bytes": 629,
+      "bytes": 1000,
       "executable": false,
       "path": "centeralsync/android/app/src/main/java/com/smallthingz/centeralsync/SyncWorker.kt",
       "provenance": "tracked live working-tree source",
-      "sha256": "3c830114a6f5362b718769bed279fe683ab22db31a1b83d6cf3f305a18461e5c"
+      "sha256": "b097b1b45e54999cfd68363f981b49a39c9a078efce1441ebe2b5fce89d3fbae"
     },
     {
       "bytes": 912,
@@ -3486,6 +3507,20 @@
       "path": "centeralsync/android/app/src/test/java/com/smallthingz/centeralsync/ManifestRangeTest.kt",
       "provenance": "explicit additional source input",
       "sha256": "b049192e8f19c690a29682a30f2ce3c7eae9222cbb6baa0833450fe2088f429a"
+    },
+    {
+      "bytes": 8273,
+      "executable": false,
+      "path": "centeralsync/android/app/src/test/java/com/smallthingz/centeralsync/PendingFolderPickerTest.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "269601293daa27fce8d1186e29febae414061421d163662a88820cee01cacc33"
+    },
+    {
+      "bytes": 4331,
+      "executable": false,
+      "path": "centeralsync/android/app/src/test/java/com/smallthingz/centeralsync/ProviderAccessTest.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "7930142851f7fe8af74f5cfd1cfbe59ca00f51cda191c9b1b3cf9cc50e379ef5"
     },
     {
       "bytes": 8658,
@@ -3598,15 +3633,15 @@
   "projects": {
     "centeral": {
       "head": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
-      "tracked_diff_sha256": "2679829b9a83f1108a50787fd0f714e994e6c3617e425f01b5fcc0f9ba8f5fcc"
+      "tracked_diff_sha256": "23ab1ff7c173dc33bd0a72cfbb7b571f25026ffffdb5cb5a62ead09461ca1700"
     },
     "centeralssh": {
       "head": "b25b6d0b83d668844ecbc57b1e00345cd951c825",
-      "tracked_diff_sha256": "d3e082abe5652ccbfd1712125af29cfeaa519596bbed9d9eb8fc8ee74752c8fb"
+      "tracked_diff_sha256": "b4b9e003e2af36a647293c4ded0aa6e3dc82ad73bcc47ff0717d602cc81038ca"
     },
     "centeralsync": {
       "head": "7cefe507202f827b2f1e1043b70476360d473b7c",
-      "tracked_diff_sha256": "b7230ba37ac56ac4290882e3cd884413d5ddb0d352cc00a58a0d6f83fc596dcc"
+      "tracked_diff_sha256": "7f188bc792784373c52dfc4da4e4c6bb2c6e0f825819de9a071729c3c9830f94"
     }
   },
   "scope": "Faithful dirty source snapshot for Linux/Android builds and tests, with exported artifacts for separate physical runtime qualification; no app source or dependency transformation."

@@ -1,8 +1,22 @@
 package com.smallthingz.centeralssh
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
+
+internal object CenteralAccess {
+    const val PERMISSION = "com.smallthingz.centeral.permission.USE_PROVIDER"
+    private const val AUTHORITY = "com.smallthingz.centeral.ipc"
+
+    fun isGranted(context: Context): Boolean =
+        context.checkSelfPermission(PERMISSION) == PackageManager.PERMISSION_GRANTED
+
+    fun isAvailable(context: Context): Boolean =
+        context.packageManager.resolveContentProvider(AUTHORITY, 0) != null
+
+    fun isReady(context: Context): Boolean = isGranted(context) && isAvailable(context)
+}
 
 internal object ShellPublication {
     private var controller: ShellPublicationController? = null
@@ -35,6 +49,7 @@ internal object ShellPublication {
             read = ::read,
             save = ::save,
             publish = { service ->
+                check(CenteralAccess.isReady(application)) { "Grant Centeral access before exposing a shell" }
                 client.publish(PublishedService(service.id, service.name, "127.0.0.1", LocalShellServer.start()))
             },
             stop = { service ->

@@ -8,12 +8,18 @@ import kotlinx.coroutines.CancellationException
 class SyncWorker(context: Context, parameters: WorkerParameters) :
     CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result = try {
-        SyncRepository(applicationContext).syncAll()
-        Result.success()
+        ProviderAccess.withAccess(applicationContext) {
+            SyncRepository(applicationContext).syncAll()
+            Result.success()
+        }
     } catch (cancelled: CancellationException) {
         throw cancelled
-    } catch (_: Exception) {
-        // Repository persists the error for the foreground UI.
+    } catch (failure: Exception) {
+        // Access failures happen before repository construction; expose them too.
+        try { ProviderAccess.persistError(applicationContext, failure.message ?: failure.toString()) }
+        catch (persistenceFailure: Exception) {
+            android.util.Log.e("CenteralSync", "Background sync error could not be saved", persistenceFailure)
+        }
         Result.retry()
     }
 }

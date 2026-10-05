@@ -7,6 +7,27 @@ use tokio::sync::{Mutex, OnceCell};
 
 static SHELL_PORT: OnceCell<u16> = OnceCell::const_new();
 
+#[cfg(unix)]
+unsafe extern "C" {
+    fn setsid() -> std::ffi::c_int;
+}
+
+#[cfg(unix)]
+fn detach_shell_session(command: &mut tokio::process::Command) {
+    // SAFETY: pre_exec runs in the forked child; setsid is an async-signal-safe
+    // syscall and performs no allocation/locking. The child has not become a
+    // process-group leader. No tty is allocated or caller process is signalled.
+    unsafe {
+        command.pre_exec(|| {
+            if setsid() < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+}
+
 pub async fn ensure_server() -> Result<u16, String> {
     SHELL_PORT
         .get_or_try_init(|| async {
@@ -149,6 +170,8 @@ fn shell_command() -> tokio::process::Command {
             });
         let mut command = tokio::process::Command::new(shell);
         command.arg("-i");
+        #[cfg(unix)]
+        detach_shell_session(&mut command);
         command
     }
 }
@@ -156,6 +179,40 @@ fn shell_command() -> tokio::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_owns_a_detached_session_and_exits_after_stdin_eof() {
+        unsafe extern "C" {
+            fn getsid(pid: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        let mut child = shell_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let id = child.id().unwrap() as std::ffi::c_int;
+        // SAFETY: getsid only reads session metadata for our retained owned child.
+        assert_eq!(
+            unsafe { getsid(id) },
+            id,
+            "shell must not inherit the caller's controlling session"
+        );
+        let mut input = child.stdin.take().unwrap();
+        input
+            .write_all(b"printf 'DETACHED_SESSION_OK\\n'\n")
+            .await
+            .unwrap();
+        drop(input);
+        let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("DETACHED_SESSION_OK"));
+    }
 
     #[tokio::test]
     async fn command_stream_relays_stdout_stderr_and_finishes_after_input_eof() {

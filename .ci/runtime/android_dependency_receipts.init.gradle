@@ -39,10 +39,12 @@ def rejectVersion = { String version, String context ->
 }
 def checkRichVersion = { constraint, String context ->
     if (constraint != null) {
-        [constraint.requiredVersion, constraint.strictVersion, constraint.preferredVersion].each {
-            rejectVersion(it, context)
+        [required: constraint.requiredVersion, strict: constraint.strictVersion,
+         preferred: constraint.preferredVersion].each { kind, version ->
+            rejectVersion(version, "${context} ${kind} selector")
         }
-        constraint.rejectedVersions.each { rejectVersion(it, context) }
+        // Rejected ranges exclude candidates; they never select a floating version.
+        // Keep security exclusions intact while requiring pinned selection above.
     }
 }
 def hashArtifact = { File file ->

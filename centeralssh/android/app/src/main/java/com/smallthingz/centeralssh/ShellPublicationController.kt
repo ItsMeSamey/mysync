@@ -36,7 +36,8 @@ internal class ShellPublicationController(
 
     fun snapshot(): PublicationState = synchronized(lock) { state }
 
-    fun restore(): Boolean = synchronized(lock) {
+    fun restore(providerAccessGranted: Boolean): Boolean = synchronized(lock) {
+        if (!providerAccessGranted) return@synchronized false
         if (initialized || closed || state.busy) return@synchronized false
         initialized = true
         submit {

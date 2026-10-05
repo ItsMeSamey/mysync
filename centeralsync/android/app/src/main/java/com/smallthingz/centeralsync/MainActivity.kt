@@ -56,30 +56,57 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.PeriodicWorkRequestBuilder
-import androidx.work.WorkManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smallthingz.centeralsync.ui.theme.CenteralSyncTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-            "centeralsync",
-            ExistingPeriodicWorkPolicy.UPDATE,
-            PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES).build(),
-        )
-        setContent { CenteralSyncTheme { SyncApp() } }
+        setContent { CenteralSyncTheme { SyncRoot() } }
+    }
+}
+
+@Composable
+private fun SyncRoot() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val picker = remember { PendingFolderPicker(context.getSharedPreferences("sync", android.content.Context.MODE_PRIVATE)) }
+    var pickerRevision by remember { mutableStateOf(0) }
+    var pickerPending by remember { mutableStateOf(picker.hasPending()) }
+    var pickerError by remember { mutableStateOf<String?>(null) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        try {
+            picker.recordResult(uri) { tree ->
+                context.contentResolver.takePersistableUriPermission(tree,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            }
+            pickerError = null
+            if (uri != null) pickerRevision++
+        }
+        catch (failure: Exception) { pickerError = failure.message }
+        pickerPending = picker.hasPending()
+    }
+    fun clearPicker() {
+        picker.clear()
+        pickerPending = false
+        pickerError = null
+    }
+    CenteralAccessGate(cancelFolderSelection = if (pickerPending) ::clearPicker else null) { refreshAccess ->
+        SyncApp(picker, pickerRevision, pickerPending, pickerError, refreshAccess, clearPicker = ::clearPicker) { operation ->
+            ProviderAccess.requireAllowed(context)
+            picker.begin(operation)
+            pickerPending = true
+            try { launcher.launch(null) }
+            catch (failure: Exception) { picker.clear(); pickerPending = false; throw failure }
+        }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SyncApp() {
+private fun SyncApp(picker: PendingFolderPicker, pickerRevision: Int, pickerPending: Boolean, pickerError: String?,
+    refreshAccess: () -> Unit, clearPicker: () -> Unit, launchPicker: (PendingFolderOperation) -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val repository = remember { SyncRepository(context.applicationContext) }
     val scope = rememberCoroutineScope()
@@ -94,48 +121,57 @@ private fun SyncApp() {
     var adding by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
     var selectedGroups by remember { mutableStateOf(setOf<String>()) }
-    var attaching by remember { mutableStateOf<AvailableSet?>(null) }
 
-    fun runOperation(block: suspend () -> Unit) = scope.launch {
+    suspend fun performOperation(block: suspend () -> Unit) {
         working = true
         try {
+            ProviderAccess.requireAllowed(context)
             block()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             error = failure.message ?: failure.toString()
+            refreshAccess()
         } finally {
             working = false
         }
     }
+    fun runOperation(block: suspend () -> Unit) = scope.launch { performOperation(block) }
 
-    fun refresh() = runOperation {
+    suspend fun refresh() {
         sets = repository.sets()
         groups = repository.groups()
         available = repository.availableSets()
         error = repository.lastError()
         info = repository.lastInfo()
     }
-    fun syncAll() = runOperation {
+    suspend fun syncAll() {
         repository.syncAll()
         sets = repository.sets()
         error = repository.lastError()
     }
-    val folderPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree(),
-    ) { uri: Uri? ->
-        if (uri != null) {
-            runOperation {
-                val set = repository.add(uri, name, selectedGroups, attaching)
-                // Keep the saved identity visible even if its first sync fails.
+    suspend fun refreshAndSync() {
+        ProviderAccess.discoverThenSync(discover = { refresh() }, sync = {
+            // A completed picker result is consumed using its saved operation,
+            // never the recreated dialog's transient fields.
+            picker.selection()?.let { selection ->
+                ProviderAccess.requireAllowed(context)
+                val set = repository.add(selection.tree, selection.operation.name,
+                    selection.operation.groups, selection.operation.attach)
+                clearPicker()
                 sets = repository.sets()
                 adding = false
-                attaching = null
                 available = available.filterNot { it.id == set.id }
-                repository.sync(set)
-                sets = repository.sets()
-                error = repository.lastError()
             }
+            ProviderAccess.requireAllowed(context)
+            syncAll()
+        })
+    }
+    fun chooseFolder(operation: PendingFolderOperation) {
+        try { launchPicker(operation) }
+        catch (failure: Exception) {
+            error = failure.message ?: failure.toString()
+            refreshAccess()
         }
     }
     DisposableEffect(repository) {
@@ -149,10 +185,7 @@ private fun SyncApp() {
         repository.observeChanges(listener)
         onDispose { repository.stopObserving(listener) }
     }
-    LaunchedEffect(Unit) {
-        refresh().join()
-        syncAll().join()
-    }
+    LaunchedEffect(pickerRevision) { performOperation { refreshAndSync() } }
 
     Scaffold(
         topBar = {
@@ -164,8 +197,8 @@ private fun SyncApp() {
                     }
                 },
                 actions = {
-                    IconButton(onClick = { syncAll() }, enabled = !busy) {
-                        Icon(Icons.Rounded.Sync, "Sync now")
+                    IconButton(onClick = { runOperation { refreshAndSync() } }, enabled = !busy) {
+                        Icon(Icons.Rounded.Sync, "Retry discovery and sync")
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -175,22 +208,28 @@ private fun SyncApp() {
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
-                onClick = { if (!busy) { adding = true; attaching = null; name = ""; selectedGroups = emptySet() } },
+                onClick = { if (!busy) { adding = true; name = ""; selectedGroups = emptySet() } },
                 icon = { Icon(Icons.Rounded.Add, null) },
                 text = { Text("Folder") },
             )
         },
     ) { padding ->
         AnimatedContent(sets.isEmpty() && available.isEmpty(), label = "sync-content") { empty ->
-            if (empty) EmptyState(Modifier.padding(padding), error, info, busy) {
-                adding = true; attaching = null; name = ""; selectedGroups = emptySet()
-            }
+            if (empty) EmptyState(Modifier.padding(padding), pickerError ?: error, info, busy,
+                onCancelPicker = if (pickerPending) ({ runOperation { clearPicker() } }) else null,
+                onRetry = { runOperation { refreshAndSync() } }, onAdd = {
+                    adding = true; name = ""; selectedGroups = emptySet()
+                })
             else LazyColumn(
                 modifier = Modifier.fillMaxSize().padding(padding),
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                error?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
+                (pickerError ?: error)?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
+                item { TextButton(onClick = { runOperation { refreshAndSync() } }, enabled = !busy) { Text("Retry discovery and sync") } }
+                if (pickerPending) item {
+                    TextButton(onClick = { runOperation { clearPicker() } }, enabled = !busy) { Text("Cancel folder selection") }
+                }
                 info?.let { item { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) } }
                 items(sets, key = { it.id }) { set ->
                     SyncSetCard(set, busy, onSync = {
@@ -213,10 +252,7 @@ private fun SyncApp() {
                     }
                     items(available, key = { it.id }) { item ->
                         TextButton(enabled = !busy, onClick = {
-                            attaching = item
-                            name = item.name
-                            selectedGroups = emptySet()
-                            folderPicker.launch(null)
+                            chooseFolder(PendingFolderOperation(item.name, emptySet(), item))
                         }) { Text("Attach ${item.name}") }
                     }
                 }
@@ -253,7 +289,7 @@ private fun SyncApp() {
             }
         },
         confirmButton = {
-            Button(onClick = { folderPicker.launch(null) }, enabled = !busy) {
+            Button(onClick = { chooseFolder(PendingFolderOperation(name, selectedGroups, null)) }, enabled = !busy) {
                 Text("Choose folder")
             }
         },
@@ -291,7 +327,8 @@ private fun SyncSetCard(set: SyncSet, busy: Boolean, onSync: () -> Unit, onRemov
 }
 
 @Composable
-private fun EmptyState(modifier: Modifier, error: String?, info: String?, busy: Boolean, onAdd: () -> Unit) {
+private fun EmptyState(modifier: Modifier, error: String?, info: String?, busy: Boolean,
+    onCancelPicker: (() -> Unit)?, onRetry: () -> Unit, onAdd: () -> Unit) {
     Box(modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
         Column(modifier = Modifier.verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -299,6 +336,8 @@ private fun EmptyState(modifier: Modifier, error: String?, info: String?, busy: 
             Text("Choose what stays together", style = MaterialTheme.typography.headlineSmall)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             info?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            TextButton(onClick = onRetry, enabled = !busy) { Text("Retry discovery and sync") }
+            onCancelPicker?.let { TextButton(onClick = it, enabled = !busy) { Text("Cancel folder selection") } }
             Button(onClick = onAdd, enabled = !busy) { Text("Add a folder") }
         }
     }

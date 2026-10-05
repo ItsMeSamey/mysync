@@ -1,0 +1,14 @@
+[
+  {
+    "name": "host-quiet",
+    "source": "host .local/bin/host-quiet",
+    "sha256": "99de94b7a64a84b3bd8381171692890d8deef0abf003a0536206d5453c587080",
+    "bytes": 4500
+  },
+  {
+    "name": "guarded-run",
+    "source": "host .local/bin/guarded-run",
+    "sha256": "49c366e60fdbc3e754c587abbd698344c0526939bda7cee6592620295315e0f3",
+    "bytes": 3147
+  }
+]

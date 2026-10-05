@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Detect CPU-active foreign processes and optionally wait for a quiet window."""
+import argparse
+import os
+import sys
+import time
+
+HZ = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+DEFAULT_IGNORES = ("desktop-commander", "bunx @wonderwhy-er/desktop-commander")
+
+
+def proc_snapshot():
+    out = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            stat = open(f"/proc/{pid}/stat").read().split()
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace").strip()
+            out[pid] = (int(stat[3]), int(stat[13]) + int(stat[14]), stat[2], cmd, int(stat[21]))
+        except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError, IndexError):
+            pass
+    return out
+
+
+def ancestor_pids(pid):
+    keep = set()
+    while pid > 0 and pid not in keep:
+        keep.add(pid)
+        try:
+            pid = int(open(f"/proc/{pid}/stat").read().split()[3])
+        except (FileNotFoundError, ValueError, IndexError):
+            break
+    return keep
+
+def tree_pids(snapshot, roots):
+    roots = set(roots)
+    changed = True
+    while changed:
+        changed = False
+        for pid, (ppid, _, _, _, _) in snapshot.items():
+            if ppid in roots and pid not in roots:
+                roots.add(pid)
+                changed = True
+    return roots
+
+
+def busy_once(interval, threshold, ignores, allow_pids, ignore_trees):
+    before = proc_snapshot()
+    exempt = ancestor_pids(os.getpid()) | set(allow_pids)
+    exempt |= tree_pids(before, ignore_trees)
+    time.sleep(interval)
+    after = proc_snapshot()
+    exempt |= tree_pids(after, ignore_trees)
+    busy = []
+    try:
+        uptime = float(open("/proc/uptime").read().split()[0])
+    except (OSError, ValueError, IndexError):
+        uptime = 0.0
+    for pid, (_, ticks2, state, cmd, start_ticks) in after.items():
+        if pid in exempt or not cmd or any(s in cmd for s in ignores):
+            continue
+        old = before.get(pid)
+        if old is None:
+            age = max(1.0 / HZ, uptime - start_ticks / HZ) if uptime else interval
+            util = (ticks2 / HZ) / age
+            if util >= threshold:
+                busy.append((pid, util, cmd))
+            continue
+        util = ((ticks2 - old[1]) / HZ) / interval
+        if util >= threshold:
+            busy.append((pid, util, cmd))
+    return busy
+
+
+def print_busy(rows):
+    for pid, util, cmd in rows:
+        pct = "new-running" if util is None else f"{util * 100:.1f}% core"
+        print(f"BUSY pid={pid} cpu={pct} cmd={cmd[:240]}")
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--wait", action="store_true", help="wait until the host stays quiet")
+    ap.add_argument("--quiet-for", type=float, default=1.5, help="required continuous quiet seconds")
+    ap.add_argument("--interval", type=float, default=0.10, help="CPU sampling interval")
+    ap.add_argument("--threshold", type=float, default=0.25, help="busy threshold in CPU cores")
+    ap.add_argument("--ignore", action="append", default=[], help="ignore command substring; repeatable")
+    ap.add_argument("--allow-pid", action="append", type=int, default=[], help="ignore PID; repeatable")
+    ap.add_argument("--ignore-tree", action="append", type=int, default=[], help="ignore process tree rooted at PID")
+    ap.add_argument("--poll", type=float, default=0.10, help="delay between wait-mode checks")
+    args = ap.parse_args()
+    ignores = DEFAULT_IGNORES + tuple(args.ignore)
+    if not args.wait:
+        busy = busy_once(args.interval, args.threshold, ignores, args.allow_pid, args.ignore_tree)
+        if busy:
+            print_busy(busy)
+            return 75
+        print("QUIET")
+        return 0
+
+    quiet_since = None
+    announced = False
+    while True:
+        busy = busy_once(args.interval, args.threshold, ignores, args.allow_pid, args.ignore_tree)
+        now = time.monotonic()
+        if busy:
+            quiet_since = None
+            if not announced:
+                print_busy(busy)
+                print("HOLD", flush=True)
+                announced = True
+        else:
+            if quiet_since is None:
+                quiet_since = now
+            if now - quiet_since >= args.quiet_for:
+                print("QUIET", flush=True)
+                return 0
+        time.sleep(args.poll)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

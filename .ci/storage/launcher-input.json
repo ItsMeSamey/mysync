@@ -1,0 +1,16 @@
+{
+  "auxiliary_files": 11,
+  "cargo_lock_sha256": "7611a856a178056a21f1d1bd9108062701390452769707f095471a2f2a695019",
+  "node_locks": {
+    "crates/hyperbee/tests/common/js": "d213bd58cb260186dd1be0f4ca5439f200b0e756823c1ffb93043b100338420b",
+    "crates/hypercore/tests/js": "f88f97ceafcba46341846fac68f4eb792557cd915419ddf91680ccdae3838e77",
+    "crates/hyperdrive/tests/js": "785529e30044aefbf389498b1a11502242c9bcc4f10254fd5bfe63ef56909506"
+  },
+  "node_version": "v24.9.0",
+  "repository": "SmallThingz/centeral",
+  "runtime_commit": "d71552546d4d5321c027306c1f113bbf095e9d6d",
+  "rust_version": "1.99.0",
+  "schema": "centeral-storage-followon-v1",
+  "source_files": 509,
+  "source_manifest_sha256": "05575b6845152de5f701f4eea255d31891a7a46b745cc3907d19ef3875ed6912"
+}

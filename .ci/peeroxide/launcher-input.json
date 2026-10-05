@@ -1,0 +1,13 @@
+{
+  "auxiliary_files": 11,
+  "cargo_lock_sha256": "1908819e61fbe44a5056649fd90916d7ebd06ff3296c8310602729f5087df117",
+  "node_lock_sha256": "aec749c1659880e0732287d4837f66027688591ecb3670ba10be109178a1f29a",
+  "node_version": "v24.9.0",
+  "peeroxide_source_files": 185,
+  "repository": "SmallThingz/centeral",
+  "runtime_commit": "d71552546d4d5321c027306c1f113bbf095e9d6d",
+  "rust_version": "1.99.0",
+  "schema": "centeral-peeroxide-followon-v1",
+  "source_files": 509,
+  "source_manifest_sha256": "05575b6845152de5f701f4eea255d31891a7a46b745cc3907d19ef3875ed6912"
+}

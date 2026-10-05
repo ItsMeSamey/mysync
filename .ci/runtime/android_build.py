@@ -148,12 +148,12 @@ def run(root: Path, evidence: Path) -> dict:
     write_json(receipt_path, receipt)
 
     def command(name: str, argv: list[str], env: dict, timeout: int = 2400,
-                input_data: bytes | None = None) -> dict:
+                input_data: bytes | None = None, cwd: Path | None = None) -> dict:
         name = "android-" + name
         record_path = Path(os.environ["QUALIFICATION_EVIDENCE"]) / (name + ".json")
         try:
             options = {} if input_data is None else {"input_data": input_data}
-            record = run_command(name, argv, cwd=root, env=env, timeout=timeout, **options)
+            record = run_command(name, argv, cwd=cwd or root, env=env, timeout=timeout, **options)
         finally:
             if record_path.is_file():
                 receipt["commands"].append(artifact(root, record_path, kind="command-receipt"))
@@ -250,10 +250,12 @@ def run(root: Path, evidence: Path) -> dict:
         receipt["dependency_policy_sha256"] = sha_file(init)
         for project in PROJECTS:
             project_dir = root / project
+            # cargo-ndk resolves its own metadata from cwd before forwarding
+            # the check arguments; --manifest-path alone does not select it.
             command(project + "-rust-android-cfg",
                     [str(proxy), "ndk", "-t", "arm64-v8a", "check",
                      "--manifest-path", str(project_dir / "Cargo.toml"),
-                     "-p", CFG_PACKAGES[project], "--locked"], env)
+                     "-p", CFG_PACKAGES[project], "--locked"], env, cwd=project_dir)
             android = project_dir / "android"
             common = [
                 gradle, "--project-dir", str(android), "--no-daemon", "--max-workers=2",

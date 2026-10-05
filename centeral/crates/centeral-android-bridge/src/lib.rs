@@ -896,7 +896,7 @@ mod tests {
         assert!(matches!(mutated.unwrap().unwrap(), Response::Resource(_)));
         assert!(matches!(events.unwrap().unwrap(), Response::Events(events)
             if events.iter().any(|record| matches!(&record.event,
-                centeral_sdk::protocol::Event::ResourceChanged(resource) if resource.id == "notes"))));
+                centeral_sdk::protocol::Event::ResourceChanged(resource) if resource.key.resource_id == "notes"))));
     }
 
     #[test]

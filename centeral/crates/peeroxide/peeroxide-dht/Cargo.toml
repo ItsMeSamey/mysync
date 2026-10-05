@@ -1,0 +1,38 @@
+[package]
+name = "peeroxide-dht"
+version = "1.7.3"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Rust port of HyperDHT — Kademlia DHT with hole-punching and relay"
+readme = "README.md"
+keywords = ["dht", "kademlia", "p2p", "holepunch", "hyperswarm"]
+categories = ["network-programming", "asynchronous"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+libudx = { path = "../libudx", version = "1.7.3" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+blake2 = "0.11"
+ed25519-dalek = "3"
+curve25519-dalek = "5"
+sha2 = "0.11"
+chacha20poly1305 = "0.11"
+chacha20 = "0.10"
+poly1305 = "0.9"
+rand = "0.10"
+crypto_secretbox = "0.1.1"
+if-addrs = "0.15"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "signal", "rt-multi-thread"] }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }

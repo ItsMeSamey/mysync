@@ -1,0 +1,144 @@
+package com.smallthingz.centeralsync
+
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.ProviderInfo
+import android.database.Cursor
+import android.net.Uri
+import android.os.Bundle
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowContentResolver
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class ManifestRangeTest {
+    private lateinit var context: Context
+    private lateinit var repository: SyncRepository
+    private lateinit var provider: RangeProvider
+
+    @Before fun prepareProvider() {
+        context = RuntimeEnvironment.getApplication()
+        context.getSharedPreferences("sync", Context.MODE_PRIVATE).edit().clear().commit()
+        provider = RangeProvider()
+        provider.attachInfo(context, ProviderInfo().apply {
+            authority = "com.smallthingz.centeral.ipc"
+            exported = true
+        })
+        ShadowContentResolver.registerProviderInternal("com.smallthingz.centeral.ipc", provider)
+        repository = SyncRepository(context)
+    }
+
+    @Test fun readsUtf8ManifestAcrossBinderSafeRangeBoundary() {
+        val hash = "a".repeat(64)
+        val entry = Entry(hash, 0, 1, false, "0123456789abcdef0123456789abcdef", 1, "$hash-$CHUNK_SIZE")
+        val entries = mapOf("caf\u00e9.txt" to entry)
+        val text = manifestJson(entries).toString()
+        // Split the two UTF-8 bytes of e-acute across the first range boundary.
+        provider.bytes = (" ".repeat(CHUNK_SIZE - text.indexOf('\u00e9') - 1) + text).toByteArray(Charsets.UTF_8)
+        assertEquals(entries, runBlocking { repository.readLegacyManifest("manifest") })
+        assertEquals(listOf(0L, CHUNK_SIZE.toLong()), provider.offsets)
+        assertTrue(provider.lengths.all { it == CHUNK_SIZE })
+        assertEquals(listOf(null, sha256(provider.bytes!!)), provider.expectedHashes)
+        assertFalse(context.cacheDir.listFiles()!!.any { it.name.startsWith("sync-manifest-") })
+    }
+
+    @Test fun missingManifestAtInitialOffsetIsEmpty() {
+        provider.bytes = null
+        assertTrue(runBlocking { repository.readLegacyManifest("manifest") }.isEmpty())
+        assertEquals(listOf(0L), provider.offsets)
+    }
+
+    @Test fun disappearingManifestAfterFirstRangeFailsClosed() {
+        provider.bytes = ByteArray(CHUNK_SIZE) { 32 }
+        provider.disappearAfterFirst = true
+        assertThrows(Exception::class.java) { runBlocking { repository.readLegacyManifest("manifest") } }
+        assertEquals(listOf(0L, CHUNK_SIZE.toLong()), provider.offsets)
+    }
+
+    @Test fun oversizedRangeIsRejectedBeforeParsing() {
+        provider.bytes = ByteArray(CHUNK_SIZE + 1) { 32 }
+        provider.oversized = true
+        assertThrows(IllegalArgumentException::class.java) { runBlocking { repository.readLegacyManifest("manifest") } }
+    }
+
+    @Test fun malformedUtf8DoesNotBecomeAnEmptyOrSubstitutedManifest() {
+        provider.bytes = byteArrayOf(0xff.toByte())
+        assertThrows(Exception::class.java) { runBlocking { repository.readLegacyManifest("manifest") } }
+    }
+
+    @Test fun changedValueBetweenPagesCannotProduceAMergedManifest() {
+        provider.bytes = (" ".repeat(CHUNK_SIZE) + "{\"entries\":{}}").toByteArray()
+        val originalHash = sha256(provider.bytes!!)
+        provider.changeAfterFirst = true
+        assertThrows(IllegalStateException::class.java) { runBlocking { repository.readLegacyManifest("manifest") } }
+        assertEquals(listOf(null, originalHash), provider.expectedHashes)
+        assertFalse(context.getSharedPreferences("sync", Context.MODE_PRIVATE).contains("manifest.manifest"))
+    }
+
+    @Test fun corruptedRangeFailsFullSnapshotHashVerificationBeforeParsing() {
+        provider.bytes = "{\"entries\":{}}".toByteArray()
+        provider.corruptBytes = true
+        assertThrows(IllegalStateException::class.java) { runBlocking { repository.readLegacyManifest("manifest") } }
+    }
+
+    private class RangeProvider : ContentProvider() {
+        var bytes: ByteArray? = null
+        var disappearAfterFirst = false
+        var oversized = false
+        var changeAfterFirst = false
+        var corruptBytes = false
+        val offsets = mutableListOf<Long>()
+        val lengths = mutableListOf<Int>()
+        val expectedHashes = mutableListOf<String?>()
+        override fun onCreate() = true
+        override fun getType(uri: Uri): String? = null
+        override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
+            selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = null
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
+        override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+            assertEquals("request", method)
+            val request = JSONObject(extras!!.getString("request")!!)
+            assertEquals("kv_get_snapshot_range", request.getString("operation"))
+            assertEquals(CenteralClient.APP_ID, extras.getString("app_id"))
+            val offset = request.getLong("offset")
+            val length = request.getInt("length")
+            offsets += offset
+            lengths += length
+            val expectedHash = request.optString("expected_hash").takeIf { request.has("expected_hash") }
+            expectedHashes += expectedHash
+            val source = when {
+                disappearAfterFirst && offset > 0 -> null
+                changeAfterFirst && offset > 0 -> (" ".repeat(CHUNK_SIZE) + "{\"entries\":{},\"changed\":true}").toByteArray()
+                else -> bytes
+            }
+            val actualHash = source?.let { sha256(it) }
+            if (expectedHash != null && actualHash != expectedHash) return Bundle().apply {
+                putString("response", JSONObject().put("result", "error").put("data",
+                    JSONObject().put("code", "snapshot_changed").put("message", "Legacy manifest changed")).toString())
+            }
+            val result = when {
+                source == null -> JSONObject.NULL
+                oversized -> source.json()
+                else -> source.copyOfRange(offset.toInt(), minOf(source.size, offset.toInt() + length)).also {
+                    if (corruptBytes && it.isNotEmpty()) it[0] = (it[0].toInt() xor 1).toByte()
+                }.json()
+            }
+            return Bundle().apply {
+                putString("response", JSONObject().put("result", "value_range").put("data",
+                    JSONObject().put("value", result).put("content_hash", actualHash ?: JSONObject.NULL)
+                        .put("total_size", source?.size ?: 0)).toString())
+            }
+        }
+    }
+}

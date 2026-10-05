@@ -1,0 +1,56 @@
+name: Native source snapshot builds
+
+on:
+  push:
+    branches: ['qualification/native-*']
+
+permissions:
+  contents: read
+
+jobs:
+  native-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TARGET_DIR: build
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable action implementation
+        with:
+          toolchain: '1.99.0'
+      - name: Verify captured source
+        run: python verify_snapshot.py
+      - name: Record native toolchain
+        run: |
+          rustc -vV
+          cargo --version
+      - name: Build provider desktop and TUI
+        run: cargo build --release --locked --manifest-path centeral/Cargo.toml -p centeral --bins
+      - name: Build CenteralSSH desktop and CLI
+        run: cargo build --release --locked --manifest-path centeralssh/Cargo.toml -p centeralssh --bin centeralssh
+      - name: Build CenteralSync desktop
+        run: cargo build --release --locked --manifest-path centeralsync/Cargo.toml -p centeralsync --bin centeralsync
+      - name: Verify source stayed exact
+        run: python verify_snapshot.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-binaries-${{ matrix.os }}-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            build/release/centeral
+            build/release/centeral.exe
+            build/release/centeral-tui
+            build/release/centeral-tui.exe
+            build/release/centeralssh
+            build/release/centeralssh.exe
+            build/release/centeralsync
+            build/release/centeralsync.exe
+            source-snapshot.json

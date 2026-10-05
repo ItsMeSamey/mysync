@@ -1,0 +1,9 @@
+[package]
+name = "rocksdb-background"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rocksdb = { package = "rust-rocksdb", version = "0.52", default-features = false, features = ["raw-ptr"] }

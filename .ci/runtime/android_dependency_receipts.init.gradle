@@ -1,0 +1,137 @@
+// Hosted Android qualification only. This policy does not alter dependencies or create locks.
+import groovy.json.JsonOutput
+import org.gradle.api.GradleException
+import org.gradle.api.tasks.testing.Test
+import org.gradle.api.artifacts.DependencyResolutionListener
+import org.gradle.api.artifacts.ResolvableDependencies
+import org.gradle.api.artifacts.ExternalModuleDependency
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import java.security.MessageDigest
+
+// Session key restoration and its certificate are checked by android_build.py.
+// Only the debug build type receives this disposable qualification identity.
+def keystoreName = System.getenv('QUALIFICATION_ANDROID_KEYSTORE')
+def certificateSha = System.getenv('QUALIFICATION_ANDROID_CERT_SHA256')
+if (!keystoreName || !(certificateSha ==~ /[0-9a-f]{64}/)) {
+    throw new GradleException('Pinned QA debug signing identity is required')
+}
+def qualificationKeystore = new File(keystoreName)
+if (!qualificationKeystore.isFile()) throw new GradleException('Missing QA debug keystore')
+
+def outputName = System.getenv('QUALIFICATION_ANDROID_DEPENDENCIES')
+if (!outputName) throw new GradleException('Missing QUALIFICATION_ANDROID_DEPENDENCIES')
+def output = new File(outputName)
+output.parentFile.mkdirs()
+def monitor = new Object()
+def artifactHashes = [:]
+def emit = { Map entry ->
+    synchronized (monitor) {
+        output.append(JsonOutput.toJson(entry) + '\n', 'UTF-8')
+    }
+}
+def rejectVersion = { String version, String context ->
+    if (version && (version.contains('+') || version.contains('*') ||
+            version ==~ /.*[\[\]\(\),].*/ ||
+            version.toLowerCase(Locale.ROOT).startsWith('latest.') ||
+            version.toUpperCase(Locale.ROOT).endsWith('-SNAPSHOT'))) {
+        throw new GradleException("Unpinned dependency version ${version} in ${context}")
+    }
+}
+def checkRichVersion = { constraint, String context ->
+    if (constraint != null) {
+        [constraint.requiredVersion, constraint.strictVersion, constraint.preferredVersion].each {
+            rejectVersion(it, context)
+        }
+        constraint.rejectedVersions.each { rejectVersion(it, context) }
+    }
+}
+def hashArtifact = { File file ->
+    if (!file.isFile()) throw new GradleException("Resolved artifact is not a regular file: ${file}")
+    def key = file.absolutePath + ':' + file.length() + ':' + file.lastModified()
+    synchronized (monitor) {
+        if (!artifactHashes.containsKey(key)) {
+            def digest = MessageDigest.getInstance('SHA-256')
+            file.withInputStream { input ->
+                byte[] buffer = new byte[1024 * 1024]
+                for (int count = input.read(buffer); count != -1; count = input.read(buffer)) {
+                    digest.update(buffer, 0, count)
+                }
+            }
+            artifactHashes[key] = digest.digest().encodeHex().toString()
+        }
+        return artifactHashes[key]
+    }
+}
+
+gradle.beforeSettings { settings ->
+    settings.pluginManagement.resolutionStrategy.eachPlugin { details ->
+        rejectVersion(details.requested.version, "plugin ${details.requested.id.id}")
+        emit([type: 'requested-plugin', id: details.requested.id.id,
+              version: details.requested.version])
+    }
+}
+def configurePolicy = { configurations ->
+    configurations.configureEach { configuration ->
+        configuration.resolutionStrategy.failOnDynamicVersions()
+        configuration.resolutionStrategy.failOnChangingVersions()
+    }
+}
+gradle.beforeProject { project ->
+    configurePolicy(project.configurations)
+    configurePolicy(project.buildscript.configurations)
+    project.tasks.withType(Test).configureEach { task ->
+        task.maxParallelForks = 1
+        task.maxHeapSize = '512m'
+    }
+    project.pluginManager.withPlugin('com.android.application') {
+        project.extensions.getByName('androidComponents').finalizeDsl { android ->
+            def signing = android.signingConfigs.maybeCreate('qualificationSessionDebug')
+            signing.storeFile = qualificationKeystore
+            signing.storeType = 'PKCS12'
+            signing.storePassword = 'android'
+            signing.keyAlias = 'androiddebugkey'
+            signing.keyPassword = 'android'
+            android.buildTypes.getByName('debug').signingConfig = signing
+            emit([type: 'debug-signing-policy', project: project.path,
+                  certificateSha256: certificateSha, alias: 'androiddebugkey', debugOnly: true])
+        }
+    }
+}
+gradle.addListener(new DependencyResolutionListener() {
+    void beforeResolve(ResolvableDependencies dependencies) {
+        dependencies.dependencies.each { dependency ->
+            rejectVersion(dependency.version, dependencies.path)
+            if (dependency instanceof ExternalModuleDependency) {
+                if (dependency.changing) {
+                    throw new GradleException("Changing dependency ${dependency} in ${dependencies.path}")
+                }
+                checkRichVersion(dependency.versionConstraint, dependencies.path)
+            }
+        }
+        dependencies.dependencyConstraints.each { constraint ->
+            checkRichVersion(constraint.versionConstraint, dependencies.path)
+        }
+    }
+    void afterResolve(ResolvableDependencies dependencies) {
+        dependencies.resolutionResult.allComponents.each { component ->
+            def id = component.id
+            if (id instanceof ModuleComponentIdentifier) {
+                rejectVersion(id.version, dependencies.path)
+                emit([type: 'component', configuration: dependencies.path,
+                      group: id.group, module: id.module, version: id.version])
+            }
+        }
+        dependencies.artifacts.artifacts.each { resolved ->
+            def id = resolved.id.componentIdentifier
+            def file = resolved.file
+            emit([type: 'artifact', configuration: dependencies.path,
+                  component: id.displayName,
+                  group: id instanceof ModuleComponentIdentifier ? id.group : null,
+                  module: id instanceof ModuleComponentIdentifier ? id.module : null,
+                  version: id instanceof ModuleComponentIdentifier ? id.version : null,
+                  filename: file.name, bytes: file.length(), sha256: hashArtifact(file)])
+        }
+    }
+})
+emit([type: 'policy', dynamicVersions: 'rejected', changingModules: 'rejected',
+      lockfiles: 'not-generated', gradleVersion: gradle.gradleVersion])

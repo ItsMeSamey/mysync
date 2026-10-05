@@ -1,0 +1,131 @@
+name: Linux and Android exact-source qualification
+
+on:
+  push:
+    branches: ['qualification/runtime-*']
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 135
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      CARGO_TERM_COLOR: never
+      QUALIFICATION_ANDROID_KEYSTORE: ${{ github.workspace }}/build/android-signing/debug.keystore
+      QUALIFICATION_ANDROID_CERT_SHA256: '8ff1e001c202e39a0c487c0c0545cc638c06a1b752408f22448e0d772c060e01'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify immutable source inputs
+        run: python3 -B .ci/runtime/verify_runtime_snapshot.py
+      - name: Restore the pinned private QA debug signer
+        if: matrix.platform == 'android'
+        env:
+          CENTERAL_QA_DEBUG_KEYSTORE_B64: ${{ secrets.CENTERAL_QA_20261006_DEBUG_KEYSTORE }}
+        run: |
+          python3 -B - <<'PY'
+          import base64, os, pathlib, re
+          secret = os.environ.pop('CENTERAL_QA_DEBUG_KEYSTORE_B64', '').strip()
+          if not secret:
+              raise SystemExit('QA signer secret is missing; restore the original retained key, never generate a replacement')
+          if not re.fullmatch(r'[0-9a-f]{64}', os.environ['QUALIFICATION_ANDROID_CERT_SHA256']):
+              raise SystemExit('A public QA certificate fingerprint must be pinned before dispatch')
+          try:
+              data = base64.b64decode(secret, validate=True)
+          except Exception:
+              raise SystemExit('QA signer secret is not valid base64')
+          if not 1 <= len(data) <= 65536:
+              raise SystemExit('QA signer secret size is invalid')
+          path = pathlib.Path('build/android-signing/debug.keystore')
+          if any(parent.is_symlink() for parent in (path, *path.parents)):
+              raise SystemExit('QA signer path must not traverse symlinks')
+          path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+          os.chmod(path.parent, 0o700)
+          descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+          with os.fdopen(descriptor, 'wb') as output:
+              output.write(data)
+          PY
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.99.0'
+          components: clippy
+          targets: ${{ matrix.platform == 'android' && 'aarch64-linux-android' || '' }}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+        if: matrix.platform == 'android'
+        with:
+          gradle-version: '9.7.1'
+          cache-disabled: true
+      - name: Install Linux build prerequisites
+        if: matrix.platform == 'linux'
+        run: |
+          sudo -n apt-get update
+          sudo -n apt-get install --no-install-recommends -y build-essential pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libvulkan-dev libasound2-dev libudev-dev libdbus-1-dev
+      - name: Restore exact-dependency build cache
+        id: cache
+        if: vars.QUALIFICATION_DISABLE_CACHE != 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # official v4
+        with:
+          path: |
+            build/cargo-home/registry
+            build/cargo-home/git
+            build/target
+            build/gradle-home/caches
+            build/gradle-home/wrapper
+          key: qualification-v1-${{ runner.os }}-${{ matrix.platform }}-rust1.99.0-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('source-snapshot.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            qualification-v1-${{ runner.os }}-${{ matrix.platform }}-rust1.99.0-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('source-snapshot.json') }}-
+            qualification-v1-${{ runner.os }}-${{ matrix.platform }}-rust1.99.0-${{ hashFiles('**/Cargo.lock') }}-
+      - name: Check lightweight qualification regressions
+        run: python3 -B .ci/runtime/test_runtime_helpers.py
+      - name: Build and test inside verified private hard cgroup
+        run: python3 -B .ci/runtime/cgroup_run.py ${{ matrix.platform }}
+      - name: Recheck source after qualification
+        if: always()
+        run: python3 -B .ci/runtime/verify_runtime_snapshot.py
+      - name: Preserve dependency cache even on compilation failure
+        if: always() && vars.QUALIFICATION_DISABLE_CACHE != 'true' && steps.cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # official v4
+        with:
+          path: |
+            build/cargo-home/registry
+            build/cargo-home/git
+            build/target
+            build/gradle-home/caches
+            build/gradle-home/wrapper
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Package binaries and honest build evidence
+        if: always()
+        env:
+          QUALIFICATION_PLATFORM: ${{ matrix.platform }}
+        run: |
+          python3 -B - <<'PY'
+          import os, pathlib, tarfile
+          root = pathlib.Path('.')
+          platform = os.environ['QUALIFICATION_PLATFORM']
+          (root / 'build').mkdir(exist_ok=True)
+          with tarfile.open(root / 'build' / ('qualification-' + platform + '.tar.gz'), 'w:gz') as archive:
+              archive.add('source-snapshot.json')
+              evidence = root / 'build/evidence' / platform
+              if evidence.exists():
+                  archive.add(evidence, arcname=str(evidence))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: qualification-${{ matrix.platform }}-${{ github.sha }}
+          if-no-files-found: error
+          path: build/qualification-${{ matrix.platform }}.tar.gz
+

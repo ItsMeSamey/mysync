@@ -124,6 +124,13 @@ class Android:
         expected = sha(self.apk.read_bytes())
         if expected != receipt["apk_sha256"]:
             raise RuntimeError("APK changed after the recorded build")
+        if receipt.get("kind") == "imported-hosted-build":
+            for item in receipt["evidence_checks"]:
+                if sha_path(checked_path(item["path"], True)) != item["sha256"]:
+                    raise RuntimeError("imported hosted build evidence changed")
+            for item in receipt["verified_downloads"]:
+                if sha_path(checked_path(item["archive_path"], True)) != item["archive_sha256"]:
+                    raise RuntimeError("verified hosted artifact archive changed")
         paths = self.remote(["pm", "path", PACKAGE]).stdout.decode().splitlines()
         if len(paths) != 1 or not paths[0].startswith("package:"):
             raise RuntimeError("expected exactly one installed base APK")
@@ -200,8 +207,188 @@ class Android:
         return record
 
 
+
+def sha_path(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for data in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def github_json(endpoint):
+    completed = subprocess.run(["gh", "api", endpoint], capture_output=True, timeout=45)
+    if completed.returncode:
+        raise RuntimeError("authenticated GitHub evidence read failed: " +
+                           completed.stderr.decode(errors="replace")[:500])
+    return json.loads(completed.stdout)
+
+
+def hosted_artifact(record, kind, project="centeral", variant=None):
+    matches = [item for item in record.get("artifacts", []) if item.get("kind") == kind
+               and item.get("project") == project and (variant is None or item.get("variant") == variant)]
+    if len(matches) != 1:
+        raise RuntimeError("hosted receipt did not identify exactly one requested artifact")
+    return matches[0]
+
+
+def verify_downloaded_archive(archive_path, artifact_metadata, extracted, required):
+    """Bind selected extracted files to GitHub's digest for the original ZIP."""
+    import tarfile
+    import zipfile
+    expected_digest = artifact_metadata.get("digest", "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_digest):
+        raise RuntimeError("GitHub artifact has no usable SHA-256 archive digest")
+    if sha_path(archive_path) != expected_digest.removeprefix("sha256:"):
+        raise RuntimeError("downloaded ZIP differs from authenticated GitHub artifact digest")
+    wanted = {str(checked_path(name)): sha_path(checked_path(extracted / name)) for name in required}
+    found = set()
+    with zipfile.ZipFile(archive_path) as zipped:
+        entries = [item for item in zipped.infolist() if not item.is_dir()]
+        if len(entries) != 1 or not entries[0].filename.endswith(".tar.gz"):
+            raise RuntimeError("expected one qualification tarball in GitHub artifact ZIP")
+        with zipped.open(entries[0]) as stream, tarfile.open(fileobj=stream, mode="r|gz") as tar:
+            for member in tar:
+                if member.name not in wanted:
+                    continue
+                if member.name in found or not member.isfile():
+                    raise RuntimeError("duplicate/non-file qualification archive member")
+                found.add(member.name)
+                local = checked_path(extracted / member.name)
+                if member.size != local.stat().st_size:
+                    raise RuntimeError("extracted artifact size differs from hosted archive")
+                with tar.extractfile(member) as content:
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: content.read(1024 * 1024), b""):
+                        digest.update(block)
+                if digest.hexdigest() != wanted[member.name]:
+                    raise RuntimeError("extracted artifact differs from hosted archive")
+    if found != set(wanted):
+        raise RuntimeError("hosted artifact archive is missing required evidence")
+    return {"artifact_id": artifact_metadata["id"], "artifact_name": artifact_metadata["name"],
+            "archive_path": str(archive_path), "archive_sha256": expected_digest.split(":")[1]}
+
+
+def verify_snapshot_locally(manifest):
+    """Compare captured app bytes against the actual sibling repositories."""
+    sibling_root = Path.cwd().parent
+    centeral_digest = hashlib.sha256()
+    centeral_count = 0
+    seen = set()
+    for entry in sorted(manifest["files"], key=lambda item: item["path"]):
+        relative = checked_path(entry["path"])
+        if relative.parts[0] not in {"centeral", "centeralssh", "centeralsync"} or len(relative.parts) < 2:
+            raise RuntimeError("unexpected source project in hosted snapshot")
+        if str(relative) in seen:
+            raise RuntimeError("duplicate source entry in hosted snapshot")
+        seen.add(str(relative))
+        path = sibling_root / relative
+        if any((sibling_root / part).is_symlink() for part in (relative, *relative.parents)):
+            raise RuntimeError("local source traverses a symlink")
+        if not path.is_file() or path.stat().st_size != entry["bytes"] or sha_path(path) != entry["sha256"]:
+            raise RuntimeError("current local source differs from compiled snapshot: " + str(relative))
+        if relative.parts[0] == "centeral":
+            name = Path(*relative.parts[1:]).as_posix()
+            centeral_digest.update(name.encode() + b"\0" + bytes.fromhex(entry["sha256"]))
+            centeral_count += 1
+    current = source_state()
+    if (current["source_sha256"] != centeral_digest.hexdigest()
+            or current["source_files"] != centeral_count):
+        raise RuntimeError("local provider source inventory differs from hosted snapshot")
+    return current
+
+
+def import_hosted(android_root, linux_root, android_zip, linux_zip):
+    roots = {"android": checked_path(android_root, True), "linux": checked_path(linux_root, True)}
+    archives = {"android": checked_path(android_zip, True), "linux": checked_path(linux_zip, True)}
+    raw = (roots["android"] / "source-snapshot.json").read_bytes()
+    if raw != (roots["linux"] / "source-snapshot.json").read_bytes():
+        raise RuntimeError("APK and physical test were built from different snapshots")
+    manifest_sha = sha(raw)
+    current = verify_snapshot_locally(json.loads(raw))
+    receipts = {}
+    selected = {}
+    required = {}
+    for platform, root in roots.items():
+        build_name = "build/evidence/" + platform + "/hosted-build-receipt.json"
+        cgroup_name = "build/evidence/" + platform + "/hosted-cgroup-receipt.json"
+        build = json.loads(checked_path(root / build_name).read_text())
+        cgroup = json.loads(checked_path(root / cgroup_name).read_text())
+        inner = cgroup.get("inner", {})
+        limits = inner.get("limits", {})
+        if (build.get("schema") != "centeral-hosted-build-v1" or build.get("platform") != platform
+                or build.get("status") != "success" or build.get("build_exit_code") != 0
+                or build.get("source_before") != build.get("source_after")
+                or build.get("source_before", {}).get("manifest_sha256") != manifest_sha
+                or cgroup.get("status") != "success" or cgroup.get("systemd_run_exit_code") != 0
+                or inner.get("status") != "success" or inner.get("command_exit_code") != 0
+                or inner.get("resource_failures") != {}
+                or limits.get("memory.max") != 6 * 1024 ** 3 or limits.get("memory.swap.max") != 0
+                or limits.get("pids.max") != 512 or limits.get("cpu.max") != [200000, 100000]
+                or inner.get("limits_after") != limits):
+            raise RuntimeError("missing successful exact-source hard-cgroup hosted build evidence")
+        receipts[platform] = build
+        selected[platform] = hosted_artifact(build, "apk", variant="debug") if platform == "android" else hosted_artifact(build, "physical-test-executable")
+        item = selected[platform]
+        path = checked_path(root / checked_path(item["path"]), True)
+        if path.stat().st_size != item["bytes"] or sha_path(path) != item["sha256"]:
+            raise RuntimeError("downloaded build artifact differs from successful hosted receipt")
+        required[platform] = ["source-snapshot.json", build_name, cgroup_name, item["path"]]
+    origin = receipts["android"]["origin"]
+    if origin != receipts["linux"]["origin"] or origin.get("kind") != "github-actions":
+        raise RuntimeError("APK and physical test do not share the same hosted build origin")
+    repository = os.environ.get("CENTERAL_HOSTED_REPOSITORY", "SmallThingz/centeral")
+    if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+            or origin.get("repository") != repository
+            or not re.fullmatch(r"[0-9a-f]{40}", origin.get("snapshot_commit", ""))
+            or not re.fullmatch(r"[1-9][0-9]*", str(origin.get("run_id", "")))
+            or not re.fullmatch(r"[1-9][0-9]*", str(origin.get("run_attempt", "")))):
+        raise RuntimeError("invalid/unexpected hosted build origin")
+    endpoint = "repos/" + repository + "/actions/runs/" + str(origin["run_id"])
+    run = github_json(endpoint + "/attempts/" + str(origin["run_attempt"]))
+    if (run.get("status") != "completed" or run.get("conclusion") != "success"
+            or run.get("head_sha") != origin["snapshot_commit"]
+            or str(run.get("run_attempt")) != str(origin["run_attempt"])
+            or run.get("path") != ".github/workflows/runtime-build.yml"):
+        raise RuntimeError("GitHub does not report this exact runtime workflow attempt as successful")
+    remote_manifest = github_json("repos/" + repository + "/contents/source-snapshot.json?ref=" + origin["snapshot_commit"])
+    if remote_manifest.get("encoding") != "base64" or base64.b64decode(remote_manifest["content"]) != raw:
+        raise RuntimeError("downloaded source manifest differs from the authenticated GitHub commit")
+    artifacts = github_json(endpoint + "/artifacts?per_page=100").get("artifacts", [])
+    archive_records = []
+    checks = []
+    for platform, root in roots.items():
+        name = "qualification-" + platform + "-" + origin["snapshot_commit"]
+        matches = [item for item in artifacts if item.get("name") == name and not item.get("expired")]
+        if len(matches) != 1:
+            raise RuntimeError("GitHub did not identify one unexpired matching qualification artifact")
+        archive_records.append(verify_downloaded_archive(archives[platform], matches[0], root, required[platform]))
+        for name in required[platform]:
+            path = checked_path(root / name, True)
+            checks.append({"path": str(path), "sha256": sha_path(path)})
+    apk, receipt, _ = locations()
+    hosted_apk = checked_path(roots["android"] / selected["android"]["path"], True)
+    if apk.resolve() != hosted_apk.resolve():
+        raise RuntimeError("CENTERAL_ANDROID_APK must select the verified imported provider debug APK")
+    proof_executable = checked_path(roots["linux"] / selected["linux"]["path"], True)
+    record = {**current, "kind": "imported-hosted-build", "build_exit_code": 0,
+              "apk_sha256": selected["android"]["sha256"], "build_origin": origin,
+              "snapshot_manifest_sha256": manifest_sha, "local_view_head": current["head"],
+              "physical_test_executable": str(proof_executable),
+              "physical_test_sha256": selected["linux"]["sha256"],
+              "verified_downloads": archive_records, "evidence_checks": checks,
+              "imported_at_unix": time.time(), "local_build_performed": False}
+    write_json(receipt, record)
+    return record
+
+
 def main():
     operation = sys.argv[1]
+    if operation == "import-hosted":
+        if len(sys.argv) != 6:
+            raise RuntimeError("import-hosted requires android-root linux-root android-artifact.zip linux-artifact.zip")
+        print(json.dumps(import_hosted(*sys.argv[2:])))
+        return
     if operation == "fingerprint":
         print(json.dumps(source_state()))
         return

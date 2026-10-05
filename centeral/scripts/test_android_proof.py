@@ -128,6 +128,150 @@ class SafetyTests(unittest.TestCase):
                 proof.Android.begin(android, command)
 
 
+
+class HostedImportTests(unittest.TestCase):
+    def setUp(self):
+        import base64
+        import io
+        import tarfile
+        import zipfile
+        parent = Path(".tmp/quality-20261006")
+        parent.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(prefix="hosted-import-unit-", dir=parent)
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve().relative_to(Path.cwd())
+        self.raw = json.dumps({"files": [], "projects": {}, "auxiliary_files": []}).encode()
+        self.origin = {"kind": "github-actions", "repository": "SmallThingz/centeral",
+                       "snapshot_commit": "b" * 40, "run_id": "22", "run_attempt": "1",
+                       "run_url": "https://github.com/SmallThingz/centeral/actions/runs/22"}
+        self.current = {"head": "a" * 40, "source_sha256": "c" * 64, "source_files": 1}
+        self.roots = {}
+        self.archives = {}
+        self.metadata = []
+        self.paths = {}
+        for index, platform in enumerate(("android", "linux"), 1):
+            root = self.base / platform
+            root.mkdir()
+            self.roots[platform] = root
+            (root / "source-snapshot.json").write_bytes(self.raw)
+            artifact_name = "build/evidence/" + platform + "/artifacts/" + ("app-debug.apk" if platform == "android" else "live_android_pairing")
+            executable = root / artifact_name
+            executable.parent.mkdir(parents=True)
+            executable.write_bytes(b"synthetic artifact " + platform.encode())
+            self.paths[platform] = executable
+            artifact = {"path": artifact_name, "bytes": executable.stat().st_size,
+                        "sha256": proof.sha_path(executable), "project": "centeral",
+                        "kind": "apk" if platform == "android" else "physical-test-executable"}
+            if platform == "android":
+                artifact["variant"] = "debug"
+            source = {"manifest_sha256": proof.sha(self.raw)}
+            build = {"schema": "centeral-hosted-build-v1", "platform": platform, "status": "success",
+                     "build_exit_code": 0, "source_before": source, "source_after": source,
+                     "origin": self.origin, "artifacts": [artifact]}
+            limits = {"memory.max": 6 * 1024 ** 3, "memory.swap.max": 0,
+                      "pids.max": 512, "cpu.max": [200000, 100000]}
+            group = {"status": "success", "systemd_run_exit_code": 0,
+                     "inner": {"status": "success", "command_exit_code": 0, "resource_failures": {},
+                               "limits": limits, "limits_after": limits}}
+            proof.write_json(root / ("build/evidence/" + platform + "/hosted-build-receipt.json"), build)
+            proof.write_json(root / ("build/evidence/" + platform + "/hosted-cgroup-receipt.json"), group)
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode="w:gz") as tar:
+                for path in sorted(root.rglob("*")):
+                    if path.is_file():
+                        tar.add(path, arcname=str(path.relative_to(root)))
+            archive = self.base / (platform + ".zip")
+            with zipfile.ZipFile(archive, "w") as zipped:
+                zipped.writestr("qualification-" + platform + ".tar.gz", stream.getvalue())
+            self.archives[platform] = archive
+            self.metadata.append({"id": index, "name": "qualification-" + platform + "-" + self.origin["snapshot_commit"],
+                                  "digest": "sha256:" + proof.sha_path(archive), "expired": False})
+        self.run = {"status": "completed", "conclusion": "success", "run_attempt": 1,
+                    "head_sha": self.origin["snapshot_commit"], "path": ".github/workflows/runtime-build.yml"}
+        self.remote_manifest = {"encoding": "base64", "content": base64.b64encode(self.raw).decode()}
+        self.receipt = self.base / "imported.json"
+
+    def api(self, endpoint):
+        if "/contents/" in endpoint:
+            return self.remote_manifest
+        if "/artifacts?" in endpoint:
+            return {"artifacts": self.metadata}
+        return self.run
+
+    def invoke(self):
+        with patch.object(proof, "verify_snapshot_locally", return_value=self.current), \
+                patch.object(proof, "github_json", side_effect=self.api), \
+                patch.object(proof, "locations", return_value=(self.paths["android"], self.receipt, self.base / "future-runtime")):
+            return proof.import_hosted(self.roots["android"], self.roots["linux"],
+                                       self.archives["android"], self.archives["linux"])
+
+    def test_success_preserves_distinct_local_and_actual_build_origins(self):
+        result = self.invoke()
+        self.assertFalse(result["local_build_performed"])
+        self.assertEqual(result["head"], self.current["head"])
+        self.assertEqual(result["build_origin"]["snapshot_commit"], self.origin["snapshot_commit"])
+        self.assertNotEqual(result["head"], result["build_origin"]["snapshot_commit"])
+        self.assertEqual(result["physical_test_sha256"], proof.sha_path(self.paths["linux"]))
+
+    def test_failed_real_run_cannot_certify_a_success_receipt(self):
+        self.run["conclusion"] = "failure"
+        with self.assertRaisesRegex(RuntimeError, "GitHub does not report"):
+            self.invoke()
+        self.assertFalse(self.receipt.exists())
+
+    def test_tampered_original_zip_is_rejected(self):
+        with self.archives["android"].open("ab") as stream:
+            stream.write(b"tamper")
+        with self.assertRaisesRegex(RuntimeError, "authenticated GitHub artifact digest"):
+            self.invoke()
+        self.assertFalse(self.receipt.exists())
+
+    def test_stale_or_modified_test_binary_is_rejected(self):
+        self.paths["linux"].write_bytes(b"other binary")
+        with self.assertRaisesRegex(RuntimeError, "differs from successful hosted receipt"):
+            self.invoke()
+
+    def test_fabricated_local_success_cannot_relabel_an_old_apk(self):
+        self.paths["android"].write_bytes(b"arbitrary apk")
+        receipt_path = self.roots["android"] / "build/evidence/android/hosted-build-receipt.json"
+        record = json.loads(receipt_path.read_text())
+        record["artifacts"][0].update(bytes=self.paths["android"].stat().st_size,
+                                       sha256=proof.sha_path(self.paths["android"]))
+        proof.write_json(receipt_path, record)
+        with self.assertRaisesRegex(RuntimeError, "differs from hosted archive"):
+            self.invoke()
+
+    def test_remote_commit_manifest_must_match_downloaded_manifest(self):
+        import base64
+        self.remote_manifest["content"] = base64.b64encode(b"different manifest").decode()
+        with self.assertRaisesRegex(RuntimeError, "authenticated GitHub commit"):
+            self.invoke()
+
+    def test_local_source_change_is_rejected_before_import(self):
+        with patch.object(proof, "verify_snapshot_locally", side_effect=RuntimeError("changed current source")), \
+                self.assertRaisesRegex(RuntimeError, "changed current source"):
+            proof.import_hosted(self.roots["android"], self.roots["linux"],
+                                self.archives["android"], self.archives["linux"])
+        self.assertFalse(self.receipt.exists())
+
+    def test_local_snapshot_verifier_checks_actual_bytes_and_inventory(self):
+        import hashlib
+        local = (self.base / "repositories/centeral").resolve()
+        source = local / "src/probe.rs"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"current source")
+        entry = {"path": "centeral/src/probe.rs", "bytes": source.stat().st_size,
+                 "sha256": proof.sha_path(source)}
+        digest = hashlib.sha256(b"src/probe.rs\0" + bytes.fromhex(entry["sha256"])).hexdigest()
+        state = {"head": "a" * 40, "source_sha256": digest, "source_files": 1}
+        with patch.object(proof.Path, "cwd", return_value=local), \
+                patch.object(proof, "source_state", return_value=state):
+            self.assertEqual(proof.verify_snapshot_locally({"files": [entry]}), state)
+            source.write_bytes(b"changed source")
+            with self.assertRaisesRegex(RuntimeError, "current local source differs"):
+                proof.verify_snapshot_locally({"files": [entry]})
+
+
 if __name__ == "__main__":
     unittest.main()
 

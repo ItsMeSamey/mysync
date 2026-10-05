@@ -1480,7 +1480,7 @@ fn view_welcome(state: &State) -> Element<'_, Message> {
     let mut content = column![
         mark,
         text("Centeral").size(34),
-        text("Your private control plane for apps, files, and devices.")
+        text("Connect your apps, files, and devices privately.")
             .size(15)
             .style(text::secondary),
         Space::new().height(16),

@@ -96,3 +96,46 @@ The no-device safety regressions can run independently:
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_android_proof.py
 ```
 
+## Importing hosted build evidence
+
+A Linux-hosted build can supply both the Android APK and the compiled physical
+test. Retain the original GitHub artifact ZIPs and safely extract their inner
+tarballs into separate project-relative .tmp directories. Both artifacts must
+come from the same successful runtime workflow attempt and exact snapshot.
+
+Set CENTERAL_ANDROID_APK to the extracted provider debug APK, for example:
+
+```sh
+export CENTERAL_ANDROID_APK=.tmp/quality-20261006/hosted/android/build/evidence/android/artifacts/centeral/debug/app-debug.apk
+python3 scripts/android-proof.py import-hosted \
+  .tmp/quality-20261006/hosted/android \
+  .tmp/quality-20261006/hosted/linux \
+  .tmp/quality-20261006/hosted/android-artifact.zip \
+  .tmp/quality-20261006/hosted/linux-artifact.zip
+```
+
+The importer requires authenticated gh access. It checks the exact successful
+GitHub run/attempt/commit, fetches that commit's source manifest, authenticates
+each original ZIP against GitHub's SHA-256 digest, compares selected extracted
+members against the archive, and verifies the APK and test executable against
+successful build and hard-cgroup receipts. It compares the snapshot's app
+source bytes against the current three sibling repositories and rejects extra
+or missing provider source inventory. It preserves the actual remote build
+origin separately from the local repository HEAD; importing never claims that
+a local build happened.
+
+After the owning device lane installs that exact APK, execute the imported
+binary directly from the Centeral repository with the fixture variables above:
+
+```sh
+.tmp/quality-20261006/hosted/linux/build/evidence/linux/artifacts/live_android_pairing \
+  live_physical_android_device_pairs_with_host --ignored --exact --nocapture --test-threads=1
+```
+
+The imported receipt records physical_test_executable and
+physical_test_sha256. Its preflight and final gates also recheck the original
+archives and selected extracted evidence, including that binary. Keep those
+files available through the entire runtime pass. A release APK cannot satisfy
+this debug-interface proof.
+
+

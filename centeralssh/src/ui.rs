@@ -749,7 +749,7 @@ async fn remove(id: String) -> Result<Loaded, String> {
 }
 async fn connect(host: HostRecord) -> Result<String, String> {
     launch_terminal(&host.service_id)?;
-    Ok(format!("Opened {}", host.name))
+    Ok(format!("Requested a terminal for {}", host.name))
 }
 
 fn host_key(host: &HostRecord) -> (String, String, String) {
@@ -760,34 +760,149 @@ fn host_key(host: &HostRecord) -> (String, String, String) {
     )
 }
 
+#[cfg(any(test, all(not(target_os = "windows"), not(target_os = "macos"))))]
+const LINUX_TERMINALS: &[(&str, &[&str])] = &[
+    ("x-terminal-emulator", &["-e"]),
+    ("kitty", &["--"]),
+    ("foot", &["--"]),
+    ("alacritty", &["-e"]),
+    ("konsole", &["--separate", "-e"]),
+    ("xfce4-terminal", &["--disable-server", "-x"]),
+    ("gnome-terminal", &["--"]),
+    ("xterm", &["-e"]),
+];
+
+#[cfg(any(test, target_os = "windows"))]
+fn terminal_child_command(executable: &std::path::Path, service_id: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(executable);
+    command.args(["connect", "--", service_id]);
+    command
+}
+
+#[cfg(any(test, all(not(target_os = "windows"), not(target_os = "macos"))))]
+fn try_linux_terminal<T>(
+    executable: &std::path::Path,
+    service_id: &str,
+    mut spawn: impl FnMut(std::process::Command) -> std::io::Result<T>,
+) -> Result<T, String> {
+    let mut failures = Vec::new();
+    for (program, prefix) in LINUX_TERMINALS {
+        // Direct argv, inherited environment, and no single-instance/daemon mode:
+        // the terminal receives the caller's private XDG/Wayland/DBus environment.
+        let mut command = std::process::Command::new(program);
+        command
+            .args(*prefix)
+            .arg(executable)
+            .args(["connect", "--", service_id]);
+        match spawn(command) {
+            Ok(child) => return Ok(child),
+            Err(error) => failures.push(format!("{program}: {error}")),
+        }
+    }
+    Err(format!(
+        "Could not open a terminal. Install Kitty, Foot, Alacritty, Konsole, XFCE Terminal, GNOME Terminal or xterm. {}",
+        failures.join("; ")
+    ))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn quote_shell_argument(argument: &str) -> String {
+    format!("'{}'", argument.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn applescript_string(value: &str) -> String {
+    let mut result = String::from("\"");
+    for character in value.chars() {
+        match character {
+            '\\' => result.push_str("\\\\"),
+            '"' => result.push_str("\\\""),
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            other => result.push(other),
+        }
+    }
+    result.push('"');
+    result
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn macos_terminal_script(executable: &std::path::Path, service_id: &str) -> Result<String, String> {
+    let executable = executable
+        .to_str()
+        .ok_or("Could not open a terminal: executable path is not valid UTF-8")?;
+    let shell_command = format!(
+        "{} connect -- {}",
+        quote_shell_argument(executable),
+        quote_shell_argument(service_id),
+    );
+    Ok(format!(
+        "tell application \"Terminal\" to do script {}",
+        applescript_string(&shell_command)
+    ))
+}
+
+fn reap_terminal(child: std::process::Child) -> Result<(), String> {
+    // Keep ownership even if the reaper thread cannot be created. Only this newly
+    // spawned child may be stopped in that exceptional case; no process-name signals.
+    let child = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let reaper_child = child.clone();
+    match std::thread::Builder::new()
+        .name("centeralssh-terminal-reaper".into())
+        .spawn(move || {
+            let child = reaper_child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(mut child) = child {
+                match child.wait() {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => eprintln!("centeralssh: terminal launcher exited with {status}"),
+                    Err(error) => {
+                        eprintln!("centeralssh: could not reap terminal launcher: {error}")
+                    }
+                }
+            }
+        }) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            if let Some(mut child) = child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Err(format!("Could not monitor the new terminal: {error}"))
+        }
+    }
+}
+
 fn launch_terminal(service_id: &str) -> Result<(), String> {
+    if service_id.is_empty() || service_id.contains('\0') {
+        return Err("Could not open a terminal: invalid service identity".into());
+    }
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut c = std::process::Command::new("wt.exe");
-        c.arg(&executable).args(["connect", service_id]);
-        c
+    let child = {
+        use std::os::windows::process::CommandExt;
+        // This app is a console-subsystem binary. A dedicated native console
+        // avoids requiring Windows Terminal or parsing its semicolon command syntax.
+        terminal_child_command(&executable, service_id)
+            .creation_flags(0x0000_0010) // CREATE_NEW_CONSOLE
+            .spawn()
+            .map_err(|error| format!("Could not open a terminal: {error}"))?
     };
     #[cfg(target_os = "macos")]
-    let mut command = {
-        let executable = executable.to_string_lossy().replace('"', "\\\"");
-        let script = format!(
-            "tell application \"Terminal\" to do script \"\\\"{executable}\\\" connect {service_id}\""
-        );
-        let mut c = std::process::Command::new("osascript");
-        c.args(["-e", &script]);
-        c
-    };
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let mut command = {
-        let mut c = std::process::Command::new("x-terminal-emulator");
-        c.arg("-e").arg(&executable).args(["connect", service_id]);
-        c
-    };
-    command
+    let child = std::process::Command::new("osascript")
+        .args(["-e", &macos_terminal_script(&executable, service_id)?])
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Could not open a terminal: {e}"))
+        .map_err(|error| format!("Could not open a terminal: {error}"))?;
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let child = try_linux_terminal(&executable, service_id, |mut command| command.spawn())?;
+    reap_terminal(child)
 }
 
 #[cfg(test)]
@@ -871,5 +986,210 @@ mod tests {
         assert_eq!(state.draft_service_id, id);
         assert!(state.creating);
         assert_eq!(state.error.as_deref(), Some("publication uncertain"));
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    #[test]
+    fn linux_falls_back_with_literal_executable_and_service_arguments() {
+        let executable = std::path::Path::new("app with '$() spaces");
+        let service = "-option; $(printf injected) \"quoted\"";
+        let mut tried = Vec::new();
+        let selected = try_linux_terminal(executable, service, |command| {
+            let program = command.get_program().to_string_lossy().into_owned();
+            tried.push(program.clone());
+            if program != "kitty" {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+            }
+            let arguments = command.get_args().collect::<Vec<_>>();
+            assert_eq!(
+                arguments,
+                vec![
+                    std::ffi::OsStr::new("--"),
+                    executable.as_os_str(),
+                    std::ffi::OsStr::new("connect"),
+                    std::ffi::OsStr::new("--"),
+                    std::ffi::OsStr::new(service),
+                ]
+            );
+            assert_eq!(
+                command.get_envs().count(),
+                0,
+                "must inherit private caller environment"
+            );
+            Ok(program)
+        })
+        .unwrap();
+        assert_eq!(selected, "kitty");
+        assert_eq!(tried, ["x-terminal-emulator", "kitty"]);
+    }
+
+    #[test]
+    fn no_linux_terminal_reports_actionable_attempts() {
+        let error = try_linux_terminal::<()>(std::path::Path::new("app"), "host", |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+        assert!(error.contains("Install Kitty"));
+        for (program, _) in LINUX_TERMINALS {
+            assert!(error.contains(program));
+        }
+    }
+
+    #[test]
+    fn native_console_argv_never_interprets_an_opaque_service() {
+        let executable = std::path::Path::new("app with spaces");
+        let service = "id; new-tab cmd.exe \"quoted\"";
+        let command = terminal_child_command(executable, service);
+        assert_eq!(command.get_program(), executable.as_os_str());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![
+                std::ffi::OsStr::new("connect"),
+                std::ffi::OsStr::new("--"),
+                std::ffi::OsStr::new(service),
+            ]
+        );
+    }
+
+    #[test]
+    fn applescript_string_escapes_backslashes_quotes_and_control_lines() {
+        assert_eq!(
+            applescript_string("slash\\ quote\" LF\n CR\r tab\t"),
+            "\"slash\\\\ quote\\\" LF\\n CR\\r tab\\t\""
+        );
+        let script = macos_terminal_script(
+            std::path::Path::new("App's \"$HOME\"\\path"),
+            "id'; printf injected; #\nnext",
+        )
+        .unwrap();
+        assert!(script.starts_with("tell application \"Terminal\" to do script \""));
+        assert!(!script.contains('\n'));
+        assert!(script.contains(" connect -- "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_quoted_arguments_round_trip_without_expansion_or_extra_commands() {
+        let executable = "App's \"$HOME\"\\path";
+        let service = "id'; printf injected; #$(printf also_injected)\nnext";
+        let script = format!(
+            "set -- {} connect -- {}; printf '%s\\0' \"$@\"",
+            quote_shell_argument(executable),
+            quote_shell_argument(service)
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let fields = output.stdout.split(|byte| *byte == 0).collect::<Vec<_>>();
+        assert_eq!(
+            fields,
+            [
+                executable.as_bytes(),
+                b"connect",
+                b"--",
+                service.as_bytes(),
+                b""
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    struct ScratchDirectory(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl ScratchDirectory {
+        fn new() -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::path::PathBuf::from(format!(
+                ".tmp/ssh-terminal-launch-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(path.join("bin")).unwrap();
+            Self(path)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ScratchDirectory {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_process_receives_private_xdg_wayland_dbus_and_literal_argv() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = ScratchDirectory::new();
+        let terminal = directory.0.join("bin/kitty");
+        std::fs::write(
+            &terminal,
+            "#!/bin/sh\nprintf '%s\\0' \"$XDG_RUNTIME_DIR\" \"$XDG_CONFIG_HOME\" \"$WAYLAND_DISPLAY\" \"$DBUS_SESSION_BUS_ADDRESS\" \"$@\" > \"$CENTERALSSH_LAUNCH_PROBE\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&terminal, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output_path = directory.0.join("argv");
+        let executable = std::path::Path::new("App with $() 'quotes");
+        let service = "id; printf injected\nliteral";
+        let mut child = try_linux_terminal(executable, service, |mut command| {
+            command
+                .env("PATH", directory.0.join("bin"))
+                .env("XDG_RUNTIME_DIR", "owned-runtime")
+                .env("XDG_CONFIG_HOME", "owned-config")
+                .env("WAYLAND_DISPLAY", "owned-wayland")
+                .env("DBUS_SESSION_BUS_ADDRESS", "owned-dbus")
+                .env("CENTERALSSH_LAUNCH_PROBE", &output_path)
+                .spawn()
+        })
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        let output = std::fs::read(output_path).unwrap();
+        let fields = output.split(|byte| *byte == 0).collect::<Vec<_>>();
+        assert_eq!(
+            fields,
+            [
+                b"owned-runtime".as_slice(),
+                b"owned-config",
+                b"owned-wayland",
+                b"owned-dbus",
+                b"--",
+                executable.as_os_str().as_encoded_bytes(),
+                b"connect",
+                b"--",
+                service.as_bytes(),
+                b"",
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exited_owned_terminal_child_is_reaped_without_blocking_the_caller() {
+        let child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let id = child.id();
+        reap_terminal(child).unwrap();
+        let process = std::path::PathBuf::from(std::path::MAIN_SEPARATOR.to_string())
+            .join("proc")
+            .join(id.to_string());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while process.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !process.exists(),
+            "owned exited child must not remain a zombie"
+        );
     }
 }

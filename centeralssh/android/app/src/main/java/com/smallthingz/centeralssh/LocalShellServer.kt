@@ -21,7 +21,7 @@ object LocalShellServer {
             "/system/bin/nc",
             "-s", "127.0.0.1",
             "-p", port.toString(),
-            "-L",
+            "-L", "-E", // Toybox -E forwards the executed shell's stderr to its socket.
             "/system/bin/sh", "-i",
         )
             .redirectErrorStream(true)

@@ -27,7 +27,7 @@ class ShellPublicationControllerTest {
         var newUnsubscribe: (() -> Unit)? = null
         try {
             oldUnsubscribe = controller.observe { notifications.put(it) }
-            assertTrue(controller.restore())
+            assertTrue(controller.restore(true))
             awaitIdle(notifications)
             assertEquals(1, publishes.get())
             assertTrue(controller.stopExposing())
@@ -35,7 +35,7 @@ class ShellPublicationControllerTest {
             assertEquals(false, store.get()?.enabled)
             oldUnsubscribe.invoke()
             newUnsubscribe = controller.observe { notifications.put(it) }
-            assertFalse(controller.restore())
+            assertFalse(controller.restore(true))
             stopContinue.countDown()
             assertTrue(stopped.await(2, TimeUnit.SECONDS))
             val done = awaitIdle(notifications)
@@ -67,7 +67,7 @@ class ShellPublicationControllerTest {
         )
         try {
             second.observe { restored.put(it) }
-            assertTrue(second.restore())
+            assertTrue(second.restore(true))
             assertNull(awaitIdle(restored).service)
             assertNull(store.get())
         } finally { second.close() }
@@ -107,7 +107,64 @@ class ShellPublicationControllerTest {
             assertEquals(id, ready.service?.id)
             assertEquals("Reviewed", ready.service?.name)
             assertTrue(ready.ready)
-            assertFalse(controller.restore())
+            assertFalse(controller.restore(true))
+        } finally { controller.close() }
+    }
+
+    @Test
+    fun deniedStartupDoesNotReadOrConsumeRestoreAndGrantPublishesOnce() {
+        val reads = AtomicInteger()
+        val publishes = AtomicInteger()
+        val notices = LinkedBlockingQueue<PublicationState>()
+        val saved = SavedShell("owned", "Shell")
+        val controller = ShellPublicationController(
+            read = { reads.incrementAndGet(); saved },
+            save = { fail("Restoring enabled intent must not rewrite preferences") },
+            publish = { publishes.incrementAndGet() },
+            stop = { fail("Enabled intent must not be stopped") },
+            dispatch = { it() },
+        )
+        try {
+            controller.observe { notices.put(it) }
+            assertFalse(controller.restore(false))
+            assertEquals(0, reads.get())
+            assertFalse(controller.snapshot().busy)
+            assertEquals(0L, controller.snapshot().version)
+            assertTrue(controller.restore(true))
+            val restored = awaitIdle(notices)
+            assertTrue(restored.ready)
+            assertEquals(saved, restored.service)
+            assertEquals(1, reads.get())
+            assertEquals(1, publishes.get())
+            assertFalse(controller.restore(false))
+            assertFalse(controller.restore(true))
+            assertEquals(1, publishes.get())
+        } finally { controller.close() }
+    }
+
+    @Test
+    fun deniedStartupDefersPendingStopWithoutResurrectingPublication() {
+        val saved = AtomicReference<SavedShell?>(SavedShell("owned", "Shell", enabled = false))
+        val reads = AtomicInteger()
+        val stops = AtomicInteger()
+        val notices = LinkedBlockingQueue<PublicationState>()
+        val controller = ShellPublicationController(
+            read = { reads.incrementAndGet(); saved.get() },
+            save = { saved.set(it) },
+            publish = { fail("Disabled intent must never be published") },
+            stop = { stops.incrementAndGet() },
+            dispatch = { it() },
+        )
+        try {
+            controller.observe { notices.put(it) }
+            assertFalse(controller.restore(false))
+            assertEquals(0, reads.get())
+            assertEquals(0, stops.get())
+            assertEquals(false, saved.get()?.enabled)
+            assertTrue(controller.restore(true))
+            assertNull(awaitIdle(notices).service)
+            assertEquals(1, stops.get())
+            assertNull(saved.get())
         } finally { controller.close() }
     }
 

@@ -242,6 +242,11 @@ private fun CenteralApp(
 ) {
     val accountOwner = remember(filesDir) { ProcessAccountOperations.get(filesDir) }
     var accountState by remember(accountOwner) { mutableStateOf(accountOwner.snapshot()) }
+    // Only navigation is saved. Pairing capabilities stay in transient dialog memory.
+    var joinOpen by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(accountState.identity?.authenticated) {
+        if (accountState.identity?.authenticated == true) joinOpen = false
+    }
     val lifecycle = (LocalContext.current.findActivity() as? ComponentActivity)?.lifecycle
     DisposableEffect(accountOwner, lifecycle) {
         val subscription = accountOwner.subscribe { accountState = it }
@@ -280,14 +285,25 @@ private fun CenteralApp(
                 onClearError = accountOwner::clearError,
                 onCreate = { runNative(AccountOperation.Create, RustBridge::nativeCreateAccount) },
                 onRestore = { secret -> runNative(AccountOperation.Restore) { RustBridge.nativeRestoreAccount(secret) } },
-                onJoin = { invite ->
-                    runNative(AccountOperation.Join) {
-                        RustBridge.nativeJoinDeviceInvite(invite, Build.MODEL.orEmpty(), "Android")
-                    }
-                },
+                onOpenJoin = { joinOpen = true },
             )
         }
     }
+    // Register the scanner regardless of onboarding, bootstrap or dialog visibility.
+    // Its ActivityResult key/consumer must exist when a recreated Activity receives it.
+    DeviceScanDialog(
+        open = joinOpen,
+        allowJoin = accountState.identity?.authenticated != true,
+        onDismiss = { joinOpen = false },
+        onJoin = { invite ->
+            runNative(AccountOperation.Join) {
+                RustBridge.nativeJoinDeviceInvite(invite, Build.MODEL.orEmpty(), "Android")
+            }
+        },
+        externalError = accountState.error,
+        waitingForApproval = accountState.operation == AccountOperation.Join,
+        operationRunning = accountState.operation != null,
+    )
 }
 
 @Composable
@@ -297,11 +313,10 @@ private fun OnboardingScreen(
     onClearError: () -> Unit,
     onCreate: () -> Unit,
     onRestore: (String) -> Unit,
-    onJoin: (String) -> Unit,
+    onOpenJoin: () -> Unit,
 ) {
     val operationRunning = operation != null
     var restoreOpen by remember { mutableStateOf(false) }
-    var joinOpen by remember { mutableStateOf(false) }
     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
             Text("C", style = MaterialTheme.typography.displaySmall, color = MaterialTheme.colorScheme.primary)
@@ -327,7 +342,7 @@ private fun OnboardingScreen(
                 enabled = !operationRunning,
             ) { Text(if (operationRunning) "Working…" else "Create account") }
             Spacer(Modifier.height(10.dp))
-            OutlinedButton(onClick = { onClearError(); joinOpen = true }, enabled = !operationRunning, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = { onClearError(); onOpenJoin() }, enabled = !operationRunning, modifier = Modifier.fillMaxWidth()) {
                 Text("Connect to a device")
             }
             TextButton(onClick = { onClearError(); restoreOpen = true }, enabled = !operationRunning) { Text("Restore with recovery key") }
@@ -338,13 +353,6 @@ private fun OnboardingScreen(
         onDismiss = { restoreOpen = false },
         onRestore = onRestore,
         externalError = error,
-        operationRunning = operationRunning,
-    )
-    if (joinOpen) DeviceScanDialog(
-        onDismiss = { joinOpen = false },
-        onJoin = onJoin,
-        externalError = error,
-        waitingForApproval = operation == AccountOperation.Join,
         operationRunning = operationRunning,
     )
 }
@@ -390,18 +398,20 @@ private fun RecoveryDialog(
 
 @Composable
 private fun DeviceScanDialog(
+    open: Boolean,
+    allowJoin: Boolean,
     onDismiss: () -> Unit,
     onJoin: (String) -> Unit,
     externalError: String? = null,
     waitingForApproval: Boolean = false,
     operationRunning: Boolean = waitingForApproval,
 ) {
-    SensitiveScreenGuard()
     var invite by remember { mutableStateOf("") }
     var scanned by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val scanner = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (!open || !allowJoin) return@rememberLauncherForActivityResult
         val contents = result.data?.getStringExtra(QrScannerActivity.EXTRA_RESULT)
         if (contents.isNullOrBlank()) {
             result.data?.getStringExtra(QrScannerActivity.EXTRA_ERROR)?.let { error = it }
@@ -411,6 +421,15 @@ private fun DeviceScanDialog(
             error = null
         }
     }
+    LaunchedEffect(open, allowJoin) {
+        if (!open || !allowJoin) {
+            invite = ""
+            scanned = false
+            error = null
+        }
+    }
+    if (!open || !allowJoin) return
+    SensitiveScreenGuard()
     AlertDialog(
         onDismissRequest = { if (!operationRunning) onDismiss() },
         icon = { Text("▦") },

@@ -284,9 +284,15 @@ pub fn view(state: &State) -> Element<'_, Message> {
     let actions = row![
         button(text("Sync now").size(13))
             .style(button::secondary)
-            .on_press_maybe((!state.busy).then_some(Message::SyncAll)),
+            .on_press_maybe((!state.busy && !state.sets.is_empty()).then_some(Message::SyncAll)),
         button(text("Add folder").size(13))
-            .style(button::primary)
+            .style(move |theme, status| {
+                if state.online {
+                    button::primary(theme, status)
+                } else {
+                    button::secondary(theme, status)
+                }
+            })
             .on_press_maybe((!state.busy).then_some(Message::Add)),
     ]
     .align_y(iced::Alignment::Center)
@@ -303,7 +309,6 @@ pub fn view(state: &State) -> Element<'_, Message> {
         .padding([12, 16])
         .style(floating_bar);
 
-    let sidebar = sidebar(state);
     let detail = if state.creating {
         create_view(state)
     } else if let Some(set) = selected_set(state) {
@@ -311,14 +316,16 @@ pub fn view(state: &State) -> Element<'_, Message> {
     } else {
         empty_view(state)
     };
-    let body: Element<'_, Message> = if state.width < 850.0 {
-        column![sidebar, detail]
+    let body: Element<'_, Message> = if state.sets.is_empty() && state.available.is_empty() {
+        detail
+    } else if state.width < 850.0 {
+        column![sidebar(state), detail]
             .spacing(16)
             .height(Length::Fill)
             .width(Length::Fill)
             .into()
     } else {
-        row![sidebar, detail]
+        row![sidebar(state), detail]
             .spacing(24)
             .height(Length::Fill)
             .width(Length::Fill)
@@ -562,24 +569,47 @@ fn create_view(state: &State) -> Element<'_, Message> {
 }
 
 fn empty_view(state: &State) -> Element<'_, Message> {
+    let (title, description, primary_label, primary_action, secondary_label, secondary_action) =
+        if state.online {
+            (
+                "Choose what stays together",
+                "Pick a folder, then share it with your devices or a group.",
+                "Add a folder",
+                Message::Add,
+                "Check Centeral again",
+                Message::Refresh,
+            )
+        } else {
+            (
+                "Connect to Centeral",
+                "Open Centeral and sign in, then check again. You can choose a local folder now and sync it later.",
+                "Check Centeral again",
+                Message::Refresh,
+                "Choose a folder for later",
+                Message::Add,
+            )
+        };
     container(
-        column![
-            text("↕").size(42).color(state.accent),
-            text("Choose what stays together").size(26),
-            text("Pick a folder, then share it with your devices or a group.")
-                .size(13)
-                .color(muted_color(state)),
-            text(state.notice.as_deref().unwrap_or_default()).size(12),
-            button(text("Add a folder"))
-                .style(button::primary)
-                .on_press_maybe((!state.busy).then_some(Message::Add)),
-            button(text("Check Centeral again").size(12))
-                .style(button::text)
-                .on_press_maybe((!state.busy).then_some(Message::Refresh)),
-        ]
-        .align_x(iced::Alignment::Center)
-        .spacing(13),
+        scrollable(
+            column![
+                text("↕").size(42).color(state.accent),
+                text(title).size(26),
+                text(description).size(13).color(muted_color(state)),
+                text(state.notice.as_deref().unwrap_or_default()).size(12),
+                button(text(primary_label))
+                    .style(button::primary)
+                    .on_press_maybe((!state.busy).then_some(primary_action)),
+                button(text(secondary_label).size(12))
+                    .style(button::secondary)
+                    .on_press_maybe((!state.busy).then_some(secondary_action)),
+            ]
+            .align_x(iced::Alignment::Center)
+            .spacing(13)
+            .max_width(460),
+        )
+        .height(Length::Shrink),
     )
+    .padding(24)
     .width(Length::Fill)
     .height(Length::Fill)
     .center_x(Length::Fill)
@@ -846,6 +876,16 @@ fn provider_event_stream() -> impl futures::Stream<Item = Message> {
     })
 }
 
+fn join_distinct_errors(errors: impl IntoIterator<Item = String>) -> Option<String> {
+    let mut distinct = Vec::new();
+    for error in errors {
+        if !distinct.contains(&error) {
+            distinct.push(error);
+        }
+    }
+    (!distinct.is_empty()).then(|| distinct.join("; "))
+}
+
 async fn load() -> Result<Loaded, String> {
     let engine = SyncEngine::open_default().map_err(|error| error.to_string())?;
     let sets = engine.sets().to_vec();
@@ -858,20 +898,20 @@ async fn load() -> Result<Loaded, String> {
             error: None,
         }),
         (groups, available) => {
-            let error = groups
-                .as_ref()
-                .err()
-                .into_iter()
-                .chain(available.as_ref().err())
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ");
+            let error = join_distinct_errors(
+                groups
+                    .as_ref()
+                    .err()
+                    .into_iter()
+                    .chain(available.as_ref().err())
+                    .map(ToString::to_string),
+            );
             Ok(Loaded {
                 sets,
                 groups: groups.unwrap_or_default(),
                 available: available.unwrap_or_default(),
                 online: false,
-                error: Some(error),
+                error,
             })
         }
     }
@@ -991,6 +1031,39 @@ async fn open_folder(path: PathBuf) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_provider_failure_is_presented_once() {
+        let failure = centeralsync_core::Error::CenteralUnavailable.to_string();
+        assert_eq!(
+            join_distinct_errors([failure.clone(), failure.clone()]),
+            Some(failure)
+        );
+    }
+
+    #[test]
+    fn distinct_discovery_failures_remain_visible() {
+        assert_eq!(
+            join_distinct_errors([
+                "groups could not be loaded".into(),
+                "shared folders could not be loaded".into(),
+            ]),
+            Some("groups could not be loaded; shared folders could not be loaded".into())
+        );
+        assert_eq!(join_distinct_errors([]), None);
+    }
+
+    #[test]
+    fn offline_folder_choice_remains_available_for_later_sync() {
+        let (mut state, _) = boot();
+        state.busy = false;
+        assert!(!state.online);
+        let _ = update(&mut state, Message::Add);
+        assert!(state.creating);
+        assert!(state.form_error.is_none());
+        let _ = update(&mut state, Message::CancelAdd);
+        assert!(!state.creating);
+    }
 
     #[test]
     fn busy_operation_preserves_existing_selection_and_add_draft() {

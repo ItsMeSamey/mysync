@@ -1,5 +1,8 @@
 package com.smallthingz.centeralssh
 
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -7,6 +10,8 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,9 +31,107 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+    private var providerAvailable by mutableStateOf(false)
+    private var providerGranted by mutableStateOf(false)
+
+    private fun refreshProviderAccess() {
+        providerAvailable = CenteralAccess.isAvailable(this)
+        providerGranted = CenteralAccess.isGranted(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshProviderAccess()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { CenteralSshTheme { Surface(Modifier.fillMaxSize()) { App() } } }
+        refreshProviderAccess()
+        setContent { CenteralSshTheme { Surface(Modifier.fillMaxSize()) { ProviderAccessGate() } } }
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Composable
+    private fun ProviderAccessGate() {
+        var requestedBefore by rememberSaveable { mutableStateOf(false) }
+        var requesting by remember { mutableStateOf(false) }
+        var denied by rememberSaveable { mutableStateOf(false) }
+        var accessError by remember { mutableStateOf<String?>(null) }
+        val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            requesting = false
+            refreshProviderAccess()
+            denied = !providerGranted
+        }
+
+        fun requestAccess() {
+            refreshProviderAccess()
+            if (!providerAvailable || providerGranted || requesting) return
+            requestedBefore = true
+            requesting = true
+            denied = false
+            accessError = null
+            try {
+                permission.launch(CenteralAccess.PERMISSION)
+            } catch (failure: Exception) {
+                requesting = false
+                accessError = "Could not request Centeral access. Retry or use App settings."
+                Log.w("CenteralSSH", "Could not request provider permission", failure)
+            }
+        }
+
+        LaunchedEffect(providerAvailable, providerGranted) {
+            if (providerGranted) {
+                requestedBefore = true
+                requesting = false
+                denied = false
+            } else if (providerAvailable && !requestedBefore) {
+                requestAccess()
+            }
+        }
+
+        // No client, discovery, publication owner or shell listener is created
+        // until the actual platform grant and provider presence are both true.
+        if (providerAvailable && providerGranted) {
+            App()
+            return
+        }
+
+        Scaffold(topBar = { TopAppBar(title = { Text("CenteralSSH") }) }) { inset ->
+            Column(
+                Modifier.padding(inset).padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Text(
+                    if (providerAvailable) "Centeral access needed" else "Centeral is required",
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                Text(
+                    if (!providerAvailable) "Install and open Centeral, then return here and retry."
+                    else if (denied) "Access was denied. Grant access to find remote shells and expose this device."
+                    else "Grant Centeral access to find remote shells and expose this device.",
+                )
+                accessError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (providerAvailable) {
+                    Button(enabled = !requesting, onClick = { requestAccess() }) { Text("Grant access") }
+                    if (requestedBefore && !requesting) {
+                        TextButton(onClick = {
+                            try {
+                                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                    .setData(Uri.fromParts("package", packageName, null)))
+                            } catch (failure: Exception) {
+                                accessError = "Could not open app settings. Retry granting access."
+                                Log.w("CenteralSSH", "Could not open app settings", failure)
+                            }
+                        }) { Text("App settings") }
+                    }
+                }
+                TextButton(enabled = !requesting, onClick = {
+                    refreshProviderAccess()
+                    accessError = if (!providerAvailable) "Centeral is not installed or its provider is unavailable." else null
+                }) { Text("Retry") }
+                if (requesting) LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        }
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
@@ -52,7 +155,7 @@ class MainActivity : ComponentActivity() {
             else null
         DisposableEffect(publications) {
             val unsubscribe = publications.observe { publication = it }
-            publications.restore()
+            publications.restore(CenteralAccess.isReady(applicationContext))
             onDispose { unsubscribe() }
         }
         LaunchedEffect(publication.version) {
@@ -73,7 +176,13 @@ class MainActivity : ComponentActivity() {
         }
         DisposableEffect(connectionOwner) { onDispose { connectionOwner.close() } }
 
-        fun isBusy() = loading || publications.snapshot().busy
+        fun isBusy(): Boolean {
+            if (!CenteralAccess.isReady(applicationContext)) {
+                refreshProviderAccess()
+                return true
+            }
+            return loading || publications.snapshot().busy
+        }
 
         fun closeTerminal() {
             connectionOwner.disconnect()

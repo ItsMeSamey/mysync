@@ -8,8 +8,8 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from cgroup_run import MEMORY, TASKS, read_limits, bad_events
-from runtime_common import run_command, sha_file
+from cgroup_run import MEMORY, TASKS, read_limits, bad_events, outer
+from runtime_common import run_command, sha_file, filesystem_space
 from verify_runtime_snapshot import verify
 from android_build import apk_signer_sha256
 
@@ -161,6 +161,72 @@ class RuntimeHelpers(unittest.TestCase):
             record = run_command("synthetic-success", [sys.executable, "-c", "print('tiny helper check')"], cwd=self.root)
         self.assertEqual(record["exit_code"], 0)
         self.assertEqual(record["log_sha256"], sha_file(evidence / "synthetic-success.log"))
+
+    def test_filesystem_headroom_is_retained_before_and_after_command(self):
+        evidence = self.root / "build/evidence"
+        with patch.dict(os.environ, QUALIFICATION_ROOT=str(self.root), QUALIFICATION_EVIDENCE=str(evidence)):
+            record = run_command("synthetic-space", [sys.executable, "-c", "pass"], cwd=self.root)
+        for key in ("filesystem_before", "filesystem_after"):
+            self.assertEqual(record[key]["path"], ".")
+            self.assertGreater(record[key]["total_bytes"], 0)
+            self.assertGreaterEqual(record[key]["free_bytes"], 0)
+            self.assertLessEqual(record[key]["free_bytes"], record[key]["total_bytes"])
+        raw = json.loads((evidence / "synthetic-space.child-exit.json").read_text())
+        self.assertEqual(raw["exit_code"], 0)
+        self.assertIn("filesystem_before", raw)
+        self.assertNotIn("filesystem_after", raw)
+
+    def test_post_exit_space_failure_preserves_immediate_raw_status(self):
+        evidence = self.root / "build/evidence"
+        before = filesystem_space(self.root)
+        calls = []
+        def measurement(root):
+            calls.append(root)
+            if len(calls) == 1:
+                return before
+            raw = json.loads((evidence / "synthetic-space-error.child-exit.json").read_text())
+            self.assertEqual(raw["exit_code"], 7)
+            raise OSError("synthetic filesystem measurement failure")
+        with patch.dict(os.environ, QUALIFICATION_ROOT=str(self.root), QUALIFICATION_EVIDENCE=str(evidence)), \
+                patch("runtime_common.filesystem_space", side_effect=measurement):
+            with self.assertRaises(RuntimeError):
+                run_command("synthetic-space-error", [sys.executable, "-c", "raise SystemExit(7)"], cwd=self.root)
+        final = json.loads((evidence / "synthetic-space-error.json").read_text())
+        self.assertEqual(final["exit_code"], 7)
+        self.assertIn("synthetic filesystem measurement failure", final["filesystem_after_error"])
+
+    def test_prelaunch_space_failure_does_not_start_a_child(self):
+        evidence = self.root / "build/evidence"
+        with patch.dict(os.environ, QUALIFICATION_ROOT=str(self.root), QUALIFICATION_EVIDENCE=str(evidence)), \
+                patch("runtime_common.filesystem_space", side_effect=OSError("missing filesystem")), \
+                patch("runtime_common.subprocess.Popen") as launch:
+            with self.assertRaises(RuntimeError):
+                run_command("synthetic-space-before-error", ["must-not-launch"], cwd=self.root)
+            launch.assert_not_called()
+        raw = json.loads((evidence / "synthetic-space-before-error.child-exit.json").read_text())
+        self.assertIsNone(raw["exit_code"])
+        self.assertNotIn("child_pid", raw)
+
+    def test_actual_cgroup_launch_exports_only_dev_test_debug_overrides(self):
+        for platform in ("linux", "android"):
+            launched = []
+            def fake_run(argv, **kwargs):
+                if argv[2] == "systemd-run":
+                    launched.append(argv)
+                    unit = next(x.removeprefix("--unit=") for x in argv if x.startswith("--unit="))
+                    result = self.root / "build/evidence" / platform / "cgroup-result.json"
+                    result.write_text(json.dumps({"unit": unit, "status": "success"}))
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            with self.subTest(platform=platform), patch.dict(os.environ, {
+                    "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_WORKSPACE": str(self.root),
+                    "PATH": os.defpath, "CARGO_PROFILE_DEV_DEBUG": "2", "CARGO_PROFILE_TEST_DEBUG": "2"}, clear=True), \
+                    patch("cgroup_run.Path.cwd", return_value=self.root), \
+                    patch("cgroup_run.subprocess.run", side_effect=fake_run):
+                self.assertEqual(outer(platform), 0)
+            self.assertEqual(len(launched), 1)
+            profile_flags = [x for x in launched[0] if x.startswith("--setenv=CARGO_PROFILE_")]
+            self.assertEqual(set(profile_flags), {"--setenv=CARGO_PROFILE_DEV_DEBUG=0",
+                                                 "--setenv=CARGO_PROFILE_TEST_DEBUG=0"})
 
 if __name__ == "__main__":
     unittest.main()

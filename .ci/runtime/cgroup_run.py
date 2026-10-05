@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
-from runtime_common import write_json
+from runtime_common import RUST_PROFILE_OVERRIDES, write_json
 MEMORY = 6 * 1024 ** 3
 TASKS = 512
 
@@ -98,6 +98,8 @@ def outer(platform):
                      "PYTHONDONTWRITEBYTECODE": "1", "CARGO_BUILD_JOBS": "2", "CARGO_TERM_COLOR": "never",
                      "RAYON_NUM_THREADS": "2", "CMAKE_BUILD_PARALLEL_LEVEL": "2",
                      "RUST_TEST_THREADS": "1", "CARGO_INCREMENTAL": "0"})
+    # Debug information only: retain optimization, assertions and release/custom profiles.
+    exported.update(RUST_PROFILE_OVERRIDES)
     folders = {"CARGO_HOME": "build/cargo-home", "CARGO_TARGET_DIR": "build/target",
                "GRADLE_USER_HOME": "build/gradle-home", "TMPDIR": "build/tmp", "ANDROID_USER_HOME": "build/android-user-home",
                "XDG_CACHE_HOME": "build/xdg-cache", "XDG_CONFIG_HOME": "build/xdg-config",

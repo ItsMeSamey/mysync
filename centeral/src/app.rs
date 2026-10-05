@@ -1480,7 +1480,7 @@ fn view_welcome(state: &State) -> Element<'_, Message> {
         text("Centeral").size(34),
         text("Connect your apps, files, and devices privately.")
             .size(15)
-            .style(text::secondary),
+            .style(muted_text_style),
         Space::new().height(16),
         button("Create account")
             .style(button::primary)
@@ -1514,7 +1514,7 @@ fn view_welcome(state: &State) -> Element<'_, Message> {
     let content = if let Some((message, success)) = &state.status {
         content.push(
             container(text(message).size(12).style(if *success {
-                text::secondary
+                muted_text_style
             } else {
                 text::danger
             }))
@@ -1597,7 +1597,7 @@ fn view_topbar(state: &State, compact: bool) -> Element<'_, Message> {
             if compact {
                 text("").size(1)
             } else {
-                text(identity).size(12).style(text::secondary)
+                text(identity).size(12).style(muted_text_style)
             },
             circle_label(initials(&state.public_key), 28.0)
         ]
@@ -1799,7 +1799,7 @@ fn view_page(state: &State, compact: bool) -> Element<'_, Message> {
     if let Some((message, success)) = &state.status {
         page = page.push(
             container(text(message).size(12).style(if *success {
-                text::secondary
+                muted_text_style
             } else {
                 text::danger
             }))
@@ -1858,7 +1858,7 @@ fn runtime_health_banner(state: &State) -> Option<Element<'_, Message>> {
             row![
                 column![
                     text(title).size(13),
-                    text(detail).size(11).style(text::secondary)
+                    text(detail).size(11).style(muted_text_style)
                 ]
                 .spacing(3)
                 .width(Length::Fill),
@@ -1994,7 +1994,7 @@ fn view_apps(state: &State, compact: bool) -> Element<'_, Message> {
     let mut drive_list = column![
         text(format!("HYPERDRIVES · {}", drives.len()))
             .size(11)
-            .style(text::secondary)
+            .style(muted_text_style)
     ]
     .spacing(2);
     for drive in drives {
@@ -2009,7 +2009,7 @@ fn view_apps(state: &State, compact: bool) -> Element<'_, Message> {
                         short_key(&drive.public_key)
                     ))
                     .size(11)
-                    .style(text::secondary),
+                    .style(muted_text_style),
                 ]
                 .spacing(2),
             ]
@@ -2100,7 +2100,7 @@ fn app_detail<'a>(
                         short_key(&resource.public_key),
                     ))
                     .size(11)
-                    .style(text::secondary),
+                    .style(muted_text_style),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
@@ -2288,7 +2288,7 @@ fn group_detail<'a>(state: &'a State, group: &'a GroupRecord) -> Element<'a, Mes
                 .size(13),
                 text(short_key(&member.public_key))
                     .size(11)
-                    .style(text::secondary),
+                    .style(muted_text_style),
                 roles
             ]
             .spacing(7)
@@ -2687,7 +2687,7 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                 .to_string()
             )
             .size(11)
-            .style(text::secondary),
+            .style(muted_text_style),
         ],
         text_input("Search requests…", &state.account_search)
             .on_input(Message::AccountSearchChanged)
@@ -2713,7 +2713,7 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                     text(&request.device_name).size(13),
                     text(format!("{} · New device", request.platform))
                         .size(11)
-                        .style(text::secondary),
+                        .style(muted_text_style),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
@@ -2757,7 +2757,7 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                     text(short_key(&request.public_key)).size(13),
                     text(request.message.as_deref().unwrap_or("Incoming request"))
                         .size(11)
-                        .style(text::secondary),
+                        .style(muted_text_style),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
@@ -2794,7 +2794,7 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
 
 fn device_row(device: &DeviceRecord) -> Element<'_, Message> {
     let action: Element<'_, Message> = if device.current {
-        text("Current").size(12).style(text::secondary).into()
+        text("Current").size(12).style(muted_text_style).into()
     } else {
         button("Remove")
             .style(button::text)
@@ -2822,7 +2822,7 @@ fn device_row(device: &DeviceRecord) -> Element<'_, Message> {
                 relative_time(device.last_seen_at)
             ))
             .size(11)
-            .style(text::secondary)
+            .style(muted_text_style)
         ]
         .spacing(2)
         .width(Length::Fill),
@@ -3053,10 +3053,10 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             (
                 title,
                 column![
-                    text(detail).size(12).style(text::secondary),
+                    text(detail).size(12).style(muted_text_style),
                     text("This action is applied immediately and may disconnect active sessions.")
                         .size(11)
-                        .style(text::secondary),
+                        .style(muted_text_style),
                 ]
                 .spacing(8)
                 .into(),
@@ -3072,7 +3072,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             "Log out?",
             text("Local data stays on this device.")
                 .size(12)
-                .style(text::secondary)
+                .style(muted_text_style)
                 .into(),
             button("Log out")
                 .style(button::danger)
@@ -3135,7 +3135,7 @@ fn export_secret_modal(state: &State) -> Element<'_, Message> {
     } else {
         text("Keep it offline. Never share it as your connection ID.")
             .size(12)
-            .style(text::secondary)
+            .style(muted_text_style)
             .into()
     }
 }
@@ -3149,13 +3149,13 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
                 text(invite.remaining_label()).size(11).style(if invite.expired() {
                     text::danger
                 } else {
-                    text::secondary
+                    muted_text_style
                 }),
                 text(
                     "This invite is not usable until peer networking recovers. Its code and QR are hidden while offline.",
                 )
                 .size(11)
-                .style(text::secondary),
+                .style(muted_text_style),
             ]
             .spacing(8)
             .into();
@@ -3179,10 +3179,10 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
                 text(invite.remaining_label()).size(11).style(if expired {
                     text::danger
                 } else {
-                    text::secondary
+                    muted_text_style
                 }),
                 Space::new().width(Length::Fill),
-                text("Single use").size(11).style(text::secondary),
+                text("Single use").size(11).style(muted_text_style),
             ]
             .align_y(alignment::Vertical::Center),
             row![
@@ -3208,7 +3208,7 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
                     "Scan the QR for direct endpoint hints, or enter the code on the other device.",
                 )
                 .size(11)
-                .style(text::secondary)
+                .style(muted_text_style)
             },
         ]
         .spacing(8)
@@ -3218,7 +3218,7 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
             text("Peer networking is not ready yet.").size(12),
             text("Device invites are only created when the peer network is online, so every displayed QR is immediately usable.")
                 .size(11)
-                .style(text::secondary),
+                .style(muted_text_style),
         ]
         .spacing(8)
         .into()
@@ -3227,7 +3227,7 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
             text("Create a single-use invite for another device.").size(12),
             text("It expires after 15 minutes and includes authenticated direct endpoint hints plus DHT fallback.")
                 .size(11)
-                .style(text::secondary),
+                .style(muted_text_style),
         ]
         .spacing(8)
         .into()
@@ -3518,7 +3518,8 @@ fn ui_tones(theme: &Theme) -> UiTones {
     let palette = theme.extended_palette();
     let canvas = palette.background.base.color;
     let text = palette.background.base.text;
-    let muted = mix_color(text, canvas, if palette.is_dark { 0.44 } else { 0.48 });
+    // Keep normal text above 4.5:1 on the neutral canvas and raised surfaces.
+    let muted = mix_color(text, canvas, if palette.is_dark { 0.25 } else { 0.38 });
     let line = mix_color(text, canvas, if palette.is_dark { 0.80 } else { 0.84 });
     UiTones {
         surface: palette.background.weakest.color,

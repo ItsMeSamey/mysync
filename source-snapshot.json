@@ -16,24 +16,24 @@
       "sha256": "bf8028621edc1d9662bd7b9da24d5903e370488e0b91f838fdb3c2b5702441db"
     },
     {
-      "bytes": 6189,
+      "bytes": 6237,
       "path": ".github/workflows/runtime-build.yml",
-      "sha256": "daf203946a0d5c6a5491647d825451f459a88039cc06792081e2d9b0f45b6394"
+      "sha256": "b9bad881ec84d2dc658b6fceb90f0f7298ba04abacb53de5f270f1c56db9e082"
     },
     {
-      "bytes": 8982,
+      "bytes": 9141,
       "path": ".ci/runtime/cgroup_run.py",
-      "sha256": "5acea11d7335a4c59a57691062a85f9cede0ecba93756575d16effad163528cc"
+      "sha256": "d283cc84262c745637faef8deb3972be4376dc0e6a997ee2b3dae9b462f8caad"
     },
     {
-      "bytes": 7113,
+      "bytes": 7415,
       "path": ".ci/runtime/runtime_qualify.py",
-      "sha256": "7e455cfd6f8b91714fbf5df8b17e99e17b7f2245d4a07161d60a56d0ab3808c7"
+      "sha256": "bb90929b77df5f9c03a1222457a0118f6d5cc52b1a815ce507230791c848433e"
     },
     {
-      "bytes": 3740,
+      "bytes": 4343,
       "path": ".ci/runtime/runtime_common.py",
-      "sha256": "b8416bbb4fde4b6813ed89737f961cadd24e5f23d1f945f0a505c6ac2ea93cfa"
+      "sha256": "a9072ed3b1800e71efbdcaa25b814964e8b36aea3882053d3a18fd0bcad8aad1"
     },
     {
       "bytes": 2720,
@@ -41,9 +41,9 @@
       "sha256": "bdd71a7d8047ee14ad328bbeda0fd3cea1df3a0f8fd99d75cb07dcdf1d7a9266"
     },
     {
-      "bytes": 8230,
+      "bytes": 12506,
       "path": ".ci/runtime/test_runtime_helpers.py",
-      "sha256": "0fa447b61e16d008b87a2109bfa7ead5e92bb842d3536b87333d8d56972eebfe"
+      "sha256": "5e76b0a7c908392f35fd97d15b29a56ec9f20ec5157178aa1208eeabb74fb349"
     },
     {
       "bytes": 20781,
@@ -2956,11 +2956,11 @@
       "sha256": "c491bac1d3057ff59c97b7ccdd97d98bc715edc218eb5cf49614149a6f076e56"
     },
     {
-      "bytes": 145411,
+      "bytes": 145515,
       "executable": false,
       "path": "centeral/src/app.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "6a327ac650caef7d004c432a23ded5131155456eb39348711dd96ca0ea7d29e3"
+      "sha256": "4e368e679f595de684211003f63bf66439b1ede3d1ac5e48bbc54053c2387863"
     },
     {
       "bytes": 26249,
@@ -2984,11 +2984,11 @@
       "sha256": "b8576b0d1655bc28a834d6eebbb11e3e89fdf89af4bcb2bed151c8d0d30912ff"
     },
     {
-      "bytes": 1368,
+      "bytes": 1395,
       "executable": false,
       "path": "centeral/src/main.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "53481a1273ed8376d9be6a4f9eb98db450ced8edbec6b93bbd5b3ebc013f1305"
+      "sha256": "cb780e553dd41fe0ce9dafda8656c8778821e5ed90f34e8f337e1fcf535a3b59"
     },
     {
       "bytes": 25174,
@@ -3334,11 +3334,11 @@
       "sha256": "c36f4517b215388d850527f8c40d1035d8fc06bf78d5d0774b75f7c127857a16"
     },
     {
-      "bytes": 1140,
+      "bytes": 1139,
       "executable": false,
       "path": "centeralssh/src/main.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "cb38759bdd49f9f1d03a06dfaee7fa3afb55110c3889767a0f19176ba771266d"
+      "sha256": "5e5de5a6d2e22db8e829c457efff40d3f5324b26da164602cf66642a9c10909e"
     },
     {
       "bytes": 10144,
@@ -3348,11 +3348,11 @@
       "sha256": "c7187f1cd3e1a7905b38bb0496421f871013fc55033f1b7b455b77c896a4cec9"
     },
     {
-      "bytes": 39020,
+      "bytes": 41030,
       "executable": false,
       "path": "centeralssh/src/ui.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "7a2a41fd427c8f72fc271309f7b7c37b5da5814d27350f7019224432bb760bf7"
+      "sha256": "95ac84832144b0e1527a75f50b617fcfee9685d33cd18609e4183cc03df25117"
     },
     {
       "bytes": 738,
@@ -3614,11 +3614,11 @@
       "sha256": "2722123e7d96d15f29d1ffabf3b9682b167093e910a1921e6d5a41b566f66325"
     },
     {
-      "bytes": 513,
+      "bytes": 544,
       "executable": false,
       "path": "centeralsync/src/main.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "936f63314c414489d298ff4fdd645c229c6a081438a5203cb255452c741c6098"
+      "sha256": "f4b9128949bda55dcdaf8738581b1a4316f4efb8954bea6822499ede93433040"
     },
     {
       "bytes": 35799,
@@ -3633,15 +3633,15 @@
   "projects": {
     "centeral": {
       "head": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
-      "tracked_diff_sha256": "3ebf8090c10d0d87025a32f7f318cfbea237a871d0682ad03f1a5a6a9df37516"
+      "tracked_diff_sha256": "882c2a0d94f1bf17997be2088e591fb2cb914745159cc8bfdcaf0426a8985fe7"
     },
     "centeralssh": {
       "head": "b25b6d0b83d668844ecbc57b1e00345cd951c825",
-      "tracked_diff_sha256": "f328cc567f7636613f7cb69fc70ec6a2ad64d8f0e3f84310faded70b3369ceb5"
+      "tracked_diff_sha256": "e60311eefb260249dba3dda80f31c90acf9ec8383e27d45cd52b4bfebb867e9d"
     },
     "centeralsync": {
       "head": "7cefe507202f827b2f1e1043b70476360d473b7c",
-      "tracked_diff_sha256": "13479b34a9ec4850e51111395c0a2da72376a78313019e1cc9a39f71467bfa67"
+      "tracked_diff_sha256": "a43c55cb439eae877a5961acebd8edb7adc0a843a02a90f5ee92bd3356ac4bf2"
     }
   },
   "scope": "Faithful dirty source snapshot for Linux/Android builds and tests, with exported artifacts for separate physical runtime qualification; no app source or dependency transformation."

@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
-from runtime_common import artifact, run_command, sha_file, write_json
+from runtime_common import RUST_PROFILE_OVERRIDES, artifact, run_command, sha_file, write_json
 from verify_runtime_snapshot import verify
 
 PACKAGES = {"centeral": ["centeral", "centeral-core", "centeral-sdk", "centeral-android-bridge"],
@@ -103,6 +103,9 @@ def main(platform):
     code = 1
     before = None
     try:
+        record["rust_profile_overrides"] = {key: os.environ.get(key) for key in RUST_PROFILE_OVERRIDES}
+        if record["rust_profile_overrides"] != RUST_PROFILE_OVERRIDES:
+            raise RuntimeError("required hosted Rust dev/test debug-info overrides were not exported")
         before = verify(root)
         record["source_before"] = before
         record["origin"] = origin(root)

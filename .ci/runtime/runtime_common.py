@@ -4,8 +4,16 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
+
+RUST_PROFILE_OVERRIDES = {"CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0"}
+
+def filesystem_space(root):
+    usage = shutil.disk_usage(root)
+    return {"path": ".", "total_bytes": usage.total,
+            "used_bytes": usage.used, "free_bytes": usage.free}
 
 def sha_file(path):
     digest = hashlib.sha256()
@@ -38,6 +46,7 @@ def run_command(name, argv, cwd=None, timeout=2400, env=None, input_data=None):
     child = None
     timed_out = False
     try:
+        record["filesystem_before"] = filesystem_space(root)
         with log.open("xb") as stream:
             child = subprocess.Popen(list(map(str, argv)), cwd=cwd or root, env=env,
                                      stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
@@ -64,12 +73,17 @@ def run_command(name, argv, cwd=None, timeout=2400, env=None, input_data=None):
     # Preserve the real exit/signal before log hashing or any post-check can fail.
     write_json(evidence / (name + ".child-exit.json"), dict(record))
     try:
+        record["filesystem_after"] = filesystem_space(root)
+    except Exception as space_error:
+        record["filesystem_after_error"] = type(space_error).__name__ + ": " + str(space_error)
+    try:
         record["log_sha256"] = sha_file(log)
     except Exception as hash_error:
         record["log_hash_error"] = type(hash_error).__name__ + ": " + str(hash_error)
     write_json(evidence / (name + ".json"), record)
     print("END " + name + " exit=" + str(record["exit_code"]), flush=True)
-    if record["exit_code"] != 0 or timed_out or "error" in record or "log_hash_error" in record:
+    if (record["exit_code"] != 0 or timed_out or "error" in record
+            or "log_hash_error" in record or "filesystem_after_error" in record):
         if log.is_file():
             with log.open("rb") as stream:
                 stream.seek(max(0, log.stat().st_size - 16000))

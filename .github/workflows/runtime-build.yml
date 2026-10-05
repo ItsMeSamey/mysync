@@ -84,10 +84,10 @@ jobs:
             build/target
             build/gradle-home/caches
             build/gradle-home/wrapper
-          key: qualification-v1-${{ runner.os }}-${{ matrix.platform }}-rust1.99.0-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('source-snapshot.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: qualification-v2-dev-test-debug0-${{ runner.os }}-${{ matrix.platform }}-rust1.99.0-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('source-snapshot.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            qualification-v1-${{ runner.os }}-${{ matrix.platform }}-rust1.99.0-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('source-snapshot.json') }}-
-            qualification-v1-${{ runner.os }}-${{ matrix.platform }}-rust1.99.0-${{ hashFiles('**/Cargo.lock') }}-
+            qualification-v2-dev-test-debug0-${{ runner.os }}-${{ matrix.platform }}-rust1.99.0-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('source-snapshot.json') }}-
+            qualification-v2-dev-test-debug0-${{ runner.os }}-${{ matrix.platform }}-rust1.99.0-${{ hashFiles('**/Cargo.lock') }}-
       - name: Check lightweight qualification regressions
         run: python3 -B .ci/runtime/test_runtime_helpers.py
       - name: Build and test inside verified private hard cgroup

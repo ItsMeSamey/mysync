@@ -805,6 +805,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    const LOCAL_TEST_PUBLIC_KEY: [u8; 32] = [43; 32];
+
     struct TestDir(PathBuf);
 
     impl TestDir {
@@ -837,7 +839,7 @@ mod tests {
                 .block_on(centeral::service::start_with_identity_at(
                     path.join("data"),
                     None,
-                    None,
+                    Some(hex::encode(LOCAL_TEST_PUBLIC_KEY)),
                     &mobile.endpoint_path,
                 ))
                 .unwrap(),
@@ -968,10 +970,22 @@ mod tests {
             ))
             .unwrap();
         std::fs::copy(&replacement_endpoint, &mobile.endpoint_path).unwrap();
+        let replacement_key = mobile.runtime.block_on(async {
+            let client =
+                centeral_sdk::Client::connect_to("replacement.test", &mobile.endpoint_path)
+                    .await
+                    .unwrap();
+            client.identity().await.unwrap().0
+        });
+        assert_eq!(replacement_key, hex::encode([44; 32]));
         let response = context
             .execute("interleaving.test".into(), Request::GetIdentity)
             .unwrap();
-        assert!(matches!(response, Response::Identity { public_key, .. } if public_key.is_empty()));
+        let Response::Identity { public_key, .. } = response else {
+            panic!("expected admitted provider identity, got {response:?}");
+        };
+        assert_eq!(public_key, hex::encode(LOCAL_TEST_PUBLIC_KEY));
+        assert_ne!(public_key, replacement_key);
         drop(replacement);
     }
 

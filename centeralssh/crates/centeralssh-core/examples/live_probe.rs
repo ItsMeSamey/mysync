@@ -146,7 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::future::pending::<()>().await;
         }
         "serve" => {
-            let keypair = centeral::account::load_keypair().ok_or("Centeral account not found")?;
+            let keypair = centeral::account::load_keypair()?.ok_or("Centeral account not found")?;
             let network = centeral::net::start(keypair).await?;
             let _runtime = centeral::service::start(root, Some(network)).await?;
             std::future::pending::<()>().await;

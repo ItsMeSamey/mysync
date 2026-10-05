@@ -2984,11 +2984,11 @@
       "sha256": "b8576b0d1655bc28a834d6eebbb11e3e89fdf89af4bcb2bed151c8d0d30912ff"
     },
     {
-      "bytes": 1458,
+      "bytes": 1368,
       "executable": false,
       "path": "centeral/src/main.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "e779bd461cbfa15ea8dbadafed1e1281da80a7c5d6191b58b7c00a030ec09f1b"
+      "sha256": "53481a1273ed8376d9be6a4f9eb98db450ced8edbec6b93bbd5b3ebc013f1305"
     },
     {
       "bytes": 25174,
@@ -3061,11 +3061,11 @@
       "sha256": "f529f77319c069ec689ae3067035205be966dd428d57bc0e7e739e0f5f1de03e"
     },
     {
-      "bytes": 138027,
+      "bytes": 138043,
       "executable": false,
       "path": "centeralssh/Cargo.lock",
       "provenance": "tracked live working-tree source",
-      "sha256": "9f058a7f3c0e15507378a1a4143e384b6252e8b99bb4a0dc5fdb14678456b3aa"
+      "sha256": "e9e2a7d6f0c463a2ff3e19a20b27fc0257a747c2d065c3b4d441f79a238e0449"
     },
     {
       "bytes": 745,
@@ -3306,18 +3306,18 @@
       "sha256": "02a18f8839f1ae2768e6afbd1d5b2ff0c717eb288697a752afbc5790a3fe86ec"
     },
     {
-      "bytes": 484,
+      "bytes": 514,
       "executable": false,
       "path": "centeralssh/crates/centeralssh-core/Cargo.toml",
       "provenance": "tracked live working-tree source",
-      "sha256": "2d290134ec5f6ed839ed6adee08c127ef9bf7851bb5a2cfab4314b7a1acd71b8"
+      "sha256": "ea6f7adcb294ee183af757ad25e9ed86ce631ca1129e9b3a5e37b9f5caaaafaf"
     },
     {
-      "bytes": 8307,
+      "bytes": 8308,
       "executable": false,
       "path": "centeralssh/crates/centeralssh-core/examples/live_probe.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "d9bbd9cd8e7cf2a36fa84d2ccf18085767824cc39ee70147135ee8ea113b937f"
+      "sha256": "d742435f72a0bf519e60157734a2c4d8a607743e1a9b65fecdd651f1531ebaeb"
     },
     {
       "bytes": 29956,
@@ -3633,11 +3633,11 @@
   "projects": {
     "centeral": {
       "head": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
-      "tracked_diff_sha256": "23ab1ff7c173dc33bd0a72cfbb7b571f25026ffffdb5cb5a62ead09461ca1700"
+      "tracked_diff_sha256": "cff8474a2a0570beb7d5a4dfd23d3c19404ace7954506c4195112032852bca6d"
     },
     "centeralssh": {
       "head": "b25b6d0b83d668844ecbc57b1e00345cd951c825",
-      "tracked_diff_sha256": "b4b9e003e2af36a647293c4ded0aa6e3dc82ad73bcc47ff0717d602cc81038ca"
+      "tracked_diff_sha256": "dbf606062bd2889bdcd6ff2ee3740b83a095e549b262fd58de0de70f6efce538"
     },
     "centeralsync": {
       "head": "7cefe507202f827b2f1e1043b70476360d473b7c",

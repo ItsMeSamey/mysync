@@ -16,7 +16,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 base64 = "0.22"
-centeral = { path = "../../../centeral", default-features = false }
+centeral = { path = "../../../centeral", default-features = false, features = ["local-account"] }
 peeroxide = { path = "../../../centeral/crates/peeroxide/peeroxide" }
 tokio.workspace = true
 tempfile = "3"

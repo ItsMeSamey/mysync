@@ -46,14 +46,14 @@
       "sha256": "224c753886ed14eb70cffe2742536c032c579cd66f0be07662835cc8b5427afc"
     },
     {
-      "bytes": 20256,
+      "bytes": 20272,
       "path": ".ci/runtime/android_build.py",
-      "sha256": "ff2b1eee28fe0e7cd148d666faeade8fa20188c1a23073a7887f2aa724e33e81"
+      "sha256": "7768a0ab465665cb0ffbca1fe139a276cf6cda12b85569942ba4d3ab5e647505"
     },
     {
-      "bytes": 6664,
+      "bytes": 7309,
       "path": ".ci/runtime/android_dependency_receipts.init.gradle",
-      "sha256": "1012f8883b919c00af42b32f1bc54b53bb445cd1963f784ffc686448f550656e"
+      "sha256": "7a45fa994c7d419a78f21f4a5735db52b366c395128ee4a7f0f618d4c927cdee"
     }
   ],
   "dependency_provenance": {

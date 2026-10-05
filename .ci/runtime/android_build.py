@@ -259,7 +259,7 @@ def run(root: Path, evidence: Path) -> dict:
             android = project_dir / "android"
             common = [
                 gradle, "--project-dir", str(android), "--no-daemon", "--max-workers=2",
-                "--no-configuration-cache", "--no-build-cache", "--console=plain",
+                "--no-configuration-cache", "--no-build-cache", "--console=plain", "--stacktrace",
                 "-Dorg.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=512m -XX:ActiveProcessorCount=2 -Dfile.encoding=UTF-8",
                 "-Dorg.gradle.parallel=false", "-Pkotlin.compiler.execution.strategy=in-process",
                 "-Pkotlin.incremental=false", "-PcenteralAndroidAbi=arm64-v8a",

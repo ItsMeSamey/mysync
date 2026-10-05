@@ -24,6 +24,7 @@ def output = new File(outputName)
 output.parentFile.mkdirs()
 def monitor = new Object()
 def artifactHashes = [:]
+def artifactListeners = Collections.newSetFromMap(new IdentityHashMap<ResolvableDependencies, Boolean>())
 def emit = { Map entry ->
     synchronized (monitor) {
         output.append(JsonOutput.toJson(entry) + '\n', 'UTF-8')
@@ -62,6 +63,19 @@ def hashArtifact = { File file ->
             artifactHashes[key] = digest.digest().encodeHex().toString()
         }
         return artifactHashes[key]
+    }
+}
+
+def recordArtifacts = { ResolvableDependencies dependencies ->
+    dependencies.artifacts.artifacts.each { resolved ->
+        def id = resolved.id.componentIdentifier
+        def file = resolved.file
+        emit([type: 'artifact', configuration: dependencies.path,
+              component: id.displayName,
+              group: id instanceof ModuleComponentIdentifier ? id.group : null,
+              module: id instanceof ModuleComponentIdentifier ? id.module : null,
+              version: id instanceof ModuleComponentIdentifier ? id.version : null,
+              filename: file.name, bytes: file.length(), sha256: hashArtifact(file)])
     }
 }
 
@@ -113,6 +127,16 @@ gradle.addListener(new DependencyResolutionListener() {
         dependencies.dependencyConstraints.each { constraint ->
             checkRichVersion(constraint.versionConstraint, dependencies.path)
         }
+        // Artifact transforms can resolve another configuration. A configuration-local
+        // callback runs after the global listener has returned, avoiding reentrant
+        // global notification while retaining the resolving project's model context.
+        synchronized (monitor) {
+            if (artifactListeners.add(dependencies)) {
+                dependencies.afterResolve { ResolvableDependencies resolved ->
+                    recordArtifacts(resolved)
+                }
+            }
+        }
     }
     void afterResolve(ResolvableDependencies dependencies) {
         dependencies.resolutionResult.allComponents.each { component ->
@@ -122,16 +146,6 @@ gradle.addListener(new DependencyResolutionListener() {
                 emit([type: 'component', configuration: dependencies.path,
                       group: id.group, module: id.module, version: id.version])
             }
-        }
-        dependencies.artifacts.artifacts.each { resolved ->
-            def id = resolved.id.componentIdentifier
-            def file = resolved.file
-            emit([type: 'artifact', configuration: dependencies.path,
-                  component: id.displayName,
-                  group: id instanceof ModuleComponentIdentifier ? id.group : null,
-                  module: id instanceof ModuleComponentIdentifier ? id.module : null,
-                  version: id instanceof ModuleComponentIdentifier ? id.version : null,
-                  filename: file.name, bytes: file.length(), sha256: hashArtifact(file)])
         }
     }
 })

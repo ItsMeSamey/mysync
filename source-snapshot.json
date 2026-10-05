@@ -1,9 +1,9 @@
 {
   "auxiliary_files": [
     {
-      "bytes": 1968,
+      "bytes": 4472,
       "path": ".github/workflows/native-build.yml",
-      "sha256": "b902d3be6d14bcfc852d459ca10c37176a6fd3680fa167d233fb491b7359ba6a"
+      "sha256": "9243323e7e210c3ee96ac0825714f2f238fd6213f56c8f113fc600e552211910"
     },
     {
       "bytes": 1654,
@@ -3348,11 +3348,11 @@
       "sha256": "0835740371ebd758aae89d43f46d5af4651015101d6ed02b52d0ba73570474f1"
     },
     {
-      "bytes": 27167,
+      "bytes": 39020,
       "executable": false,
       "path": "centeralssh/src/ui.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "45bad85187ce1cfa66b265cc26c8571640ad128286da47ff10715e251b525c90"
+      "sha256": "7a2a41fd427c8f72fc271309f7b7c37b5da5814d27350f7019224432bb760bf7"
     },
     {
       "bytes": 738,
@@ -3602,7 +3602,7 @@
     },
     "centeralssh": {
       "head": "b25b6d0b83d668844ecbc57b1e00345cd951c825",
-      "tracked_diff_sha256": "a0ba98ad18bfaaf45a045372b5779a94f918f722e8c17912d641a9e3095cf0bb"
+      "tracked_diff_sha256": "d3e082abe5652ccbfd1712125af29cfeaa519596bbed9d9eb8fc8ee74752c8fb"
     },
     "centeralsync": {
       "head": "7cefe507202f827b2f1e1043b70476360d473b7c",

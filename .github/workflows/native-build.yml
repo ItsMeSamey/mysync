@@ -27,11 +27,39 @@ jobs:
         with:
           toolchain: '1.99.0'
       - name: Verify captured source
+        id: source-before
         run: python verify_snapshot.py
       - name: Record native toolchain
         run: |
           rustc -vV
           cargo --version
+      - name: Restore exact-dependency native cache
+        id: cache
+        if: vars.QUALIFICATION_DISABLE_CACHE != 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # official v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            build/release
+          # Continue the same qualification/native branch to reuse its cache.
+          key: native-v1-${{ matrix.os }}-${{ runner.arch }}-rust1.99.0-${{ github.ref }}-${{ hashFiles('centeral/Cargo.lock', 'centeralssh/Cargo.lock', 'centeralsync/Cargo.lock') }}-${{ hashFiles('source-snapshot.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            native-v1-${{ matrix.os }}-${{ runner.arch }}-rust1.99.0-${{ github.ref }}-${{ hashFiles('centeral/Cargo.lock', 'centeralssh/Cargo.lock', 'centeralsync/Cargo.lock') }}-${{ hashFiles('source-snapshot.json') }}-
+            native-v1-${{ matrix.os }}-${{ runner.arch }}-rust1.99.0-${{ github.ref }}-${{ hashFiles('centeral/Cargo.lock', 'centeralssh/Cargo.lock', 'centeralsync/Cargo.lock') }}-
+      - name: Rebuild every local package from captured source
+        shell: python {0}
+        run: |
+          import pathlib, subprocess, tomllib
+          for project in ('centeral', 'centeralssh', 'centeralsync'):
+              lock = tomllib.loads(pathlib.Path(project, 'Cargo.lock').read_text(encoding='utf-8'))
+              packages = sorted(f"{p['name']}@{p['version']}" for p in lock['package'] if 'source' not in p)
+              if not packages:
+                  raise RuntimeError(f'No local packages found in {project}/Cargo.lock')
+              command = ['cargo', 'clean', '--release', '--locked', '--manifest-path', project + '/Cargo.toml']
+              for package in packages:
+                  command += ['-p', package]
+              subprocess.run(command, check=True)
       - name: Build provider desktop and TUI
         run: cargo build --release --locked --manifest-path centeral/Cargo.toml -p centeral --bins
       - name: Build CenteralSSH desktop and CLI
@@ -39,7 +67,18 @@ jobs:
       - name: Build CenteralSync desktop
         run: cargo build --release --locked --manifest-path centeralsync/Cargo.toml -p centeralsync --bin centeralsync
       - name: Verify source stayed exact
+        id: source-after
+        if: always() && steps.source-before.outcome == 'success'
         run: python verify_snapshot.py
+      - name: Preserve dependency cache even on compilation failure
+        if: always() && vars.QUALIFICATION_DISABLE_CACHE != 'true' && steps.cache.outputs.cache-primary-key != '' && steps.source-after.outcome == 'success'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # official v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            build/release
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-binaries-${{ matrix.os }}-${{ github.sha }}

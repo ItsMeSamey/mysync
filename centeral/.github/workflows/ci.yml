@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          node-version: '24'
+      - name: Install Linux JavaScript test oracles
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          (cd crates/hyperbee/tests/common/js && npm ci --no-audit --no-fund && node index.js)
+          (cd crates/peeroxide/tests/node && npm ci --no-audit --no-fund)
+      - name: Check repository hygiene
+        run: python scripts/check_repo_hygiene.py
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check Peeroxide formatting
+        run: cargo fmt --manifest-path crates/peeroxide/Cargo.toml --all -- --check
+      # Hypercore, Hyperbee, Hyperdrive, and Peeroxide are imported upstream
+      # histories. Keep them in the build/test graph, but do not make a new
+      # Clippy release's advisory lints fatal to Centeral's CI.
+      - name: Lint Centeral crates
+        run: >-
+          cargo clippy
+          -p centeral
+          -p centeral-core
+          -p centeral-sdk
+          -p centeral-android-bridge
+          --all-targets
+          --all-features
+          --no-deps
+          -- -D warnings
+      - name: Reject production panic paths
+        run: |
+          cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --lib --bins --no-deps -- -A warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented
+          cargo clippy -p hypercore -p hyperbee -p hyperdrive-rs --lib --no-default-features --features hypercore/tokio,hypercore/sparse,hypercore/replication,hypercore/shared-core,hypercore/cache --no-deps -- -A warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented
+          cargo clippy --manifest-path crates/peeroxide/Cargo.toml --workspace --lib --bins --locked -- -A warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented
+      # Hypercore exposes Tokio and async-std as alternative runtimes; enabling
+      # every feature at once is intentionally invalid in random-access-disk.
+      - name: Check lean workspace
+        run: |
+          cargo check -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features
+          cargo check -p hypercore --all-targets --no-default-features --features tokio,sparse,replication,shared-core,cache
+          cargo check -p hyperbee -p hyperdrive-rs --all-targets --no-default-features
+      # Keep the normal OS matrix on the lightweight storage paths. The dedicated
+      # compatibility job below owns Corestore/RocksDB and the JS-backed fixtures.
+      - name: Test lean workspace
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-features
+          cargo test -p hypercore --no-default-features --features tokio,sparse,replication,shared-core,cache
+          cargo test -p hyperbee --lib --no-default-features
+          cargo test -p hyperdrive-rs --no-default-features
+      - name: Link lean workspace tests
+        if: matrix.os != 'ubuntu-latest'
+        run: |
+          cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-features --no-run
+          cargo test -p hypercore --no-default-features --features tokio,sparse,replication,shared-core,cache --no-run
+          cargo test -p hyperbee --lib --no-default-features --no-run
+          cargo test -p hyperdrive-rs --no-default-features --no-run
+      - name: Test portable Centeral runtime
+        if: matrix.os != 'ubuntu-latest'
+        run: cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge
+      - name: Check Peeroxide fork
+        run: cargo check --manifest-path crates/peeroxide/Cargo.toml --workspace --all-targets --locked
+      - name: Test Peeroxide fork
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --manifest-path crates/peeroxide/Cargo.toml --workspace --locked
+      - name: Link Peeroxide fork tests
+        if: matrix.os != 'ubuntu-latest'
+        run: cargo test --manifest-path crates/peeroxide/Cargo.toml --workspace --locked --no-run
+      - name: Build desktop release
+        run: cargo build --release --no-default-features --features desktop --bin centeral
+      - name: Build TUI release
+        run: cargo build --release --no-default-features --features tui --bin centeral-tui
+
+  compatibility:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: clippy
+      - name: Check Hypercore async-std runtime
+        run: >-
+          cargo check
+          -p hypercore
+          --no-default-features
+          --features async-std,sparse,replication,shared-core,cache
+      - name: Check Android-only Rust cfg
+        run: |
+          rustup target add aarch64-linux-android
+          cargo check -p centeral-android-bridge --target aarch64-linux-android
+      - name: Test pinned Holepunch JavaScript compatibility
+        run: scripts/test-holepunch-compat.sh
+      - name: Reject Corestore panic paths
+        shell: bash
+        run: |
+          rocksdb_build=$(find target/debug/build -maxdepth 3 -path '*/rust-librocksdb-sys-*/out/librocksdb.a' -printf '%T@ %h\n' | sort -nr | head -1 | cut -d' ' -f2-)
+          test -n "$rocksdb_build"
+          rocksdb_meta=${rocksdb_build%/out}/output
+          export ROCKSDB_LIB_DIR=$(grep '^cargo::metadata=root=' "$rocksdb_meta" | tail -1 | sed 's/^cargo::metadata=root=//')
+          export ROCKSDB_INCLUDE_DIR=$(grep '^cargo::metadata=include=' "$rocksdb_meta" | tail -1 | sed 's/^cargo::metadata=include=//')
+          export ROCKSDB_STATIC=1
+          test -f "$ROCKSDB_LIB_DIR/librocksdb.a"
+          test -f "$ROCKSDB_INCLUDE_DIR/rocksdb/c.h"
+          cargo clippy \
+            -p hypercore -p hyperbee -p hyperdrive-rs -p rocksdb-background \
+            --lib --no-default-features --no-deps \
+            --features hypercore/tokio,hypercore/sparse,hypercore/replication,hypercore/shared-core,hypercore/cache,hypercore/corestore,hyperbee/corestore,hyperdrive-rs/corestore \
+            -- \
+            -A warnings \
+            -D clippy::unwrap_used \
+            -D clippy::expect_used \
+            -D clippy::panic \
+            -D clippy::unreachable \
+            -D clippy::todo \
+            -D clippy::unimplemented
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - name: Install Rust Android target
+        run: rustup target add aarch64-linux-android
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+      - uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699 # v4
+      - name: Install pinned Android SDK and NDK
+        run: >-
+          sdkmanager
+          "platforms;android-37.2"
+          "build-tools;37.0.0"
+          "ndk;29.0.14206865"
+      - uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+        with:
+          gradle-version: '9.7.1'
+          cache-provider: basic
+      - name: Build and verify ARM64 debug APK
+        run: python3 build-debug.py android --arch aarch64
+      - name: Build ARM64 release APK
+        working-directory: android
+        run: >-
+          gradle
+          --no-daemon
+          --max-workers=2
+          :app:assembleRelease
+          -PcenteralAndroidAbi=arm64-v8a
+      - name: Verify ARM64 release APK
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import runpy
+
+          build = runpy.run_path('build-debug.py')
+          artifact = Path('android/app/build/outputs/apk/release/app-release-unsigned.apk')
+          build['validate_android_apk'](artifact, 'arm64-v8a')
+          build['validate_android_packaged_manifest'](
+              artifact,
+              build['android_sdk'](),
+          )
+          PY

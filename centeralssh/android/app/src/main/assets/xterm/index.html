@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <link rel="stylesheet" href="xterm.css">
+  <style>
+    :root {
+      color-scheme: dark;
+      --canvas: #111214;
+      --text: #e7e8eb;
+      --accent: #8ab4f8;
+    }
+    * { box-sizing: border-box; }
+    html, body, #terminal {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: var(--canvas);
+    }
+    #terminal { padding: 12px 10px; }
+    .xterm { height: 100%; }
+    .xterm-viewport { scrollbar-color: #2b2e34 transparent; }
+  </style>
+</head>
+<body>
+  <div id="terminal" aria-label="Remote system shell"></div>
+  <script src="xterm.js"></script>
+  <script>
+    const terminal = new Terminal({
+      cursorBlink: true,
+      cursorStyle: 'bar',
+      allowTransparency: false,
+      convertEol: true,
+      fontFamily: 'JetBrains Mono, Cascadia Code, monospace',
+      fontSize: 15,
+      lineHeight: 1.18,
+      scrollback: 10000,
+      theme: {
+        background: '#111214',
+        foreground: '#e7e8eb',
+        cursor: '#8ab4f8',
+        cursorAccent: '#111214',
+        selectionBackground: '#2a2d33',
+        black: '#111214', red: '#d96f76', green: '#7db88b', yellow: '#d49a55',
+        blue: '#8ab4f8', magenta: '#c58af9', cyan: '#76c7c0', white: '#e7e8eb',
+        brightBlack: '#737780', brightRed: '#ef8b91', brightGreen: '#95cda1',
+        brightYellow: '#e5af6d', brightBlue: '#adc9fa', brightMagenta: '#d8affb',
+        brightCyan: '#95d8d2', brightWhite: '#ffffff'
+      }
+    });
+    terminal.open(document.getElementById('terminal'));
+    function fitTerminal() {
+      const container = document.getElementById('terminal');
+      const screen = container.querySelector('.xterm-screen');
+      if (!screen) return;
+      const cellWidth = screen.getBoundingClientRect().width / terminal.cols;
+      const cellHeight = screen.getBoundingClientRect().height / terminal.rows;
+      if (!cellWidth || !cellHeight) return;
+      const cols = Math.max(2, Math.floor((container.clientWidth - 20) / cellWidth));
+      const rows = Math.max(1, Math.floor((container.clientHeight - 24) / cellHeight));
+      if (cols !== terminal.cols || rows !== terminal.rows) terminal.resize(cols, rows);
+    }
+    let pendingFit = 0;
+    function scheduleFit() {
+      if (!pendingFit) pendingFit = requestAnimationFrame(() => { pendingFit = 0; fitTerminal(); });
+    }
+    new ResizeObserver(scheduleFit).observe(document.getElementById('terminal'));
+    window.visualViewport?.addEventListener('resize', scheduleFit);
+    document.fonts.ready.then(scheduleFit);
+    scheduleFit();
+    terminal.focus();
+    terminal.onData(data => {
+      const bytes = new TextEncoder().encode(data);
+      let binary = '';
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+      CenteralTerminal.send(btoa(binary));
+    });
+    window.centeralReceive = (payload, sequence) => {
+      const binary = atob(payload);
+      const bytes = Uint8Array.from(binary, value => value.charCodeAt(0));
+      terminal.write(bytes, () => CenteralTerminal.consumed(sequence));
+    };
+    CenteralTerminal.connect();
+  </script>
+</body>
+</html>

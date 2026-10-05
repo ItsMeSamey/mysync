@@ -1,0 +1,153 @@
+# Centeral
+
+## Debug builds
+
+Use the same build entry point for every supported target:
+
+```bash
+python3 build-debug.py linux
+python3 build-debug.py windows
+python3 build-debug.py android
+```
+
+On Windows, `py -3 build-debug.py windows` works with the standard Python
+launcher.
+
+Desktop and Android builds accept `--arch x86_64` or `--arch aarch64`; Android
+defaults to ARM64 and packages only the selected ABI. The script checks Rust
+targets, cross-linkers, Java, the Android SDK, Gradle, and `cargo-ndk` before
+building.
+
+Centeral is a cross-platform management app plus a reusable Rust provider crate
+for identity, P2P discovery, synchronized application data, sharing policy, and
+encrypted service tunnels.
+
+The desktop app is an Iced 0.14 application; Android uses Jetpack Compose over
+a thin Rust JNI bridge. Local calendar, contact, photo,
+file, or database apps use [`centeral-sdk`](crates/centeral-sdk); it discovers
+the running desktop app and sends operations over authenticated local IPC.
+Protocol/storage primitives live in [`centeral-core`](crates/centeral-core).
+
+## What works
+
+- Ed25519 HyperDHT accounts with owner-only account files on Unix.
+- HyperDHT/Hyperswarm discovery and Noise-encrypted UDX connections through
+  `peeroxide`.
+- Account-scoped internal rendezvous, retained per-peer stream actors, and
+  protocol-checked message/reliable-session/datagram delivery. Applications
+  never see or manage discovery topics.
+- Hypercore 11.35.4-compatible binary logs on disk or in memory.
+- A deterministic, tombstone-aware LWW key/value model suitable for application
+  data and configuration.
+- Group, device, KV, append-log, and Hyperdrive mutation replication with
+  reconnect snapshots, deduplication, and role enforcement.
+- Account connections, mutual-connect policy, and groups with Admin, Member,
+  and Spectator roles.
+- Multi-device accounts with device discovery for apps, single-use linking
+  invites, device-specific routing, rename, and independent revocation.
+- A dedicated [`hyperdrive-rs`](https://github.com/SmallThingz/hyperdrive) crate implementing the
+  Hyperbee metadata and Hyperblobs content-core filesystem layout.
+- Authorized bidirectional TCP tunnels and framed UDP datagram relays.
+- Encrypted desktop registries, retained storage actors, real Hypercore reads
+  and writes, push peer events,
+  group membership, and tunnel service registration.
+- Opaque application IDs and application-scoped resource IDs. IDs are database
+  keys rather than parsed namespaces and are hashed before filesystem use.
+- Centralized KV, append-log, Hyperdrive, blob, reliable-message,
+  stream/datagram-session, TCP/UDP tunnel, event, and native notification APIs.
+- A responsive native Iced management interface using the operating system's
+  accent color and light/dark appearance on Linux, macOS, and Windows.
+- A Material You Android client that follows system color/appearance, scans and
+  renders device-invite QR codes, and uses the same provider protocol as desktop.
+
+## App integration
+
+```rust
+use centeral_sdk::{Client, protocol::ResourceKind};
+use std::collections::BTreeMap;
+
+# async fn example() -> centeral_sdk::Result<()> {
+let centeral = Client::connect("com.example.calendar").await?;
+centeral
+    .register_resource(
+        "events",
+        "Calendar events",
+        ResourceKind::KeyValue,
+        BTreeMap::new(),
+    )
+    .await?;
+centeral
+    .kv_put("events", "event/42", b"Lunch".to_vec())
+    .await?;
+# Ok(())
+# }
+```
+
+Registration is idempotent per `(app_id, resource_id)`. Applications can list
+connected people and groups, attach resources they own to groups, exchange
+opaque messages, and open reliable-stream or datagram sessions.
+
+## Compatibility boundary
+
+The Hypercore and Hyperswarm layers are wire-compatible with their JavaScript
+counterparts. Centeral app messages are framed JSON or explicitly framed binary
+as documented in [docs/protocol.md](docs/protocol.md). The alpha IPC schema has
+no legacy compatibility or version negotiation.
+
+`blob::FileManifest` remains a lightweight generic format. Applications needing
+native Hyperdrive semantics should use the separate `hyperdrive-rs` crate,
+which implements its Hyperbee `files` database and Hyperblobs content feed.
+
+## Develop
+
+```bash
+# Portable checks used on Linux, macOS, and Windows.
+cargo check -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features
+cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge
+cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features --no-deps -- -D warnings
+cargo run
+
+# TUI only, without pulling the desktop renderer stack.
+cargo run --no-default-features --features tui --bin centeral-tui
+
+# Linux: pinned Holepunch compatibility, including direct Corestore storage.
+scripts/test-holepunch-compat.sh
+```
+
+Hypercore's Tokio and async-std runtime features are alternatives, so do not
+enable every workspace feature at once. The CI matrix checks Linux, macOS, and
+Windows; non-Linux runners compile and link the complete workspace and execute
+the portable Centeral runtime tests, while Linux also executes the JS-backed
+workspace and Peeroxide suites. CI additionally builds pinned ARM64 Android
+debug/release APKs and validates their packaged JNI ABI. The release APK built
+in CI is an unsigned qualification artifact; production distribution must sign
+it through the release channel rather than storing signing credentials in this
+repository.
+
+### Portable offline Cargo dependencies
+
+On a machine with dependency access, package the exact Cargo dependency graph
+into one portable archive:
+
+```bash
+scripts/pack-cargo-offline.sh
+# or choose gzip / a custom destination
+scripts/pack-cargo-offline.sh /tmp/centeral-cargo-offline.tar.gz
+```
+
+The packer resolves an exact `Cargo.lock` in a temporary worktree, runs
+`cargo vendor --versioned-dirs`, and verifies the result with an empty
+`CARGO_HOME` using `cargo fetch --offline --locked`. It does not modify the
+repository. Extract the resulting archive into the same Centeral source tree;
+it supplies `Cargo.lock`, `.cargo/config.toml`, and `vendor/`, after which Cargo
+can be run with `--offline --locked`.
+
+Android build requirements and commands are in [docs/android.md](docs/android.md).
+
+
+## License
+
+Centeral is licensed under either of
+[Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+Imported forks retain their upstream copyright and license notices; see
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

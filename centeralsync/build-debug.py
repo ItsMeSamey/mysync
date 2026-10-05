@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Build a debug CenteralSync artifact for Linux, Windows, or Android."""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import re
+
+
+ROOT = Path(__file__).resolve().parent
+APP_NAME = "centeralsync"
+HAS_ANDROID_RUST = False
+ANDROID_PLATFORM = "37.1"
+ANDROID_BUILD_TOOLS = "36.0.0"
+
+
+def fail(message: str) -> "None":
+    raise SystemExit(f"error: {message}")
+
+
+def require(command: str, help_text: str) -> str:
+    path = shutil.which(command)
+    if path is None:
+        fail(f"{command!r} is required. {help_text}")
+    return path
+
+
+def run(command: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None) -> None:
+    print("+", " ".join(command), flush=True)
+    subprocess.run(command, cwd=cwd, check=True, env=env)
+
+
+def rust_target(os_name: str, arch: str) -> str:
+    cpu = {"x86_64": "x86_64", "aarch64": "aarch64"}[arch]
+    if os_name == "linux":
+        return f"{cpu}-unknown-linux-gnu"
+    if platform.system() == "Windows":
+        return f"{cpu}-pc-windows-msvc"
+    if arch == "aarch64":
+        fail("Windows ARM64 cross-compilation currently requires a Windows MSVC host")
+    return "x86_64-pc-windows-gnu"
+
+
+def ensure_rust_target(target: str) -> None:
+    require("cargo", "Install Rust from https://rustup.rs")
+    rustup = require("rustup", "Install the rustup-managed Rust toolchain")
+    installed = subprocess.run(
+        [rustup, "target", "list", "--installed"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    if target not in installed:
+        fail(f"Rust target {target} is missing; run: rustup target add {target}")
+
+
+def validate_cross_linker(os_name: str, arch: str) -> None:
+    host = platform.system()
+    host_arch = "aarch64" if platform.machine() in {"aarch64", "arm64"} else "x86_64"
+    if os_name == "windows" and host != "Windows":
+        require("x86_64-w64-mingw32-gcc", "Install the MinGW-w64 cross compiler")
+    if os_name == "linux" and host != "Linux":
+        fail("Linux cross-linking is supported from Linux hosts for now")
+    if os_name == "linux" and arch != host_arch:
+        require(f"{arch}-linux-gnu-gcc", f"Install the {arch} GNU cross compiler")
+
+
+def android_sdk() -> Path:
+    configured = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
+    if configured:
+        root = Path(configured).expanduser()
+        if root.is_dir():
+            return root
+    default_sdk = Path.home() / ".android" / "sdk"
+    if default_sdk.is_dir():
+        return default_sdk
+    properties = ROOT / "android" / "local.properties"
+    if properties.exists():
+        for line in properties.read_text(encoding="utf-8").splitlines():
+            if line.startswith("sdk.dir="):
+                root = Path(line.removeprefix("sdk.dir=").replace("\\:", ":").replace("\\\\", "\\"))
+                if root.is_dir():
+                    return root
+    fail("Android SDK not found; set ANDROID_SDK_ROOT or android/local.properties")
+
+
+def validate_android_packages(sdk: Path) -> None:
+    missing = []
+    if not (sdk / "platforms" / f"android-{ANDROID_PLATFORM}" / "android.jar").is_file():
+        missing.append(f"platforms;android-{ANDROID_PLATFORM}")
+    if not (sdk / "build-tools" / ANDROID_BUILD_TOOLS).is_dir():
+        missing.append(f"build-tools;{ANDROID_BUILD_TOOLS}")
+    license_file = sdk / "licenses" / "android-sdk-license"
+    if missing or not license_file.is_file():
+        sdkmanager = next(
+            (
+                path
+                for path in (
+                    sdk / "cmdline-tools" / "latest" / "bin" / "sdkmanager",
+                    sdk / "tools" / "bin" / "sdkmanager",
+                )
+                if path.is_file()
+            ),
+            Path("sdkmanager"),
+        )
+        packages = " ".join(f'"{package}"' for package in missing)
+        instructions = []
+        if missing:
+            instructions.append(f"{sdkmanager} {packages}")
+        if not license_file.is_file():
+            instructions.append(f"{sdkmanager} --licenses")
+        fail("Android SDK components or licenses are missing; run:\n  " + "\n  ".join(instructions))
+
+
+def java_major(java: Path) -> int | None:
+    result = subprocess.run(
+        [str(java), "-version"], capture_output=True, text=True
+    )
+    match = re.search(r'version "(\d+)', result.stderr + result.stdout)
+    return int(match.group(1)) if result.returncode == 0 and match else None
+
+
+def compatible_java_home() -> Path:
+    executable = "java.exe" if platform.system() == "Windows" else "java"
+    candidates: list[Path] = []
+    for variable in ("CENTERAL_BUILD_JAVA_HOME", "JAVA_HOME"):
+        if value := os.environ.get(variable):
+            candidates.append(Path(value).expanduser())
+    if platform.system() == "Linux":
+        for pattern in ("java-26*", "java-25*", "java-24*", "java-23*", "java-22*", "java-21*", "java-17*"):
+            candidates.extend(sorted(Path("/usr/lib/jvm").glob(pattern), reverse=True))
+    elif platform.system() == "Darwin":
+        candidates.extend([
+            Path("/Applications/Android Studio.app/Contents/jbr/Contents/Home"),
+            Path("/Applications/Android Studio.app/Contents/jre/Contents/Home"),
+        ])
+    else:
+        for variable in ("ProgramFiles", "ProgramFiles(x86)"):
+            if root := os.environ.get(variable):
+                candidates.extend(Path(root).glob("Eclipse Adoptium/jdk-21*"))
+                candidates.extend(Path(root).glob("Java/jdk-21*"))
+                candidates.extend(Path(root).glob("Android/Android Studio/jbr"))
+    if current := shutil.which("java"):
+        candidates.append(Path(current).resolve().parent.parent)
+    seen: set[Path] = set()
+    for home in candidates:
+        home = home.resolve()
+        if home in seen:
+            continue
+        seen.add(home)
+        java = home / "bin" / executable
+        major = java_major(java) if java.is_file() else None
+        if major is not None and 17 <= major <= 26:
+            return home
+    fail(
+        "Gradle 9.5 requires JDK 17 through 26; install one or set "
+        "CENTERAL_BUILD_JAVA_HOME to its directory"
+    )
+
+
+def build_android() -> Path:
+    sdk = android_sdk()
+    validate_android_packages(sdk)
+    java_home = compatible_java_home()
+    if HAS_ANDROID_RUST:
+        configured_ndk = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT")
+        bundled_ndks = sdk / "ndk"
+        has_ndk = bool(configured_ndk and Path(configured_ndk).is_dir()) or (
+            bundled_ndks.is_dir() and any(path.is_dir() for path in bundled_ndks.iterdir())
+        ) or (sdk / "ndk-bundle").is_dir()
+        if not has_ndk:
+            fail("Android NDK not found; install it with Android SDK Manager or set ANDROID_NDK_HOME")
+        require("cargo", "Install Rust from https://rustup.rs")
+        result = subprocess.run(
+            ["cargo", "ndk", "--version"], capture_output=True, text=True
+        )
+        if result.returncode != 0:
+            fail("cargo-ndk is required; run: cargo install cargo-ndk")
+        for target in ("aarch64-linux-android", "x86_64-linux-android"):
+            ensure_rust_target(target)
+    wrapper = "gradlew.bat" if platform.system() == "Windows" else "./gradlew"
+    gradle_env = os.environ.copy()
+    gradle_env["ANDROID_HOME"] = str(sdk)
+    gradle_env["ANDROID_SDK_ROOT"] = str(sdk)
+    gradle_env["JAVA_HOME"] = str(java_home)
+    gradle_env["PATH"] = str(java_home / "bin") + os.pathsep + gradle_env.get("PATH", "")
+    print(f"Using Java {java_major(java_home / 'bin' / ('java.exe' if platform.system() == 'Windows' else 'java'))}: {java_home}")
+    run([wrapper, ":app:assembleDebug", "--no-daemon"], ROOT / "android", gradle_env)
+    return ROOT / "android" / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
+
+
+def build_desktop(os_name: str, arch: str) -> Path:
+    target = rust_target(os_name, arch)
+    ensure_rust_target(target)
+    validate_cross_linker(os_name, arch)
+    build_env = os.environ.copy()
+    if os_name == "windows" and platform.system() != "Windows":
+        build_env["CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"] = "x86_64-w64-mingw32-gcc"
+    host_arch = "aarch64" if platform.machine() in {"aarch64", "arm64"} else "x86_64"
+    if os_name == "linux" and arch != host_arch:
+        build_env[f"CARGO_TARGET_{arch.upper()}_UNKNOWN_LINUX_GNU_LINKER"] = f"{arch}-linux-gnu-gcc"
+    run(["cargo", "build", "--target", target], env=build_env)
+    suffix = ".exe" if os_name == "windows" else ""
+    return ROOT / "target" / target / "debug" / f"{APP_NAME}{suffix}"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", choices=("linux", "windows", "android"))
+    parser.add_argument(
+        "--arch",
+        choices=("x86_64", "aarch64"),
+        default="aarch64" if platform.machine() in {"aarch64", "arm64"} else "x86_64",
+        help="desktop CPU architecture (Android builds a universal APK)",
+    )
+    args = parser.parse_args()
+    artifact = build_android() if args.target == "android" else build_desktop(args.target, args.arch)
+    if not artifact.exists():
+        fail(f"build completed but artifact was not found at {artifact}")
+    print(f"\nBuilt: {artifact}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)

@@ -1,0 +1,104 @@
+[package]
+name = "centeral"
+version = "0.1.0"
+edition = "2024"
+description = "P2P account creation and sharing over HyperDHT"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["desktop", "tui"]
+local-account = ["dep:directories"]
+desktop = ["local-account", "dep:iced", "dep:mundy", "dep:futures"]
+tui = ["local-account", "dep:ratatui", "dep:crossterm"]
+
+[[bin]]
+name = "centeral"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "centeral-tui"
+path = "src/bin/centeral-tui.rs"
+required-features = ["tui"]
+
+[workspace]
+members = [
+    ".",
+    "crates/centeral-android-bridge",
+    "crates/centeral-core",
+    "crates/centeral-sdk",
+    "crates/lru",
+    "crates/pretty-hash",
+    "crates/hypercore",
+    "crates/hyperbee",
+    "crates/hyperdrive",
+]
+exclude = ["crates/peeroxide", "crates/rocksdb-background"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.91"
+repository = "https://github.com/SmallThingz/centeral"
+
+# Shared by the imported Peeroxide crates when Cargo resolves them as local
+# path dependencies from this workspace. Their standalone workspace defines
+# the same inherited dependency keys.
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+
+[dependencies]
+centeral-core = { path = "crates/centeral-core" }
+centeral-sdk = { path = "crates/centeral-sdk" }
+hyperdrive-rs = { path = "crates/hyperdrive", default-features = false }
+iced = { version = "0.14", default-features = false, features = ["crisp", "linux-theme-detection", "qr_code", "svg", "tiny-skia", "tokio", "wayland", "web-colors", "wgpu", "x11"], optional = true }
+peeroxide = { path = "crates/peeroxide/peeroxide" }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+rand = "0.10"
+directories = { version = "6", optional = true }
+blake2 = "0.11"
+sha2 = "0.11"
+chacha20poly1305 = "0.11"
+futures = { version = "0.3", default-features = false, features = ["std"], optional = true }
+tracing = "0.1"
+ed25519-dalek = "3"
+mundy = { version = "0.2.3", default-features = false, features = ["accent-color", "color-scheme", "contrast", "reduced-motion"], optional = true }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"], optional = true }
+crossterm = { version = "0.29", optional = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+notify-rust = "4.18"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.android-debug]
+inherits = "dev"
+debug = 0
+strip = "debuginfo"
+incremental = false
+opt-level = 1
+panic = "abort"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# hypercore_schema only uses pretty-hash for Node display. The published 0.4.1
+# crate depends on the unsound, unmaintained failure crate even though formatting
+# itself is infallible, so keep that tiny surface local instead.
+[patch.crates-io]
+lru = { path = "crates/lru" }
+pretty-hash = { path = "crates/pretty-hash" }

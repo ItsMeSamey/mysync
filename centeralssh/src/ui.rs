@@ -1,0 +1,875 @@
+use centeral_sdk::protocol::GroupRecord;
+use centeralssh_core::{HostRecord, ServiceConfig, SshEngine};
+use futures::StreamExt;
+use iced::theme::Palette;
+use iced::widget::{
+    Space, button, checkbox, column, container, row, rule, scrollable, text, text_input,
+};
+use iced::{Border, Color, Element, Length, Shadow, Subscription, Task, Theme, Vector};
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+pub struct State {
+    hosts: Vec<HostRecord>,
+    services: Vec<ServiceConfig>,
+    groups: Vec<GroupRecord>,
+    selected: Option<(String, String, String)>,
+    creating: bool,
+    name: String,
+    selected_groups: BTreeSet<String>,
+    draft_service_id: String,
+    busy: bool,
+    online: bool,
+    error: Option<String>,
+    notice: Option<String>,
+    dark: bool,
+    accent: Color,
+}
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    Loaded(Result<Loaded, String>),
+    Select(usize),
+    Add,
+    Cancel,
+    Name(String),
+    ToggleGroup(String, bool),
+    Save,
+    Saved(Result<Loaded, String>),
+    Connect(usize),
+    Connected(Result<String, String>),
+    Remove(String),
+    Refresh,
+    Appearance(bool, Color),
+}
+
+#[derive(Clone, Debug)]
+pub struct Loaded {
+    hosts: Vec<HostRecord>,
+    services: Vec<ServiceConfig>,
+    groups: Vec<GroupRecord>,
+    online: bool,
+}
+
+pub fn boot() -> (State, Task<Message>) {
+    (
+        State {
+            hosts: vec![],
+            services: vec![],
+            groups: vec![],
+            selected: None,
+            creating: false,
+            name: String::new(),
+            selected_groups: BTreeSet::new(),
+            draft_service_id: String::new(),
+            busy: true,
+            online: false,
+            error: None,
+            notice: None,
+            dark: true,
+            accent: Theme::Dark.palette().primary,
+        },
+        Task::perform(load(true), Message::Loaded),
+    )
+}
+
+pub fn update(state: &mut State, message: Message) -> Task<Message> {
+    match message {
+        Message::Loaded(result) => finish_load(state, result, false),
+        Message::Saved(result) => finish_load(state, result, true),
+        Message::Select(index) => {
+            state.selected = state.hosts.get(index).map(host_key);
+            state.creating = false;
+        }
+        Message::Add => {
+            if state.busy {
+                return Task::none();
+            }
+            state.creating = true;
+            state.error = None;
+            state.name.clear();
+            state.selected_groups.clear();
+            state.draft_service_id = SshEngine::new_service_id();
+        }
+        Message::Cancel => {
+            if state.busy {
+                return Task::none();
+            }
+            state.creating = false;
+            state.error = None;
+        }
+        Message::Name(value) => {
+            if !state.busy {
+                state.name = value;
+            }
+        }
+        Message::ToggleGroup(id, yes) => {
+            if state.busy {
+                return Task::none();
+            }
+            if yes {
+                state.selected_groups.insert(id);
+            } else {
+                state.selected_groups.remove(&id);
+            }
+        }
+        Message::Save => {
+            if state.busy {
+                return Task::none();
+            }
+            state.busy = true;
+            state.error = None;
+            return Task::perform(
+                save(
+                    state.draft_service_id.clone(),
+                    state.name.clone(),
+                    state.selected_groups.iter().cloned().collect(),
+                ),
+                Message::Saved,
+            );
+        }
+        Message::Connect(index) => {
+            if state.busy {
+                return Task::none();
+            }
+            let Some(host) = state.hosts.get(index).cloned() else {
+                return Task::none();
+            };
+            state.busy = true;
+            state.error = None;
+            return Task::perform(connect(host), Message::Connected);
+        }
+        Message::Connected(result) => {
+            state.busy = false;
+            match result {
+                Ok(message) => state.notice = Some(message),
+                Err(error) => state.error = Some(error),
+            }
+        }
+        Message::Remove(id) => {
+            if state.busy {
+                return Task::none();
+            }
+            state.busy = true;
+            state.error = None;
+            return Task::perform(remove(id), Message::Saved);
+        }
+        Message::Refresh => {
+            if !state.busy {
+                state.busy = true;
+                return Task::perform(load(false), Message::Loaded);
+            }
+        }
+        Message::Appearance(dark, accent) => {
+            state.dark = dark;
+            state.accent = accent;
+        }
+    }
+    Task::none()
+}
+
+pub fn view(state: &State) -> Element<'_, Message> {
+    let top = container(
+        row![
+            row![logo_mark(state.accent, 28.0), text("CenteralSSH").size(18)]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            Space::new().width(Length::Fill),
+            text(if state.online {
+                "Centeral ready"
+            } else {
+                "Centeral offline"
+            })
+            .size(11)
+            .color(if state.online {
+                state.accent
+            } else {
+                Color::from_rgb8(215, 91, 79)
+            }),
+            button(text("Refresh").size(12))
+                .style(button::text)
+                .on_press(Message::Refresh),
+            button(text("Expose Shell").size(12))
+                .style(button::primary)
+                .on_press_maybe((!state.busy).then_some(Message::Add)),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([12, 16])
+    .style(floating);
+
+    let mut host_list = column![text("AVAILABLE HOSTS").size(10)].spacing(6);
+    for (index, host) in state.hosts.iter().enumerate() {
+        let active = state.selected.as_ref() == Some(&host_key(host)) && !state.creating;
+        host_list = host_list.push(
+            button(
+                row![
+                    container(text(host.name.chars().next().unwrap_or('S').to_string()).size(12))
+                        .width(32)
+                        .height(32)
+                        .center_x(32)
+                        .center_y(32)
+                        .style(accent_well),
+                    column![
+                        text(&host.name).size(13),
+                        text(&host.device_name).size(11).color(muted(state))
+                    ]
+                    .spacing(2),
+                    Space::new().width(Length::Fill),
+                    text("›").color(state.accent)
+                ]
+                .spacing(9)
+                .align_y(iced::Alignment::Center),
+            )
+            .padding(9)
+            .width(Length::Fill)
+            .style(move |t, s| nav_style(t, s, active))
+            .on_press(Message::Select(index)),
+        );
+    }
+    if state.hosts.is_empty() {
+        host_list = host_list.push(text("No remote shells").size(12).color(muted(state)));
+    }
+    let sidebar = container(scrollable(host_list))
+        .width(220)
+        .height(Length::Fill)
+        .padding([10, 6])
+        .style(sidebar_style);
+    let detail = if state.creating {
+        create_view(state)
+    } else if let Some(index) = state
+        .selected
+        .as_ref()
+        .and_then(|key| state.hosts.iter().position(|host| &host_key(host) == key))
+    {
+        host_view(state, index)
+    } else {
+        home_view(state)
+    };
+    let status: Element<'_, Message> = if let Some(error) = &state.error {
+        text(error)
+            .size(12)
+            .color(Color::from_rgb8(215, 91, 79))
+            .into()
+    } else if let Some(notice) = &state.notice {
+        text(notice).size(12).into()
+    } else {
+        Space::new().height(0).into()
+    };
+    container(
+        column![
+            top,
+            status,
+            row![sidebar, detail].spacing(12).height(Length::Fill)
+        ]
+        .spacing(8),
+    )
+    .padding(12)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(canvas)
+    .into()
+}
+
+fn finish_load(state: &mut State, result: Result<Loaded, String>, close_editor: bool) {
+    state.busy = false;
+    match result {
+        Ok(data) => {
+            state.hosts = data.hosts;
+            state.services = data.services;
+            state.groups = data.groups;
+            state.online = data.online;
+            if close_editor {
+                state.creating = false;
+            }
+            state.error = None;
+            if state
+                .selected
+                .as_ref()
+                .is_some_and(|key| !state.hosts.iter().any(|host| &host_key(host) == key))
+            {
+                state.selected = None;
+            }
+        }
+        Err(error) => {
+            state.online = false;
+            state.error = Some(error);
+        }
+    }
+}
+
+fn home_view(state: &State) -> Element<'_, Message> {
+    let mut local = column![text("THIS DEVICE").size(10)].spacing(10);
+    if state.services.is_empty() {
+        local = local.push(text("Nothing exposed").size(14));
+    }
+    for service in &state.services {
+        local = local.push(
+            row![
+                column![
+                    text(&service.name).size(14),
+                    text(if service.enabled {
+                        "Command shell · no terminal job control"
+                    } else {
+                        "Removal pending · retry to confirm"
+                    })
+                    .size(11)
+                    .color(muted(state))
+                ]
+                .spacing(3),
+                Space::new().width(Length::Fill),
+                button(text("Remove").size(11))
+                    .style(button::danger)
+                    .on_press_maybe((!state.busy).then(|| Message::Remove(service.id.clone())))
+            ]
+            .align_y(iced::Alignment::Center),
+        );
+    }
+    container(
+        column![
+            text("Shells, without a VPN").size(27),
+            text("Linked devices are trusted. Groups use Centeral access rules.")
+                .size(12)
+                .color(muted(state)),
+            rule::horizontal(1),
+            local
+        ]
+        .spacing(18),
+    )
+    .padding(28)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(raised)
+    .into()
+}
+
+fn host_view(state: &State, index: usize) -> Element<'_, Message> {
+    let Some(host) = state.hosts.get(index) else {
+        return home_view(state);
+    };
+    let audience = if host.group_ids.is_empty() {
+        "Linked device"
+    } else {
+        "Shared access"
+    };
+    let error: Element<'_, Message> = state.error.as_ref().map_or_else(
+        || Space::new().height(0).into(),
+        |error| {
+            text(error)
+                .size(12)
+                .color(Color::from_rgb8(215, 91, 79))
+                .into()
+        },
+    );
+    container(
+        column![
+            text(&host.name).size(29),
+            text(&host.device_name).size(13).color(muted(state)),
+            Space::new().height(8),
+            rule::horizontal(1),
+            row![metric("SESSION", "Command shell"), metric("ROUTE", audience)].spacing(46),
+            text("Command streams only. Interactive job control and full-screen terminal apps are unavailable.")
+                .size(12).color(muted(state)),
+            Space::new().height(Length::Fill),
+            error,
+            button(text(if state.busy {
+                "Opening…"
+            } else {
+                "Open terminal"
+            }))
+            .style(button::primary)
+            .on_press_maybe((!state.busy).then_some(Message::Connect(index)))
+        ]
+        .spacing(15),
+    )
+    .padding(30)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(raised)
+    .into()
+}
+
+fn create_view(state: &State) -> Element<'_, Message> {
+    let mut groups = column![
+        text("ACCESS").size(10),
+        row![
+            text("Your devices").size(13),
+            Space::new().width(Length::Fill),
+            text("Always").size(11).color(state.accent)
+        ]
+    ]
+    .spacing(9);
+    for group in &state.groups {
+        groups = groups.push(
+            checkbox(state.selected_groups.contains(&group.id))
+                .label(group.name.clone())
+                .on_toggle_maybe((!state.busy).then(|| {
+                    let id = group.id.clone();
+                    move |v| Message::ToggleGroup(id.clone(), v)
+                })),
+        );
+    }
+    let error: Element<'_, Message> = state.error.as_ref().map_or_else(
+        || Space::new().height(0).into(),
+        |error| {
+            text(error)
+                .size(12)
+                .color(Color::from_rgb8(215, 91, 79))
+                .into()
+        },
+    );
+    container(
+        column![
+            text("Expose this system shell").size(27),
+            text("Centeral-authenticated devices receive this app's system shell directly. No username or password.")
+                .size(12)
+                .color(muted(state)),
+            text_input("Name (optional)", &state.name)
+                .on_input_maybe((!state.busy).then_some(Message::Name))
+                .padding(11),
+            groups,
+            error,
+            row![
+                button(text("Cancel"))
+                    .style(button::text)
+                    .on_press_maybe((!state.busy).then_some(Message::Cancel)),
+                Space::new().width(Length::Fill),
+                button(text("Expose"))
+                    .style(button::primary)
+                    .on_press_maybe((!state.busy).then_some(Message::Save))
+            ]
+        ]
+        .spacing(15)
+        .max_width(620),
+    )
+    .padding(30)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(raised)
+    .into()
+}
+
+fn metric<'a>(label: &'a str, value: &'a str) -> Element<'a, Message> {
+    column![text(label).size(10), text(value).size(14)]
+        .spacing(4)
+        .into()
+}
+fn muted(state: &State) -> Color {
+    if state.dark {
+        Color::from_rgb8(0x92, 0x95, 0x9d)
+    } else {
+        Color::from_rgb8(0x73, 0x77, 0x80)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UiTones {
+    canvas: Color,
+    surface: Color,
+    raised: Color,
+    soft: Color,
+    pressed: Color,
+    text: Color,
+    line: Color,
+}
+
+fn ui_tones(theme: &Theme) -> UiTones {
+    if theme.extended_palette().is_dark {
+        UiTones {
+            canvas: Color::from_rgb8(0x11, 0x12, 0x14),
+            surface: Color::from_rgb8(0x18, 0x19, 0x1c),
+            raised: Color::from_rgb8(0x1d, 0x1f, 0x23),
+            soft: Color::from_rgb8(0x23, 0x25, 0x2a),
+            pressed: Color::from_rgb8(0x2a, 0x2d, 0x33),
+            text: Color::from_rgb8(0xe7, 0xe8, 0xeb),
+            line: Color::from_rgb8(0x2b, 0x2e, 0x34),
+        }
+    } else {
+        UiTones {
+            canvas: Color::from_rgb8(0xee, 0xf0, 0xf3),
+            surface: Color::from_rgb8(0xf8, 0xf9, 0xfb),
+            raised: Color::WHITE,
+            soft: Color::from_rgb8(0xf0, 0xf2, 0xf5),
+            pressed: Color::from_rgb8(0xe6, 0xe9, 0xee),
+            text: Color::from_rgb8(0x24, 0x27, 0x2d),
+            line: Color::from_rgb8(0xd9, 0xdd, 0xe4),
+        }
+    }
+}
+
+fn canvas(t: &Theme) -> container::Style {
+    let tones = ui_tones(t);
+    container::Style {
+        background: Some(tones.canvas.into()),
+        text_color: Some(tones.text),
+        ..Default::default()
+    }
+}
+fn floating(t: &Theme) -> container::Style {
+    let tones = ui_tones(t);
+    container::Style {
+        background: Some(tones.surface.into()),
+        text_color: Some(tones.text),
+        border: Border {
+            radius: 10.into(),
+            width: 1.0,
+            color: tones.line,
+        },
+        shadow: Shadow {
+            color: shadow_color(t, 0.12),
+            offset: Vector::new(0.0, 5.0),
+            blur_radius: 18.0,
+        },
+        ..Default::default()
+    }
+}
+fn raised(t: &Theme) -> container::Style {
+    let tones = ui_tones(t);
+    container::Style {
+        background: Some(tones.raised.into()),
+        text_color: Some(tones.text),
+        border: Border {
+            radius: 12.into(),
+            width: 1.0,
+            color: tones.line,
+        },
+        shadow: Shadow {
+            color: shadow_color(t, 0.14),
+            offset: Vector::new(0.0, 5.0),
+            blur_radius: 16.0,
+        },
+        ..Default::default()
+    }
+}
+fn accent_well(t: &Theme) -> container::Style {
+    container::Style {
+        background: Some(t.palette().primary.scale_alpha(0.08).into()),
+        border: Border {
+            radius: 8.into(),
+            width: 1.0,
+            color: t.palette().primary.scale_alpha(0.35),
+        },
+        ..Default::default()
+    }
+}
+fn nav_style(t: &Theme, s: button::Status, active: bool) -> button::Style {
+    let tones = ui_tones(t);
+    let hovered = matches!(s, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: (active || hovered)
+            .then(|| if hovered { tones.pressed } else { tones.soft }.into()),
+        text_color: if active || hovered {
+            tones.text
+        } else {
+            muted_from_theme(t)
+        },
+        border: Border {
+            radius: 8.into(),
+            width: f32::from(active),
+            color: tones.line,
+        },
+        shadow: Shadow {
+            color: shadow_color(t, if active { 0.12 } else { 0.0 }),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 5.0,
+        },
+        ..Default::default()
+    }
+}
+
+fn sidebar_style(theme: &Theme) -> container::Style {
+    let tones = ui_tones(theme);
+    container::Style {
+        background: Some(tones.surface.into()),
+        text_color: Some(tones.text),
+        border: Border {
+            width: 1.0,
+            color: tones.line,
+            ..Default::default()
+        },
+        shadow: Shadow {
+            color: shadow_color(theme, 0.14),
+            offset: Vector::new(5.0, 0.0),
+            blur_radius: 18.0,
+        },
+        ..Default::default()
+    }
+}
+
+fn shadow_color(theme: &Theme, alpha: f32) -> Color {
+    if theme.extended_palette().is_dark {
+        Color::BLACK.scale_alpha(alpha)
+    } else {
+        theme.palette().text.scale_alpha(alpha)
+    }
+}
+
+fn muted_from_theme(theme: &Theme) -> Color {
+    if theme.extended_palette().is_dark {
+        Color::from_rgb8(0x92, 0x95, 0x9d)
+    } else {
+        Color::from_rgb8(0x73, 0x77, 0x80)
+    }
+}
+
+fn logo_mark(accent: Color, size: f32) -> Element<'static, Message> {
+    container(
+        row![
+            container(Space::new())
+                .width(size * 0.2)
+                .height(size * 0.2)
+                .style(move |_| dot_style(accent)),
+            Space::new().width(size * 0.12),
+            container(Space::new())
+                .width(size * 0.29)
+                .height(size * 0.29)
+                .style(move |_| dot_style(accent))
+        ]
+        .align_y(iced::Alignment::Center),
+    )
+    .width(size)
+    .height(size)
+    .center_x(size)
+    .center_y(size)
+    .style(move |_| container::Style {
+        background: Some(accent.scale_alpha(0.04).into()),
+        border: Border {
+            radius: (size * 0.27).into(),
+            width: 1.0,
+            color: accent.scale_alpha(0.45),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn dot_style(accent: Color) -> container::Style {
+    container::Style {
+        background: Some(accent.into()),
+        border: Border {
+            radius: 99.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub fn theme(state: &State) -> Theme {
+    let base = if state.dark {
+        Palette {
+            background: Color::from_rgb8(0x11, 0x12, 0x14),
+            text: Color::from_rgb8(0xe7, 0xe8, 0xeb),
+            primary: state.accent,
+            success: Color::from_rgb8(0x7d, 0xb8, 0x8b),
+            warning: Color::from_rgb8(0xd4, 0x9a, 0x55),
+            danger: Color::from_rgb8(0xd9, 0x6f, 0x76),
+        }
+    } else {
+        Palette {
+            background: Color::from_rgb8(0xee, 0xf0, 0xf3),
+            text: Color::from_rgb8(0x24, 0x27, 0x2d),
+            primary: state.accent,
+            success: Color::from_rgb8(0x48, 0x7c, 0x56),
+            warning: Color::from_rgb8(0x9a, 0x69, 0x24),
+            danger: Color::from_rgb8(0xb5, 0x4f, 0x58),
+        }
+    };
+    Theme::custom(
+        if state.dark {
+            "System Dark"
+        } else {
+            "System Light"
+        },
+        base,
+    )
+}
+pub fn subscription(_: &State) -> Subscription<Message> {
+    Subscription::batch([
+        iced::time::every(Duration::from_secs(8)).map(|_| Message::Refresh),
+        Subscription::run(appearance_stream),
+    ])
+}
+fn appearance_stream() -> impl futures::Stream<Item = Message> {
+    mundy::Preferences::stream(mundy::Interest::All).map(|p| {
+        let a = p.accent_color.0.map_or(Theme::Dark.palette().primary, |c| {
+            Color::from_rgba(c.red as f32, c.green as f32, c.blue as f32, 1.0)
+        });
+        Message::Appearance(p.color_scheme.is_dark(), a)
+    })
+}
+
+async fn load(restore_services: bool) -> Result<Loaded, String> {
+    let mut engine = SshEngine::open_default().map_err(|e| e.to_string())?;
+    if restore_services && engine.services().iter().any(|service| service.enabled) {
+        let port = crate::shell::ensure_server().await?;
+        engine
+            .retarget_services("127.0.0.1", port)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let services = engine.services().to_vec();
+    if restore_services {
+        engine
+            .publish_all()
+            .await
+            .map_err(|error| format!("Could not publish shells: {error}"))?;
+    }
+    let groups = engine
+        .groups()
+        .await
+        .map_err(|error| format!("Could not load access groups: {error}"))?;
+    let hosts = engine
+        .discover()
+        .await
+        .map_err(|error| format!("Could not discover shells: {error}"))?;
+    Ok(Loaded {
+        hosts,
+        services,
+        groups,
+        online: true,
+    })
+}
+async fn save(id: String, name: String, groups: Vec<String>) -> Result<Loaded, String> {
+    let port = crate::shell::ensure_server().await?;
+    let mut e = SshEngine::open_default().map_err(|x| x.to_string())?;
+    e.retarget_services("127.0.0.1", port)
+        .await
+        .map_err(|error| error.to_string())?;
+    e.add_or_update_service(&id, name, "127.0.0.1", port, groups)
+        .await
+        .map_err(|x| x.to_string())?;
+    e.publish_all().await.map_err(|x| x.to_string())?;
+    load(false).await
+}
+async fn remove(id: String) -> Result<Loaded, String> {
+    let mut e = SshEngine::open_default().map_err(|x| x.to_string())?;
+    e.remove_service(&id).await.map_err(|x| x.to_string())?;
+    load(false).await
+}
+async fn connect(host: HostRecord) -> Result<String, String> {
+    launch_terminal(&host.service_id)?;
+    Ok(format!("Opened {}", host.name))
+}
+
+fn host_key(host: &HostRecord) -> (String, String, String) {
+    (
+        host.account_id.clone(),
+        host.device_id.clone(),
+        host.service_id.clone(),
+    )
+}
+
+fn launch_terminal(service_id: &str) -> Result<(), String> {
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = std::process::Command::new("wt.exe");
+        c.arg(&executable).args(["connect", service_id]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let executable = executable.to_string_lossy().replace('"', "\\\"");
+        let script = format!(
+            "tell application \"Terminal\" to do script \"\\\"{executable}\\\" connect {service_id}\""
+        );
+        let mut c = std::process::Command::new("osascript");
+        c.args(["-e", &script]);
+        c
+    };
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let mut command = {
+        let mut c = std::process::Command::new("x-terminal-emulator");
+        c.arg("-e").arg(&executable).args(["connect", service_id]);
+        c
+    };
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open a terminal: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loaded() -> Loaded {
+        Loaded {
+            hosts: vec![],
+            services: vec![],
+            groups: vec![],
+            online: true,
+        }
+    }
+
+    #[test]
+    fn background_refresh_does_not_close_the_expose_form() {
+        let (mut state, _) = boot();
+        let _ = update(&mut state, Message::Loaded(Ok(loaded())));
+        let _ = update(&mut state, Message::Add);
+        assert!(state.creating);
+
+        let _ = update(&mut state, Message::Loaded(Ok(loaded())));
+        assert!(state.creating);
+    }
+
+    #[test]
+    fn successful_save_closes_the_expose_form() {
+        let (mut state, _) = boot();
+        let _ = update(&mut state, Message::Loaded(Ok(loaded())));
+        let _ = update(&mut state, Message::Add);
+
+        let _ = update(&mut state, Message::Saved(Ok(loaded())));
+        assert!(!state.creating);
+    }
+
+    fn host(id: &str, name: &str) -> HostRecord {
+        HostRecord {
+            service_id: id.into(),
+            name: name.into(),
+            account_id: "account".into(),
+            device_id: "device".into(),
+            device_name: "Remote".into(),
+            tunnel_id: id.into(),
+            active: true,
+            updated_at: 0,
+            group_ids: vec![],
+        }
+    }
+
+    #[test]
+    fn refresh_preserves_host_identity_when_sort_order_changes() {
+        let (mut state, _) = boot();
+        let mut data = loaded();
+        data.hosts = vec![host("a", "Zulu")];
+        let _ = update(&mut state, Message::Loaded(Ok(data.clone())));
+        let _ = update(&mut state, Message::Select(0));
+        data.hosts.insert(0, host("b", "Alpha"));
+        let _ = update(&mut state, Message::Loaded(Ok(data)));
+        assert_eq!(state.selected, Some(host_key(&host("a", "Zulu"))));
+    }
+
+    #[test]
+    fn busy_mutations_cannot_replace_an_inflight_operation() {
+        let (mut state, _) = boot();
+        let _ = update(&mut state, Message::Add);
+        assert!(!state.creating);
+        let _ = update(&mut state, Message::Loaded(Ok(loaded())));
+        let _ = update(&mut state, Message::Add);
+        let id = state.draft_service_id.clone();
+        let _ = update(&mut state, Message::Save);
+        let _ = update(&mut state, Message::Add);
+        let _ = update(&mut state, Message::Cancel);
+        assert!(state.busy);
+        assert!(state.creating);
+        assert_eq!(state.draft_service_id, id);
+        let _ = update(
+            &mut state,
+            Message::Saved(Err("publication uncertain".into())),
+        );
+        assert_eq!(state.draft_service_id, id);
+        assert!(state.creating);
+        assert_eq!(state.error.as_deref(), Some("publication uncertain"));
+    }
+}

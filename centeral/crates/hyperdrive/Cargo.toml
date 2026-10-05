@@ -1,0 +1,30 @@
+[package]
+name = "hyperdrive-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Rust implementation of the Hyperdrive filesystem data model"
+license = "Apache-2.0"
+repository = "https://github.com/SmallThingz/hyperdrive"
+
+[features]
+default = ["corestore"]
+corestore = ["hypercore/corestore"]
+js_interop_tests = []
+
+[dependencies]
+blake2 = "0.11"
+futures = { version = "0.3", default-features = false, features = ["std"] }
+hyperbee = { path = "../hyperbee", default-features = false }
+hypercore = { path = "../hypercore", default-features = false, features = ["tokio", "sparse", "replication", "shared-core"] }
+peeroxide = { path = "../peeroxide/peeroxide" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
+
+[dev-dependencies]
+compact-encoding = "2"
+hex = "0.4"
+peeroxide-dht = { path = "../peeroxide/peeroxide-dht" }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread"] }

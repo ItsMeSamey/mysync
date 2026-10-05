@@ -1,0 +1,3 @@
+# Qualification snapshots preserve captured bytes on every checkout platform.
+# Nested source .gitattributes inputs require separate review before capture.
+* -text -filter -ident -working-tree-encoding

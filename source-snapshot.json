@@ -1,0 +1,3573 @@
+{
+  "auxiliary_files": [
+    {
+      "bytes": 1968,
+      "path": ".github/workflows/native-build.yml",
+      "sha256": "b902d3be6d14bcfc852d459ca10c37176a6fd3680fa167d233fb491b7359ba6a"
+    },
+    {
+      "bytes": 1654,
+      "path": "verify_snapshot.py",
+      "sha256": "63cabdd247945f6e2033fa6cdb62d0dc71ea2dc9ca0ce2ec76c4f6f7a088b9d0"
+    },
+    {
+      "bytes": 202,
+      "path": ".gitattributes",
+      "sha256": "bf8028621edc1d9662bd7b9da24d5903e370488e0b91f838fdb3c2b5702441db"
+    }
+  ],
+  "dependency_provenance": {
+    "centeral/Cargo.lock": "Existing local resolver lock including provider path patches; retained unchanged.",
+    "centeral/Cargo.toml": "Existing foreign-owned workspace additions and local crates.io patches; retained unchanged, not attributed to this quality sweep.",
+    "centeral/THIRD_PARTY_LICENSES.md": "Existing foreign-owned notice addition for local MIT lru fork; retained unchanged.",
+    "centeral/crates/lru": "Existing local vendored lru 0.16.4, Jerome Froelich, MIT; local pop panic-safety fix cites RUSTSEC-2026-0253 / lru-rs#238 in src/lib.rs; upstream license retained.",
+    "centeral/crates/pretty-hash": "Existing local pretty-hash 0.4.1 compatible minimal fmt implementation, MIT OR Apache-2.0, removing the published failure dependency; retained unchanged."
+  },
+  "files": [
+    {
+      "bytes": 1105,
+      "executable": false,
+      "path": "centeral/.github/dependabot.yml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c0d9dfae408cc33dd7ca7a04795fb5aaa951391bd309affdb21f41fc78bdc299"
+    },
+    {
+      "bytes": 9133,
+      "executable": false,
+      "path": "centeral/.github/workflows/ci.yml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "899ace081258a761029736673c60f2141dbe789d3934f48939835abeaad97c08"
+    },
+    {
+      "bytes": 182,
+      "executable": false,
+      "path": "centeral/.gitignore",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b51fe010ba7a60c72c7074a10abba6415cd73944a54e77acc4152f9904c16154"
+    },
+    {
+      "bytes": 10185,
+      "executable": false,
+      "path": "centeral/AGENTS.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "73ac927ba71cc5c21c439d400e6c79525eb08d1dad0ab732fa3404ed97a64e39"
+    },
+    {
+      "bytes": 170894,
+      "executable": false,
+      "path": "centeral/Cargo.lock",
+      "provenance": "Existing local resolver lock including provider path patches; retained unchanged.",
+      "sha256": "7611a856a178056a21f1d1bd9108062701390452769707f095471a2f2a695019"
+    },
+    {
+      "bytes": 3310,
+      "executable": false,
+      "path": "centeral/Cargo.toml",
+      "provenance": "Existing foreign-owned workspace additions and local crates.io patches; retained unchanged, not attributed to this quality sweep.",
+      "sha256": "9646a0f22a234a1e71af862dd12269b8f4c0070f7de3c4e51a6840ec4cd78875"
+    },
+    {
+      "bytes": 10791,
+      "executable": false,
+      "path": "centeral/LICENSE-APACHE",
+      "provenance": "tracked live working-tree source",
+      "sha256": "fb1faf3bf19f8e0add5aa0d1e1198255dfb3c2ffe5a31b1a4c0bdc2ec5277f46"
+    },
+    {
+      "bytes": 1078,
+      "executable": false,
+      "path": "centeral/LICENSE-MIT",
+      "provenance": "tracked live working-tree source",
+      "sha256": "05ec2567011d29e8953a07708cd41c8498ead4e3b194d0534ba87dd4c50b1450"
+    },
+    {
+      "bytes": 6583,
+      "executable": false,
+      "path": "centeral/README.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4dc08124b6682c1ea22923552d5bebdf75da88406f0e1d49423023923cda2056"
+    },
+    {
+      "bytes": 1443,
+      "executable": false,
+      "path": "centeral/THIRD_PARTY_LICENSES.md",
+      "provenance": "Existing foreign-owned notice addition for local MIT lru fork; retained unchanged.",
+      "sha256": "e4c99bd703206c19b52410a1a4d7dc365bcbac6056c600772b64b985612b925f"
+    },
+    {
+      "bytes": 3830,
+      "executable": false,
+      "path": "centeral/android/app/build.gradle.kts",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f60db714fdc9a5b416b4c54b329ae39cbc166809e7eb7f6501d507e45b11b63c"
+    },
+    {
+      "bytes": 505,
+      "executable": false,
+      "path": "centeral/android/app/proguard-rules.pro",
+      "provenance": "tracked live working-tree source",
+      "sha256": "40d6843730288bbb2a9e52ea455fe2a24b632dbc9dc83311a0c0eb0a5b100feb"
+    },
+    {
+      "bytes": 467,
+      "executable": false,
+      "path": "centeral/android/app/src/debug/AndroidManifest.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "dd747bcc5fc1b0154e48cad176fbc6888c16eb1e96d8cb2d3e622d320d27cdce"
+    },
+    {
+      "bytes": 5545,
+      "executable": false,
+      "path": "centeral/android/app/src/debug/java/com/smallthingz/centeral/DebugCommandActivity.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4e70655881494aabeb975291221bb144de0f3eeda231173c9e7d67d532af1c3f"
+    },
+    {
+      "bytes": 2498,
+      "executable": false,
+      "path": "centeral/android/app/src/main/AndroidManifest.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "60238ae42b43f3cdde19dd011010cf4e308530baadf117f2cce4e560d6645c79"
+    },
+    {
+      "bytes": 3271,
+      "executable": false,
+      "path": "centeral/android/app/src/main/java/com/smallthingz/centeral/AccountOperationOwner.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "d9b089167b07a0290ed62226ab08eefa5dbd957982bb8b59d53ca9bf6f8dd552"
+    },
+    {
+      "bytes": 377,
+      "executable": false,
+      "path": "centeral/android/app/src/main/java/com/smallthingz/centeral/BootReceiver.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "588c3b6167efa815d1aa02b47c9b8ccdfa6d399b02d78dcaaac1c91dc4d786ef"
+    },
+    {
+      "bytes": 1912,
+      "executable": false,
+      "path": "centeral/android/app/src/main/java/com/smallthingz/centeral/CenteralBackgroundService.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d14b280f85f75f2861929ca2bdbec7129bf35901f625b96cf71cb51f6923aef1"
+    },
+    {
+      "bytes": 2567,
+      "executable": false,
+      "path": "centeral/android/app/src/main/java/com/smallthingz/centeral/CenteralProvider.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "402a186204a0946924c1db459b606f119e722ebcaaded832168e9f9ae85a6fd8"
+    },
+    {
+      "bytes": 50553,
+      "executable": false,
+      "path": "centeral/android/app/src/main/java/com/smallthingz/centeral/MainActivity.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "57342c8c097f39e3c151e10a2a5eb9e8e5d3bbab9420870db59ebcc64a386ad3"
+    },
+    {
+      "bytes": 6243,
+      "executable": false,
+      "path": "centeral/android/app/src/main/java/com/smallthingz/centeral/QrScannerActivity.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b6cc73ba2d120a889183b6e36d0d46118bea950d4c73e3df1b4dc77e5b4cc234"
+    },
+    {
+      "bytes": 1955,
+      "executable": false,
+      "path": "centeral/android/app/src/main/java/com/smallthingz/centeral/RustBridge.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "46be68c45a87f568b372e1f8c8420c38b28c96b6614a7f092b58b9adefa1b851"
+    },
+    {
+      "bytes": 667,
+      "executable": false,
+      "path": "centeral/android/app/src/main/res/drawable/ic_launcher.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "6a75770ba9cc06f75f093f88fd88ec5469ae8fd7e64f0729bb7b67c7c6557a30"
+    },
+    {
+      "bytes": 629,
+      "executable": false,
+      "path": "centeral/android/app/src/main/res/values-night/styles.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3e2a89d62232126e4ca1f8b37b0cd0c59d7ae84dcd0705bc853b37270deee1ad"
+    },
+    {
+      "bytes": 1348,
+      "executable": false,
+      "path": "centeral/android/app/src/main/res/values/styles.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "9b6a2429f60b9a1bcdd65ef2cdc1e8fdcf0ffe38099e80f80670a80edc1358a2"
+    },
+    {
+      "bytes": 487,
+      "executable": false,
+      "path": "centeral/android/app/src/main/res/xml/backup_rules.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "865cae97840e81b9950d70457a05c5c1125a68364b0a83f44cd3daa030bc7e96"
+    },
+    {
+      "bytes": 1091,
+      "executable": false,
+      "path": "centeral/android/app/src/main/res/xml/data_extraction_rules.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7a4e6defdcb7e21a8cdb4bb4cbdbbef15bcd4c6bae923372fbfa07f0642ac29a"
+    },
+    {
+      "bytes": 5896,
+      "executable": false,
+      "path": "centeral/android/app/src/test/java/com/smallthingz/centeral/AccountOperationOwnerTest.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "c8f09c2d820d48c8294e589b3f23e98415dac660b0dd7ba5257f0f6f36752983"
+    },
+    {
+      "bytes": 149,
+      "executable": false,
+      "path": "centeral/android/build.gradle.kts",
+      "provenance": "tracked live working-tree source",
+      "sha256": "038e5305e6a65d43f8f321a2045c361a45204fb749fba03be04514939c17a12a"
+    },
+    {
+      "bytes": 136,
+      "executable": false,
+      "path": "centeral/android/gradle.properties",
+      "provenance": "tracked live working-tree source",
+      "sha256": "678c35a27eeda302d6a960484179d118d08fb1edf05c1b40745bc7aed6e88f03"
+    },
+    {
+      "bytes": 439,
+      "executable": false,
+      "path": "centeral/android/settings.gradle.kts",
+      "provenance": "tracked live working-tree source",
+      "sha256": "448c30087124d5d7112ba27ba8903b3964860dd3f34236d0ef71261a4d269d75"
+    },
+    {
+      "bytes": 4495,
+      "executable": false,
+      "path": "centeral/assets/OFL-SpaceGrotesk.txt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "564ce565c371c5e5bbf286006565a7c9aa55a9f56e7ca58d56e05d649dd61a72"
+    },
+    {
+      "bytes": 136676,
+      "executable": false,
+      "path": "centeral/assets/SpaceGrotesk.ttf",
+      "provenance": "tracked live working-tree source",
+      "sha256": "acad6de1fc93436f5c0f1f4137751ef04f1aea3063e7036535970ffcfbd79f72"
+    },
+    {
+      "bytes": 20643,
+      "executable": true,
+      "path": "centeral/build-debug.py",
+      "provenance": "tracked live working-tree source",
+      "sha256": "9722461e554c9c0b32246fe5d2d7bb139e7325e96b7e78030b7eac4a68a4e068"
+    },
+    {
+      "bytes": 50815,
+      "executable": false,
+      "path": "centeral/compat/holepunch-js.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "77827ca00aa545a3a22bfce1190c7cb99c13c881dc420d67d59ac98ea0415bd1"
+    },
+    {
+      "bytes": 542,
+      "executable": false,
+      "path": "centeral/crates/centeral-android-bridge/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "46d933f7083d81f18753fead2a933ddb331b629b04cabdc0bec6da72a5ba2b3e"
+    },
+    {
+      "bytes": 38530,
+      "executable": false,
+      "path": "centeral/crates/centeral-android-bridge/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1b02d53a8ab5f75547f5faba93f254e8d3d5a9720dead4f2e85c19d3d38ec004"
+    },
+    {
+      "bytes": 662,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "955f2d2c197a55c4507d378ae07c6768287df940ed09251216040f8c108c266e"
+    },
+    {
+      "bytes": 899,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/README.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7e4005ce860990a5206bf9c7e2db7831bb5fda95096221b9b4ed7b7ff5f81e5f"
+    },
+    {
+      "bytes": 1312,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/examples/provider.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "daf1372683ef28cbcf5d8256e5617c7aaf5b1c854b981d0967ee77c37ef411b3"
+    },
+    {
+      "bytes": 9624,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/src/acl.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d36a9b4107a3e7ddc3108a1c12bcb1d0d650cac4b23e7b63ef7fa7a75d3543e0"
+    },
+    {
+      "bytes": 6119,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/src/blob.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1a14ca8b545815a573ff646be659149fac13bfa1644eb08240e09fbcf78c0c7a"
+    },
+    {
+      "bytes": 794,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/src/error.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "585a4388331a8cdc0b7b80e245eea7954843a631370d685997b827d620b0d6c4"
+    },
+    {
+      "bytes": 5510,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/src/group.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "6e9df211d106c2103b2086aa7395ab27b33e6fc69b4f7191d02dcca936078748"
+    },
+    {
+      "bytes": 9490,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/src/identity.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "35a1fdbff3cd96988e4b17ff351e56aa472e180e8541396944d02b238e75c968"
+    },
+    {
+      "bytes": 4216,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/src/kv.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "77aeeda13ca5e45e49ff3a6127ab4eb237b75170c5eb83ea7d1554bdf40f12dc"
+    },
+    {
+      "bytes": 458,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "5a7716170bbcf9fb32f2bc39bfb85b060dcc537580838e185cda752b60b35fbe"
+    },
+    {
+      "bytes": 2720,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/src/log.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "35ea9230139807f8a3a73f157ddce928770faf339b5e60d8dc1c670ccb0fa8ee"
+    },
+    {
+      "bytes": 2840,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/src/network.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "5e505414ff8e5f763cf38ecfbeaa3bf8f0489917d8fc0f1188bff953737f6b0b"
+    },
+    {
+      "bytes": 1543,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/src/protocol.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c67c9fc081ee6bb0e95ba01d1a2e10add8dfca702bee11f55ad684b932b4370b"
+    },
+    {
+      "bytes": 9549,
+      "executable": false,
+      "path": "centeral/crates/centeral-core/src/tunnel.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4080797a7991d78bbae17c5174a8576060b2fe78ae2b45032d1d67a276c3f781"
+    },
+    {
+      "bytes": 495,
+      "executable": false,
+      "path": "centeral/crates/centeral-sdk/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a92838a8d5e8b3518e2559322b74936abf2ba926953f4e2167a5851794fef2cb"
+    },
+    {
+      "bytes": 6100,
+      "executable": false,
+      "path": "centeral/crates/centeral-sdk/README.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "8fa7e847e1bd678bdfc19e4e9adbb39a5b62aec73e43fbab974cc9e96cd2e519"
+    },
+    {
+      "bytes": 27073,
+      "executable": false,
+      "path": "centeral/crates/centeral-sdk/src/client.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "194e583302a4d4d32e26e7b156497332988e199fa1f969bb5d54814ddfa0ede5"
+    },
+    {
+      "bytes": 687,
+      "executable": false,
+      "path": "centeral/crates/centeral-sdk/src/error.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7d5bb21459513cdee0e8d612e5224981fa49c0f5ce4308351fa2ceffa567ffea"
+    },
+    {
+      "bytes": 6544,
+      "executable": false,
+      "path": "centeral/crates/centeral-sdk/src/framing.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "70d716f86719f34f3fd445441005769e60f2ca71b28ae313b0ab77ea37155e02"
+    },
+    {
+      "bytes": 8307,
+      "executable": false,
+      "path": "centeral/crates/centeral-sdk/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "5d56322ff89f5a0b40c83ffd62fef1d4261e5cec3098c228fdaee25197483128"
+    },
+    {
+      "bytes": 20634,
+      "executable": false,
+      "path": "centeral/crates/centeral-sdk/src/protocol.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "fe27c48d728b4ddf31443e1aecf83067e7d1aaa348464d2bb1c8aadbf135efb5"
+    },
+    {
+      "bytes": 14734,
+      "executable": false,
+      "path": "centeral/crates/centeral-sdk/src/server.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "500f116f01db080ce44e0bf3dc4008b01cd049de6704f3abb0838cb88853777d"
+    },
+    {
+      "bytes": 20,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/.gitignore",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c1e953ee360e77de57f7b02f1b7880bd6a3dc22d1a69e953c2ac2c52cc52d247"
+    },
+    {
+      "bytes": 4703,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/CHANGELOG.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "df2a129b3c91371488ef14c8048db9467aa72368c11735fe9802678b0c19ea48"
+    },
+    {
+      "bytes": 1400,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "36c22fc75628b50ec8d3037e001c7e86b3a9cb2d55453bc6a7ebf657f63a819f"
+    },
+    {
+      "bytes": 2728,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/README.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "99b64c72b020c5f73fb8d3c6896a738799e1b2c4fb145779cb2a3a10cddfb332"
+    },
+    {
+      "bytes": 780,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/examples/ram.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a991b663bfcbb8607ca21188ea1fafc977435bc8298585956cc7be6078cf5b17"
+    },
+    {
+      "bytes": 59836,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/api.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "87c77c515cc3328889ad8a146c5a6e835a49392e46d8d00242f0afcec38a6a97"
+    },
+    {
+      "bytes": 13243,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/blocks.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0c2c33f7c0d409966c3e3a775633b4f5f3e26c32fce96dd7c34c2864a26d8d6f"
+    },
+    {
+      "bytes": 860,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/changes.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f6862d04f67c9c4257bb70e6d39eff18bae589f6bf572b985ce3fa110859d33b"
+    },
+    {
+      "bytes": 28392,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/del.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "44dd35465da35fea52bfe7f6c5e67d4cb5bc061314822c8c7157ff781d23a589"
+    },
+    {
+      "bytes": 2760,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/error.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ddb3b07c8d6549c17fb73db89ff390e5bdf0564c20223ff299ede23887362f4a"
+    },
+    {
+      "bytes": 24980,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/extension.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1ab726493e734b1f2de443b1a3030e28c3a25c6f6db1fdfbe211577192745290"
+    },
+    {
+      "bytes": 6745,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/hb.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "6b01eef5ab87bc41d4593f6bbef1296237ef89d3bf8bff3ccf08ff2e1b147a62"
+    },
+    {
+      "bytes": 1306,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/keys.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b26356f60e27972d31530c6f6d5f0db98c011640735aad13fa65b413249277ea"
+    },
+    {
+      "bytes": 16115,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "56996172d1891a87def8a8c39af502f5a8cc8aa063a24e5b2baf51d773ada63d"
+    },
+    {
+      "bytes": 26905,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/prefixed.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7cde63b78a18b02e15290dac52e01e3de0bdddc8b49d07b837edfe2a5988ac35"
+    },
+    {
+      "bytes": 12446,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/put.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "502b132d7550c6ac9e3d1ba00551d4a8eeab9574b8544d954744acd11ad5995c"
+    },
+    {
+      "bytes": 1073,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/schema.proto",
+      "provenance": "tracked live working-tree source",
+      "sha256": "619add02e57be4817741501def024da7fdae0b1f43e91acefa9d7110d6266d38"
+    },
+    {
+      "bytes": 5431,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/test/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a9787b5b7f7d5a79abad254fd86a303b08a16b90952ba5067c1e3d8a1b5626a9"
+    },
+    {
+      "bytes": 28601,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/traverse.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "82c31f24a9886ab93c14d06baa3fcae591ac94b9b81c27e6bffeff0be4412c59"
+    },
+    {
+      "bytes": 9586,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/src/tree.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a8e13678d33e42bf164b6b46a9e83bfdaf4fbb9d79c9d0ad29c75ffda80d6aa6"
+    },
+    {
+      "bytes": 2994,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/basic.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c7021ca0fca3b6e95ec717d045e92831074e757bbfb03cb05018c1d65c5dd942"
+    },
+    {
+      "bytes": 2062,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/common/js/.gitignore",
+      "provenance": "tracked live working-tree source",
+      "sha256": "da1c0cc942b700040991ba1deb904a57a38304208fc0e6d6c9c28d3bdd12177b"
+    },
+    {
+      "bytes": 612,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/common/js/Makefile",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d6f87f77d8876bd2bb55a5d332cb431e5b75513644ac4f1b62ade41ae8a0c738"
+    },
+    {
+      "bytes": 2995,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/common/js/index.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "57ea13b2ac577cf5141526ec7d0625ef16c035e02dfbbc1098db80c2fe0fd43c"
+    },
+    {
+      "bytes": 3804,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/common/js/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2fdde28bf8e5194ee2211535bcfda34b61bdb1637b83651363feaa3ee3256c19"
+    },
+    {
+      "bytes": 29951,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/common/js/package-lock.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d213bd58cb260186dd1be0f4ca5439f200b0e756823c1ffb93043b100338420b"
+    },
+    {
+      "bytes": 192,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/common/js/package.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "36798ec61d05f1cf1655fd0c314d0096dd47b70795c6bb531bdc18b59b6c0608"
+    },
+    {
+      "bytes": 1838,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/common/js/prefixed-oracle.cjs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "35d0c9fff661967c3847e5686d534814a13f3183646947f6331ad35b4633e006"
+    },
+    {
+      "bytes": 1347,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/common/js/surface-lib.cjs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b09c1b886da3cd54db119e39f88d9ec38cb5bb8fd9106eb7fcc4d4c8e15efeb7"
+    },
+    {
+      "bytes": 830,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/common/js/surface.cjs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "cd79788121a3c3a045eeb6c0024f21a123dcd804681656e537cd7f2ef93ee14b"
+    },
+    {
+      "bytes": 3724,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/common/js/wire-peer.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d25e453a307c82e0c35a1d8698c1df48d715f81866348b3f77d57ebacf08bd79"
+    },
+    {
+      "bytes": 6204,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/common/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "6888d7a3d47056dbc0cca424e9ea67a91c5e147bdeeb0731fb674c92b52a8fb6"
+    },
+    {
+      "bytes": 9681,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/disk.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d70471c6f7f871f36385f74c73f14f3e138d0932699415c7f6eec81b6745f0dc"
+    },
+    {
+      "bytes": 3363,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/js_tests.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1256e5d4d255698db90a6dec599819849e984f526b9f84075619896861432ed5"
+    },
+    {
+      "bytes": 3491,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/prefixed_surface.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "6c783ca783d97c3c203fb837d2d4bb473d485e0573b76702cac1cad02112cad3"
+    },
+    {
+      "bytes": 1555,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/public_surface.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ad1478db17423402ec3d9c22549c0390494da5fc18bc7aade4c84c3470cfa794"
+    },
+    {
+      "bytes": 328,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/reference_versions.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "979be80030264c36a86f9cb3cbeebeb5546f016040bbee7779acda393268d528"
+    },
+    {
+      "bytes": 792,
+      "executable": false,
+      "path": "centeral/crates/hyperbee/tests/with_replaced_values.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "760d3a92a9cd5333d7a87b3a0699a81642e9f075783a1d9b7facff8e40cf8fb2"
+    },
+    {
+      "bytes": 36,
+      "executable": false,
+      "path": "centeral/crates/hypercore/.clippy.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "8d3aafbcf358ccf45cc148cd705f5fe71e777dabc391ed9a2bae32af73291fe8"
+    },
+    {
+      "bytes": 187,
+      "executable": false,
+      "path": "centeral/crates/hypercore/.gitignore",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a74672d9e23b98fdd5894fae8f7d5c2b9d8c7b60a4f2ec9ae9df9cdf8bcdac02"
+    },
+    {
+      "bytes": 1421,
+      "executable": false,
+      "path": "centeral/crates/hypercore/CERTIFICATE",
+      "provenance": "tracked live working-tree source",
+      "sha256": "53a0a460f8eccb279580aa16013c5f98936eba73554d267632f5ea83d8e890b1"
+    },
+    {
+      "bytes": 32106,
+      "executable": false,
+      "path": "centeral/crates/hypercore/CHANGELOG.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2cbe485d4d7937e8c1f90d3a0e3c97de53f4c3bb670b0c4cabea99b7be9646df"
+    },
+    {
+      "bytes": 3080,
+      "executable": false,
+      "path": "centeral/crates/hypercore/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "eff6bdc1f8d70f1bbf94d5632ca00bb6b022cbb41bb5b1fa31b89760d2653bba"
+    },
+    {
+      "bytes": 10757,
+      "executable": false,
+      "path": "centeral/crates/hypercore/LICENSE-APACHE",
+      "provenance": "tracked live working-tree source",
+      "sha256": "40b135370517318ee023f4553b49453ab716f4277ccc7801beb3a44ec481c9fb"
+    },
+    {
+      "bytes": 1079,
+      "executable": false,
+      "path": "centeral/crates/hypercore/LICENSE-MIT",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a06326997c80661a79a99f66af7417f3420640323952c92afae69d5a4b7537ee"
+    },
+    {
+      "bytes": 6485,
+      "executable": false,
+      "path": "centeral/crates/hypercore/README.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4f36a852635cb8e57d883cd88eb6422da48229a32028ea712981110ecd089762"
+    },
+    {
+      "bytes": 4764,
+      "executable": false,
+      "path": "centeral/crates/hypercore/benches/disk.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "9f0d0000a648414cd3b999a5b2e9afcc7a3850107172a0f9ff5b2da88d0d4f5a"
+    },
+    {
+      "bytes": 4238,
+      "executable": false,
+      "path": "centeral/crates/hypercore/benches/memory.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "5b9b5f7b9bf8b564497772670d6f41ab831f6cd8e979aa5c39ef69dda74b9a16"
+    },
+    {
+      "bytes": 1188,
+      "executable": false,
+      "path": "centeral/crates/hypercore/compat/HYPERCORE_11_35_2_DIFF.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4bb35886df0038933b8ed64b2508d8d6e6ed3e19831535a4e1063d47068c7ef2"
+    },
+    {
+      "bytes": 2646,
+      "executable": false,
+      "path": "centeral/crates/hypercore/compat/ledger.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "6680d8f2e9d2e8c5fcc3ae0151e59bad6adcf6764915346884a9dc4244cceb21"
+    },
+    {
+      "bytes": 2783,
+      "executable": false,
+      "path": "centeral/crates/hypercore/examples/disk.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0d04facfee52feb168f2ea5467f20ddf2346d30e939ca90389eb97f02926c2ad"
+    },
+    {
+      "bytes": 1878,
+      "executable": false,
+      "path": "centeral/crates/hypercore/examples/memory.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f4ddc81bed815ed63625a5ca5ce67beaa16fc12f841c324eef316e032d94ef27"
+    },
+    {
+      "bytes": 4263,
+      "executable": false,
+      "path": "centeral/crates/hypercore/examples/replication.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "227d2f795335f326c30c75c7f01665d5fa99cd974ad90bc31238fcb067231aa5"
+    },
+    {
+      "bytes": 34827,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/bitfield/dynamic.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "8311bbb44ce0cf4a628e4637a4f3a9e94f6d81d4b9a4b00d6f6a4f967f3e3158"
+    },
+    {
+      "bytes": 10861,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/bitfield/fixed.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d736d540c7092bd7d516eb50bae9b8c57bacb98f348023c6c3661eb68c90127b"
+    },
+    {
+      "bytes": 211,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/bitfield/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "814ef8cd6504e4a738849a09150454533f33f2bb5be657d64919c12289d33fe1"
+    },
+    {
+      "bytes": 17476,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/builder.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f38b6e294e5ec04f5458139705ae6fbd3165212f01424ea07de63c01e3f800c4"
+    },
+    {
+      "bytes": 1844,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/common/cache.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "282595d36303af28bbefd59dab2aac8015d35c69c3b59f1261e16271cb3df6aa"
+    },
+    {
+      "bytes": 4151,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/common/error.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e3bb6534fdb607060e7af233e57d62b3a8e2701a0715e5c326a244ffc8728cdd"
+    },
+    {
+      "bytes": 478,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/common/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "34c7c4853129d2d555dd8d91e0904e296ad74b794092b7a89accda81a7542336"
+    },
+    {
+      "bytes": 150,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/common/node.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0724df2941c7379efac1b96fad4ecf8b0089a660fd9b525afc13dd06139065ed"
+    },
+    {
+      "bytes": 1174,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/common/peer.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1584d7999c710d84f5a44e3595fd74ab596c37b7a80ba3ec556ca432cf0c0ae6"
+    },
+    {
+      "bytes": 5562,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/common/store.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "118774b9b3f8e9bd944b0e5649468ce7112c0b210df61f5132b9a223f2bf31c2"
+    },
+    {
+      "bytes": 284917,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/core.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3f9f6e98ef9445eaf4fbe1848057ca92d4af89ad4440105fd7423f3cd07fead0"
+    },
+    {
+      "bytes": 178119,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/corestore_api.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "07d46411fdcc76cd8c20443d6ba37d25fea21863eb38e35871af5c3db85dca82"
+    },
+    {
+      "bytes": 12279,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/crypto/default_encryption.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "489f4c81aa6164f6f0b6f41ab7b1df5a88b69514ceab4952ecf34ed0fe0434b4"
+    },
+    {
+      "bytes": 5082,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/crypto/hash.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "40510f619e9fabf8918d450776b1d0bd6bcd7c05a78edb8042579b5989394600"
+    },
+    {
+      "bytes": 1609,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/crypto/key_pair.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1b0f3dd00b58aca67f164b24b8f8c812e3f7387b60fe692f1207ceb809b38238"
+    },
+    {
+      "bytes": 5767,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/crypto/manifest.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2e82df1c1a872cfdb8b1a7e60fe6e49ea47bbe1b5a6dea2ad74efd069f189ef7"
+    },
+    {
+      "bytes": 858,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/crypto/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "68203fb4adc517778eed99b8b78e985127bc0bfa5eb3b9056e018e89948a0cbe"
+    },
+    {
+      "bytes": 21187,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/crypto/multisig.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3cb82bf837b716bdbdfe5ed40d3b7e9e3ee012414e8bc8cd1ab1d2cea3b1511d"
+    },
+    {
+      "bytes": 15326,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/crypto/verifier.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "149be8ceb0125454bf60d0218f05bb5ce073c5c61d2de114bd7c07db15c40586"
+    },
+    {
+      "bytes": 1850,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/data/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4fc9f5343c7bf5195895ff3a4fbcd5e5155a9f94f77ff9d8f0d5983a9615e363"
+    },
+    {
+      "bytes": 17796,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/encoding.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "81e9f0af87b042ee511b0d77cc0e1cad9c5353abf8c7631ce5bc1f3bc4691b52"
+    },
+    {
+      "bytes": 4132,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/id.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2a98c993ca5bef4f4ad1b8f118d0eb00b44fd16026d1609ee440b22bfc24f278"
+    },
+    {
+      "bytes": 13603,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3776e30eb03d2274851e9092df67dd5e7101a1561aa3cc6a2c464e38b4b65dbb"
+    },
+    {
+      "bytes": 37708,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/messages.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "de943697d7ea1b78b7bd090278cb4129f0f6efddadc624ee17d5d9d0fa3a8eb8"
+    },
+    {
+      "bytes": 7613,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/oplog/entry.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "cbe1e52f666253fe67a8a4cee3a82e9ae5ad38bfda2e55b01e41ba0ef65b6c3f"
+    },
+    {
+      "bytes": 23203,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/oplog/header.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ab21b6ef627221065409d2c520efe46224c0423a3303645451d2f0fac541a341"
+    },
+    {
+      "bytes": 35096,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/oplog/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c6a8ac06a65688362f4c2b5eafe897c7073ba36f767893107d8b33a9d5ee86e9"
+    },
+    {
+      "bytes": 211,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/prelude.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "254cc894b75d1181a8b677a904da441cc64fe44c4a0aac050f46c9c69c2bb855"
+    },
+    {
+      "bytes": 9230,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/replication/events.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f1cfd79c5784ab352d9d1e67ff792b634909d5b78a6464c1f32f9ee4007c936f"
+    },
+    {
+      "bytes": 3822,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/replication/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2557a6081c5ee7864afde4a310682e4ccc6bb90c3157687c4139684a544aaf90"
+    },
+    {
+      "bytes": 110693,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/replication/peer.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "edff083272355fa48f2b62d6ab8c9b6fd0dd1e59aace13e50c727d3f7fc8b262"
+    },
+    {
+      "bytes": 17759,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/replication/protomux.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f2c3088fa2e606790626256f5cd39f18fdec7af3b13a36d22ae3bcacd0679059"
+    },
+    {
+      "bytes": 94302,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/replication/replicator.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3a84dacc1f7f834af46a0b040bc4f18547b6cecaf3ff1851285bae8ea5bbc6b8"
+    },
+    {
+      "bytes": 536819,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/replication/shared_core.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "13aead031aa490a7c784253f6af30e4b21519443f9747a00819edc8bde891ea4"
+    },
+    {
+      "bytes": 33694,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/replication/streams.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "15688a9d43b7edd857444597b05b9d26abb3af8c3cebc7f1688d8ef04f425fd2"
+    },
+    {
+      "bytes": 12793,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/replication/wants.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "25ae26e9be1f020aebc7bffb71cfcb1b301ddd06707fa6b23de64866792c8a12"
+    },
+    {
+      "bytes": 9589,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/replication/wire.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "cbaaf008291b619b20636b0831066abf5d3f20fdc0efa0db07718e68e3bd00ed"
+    },
+    {
+      "bytes": 335839,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/storage/corestore.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "5369a3d5cc820ac2e842a7ba3e37e9b88fc741e67e358256d64c4ec3695979e0"
+    },
+    {
+      "bytes": 91928,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/storage/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d36e7fd815497b668a6bc382b431fef8ec22486b7b5803e58c35f75b40488cf1"
+    },
+    {
+      "bytes": 94960,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/tree/merkle_tree.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "31e06172293911c14fac98934845945c24a95475554bd74af0803b146e2723c6"
+    },
+    {
+      "bytes": 7722,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/tree/merkle_tree_changeset.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ae9118e4fa6ff1af89911360125b6a22d5dcb28abbedd9fdadc6cf299d467aba"
+    },
+    {
+      "bytes": 338,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/tree/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3911af8e46c100b42d2b7f1cc2462c7a207a6288dd91df41e3641a6af8edcd63"
+    },
+    {
+      "bytes": 1524,
+      "executable": false,
+      "path": "centeral/crates/hypercore/src/tree/reorg.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1dc07b974f2edab441d09c15ccf254a565c1715081774de944b13fed11b494a4"
+    },
+    {
+      "bytes": 3904,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/common/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "df9ba499c71818b82aea6d49e677e949d883150cfbbc71766b0e07c348a2dc2d"
+    },
+    {
+      "bytes": 32685,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/core.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4ad61819e5a97661923bdfbf5c20fdb4e7e5abff7b8787e8955743c921ffff46"
+    },
+    {
+      "bytes": 20790,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/corestore_js_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c33e3c79e6fc8b28bec19e11d23278f518215ff6b0b3d9056e847ba180de4ca9"
+    },
+    {
+      "bytes": 2108,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/auth_vectors.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d038f306aac742b9301f50d934dcfa9974328ab8ba29cf3507532eb2c2a4cba9"
+    },
+    {
+      "bytes": 3869,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/corestore_api_interop.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ad20b38b0337fbc32f672959d546e7df5f7a6c14d6b3b0d8108b12a773ac80c1"
+    },
+    {
+      "bytes": 2068,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/encryption_vectors.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0e99b65db51f87805b75e91576b03fbd5a51d963e22bad2910fc6957ef03911e"
+    },
+    {
+      "bytes": 3367,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/interop.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "edd843139f3f8e9ee175e39d919c0d4556b8d380e71f55d02fb6a03c1a2a9406"
+    },
+    {
+      "bytes": 2675,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/live_replication.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "aecdd1f7317b207af90abf5d1e5cbf55775953f1f297346ac1ec046ff0e9d308"
+    },
+    {
+      "bytes": 2475,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "8177a56bcf2cd74ec465e6fc1e81b19f99815a714630aa3ff66d3839d8502131"
+    },
+    {
+      "bytes": 27600,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/package-lock.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f88f97ceafcba46341846fac68f4eb792557cd915419ddf91680ccdae3838e77"
+    },
+    {
+      "bytes": 250,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/package.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c4f63a3caeab11bf7d52e534abf0d77e2c8cc598fbd5722159126590df18f9ad"
+    },
+    {
+      "bytes": 2901,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/proof_interop.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e06c266c2d016bbed24be50bd377cf52d92f30a1beac97f46832682ef7faf832"
+    },
+    {
+      "bytes": 1648,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/session_trace.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e36512436c06c960146b983ebc394bf7f36ca55e1930f529555eb9fe898fbe46"
+    },
+    {
+      "bytes": 2699,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/state_machine.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "8974b021e1e9741ca45121a28bc99b79cbda1605fba61bc350fe44c1bf796f94"
+    },
+    {
+      "bytes": 6572,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/storage_interchange.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4b9ab2579c1ee90ba9585c8a18b8f2471cdfe389b8a053cc8d11769ee5c99466"
+    },
+    {
+      "bytes": 1347,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/surface-lib.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b09c1b886da3cd54db119e39f88d9ec38cb5bb8fd9106eb7fcc4d4c8e15efeb7"
+    },
+    {
+      "bytes": 910,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/surface.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "84f5fa43a461039223a9a2dcab9b8631b8e7241aa1f436909976c1bd02b00738"
+    },
+    {
+      "bytes": 537,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/v1_fixture.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3c711caf645b49a0da70a6ff5601e083cc2fc068153d354cc61b4a25c4112eb0"
+    },
+    {
+      "bytes": 2240,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js/whole_core.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d3b260d044fe2e21c88abe927e6a09463ded5317ea67364415a2e1ffacb190ad"
+    },
+    {
+      "bytes": 31107,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/js_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0bb09f9618c51e8fffa9c47d41b48b99d261664d3e63e57e666bdd1cd64fc5f0"
+    },
+    {
+      "bytes": 20076,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/live_wire_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "acd651164cd43c93beba07d3ca173b079240dd379f5aa3fa724b61dad991ef78"
+    },
+    {
+      "bytes": 928,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/mark_write_serialization.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "87e95eb96ce3144ac0b1cc96011b2a5e152e90b46907de14c7f9082b7a2970eb"
+    },
+    {
+      "bytes": 3581,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/model.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "5caea83ca7324f53b6f753a4b7b9c0e3684143edecac83dfbb1785928ac8ca09"
+    },
+    {
+      "bytes": 2504,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/public_surface.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e2b97dfb59ceaf71321d274d2c0c0fec632693838d3099d756cfeb3166ba35bd"
+    },
+    {
+      "bytes": 374,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/reference_versions.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b240ece8db169690ae3acb331726327e5f6225d5600d40340840890c6bdc7b7c"
+    },
+    {
+      "bytes": 2676,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tests/session_trace_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c343f9d2a3b74f2fdfa1aa43f91a322fffe23a340fe4c60e9e3c181f3118f1f9"
+    },
+    {
+      "bytes": 1545,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tools/CORESTORE_INTERCHANGE.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ad369b36a8028f7c441273111e7d176ea3cc7c77bae642f7002aae0206d39a4e"
+    },
+    {
+      "bytes": 1537,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tools/corestore-bridge-vendor/lib/caps.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "584b0bcdaa92fbec43430162f43985165b646eea4598a09462c2bb0dd2092c47"
+    },
+    {
+      "bytes": 28313,
+      "executable": false,
+      "path": "centeral/crates/hypercore/tools/corestore-bridge-vendor/lib/messages.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "87df38021597c415afc0c810e2078cba7778ec8cc104baaa6673a321ced6d807"
+    },
+    {
+      "bytes": 27440,
+      "executable": true,
+      "path": "centeral/crates/hypercore/tools/corestore-bridge.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d861fcde481c35d98e22459d6498c8ffdd9228db087b23191c0d5cb05389094d"
+    },
+    {
+      "bytes": 10495,
+      "executable": true,
+      "path": "centeral/crates/hypercore/tools/js-oracle.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "96bb1af8c71f94de032d6b8b3656c6ac02f02a9c13128ab439a317dd2e50f0f4"
+    },
+    {
+      "bytes": 2433,
+      "executable": true,
+      "path": "centeral/crates/hypercore/tools/oracle-smoke.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "250d934958d07535cf296b1237475a6dd97ccfb6bea1d346001b39b6f36f2211"
+    },
+    {
+      "bytes": 20,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/.gitignore",
+      "provenance": "tracked live working-tree source",
+      "sha256": "9cc2c8cc102e0b2a0a177c8f594abc9b9776300a04473c24b45d52c1007a4119"
+    },
+    {
+      "bytes": 5509,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/COMPATIBILITY.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "44faa08533c21baf66becf78b42ef8acfff030d235767321d0f8e72830504e93"
+    },
+    {
+      "bytes": 1083,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "00104a11be257999e65f8e70b12b382d2b9b90ef8dd843a1676693e194766c76"
+    },
+    {
+      "bytes": 1648,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/README.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "30a00c8778eb7f3eac980990fba24023c2c2b9fcbb97bd388056ece5952485af"
+    },
+    {
+      "bytes": 3035,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/src/crypto.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2a960f5e05013d34d9fffd129753fb7e25b5e3c8d76bbfa04e25e63a31de61bd"
+    },
+    {
+      "bytes": 1397,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/src/error.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e135b3a9b07b6e8c2e44840ae120beaf8054f7dff9494884c93d2fbf948f894c"
+    },
+    {
+      "bytes": 194445,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "8fb96a69039b202846a79c931153eb20b6aa9548ba79b58792bd6204e5c535e8"
+    },
+    {
+      "bytes": 3992,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/src/path.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b82149a328274de03c3ece056c9dd0a8e8317f89fd3e40857affe2c0b95ef8e4"
+    },
+    {
+      "bytes": 10072,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/src/types.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "cf1312e4d11e5f463d06c602d9a002e69c90e1bd87d4dd68bb6966cbfd0d1740"
+    },
+    {
+      "bytes": 1802,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/tests/common/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "904a5e40ac14afa18365d692d4e10b6df8c6218a27e87f52d1e383891e599511"
+    },
+    {
+      "bytes": 14,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/tests/js/.gitignore",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4d56952b0fb13bf8f9b6c13a6d4c34a075bac3af447636a1df4335d7576e2f97"
+    },
+    {
+      "bytes": 10010,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/tests/js/corestore-interop.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "76df74950fefea140bafb08fc3baa4c56398f5e9bd15c305790702b4c1457a88"
+    },
+    {
+      "bytes": 35015,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/tests/js/package-lock.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "785529e30044aefbf389498b1a11502242c9bcc4f10254fd5bfe63ef56909506"
+    },
+    {
+      "bytes": 220,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/tests/js/package.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d9620d58c49d56eda37cf65c0d17fe3fec1f81efd2b8322c3ef11b255847073d"
+    },
+    {
+      "bytes": 1347,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/tests/js/surface-lib.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b09c1b886da3cd54db119e39f88d9ec38cb5bb8fd9106eb7fcc4d4c8e15efeb7"
+    },
+    {
+      "bytes": 1261,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/tests/js/surface.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ed132b7abcafc317dd2e11e3af7183a8adf15cbe9750bb6d8f5f0b9eb6ab2bdc"
+    },
+    {
+      "bytes": 5969,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/tests/js/wire-peer.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "cf6b99501a51e7a9089e3c7375f28b0dbd2c5a6682de8b0229840201db0a218d"
+    },
+    {
+      "bytes": 18054,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/tests/js_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4314fb50e27fe0ed1276759709308189b60bdc9260548a9311db6b1c85ec9e25"
+    },
+    {
+      "bytes": 2387,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/tests/public_surface.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "85629c1534030e622fdcdcef7aea374e1fd8d2f8c0a0281a875d724cb2868572"
+    },
+    {
+      "bytes": 412,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/tests/reference_versions.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2a67be547acce20806890ccfa7e269e2e18453f79270bec9c54091cad24207cd"
+    },
+    {
+      "bytes": 17614,
+      "executable": false,
+      "path": "centeral/crates/hyperdrive/tests/wire_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "52d19babfc18fec41b0157d6eeaf0794ea94f1609b62b62094f836597dcadf2b"
+    },
+    {
+      "bytes": 660,
+      "executable": false,
+      "path": "centeral/crates/lru/Cargo.toml",
+      "provenance": "Existing local vendored lru 0.16.4, Jerome Froelich, MIT; local pop panic-safety fix cites RUSTSEC-2026-0253 / lru-rs#238 in src/lib.rs; upstream license retained.",
+      "sha256": "657b980d27f0f7ff1a20278c71a061dc2d07599263314b27a0e00280916d4611"
+    },
+    {
+      "bytes": 1071,
+      "executable": false,
+      "path": "centeral/crates/lru/LICENSE",
+      "provenance": "Existing local vendored lru 0.16.4, Jerome Froelich, MIT; local pop panic-safety fix cites RUSTSEC-2026-0253 / lru-rs#238 in src/lib.rs; upstream license retained.",
+      "sha256": "061dc50af2cd9340703daf61978af3200cf681b12ea67a323c33ba109a23a45e"
+    },
+    {
+      "bytes": 1993,
+      "executable": false,
+      "path": "centeral/crates/lru/README.md",
+      "provenance": "Existing local vendored lru 0.16.4, Jerome Froelich, MIT; local pop panic-safety fix cites RUSTSEC-2026-0253 / lru-rs#238 in src/lib.rs; upstream license retained.",
+      "sha256": "f5f875a17f1bcc84b7bb3e14df0a14e4fcc13d2dd3713965f16256629b094484"
+    },
+    {
+      "bytes": 101244,
+      "executable": false,
+      "path": "centeral/crates/lru/src/lib.rs",
+      "provenance": "Existing local vendored lru 0.16.4, Jerome Froelich, MIT; local pop panic-safety fix cites RUSTSEC-2026-0253 / lru-rs#238 in src/lib.rs; upstream license retained.",
+      "sha256": "952b27e284764c0e98bd6ce7d54d7a58aa40c1da5069cda95e51551ecad0a746"
+    },
+    {
+      "bytes": 417,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/.gitignore",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c7c8bd8d10b1fbd991a4685b4ebec2ae75abaed406e323c2e042c9d345806df7"
+    },
+    {
+      "bytes": 4383,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/AGENTS.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "272a157ff0dfe454bf1dfb89592d11fbb6c2c5f6417c7f484a294ab9bcaf2c42"
+    },
+    {
+      "bytes": 206,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/CHANGELOG.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "5ccee350337307649948008bc7be4bff3ba6341820c8cbc9e250209852edfb23"
+    },
+    {
+      "bytes": 2544,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/CONTRIBUTING.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3b127ee4d48b754d64283f2a5473208284fbd302e03bff773436b580985ef3dc"
+    },
+    {
+      "bytes": 22733,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/Cargo.lock",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1908819e61fbe44a5056649fd90916d7ebd06ff3296c8310602729f5087df117"
+    },
+    {
+      "bytes": 583,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "828d16a162aff1f6a4e7c02ff051b944b17f118c073981d53258d44e18e10a97"
+    },
+    {
+      "bytes": 10791,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/LICENSE-APACHE",
+      "provenance": "tracked live working-tree source",
+      "sha256": "fb1faf3bf19f8e0add5aa0d1e1198255dfb3c2ffe5a31b1a4c0bdc2ec5277f46"
+    },
+    {
+      "bytes": 1079,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/LICENSE-MIT",
+      "provenance": "tracked live working-tree source",
+      "sha256": "558e611539f0a569afe8956b94dd1aceee1e2e84b81aa0258e8ca17a7f7fab79"
+    },
+    {
+      "bytes": 2845,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/README.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "6804fcaa272663acc4168525067c42d8f27ec92dee07f72bade1dad2a94dccbc"
+    },
+    {
+      "bytes": 1254,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/SECURITY.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "762e63cfdc124bc943ede34b62310c3b93cdcb78e79bcec1730dd4f2eed8b14a"
+    },
+    {
+      "bytes": 13629,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/TESTING.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1dc94852197b8402d09982aeafa5523b3b029563cb2e3f9e31b78b81c7fe2cc3"
+    },
+    {
+      "bytes": 16183,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/THIRD_PARTY_NOTICES",
+      "provenance": "tracked live working-tree source",
+      "sha256": "106dc2104b2e2d157e50a33fdc58d3333f3906806fd964daadd6e8345fba061e"
+    },
+    {
+      "bytes": 9230,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/VISIBILITY_POLICY.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d8c56f2bd1ff9af21b7490fdd397f8c8bdc8109c33c4ac6967bda24893bf895f"
+    },
+    {
+      "bytes": 4655,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/CHANGELOG.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "8574e788b98ca6a7483eb275b339df5c1bda6c8b6155c08f11e58998c398bcb9"
+    },
+    {
+      "bytes": 864,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "8954207e10a5d2f066f215bef59a1a54d2d0540eb488da1909620b3f65e4c659"
+    },
+    {
+      "bytes": 10791,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/LICENSE-APACHE",
+      "provenance": "tracked live working-tree source",
+      "sha256": "fb1faf3bf19f8e0add5aa0d1e1198255dfb3c2ffe5a31b1a4c0bdc2ec5277f46"
+    },
+    {
+      "bytes": 1079,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/LICENSE-MIT",
+      "provenance": "tracked live working-tree source",
+      "sha256": "558e611539f0a569afe8956b94dd1aceee1e2e84b81aa0258e8ca17a7f7fab79"
+    },
+    {
+      "bytes": 7642,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/PROTOCOL.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "085f0032064443ee5026bc1257b815d7503bd2f3ac8a21c42e6246c831d7cf1c"
+    },
+    {
+      "bytes": 2306,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/README.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ac70d1561c9fdc5ce7f1847ec691eb686681d35a1f764522b7e5cc63cccf0929"
+    },
+    {
+      "bytes": 859,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/error.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "37b9f2506c66a5f08fef48b731abce936b58c1f29b9b3c483985356ce991afd1"
+    },
+    {
+      "bytes": 3062,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "034feb57bfec4578efc6fb6965f789522285ebddb20266456da54a0ff0110ac4"
+    },
+    {
+      "bytes": 31160,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/native/async_stream.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "028af57ce066f87b07abda8a42a986df4048244a9e265529411a05eafc806b02"
+    },
+    {
+      "bytes": 24728,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/native/congestion/bbr.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1c8185b1820577f35eef34aa5ca7c4e1fbe514c47620e896640c5a63b252fd05"
+    },
+    {
+      "bytes": 2978,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/native/congestion/filter.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d7b46c379a03280fa2f28816f11e044044f452873f15049ae0987acfbef9da7c"
+    },
+    {
+      "bytes": 14640,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/native/congestion/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "466151b107bc0c596d52377491beab62e04aa3e0fdb6e332cdd3c228117e2b29"
+    },
+    {
+      "bytes": 5359,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/native/congestion/pacing.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1a18b5e9645b36ee871788f656a7fb6cd9beab244b35e930a85c592d3be29d3c"
+    },
+    {
+      "bytes": 8760,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/native/congestion/rate.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2420006300ad2522ba43312be12eba91997ff9f91093c85ef5dd9e8809efd42b"
+    },
+    {
+      "bytes": 13594,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/native/header.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4ae0c9a7311dd18b9efc6547a1321571a6eea09a8d6d0f06d4bd8a17040ece3d"
+    },
+    {
+      "bytes": 124,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/native/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e19209151f9fc3f08f4051aa47b8ab90d513b279c0c694b0cb0c2098ddfd6fb6"
+    },
+    {
+      "bytes": 9411,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/native/network.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "cad8103a2935197bdf22ba5af88f0d401dd52fb1fbe79ecb1533bce9e28136d1"
+    },
+    {
+      "bytes": 5226,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/native/runtime.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f100a5f4cfe2eb8c7fa0a8cb903bfdb75d229988fb13cf35e25d4f4bdc5828a9"
+    },
+    {
+      "bytes": 34751,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/native/socket.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "813967e486f530f85974075c805ebf94d20a72774b6f1ffc657079418891ddb8"
+    },
+    {
+      "bytes": 160853,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/src/native/stream.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "6c2d3a1b7dc484d1be9775da70c5ead0e013f0c7b5b65f548e0dd442b16013dd"
+    },
+    {
+      "bytes": 18195,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/async_stream.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "777b858d3aa9c3f53c5926b4dd42cfb49a962ddb5ba679d604b8fbb75ab8f03e"
+    },
+    {
+      "bytes": 991,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/close_observer.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "db02b1f4b1d8c23b9205a24787725c13e6badb83a2ded7042313c43fb49ff9c4"
+    },
+    {
+      "bytes": 3966,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/common/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e1322a9d94b8c4ba868428cf7e4d61041775ad1b70b4f82731d56385d6af224b"
+    },
+    {
+      "bytes": 5042,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/common/proxy.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "145900cd38e71a8e5609f1946a4e0f8de71ca02b0771e66661deeeb58d6521e1"
+    },
+    {
+      "bytes": 9400,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/errors.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d72b674f2fd785f551fb149da4509aec555c29150bdd99a341c00bb20c0634ea"
+    },
+    {
+      "bytes": 2549,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/firewall_hook.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3400efeedabcdfc8f9e818a4b6506ebc7036632c445c7693280d034b6a37ed88"
+    },
+    {
+      "bytes": 833,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/fixtures/wire-format-reference.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "13aa7a5376ba8513f43a298fc4fbeebd8146138cbca42f18635e7becc3240840"
+    },
+    {
+      "bytes": 6307,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/message_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "56b24ac8992057a93559b89425ceccdcf73f1221423b446ad6442d98670fcb0c"
+    },
+    {
+      "bytes": 4524,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/mtu_probing.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "bc1add931d4afdee03c6f8a6d77fbf98cd0c1a96eaba6a5569ba8d8b3c1f8667"
+    },
+    {
+      "bytes": 5938,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/multiplexing.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a7034ef85b9d6144f5356c26d05d35f215aa9f98f353411f28d599dc10bc4b37"
+    },
+    {
+      "bytes": 12977,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/network_sim.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "186e5421f59a873c777b18283ff17d5bcb7f14cd623d11c83e047e5c92cdd064"
+    },
+    {
+      "bytes": 2290,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/public_surface.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "20fadf21380c74d36672e7d6f9ed442eb5f9d770af8e718b630392bdee8a930b"
+    },
+    {
+      "bytes": 255,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/reference_version.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "68807c850b1b378315bf61b7d427b911e15041495d01f76926040918a20d97fc"
+    },
+    {
+      "bytes": 14539,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/relay.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2abf8a86b5011d30e0384d43227a75ec35154297c643fb37bd7fe8803e58fc0d"
+    },
+    {
+      "bytes": 4531,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/socket.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "9fbf375c49e83f734a7dee203180769759cdee43988f05037922a0d490a64deb"
+    },
+    {
+      "bytes": 6995,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/stream_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "45c53a03b6911837e6f04d9cdfab1c680f26891d28f1cbf6e59b662a56230736"
+    },
+    {
+      "bytes": 12804,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/stream_lifecycle.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ee3d87844ee76d841f7b327df60a8bb5bdc7cf366d5e497528045cfd5677f615"
+    },
+    {
+      "bytes": 2536,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/stream_relay.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "324260a0165b9733fce3aa25e805f3b9612d50255aacc5e3e96435d1e0b2af75"
+    },
+    {
+      "bytes": 4814,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/throughput.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "cfcab26e6a272ff6fab0fc1f5f8be29f4eb9c17c86c1500931bc9810530294e2"
+    },
+    {
+      "bytes": 3565,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/udx_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "67ebce8b88e2c1d98fd35bf61b2bf1908f861e17b85743b9b87975bd85abd4a3"
+    },
+    {
+      "bytes": 8828,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/udx_native_surface.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e4c71ce4d8bba095b6c5856ecab2fcf488d7ef4cbd2d281f75ac8201214786de"
+    },
+    {
+      "bytes": 11249,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/wire_compat.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b2c39cfe700a9993a524beef51ea70641197f5b144250ab58db7bccfade2314d"
+    },
+    {
+      "bytes": 5881,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/libudx/tests/wire_format.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3c4dbd3484b2beb96356776630d4c4b3ef702fb55b8f8534939490a01b4443ab"
+    },
+    {
+      "bytes": 13508,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/CHANGELOG.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a1876fc0017875d0f8c84a4335d0f6bf47f0739f8d40fe7942aac5fa3b8093ac"
+    },
+    {
+      "bytes": 1054,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3d150e4dc4cf9f8fbd39801398a5b5ea0ac8b3642cab3ea844e7974a3027f464"
+    },
+    {
+      "bytes": 10791,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/LICENSE-APACHE",
+      "provenance": "tracked live working-tree source",
+      "sha256": "fb1faf3bf19f8e0add5aa0d1e1198255dfb3c2ffe5a31b1a4c0bdc2ec5277f46"
+    },
+    {
+      "bytes": 1079,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/LICENSE-MIT",
+      "provenance": "tracked live working-tree source",
+      "sha256": "558e611539f0a569afe8956b94dd1aceee1e2e84b81aa0258e8ca17a7f7fab79"
+    },
+    {
+      "bytes": 2138,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/README.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ee0f22e1324cd2a7e37d5374b06868493e423b17d4fab291fb6bc370b98779ba"
+    },
+    {
+      "bytes": 4103,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/examples/relay_soak.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d372d6d1dd1572b9364477758b923f3e49c4b3e4edb0fbd1a9c607f65408dbda"
+    },
+    {
+      "bytes": 82894,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/blind_relay.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "cdf0bdd036477aaeb1c5eeaa85e31aba4e8037ef9fdf008e9ff860d3b2d51a20"
+    },
+    {
+      "bytes": 23087,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/compact_encoding.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a7bdf01014cdf8d9e8b8932b4b0343c448fb1946f16aa03c562f1f1429f3466a"
+    },
+    {
+      "bytes": 32233,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/compact_encoding/tests.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1295bcbcfabb928af71717ad3fa84f0ed591a13962e4cf8a0e324b8e4e9a1e40"
+    },
+    {
+      "bytes": 9922,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/crypto.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d261b384c6f0937b5e54ebe2a596e0c10d19dba5eb07486e603286d72b4b06c7"
+    },
+    {
+      "bytes": 40176,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/holepuncher.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f1490a06aa0900e83fb972d757bc2a22cca6cb0bea90363b2ac3953525eaa36c"
+    },
+    {
+      "bytes": 515984,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/hyperdht.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d93637c5478ef3e29be21ae4e5aad7a955c2acdd6bf658e91c52bc346377bdb5"
+    },
+    {
+      "bytes": 69716,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/hyperdht_messages.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "cd04b5c8dc31d0b1dfd22b2bbb0cd60f2d6e620f1298a109af2f0d8bbb4ba692"
+    },
+    {
+      "bytes": 63397,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/io.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "745b9dcd6dc46bafbcb8d9a00b505a2c67c091da6894f354653a9f59918fea5f"
+    },
+    {
+      "bytes": 9986,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e68b8151b3a418179728eceba711cdbe24cb785dd7c1e99dd06bc407b5d8065a"
+    },
+    {
+      "bytes": 18729,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/messages.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "01086dcce214508cc2b8440cb1656b661d579c6545e8e5b2b6e47b9fc17bfe8c"
+    },
+    {
+      "bytes": 31439,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/nat.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c4e0ac77d2e3bc7512683cdbe39c4f27a11d298cb127c52a6f3d9bd88e3d8884"
+    },
+    {
+      "bytes": 43464,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/noise.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "43fd5385217628ad45d2e77fe68ac305078b1ae47bc18833f423307bd7feca13"
+    },
+    {
+      "bytes": 14796,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/noise_wrap.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4ec3a461d2bd53a213468a1ce6060152b9c96003f3c8437250582c96300f2a94"
+    },
+    {
+      "bytes": 3427,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/peer.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7c152fcec91f143a406efdaf4ab2a1f0b8818702256c9178f9dbb86970bb84bc"
+    },
+    {
+      "bytes": 70636,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/persistent.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0249c54e5bdd53560790ec72c048539d3844f9bd1fbdbca27eeb4c1a94f1017a"
+    },
+    {
+      "bytes": 75086,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/protomux.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c7dd62efd4344bb6a7f07d80d60221ccb72548ef900b7d825ebffaf2af13c1c4"
+    },
+    {
+      "bytes": 46371,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/query.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e711dc324c3a3e0bab7a26076b37ac0ff8dff8af98470f9796341d0a3f1d3b5e"
+    },
+    {
+      "bytes": 36154,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/relay_service.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7693a2b6f8ee45fafd5ae433693fae0568747cb1c52dfa4b7fc4f0c44805ddf8"
+    },
+    {
+      "bytes": 39031,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/router.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "8bb1c7ae0a9ad22d00d8be8834466734dba165eeae8f5f6875aa3fbae2779987"
+    },
+    {
+      "bytes": 19247,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/routing_table.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ce32452769edc6e8e7524e8f036099cf845c23613a37e8090395033f82bd5409"
+    },
+    {
+      "bytes": 139044,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/rpc.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b38c35b1b8c73286618dbebf807977d6096d6578aa55888dc5ff6dfd541c83c1"
+    },
+    {
+      "bytes": 52828,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/secret_stream.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a5088c566864244d5f57b189a8e3d3d5f65afa59ee8b6122e5a892b629b9ec60"
+    },
+    {
+      "bytes": 13339,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/secretstream.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3e3bdfd5d5329572db253c5e20ba9a7556b74f28819f81773bc514ab9b4c6433"
+    },
+    {
+      "bytes": 9610,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/secure_payload.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2b75727e2a80502c7fee6be29f4f4e04a5133ecab7ab10a1865ddd32d60ce9f5"
+    },
+    {
+      "bytes": 12325,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/src/socket_pool.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c87bb92af19090749b6f738d9dad64c6fe99fcc3ce64e92f277666b274017d0a"
+    },
+    {
+      "bytes": 1778,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/decoder_robustness.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "40932c232f8aa8a3fab907079d7fc4a9b79f5143e0b312cb161f7c3d2abd2cb6"
+    },
+    {
+      "bytes": 7499,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/dht_golden_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "06aff823e1f97d904dda58748b18280ba00efc51001042f0774de123a814ae7f"
+    },
+    {
+      "bytes": 4020,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/dht_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7830852498b9ef8486f47d7b025b302a165f11a03412e85952a3553329aa6b1a"
+    },
+    {
+      "bytes": 6853,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/hyperdht_connect_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "9664506aaf7744c60df12c7dcf9306bd047a2e8931de6aa7c97722ef60b1c0b4"
+    },
+    {
+      "bytes": 21744,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/hyperdht_golden_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ab9ef3f4c70c4ac510405c950b5bbbd676c755ea5afabbfa7ee82dfcd749b503"
+    },
+    {
+      "bytes": 8085,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/hyperdht_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "fe286df1c7ce630c40c0a3333e6688939a30b7905abfe3ff6a348caad379e586"
+    },
+    {
+      "bytes": 1808,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/hyperdht_reference_version.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "09325037ada675f485062e7655fc8ad6c7bad393db902f37e9f8b6e2703f4c9a"
+    },
+    {
+      "bytes": 10528,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/live_announce_lookup.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b363751f0c3f3a2da093fe2f1dc6cc0aa324683da26ede9fc3107f22342ae068"
+    },
+    {
+      "bytes": 1624,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/live_bootstrap.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ebe664a9c47c6733c0cd0d923b46883457704a3cdc5dcc346007caef02c35ffc"
+    },
+    {
+      "bytes": 10916,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/noise_golden_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b6deaf2025d9f4f4cd569a7aa3f07504ae467278291541c7e23e543c5c869381"
+    },
+    {
+      "bytes": 13384,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/noise_ik_golden_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f3f839aca61cba1202bf2b32b2074faf3a07ac7bebd487a7a26d3395bdcf5dd6"
+    },
+    {
+      "bytes": 12374,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/protomux_golden_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b64a89e336f6506d409604d0184e6b1451c31687b39032d366befaac70eadffb"
+    },
+    {
+      "bytes": 3758,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/protomux_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a10d07f94a0cadcb01817ad2b8d0517a68fda1fd9dcc6bf9088a316c0d372830"
+    },
+    {
+      "bytes": 2207,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/public_surface.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0eea3503ea14e057286f31cabf3387065d48ab3faf6c8cf858916ebabd765656"
+    },
+    {
+      "bytes": 490,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/reference_versions.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "cf0afcecc61208f9ddc4284888e18d9c100508b9a07693c68b6a3bf4a08897cf"
+    },
+    {
+      "bytes": 4127,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/relay_direct_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d96151ae096c1a39b0525c955f8c4b79ead5ea076a1a6aecad0102a4992361af"
+    },
+    {
+      "bytes": 6140,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/relay_encrypted.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7a99456b36cf6f7f360cd7d5b6322d6e4aec3b181679e120e6360dcbf59b6fd7"
+    },
+    {
+      "bytes": 2568,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/secret_stream_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1eb8d48fb62622e682b46d4e1975a4688c4f03820021411f3166ba0719d7ef42"
+    },
+    {
+      "bytes": 4659,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide-dht/tests/secure_payload_golden_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "61bb32abd569a20fa19c18c73e37fece70a560649ef29b800df9e79eeea68cde"
+    },
+    {
+      "bytes": 6959,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/CHANGELOG.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a92a4bbc21c3c4376a140ee2c6a6fd729ecbb84bb3cb5aa5a33c52adb4a7945d"
+    },
+    {
+      "bytes": 919,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "dfb36101545f1522e49240f51c3fbf3d7052538891c58cfe116c43d1f7bb99a1"
+    },
+    {
+      "bytes": 10791,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/LICENSE-APACHE",
+      "provenance": "tracked live working-tree source",
+      "sha256": "fb1faf3bf19f8e0add5aa0d1e1198255dfb3c2ffe5a31b1a4c0bdc2ec5277f46"
+    },
+    {
+      "bytes": 1079,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/LICENSE-MIT",
+      "provenance": "tracked live working-tree source",
+      "sha256": "558e611539f0a569afe8956b94dd1aceee1e2e84b81aa0258e8ca17a7f7fab79"
+    },
+    {
+      "bytes": 2403,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/README.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "fff1ac98aaa02d0e39a0ba3e774a4ec33e907852ad609d3b3d9c2ec56cc9fd22"
+    },
+    {
+      "bytes": 879,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/examples/hello.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "37fb0faa557746fb21f036bbcb21e0f7c9b0fffa828ee793b7983308fd2aabd3"
+    },
+    {
+      "bytes": 3658,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/examples/peer_test.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "bf24f215595b9e8f4fd0c474b0529fb8c1628c7a355a323f738b9c9f73cb9cc3"
+    },
+    {
+      "bytes": 7133,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/examples/relay_test.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a7c137a9376682bb94c8478e19a55b7ead91d83afd1eb688f9a0a4861576e5ef"
+    },
+    {
+      "bytes": 2696,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/examples/swarm_announce.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a5fb8bfe09bc92e84d3d01f99ca8a1988b0ea03cfabee77748c40935c8d3342f"
+    },
+    {
+      "bytes": 2421,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/examples/swarm_join.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b8c2f1cdce304c13231937cdf8bf863e995813ed1307cc7ad721c01a7516d6ec"
+    },
+    {
+      "bytes": 4336,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/src/connection_set.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b9390676b5d12cc84c5db17327f0cddc415d2e47dd63924c6f6e51045a3250d2"
+    },
+    {
+      "bytes": 1010,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/src/error.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f8f8dc38f72b80440f9964ce670e9b1b1ab7570b50078c375759d7e4a1102757"
+    },
+    {
+      "bytes": 3628,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a2b7d518aa097c4fd55ba2abbb6dab774a29c57629a186e7329a32c62cc260b1"
+    },
+    {
+      "bytes": 6521,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/src/peer_discovery.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "94f7c159cd9317eeac52d20137a9d34801933233410e3f56df3d3b836aaa6a9d"
+    },
+    {
+      "bytes": 10103,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/src/peer_info.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "284c0e0ae75bee5ba2aa0aa17529a66303ca379bc0d5b79eceb7819ce6eba2f3"
+    },
+    {
+      "bytes": 175747,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/src/swarm.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ba6e7edfb131c715995aa61098db5bc035c414b31fafb63b65331eb78db5d83d"
+    },
+    {
+      "bytes": 18259,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/tests/hyperswarm_interop.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "024431a14bc386c5621bb89cfd9dc317b0079768424be2352c2372aad03d0a41"
+    },
+    {
+      "bytes": 5420,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/tests/hyperswarm_state_parity.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "fdb5a9b5d4d32d42141c6906f264b13c64d6cd2adae82ac9b3e3c1bf40e5e002"
+    },
+    {
+      "bytes": 1189,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/tests/public_surface.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "858f3ac5bf5ecdbe366da78beaae23ad642d152e1dae952f1052fc32bede09d9"
+    },
+    {
+      "bytes": 343,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/peeroxide/tests/reference_versions.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "9ebbe9d77e227b8cf328196607158f8bc05f42fdc80d5994f221acfb86381f48"
+    },
+    {
+      "bytes": 627,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/docker/Dockerfile.node-peer",
+      "provenance": "tracked live working-tree source",
+      "sha256": "87c318e672d0ce9afe8b464e08028b8b6283cbd95187b7d3a56d1050225e9ec2"
+    },
+    {
+      "bytes": 732,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/docker/Dockerfile.rust-peer",
+      "provenance": "tracked live working-tree source",
+      "sha256": "19477239c1c2e3d429570df6094ccc091336f1f36511558b4bcd1d95eadd3179"
+    },
+    {
+      "bytes": 8852,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/docker/docker-compose.nat.yml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2bf025c4c32149cca63dcb197c7ad6b040cb76cbcfaa033e933cde904231a63f"
+    },
+    {
+      "bytes": 1993,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/docker/docker-compose.relay-interop-a.yml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4454a5f619751ba0ab6a84ba27ab722807d1b0731460aba5bc2819103c0c3045"
+    },
+    {
+      "bytes": 2126,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/docker/docker-compose.relay-interop-b.yml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a7f3da7083448060aafb4a73b381eae58a0426098ca96c7677314e3ac355500b"
+    },
+    {
+      "bytes": 2479,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/docker/docker-compose.relay.yml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3828d307c762e4257862eb1c5374da281de52c30f5a452c70c7dd00d25e6b589"
+    },
+    {
+      "bytes": 1595,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/docker/run-nat-test.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ef63ac4daecd582a08dc0cfe8e5c23232a786bad59ce611c9437886bfad875e4"
+    },
+    {
+      "bytes": 2413,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/docker/run-relay-interop-test.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "82d5ff83397f1348727bdd87e3aa84f794602d9e9aff9607450b08a3d510cd25"
+    },
+    {
+      "bytes": 1718,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/docker/run-relay-test.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "5d9145e8fbc6549ae5299b6c3860a95af972eae817951c66993d557bc54a71e2"
+    },
+    {
+      "bytes": 788,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/docker/scripts/nat-setup.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a6a74af0529597ffc711b2de2603772d1686184e7d7b5f2e2512b4034c0680b5"
+    },
+    {
+      "bytes": 2606,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/docker/scripts/run-node-peer.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "6132179c9ecfff54185e2c58aec3eb630a06bd12dab357cafd4c4556fba8e8ef"
+    },
+    {
+      "bytes": 4513,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/docker/scripts/run-peer.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b614e1bab8aeb1fcff2ca2423192fa2b71a1e1cd3b72da9e4665cbb204b47d68"
+    },
+    {
+      "bytes": 2696,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/interop/blind-relay-fixtures.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3750344336f0a7b0884dc84c7fb0a362849a07797ff8151d65d96f5d720ceef0"
+    },
+    {
+      "bytes": 4897,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/interop/dht-rpc-fixtures.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "db87944d4f300027b7eb428a042dc6021c3d1a7b22b3a5ddf89f5daca86f4866"
+    },
+    {
+      "bytes": 16672,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/interop/golden-fixtures.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "43212b7669ee1ffa8f850676a86007d5c280d029c98bfe3dccd1544113c6e3f2"
+    },
+    {
+      "bytes": 19793,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/interop/hyperdht-fixtures.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "27a7b9d8e0602e7981e5dc5800fd27be4ec924365dd6b8b81736559ed8ba299a"
+    },
+    {
+      "bytes": 9535,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/interop/noise-fixtures.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7d5784ea255bf8abc7a284300c7d29e385e2d37605bba712d07ece1657e7a6f9"
+    },
+    {
+      "bytes": 8121,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/interop/noise-ik-fixtures.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "12dfb02aa45cbb92a353a55ade220a82ab88795e290588e3b6d6a257a3952e7b"
+    },
+    {
+      "bytes": 6192,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/interop/protomux-fixtures.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "dee1856dcd679c8d5ea7c3db4716fcf11faa6299f779a5bfb3f9126761d4a4e3"
+    },
+    {
+      "bytes": 2413,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/interop/secure-payload-fixtures.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ce5f45d468a2551648c0b076f79348500796c49f20ac4a5642712bafa0a409aa"
+    },
+    {
+      "bytes": 3592,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/blind-relay-server.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0af234a099503d944cdf2aa6c6b520f259fe255b68a054c6a4eca69b344577d0"
+    },
+    {
+      "bytes": 3034,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/dht-node.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "39dd5975d4d6ccba2e0fa9296f7572e5b09a60e92ba12a8bad5434800a82a549"
+    },
+    {
+      "bytes": 1278,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/dht-rpc-server.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c4654ae7c62e7908f94687f29fb5ef635ba54615e41a687fc467bb91f0629e14"
+    },
+    {
+      "bytes": 3062,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/generate-blind-relay-golden.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "511d977cf15ef170d7cd799c2ba03c3bb643fbdcd9c2354f24c173e3b1015ca3"
+    },
+    {
+      "bytes": 6517,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/generate-dht-golden.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "04fe282ac3b99226f32fff6d786e37d7805eb4dfc881cce3e8d4b56f83d3dfd4"
+    },
+    {
+      "bytes": 15510,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/generate-golden.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2a6034a0a0e3d02823fa2c02272b641ac146fc87b63b98ad3cfc030e9abc0487"
+    },
+    {
+      "bytes": 16495,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/generate-hyperdht-golden.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "cbc6d1bd276ddf19adfab49fb6c590b8de2b84e2911e3f79136db876b2e5b18b"
+    },
+    {
+      "bytes": 8109,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/generate-noise-golden.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2626fbd73fa5e224f95d90fd4e7bddbe97f75cc8b48262edbe67baa3d0c46a18"
+    },
+    {
+      "bytes": 9718,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/generate-noise-ik-golden.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "9d93813f7954d21dfc47e5ff0758ab46c6a3afa1f2a2abdd456a292518a8afb1"
+    },
+    {
+      "bytes": 10326,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/generate-protomux-golden.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "41dfe658324f878eac9f439a5d69ac02ae26d1495d5216fc9bbd3be976cf124d"
+    },
+    {
+      "bytes": 1631,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/hyperdht-live-peer.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0eac41cc2282effc1453bee950c0aa8e658a7370d43c1ffbad00663ebe40c127"
+    },
+    {
+      "bytes": 3071,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/hyperdht-peer.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "8fa44020995e86a0d04a897e1248b53def06225be38c1d55a6c3916be03a1db6"
+    },
+    {
+      "bytes": 1995,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/hyperdht-relay-upgrade.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f874e112ffc4542b73060940e6f3ff907768fe88b91e208b8bd5ad53e5b5dae9"
+    },
+    {
+      "bytes": 1455,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/hyperswarm-announce.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ca95ffb74b49cde52f835904a2e9e9fae27ae76016d70e5be7792481eb0b5595"
+    },
+    {
+      "bytes": 1572,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/hyperswarm-join.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "424eb4a899bdffc97652d77cfd6fa931c0236405c9e44a213ea81a3ed1ce7938"
+    },
+    {
+      "bytes": 6115,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/hyperswarm-server.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f995f18b5fe7d16cf6cfdd47efe55e6e5944a2a657d478b984052100aa03f817"
+    },
+    {
+      "bytes": 2261,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/hyperswarm-state-oracle.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "9d0f5c406bff573f4ca6c5cad6da2e6000148cfc93103d61c5f9163b8199ce3f"
+    },
+    {
+      "bytes": 28393,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/package-lock.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "aec749c1659880e0732287d4837f66027688591ecb3670ba10be109178a1f29a"
+    },
+    {
+      "bytes": 478,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/package.json",
+      "provenance": "tracked live working-tree source",
+      "sha256": "5096fcacf38e23b75006efae47af1ac5f71b980731f82c7c73fa8dbae94bc001"
+    },
+    {
+      "bytes": 1296,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/protomux-server.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f0f83cc185d354701c053f514c8c434d9d27f785740365692b3987b3288e02bc"
+    },
+    {
+      "bytes": 3705,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/relay-cp-recv.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3d5f3d68898ebf23e165bf436b77cfbf3b5d56ea638dce6265b2133a02dc22b3"
+    },
+    {
+      "bytes": 3027,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/relay-cp-send.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a1a531060423584f438f05723847d7d6e1d26951f4b2e8b703072f7a0b93b324"
+    },
+    {
+      "bytes": 1716,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/secret-stream-server.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "48c2b9e2e3b03998ff9f7247f5fdc866403e65521dd9a83f745753a51edba40a"
+    },
+    {
+      "bytes": 1347,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/surface-lib.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b09c1b886da3cd54db119e39f88d9ec38cb5bb8fd9106eb7fcc4d4c8e15efeb7"
+    },
+    {
+      "bytes": 924,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/surface.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "80b4b81001d8d121a79eaee69fb56cb18a374862d1cf882eadf40aeb45dc780d"
+    },
+    {
+      "bytes": 1296,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/udx-echo-server-multi.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "6cb0f34ff8ae533a4ea394d1e4471044ab9beceba5aef7e86372759e78404c1c"
+    },
+    {
+      "bytes": 863,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/udx-echo-server.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1b66fb09f8da65b88c1b496c0803ed7b10d5928f583886504c8df0f53c5c28bf"
+    },
+    {
+      "bytes": 2329,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/udx-large-transfer.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "833f85f1b47be8e0b8ae0a754d16a85756d5e21ab70523ea4ba437eeba13a7a0"
+    },
+    {
+      "bytes": 1459,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/udx-message.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "af92b7824a14a28ea2a41722a3a1cc0803c6f93cce53c0a777e018a10841c5c3"
+    },
+    {
+      "bytes": 2088,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node/udx-wire-capture.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1073d8b8fde64fd10a67de26ff1ed75ce24f7193a25f18ebb5406160c09b5a34"
+    },
+    {
+      "bytes": 1310,
+      "executable": false,
+      "path": "centeral/crates/peeroxide/tests/node_runtime.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "9e3c5b7778e9e4b8c233debb8187e770ac10d8cbe78fc39b91bf9a05e8b2c601"
+    },
+    {
+      "bytes": 1138,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/run_compact_encoding.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "22c49ae0a7adbb2adf51df9e13abf878bfb2ae661e4beb08b5c54c1558b0a166"
+    },
+    {
+      "bytes": 1308,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/run_dht_rpc.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "53ea8565088f54a4869f426e8866638540e8390fc504702bf200339552d3c02a"
+    },
+    {
+      "bytes": 1741,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/run_encrypted_connections.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7011a41e5b8ec079f7d81edeb9d56bc7cac1af9625fac824af588e95b7793ce7"
+    },
+    {
+      "bytes": 1836,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/run_hole_punching.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7eb5e1db1be03e67bfb6566342863b61f43789a27f517b9f1e506a9853f4cfbf"
+    },
+    {
+      "bytes": 1201,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/run_hyperdht.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f9c53a0c34896228706161f5e39a0a904686966323329e097850acb51c6aa306"
+    },
+    {
+      "bytes": 988,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/run_hyperswarm.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e9e1509755bd197ff006905f07c3d261d39c861e52a4c7a70021c69bc196e701"
+    },
+    {
+      "bytes": 1126,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/run_libudx.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "bc30286bfa05e224b72497adcb2705ea667d9f693b4f4c39131cf6d4b0be9a18"
+    },
+    {
+      "bytes": 1554,
+      "executable": true,
+      "path": "centeral/crates/peeroxide/tests/run_relay.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "9bfbfd4ec696199d72d212bbe132a4653469319d8f3a75d3e71f2c94d23d4306"
+    },
+    {
+      "bytes": 303,
+      "executable": false,
+      "path": "centeral/crates/pretty-hash/Cargo.toml",
+      "provenance": "Existing local pretty-hash 0.4.1 compatible minimal fmt implementation, MIT OR Apache-2.0, removing the published failure dependency; retained unchanged.",
+      "sha256": "cf5e7d7a70c5ad969ee6635c1d4dd1c8c468c98a77d5318085561667f9dd5750"
+    },
+    {
+      "bytes": 866,
+      "executable": false,
+      "path": "centeral/crates/pretty-hash/src/lib.rs",
+      "provenance": "Existing local pretty-hash 0.4.1 compatible minimal fmt implementation, MIT OR Apache-2.0, removing the published failure dependency; retained unchanged.",
+      "sha256": "7e14006a55c1d336ecf969293e3663cdc4cac794bbd62bc3bc88b26b0bec55fe"
+    },
+    {
+      "bytes": 242,
+      "executable": false,
+      "path": "centeral/crates/rocksdb-background/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b22a0b04f047f585386345b56c52e0c82f92a436118ea5f20f8f9992c77ab8bc"
+    },
+    {
+      "bytes": 1780,
+      "executable": false,
+      "path": "centeral/crates/rocksdb-background/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "59f4699f989e4d3bc0cf240ad536e44f05ffe255fe5e2e6d22d0127e8590a0ea"
+    },
+    {
+      "bytes": 3710,
+      "executable": false,
+      "path": "centeral/docs/android.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "237efcd1eab741679019eb0f83087bbd0700b29baf6ddb33356e539e6b478ff4"
+    },
+    {
+      "bytes": 4273,
+      "executable": false,
+      "path": "centeral/docs/network-qualification.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "95eec5adad1ec2b70f0d4ed981923a1fc412c72e17b5a80443b0cb342afada8c"
+    },
+    {
+      "bytes": 4776,
+      "executable": false,
+      "path": "centeral/docs/physical-android-proof.md",
+      "provenance": "explicit additional source input",
+      "sha256": "c8851da9c7f68c0279fdb94cbc97fd4bc041c2e6d518754f20ac439b7fb95c52"
+    },
+    {
+      "bytes": 6720,
+      "executable": false,
+      "path": "centeral/docs/protocol.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "508228acc5f7a47f2130efa80fc64cd5ac2dc9f4cb5d43a8c7e5b98d52999165"
+    },
+    {
+      "bytes": 12694,
+      "executable": false,
+      "path": "centeral/scripts/android-proof.py",
+      "provenance": "explicit additional source input",
+      "sha256": "7a2b795a193bc9b76bc38b1dc3ffe214a08604f3a712daf30e6cf4f6a6ecb42d"
+    },
+    {
+      "bytes": 1619,
+      "executable": true,
+      "path": "centeral/scripts/check_repo_hygiene.py",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f794583e3bb0f72296361a9b8f68e0a110bc056e1f4b44bb1d73427b0f78c1d0"
+    },
+    {
+      "bytes": 4670,
+      "executable": true,
+      "path": "centeral/scripts/pack-cargo-offline.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "df7292af7681bef5cbeab513eac3d2a54448da32e5ea84d421626b3f41abd17c"
+    },
+    {
+      "bytes": 24131,
+      "executable": false,
+      "path": "centeral/scripts/qualify-network.py",
+      "provenance": "tracked live working-tree source",
+      "sha256": "5c114339ee583db19634832c5c156cf065076ae0add0c7664e622c532951938e"
+    },
+    {
+      "bytes": 2845,
+      "executable": true,
+      "path": "centeral/scripts/qualify-network.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e20ff7a783d9e52cca3a0d13b52b99000895c656eb7159bfc9fbb4c67a2c1b0f"
+    },
+    {
+      "bytes": 2227,
+      "executable": true,
+      "path": "centeral/scripts/test-holepunch-compat.sh",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e70c73133898cd7e2a51b02e3f1d64e9035ecd5da9174c1be1ea5ed5d68b60b5"
+    },
+    {
+      "bytes": 5698,
+      "executable": false,
+      "path": "centeral/scripts/test_android_proof.py",
+      "provenance": "explicit additional source input",
+      "sha256": "156d3ad5e4a824a235caa464fd086ce795ba09626b9b0161529096a536737c01"
+    },
+    {
+      "bytes": 7306,
+      "executable": false,
+      "path": "centeral/src/account.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c491bac1d3057ff59c97b7ccdd97d98bc715edc218eb5cf49614149a6f076e56"
+    },
+    {
+      "bytes": 142754,
+      "executable": false,
+      "path": "centeral/src/app.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "48cfc1192bef2cd0c19325be599ed94498a1eb745581fabb0055ea85887aad11"
+    },
+    {
+      "bytes": 26249,
+      "executable": false,
+      "path": "centeral/src/backend.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1b887b4745e8215ff2dfd43620b629bab89d63b5182af6ec6f67f449216b360f"
+    },
+    {
+      "bytes": 106,
+      "executable": false,
+      "path": "centeral/src/bin/centeral-tui.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4bce1213e62b36c510f669f1b74235dfbd519fd5386b745097d075ad55c8a69d"
+    },
+    {
+      "bytes": 171,
+      "executable": false,
+      "path": "centeral/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b8576b0d1655bc28a834d6eebbb11e3e89fdf89af4bcb2bed151c8d0d30912ff"
+    },
+    {
+      "bytes": 1458,
+      "executable": false,
+      "path": "centeral/src/main.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e779bd461cbfa15ea8dbadafed1e1281da80a7c5d6191b58b7c00a030ec09f1b"
+    },
+    {
+      "bytes": 25174,
+      "executable": false,
+      "path": "centeral/src/net/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "211edcbf6641777c510853f9cc85e9df8b11c191072151c2117ac0e5f41d8efc"
+    },
+    {
+      "bytes": 11029,
+      "executable": false,
+      "path": "centeral/src/net/qualification_worker.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f55d92d25284da005d79d3b7346fafb7f85ef6627cf02ed2a85518ae0d95f930"
+    },
+    {
+      "bytes": 13243,
+      "executable": false,
+      "path": "centeral/src/net/transport_tests.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f856f986665b34c00ac0eb3cdc94a3601cc97d5f38ba77568ea4b651a6001ac3"
+    },
+    {
+      "bytes": 958428,
+      "executable": false,
+      "path": "centeral/src/service.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "5224128033669c68c3443e3cb2b12670593b399b4afe7a6e163665efa18adc76"
+    },
+    {
+      "bytes": 93728,
+      "executable": false,
+      "path": "centeral/src/tui/mod.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "ee7fb1c388f8a24f8cc863c0b09a9f4b1819dc0689bdd4fd262b2ff55655ce54"
+    },
+    {
+      "bytes": 14690,
+      "executable": false,
+      "path": "centeral/tests/live_android_pairing.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "74cf803b33d67a22a755f934eb8a22a558c0253f50308900c38c32dffff4d921"
+    },
+    {
+      "bytes": 3432,
+      "executable": false,
+      "path": "centeral/tests/pairing.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "fe70823a0d01c08828019678448c64c72f9cd1a19b9e6d194f5ba881ca3daa5c"
+    },
+    {
+      "bytes": 4328,
+      "executable": false,
+      "path": "centeral/tests/provider_e2e.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0aa7829d652b8197bd65d1eff5c57e64a2a66005d0ed07c26357c5f88dfd093a"
+    },
+    {
+      "bytes": 89,
+      "executable": false,
+      "path": "centeralssh/.gitignore",
+      "provenance": "explicit additional source input",
+      "sha256": "dd8d372ae37ccbf3c7634fafd997358dd04e811c40007056654e84ca86a9346d"
+    },
+    {
+      "bytes": 792,
+      "executable": false,
+      "path": "centeralssh/AGENTS.md",
+      "provenance": "explicit additional source input",
+      "sha256": "f529f77319c069ec689ae3067035205be966dd428d57bc0e7e739e0f5f1de03e"
+    },
+    {
+      "bytes": 138027,
+      "executable": false,
+      "path": "centeralssh/Cargo.lock",
+      "provenance": "tracked live working-tree source",
+      "sha256": "9f058a7f3c0e15507378a1a4143e384b6252e8b99bb4a0dc5fdb14678456b3aa"
+    },
+    {
+      "bytes": 745,
+      "executable": false,
+      "path": "centeralssh/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f6c2c95c608e3fc5038b75618da26c5916dd352841fe304f38d129e3a77ea294"
+    },
+    {
+      "bytes": 2667,
+      "executable": false,
+      "path": "centeralssh/README.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "826addb4b5fd495f2bab841cc9f9fc344f9795f10391a3fc911b813bb88ae37f"
+    },
+    {
+      "bytes": 1455,
+      "executable": false,
+      "path": "centeralssh/android/app/build.gradle.kts",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f067aff99d1451f59d124e0ac0cbd8fb5a9e27b08cf6b4aee5a414857c311f3c"
+    },
+    {
+      "bytes": 457,
+      "executable": false,
+      "path": "centeralssh/android/app/src/debug/AndroidManifest.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "40f5a7243a96404bd780f535015ff20b9cbd4476e8b9190ec24d049ad5a423ae"
+    },
+    {
+      "bytes": 3454,
+      "executable": false,
+      "path": "centeralssh/android/app/src/debug/java/com/smallthingz/centeralssh/DebugCommandActivity.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4806d5d029305922bd0a4dd4377decfebef2a2109121897235d176df7d407cfb"
+    },
+    {
+      "bytes": 760,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/AndroidManifest.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7327fa0e2071dd574983774d28e145eee349cd0256757227efffc5a12f3d0e77"
+    },
+    {
+      "bytes": 1261,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/assets/xterm/LICENSE",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b569f629d00f2626a8100df2a1798210535621e42164dfd426a6fe5aac7b0ccd"
+    },
+    {
+      "bytes": 3253,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/assets/xterm/index.html",
+      "provenance": "tracked live working-tree source",
+      "sha256": "49c3bc1b073fab9b89093ba7c08f10a520c71ef10e6692576ce126074ff50ff0"
+    },
+    {
+      "bytes": 7112,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/assets/xterm/xterm.css",
+      "provenance": "tracked live working-tree source",
+      "sha256": "854a7c0fb70e8b1a083c16797ab827299fb18744f5ad34f227b48337e33293c6"
+    },
+    {
+      "bytes": 488663,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/assets/xterm/xterm.js",
+      "provenance": "tracked live working-tree source",
+      "sha256": "14903579ff54664cd72f8e8699e6961a6272c21863ec1c3b118cdc8af5d4a972"
+    },
+    {
+      "bytes": 8399,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/CenteralClient.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "fae72445d1b619c44df6d232aab841c0e05a120856581932a677930007d55cbf"
+    },
+    {
+      "bytes": 2213,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/LocalShellServer.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "6368a50d171c948ce42c335df98b9a67765b34de6fc9bdddb059781f5be75bb2"
+    },
+    {
+      "bytes": 11325,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/MainActivity.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "e9e34a0c4e666e64a5d52d2ffb144f3f23512829fb3b766e0caf490b61646b75"
+    },
+    {
+      "bytes": 2362,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/ShellPublication.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "5336182b87605c1669008139738cca6bded85acf6ae85c84e84fd24dcd424366"
+    },
+    {
+      "bytes": 3834,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/ShellPublicationController.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "773ec59353582565f5adf787e74e1a892a77edf185b94a6a8771214a41b33af8"
+    },
+    {
+      "bytes": 2230,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/TerminalConnectionOwner.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "538b8d0df95282ccc4f1f644ddc641b8f8ca51f4093ffc04601522bb717bfa9b"
+    },
+    {
+      "bytes": 1257,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/TerminalOutputGate.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "ac81cec3b222f4e40483b3eaa4d408eb7dbd6ff9a19f404b50fb83f94619bff4"
+    },
+    {
+      "bytes": 3875,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/TerminalTransport.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "63508e5ace0471a25ffe7277493ce088aff5669a6b0200b56a29700d42462fa4"
+    },
+    {
+      "bytes": 4442,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/XtermTerminalPane.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "7d510e11142dbf0def85749f0f17c618f9e475a3fcd3faa8adb912159f0e56e6"
+    },
+    {
+      "bytes": 949,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/java/com/smallthingz/centeralssh/ui/theme/Theme.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0a12332415ff982b94b32dfa536543b4c1e9e365d0cd54dbde851bc7513d82c2"
+    },
+    {
+      "bytes": 311,
+      "executable": false,
+      "path": "centeralssh/android/app/src/main/res/values/styles.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2117c38b16b669d485d59bf8a2eac1e9d83d5d20f8470e46e7b115380a2093ae"
+    },
+    {
+      "bytes": 1028,
+      "executable": false,
+      "path": "centeralssh/android/app/src/test/java/com/smallthingz/centeralssh/HostRecordTest.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "0f5b526c2e0bbdaa8b3f41b1d499b7181bce8341b214e2a62bfcc899fd1cb2f9"
+    },
+    {
+      "bytes": 5513,
+      "executable": false,
+      "path": "centeralssh/android/app/src/test/java/com/smallthingz/centeralssh/ShellPublicationControllerTest.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "036a6cc7a44ad7073d7cab963a1caeff72af4731db1222e833ae039537d53fb9"
+    },
+    {
+      "bytes": 3880,
+      "executable": false,
+      "path": "centeralssh/android/app/src/test/java/com/smallthingz/centeralssh/TerminalConnectionOwnerTest.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "bc71a799c611ede299fbce8863740aa6c891f7823f73b20800647a39043aa9c1"
+    },
+    {
+      "bytes": 1717,
+      "executable": false,
+      "path": "centeralssh/android/app/src/test/java/com/smallthingz/centeralssh/TerminalOutputGateTest.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "8485a041503e1cf50bdb12399b803204b109162c9af508c7048a120cc0d7bf0d"
+    },
+    {
+      "bytes": 2870,
+      "executable": false,
+      "path": "centeralssh/android/app/src/test/java/com/smallthingz/centeralssh/TerminalTransportTest.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "ff8939d758f2588f8a7d8a22542a9563243e13e649c342edfd89beb5924faae6"
+    },
+    {
+      "bytes": 149,
+      "executable": false,
+      "path": "centeralssh/android/build.gradle.kts",
+      "provenance": "tracked live working-tree source",
+      "sha256": "80f72e3e2235ac59cb6420341f9cb5719bbcc172e76e67a2733c7489df8caf80"
+    },
+    {
+      "bytes": 104,
+      "executable": false,
+      "path": "centeralssh/android/gradle.properties",
+      "provenance": "tracked live working-tree source",
+      "sha256": "254098fc1c962dabb68777239281a89ec1a59dd9c33b7166ee977239ee6897df"
+    },
+    {
+      "bytes": 43504,
+      "executable": false,
+      "path": "centeralssh/android/gradle/wrapper/gradle-wrapper.jar",
+      "provenance": "tracked live working-tree source",
+      "sha256": "498495120a03b9a6ab5d155f5de3c8f0d986a449153702fb80fc80e134484f17"
+    },
+    {
+      "bytes": 252,
+      "executable": false,
+      "path": "centeralssh/android/gradle/wrapper/gradle-wrapper.properties",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4d362f1a59d148ce6fde5d62d4bd975e1829a78b28d7a3a72a8cf2d92c90ecda"
+    },
+    {
+      "bytes": 309,
+      "executable": true,
+      "path": "centeralssh/android/gradlew",
+      "provenance": "tracked live working-tree source",
+      "sha256": "db7ebef82b9f6932b30587515ef17c657b24db0443e44a3397a3a2c896630dbc"
+    },
+    {
+      "bytes": 283,
+      "executable": false,
+      "path": "centeralssh/android/gradlew.bat",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b4ab3f5eeaa273a51348b030f8fc6784ed5431ff9932a24308d2b4d6197fc4cd"
+    },
+    {
+      "bytes": 299,
+      "executable": false,
+      "path": "centeralssh/android/settings.gradle.kts",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d7e0e781addb1b0a9f3ca5ff6294ef0f8fd9e3ccc1100b8645e724b4c73988b4"
+    },
+    {
+      "bytes": 9509,
+      "executable": true,
+      "path": "centeralssh/build-debug.py",
+      "provenance": "explicit additional source input",
+      "sha256": "02a18f8839f1ae2768e6afbd1d5b2ff0c717eb288697a752afbc5790a3fe86ec"
+    },
+    {
+      "bytes": 484,
+      "executable": false,
+      "path": "centeralssh/crates/centeralssh-core/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2d290134ec5f6ed839ed6adee08c127ef9bf7851bb5a2cfab4314b7a1acd71b8"
+    },
+    {
+      "bytes": 8307,
+      "executable": false,
+      "path": "centeralssh/crates/centeralssh-core/examples/live_probe.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d9bbd9cd8e7cf2a36fa84d2ccf18085767824cc39ee70147135ee8ea113b937f"
+    },
+    {
+      "bytes": 29956,
+      "executable": false,
+      "path": "centeralssh/crates/centeralssh-core/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "a374585896c86776a21b0a43fb5a69f626499b12a91a0ba0828ef4b0014f352a"
+    },
+    {
+      "bytes": 8436,
+      "executable": false,
+      "path": "centeralssh/src/cli.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c36f4517b215388d850527f8c40d1035d8fc06bf78d5d0774b75f7c127857a16"
+    },
+    {
+      "bytes": 1140,
+      "executable": false,
+      "path": "centeralssh/src/main.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "cb38759bdd49f9f1d03a06dfaee7fa3afb55110c3889767a0f19176ba771266d"
+    },
+    {
+      "bytes": 8270,
+      "executable": false,
+      "path": "centeralssh/src/shell.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0835740371ebd758aae89d43f46d5af4651015101d6ed02b52d0ba73570474f1"
+    },
+    {
+      "bytes": 27167,
+      "executable": false,
+      "path": "centeralssh/src/ui.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "45bad85187ce1cfa66b265cc26c8571640ad128286da47ff10715e251b525c90"
+    },
+    {
+      "bytes": 738,
+      "executable": false,
+      "path": "centeralsync/.github/workflows/ci.yml",
+      "provenance": "explicit additional source input",
+      "sha256": "5c7d16f395a188facc1469d292f495d6dde918c6fd41daf402b6444f24040e55"
+    },
+    {
+      "bytes": 111,
+      "executable": false,
+      "path": "centeralsync/.gitignore",
+      "provenance": "tracked live working-tree source",
+      "sha256": "68b926a987ba5c22740dc3c23656cc3708f268bbef465cd4304e0d547d15aca4"
+    },
+    {
+      "bytes": 730,
+      "executable": false,
+      "path": "centeralsync/AGENTS.md",
+      "provenance": "explicit additional source input",
+      "sha256": "d6b1430af7dae5cf78b6a8c1df03324a1ccf217b8335d2530c55b96fb78bc2f4"
+    },
+    {
+      "bytes": 146780,
+      "executable": false,
+      "path": "centeralsync/Cargo.lock",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0a7a1b7cf2592222112b27353b87b98248a8fc98b7d4f7a6d7b2d5c5e082a04b"
+    },
+    {
+      "bytes": 688,
+      "executable": false,
+      "path": "centeralsync/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "750cede91d8ed85d276c22b591ac7c1815ec718139e4ac5cf5c36db6c987f185"
+    },
+    {
+      "bytes": 5185,
+      "executable": false,
+      "path": "centeralsync/README.md",
+      "provenance": "tracked live working-tree source",
+      "sha256": "0f18044f2ef9c2e16615279e02bc7ec92083d062224ceef4e663d861e1d6951b"
+    },
+    {
+      "bytes": 1538,
+      "executable": false,
+      "path": "centeralsync/android/app/build.gradle.kts",
+      "provenance": "tracked live working-tree source",
+      "sha256": "899a10942c6dee85cd16fa60bc70b7d144158ee9a3b295e41008d73a612c0ab0"
+    },
+    {
+      "bytes": 988,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/AndroidManifest.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b2353386a22aa55194dd708a109c5741339b6560ae842d02231188e1cc54eeeb"
+    },
+    {
+      "bytes": 6147,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/java/com/smallthingz/centeralsync/CenteralClient.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "1e4c57f6623bcc934a6ccb4187ec8f3f783a90c89e68d303a89346f731c267eb"
+    },
+    {
+      "bytes": 13479,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/java/com/smallthingz/centeralsync/MainActivity.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3f230e64d56f063e11cf1a5edcdf89b7bcb35b7ad0bfbd8c66ad72fbcccd35c7"
+    },
+    {
+      "bytes": 53038,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/java/com/smallthingz/centeralsync/SyncRepository.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "35aca1a94f4411d3d7972d35e34535991cc159b6cbe81ed327bcc57d99e15816"
+    },
+    {
+      "bytes": 629,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/java/com/smallthingz/centeralsync/SyncWorker.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3c830114a6f5362b718769bed279fe683ab22db31a1b83d6cf3f305a18461e5c"
+    },
+    {
+      "bytes": 912,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/java/com/smallthingz/centeralsync/ui/theme/Theme.kt",
+      "provenance": "tracked live working-tree source",
+      "sha256": "40d47b068e5a959796224b89a315b14851e0867c418e327139eef779815dfe67"
+    },
+    {
+      "bytes": 609,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/res/drawable/ic_launcher.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d283ead30e726998b56e74cd54bec950acc10ffa6d0656f46c837794aa779462"
+    },
+    {
+      "bytes": 395,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/res/values/styles.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "8c8c4c74ec41cc98b91e5d488548d7078062e1620257008902e4388df33a54a6"
+    },
+    {
+      "bytes": 129,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/res/xml/backup_rules.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "c618487098a594481858658a3a23caac2b1636f98ec3ae0ebd061f94e55ce7c4"
+    },
+    {
+      "bytes": 312,
+      "executable": false,
+      "path": "centeralsync/android/app/src/main/res/xml/data_extraction_rules.xml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "2d4ad5a031d26e2b82644187384e74c97672be43d2c754700adae38c889144ff"
+    },
+    {
+      "bytes": 25327,
+      "executable": false,
+      "path": "centeralsync/android/app/src/test/java/com/smallthingz/centeralsync/DocumentSafetyTest.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "d3ec44b68832aebd770e6838963472e3daecf2f7499696f674073af767b9e413"
+    },
+    {
+      "bytes": 7167,
+      "executable": false,
+      "path": "centeralsync/android/app/src/test/java/com/smallthingz/centeralsync/ManifestRangeTest.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "b049192e8f19c690a29682a30f2ce3c7eae9222cbb6baa0833450fe2088f429a"
+    },
+    {
+      "bytes": 8658,
+      "executable": false,
+      "path": "centeralsync/android/app/src/test/java/com/smallthingz/centeralsync/SyncProtocolTest.kt",
+      "provenance": "explicit additional source input",
+      "sha256": "b858477d681eb1b029abf072fbb089b314aa7edb16fa0ec52d672abb8b0ffc16"
+    },
+    {
+      "bytes": 149,
+      "executable": false,
+      "path": "centeralsync/android/build.gradle.kts",
+      "provenance": "tracked live working-tree source",
+      "sha256": "80f72e3e2235ac59cb6420341f9cb5719bbcc172e76e67a2733c7489df8caf80"
+    },
+    {
+      "bytes": 137,
+      "executable": false,
+      "path": "centeralsync/android/gradle.properties",
+      "provenance": "tracked live working-tree source",
+      "sha256": "3fc2045c571fa983b1e15cd083c2be7017151001e28a386222beb94080e9d5af"
+    },
+    {
+      "bytes": 43504,
+      "executable": false,
+      "path": "centeralsync/android/gradle/wrapper/gradle-wrapper.jar",
+      "provenance": "tracked live working-tree source",
+      "sha256": "498495120a03b9a6ab5d155f5de3c8f0d986a449153702fb80fc80e134484f17"
+    },
+    {
+      "bytes": 252,
+      "executable": false,
+      "path": "centeralsync/android/gradle/wrapper/gradle-wrapper.properties",
+      "provenance": "tracked live working-tree source",
+      "sha256": "4d362f1a59d148ce6fde5d62d4bd975e1829a78b28d7a3a72a8cf2d92c90ecda"
+    },
+    {
+      "bytes": 309,
+      "executable": true,
+      "path": "centeralsync/android/gradlew",
+      "provenance": "tracked live working-tree source",
+      "sha256": "db7ebef82b9f6932b30587515ef17c657b24db0443e44a3397a3a2c896630dbc"
+    },
+    {
+      "bytes": 283,
+      "executable": false,
+      "path": "centeralsync/android/gradlew.bat",
+      "provenance": "tracked live working-tree source",
+      "sha256": "b4ab3f5eeaa273a51348b030f8fc6784ed5431ff9932a24308d2b4d6197fc4cd"
+    },
+    {
+      "bytes": 333,
+      "executable": false,
+      "path": "centeralsync/android/settings.gradle.kts",
+      "provenance": "tracked live working-tree source",
+      "sha256": "d4f72e34f20e13a9e60dc2beeb90f29aac0950e8dfeb6d0cc8f3e37e217a568c"
+    },
+    {
+      "bytes": 9511,
+      "executable": true,
+      "path": "centeralsync/build-debug.py",
+      "provenance": "explicit additional source input",
+      "sha256": "0ba47a4dce450798da4dbcf0531174769da830999288374feb84b437ebdaa7a8"
+    },
+    {
+      "bytes": 459,
+      "executable": false,
+      "path": "centeralsync/crates/centeralsync-core/Cargo.toml",
+      "provenance": "tracked live working-tree source",
+      "sha256": "84e80ad5e1024055e1f2f7e098f32758a24a7226e86d338e6cb9e4d7d4ba1dda"
+    },
+    {
+      "bytes": 75636,
+      "executable": false,
+      "path": "centeralsync/crates/centeralsync-core/src/lib.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "f626dd1f6d431a5933f17e6bea347e1443d3250d5e2ab50e254380ab6934cec7"
+    },
+    {
+      "bytes": 9191,
+      "executable": false,
+      "path": "centeralsync/crates/centeralsync-core/src/storage.rs",
+      "provenance": "explicit additional source input",
+      "sha256": "cb51722a26581b151ea6fa45c4b75df4b5bfd5152a145f554c76e70c168fc954"
+    },
+    {
+      "bytes": 2431,
+      "executable": false,
+      "path": "centeralsync/src/bin/live_probe.rs",
+      "provenance": "explicit additional source input",
+      "sha256": "2722123e7d96d15f29d1ffabf3b9682b167093e910a1921e6d5a41b566f66325"
+    },
+    {
+      "bytes": 513,
+      "executable": false,
+      "path": "centeralsync/src/main.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "936f63314c414489d298ff4fdd645c229c6a081438a5203cb255452c741c6098"
+    },
+    {
+      "bytes": 33299,
+      "executable": false,
+      "path": "centeralsync/src/ui.rs",
+      "provenance": "tracked live working-tree source",
+      "sha256": "98c27333f0a041514742cb0815679bc5994f6dca89ed3acb21844c07306d6821"
+    }
+  ],
+  "format": 1,
+  "omitted_tracked_inputs": [],
+  "projects": {
+    "centeral": {
+      "head": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
+      "tracked_diff_sha256": "ebc2a640c91b2c5f07d0a805e20cd1bcff596da0a00c3072b4dcfecb61e24f8c"
+    },
+    "centeralssh": {
+      "head": "b25b6d0b83d668844ecbc57b1e00345cd951c825",
+      "tracked_diff_sha256": "a0ba98ad18bfaaf45a045372b5779a94f918f722e8c17912d641a9e3095cf0bb"
+    },
+    "centeralsync": {
+      "head": "7cefe507202f827b2f1e1043b70476360d473b7c",
+      "tracked_diff_sha256": "05b8f6cdab7453144ee1cdcb0f91a163e6f82c2b5ae21c3cbe4448d849258c31"
+    }
+  },
+  "scope": "Faithful dirty source snapshot for build-only native Windows/macOS qualification; no app source or dependency transformation."
+}

@@ -1,0 +1,13 @@
+{
+  "name": "hypercore-js-interop-tests",
+  "private": true,
+  "version": "0.0.0",
+  "scripts": {
+    "vectors": "node interop.js"
+  },
+  "dependencies": {
+    "hypercore": "11.35.4",
+    "hypercore-storage": "3.2.1",
+    "corestore": "7.12.3"
+  }
+}

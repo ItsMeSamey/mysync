@@ -1,0 +1,7 @@
+# Changelog
+
+This workspace contains multiple crates, each with its own changelog:
+
+- [peeroxide](./peeroxide/CHANGELOG.md)
+- [peeroxide-dht](./peeroxide-dht/CHANGELOG.md)
+- [libudx](./libudx/CHANGELOG.md)

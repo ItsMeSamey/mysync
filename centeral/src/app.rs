@@ -438,8 +438,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Err(error) => {
                 state.pending_operation = None;
-                state.modal_error = Some(error);
-                Task::none()
+                validation_error(state, &error)
             }
         },
         Message::DeviceJoined(result) => match result {
@@ -462,8 +461,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Err(error) => {
                 state.pending_operation = None;
-                state.modal_error = Some(error);
-                Task::none()
+                validation_error(state, &error)
             }
         },
         Message::SwarmStarted(result) => match result {
@@ -4021,14 +4019,35 @@ pub fn subscription(state: &State) -> Subscription<Message> {
         Subscription::none()
     };
     let close_requests = iced::window::close_requests().map(Message::WindowCloseRequested);
+    let modal_keyboard = if state.modal.is_some() {
+        iced::event::listen_with(modal_key_event)
+    } else {
+        Subscription::none()
+    };
     Subscription::batch([
         provider_events,
         live_refresh,
         runtime_retry,
         animation,
         close_requests,
+        modal_keyboard,
         Subscription::run(system_preference_stream),
     ])
+}
+
+fn modal_key_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    // Focused text inputs capture Escape; modal dismissal must also receive it.
+    match event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            ..
+        }) => Some(Message::CloseModal),
+        _ => None,
+    }
 }
 
 fn discard_pairing_capability(code: &mut String) {
@@ -4165,6 +4184,52 @@ mod tests {
         assert!(state.current_invite.is_some());
         let _ = update(&mut state, Message::CloseModal);
         assert!(state.current_invite.is_none());
+    }
+
+    #[test]
+    fn dismissed_account_operation_failure_stays_visible_without_restoring_credentials() {
+        for screen in [Screen::Welcome, Screen::Dashboard] {
+            for (modal, pending, completion) in [
+                (
+                    Modal::JoinDevice,
+                    "Linking device",
+                    Message::DeviceJoined(Err("synthetic account failure".into())),
+                ),
+                (
+                    Modal::RestoreAccount,
+                    "Restoring account",
+                    Message::AccountRestored(Err("synthetic account failure".into())),
+                ),
+            ] {
+                let mut state = empty_state();
+                state.screen = screen.clone();
+                state.modal = Some(modal);
+                state.pending_operation = Some(pending);
+                state.status = Some(("previous success".into(), true));
+                state.invite_code_input = "synthetic pairing capability".into();
+                state.restore_seed_input = "synthetic recovery input".into();
+                state.exported_secret = Some("synthetic exported secret".into());
+
+                let _ = update(&mut state, Message::CloseModal);
+                assert!(state.modal.is_none());
+                assert_eq!(state.pending_operation, Some(pending));
+                assert!(state.invite_code_input.is_empty());
+                assert!(state.restore_seed_input.is_empty());
+                assert!(state.exported_secret.is_none());
+
+                let _ = update(&mut state, completion);
+                assert!(state.pending_operation.is_none());
+                assert!(state.modal.is_none());
+                assert!(state.modal_error.is_none());
+                assert_eq!(
+                    state.status,
+                    Some(("synthetic account failure".into(), false))
+                );
+                assert!(state.invite_code_input.is_empty());
+                assert!(state.restore_seed_input.is_empty());
+                assert!(state.exported_secret.is_none());
+            }
+        }
     }
 
     #[test]

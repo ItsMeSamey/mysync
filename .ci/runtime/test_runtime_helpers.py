@@ -11,6 +11,39 @@ from unittest.mock import patch
 from cgroup_run import MEMORY, TASKS, read_limits, bad_events
 from runtime_common import run_command, sha_file
 from verify_runtime_snapshot import verify
+from android_build import apk_signer_sha256
+
+
+class ApkSignerReport(unittest.TestCase):
+    CERTIFICATE = "8ff1e001c202e39a0c487c0c0545cc638c06a1b752408f22448e0d772c060e01"
+    REPORT_37 = (
+        "Verifies\n"
+        "Verified using v2 scheme (APK Signature Scheme v2): true\n"
+        "Number of signers: 1\n"
+        "V2 Signer: certificate DN: CN=Centeral QA 20261006\n"
+        "V2 Signer: certificate SHA-256 digest: " + CERTIFICATE + "\n"
+        "V2 Signer: public key SHA-256 digest: " + "5c" * 32 + "\n"
+    )
+
+    def test_real_build_tools_37_report_and_legacy_numbered_report(self):
+        self.assertEqual(apk_signer_sha256(self.REPORT_37), self.CERTIFICATE)
+        legacy = self.REPORT_37.replace("V2 Signer:", "Signer #1")
+        self.assertEqual(apk_signer_sha256(legacy), self.CERTIFICATE)
+
+    def test_ambiguous_missing_or_malformed_signers_are_rejected(self):
+        extra = "V2 Signer: certificate SHA-256 digest: " + self.CERTIFICATE + "\n"
+        for report in (
+            self.REPORT_37.replace("Number of signers: 1", "Number of signers: 2"),
+            self.REPORT_37.replace("Number of signers: 1\n", ""),
+            self.REPORT_37 + "Number of signers: 1\n",
+            self.REPORT_37 + extra,
+            self.REPORT_37 + extra.replace("V2 Signer:", "Unknown Signer:"),
+            self.REPORT_37.replace("V2 Signer:", "Signer #2"),
+            self.REPORT_37.replace(extra, ""),
+            self.REPORT_37.replace(self.CERTIFICATE, self.CERTIFICATE[:-1]),
+        ):
+            with self.subTest(report=report), self.assertRaises(RuntimeError):
+                apk_signer_sha256(report)
 
 class RuntimeHelpers(unittest.TestCase):
     def setUp(self):

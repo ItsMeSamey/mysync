@@ -62,10 +62,19 @@ def signing_input(root: Path, env: dict) -> tuple[Path, str]:
 
 
 def apk_signer_sha256(log: str) -> str:
-    matches = re.findall(r"(?m)^Signer #(\d+) certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\s*$", log)
-    if len(matches) != 1 or matches[0][0] != "1":
+    counts = re.findall(r"(?m)^Number of signers:[ \t]*(\d+)[ \t]*\r?$", log)
+    certificates = [line.strip() for line in log.splitlines()
+                    if "certificate SHA-256 digest:" in line]
+    if counts != ["1"] or len(certificates) != 1:
         raise RuntimeError("Debug APK must have exactly one verified signing certificate")
-    return matches[0][1].lower()
+    # Build-tools 36 labels the signer by number; 37 labels this debug V2 signer
+    # by scheme. Never substitute a public-key digest or ignore extra certificates.
+    match = re.fullmatch(
+        r"(?:Signer #1 certificate|V2 Signer: certificate) SHA-256 digest:[ \t]*([0-9a-fA-F]{64})",
+        certificates[0])
+    if match is None:
+        raise RuntimeError("Unsupported debug APK signing certificate report")
+    return match[1].lower()
 
 
 def cargo_proxy(real_cargo: str) -> str:

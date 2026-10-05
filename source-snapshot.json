@@ -41,14 +41,14 @@
       "sha256": "bdd71a7d8047ee14ad328bbeda0fd3cea1df3a0f8fd99d75cb07dcdf1d7a9266"
     },
     {
-      "bytes": 6600,
+      "bytes": 8230,
       "path": ".ci/runtime/test_runtime_helpers.py",
-      "sha256": "224c753886ed14eb70cffe2742536c032c579cd66f0be07662835cc8b5427afc"
+      "sha256": "0fa447b61e16d008b87a2109bfa7ead5e92bb842d3536b87333d8d56972eebfe"
     },
     {
-      "bytes": 20272,
+      "bytes": 20781,
       "path": ".ci/runtime/android_build.py",
-      "sha256": "7768a0ab465665cb0ffbca1fe139a276cf6cda12b85569942ba4d3ab5e647505"
+      "sha256": "5df435a195dbb23f88530ebbfb02a9aef5b8c751e9ce0086190a73810e95d8c8"
     },
     {
       "bytes": 7309,
@@ -2956,11 +2956,11 @@
       "sha256": "c491bac1d3057ff59c97b7ccdd97d98bc715edc218eb5cf49614149a6f076e56"
     },
     {
-      "bytes": 142746,
+      "bytes": 145411,
       "executable": false,
       "path": "centeral/src/app.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "08cf932f3ae77a17fb75a630fd5cd55350c03d8e6d45faf2fdb65c8ea05f1a60"
+      "sha256": "6a327ac650caef7d004c432a23ded5131155456eb39348711dd96ca0ea7d29e3"
     },
     {
       "bytes": 26249,
@@ -3075,11 +3075,11 @@
       "sha256": "f6c2c95c608e3fc5038b75618da26c5916dd352841fe304f38d129e3a77ea294"
     },
     {
-      "bytes": 2667,
+      "bytes": 3013,
       "executable": false,
       "path": "centeralssh/README.md",
       "provenance": "tracked live working-tree source",
-      "sha256": "826addb4b5fd495f2bab841cc9f9fc344f9795f10391a3fc911b813bb88ae37f"
+      "sha256": "39e9f2f2f559ce8f14878e4145fa0096dd4374183c518ab383d4882ce94d2b6b"
     },
     {
       "bytes": 1455,
@@ -3390,11 +3390,11 @@
       "sha256": "750cede91d8ed85d276c22b591ac7c1815ec718139e4ac5cf5c36db6c987f185"
     },
     {
-      "bytes": 5185,
+      "bytes": 5838,
       "executable": false,
       "path": "centeralsync/README.md",
       "provenance": "tracked live working-tree source",
-      "sha256": "0f18044f2ef9c2e16615279e02bc7ec92083d062224ceef4e663d861e1d6951b"
+      "sha256": "e58e8efb1d07eccce1447d60400fdaa6f129d83a2ae0935a0c16011e07b8c922"
     },
     {
       "bytes": 1538,
@@ -3633,15 +3633,15 @@
   "projects": {
     "centeral": {
       "head": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
-      "tracked_diff_sha256": "cff8474a2a0570beb7d5a4dfd23d3c19404ace7954506c4195112032852bca6d"
+      "tracked_diff_sha256": "3ebf8090c10d0d87025a32f7f318cfbea237a871d0682ad03f1a5a6a9df37516"
     },
     "centeralssh": {
       "head": "b25b6d0b83d668844ecbc57b1e00345cd951c825",
-      "tracked_diff_sha256": "dbf606062bd2889bdcd6ff2ee3740b83a095e549b262fd58de0de70f6efce538"
+      "tracked_diff_sha256": "f328cc567f7636613f7cb69fc70ec6a2ad64d8f0e3f84310faded70b3369ceb5"
     },
     "centeralsync": {
       "head": "7cefe507202f827b2f1e1043b70476360d473b7c",
-      "tracked_diff_sha256": "7f188bc792784373c52dfc4da4e4c6bb2c6e0f825819de9a071729c3c9830f94"
+      "tracked_diff_sha256": "13479b34a9ec4850e51111395c0a2da72376a78313019e1cc9a39f71467bfa67"
     }
   },
   "scope": "Faithful dirty source snapshot for Linux/Android builds and tests, with exported artifacts for separate physical runtime qualification; no app source or dependency transformation."

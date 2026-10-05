@@ -264,6 +264,7 @@ fn apply_loaded(state: &mut State, loaded: Loaded) {
 }
 
 pub fn view(state: &State) -> Element<'_, Message> {
+    let current_theme = theme(state);
     let identity = row![
         row![logo(state.accent), text("CenteralSync").size(18)].spacing(10),
         Space::new().width(Length::Fill),
@@ -274,9 +275,9 @@ pub fn view(state: &State) -> Element<'_, Message> {
         })
         .size(12)
         .color(if state.online {
-            state.accent
+            readable_neutral_text(&current_theme, state.accent)
         } else {
-            Color::from_rgb8(210, 105, 92)
+            readable_neutral_text(&current_theme, current_theme.palette().danger)
         }),
     ]
     .align_y(iced::Alignment::Center)
@@ -507,6 +508,7 @@ fn detail_view<'a>(state: &'a State, set: &'a SyncSet) -> Element<'a, Message> {
 }
 
 fn create_view(state: &State) -> Element<'_, Message> {
+    let current_theme = theme(state);
     let title = if state.pending_attach.is_some() {
         "Attach sync space"
     } else {
@@ -517,7 +519,9 @@ fn create_view(state: &State) -> Element<'_, Message> {
         row![
             text("Your linked devices").size(13),
             Space::new().width(Length::Fill),
-            text("Always").size(11).color(state.accent),
+            text("Always")
+                .size(11)
+                .color(readable_neutral_text(&current_theme, state.accent)),
         ]
         .align_y(iced::Alignment::Center),
     );
@@ -536,13 +540,17 @@ fn create_view(state: &State) -> Element<'_, Message> {
         |error| {
             text(error)
                 .size(12)
-                .color(Color::from_rgb8(218, 92, 80))
+                .color(readable_neutral_text(
+                    &current_theme,
+                    current_theme.palette().danger,
+                ))
                 .into()
         },
     );
     let content = column![
         text(title).size(28),
         text_input("Name (optional)", &state.draft_name)
+            .style(name_input_style)
             .on_input(Message::DraftName)
             .padding(12),
         groups,
@@ -676,6 +684,41 @@ fn relative_time(timestamp_ms: u64) -> String {
         60..=3_599 => format!("{}m ago", seconds / 60),
         _ => format!("{}h ago", seconds / 3_600),
     }
+}
+
+fn readable_neutral_text(theme: &Theme, color: Color) -> Color {
+    // Strong is the darkest current neutral surface in light mode and the
+    // lightest in dark mode. Readability here also covers base and weak.
+    readable_text(
+        theme.extended_palette().background.strong.color,
+        color,
+        theme.palette().text,
+    )
+}
+
+fn readable_text(background: Color, requested: Color, fallback: Color) -> Color {
+    // Keep a readable system accent; otherwise retain its hue while moving
+    // toward the theme text. The small margin tolerates 8-bit pixel rounding.
+    if requested.relative_contrast(background) >= 4.6 {
+        return requested;
+    }
+    for step in 1..=20 {
+        let candidate = iced::theme::palette::mix(requested, fallback, step as f32 / 20.0);
+        if candidate.relative_contrast(background) >= 4.6 {
+            return candidate;
+        }
+    }
+    fallback
+}
+
+fn name_input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let mut style = text_input::default(theme, status);
+    if status != text_input::Status::Disabled {
+        if let iced::Background::Color(background) = style.background {
+            style.placeholder = readable_text(background, style.placeholder, theme.palette().text);
+        }
+    }
+    style
 }
 
 fn muted_color(state: &State) -> Color {
@@ -1031,6 +1074,57 @@ async fn open_folder(path: PathBuf) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enabled_status_text_and_placeholders_are_readable_in_system_themes() {
+        let (mut state, _) = boot();
+        for dark in [false, true] {
+            state.system_dark = dark;
+            for accent in [
+                Color::from_rgb8(0, 120, 215),
+                Color::from_rgb8(255, 230, 0),
+                Color::from_rgb8(20, 30, 45),
+            ] {
+                state.accent = accent;
+                let theme = theme(&state);
+                let palette = theme.extended_palette();
+                for requested in [accent, theme.palette().danger] {
+                    let color = readable_neutral_text(&theme, requested);
+                    for surface in [
+                        palette.background.base,
+                        palette.background.weak,
+                        palette.background.strong,
+                    ] {
+                        assert!(color.relative_contrast(surface.color) >= 4.5);
+                    }
+                }
+                for status in [
+                    text_input::Status::Active,
+                    text_input::Status::Hovered,
+                    text_input::Status::Focused { is_hovered: false },
+                ] {
+                    let original = text_input::default(&theme, status);
+                    let style = name_input_style(&theme, status);
+                    let iced::Background::Color(background) = style.background else {
+                        panic!("default input is a solid surface")
+                    };
+                    assert!(style.placeholder.relative_contrast(background) >= 4.5);
+                    assert_eq!(
+                        style,
+                        text_input::Style {
+                            placeholder: style.placeholder,
+                            ..original
+                        }
+                    );
+                }
+                assert_eq!(
+                    name_input_style(&theme, text_input::Status::Disabled),
+                    text_input::default(&theme, text_input::Status::Disabled)
+                );
+                assert_eq!(theme.palette().primary, accent);
+            }
+        }
+    }
 
     #[test]
     fn same_provider_failure_is_presented_once() {

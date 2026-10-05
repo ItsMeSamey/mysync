@@ -152,6 +152,7 @@ def run(root: Path, evidence: Path) -> dict:
             "gradle": "9.7.1", "cargo_ndk": "4.1.2", "gradle_workers": 2,
             "gradle_heap_mib": 2048, "kotlin_compiler": "in-process",
             "cargo_locked_proxy": True, "gradle_lockfiles": "not-generated",
+            "release_jvm_test_opt_in": "android.onlyEnableUnitTestForTheTestedBuildType=false",
         },
     }
     write_json(receipt_path, receipt)
@@ -291,6 +292,11 @@ def run(root: Path, evidence: Path) -> dict:
             def tests(phase: str, variant: str, focused: bool = False) -> None:
                 task = ":app:test" + variant.capitalize() + "UnitTest"
                 args = [task, "--rerun"]
+                if variant == "release":
+                    # AGP 9 defaults host tests to the tested (debug) build type.
+                    # Opt in for this test invocation only; APK assembly and the
+                    # checked-in build DSL retain their normal variant settings.
+                    args.insert(0, "-Pandroid.onlyEnableUnitTestForTheTestedBuildType=false")
                 if focused:
                     for class_name in FOCUSED[project]:
                         args.extend(("--tests", "com.smallthingz." + project + "." + class_name))

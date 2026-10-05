@@ -3095,7 +3095,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
     let mut modal_body = column![body].spacing(12);
     if let Some(error) = &state.modal_error {
         modal_body = modal_body.push(
-            container(text(error).size(12).style(text::danger))
+            container(text(error).size(12))
                 .padding([8, 10])
                 .width(Length::Fill)
                 .style(inline_error_style),
@@ -3710,6 +3710,7 @@ fn sidebar_style(theme: &Theme) -> container::Style {
 fn inline_error_style(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();
     container::Style {
+        text_color: Some(palette.danger.weak.text),
         background: Some(palette.danger.weak.color.into()),
         border: Border {
             radius: 6.into(),

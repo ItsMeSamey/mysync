@@ -46,9 +46,9 @@
       "sha256": "5e76b0a7c908392f35fd97d15b29a56ec9f20ec5157178aa1208eeabb74fb349"
     },
     {
-      "bytes": 20781,
+      "bytes": 21256,
       "path": ".ci/runtime/android_build.py",
-      "sha256": "5df435a195dbb23f88530ebbfb02a9aef5b8c751e9ce0086190a73810e95d8c8"
+      "sha256": "fa8b25d462f97c7ab3f356fba40a3296030cfb7c232370eaa0cce6f3026faa4e"
     },
     {
       "bytes": 7880,
@@ -2956,11 +2956,11 @@
       "sha256": "c491bac1d3057ff59c97b7ccdd97d98bc715edc218eb5cf49614149a6f076e56"
     },
     {
-      "bytes": 146337,
+      "bytes": 146369,
       "executable": false,
       "path": "centeral/src/app.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "40798cc1aff08cd1ea0cc3403c985e7a1cd77abc6fe79ccdf781722d4518a1da"
+      "sha256": "902c38644c17157c4abfd49770786b95f545f8ff2863061638f85b16e85d7790"
     },
     {
       "bytes": 26249,
@@ -3621,11 +3621,11 @@
       "sha256": "f4b9128949bda55dcdaf8738581b1a4316f4efb8954bea6822499ede93433040"
     },
     {
-      "bytes": 35799,
+      "bytes": 39642,
       "executable": false,
       "path": "centeralsync/src/ui.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "be31fc8487844a1261d0a8142e3eadb51eca49f8ff505fc9cec25b535a35d6d7"
+      "sha256": "e4918785c9a2798cf6078a1f8a4e04b839b5615dd4fcd3fdb02b20485ca2ca53"
     }
   ],
   "format": 1,
@@ -3633,7 +3633,7 @@
   "projects": {
     "centeral": {
       "head": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
-      "tracked_diff_sha256": "37853a772ab52d3ab18fc99b92ba63329eb1b1a87964179b69ead043f6fbdb41"
+      "tracked_diff_sha256": "787ac6b8ab5fcd7fd425b35ff473861a22f61741c3b46c29e1337583fd124275"
     },
     "centeralssh": {
       "head": "b25b6d0b83d668844ecbc57b1e00345cd951c825",
@@ -3641,7 +3641,7 @@
     },
     "centeralsync": {
       "head": "7cefe507202f827b2f1e1043b70476360d473b7c",
-      "tracked_diff_sha256": "a43c55cb439eae877a5961acebd8edb7adc0a843a02a90f5ee92bd3356ac4bf2"
+      "tracked_diff_sha256": "7c4e9be67ab62d20d657d36ff5276697ebe4d9de92c020d5705767e54b98c4fc"
     }
   },
   "scope": "Faithful dirty source snapshot for Linux/Android builds and tests, with exported artifacts for separate physical runtime qualification; no app source or dependency transformation."

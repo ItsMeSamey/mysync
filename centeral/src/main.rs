@@ -16,14 +16,12 @@ fn application() -> iced::Application<
     iced::application(app::boot, app::update, app::view)
         .theme(app::theme)
         .subscription(app::subscription)
-        // Iced already multiplies this by the compositor scale. Centeral uses
-        // a deliberately roomier 1.5x application scale on top so controls
-        // remain comfortably sized on high-density desktop displays.
-        .scale_factor(|_| 1.5)
+        // Iced's default application scale retains automatic OS/compositor HiDPI scaling.
         .font(include_bytes!("../assets/SpaceGrotesk.ttf").as_slice())
         .default_font(iced::Font::with_name("Space Grotesk"))
         .window(iced::window::Settings {
-            size: iced::Size::new(1080.0, 760.0),
+            // Leave room for window chrome on a 1280x800 logical desktop.
+            size: iced::Size::new(1080.0, 720.0),
             min_size: Some(iced::Size::new(520.0, 480.0)),
             exit_on_close_request: false,
             ..iced::window::Settings::default()

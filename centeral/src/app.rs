@@ -1483,7 +1483,7 @@ fn view_welcome(state: &State) -> Element<'_, Message> {
             .style(muted_text_style),
         Space::new().height(16),
         button("Create account")
-            .style(button::primary)
+            .style(primary_button_style)
             .padding([11, 24])
             .on_press_maybe(ready_for_account_action.then_some(Message::CreateAccount)),
         button("Restore from secret key")
@@ -1721,7 +1721,7 @@ fn view_page_header(state: &State) -> Element<'_, Message> {
     };
     let action: Element<'_, Message> = if let Some(label) = primary_action_label(state.tab) {
         button(label)
-            .style(button::primary)
+            .style(primary_button_style)
             .padding([9, 13])
             .on_press(Message::PrimaryAction)
             .into()
@@ -2725,12 +2725,14 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                         .is_none()
                         .then(|| Message::RespondDevicePairing(request.id.clone(), false))
                 ),
-                button("Approve").style(button::primary).on_press_maybe(
-                    state
-                        .pending_operation
-                        .is_none()
-                        .then(|| Message::RespondDevicePairing(request.id.clone(), true))
-                ),
+                button("Approve")
+                    .style(primary_button_style)
+                    .on_press_maybe(
+                        state
+                            .pending_operation
+                            .is_none()
+                            .then(|| Message::RespondDevicePairing(request.id.clone(), true))
+                    ),
             ]
             .spacing(8)
             .padding([8, 0])
@@ -2769,7 +2771,7 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                         .is_none()
                         .then(|| Message::RespondConnection(request.id.clone(), false))
                 ),
-                button("Accept").style(button::primary).on_press_maybe(
+                button("Accept").style(primary_button_style).on_press_maybe(
                     state
                         .pending_operation
                         .is_none()
@@ -2910,7 +2912,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             ]
             .spacing(12)
             .into(),
-            button("Send").style(button::primary).on_press_maybe(
+            button("Send").style(primary_button_style).on_press_maybe(
                 state
                     .pending_operation
                     .is_none()
@@ -2927,7 +2929,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             )]
             .spacing(12)
             .into(),
-            button("Create").style(button::primary).on_press_maybe(
+            button("Create").style(primary_button_style).on_press_maybe(
                 state
                     .pending_operation
                     .is_none()
@@ -2968,7 +2970,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             ]
             .spacing(12)
             .into(),
-            button("Create").style(button::primary).on_press_maybe(
+            button("Create").style(primary_button_style).on_press_maybe(
                 state
                     .pending_operation
                     .is_none()
@@ -2987,7 +2989,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 add_device_modal(state),
                 if active_invite || (state.current_invite.is_some() && !network_ready) {
                     button("Done")
-                        .style(button::primary)
+                        .style(primary_button_style)
                         .on_press(Message::CloseModal)
                 } else {
                     button(if state.current_invite.is_some() {
@@ -2995,7 +2997,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                     } else {
                         "Create invite"
                     })
-                    .style(button::primary)
+                    .style(primary_button_style)
                     .on_press_maybe(can_create.then_some(Message::CreateDeviceInvite))
                 },
             )
@@ -3022,7 +3024,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             ]
             .spacing(12)
             .into(),
-            button("Join").style(button::primary).on_press_maybe(
+            button("Join").style(primary_button_style).on_press_maybe(
                 state
                     .pending_operation
                     .is_none()
@@ -3040,23 +3042,25 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             )]
             .spacing(12)
             .into(),
-            button("Restore").style(button::primary).on_press_maybe(
-                state
-                    .pending_operation
-                    .is_none()
-                    .then_some(Message::RestoreAccount),
-            ),
+            button("Restore")
+                .style(primary_button_style)
+                .on_press_maybe(
+                    state
+                        .pending_operation
+                        .is_none()
+                        .then_some(Message::RestoreAccount),
+                ),
         ),
         Modal::ExportSecret => (
             "Secret recovery key",
             export_secret_modal(state),
             if state.exported_secret.is_some() {
                 button("Copy secret")
-                    .style(button::primary)
+                    .style(primary_button_style)
                     .on_press(Message::CopySecret)
             } else {
                 button("Reveal")
-                    .style(button::primary)
+                    .style(primary_button_style)
                     .on_press(Message::RevealSecret)
             },
         ),
@@ -3542,6 +3546,38 @@ fn ui_tones(theme: &Theme) -> UiTones {
         muted,
         line,
     }
+}
+
+fn primary_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::primary(theme, status);
+    if status != button::Status::Disabled
+        && let Some(iced::Background::Color(background)) = style.background
+        && quantized_text_contrast(style.text_color, background) < 4.6
+    {
+        // Keep the system accent and the actual active/hovered fill unchanged.
+        // Opaque black or white always reaches at least sqrt(21), about 4.58:1;
+        // some middle-luminance fills cannot reach 4.6 with foreground alone.
+        style.text_color = if quantized_text_contrast(Color::BLACK, background)
+            > quantized_text_contrast(Color::WHITE, background)
+        {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        };
+    }
+    style
+}
+
+fn quantized_text_contrast(foreground: Color, background: Color) -> f32 {
+    // Test the colors that the opaque primary button will produce in 8-bit RGB.
+    let pixel = |color: Color| {
+        Color::from_rgb8(
+            (color.r * 255.0).round() as u8,
+            (color.g * 255.0).round() as u8,
+            (color.b * 255.0).round() as u8,
+        )
+    };
+    pixel(foreground).relative_contrast(pixel(background))
 }
 
 fn text_input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
@@ -4123,6 +4159,85 @@ fn wrapped_key(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_labels_fix_default_active_and_hovered_contrast() {
+        let theme = Theme::Light;
+        for status in [button::Status::Active, button::Status::Hovered] {
+            let original = button::primary(&theme, status);
+            let Some(iced::Background::Color(background)) = original.background else {
+                panic!("primary button has a solid background")
+            };
+            // Actual fallback colors: #FAFAFE on #5865F2 / #6B75FF.
+            assert!(quantized_text_contrast(original.text_color, background) < 4.5);
+            let corrected = primary_button_style(&theme, status);
+            assert!(quantized_text_contrast(corrected.text_color, background) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn primary_labels_preserve_system_surfaces_and_disabled_style() {
+        for mut palette in [iced::theme::Palette::LIGHT, iced::theme::Palette::DARK] {
+            for accent in [
+                Color::from_rgb8(0x58, 0x65, 0xf2),
+                Color::from_rgb8(0x00, 0x78, 0xd7),
+                Color::from_rgb8(0xff, 0xe6, 0x00),
+                Color::from_rgb8(0x14, 0x1e, 0x2d),
+                Color::from_rgb8(0x8f, 0x6b, 0x80),
+                Color::from_rgb8(0xff, 0x00, 0xff),
+                Color::from_rgb8(0x00, 0xff, 0xff),
+                Color::BLACK,
+                Color::WHITE,
+            ] {
+                palette.primary = accent;
+                let theme = Theme::custom("Primary contrast regression", palette);
+                for status in [
+                    button::Status::Active,
+                    button::Status::Hovered,
+                    button::Status::Pressed,
+                ] {
+                    let original = button::primary(&theme, status);
+                    let corrected = primary_button_style(&theme, status);
+                    let Some(iced::Background::Color(background)) = original.background else {
+                        panic!("primary button has a solid background")
+                    };
+                    assert_eq!(background.a, 1.0);
+                    assert!(quantized_text_contrast(corrected.text_color, background) >= 4.5);
+                    assert_eq!(
+                        corrected,
+                        button::Style {
+                            text_color: corrected.text_color,
+                            ..original
+                        }
+                    );
+                    if quantized_text_contrast(original.text_color, background) >= 4.6 {
+                        assert_eq!(corrected.text_color, original.text_color);
+                    }
+                }
+                assert_eq!(
+                    primary_button_style(&theme, button::Status::Disabled),
+                    button::primary(&theme, button::Status::Disabled)
+                );
+                assert_eq!(theme.palette().primary, accent);
+            }
+        }
+    }
+
+    #[test]
+    fn primary_contrast_accounts_for_pixel_rounding_and_crossover() {
+        let blue = Color::from_rgb8(0x58, 0x65, 0xf2);
+        let near_white = Color::from_rgb(0.989_233_2, 0.989_233_2, 0.989_233_2);
+        assert!(near_white.relative_contrast(blue) > 4.5);
+        assert!(quantized_text_contrast(near_white, blue) < 4.5);
+        let windows_blue = Color::from_rgb8(0x00, 0x78, 0xd7);
+        assert!(quantized_text_contrast(Color::WHITE, windows_blue) < 4.5);
+        assert!(quantized_text_contrast(Color::BLACK, windows_blue) >= 4.5);
+        let crossover = Color::from_rgb8(0x8f, 0x6b, 0x80);
+        let best = quantized_text_contrast(Color::BLACK, crossover)
+            .max(quantized_text_contrast(Color::WHITE, crossover));
+        assert!(best >= 4.5);
+        assert!(best < 4.6, "foreground alone cannot always reach 4.6");
+    }
 
     fn empty_state() -> State {
         State {

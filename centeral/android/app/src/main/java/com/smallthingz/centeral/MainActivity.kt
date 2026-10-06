@@ -66,6 +66,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -1078,7 +1079,7 @@ private fun DeviceInviteDialog(payload: String, onDismiss: () -> Unit) {
     val invite = remember(payload) { JSONObject(payload) }
     val code = remember(payload) { invite.getString("code") }
     val expiresAt = remember(payload) { invite.getLong("expires_at") }
-    var now by remember(payload) { mutableStateOf(System.currentTimeMillis()) }
+    var now by remember(payload) { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(expiresAt) {
         while (now < expiresAt) {
             delay(1_000)

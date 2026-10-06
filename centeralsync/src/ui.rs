@@ -289,7 +289,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
         button(text("Add folder").size(13))
             .style(move |theme, status| {
                 if state.online {
-                    button::primary(theme, status)
+                    primary_button_style(theme, status)
                 } else {
                     button::secondary(theme, status)
                 }
@@ -313,20 +313,20 @@ pub fn view(state: &State) -> Element<'_, Message> {
     let detail = if state.creating {
         create_view(state)
     } else if let Some(set) = selected_set(state) {
-        detail_view(state, set)
+        detail_view(state, set, &current_theme)
     } else {
-        empty_view(state)
+        empty_view(state, &current_theme)
     };
     let body: Element<'_, Message> = if state.sets.is_empty() && state.available.is_empty() {
         detail
     } else if state.width < 850.0 {
-        column![sidebar(state), detail]
+        column![sidebar(state, &current_theme), detail]
             .spacing(16)
             .height(Length::Fill)
             .width(Length::Fill)
             .into()
     } else {
-        row![sidebar(state), detail]
+        row![sidebar(state, &current_theme), detail]
             .spacing(24)
             .height(Length::Fill)
             .width(Length::Fill)
@@ -341,7 +341,10 @@ pub fn view(state: &State) -> Element<'_, Message> {
         .into()
 }
 
-fn sidebar(state: &State) -> Element<'_, Message> {
+fn sidebar<'a>(state: &'a State, current_theme: &Theme) -> Element<'a, Message> {
+    let palette = current_theme.extended_palette();
+    let muted = muted_color(state, current_theme, palette.background.base.color);
+    let selected_muted = muted_color(state, current_theme, palette.background.strong.color);
     let mut list = column![section_label("SYNC SPACES")].spacing(6);
     for set in &state.sets {
         let selected = state.selected.as_deref() == Some(&set.id) && !state.creating;
@@ -358,7 +361,7 @@ fn sidebar(state: &State) -> Element<'_, Message> {
                     text(&set.name).size(14),
                     text(short_path(&set.local_root))
                         .size(11)
-                        .color(muted_color(state))
+                        .color(if selected { selected_muted } else { muted })
                 ]
                 .spacing(2),
                 Space::new().width(Length::Fill),
@@ -384,7 +387,7 @@ fn sidebar(state: &State) -> Element<'_, Message> {
                         text("＋").color(state.accent),
                         text(&available.name).size(13),
                         Space::new().width(Length::Fill),
-                        text("Attach").size(11).color(muted_color(state)),
+                        text("Attach").size(11).color(muted),
                     ]
                     .spacing(9),
                 )
@@ -410,7 +413,14 @@ fn sidebar(state: &State) -> Element<'_, Message> {
         .into()
 }
 
-fn detail_view<'a>(state: &'a State, set: &'a SyncSet) -> Element<'a, Message> {
+fn detail_view<'a>(
+    state: &'a State,
+    set: &'a SyncSet,
+    current_theme: &Theme,
+) -> Element<'a, Message> {
+    let palette = current_theme.extended_palette();
+    let muted = muted_color(state, current_theme, palette.background.weak.color);
+    let notice_muted = muted_color(state, current_theme, palette.background.strong.color);
     let groups = set
         .group_ids
         .iter()
@@ -439,13 +449,13 @@ fn detail_view<'a>(state: &'a State, set: &'a SyncSet) -> Element<'a, Message> {
             text(&set.name).size(28),
             text(set.local_root.display().to_string())
                 .size(12)
-                .color(muted_color(state))
+                .color(muted)
         ]
         .spacing(5)
         .width(Length::Fill),
         Space::new().width(Length::Fill),
         button(text(if state.busy { "Working…" } else { "Sync" }))
-            .style(button::primary)
+            .style(primary_button_style)
             .on_press_maybe((!state.busy).then(|| Message::Sync(set.id.clone()))),
     ]
     .align_y(iced::Alignment::Center)
@@ -470,7 +480,7 @@ fn detail_view<'a>(state: &'a State, set: &'a SyncSet) -> Element<'a, Message> {
     let notice: Element<'_, Message> = state.notice.as_ref().map_or_else(
         || Space::new().height(0).into(),
         |notice| {
-            container(text(notice).size(12).color(muted_color(state)))
+            container(text(notice).size(12).color(notice_muted))
                 .padding([10, 12])
                 .style(soft_surface)
                 .into()
@@ -490,7 +500,7 @@ fn detail_view<'a>(state: &'a State, set: &'a SyncSet) -> Element<'a, Message> {
         row![
             text("Downloads are verified before replacing your files.")
                 .size(11)
-                .color(muted_color(state)),
+                .color(muted),
             Space::new().width(Length::Fill),
             button(text("Remove from this device").size(12))
                 .style(button::danger)
@@ -562,7 +572,7 @@ fn create_view(state: &State) -> Element<'_, Message> {
                 .on_press_maybe((!state.busy).then_some(Message::CancelAdd)),
             Space::new().width(Length::Fill),
             button(text("Choose folder…"))
-                .style(button::primary)
+                .style(primary_button_style)
                 .on_press_maybe((!state.busy).then_some(Message::ChooseFolder)),
         ],
     ]
@@ -576,7 +586,12 @@ fn create_view(state: &State) -> Element<'_, Message> {
         .into()
 }
 
-fn empty_view(state: &State) -> Element<'_, Message> {
+fn empty_view<'a>(state: &'a State, current_theme: &Theme) -> Element<'a, Message> {
+    let muted = muted_color(
+        state,
+        current_theme,
+        current_theme.extended_palette().background.weak.color,
+    );
     let (title, description, primary_label, primary_action, secondary_label, secondary_action) =
         if state.online {
             (
@@ -602,10 +617,10 @@ fn empty_view(state: &State) -> Element<'_, Message> {
             column![
                 text("↕").size(42).color(state.accent),
                 text(title).size(26),
-                text(description).size(13).color(muted_color(state)),
+                text(description).size(13).color(muted),
                 text(state.notice.as_deref().unwrap_or_default()).size(12),
                 button(text(primary_label))
-                    .style(button::primary)
+                    .style(primary_button_style)
                     .on_press_maybe((!state.busy).then_some(primary_action)),
                 button(text(secondary_label).size(12))
                     .style(button::secondary)
@@ -686,6 +701,38 @@ fn relative_time(timestamp_ms: u64) -> String {
     }
 }
 
+fn primary_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::primary(theme, status);
+    if status != button::Status::Disabled
+        && let Some(iced::Background::Color(background)) = style.background
+        && quantized_text_contrast(style.text_color, background) < 4.6
+    {
+        // Keep the system accent and the actual active/hovered fill unchanged.
+        // Opaque black or white always reaches at least sqrt(21), about 4.58:1;
+        // some middle-luminance fills cannot reach 4.6 with foreground alone.
+        style.text_color = if quantized_text_contrast(Color::BLACK, background)
+            > quantized_text_contrast(Color::WHITE, background)
+        {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        };
+    }
+    style
+}
+
+fn quantized_text_contrast(foreground: Color, background: Color) -> f32 {
+    // Test the colors that the opaque primary button will produce in 8-bit RGB.
+    let pixel = |color: Color| {
+        Color::from_rgb8(
+            (color.r * 255.0).round() as u8,
+            (color.g * 255.0).round() as u8,
+            (color.b * 255.0).round() as u8,
+        )
+    };
+    pixel(foreground).relative_contrast(pixel(background))
+}
+
 fn readable_neutral_text(theme: &Theme, color: Color) -> Color {
     // Strong is the darkest current neutral surface in light mode and the
     // lightest in dark mode. Readability here also covers base and weak.
@@ -721,12 +768,15 @@ fn name_input_style(theme: &Theme, status: text_input::Status) -> text_input::St
     style
 }
 
-fn muted_color(state: &State) -> Color {
-    if state.system_dark {
+fn muted_color(state: &State, theme: &Theme, background: Color) -> Color {
+    let requested = if state.system_dark {
         Color::from_rgb8(157, 165, 174)
     } else {
         Color::from_rgb8(83, 91, 99)
-    }
+    };
+    // Muted labels appear on base, raised, and selected/notice surfaces.
+    // Preserve their existing tone wherever that actual surface is readable.
+    readable_text(background, requested, theme.palette().text)
 }
 
 fn canvas(theme: &Theme) -> container::Style {
@@ -1074,6 +1124,127 @@ async fn open_folder(path: PathBuf) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_labels_fix_default_active_and_hovered_contrast() {
+        let theme = Theme::Light;
+        for status in [button::Status::Active, button::Status::Hovered] {
+            let original = button::primary(&theme, status);
+            let Some(iced::Background::Color(background)) = original.background else {
+                panic!("primary button has a solid background")
+            };
+            // Actual fallback colors: #FAFAFE on #5865F2 / #6B75FF.
+            assert!(quantized_text_contrast(original.text_color, background) < 4.5);
+            let corrected = primary_button_style(&theme, status);
+            assert!(quantized_text_contrast(corrected.text_color, background) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn primary_labels_preserve_system_surfaces_and_disabled_style() {
+        for mut palette in [iced::theme::Palette::LIGHT, iced::theme::Palette::DARK] {
+            for accent in [
+                Color::from_rgb8(0x58, 0x65, 0xf2),
+                Color::from_rgb8(0x00, 0x78, 0xd7),
+                Color::from_rgb8(0xff, 0xe6, 0x00),
+                Color::from_rgb8(0x14, 0x1e, 0x2d),
+                Color::from_rgb8(0x8f, 0x6b, 0x80),
+                Color::from_rgb8(0xff, 0x00, 0xff),
+                Color::from_rgb8(0x00, 0xff, 0xff),
+                Color::BLACK,
+                Color::WHITE,
+            ] {
+                palette.primary = accent;
+                let theme = Theme::custom("Primary contrast regression", palette);
+                for status in [
+                    button::Status::Active,
+                    button::Status::Hovered,
+                    button::Status::Pressed,
+                ] {
+                    let original = button::primary(&theme, status);
+                    let corrected = primary_button_style(&theme, status);
+                    let Some(iced::Background::Color(background)) = original.background else {
+                        panic!("primary button has a solid background")
+                    };
+                    assert_eq!(background.a, 1.0);
+                    assert!(quantized_text_contrast(corrected.text_color, background) >= 4.5);
+                    assert_eq!(
+                        corrected,
+                        button::Style {
+                            text_color: corrected.text_color,
+                            ..original
+                        }
+                    );
+                    if quantized_text_contrast(original.text_color, background) >= 4.6 {
+                        assert_eq!(corrected.text_color, original.text_color);
+                    }
+                }
+                assert_eq!(
+                    primary_button_style(&theme, button::Status::Disabled),
+                    button::primary(&theme, button::Status::Disabled)
+                );
+                assert_eq!(theme.palette().primary, accent);
+            }
+        }
+    }
+
+    #[test]
+    fn primary_contrast_accounts_for_pixel_rounding_and_crossover() {
+        let blue = Color::from_rgb8(0x58, 0x65, 0xf2);
+        let near_white = Color::from_rgb(0.989_233_2, 0.989_233_2, 0.989_233_2);
+        assert!(near_white.relative_contrast(blue) > 4.5);
+        assert!(quantized_text_contrast(near_white, blue) < 4.5);
+        let windows_blue = Color::from_rgb8(0x00, 0x78, 0xd7);
+        assert!(quantized_text_contrast(Color::WHITE, windows_blue) < 4.5);
+        assert!(quantized_text_contrast(Color::BLACK, windows_blue) >= 4.5);
+        let crossover = Color::from_rgb8(0x8f, 0x6b, 0x80);
+        let best = quantized_text_contrast(Color::BLACK, crossover)
+            .max(quantized_text_contrast(Color::WHITE, crossover));
+        assert!(best >= 4.5);
+        assert!(best < 4.6, "foreground alone cannot always reach 4.6");
+    }
+
+    #[test]
+    fn muted_labels_are_readable_on_their_actual_neutral_surfaces() {
+        let original_dark = Color::from_rgb8(0x9d, 0xa5, 0xae);
+        let captured_dark_surface = Color::from_rgb8(0x43, 0x47, 0x4e);
+        // The 13 px dark empty-state description was only 3.745:1.
+        assert!(quantized_text_contrast(original_dark, captured_dark_surface) < 4.5);
+
+        let (mut state, _) = boot();
+        for dark in [false, true] {
+            state.system_dark = dark;
+            let current_theme = theme(&state);
+            let palette = current_theme.extended_palette();
+            let requested = if dark {
+                original_dark
+            } else {
+                Color::from_rgb8(0x53, 0x5b, 0x63)
+            };
+            // Base backs sidebar labels; weak backs descriptions and paths;
+            // strong backs selected sidebar items and the detail notice.
+            for surface in [
+                palette.background.base.color,
+                palette.background.weak.color,
+                palette.background.strong.color,
+            ] {
+                let corrected = muted_color(&state, &current_theme, surface);
+                assert!(quantized_text_contrast(corrected, surface) >= 4.5);
+                if requested.relative_contrast(surface) >= 4.6 {
+                    assert_eq!(corrected, requested);
+                }
+            }
+            let raised = palette.background.weak.color;
+            let corrected = muted_color(&state, &current_theme, raised);
+            if dark {
+                assert_eq!(raised.into_rgba8(), captured_dark_surface.into_rgba8());
+                assert_ne!(corrected, requested);
+            } else {
+                // The existing light description already passed at 5.127:1.
+                assert_eq!(corrected, requested);
+            }
+        }
+    }
 
     #[test]
     fn enabled_status_text_and_placeholders_are_readable_in_system_themes() {

@@ -53,7 +53,7 @@ class QrScannerActivity : ComponentActivity() {
             )
             addView(
                 TextView(context).apply {
-                    text = "Scan a Centeral device code"
+                    setText(R.string.scanner_instruction)
                     setTextColor(Color.WHITE)
                     textSize = 16f
                     gravity = Gravity.CENTER
@@ -68,7 +68,7 @@ class QrScannerActivity : ComponentActivity() {
             )
             addView(
                 Button(context).apply {
-                    text = "Cancel"
+                    setText(R.string.scanner_cancel)
                     setOnClickListener { finish() }
                 },
                 FrameLayout.LayoutParams(

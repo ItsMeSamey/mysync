@@ -350,6 +350,12 @@ class DocumentSafetyTest {
     }
 
     private class FakeDocumentsProvider(private val storageDirectory: File) : ContentProvider() {
+        private companion object {
+            // DocumentsContract's public create/rename/delete methods use this wire key.
+            // Its EXTRA_URI constant is hidden from the SDK, so keep the key in this fixture.
+            const val EXTRA_DOCUMENT_URI = "uri"
+        }
+
         private data class Node(val id: String, var name: String, val file: File, val parent: String, val directory: Boolean)
         private val nodes = linkedMapOf<String, Node>()
         private var nextId = 0
@@ -419,7 +425,7 @@ class DocumentSafetyTest {
 
         override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
             val request = extras ?: error("Missing document request")
-            val uri = request.getParcelable<Uri>(DocumentsContract.EXTRA_URI) ?: error("Missing document URI")
+            val uri = request.getParcelable<Uri>(EXTRA_DOCUMENT_URI) ?: error("Missing document URI")
             val id = DocumentsContract.getDocumentId(uri)
             return when (method) {
                 "android:createDocument" -> {
@@ -428,7 +434,7 @@ class DocumentSafetyTest {
                         nodes.values.single { it.name == "original.txt" }.id else
                         add(if (changeStageName && name.startsWith(".centeralsync-stage-")) "$name.renamed" else name,
                             ByteArray(0), id, request.getString(DocumentsContract.Document.COLUMN_MIME_TYPE) == DocumentsContract.Document.MIME_TYPE_DIR)
-                    Bundle().apply { putParcelable(DocumentsContract.EXTRA_URI,
+                    Bundle().apply { putParcelable(EXTRA_DOCUMENT_URI,
                         DocumentsContract.buildDocumentUriUsingTree(treeUri(), created)) }
                 }
                 "android:renameDocument" -> {
@@ -449,7 +455,7 @@ class DocumentSafetyTest {
                     if (editOriginalAfterClaim && !node.directory && name.startsWith(".centeralsync-backup-"))
                         node.file.writeBytes("changed while claimed".toByteArray())
                     if (!node.directory && name.startsWith(".centeralsync-backup-")) afterOriginalClaim?.invoke()
-                    Bundle().apply { putParcelable(DocumentsContract.EXTRA_URI,
+                    Bundle().apply { putParcelable(EXTRA_DOCUMENT_URI,
                         DocumentsContract.buildDocumentUriUsingTree(treeUri(), renamedId)) }
                 }
                 "android:deleteDocument" -> {

@@ -106,6 +106,13 @@ gradle.beforeProject { project ->
     project.tasks.withType(Test).configureEach { task ->
         task.maxParallelForks = 1
         task.maxHeapSize = '512m'
+        // Keep failed assertions (including expected/actual) in the existing
+        // command log before fail-fast unwinds the Python test-report collector.
+        task.testLogging.exceptionFormat = 'full'
+        task.testLogging.showExceptions = true
+        task.testLogging.showCauses = true
+        task.testLogging.showStackTraces = true
+        task.testLogging.showStandardStreams = false
     }
     project.pluginManager.withPlugin('com.android.application') {
         project.extensions.getByName('androidComponents').finalizeDsl { android ->

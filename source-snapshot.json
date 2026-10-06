@@ -51,9 +51,9 @@
       "sha256": "0cf57513a12bef8085e1124a58c27afe1df641a8f82af43b10b64106a867f648"
     },
     {
-      "bytes": 8009,
+      "bytes": 8410,
       "path": ".ci/runtime/android_dependency_receipts.init.gradle",
-      "sha256": "11a32cd8eca675b1a280884152bf45e7503006ec76d053f6b614623476212aba"
+      "sha256": "e58249bf0e4a26e96729b7545c0468ea2962f06ee283c12211a4ffa8bc015cb1"
     }
   ],
   "dependency_provenance": {
@@ -3544,11 +3544,11 @@
       "sha256": "d986133755f872cc2276d396bc3b3d305ef4edd4996fae4950370ae08c57b962"
     },
     {
-      "bytes": 7167,
+      "bytes": 7634,
       "executable": false,
       "path": "centeralsync/android/app/src/test/java/com/smallthingz/centeralsync/ManifestRangeTest.kt",
       "provenance": "explicit additional source input",
-      "sha256": "b049192e8f19c690a29682a30f2ce3c7eae9222cbb6baa0833450fe2088f429a"
+      "sha256": "5b013ebcb33b58b7d3553d79ed9d6dcbb02d12754fdeb7edafae9d7edccc4144"
     },
     {
       "bytes": 8273,

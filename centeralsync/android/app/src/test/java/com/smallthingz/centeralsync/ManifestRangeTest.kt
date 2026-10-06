@@ -58,10 +58,17 @@ class ManifestRangeTest {
     }
 
     @Test fun disappearingManifestAfterFirstRangeFailsClosed() {
-        provider.bytes = ByteArray(CHUNK_SIZE) { 32 }
+        // Keep valid JSON beyond the first page so disappearance is actually observed.
+        provider.bytes = (" ".repeat(CHUNK_SIZE) + "{\"entries\":{}}").toByteArray(Charsets.UTF_8)
+        val originalHash = sha256(provider.bytes!!)
         provider.disappearAfterFirst = true
-        assertThrows(Exception::class.java) { runBlocking { repository.readLegacyManifest("manifest") } }
+        val failure = assertThrows(IllegalStateException::class.java) {
+            runBlocking { repository.readLegacyManifest("manifest") }
+        }
+        assertEquals("Legacy manifest changed", failure.message)
         assertEquals(listOf(0L, CHUNK_SIZE.toLong()), provider.offsets)
+        assertEquals(listOf(null, originalHash), provider.expectedHashes)
+        assertFalse(context.cacheDir.listFiles()!!.any { it.name.startsWith("sync-manifest-") })
     }
 
     @Test fun oversizedRangeIsRejectedBeforeParsing() {

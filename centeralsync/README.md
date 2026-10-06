@@ -82,7 +82,7 @@ changed through an editor handle after they were renamed.
 Use Rust 1.91 or newer for the shared Centeral SDK.
 
 ```bash
-cargo run
+cargo run --bin centeralsync
 ```
 
 Centeral should already be running for the same OS user. Choose **Add folder**,
@@ -99,10 +99,19 @@ cd android
 ./gradlew assembleDebug
 ```
 
-The APK is written beneath `android/app/build/outputs/apk/debug/`. Android's
-folder picker grants persistent access to the selected document tree. Background
-sync runs at Android's minimum periodic interval; opening the app or tapping
-**Sync now** performs an immediate pass.
+The APK is written beneath `android/app/build/outputs/apk/debug/`. Install and
+open the current Centeral APK, then sign in. In CenteralSync, tap **Grant access**
+and approve Android's Centeral permission prompt before discovery or sync. If
+access was denied, use **Grant access** again or **App settings** to enable it,
+then return to CenteralSync; access is rechecked on return and with **Retry**.
+Use **Open Centeral** when that action is shown to open the installed app.
+
+At startup, discovery runs after access is granted; automatic sync starts only
+if discovery succeeds. If Centeral is unavailable, open it and sign in, then use
+**Retry discovery and sync**. **Sync now** runs an immediate pass for a saved
+space when access is available. Android's folder picker grants persistent access
+to the selected document tree. Background sync is scheduled at Android's minimum
+periodic interval after Centeral access is available.
 
 ## Validation
 

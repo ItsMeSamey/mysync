@@ -14,6 +14,7 @@ fn application() -> iced::Application<
     impl iced::Program<State = app::State, Message = app::Message, Theme = iced::Theme>,
 > {
     iced::application(app::boot, app::update, app::view)
+        .title("Centeral")
         .theme(app::theme)
         .subscription(app::subscription)
         // Iced's default application scale retains automatic OS/compositor HiDPI scaling.

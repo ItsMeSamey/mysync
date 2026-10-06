@@ -105,7 +105,7 @@ which implements its Hyperbee `files` database and Hyperblobs content feed.
 cargo check -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features
 cargo test -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge
 cargo clippy -p centeral -p centeral-core -p centeral-sdk -p centeral-android-bridge --all-targets --all-features --no-deps -- -D warnings
-cargo run
+cargo run --bin centeral
 
 # TUI only, without pulling the desktop renderer stack.
 cargo run --no-default-features --features tui --bin centeral-tui

@@ -438,8 +438,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Err(error) => {
                 state.pending_operation = None;
-                state.modal_error = Some(error);
-                Task::none()
+                validation_error(state, &error)
             }
         },
         Message::DeviceJoined(result) => match result {
@@ -462,8 +461,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Err(error) => {
                 state.pending_operation = None;
-                state.modal_error = Some(error);
-                Task::none()
+                validation_error(state, &error)
             }
         },
         Message::SwarmStarted(result) => match result {
@@ -1482,10 +1480,10 @@ fn view_welcome(state: &State) -> Element<'_, Message> {
         text("Centeral").size(34),
         text("Connect your apps, files, and devices privately.")
             .size(15)
-            .style(text::secondary),
+            .style(muted_text_style),
         Space::new().height(16),
         button("Create account")
-            .style(button::primary)
+            .style(primary_button_style)
             .padding([11, 24])
             .on_press_maybe(ready_for_account_action.then_some(Message::CreateAccount)),
         button("Restore from secret key")
@@ -1516,7 +1514,7 @@ fn view_welcome(state: &State) -> Element<'_, Message> {
     let content = if let Some((message, success)) = &state.status {
         content.push(
             container(text(message).size(12).style(if *success {
-                text::secondary
+                muted_text_style
             } else {
                 text::danger
             }))
@@ -1599,7 +1597,7 @@ fn view_topbar(state: &State, compact: bool) -> Element<'_, Message> {
             if compact {
                 text("").size(1)
             } else {
-                text(identity).size(12).style(text::secondary)
+                text(identity).size(12).style(muted_text_style)
             },
             circle_label(initials(&state.public_key), 28.0)
         ]
@@ -1723,7 +1721,7 @@ fn view_page_header(state: &State) -> Element<'_, Message> {
     };
     let action: Element<'_, Message> = if let Some(label) = primary_action_label(state.tab) {
         button(label)
-            .style(button::primary)
+            .style(primary_button_style)
             .padding([9, 13])
             .on_press(Message::PrimaryAction)
             .into()
@@ -1801,7 +1799,7 @@ fn view_page(state: &State, compact: bool) -> Element<'_, Message> {
     if let Some((message, success)) = &state.status {
         page = page.push(
             container(text(message).size(12).style(if *success {
-                text::secondary
+                muted_text_style
             } else {
                 text::danger
             }))
@@ -1860,7 +1858,7 @@ fn runtime_health_banner(state: &State) -> Option<Element<'_, Message>> {
             row![
                 column![
                     text(title).size(13),
-                    text(detail).size(11).style(text::secondary)
+                    text(detail).size(11).style(muted_text_style)
                 ]
                 .spacing(3)
                 .width(Length::Fill),
@@ -1996,7 +1994,7 @@ fn view_apps(state: &State, compact: bool) -> Element<'_, Message> {
     let mut drive_list = column![
         text(format!("HYPERDRIVES · {}", drives.len()))
             .size(11)
-            .style(text::secondary)
+            .style(muted_text_style)
     ]
     .spacing(2);
     for drive in drives {
@@ -2011,7 +2009,7 @@ fn view_apps(state: &State, compact: bool) -> Element<'_, Message> {
                         short_key(&drive.public_key)
                     ))
                     .size(11)
-                    .style(text::secondary),
+                    .style(muted_text_style),
                 ]
                 .spacing(2),
             ]
@@ -2021,6 +2019,7 @@ fn view_apps(state: &State, compact: bool) -> Element<'_, Message> {
         );
     }
     let search = text_input("Search apps…", &state.app_search)
+        .style(text_input_style)
         .on_input(Message::AppSearchChanged)
         .padding(10);
     let query = state.app_search.to_lowercase();
@@ -2102,7 +2101,7 @@ fn app_detail<'a>(
                         short_key(&resource.public_key),
                     ))
                     .size(11)
-                    .style(text::secondary),
+                    .style(muted_text_style),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
@@ -2290,7 +2289,7 @@ fn group_detail<'a>(state: &'a State, group: &'a GroupRecord) -> Element<'a, Mes
                 .size(13),
                 text(short_key(&member.public_key))
                     .size(11)
-                    .style(text::secondary),
+                    .style(muted_text_style),
                 roles
             ]
             .spacing(7)
@@ -2689,9 +2688,10 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                 .to_string()
             )
             .size(11)
-            .style(text::secondary),
+            .style(muted_text_style),
         ],
         text_input("Search requests…", &state.account_search)
+            .style(text_input_style)
             .on_input(Message::AccountSearchChanged)
             .padding(9),
     ]
@@ -2715,7 +2715,7 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                     text(&request.device_name).size(13),
                     text(format!("{} · New device", request.platform))
                         .size(11)
-                        .style(text::secondary),
+                        .style(muted_text_style),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
@@ -2725,12 +2725,14 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                         .is_none()
                         .then(|| Message::RespondDevicePairing(request.id.clone(), false))
                 ),
-                button("Approve").style(button::primary).on_press_maybe(
-                    state
-                        .pending_operation
-                        .is_none()
-                        .then(|| Message::RespondDevicePairing(request.id.clone(), true))
-                ),
+                button("Approve")
+                    .style(primary_button_style)
+                    .on_press_maybe(
+                        state
+                            .pending_operation
+                            .is_none()
+                            .then(|| Message::RespondDevicePairing(request.id.clone(), true))
+                    ),
             ]
             .spacing(8)
             .padding([8, 0])
@@ -2759,7 +2761,7 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                     text(short_key(&request.public_key)).size(13),
                     text(request.message.as_deref().unwrap_or("Incoming request"))
                         .size(11)
-                        .style(text::secondary),
+                        .style(muted_text_style),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
@@ -2769,7 +2771,7 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
                         .is_none()
                         .then(|| Message::RespondConnection(request.id.clone(), false))
                 ),
-                button("Accept").style(button::primary).on_press_maybe(
+                button("Accept").style(primary_button_style).on_press_maybe(
                     state
                         .pending_operation
                         .is_none()
@@ -2796,7 +2798,7 @@ fn connection_requests_view(state: &State) -> Element<'_, Message> {
 
 fn device_row(device: &DeviceRecord) -> Element<'_, Message> {
     let action: Element<'_, Message> = if device.current {
-        text("Current").size(12).style(text::secondary).into()
+        text("Current").size(12).style(muted_text_style).into()
     } else {
         button("Remove")
             .style(button::text)
@@ -2824,7 +2826,7 @@ fn device_row(device: &DeviceRecord) -> Element<'_, Message> {
                 relative_time(device.last_seen_at)
             ))
             .size(11)
-            .style(text::secondary)
+            .style(muted_text_style)
         ]
         .spacing(2)
         .width(Length::Fill),
@@ -2898,16 +2900,19 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 field(
                     "Public key",
                     text_input("32-byte Ed25519 key", &state.peer_key_input)
+                        .style(text_input_style)
                         .on_input(Message::PeerKeyChanged)
                 ),
                 field(
                     "Display name · optional",
-                    text_input("Alice", &state.peer_name_input).on_input(Message::PeerNameChanged)
+                    text_input("Alice", &state.peer_name_input)
+                        .style(text_input_style)
+                        .on_input(Message::PeerNameChanged)
                 )
             ]
             .spacing(12)
             .into(),
-            button("Send").style(button::primary).on_press_maybe(
+            button("Send").style(primary_button_style).on_press_maybe(
                 state
                     .pending_operation
                     .is_none()
@@ -2918,11 +2923,13 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             "Create Group",
             column![field(
                 "Group name · optional",
-                text_input("Family", &state.group_name_input).on_input(Message::GroupNameChanged)
+                text_input("Family", &state.group_name_input)
+                    .style(text_input_style)
+                    .on_input(Message::GroupNameChanged)
             )]
             .spacing(12)
             .into(),
-            button("Create").style(button::primary).on_press_maybe(
+            button("Create").style(primary_button_style).on_press_maybe(
                 state
                     .pending_operation
                     .is_none()
@@ -2935,11 +2942,13 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 field(
                     "Service name · optional",
                     text_input("Secure shell", &state.tunnel_name_input)
+                        .style(text_input_style)
                         .on_input(Message::TunnelNameChanged)
                 ),
                 field(
                     "Target host",
                     text_input("127.0.0.1", &state.tunnel_host_input)
+                        .style(text_input_style)
                         .on_input(Message::TunnelHostChanged)
                 ),
                 row![
@@ -2953,6 +2962,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                     field(
                         "Port",
                         text_input("22", &state.tunnel_port_input)
+                            .style(text_input_style)
                             .on_input(Message::TunnelPortChanged)
                     )
                 ]
@@ -2960,7 +2970,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             ]
             .spacing(12)
             .into(),
-            button("Create").style(button::primary).on_press_maybe(
+            button("Create").style(primary_button_style).on_press_maybe(
                 state
                     .pending_operation
                     .is_none()
@@ -2979,7 +2989,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 add_device_modal(state),
                 if active_invite || (state.current_invite.is_some() && !network_ready) {
                     button("Done")
-                        .style(button::primary)
+                        .style(primary_button_style)
                         .on_press(Message::CloseModal)
                 } else {
                     button(if state.current_invite.is_some() {
@@ -2987,7 +2997,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                     } else {
                         "Create invite"
                     })
-                    .style(button::primary)
+                    .style(primary_button_style)
                     .on_press_maybe(can_create.then_some(Message::CreateDeviceInvite))
                 },
             )
@@ -3002,17 +3012,19 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
                 field(
                     "Pairing code or scanned QR payload",
                     text_input("CNT-XXXX-XXXX-XXXX-XXXX-XXXX", &state.invite_code_input)
+                        .style(text_input_style)
                         .on_input(Message::InviteCodeChanged)
                 ),
                 field(
                     "Device name · optional",
                     text_input("Work laptop", &state.device_name_input)
+                        .style(text_input_style)
                         .on_input(Message::DeviceNameChanged)
                 )
             ]
             .spacing(12)
             .into(),
-            button("Join").style(button::primary).on_press_maybe(
+            button("Join").style(primary_button_style).on_press_maybe(
                 state
                     .pending_operation
                     .is_none()
@@ -3024,28 +3036,31 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             column![field(
                 "Secret seed",
                 text_input("64 hexadecimal characters", &state.restore_seed_input)
+                    .style(text_input_style)
                     .on_input(Message::RestoreSeedChanged)
                     .secure(true)
             )]
             .spacing(12)
             .into(),
-            button("Restore").style(button::primary).on_press_maybe(
-                state
-                    .pending_operation
-                    .is_none()
-                    .then_some(Message::RestoreAccount),
-            ),
+            button("Restore")
+                .style(primary_button_style)
+                .on_press_maybe(
+                    state
+                        .pending_operation
+                        .is_none()
+                        .then_some(Message::RestoreAccount),
+                ),
         ),
         Modal::ExportSecret => (
             "Secret recovery key",
             export_secret_modal(state),
             if state.exported_secret.is_some() {
                 button("Copy secret")
-                    .style(button::primary)
+                    .style(primary_button_style)
                     .on_press(Message::CopySecret)
             } else {
                 button("Reveal")
-                    .style(button::primary)
+                    .style(primary_button_style)
                     .on_press(Message::RevealSecret)
             },
         ),
@@ -3055,10 +3070,10 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             (
                 title,
                 column![
-                    text(detail).size(12).style(text::secondary),
+                    text(detail).size(12).style(muted_text_style),
                     text("This action is applied immediately and may disconnect active sessions.")
                         .size(11)
-                        .style(text::secondary),
+                        .style(muted_text_style),
                 ]
                 .spacing(8)
                 .into(),
@@ -3074,7 +3089,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
             "Log out?",
             text("Local data stays on this device.")
                 .size(12)
-                .style(text::secondary)
+                .style(muted_text_style)
                 .into(),
             button("Log out")
                 .style(button::danger)
@@ -3084,7 +3099,7 @@ fn modal_content<'a>(state: &'a State, modal: &Modal) -> Element<'a, Message> {
     let mut modal_body = column![body].spacing(12);
     if let Some(error) = &state.modal_error {
         modal_body = modal_body.push(
-            container(text(error).size(12).style(text::danger))
+            container(text(error).size(12))
                 .padding([8, 10])
                 .width(Length::Fill)
                 .style(inline_error_style),
@@ -3137,7 +3152,7 @@ fn export_secret_modal(state: &State) -> Element<'_, Message> {
     } else {
         text("Keep it offline. Never share it as your connection ID.")
             .size(12)
-            .style(text::secondary)
+            .style(muted_text_style)
             .into()
     }
 }
@@ -3151,13 +3166,13 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
                 text(invite.remaining_label()).size(11).style(if invite.expired() {
                     text::danger
                 } else {
-                    text::secondary
+                    muted_text_style
                 }),
                 text(
                     "This invite is not usable until peer networking recovers. Its code and QR are hidden while offline.",
                 )
                 .size(11)
-                .style(text::secondary),
+                .style(muted_text_style),
             ]
             .spacing(8)
             .into();
@@ -3181,10 +3196,10 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
                 text(invite.remaining_label()).size(11).style(if expired {
                     text::danger
                 } else {
-                    text::secondary
+                    muted_text_style
                 }),
                 Space::new().width(Length::Fill),
-                text("Single use").size(11).style(text::secondary),
+                text("Single use").size(11).style(muted_text_style),
             ]
             .align_y(alignment::Vertical::Center),
             row![
@@ -3210,7 +3225,7 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
                     "Scan the QR for direct endpoint hints, or enter the code on the other device.",
                 )
                 .size(11)
-                .style(text::secondary)
+                .style(muted_text_style)
             },
         ]
         .spacing(8)
@@ -3220,7 +3235,7 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
             text("Peer networking is not ready yet.").size(12),
             text("Device invites are only created when the peer network is online, so every displayed QR is immediately usable.")
                 .size(11)
-                .style(text::secondary),
+                .style(muted_text_style),
         ]
         .spacing(8)
         .into()
@@ -3229,7 +3244,7 @@ fn add_device_modal(state: &State) -> Element<'_, Message> {
             text("Create a single-use invite for another device.").size(12),
             text("It expires after 15 minutes and includes authenticated direct endpoint hints plus DHT fallback.")
                 .size(11)
-                .style(text::secondary),
+                .style(muted_text_style),
         ]
         .spacing(8)
         .into()
@@ -3520,7 +3535,8 @@ fn ui_tones(theme: &Theme) -> UiTones {
     let palette = theme.extended_palette();
     let canvas = palette.background.base.color;
     let text = palette.background.base.text;
-    let muted = mix_color(text, canvas, if palette.is_dark { 0.44 } else { 0.48 });
+    // Keep normal text above 4.5:1 on the neutral canvas and raised surfaces.
+    let muted = mix_color(text, canvas, if palette.is_dark { 0.25 } else { 0.38 });
     let line = mix_color(text, canvas, if palette.is_dark { 0.80 } else { 0.84 });
     UiTones {
         surface: palette.background.weakest.color,
@@ -3530,6 +3546,46 @@ fn ui_tones(theme: &Theme) -> UiTones {
         muted,
         line,
     }
+}
+
+fn primary_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::primary(theme, status);
+    if status != button::Status::Disabled
+        && let Some(iced::Background::Color(background)) = style.background
+        && quantized_text_contrast(style.text_color, background) < 4.6
+    {
+        // Keep the system accent and the actual active/hovered fill unchanged.
+        // Opaque black or white always reaches at least sqrt(21), about 4.58:1;
+        // some middle-luminance fills cannot reach 4.6 with foreground alone.
+        style.text_color = if quantized_text_contrast(Color::BLACK, background)
+            > quantized_text_contrast(Color::WHITE, background)
+        {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        };
+    }
+    style
+}
+
+fn quantized_text_contrast(foreground: Color, background: Color) -> f32 {
+    // Test the colors that the opaque primary button will produce in 8-bit RGB.
+    let pixel = |color: Color| {
+        Color::from_rgb8(
+            (color.r * 255.0).round() as u8,
+            (color.g * 255.0).round() as u8,
+            (color.b * 255.0).round() as u8,
+        )
+    };
+    pixel(foreground).relative_contrast(pixel(background))
+}
+
+fn text_input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let mut style = text_input::default(theme, status);
+    if !matches!(status, text_input::Status::Disabled) {
+        style.placeholder = ui_tones(theme).muted;
+    }
+    style
 }
 
 fn muted_text_style(theme: &Theme) -> text::Style {
@@ -3690,6 +3746,7 @@ fn sidebar_style(theme: &Theme) -> container::Style {
 fn inline_error_style(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();
     container::Style {
+        text_color: Some(palette.danger.weak.text),
         background: Some(palette.danger.weak.color.into()),
         border: Border {
             radius: 6.into(),
@@ -4021,14 +4078,35 @@ pub fn subscription(state: &State) -> Subscription<Message> {
         Subscription::none()
     };
     let close_requests = iced::window::close_requests().map(Message::WindowCloseRequested);
+    let modal_keyboard = if state.modal.is_some() {
+        iced::event::listen_with(modal_key_event)
+    } else {
+        Subscription::none()
+    };
     Subscription::batch([
         provider_events,
         live_refresh,
         runtime_retry,
         animation,
         close_requests,
+        modal_keyboard,
         Subscription::run(system_preference_stream),
     ])
+}
+
+fn modal_key_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    // Focused text inputs capture Escape; modal dismissal must also receive it.
+    match event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            ..
+        }) => Some(Message::CloseModal),
+        _ => None,
+    }
 }
 
 fn discard_pairing_capability(code: &mut String) {
@@ -4081,6 +4159,85 @@ fn wrapped_key(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_labels_fix_default_active_and_hovered_contrast() {
+        let theme = Theme::Light;
+        for status in [button::Status::Active, button::Status::Hovered] {
+            let original = button::primary(&theme, status);
+            let Some(iced::Background::Color(background)) = original.background else {
+                panic!("primary button has a solid background")
+            };
+            // Actual fallback colors: #FAFAFE on #5865F2 / #6B75FF.
+            assert!(quantized_text_contrast(original.text_color, background) < 4.5);
+            let corrected = primary_button_style(&theme, status);
+            assert!(quantized_text_contrast(corrected.text_color, background) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn primary_labels_preserve_system_surfaces_and_disabled_style() {
+        for mut palette in [iced::theme::Palette::LIGHT, iced::theme::Palette::DARK] {
+            for accent in [
+                Color::from_rgb8(0x58, 0x65, 0xf2),
+                Color::from_rgb8(0x00, 0x78, 0xd7),
+                Color::from_rgb8(0xff, 0xe6, 0x00),
+                Color::from_rgb8(0x14, 0x1e, 0x2d),
+                Color::from_rgb8(0x8f, 0x6b, 0x80),
+                Color::from_rgb8(0xff, 0x00, 0xff),
+                Color::from_rgb8(0x00, 0xff, 0xff),
+                Color::BLACK,
+                Color::WHITE,
+            ] {
+                palette.primary = accent;
+                let theme = Theme::custom("Primary contrast regression", palette);
+                for status in [
+                    button::Status::Active,
+                    button::Status::Hovered,
+                    button::Status::Pressed,
+                ] {
+                    let original = button::primary(&theme, status);
+                    let corrected = primary_button_style(&theme, status);
+                    let Some(iced::Background::Color(background)) = original.background else {
+                        panic!("primary button has a solid background")
+                    };
+                    assert_eq!(background.a, 1.0);
+                    assert!(quantized_text_contrast(corrected.text_color, background) >= 4.5);
+                    assert_eq!(
+                        corrected,
+                        button::Style {
+                            text_color: corrected.text_color,
+                            ..original
+                        }
+                    );
+                    if quantized_text_contrast(original.text_color, background) >= 4.6 {
+                        assert_eq!(corrected.text_color, original.text_color);
+                    }
+                }
+                assert_eq!(
+                    primary_button_style(&theme, button::Status::Disabled),
+                    button::primary(&theme, button::Status::Disabled)
+                );
+                assert_eq!(theme.palette().primary, accent);
+            }
+        }
+    }
+
+    #[test]
+    fn primary_contrast_accounts_for_pixel_rounding_and_crossover() {
+        let blue = Color::from_rgb8(0x58, 0x65, 0xf2);
+        let near_white = Color::from_rgb(0.989_233_2, 0.989_233_2, 0.989_233_2);
+        assert!(near_white.relative_contrast(blue) > 4.5);
+        assert!(quantized_text_contrast(near_white, blue) < 4.5);
+        let windows_blue = Color::from_rgb8(0x00, 0x78, 0xd7);
+        assert!(quantized_text_contrast(Color::WHITE, windows_blue) < 4.5);
+        assert!(quantized_text_contrast(Color::BLACK, windows_blue) >= 4.5);
+        let crossover = Color::from_rgb8(0x8f, 0x6b, 0x80);
+        let best = quantized_text_contrast(Color::BLACK, crossover)
+            .max(quantized_text_contrast(Color::WHITE, crossover));
+        assert!(best >= 4.5);
+        assert!(best < 4.6, "foreground alone cannot always reach 4.6");
+    }
 
     fn empty_state() -> State {
         State {
@@ -4165,6 +4322,52 @@ mod tests {
         assert!(state.current_invite.is_some());
         let _ = update(&mut state, Message::CloseModal);
         assert!(state.current_invite.is_none());
+    }
+
+    #[test]
+    fn dismissed_account_operation_failure_stays_visible_without_restoring_credentials() {
+        for screen in [Screen::Welcome, Screen::Dashboard] {
+            for (modal, pending, completion) in [
+                (
+                    Modal::JoinDevice,
+                    "Linking device",
+                    Message::DeviceJoined(Err("synthetic account failure".into())),
+                ),
+                (
+                    Modal::RestoreAccount,
+                    "Restoring account",
+                    Message::AccountRestored(Err("synthetic account failure".into())),
+                ),
+            ] {
+                let mut state = empty_state();
+                state.screen = screen.clone();
+                state.modal = Some(modal);
+                state.pending_operation = Some(pending);
+                state.status = Some(("previous success".into(), true));
+                state.invite_code_input = "synthetic pairing capability".into();
+                state.restore_seed_input = "synthetic recovery input".into();
+                state.exported_secret = Some("synthetic exported secret".into());
+
+                let _ = update(&mut state, Message::CloseModal);
+                assert!(state.modal.is_none());
+                assert_eq!(state.pending_operation, Some(pending));
+                assert!(state.invite_code_input.is_empty());
+                assert!(state.restore_seed_input.is_empty());
+                assert!(state.exported_secret.is_none());
+
+                let _ = update(&mut state, completion);
+                assert!(state.pending_operation.is_none());
+                assert!(state.modal.is_none());
+                assert!(state.modal_error.is_none());
+                assert_eq!(
+                    state.status,
+                    Some(("synthetic account failure".into(), false))
+                );
+                assert!(state.invite_code_input.is_empty());
+                assert!(state.restore_seed_input.is_empty());
+                assert!(state.exported_secret.is_none());
+            }
+        }
     }
 
     #[test]

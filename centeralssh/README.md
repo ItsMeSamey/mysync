@@ -41,6 +41,12 @@ cd android
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
+Open Centeral and sign in, then open CenteralSSH and allow its Centeral access
+permission. Discovery and shell exposure wait until access is granted. If access
+was denied, tap **Grant access** to retry or use **App settings** to enable it,
+then return and tap **Retry**. If Centeral is unavailable, install and open it
+before tapping **Retry**.
+
 Tap **Expose** to publish Android's `/system/bin/sh`. Tap a discovered device to
 open its shell in the embedded xterm.js terminal. Centeral-linked devices need
 no username or password.

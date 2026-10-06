@@ -2,6 +2,7 @@ mod ui;
 
 fn main() -> iced::Result {
     iced::application(ui::boot, ui::update, ui::view)
+        .title("CenteralSync")
         .theme(ui::theme)
         .subscription(ui::subscription)
         .font(include_bytes!("../../centeral/assets/SpaceGrotesk.ttf").as_slice())

@@ -24,6 +24,7 @@ pub struct State {
     notice: Option<String>,
     dark: bool,
     accent: Color,
+    width: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -41,6 +42,7 @@ pub enum Message {
     Remove(String),
     Refresh,
     Appearance(bool, Color),
+    Resized(f32),
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +70,7 @@ pub fn boot() -> (State, Task<Message>) {
             notice: None,
             dark: true,
             accent: Theme::Dark.palette().primary,
+            width: 1080.0,
         },
         Task::perform(load(true), Message::Loaded),
     )
@@ -160,6 +163,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 return Task::perform(load(false), Message::Loaded);
             }
         }
+        Message::Resized(width) => state.width = width,
         Message::Appearance(dark, accent) => {
             state.dark = dark;
             state.accent = accent;
@@ -169,37 +173,59 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
 }
 
 pub fn view(state: &State) -> Element<'_, Message> {
-    let top = container(
-        row![
-            row![logo_mark(state.accent, 28.0), text("CenteralSSH").size(18)]
-                .spacing(10)
-                .align_y(iced::Alignment::Center),
-            Space::new().width(Length::Fill),
-            text(if state.online {
-                "Centeral ready"
-            } else {
-                "Centeral offline"
-            })
-            .size(11)
-            .color(if state.online {
-                state.accent
-            } else {
-                Color::from_rgb8(215, 91, 79)
-            }),
-            button(text("Refresh").size(12))
-                .style(button::text)
-                .on_press(Message::Refresh),
-            button(text("Expose Shell").size(12))
-                .style(button::primary)
-                .on_press_maybe((!state.busy).then_some(Message::Add)),
-        ]
+    let compact = state.width < 800.0;
+    let identity = row![logo_mark(state.accent, 28.0), text("CenteralSSH").size(18)]
         .spacing(10)
-        .align_y(iced::Alignment::Center),
-    )
-    .padding([12, 16])
-    .style(floating);
+        .align_y(iced::Alignment::Center);
+    let connection = text(if state.online {
+        "Centeral ready"
+    } else {
+        "Centeral offline"
+    })
+    .size(11)
+    .style(move |theme| {
+        if state.online {
+            text::Style {
+                color: Some(state.accent),
+            }
+        } else {
+            danger_text_style(theme)
+        }
+    });
+    let actions = row![
+        connection.width(if compact {
+            Length::Fill
+        } else {
+            Length::Shrink
+        }),
+        button(text("Refresh").size(12))
+            .style(button::text)
+            .on_press(Message::Refresh),
+        button(text("Expose Shell").size(12))
+            .style(primary_button_style)
+            .on_press_maybe((!state.busy && state.online).then_some(Message::Add)),
+    ]
+    .spacing(10)
+    .align_y(iced::Alignment::Center);
+    let header: Element<'_, Message> = if compact {
+        column![identity, actions]
+            .spacing(10)
+            .width(Length::Fill)
+            .into()
+    } else {
+        row![identity, Space::new().width(Length::Fill), actions]
+            .spacing(10)
+            .align_y(iced::Alignment::Center)
+            .into()
+    };
+    let top = container(header)
+        .padding([12, 16])
+        .width(Length::Fill)
+        .style(floating);
 
-    let mut host_list = column![text("AVAILABLE HOSTS").size(10)].spacing(6);
+    let mut host_list = column![text("AVAILABLE HOSTS").size(10)]
+        .spacing(6)
+        .width(Length::Fill);
     for (index, host) in state.hosts.iter().enumerate() {
         let active = state.selected.as_ref() == Some(&host_key(host)) && !state.creating;
         host_list = host_list.push(
@@ -215,8 +241,8 @@ pub fn view(state: &State) -> Element<'_, Message> {
                         text(&host.name).size(13),
                         text(&host.device_name).size(11).color(muted(state))
                     ]
-                    .spacing(2),
-                    Space::new().width(Length::Fill),
+                    .spacing(2)
+                    .width(Length::Fill),
                     text("›").color(state.accent)
                 ]
                 .spacing(9)
@@ -228,12 +254,9 @@ pub fn view(state: &State) -> Element<'_, Message> {
             .on_press(Message::Select(index)),
         );
     }
-    if state.hosts.is_empty() {
-        host_list = host_list.push(text("No remote shells").size(12).color(muted(state)));
-    }
-    let sidebar = container(scrollable(host_list))
-        .width(220)
-        .height(Length::Fill)
+    let sidebar = container(scrollable(host_list).height(Length::Fill))
+        .width(if compact { Length::Fill } else { 220.into() })
+        .height(if compact { 130.into() } else { Length::Fill })
         .padding([10, 6])
         .style(sidebar_style);
     let detail = if state.creating {
@@ -247,29 +270,56 @@ pub fn view(state: &State) -> Element<'_, Message> {
     } else {
         home_view(state)
     };
+    let body: Element<'_, Message> = if state.hosts.is_empty() {
+        detail
+    } else if compact {
+        column![sidebar, detail]
+            .spacing(12)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        row![sidebar, detail]
+            .spacing(12)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    };
     let status: Element<'_, Message> = if let Some(error) = &state.error {
         text(error)
             .size(12)
-            .color(Color::from_rgb8(215, 91, 79))
+            .style(danger_text_style)
+            .width(Length::Fill)
             .into()
     } else if let Some(notice) = &state.notice {
-        text(notice).size(12).into()
+        text(notice).size(12).width(Length::Fill).into()
     } else {
         Space::new().height(0).into()
     };
-    container(
+    let status: Element<'_, Message> = if !state.online && !state.busy {
         column![
-            top,
+            text("Open Centeral and sign in, then Refresh.")
+                .size(12)
+                .width(Length::Fill),
             status,
-            row![sidebar, detail].spacing(12).height(Length::Fill)
         ]
-        .spacing(8),
-    )
-    .padding(12)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(canvas)
-    .into()
+        .spacing(4)
+        .width(Length::Fill)
+        .into()
+    } else {
+        status
+    };
+    // Long failures remain readable without displacing the detail/actions below the window.
+    let status = container(scrollable(status).height(Length::Shrink))
+        .height(Length::Shrink)
+        .max_height(64)
+        .width(Length::Fill);
+    container(column![top, status, body].spacing(8))
+        .padding(12)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(canvas)
+        .into()
 }
 
 fn finish_load(state: &mut State, result: Result<Loaded, String>, close_editor: bool) {
@@ -317,8 +367,8 @@ fn home_view(state: &State) -> Element<'_, Message> {
                     .size(11)
                     .color(muted(state))
                 ]
-                .spacing(3),
-                Space::new().width(Length::Fill),
+                .spacing(3)
+                .width(Length::Fill),
                 button(text("Remove").size(11))
                     .style(button::danger)
                     .on_press_maybe((!state.busy).then(|| Message::Remove(service.id.clone())))
@@ -326,18 +376,28 @@ fn home_view(state: &State) -> Element<'_, Message> {
             .align_y(iced::Alignment::Center),
         );
     }
+    let empty_hosts: Element<'_, Message> = if state.hosts.is_empty() {
+        text("No remote shells").size(12).color(muted(state)).into()
+    } else {
+        Space::new().height(0).into()
+    };
     container(
-        column![
-            text("Shells, without a VPN").size(27),
-            text("Linked devices are trusted. Groups use Centeral access rules.")
-                .size(12)
-                .color(muted(state)),
-            rule::horizontal(1),
-            local
-        ]
-        .spacing(18),
+        scrollable(
+            column![
+                text("Shells, without a VPN").size(27),
+                text("Linked devices are trusted. Groups use Centeral access rules.")
+                    .size(12)
+                    .color(muted(state)),
+                rule::horizontal(1),
+                empty_hosts,
+                local
+            ]
+            .spacing(18)
+            .width(Length::Fill),
+        )
+        .height(Length::Fill),
     )
-    .padding(28)
+    .padding(if state.width < 800.0 { 16 } else { 28 })
     .width(Length::Fill)
     .height(Length::Fill)
     .style(raised)
@@ -355,39 +415,31 @@ fn host_view(state: &State, index: usize) -> Element<'_, Message> {
     };
     let error: Element<'_, Message> = state.error.as_ref().map_or_else(
         || Space::new().height(0).into(),
-        |error| {
-            text(error)
-                .size(12)
-                .color(Color::from_rgb8(215, 91, 79))
-                .into()
-        },
+        |error| text(error).size(12).style(danger_text_style).into(),
     );
-    container(
-        column![
-            text(&host.name).size(29),
-            text(&host.device_name).size(13).color(muted(state)),
-            Space::new().height(8),
-            rule::horizontal(1),
-            row![metric("SESSION", "Command shell"), metric("ROUTE", audience)].spacing(46),
-            text("Command streams only. Interactive job control and full-screen terminal apps are unavailable.")
-                .size(12).color(muted(state)),
-            Space::new().height(Length::Fill),
-            error,
-            button(text(if state.busy {
-                "Opening…"
-            } else {
-                "Open terminal"
-            }))
-            .style(button::primary)
-            .on_press_maybe((!state.busy).then_some(Message::Connect(index)))
-        ]
-        .spacing(15),
-    )
-    .padding(30)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(raised)
-    .into()
+    let content = column![
+        text(&host.name).size(29),
+        text(&host.device_name).size(13).color(muted(state)),
+        Space::new().height(8),
+        rule::horizontal(1),
+        row![metric("SESSION", "Command shell"), metric("ROUTE", audience)].spacing(46),
+        text("Command streams only. Interactive job control and full-screen terminal apps are unavailable.")
+            .size(12).color(muted(state)),
+        error,
+    ].spacing(15).width(Length::Fill);
+    let action = button(text(if state.busy {
+        "Opening…"
+    } else {
+        "Open terminal"
+    }))
+    .style(primary_button_style)
+    .on_press_maybe((!state.busy).then_some(Message::Connect(index)));
+    container(column![scrollable(content).height(Length::Fill), action].spacing(15))
+        .padding(if state.width < 800.0 { 16 } else { 30 })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(raised)
+        .into()
 }
 
 fn create_view(state: &State) -> Element<'_, Message> {
@@ -412,38 +464,32 @@ fn create_view(state: &State) -> Element<'_, Message> {
     }
     let error: Element<'_, Message> = state.error.as_ref().map_or_else(
         || Space::new().height(0).into(),
-        |error| {
-            text(error)
-                .size(12)
-                .color(Color::from_rgb8(215, 91, 79))
-                .into()
-        },
+        |error| text(error).size(12).style(danger_text_style).into(),
     );
+    let fields = column![
+        text("Expose this system shell").size(27),
+        text("Centeral-authenticated devices receive this app's system shell directly. No username or password.")
+            .size(12).color(muted(state)),
+        text_input("Name (optional)", &state.name)
+            .on_input_maybe((!state.busy).then_some(Message::Name)).padding(11),
+        groups,
+        error,
+    ].spacing(15).width(Length::Fill);
+    let actions = row![
+        button(text("Cancel"))
+            .style(button::text)
+            .on_press_maybe((!state.busy).then_some(Message::Cancel)),
+        Space::new().width(Length::Fill),
+        button(text("Expose"))
+            .style(primary_button_style)
+            .on_press_maybe((!state.busy && state.online).then_some(Message::Save)),
+    ];
     container(
-        column![
-            text("Expose this system shell").size(27),
-            text("Centeral-authenticated devices receive this app's system shell directly. No username or password.")
-                .size(12)
-                .color(muted(state)),
-            text_input("Name (optional)", &state.name)
-                .on_input_maybe((!state.busy).then_some(Message::Name))
-                .padding(11),
-            groups,
-            error,
-            row![
-                button(text("Cancel"))
-                    .style(button::text)
-                    .on_press_maybe((!state.busy).then_some(Message::Cancel)),
-                Space::new().width(Length::Fill),
-                button(text("Expose"))
-                    .style(button::primary)
-                    .on_press_maybe((!state.busy).then_some(Message::Save))
-            ]
-        ]
-        .spacing(15)
-        .max_width(620),
+        column![scrollable(fields).height(Length::Fill), actions]
+            .spacing(15)
+            .max_width(620),
     )
-    .padding(30)
+    .padding(if state.width < 800.0 { 16 } else { 30 })
     .width(Length::Fill)
     .height(Length::Fill)
     .style(raised)
@@ -455,11 +501,28 @@ fn metric<'a>(label: &'a str, value: &'a str) -> Element<'a, Message> {
         .spacing(4)
         .into()
 }
+fn danger_text_style(theme: &Theme) -> text::Style {
+    let palette = theme.palette();
+    // Keep the theme's danger hue while giving small text contrast on every neutral surface.
+    let amount = if theme.extended_palette().is_dark {
+        0.10
+    } else {
+        0.15
+    };
+    text::Style {
+        color: Some(Color::from_rgb(
+            palette.danger.r + (palette.text.r - palette.danger.r) * amount,
+            palette.danger.g + (palette.text.g - palette.danger.g) * amount,
+            palette.danger.b + (palette.text.b - palette.danger.b) * amount,
+        )),
+    }
+}
+
 fn muted(state: &State) -> Color {
     if state.dark {
         Color::from_rgb8(0x92, 0x95, 0x9d)
     } else {
-        Color::from_rgb8(0x73, 0x77, 0x80)
+        Color::from_rgb8(0x63, 0x67, 0x70)
     }
 }
 
@@ -496,6 +559,38 @@ fn ui_tones(theme: &Theme) -> UiTones {
             line: Color::from_rgb8(0xd9, 0xdd, 0xe4),
         }
     }
+}
+
+fn primary_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::primary(theme, status);
+    if status != button::Status::Disabled
+        && let Some(iced::Background::Color(background)) = style.background
+        && quantized_text_contrast(style.text_color, background) < 4.6
+    {
+        // Keep the system accent and the actual active/hovered fill unchanged.
+        // Opaque black or white always reaches at least sqrt(21), about 4.58:1;
+        // some middle-luminance fills cannot reach 4.6 with foreground alone.
+        style.text_color = if quantized_text_contrast(Color::BLACK, background)
+            > quantized_text_contrast(Color::WHITE, background)
+        {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        };
+    }
+    style
+}
+
+fn quantized_text_contrast(foreground: Color, background: Color) -> f32 {
+    // Test the colors that the opaque primary button will produce in 8-bit RGB.
+    let pixel = |color: Color| {
+        Color::from_rgb8(
+            (color.r * 255.0).round() as u8,
+            (color.g * 255.0).round() as u8,
+            (color.b * 255.0).round() as u8,
+        )
+    };
+    pixel(foreground).relative_contrast(pixel(background))
 }
 
 fn canvas(t: &Theme) -> container::Style {
@@ -609,7 +704,7 @@ fn muted_from_theme(theme: &Theme) -> Color {
     if theme.extended_palette().is_dark {
         Color::from_rgb8(0x92, 0x95, 0x9d)
     } else {
-        Color::from_rgb8(0x73, 0x77, 0x80)
+        Color::from_rgb8(0x63, 0x67, 0x70)
     }
 }
 
@@ -688,6 +783,7 @@ pub fn subscription(_: &State) -> Subscription<Message> {
     Subscription::batch([
         iced::time::every(Duration::from_secs(8)).map(|_| Message::Refresh),
         Subscription::run(appearance_stream),
+        iced::window::resize_events().map(|(_, size)| Message::Resized(size.width)),
     ])
 }
 fn appearance_stream() -> impl futures::Stream<Item = Message> {
@@ -908,6 +1004,85 @@ fn launch_terminal(service_id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_labels_fix_default_active_and_hovered_contrast() {
+        let theme = Theme::Light;
+        for status in [button::Status::Active, button::Status::Hovered] {
+            let original = button::primary(&theme, status);
+            let Some(iced::Background::Color(background)) = original.background else {
+                panic!("primary button has a solid background")
+            };
+            // Actual fallback colors: #FAFAFE on #5865F2 / #6B75FF.
+            assert!(quantized_text_contrast(original.text_color, background) < 4.5);
+            let corrected = primary_button_style(&theme, status);
+            assert!(quantized_text_contrast(corrected.text_color, background) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn primary_labels_preserve_system_surfaces_and_disabled_style() {
+        for mut palette in [iced::theme::Palette::LIGHT, iced::theme::Palette::DARK] {
+            for accent in [
+                Color::from_rgb8(0x58, 0x65, 0xf2),
+                Color::from_rgb8(0x00, 0x78, 0xd7),
+                Color::from_rgb8(0xff, 0xe6, 0x00),
+                Color::from_rgb8(0x14, 0x1e, 0x2d),
+                Color::from_rgb8(0x8f, 0x6b, 0x80),
+                Color::from_rgb8(0xff, 0x00, 0xff),
+                Color::from_rgb8(0x00, 0xff, 0xff),
+                Color::BLACK,
+                Color::WHITE,
+            ] {
+                palette.primary = accent;
+                let theme = Theme::custom("Primary contrast regression", palette);
+                for status in [
+                    button::Status::Active,
+                    button::Status::Hovered,
+                    button::Status::Pressed,
+                ] {
+                    let original = button::primary(&theme, status);
+                    let corrected = primary_button_style(&theme, status);
+                    let Some(iced::Background::Color(background)) = original.background else {
+                        panic!("primary button has a solid background")
+                    };
+                    assert_eq!(background.a, 1.0);
+                    assert!(quantized_text_contrast(corrected.text_color, background) >= 4.5);
+                    assert_eq!(
+                        corrected,
+                        button::Style {
+                            text_color: corrected.text_color,
+                            ..original
+                        }
+                    );
+                    if quantized_text_contrast(original.text_color, background) >= 4.6 {
+                        assert_eq!(corrected.text_color, original.text_color);
+                    }
+                }
+                assert_eq!(
+                    primary_button_style(&theme, button::Status::Disabled),
+                    button::primary(&theme, button::Status::Disabled)
+                );
+                assert_eq!(theme.palette().primary, accent);
+            }
+        }
+    }
+
+    #[test]
+    fn primary_contrast_accounts_for_pixel_rounding_and_crossover() {
+        let blue = Color::from_rgb8(0x58, 0x65, 0xf2);
+        let near_white = Color::from_rgb(0.989_233_2, 0.989_233_2, 0.989_233_2);
+        assert!(near_white.relative_contrast(blue) > 4.5);
+        assert!(quantized_text_contrast(near_white, blue) < 4.5);
+        let windows_blue = Color::from_rgb8(0x00, 0x78, 0xd7);
+        assert!(quantized_text_contrast(Color::WHITE, windows_blue) < 4.5);
+        assert!(quantized_text_contrast(Color::BLACK, windows_blue) >= 4.5);
+        let crossover = Color::from_rgb8(0x8f, 0x6b, 0x80);
+        let best = quantized_text_contrast(Color::BLACK, crossover)
+            .max(quantized_text_contrast(Color::WHITE, crossover));
+        assert!(best >= 4.5);
+        assert!(best < 4.6, "foreground alone cannot always reach 4.6");
+    }
 
     fn loaded() -> Loaded {
         Loaded {

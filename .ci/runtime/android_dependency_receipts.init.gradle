@@ -109,6 +109,8 @@ gradle.beforeProject { project ->
     }
     project.pluginManager.withPlugin('com.android.application') {
         project.extensions.getByName('androidComponents').finalizeDsl { android ->
+            // Keep full machine-readable lint evidence, including normal failed runs.
+            android.lint.xmlReport = true
             def signing = android.signingConfigs.maybeCreate('qualificationSessionDebug')
             signing.storeFile = qualificationKeystore
             signing.storeType = 'PKCS12'

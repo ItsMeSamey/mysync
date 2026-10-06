@@ -713,10 +713,10 @@ fn readable_text(background: Color, requested: Color, fallback: Color) -> Color 
 
 fn name_input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
     let mut style = text_input::default(theme, status);
-    if status != text_input::Status::Disabled {
-        if let iced::Background::Color(background) = style.background {
-            style.placeholder = readable_text(background, style.placeholder, theme.palette().text);
-        }
+    if status != text_input::Status::Disabled
+        && let iced::Background::Color(background) = style.background
+    {
+        style.placeholder = readable_text(background, style.placeholder, theme.palette().text);
     }
     style
 }

@@ -84,7 +84,7 @@ class DebugCommandActivity : Activity() {
         // Open once without following symlinks, then bound reads on that descriptor.
         val descriptor = Os.open(
             File(filesDir, name).path,
-            OsConstants.O_RDONLY or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK,
+            OsConstants.O_RDONLY or OPEN_CLOEXEC or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK,
             0,
         )
         return FileInputStream(descriptor).use { input ->
@@ -112,5 +112,8 @@ class DebugCommandActivity : Activity() {
         private const val RESULT_FILE = "debug-command-result.json"
         private const val REQUEST_FILE = "quality-request.json"
         private const val MAX_REQUEST_BYTES = 32 * 1024 * 1024
+        // Android 8.0 already supports this atomic Linux open flag, but its
+        // OsConstants field becomes public only in API 27. Bionic uses 02000000.
+        private const val OPEN_CLOEXEC = 0x80000
     }
 }

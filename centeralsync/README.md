@@ -82,7 +82,7 @@ changed through an editor handle after they were renamed.
 Use Rust 1.91 or newer for the shared Centeral SDK.
 
 ```bash
-cargo run
+cargo run --bin centeralsync
 ```
 
 Centeral should already be running for the same OS user. Choose **Add folder**,

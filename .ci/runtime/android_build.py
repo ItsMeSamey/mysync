@@ -18,7 +18,8 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 
-from runtime_common import artifact, run_command, sha_file, write_json
+from runtime_common import CommandExitError, artifact, run_command, sha_file, write_json
+from cgroup_run import bad_events, counters, read_limits
 
 PROJECTS = ("centeral", "centeralssh", "centeralsync")
 NDK_VERSION = "29.0.14206865"
@@ -38,6 +39,66 @@ CFG_PACKAGES = {
 }
 SIGNING_ALIAS = "androiddebugkey"
 SIGNING_STORE_TYPE = "PKCS12"
+
+
+def lint_report_paths(android: Path) -> list[Path]:
+    reports = android / "app/build/reports"
+    return [reports / ("lint-results-debug." + suffix) for suffix in ("xml", "html", "sarif")] + [
+        android / "app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt"]
+
+
+def check_lint_resources(evidence: Path) -> dict:
+    start = json.loads((evidence / "cgroup-start.json").read_text())
+    cgroup = Path(start["cgroup"])
+    limits = read_limits(cgroup)
+    if limits != start["limits"]:
+        raise RuntimeError("Cgroup limits changed before lint continuation")
+    after = counters(cgroup)
+    for section, keys in (("memory.events", ("oom", "oom_kill", "oom_group_kill")),
+                          ("pids.events", ("max",))):
+        for key in keys:
+            before_value, after_value = start["before"][section][key], after[section][key]
+            if (not isinstance(before_value, int) or not isinstance(after_value, int)
+                    or before_value < 0 or after_value < before_value):
+                raise RuntimeError("Malformed cgroup counters before lint continuation")
+    failures = bad_events(start["before"], after)
+    if failures:
+        raise RuntimeError("Cgroup resource failure before lint continuation: " + str(failures))
+    return {"limits": limits, "after": after, "resource_failures": failures}
+
+
+def collect_lint_reports(root: Path, evidence: Path, android: Path, project: str,
+                         record: dict) -> dict:
+    output = evidence / "lint" / project
+    output.mkdir(parents=True, exist_ok=False)
+    retained = []
+    for source in lint_report_paths(android):
+        if source.is_symlink():
+            raise RuntimeError("lintDebug report must not be a symlink")
+        if source.is_file():
+            destination = output / source.name
+            shutil.copyfile(source, destination)
+            retained.append(artifact(root, destination, kind="lint-report", project=project))
+    # XML is explicitly enabled by the qualification init script. Absence, stale
+    # reports, malformed reports and inconsistent exits are never accepted.
+    xml = output / "lint-results-debug.xml"
+    tree = ET.parse(xml).getroot()
+    if tree.tag != "issues":
+        raise RuntimeError("lintDebug XML has an unexpected root")
+    issues = tree.findall("issue")
+    errors = [issue for issue in issues if issue.attrib.get("severity") in ("Fatal", "Error")]
+    result = {"project": project, "reports": retained, "issues": len(issues),
+              "error_count": len(errors), "command_exit_code": record["exit_code"],
+              "status": "failed" if errors else "success"}
+    if record["exit_code"] == 0 and not errors:
+        return result
+    if record["exit_code"] != 1 or not errors:
+        raise RuntimeError("lintDebug exit/report disagreement")
+    if record.get("timed_out") or any(key in record for key in
+            ("error", "child_cleanup_error", "log_hash_error", "filesystem_after_error")):
+        raise RuntimeError("Incomplete failed lint command evidence")
+    result["continuation_resources"] = check_lint_resources(evidence)
+    return result
 
 
 def contained(root: Path, path: Path) -> Path:
@@ -276,18 +337,24 @@ def run(root: Path, evidence: Path) -> dict:
                 "--init-script", str(init),
             ]
 
-            def gradle_command(phase: str, args: list[str]) -> None:
+            def gradle_command(phase: str, args: list[str], allow_lint_failure: bool = False) -> dict:
                 dependencies = evidence / "dependencies" / (project + "-" + phase + ".ndjson")
                 dependencies.parent.mkdir(parents=True, exist_ok=True)
                 if dependencies.exists():
                     raise RuntimeError("Dependency evidence already exists")
                 gradle_env = dict(env, QUALIFICATION_ANDROID_DEPENDENCIES=str(dependencies))
-                command(project + "-" + phase, common + args, gradle_env)
+                try:
+                    record = command(project + "-" + phase, common + args, gradle_env)
+                except CommandExitError as failure:
+                    if not allow_lint_failure or phase != "lint-debug" or failure.record["exit_code"] != 1:
+                        raise
+                    record = failure.record
                 summary = dependency_summary(dependencies)
                 receipt["dependencies"].append(
                     artifact(root, dependencies, kind="gradle-dependencies", project=project,
                              phase=phase, summary=summary))
                 write_json(receipt_path, receipt)
+                return record
 
             def tests(phase: str, variant: str, focused: bool = False) -> None:
                 task = ":app:test" + variant.capitalize() + "UnitTest"
@@ -344,21 +411,19 @@ def run(root: Path, evidence: Path) -> dict:
                 if variant == "debug":
                     tests("jvm-focused", variant, focused=True)
                 tests("jvm-all-" + variant, variant)
-            gradle_command("lint-debug", [":app:lintDebug"])
-            lint_report = android / "app/build/reports/lint-results-debug.xml"
-            if not lint_report.is_file():
-                raise RuntimeError("lintDebug omitted XML report")
-            issues = ET.parse(lint_report).getroot().findall("issue")
-            if any(issue.attrib.get("severity") in ("Fatal", "Error") for issue in issues):
-                raise RuntimeError("lintDebug report contains error-level findings")
-            destination = evidence / "lint" / (project + "-debug.xml")
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(lint_report, destination)
-            receipt.setdefault("lint", []).append(
-                artifact(root, destination, kind="lint-report", project=project, issues=len(issues)))
+            if any(path.exists() or path.is_symlink() for path in lint_report_paths(android)):
+                raise RuntimeError("Stale lint reports before " + project)
+            lint_record = gradle_command("lint-debug", [":app:lintDebug"], allow_lint_failure=True)
+            lint = collect_lint_reports(root, evidence, android, project, lint_record)
+            receipt.setdefault("lint", []).append(lint)
             write_json(receipt_path, receipt)
         if len(receipt["artifacts"]) != 6 or len(receipt["tests"]) != 9:
             raise RuntimeError("Android qualification matrix is incomplete")
+        if len(receipt.get("lint", [])) != 3:
+            raise RuntimeError("Android lint matrix is incomplete")
+        lint_failed = [item["project"] for item in receipt["lint"] if item["status"] == "failed"]
+        if lint_failed:
+            raise RuntimeError("Android lint findings in: " + ", ".join(lint_failed))
         receipt["status"] = "success"
     except BaseException as error:
         receipt["status"] = "failed"

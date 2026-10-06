@@ -31,9 +31,9 @@
       "sha256": "bb90929b77df5f9c03a1222457a0118f6d5cc52b1a815ce507230791c848433e"
     },
     {
-      "bytes": 4343,
+      "bytes": 4891,
       "path": ".ci/runtime/runtime_common.py",
-      "sha256": "a9072ed3b1800e71efbdcaa25b814964e8b36aea3882053d3a18fd0bcad8aad1"
+      "sha256": "b6fd7bf74508b233d799672fe5fd478cc215a57d80ab9977f336d21496a40e74"
     },
     {
       "bytes": 2720,
@@ -46,14 +46,14 @@
       "sha256": "5e76b0a7c908392f35fd97d15b29a56ec9f20ec5157178aa1208eeabb74fb349"
     },
     {
-      "bytes": 21256,
+      "bytes": 24731,
       "path": ".ci/runtime/android_build.py",
-      "sha256": "fa8b25d462f97c7ab3f356fba40a3296030cfb7c232370eaa0cce6f3026faa4e"
+      "sha256": "0cf57513a12bef8085e1124a58c27afe1df641a8f82af43b10b64106a867f648"
     },
     {
-      "bytes": 7880,
+      "bytes": 8009,
       "path": ".ci/runtime/android_dependency_receipts.init.gradle",
-      "sha256": "ad9d0baa3642b14b648620536bc0de8a92878e637ee0dc9358bafc3e99787714"
+      "sha256": "11a32cd8eca675b1a280884152bf45e7503006ec76d053f6b614623476212aba"
     }
   ],
   "dependency_provenance": {
@@ -121,11 +121,11 @@
       "sha256": "05ec2567011d29e8953a07708cd41c8498ead4e3b194d0534ba87dd4c50b1450"
     },
     {
-      "bytes": 6583,
+      "bytes": 6598,
       "executable": false,
       "path": "centeral/README.md",
       "provenance": "tracked live working-tree source",
-      "sha256": "4dc08124b6682c1ea22923552d5bebdf75da88406f0e1d49423023923cda2056"
+      "sha256": "6bdd3ad54ae187bdaced7714320197c8240a40827084efe71ab8375e6103e5ac"
     },
     {
       "bytes": 1443,
@@ -156,11 +156,11 @@
       "sha256": "dd747bcc5fc1b0154e48cad176fbc6888c16eb1e96d8cb2d3e622d320d27cdce"
     },
     {
-      "bytes": 5545,
+      "bytes": 5744,
       "executable": false,
       "path": "centeral/android/app/src/debug/java/com/smallthingz/centeral/DebugCommandActivity.kt",
       "provenance": "tracked live working-tree source",
-      "sha256": "4e70655881494aabeb975291221bb144de0f3eeda231173c9e7d67d532af1c3f"
+      "sha256": "193ade2301141116ed8aae97f244bbdd216a93b73106548b548ae484bdbd54b6"
     },
     {
       "bytes": 2498,
@@ -3390,11 +3390,11 @@
       "sha256": "750cede91d8ed85d276c22b591ac7c1815ec718139e4ac5cf5c36db6c987f185"
     },
     {
-      "bytes": 5838,
+      "bytes": 5857,
       "executable": false,
       "path": "centeralsync/README.md",
       "provenance": "tracked live working-tree source",
-      "sha256": "e58e8efb1d07eccce1447d60400fdaa6f129d83a2ae0935a0c16011e07b8c922"
+      "sha256": "52764e9c35fdb7d25647abcf9f738d861cec4248c0131743a64a21046eb07193"
     },
     {
       "bytes": 1538,
@@ -3621,11 +3621,11 @@
       "sha256": "f4b9128949bda55dcdaf8738581b1a4316f4efb8954bea6822499ede93433040"
     },
     {
-      "bytes": 39642,
+      "bytes": 39630,
       "executable": false,
       "path": "centeralsync/src/ui.rs",
       "provenance": "tracked live working-tree source",
-      "sha256": "e4918785c9a2798cf6078a1f8a4e04b839b5615dd4fcd3fdb02b20485ca2ca53"
+      "sha256": "e41fd69ca28776114cd9e300a1ffa4852b2f6d71a29376cbed7346a2f62119be"
     }
   ],
   "format": 1,
@@ -3633,7 +3633,7 @@
   "projects": {
     "centeral": {
       "head": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
-      "tracked_diff_sha256": "787ac6b8ab5fcd7fd425b35ff473861a22f61741c3b46c29e1337583fd124275"
+      "tracked_diff_sha256": "58b48993d8fb21316139f68f83454b5fc6b9a2c1431bd37e1ae6f250614a6443"
     },
     "centeralssh": {
       "head": "b25b6d0b83d668844ecbc57b1e00345cd951c825",
@@ -3641,7 +3641,7 @@
     },
     "centeralsync": {
       "head": "7cefe507202f827b2f1e1043b70476360d473b7c",
-      "tracked_diff_sha256": "7c4e9be67ab62d20d657d36ff5276697ebe4d9de92c020d5705767e54b98c4fc"
+      "tracked_diff_sha256": "b21c6cffbebf82467f1f06f08d660a5deb5c87c151c23fd948a401362b0be814"
     }
   },
   "scope": "Faithful dirty source snapshot for Linux/Android builds and tests, with exported artifacts for separate physical runtime qualification; no app source or dependency transformation."

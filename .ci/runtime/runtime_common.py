@@ -10,6 +10,12 @@ import time
 
 RUST_PROFILE_OVERRIDES = {"CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0"}
 
+class CommandExitError(RuntimeError):
+    """A normally reaped nonzero exit with complete command evidence."""
+    def __init__(self, message, record):
+        super().__init__(message)
+        self.record = dict(record)
+
 def filesystem_space(root):
     usage = shutil.disk_usage(root)
     return {"path": ".", "total_bytes": usage.total,
@@ -88,7 +94,12 @@ def run_command(name, argv, cwd=None, timeout=2400, env=None, input_data=None):
             with log.open("rb") as stream:
                 stream.seek(max(0, log.stat().st_size - 16000))
                 print(stream.read().decode(errors="replace"), flush=True)
-        raise RuntimeError("command failed: " + name + " (see " + str(log) + ")")
+        message = "command failed: " + name + " (see " + str(log) + ")"
+        if (isinstance(record["exit_code"], int) and record["exit_code"] > 0
+                and not timed_out and not any(key in record for key in
+                    ("error", "child_cleanup_error", "log_hash_error", "filesystem_after_error"))):
+            raise CommandExitError(message, record)
+        raise RuntimeError(message)
     return record
 
 def artifact(root, path, **metadata):

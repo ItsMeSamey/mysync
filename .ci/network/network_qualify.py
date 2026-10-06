@@ -482,7 +482,7 @@ def qualify():
                 if isinstance(error, FatalLaunchError):
                     raise
             finally:
-                shutil.copytree(folder, out / "topologies" / mode)
+                # Keep private state in place; the bounded post-stop collector exports selected evidence.
                 record["modes"].append(mode_record)
                 write(out / "network-result.json", record)
         passed = (len(record["public_tests"]) == len(PUBLIC_TESTS)

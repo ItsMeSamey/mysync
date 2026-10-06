@@ -36,17 +36,23 @@ jobs:
           sudo -n apt-get update
           sudo -n apt-get install --no-install-recommends -y iproute2 nftables iputils-ping util-linux
       - name: Validate lightweight launcher regressions
-        run: python3 -B launcher/.ci/network/test_network_helpers.py
+        run: |
+          python3 -B launcher/.ci/network/test_network_helpers.py
+          python3 -B launcher/.ci/network/test_evidence_projection.py
+          python3 -B launcher/.ci/network/test_network_export.py
       - name: Authenticate exact hosted worker
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B launcher/.ci/network/network_qualify.py import
       - name: Qualify private networks under verified hard limits
         run: python3 -B launcher/.ci/network/network_cgroup.py
+      - name: Collect selected evidence after the owned qualification unit stops
+        if: always()
+        run: python3 -B launcher/.ci/network/network_export.py
       - name: Preserve honest network evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: network-qualification-${{ steps.origin.outputs.runtime_commit }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: candidate/build/network
+          path: candidate/build/network-export
           if-no-files-found: error

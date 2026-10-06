@@ -15,6 +15,7 @@ import zipfile
 import network_qualify as network
 import network_cgroup as group
 import mapped_namespace as mapped
+import namespace_preflight as preflight
 
 HERE = Path(__file__).resolve().parent
 
@@ -278,6 +279,60 @@ class NetworkPolicyTests(unittest.TestCase):
         record = {"execution_admitted": True}
         self.assertFalse(mapped.stop_owned_child(process, None, record))
         self.assertIn("missing pidfd", record["cleanup_error"])
+
+    def forwarding_snapshot(self, namespace, value):
+        return {view: {"namespace": namespace, "value": value} for view in ("proc", "private_proc")}
+
+    def test_forwarding_accepts_both_initial_baselines_with_isolated_opposite_and_enable(self):
+        for baseline in (0, 1):
+            for requested in (1 - baseline, 1):
+                observations = {"outer": self.forwarding_snapshot("net:[10]", baseline),
+                                "router": self.forwarding_snapshot("net:[11]", requested)}
+                with self.subTest(baseline=baseline, requested=requested):
+                    preflight.validate_forwarding_pair(observations, "net:[10]", "net:[11]", baseline, requested)
+
+    def test_forwarding_rejects_outer_change_including_initial_one(self):
+        for baseline in (0, 1):
+            observations = {"outer": self.forwarding_snapshot("net:[10]", 1 - baseline),
+                            "router": self.forwarding_snapshot("net:[11]", 1 - baseline)}
+            with self.subTest(baseline=baseline), self.assertRaisesRegex(RuntimeError, "outer private forwarding changed"):
+                preflight.validate_forwarding_pair(observations, "net:[10]", "net:[11]", baseline, 1 - baseline)
+
+    def test_forwarding_rejects_wrong_namespace_view_disagreement_and_no_transition(self):
+        valid = {"outer": self.forwarding_snapshot("net:[10]", 1), "router": self.forwarding_snapshot("net:[11]", 0)}
+        for change in ("router_namespace", "outer_namespace", "proc_disagreement", "no_transition", "malformed_value"):
+            observations = copy.deepcopy(valid)
+            if change == "router_namespace": observations["router"] = self.forwarding_snapshot("net:[10]", 0)
+            elif change == "outer_namespace": observations["outer"] = self.forwarding_snapshot("net:[11]", 1)
+            elif change == "proc_disagreement": observations["router"]["private_proc"]["value"] = 1
+            elif change == "no_transition": observations["router"] = self.forwarding_snapshot("net:[11]", 1)
+            else: observations["router"]["proc"]["value"] = True
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                preflight.validate_forwarding_pair(observations, "net:[10]", "net:[11]", 1, 0)
+        with self.assertRaisesRegex(RuntimeError, "distinct"):
+            preflight.validate_forwarding_pair(valid, "net:[10]", "net:[10]", 1, 0)
+
+    def test_forwarding_orchestration_reads_before_writes_and_stops_on_real_outer_change(self):
+        for baseline in (0, 1):
+            initial = [self.forwarding_snapshot("net:[10]", baseline), self.forwarding_snapshot("net:[11]", baseline)]
+            opposite = [self.forwarding_snapshot("net:[10]", baseline), self.forwarding_snapshot("net:[11]", 1 - baseline)]
+            enabled = [self.forwarding_snapshot("net:[10]", baseline), self.forwarding_snapshot("net:[11]", 1)]
+            events = []
+            observations = iter(initial + opposite + enabled)
+            def read(*args):
+                events.append("read")
+                return next(observations)
+            def write(*args): events.append(("write", args[-2]))
+            record = {}
+            with patch.object(preflight, "read_forwarding", side_effect=read), patch.object(preflight, "run", side_effect=write):
+                preflight.qualify_forwarding(self.root, ("nsenter", "owned"), "net:[10]", "net:[11]", record)
+            self.assertEqual(events, ["read", "read", ("write", str(1 - baseline)), "read", "read", ("write", "1"), "read", "read"])
+            self.assertEqual(record["forwarding_check"]["status"], "success")
+            leak = [self.forwarding_snapshot("net:[10]", 1 - baseline), self.forwarding_snapshot("net:[11]", 1 - baseline)]
+            with patch.object(preflight, "read_forwarding", side_effect=initial + leak), patch.object(preflight, "run") as write:
+                with self.assertRaisesRegex(RuntimeError, "outer private forwarding changed"):
+                    preflight.qualify_forwarding(self.root, ("nsenter", "owned"), "net:[10]", "net:[11]", {})
+                self.assertEqual(write.call_count, 1)
 
     def test_sealed_launcher_inputs_reject_edits_and_wrong_types(self):
         inputs = {"schema": "centeral-network-launcher-input-v1", "runtime_run_id": "42",

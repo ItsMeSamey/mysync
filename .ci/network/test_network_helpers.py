@@ -14,6 +14,7 @@ import zipfile
 
 import network_qualify as network
 import network_cgroup as group
+import mapped_namespace as mapped
 
 HERE = Path(__file__).resolve().parent
 
@@ -204,10 +205,79 @@ class NetworkPolicyTests(unittest.TestCase):
         self.assertIn("cleanup_error", raw)
 
     def test_namespace_flags_are_private_and_forked(self):
-        command = network.namespace_argv()
-        for flag in ("--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "--mount-proc", "--kill-child"):
+        command = mapped.PRIVATE_FLAGS
+        for flag in ("--mount", "--net", "--pid", "--fork", "--mount-proc", "--kill-child"):
             self.assertIn(flag, command)
         self.assertEqual(command[command.index("--propagation") + 1], "private")
+
+    def test_mapping_uses_only_observed_single_ids_and_rejects_broadening(self):
+        ancestry = [{"uid": 0, "gid": 0}, {"uid": 1001, "gid": 1001}, {"uid": 0, "gid": 121}]
+        actual = mapped.derive_maps(1001, 1001, ancestry)
+        self.assertEqual(actual, {"uid": [[0, 0, 1], [1001, 1001, 1]], "gid": [[0, 0, 1], [121, 121, 1], [1001, 1001, 1]]})
+        self.assertEqual(mapped.map_rows("0 0 1\n1001 1001 1\n"), actual["uid"])
+        for bad in (ancestry + [{"uid": 2000, "gid": 1001}], ancestry + [{"uid": 0, "gid": value} for value in (122, 123, 124)]):
+            with self.assertRaises(RuntimeError):
+                mapped.derive_maps(1001, 1001, bad)
+        with self.assertRaises(RuntimeError):
+            mapped.derive_maps(0, 0, ancestry)
+        with self.assertRaises(RuntimeError):
+            mapped.map_rows("0 0 65536\n")
+
+    def test_private_readback_requires_all_namespaces_exact_maps_and_access(self):
+        maps = {"uid": [[0, 0, 1], [1001, 1001, 1]], "gid": [[0, 0, 1], [1001, 1001, 1]]}
+        host = {"namespaces": {name: name + ":host" for name in ("user", "mnt", "net", "pid")}}
+        observation = {"identity": {"pid": 1, "uid": 0, "gid": 0, "status": {"NoNewPrivs": "1", "Uid": "0 0 0 0", "Gid": "0 0 0 0", "Groups": ""},
+                        "uid_map": "0 0 1\n1001 1001 1\n", "gid_map": "0 0 1\n1001 1001 1\n",
+                        "namespaces": {name: name + ":private" for name in host["namespaces"]}},
+                       "access": [{"ok": True}]}
+        mapped.validate_private(observation, host, maps)
+        for name in host["namespaces"]:
+            broken = copy.deepcopy(observation)
+            broken["identity"]["namespaces"][name] = host["namespaces"][name]
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                mapped.validate_private(broken, host, maps)
+        for change in ("map", "no-new-privileges", "access", "pid", "fsuid", "groups"):
+            broken = copy.deepcopy(observation)
+            if change == "map": broken["identity"]["gid_map"] = "0 0 1\n"
+            elif change == "no-new-privileges": broken["identity"]["status"]["NoNewPrivs"] = "0"
+            elif change == "access": broken["access"][0]["ok"] = False
+            elif change == "fsuid": broken["identity"]["status"]["Uid"] = "0 0 0 65534"
+            elif change == "groups": broken["identity"]["status"]["Groups"] = "123"
+            else: broken["identity"]["pid"] = 25
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                mapped.validate_private(broken, host, maps)
+
+    def test_namespace_failure_is_fatal_when_admission_or_cleanup_is_uncertain(self):
+        raw = self.root / "private.child-exit.json"
+        receipt = self.root / "access.json"
+        raw.write_text(json.dumps({"exit_code": 125}))
+        receipt.write_text(json.dumps({"exit_code": 125, "observed_child_exit_code": -9}))
+        with patch.object(network, "logged", side_effect=RuntimeError("launch failed")):
+            with self.assertRaises(network.FatalLaunchError):
+                network.mapped_logged(self.root, "private", ["owned"], self.root, {}, receipt)
+        raw.write_text(json.dumps({"exit_code": 1}))
+        receipt.write_text(json.dumps({"exit_code": 1, "observed_child_exit_code": 1, "execution_admitted": True}))
+        with patch.object(network, "logged", side_effect=RuntimeError("real test failed")):
+            with self.assertRaisesRegex(RuntimeError, "real test failed") as error:
+                network.mapped_logged(self.root, "private", ["owned"], self.root, {}, receipt)
+            self.assertNotIsInstance(error.exception, network.FatalLaunchError)
+
+    def test_failed_pidfd_acquisition_reaps_only_the_gated_owned_child(self):
+        process = MagicMock()
+        process.poll.return_value = None
+        process.wait.return_value = 125
+        record = {}
+        self.assertTrue(mapped.stop_owned_child(process, None, record))
+        self.assertEqual(record["cleanup_child_exit_code"], 125)
+        process.kill.assert_not_called()
+        process.wait.side_effect = [subprocess.TimeoutExpired(["owned-pre-map-child"], 5), -9]
+        record = {}
+        self.assertTrue(mapped.stop_owned_child(process, None, record))
+        process.kill.assert_called_once()
+        self.assertEqual(record["cleanup_child_exit_code"], -9)
+        record = {"execution_admitted": True}
+        self.assertFalse(mapped.stop_owned_child(process, None, record))
+        self.assertIn("missing pidfd", record["cleanup_error"])
 
     def test_sealed_launcher_inputs_reject_edits_and_wrong_types(self):
         inputs = {"schema": "centeral-network-launcher-input-v1", "runtime_run_id": "42",

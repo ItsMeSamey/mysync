@@ -1,0 +1,130 @@
+{
+  "archive_bytes": 57935872,
+  "archive_sha256": "3e56630d3fafec283d0152676a35484ea11a8c19b3abdb49c8c3ca502e700537",
+  "artifact_id": 11380977548,
+  "artifact_name": "network-qualification-66d320ba00d612db717cc4f22d113c39121e6701-37390636608-1",
+  "helper_hashes": {
+    "launcher-input.json": "d6b86b08affce68739a6d972b808a99c9d382d706e3b457fd8a8c359e79158ef",
+    "launcher-input.sha256": "cdb7069b9d9656a507c6190f556b347c56ca8c9ef1aa5a91dcfe5d68b2d4ee62",
+    "namespace_preflight.py": "bba4b57852f84739ba640c8623482b560dea1d04669825f07b96c8cc00c5dce9",
+    "network_cgroup.py": "eac9b15cd58fab0a7202f2a5350144efeec25eda061c1665f5863f4c4c8382af",
+    "network_qualify.py": "f79414033e6a9555e0f507330f4ddb5a532a274d4d663ac1a47e21338dcdaad1",
+    "test_network_helpers.py": "81b80210c26df50f186bfaf2bf0b27c9346867db5829f9f0f331073e6bd0bff7",
+    "tools/guarded-run": "49c366e60fdbc3e754c587abbd698344c0526939bda7cee6592620295315e0f3",
+    "tools/host-quiet": "99de94b7a64a84b3bd8381171692890d8deef0abf003a0536206d5453c587080"
+  },
+  "host_keys": [
+    "addresses",
+    "firewall_configuration",
+    "links",
+    "mountinfo",
+    "mountns",
+    "netns",
+    "routes"
+  ],
+  "launcher_commit": "bc00c63f3cb4586e8cd4a60485ee656c0fa3b100",
+  "prior_error": "RuntimeError: capability-preflight failed; see /home/runner/work/centeral/centeral/candidate/build/network/capability-preflight.log",
+  "properties_requested": {
+    "CPUAccounting": "yes",
+    "CPUQuota": "200%",
+    "CPUQuotaPeriodSec": "100ms",
+    "KillMode": "control-group",
+    "MemoryAccounting": "yes",
+    "MemoryMax": "6442450944",
+    "MemorySwapMax": "0",
+    "NoNewPrivileges": "yes",
+    "RuntimeMaxSec": "6900s",
+    "TasksAccounting": "yes",
+    "TasksMax": "512",
+    "TimeoutStopSec": "15s"
+  },
+  "public_semantics": {
+    "PUBLIC_TESTS": "c468231d7194546d9c1b7149f26044bc739517bb1bbc4b856ca9931bc4e4f6bc",
+    "limits_ok": "37bcb4237a280565e44b84653c6626f89c8d7c5bdb3a8c2f082fcbdb44380f56",
+    "logged": "ad53de9ef3a2b89ddc8bbabf1b558f145f59cde63c9778c3510fbae93ebd944d",
+    "public_identity": "460794d56cef5f88749769089606e9bdc021283b727787880dc35e24951acae8",
+    "public_tests": "8909aa124b71269f1d7d799551be5e1897261baae26148453a45cf2fbb1e1401",
+    "validate_public_test_output": "d8a292850100a89bd2d668bc1056bf518fef53ff4f95add48ed7dfb2c43056f1"
+  },
+  "public_tests": [
+    [
+      "public-encrypted-frames",
+      "net::tests::two_peeroxide_instances_exchange_encrypted_frames",
+      120
+    ],
+    [
+      "public-service-kv-tcp",
+      "service::tests::two_real_peers_replicate_kv_and_relay_tcp",
+      240
+    ]
+  ],
+  "repository": "SmallThingz/centeral",
+  "run_attempt": 1,
+  "run_id": 37390636608,
+  "runtime_import": {
+    "archive_sha256": "a4f1cf3e4d538f38459804c2554a97a2fdc4afe0691f5bc4721de6bea134cb36",
+    "artifact_id": 11380876714,
+    "launcher_input_sha256": "d6b86b08affce68739a6d972b808a99c9d382d706e3b457fd8a8c359e79158ef",
+    "launcher_inputs": {
+      "include_relay": true,
+      "runtime_commit": "66d320ba00d612db717cc4f22d113c39121e6701",
+      "runtime_run_id": "37388194327",
+      "schema": "centeral-network-launcher-input-v1"
+    },
+    "linux_job_id": 112026698565,
+    "repository": "SmallThingz/centeral",
+    "runtime_commit": "66d320ba00d612db717cc4f22d113c39121e6701",
+    "runtime_run_attempt": 1,
+    "runtime_run_conclusion": "failure",
+    "runtime_run_id": "37388194327",
+    "runtime_run_status": "completed",
+    "source": {
+      "manifest_sha256": "293f5586a54bce1c780a4a5a463f00fb678b7a08532f228f664996ff827c1a82",
+      "projects": {
+        "centeral": {
+          "head": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
+          "tracked_diff_sha256": "37853a772ab52d3ab18fc99b92ba63329eb1b1a87964179b69ead043f6fbdb41"
+        },
+        "centeralssh": {
+          "head": "b25b6d0b83d668844ecbc57b1e00345cd951c825",
+          "tracked_diff_sha256": "43458ba857247d517df9ce1b4daa102c561f5430fa89c015f778e2a20c272ca7"
+        },
+        "centeralsync": {
+          "head": "7cefe507202f827b2f1e1043b70476360d473b7c",
+          "tracked_diff_sha256": "a43c55cb439eae877a5961acebd8edb7adc0a843a02a90f5ee92bd3356ac4bf2"
+        }
+      },
+      "verified_files": 522
+    },
+    "status": "success",
+    "worker": {
+      "bytes": 15044160,
+      "path": "build/network/worker",
+      "sha256": "3aac70987aa5d0ed08ad524fec63f2065c3c32c9dcad81bb90b316a9f1df8d55"
+    }
+  },
+  "schema": "centeral-public-pass-origin-v1",
+  "source": {
+    "manifest_sha256": "293f5586a54bce1c780a4a5a463f00fb678b7a08532f228f664996ff827c1a82",
+    "projects": {
+      "centeral": {
+        "head": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
+        "tracked_diff_sha256": "37853a772ab52d3ab18fc99b92ba63329eb1b1a87964179b69ead043f6fbdb41"
+      },
+      "centeralssh": {
+        "head": "b25b6d0b83d668844ecbc57b1e00345cd951c825",
+        "tracked_diff_sha256": "43458ba857247d517df9ce1b4daa102c561f5430fa89c015f778e2a20c272ca7"
+      },
+      "centeralsync": {
+        "head": "7cefe507202f827b2f1e1043b70476360d473b7c",
+        "tracked_diff_sha256": "a43c55cb439eae877a5961acebd8edb7adc0a843a02a90f5ee92bd3356ac4bf2"
+      }
+    },
+    "verified_files": 522
+  },
+  "worker": {
+    "bytes": 15044160,
+    "sha256": "3aac70987aa5d0ed08ad524fec63f2065c3c32c9dcad81bb90b316a9f1df8d55"
+  },
+  "worker_argv": "/home/runner/work/centeral/centeral/candidate/build/network/worker"
+}

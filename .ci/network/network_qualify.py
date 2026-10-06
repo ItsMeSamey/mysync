@@ -230,6 +230,8 @@ def import_worker():
           "runtime_run_status": metadata["status"], "runtime_run_conclusion": metadata.get("conclusion"),
           "linux_job_id": linux[0]["id"], "artifact_id": artifact["id"], "archive_sha256": sha(archive),
           "source": source, "worker": {"path": "build/network/worker", "sha256": item["sha256"], "bytes": item["bytes"]}})
+    from public_resume import acquire_public_passes
+    acquire_public_passes(candidate, out, sys.modules[__name__])
 
 def logged(out, name, argv, cwd, env=None, timeout=1800):
     log = out / (name + ".log")
@@ -283,9 +285,32 @@ def logged(out, name, argv, cwd, env=None, timeout=1800):
         raise RuntimeError(name + " failed; see " + str(log))
     return record
 
-def namespace_argv():
-    return ["unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--fork",
-            "--mount-proc", "--propagation", "private", "--kill-child"]
+def namespace_argv(receipt, diagnose_original=False):
+    command = [sys.executable, str(Path(__file__).with_name("mapped_namespace.py")), "--receipt", str(receipt)]
+    return command + (["--diagnose-original"] if diagnose_original else []) + ["--"]
+
+def mapped_logged(out, name, argv, cwd, env, receipt, timeout=1800):
+    error = None
+    result = None
+    try:
+        result = logged(out, name, argv, cwd, env, timeout)
+    except FatalLaunchError:
+        raise
+    except Exception as failure:
+        error = failure
+    try:
+        mapped = json.loads(Path(receipt).read_text())
+        raw = json.loads((out / (name + ".child-exit.json")).read_text())
+        if (mapped.get("cleanup_error") or mapped.get("exit_code") == 125
+                or mapped.get("execution_admitted") is not True
+                or mapped.get("observed_child_exit_code") is None
+                or mapped.get("exit_code") != raw.get("exit_code")):
+            raise RuntimeError("namespace admission, cleanup, or real child exit was not proven")
+    except Exception as failure:
+        raise FatalLaunchError("private namespace launch failed closed: " + str(failure)) from error
+    if error is not None:
+        raise error
+    return result
 
 def validate_worker_listing(text):
     lines = text.splitlines()
@@ -383,7 +408,8 @@ def qualify():
     record["origin"] = {"kind": "github-actions", "repository": os.environ["GITHUB_REPOSITORY"],
                         "launcher_commit": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
                         "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
-    helper_paths = list(launcher.glob("*.py")) + list(tools.glob("*")) + [launcher / "launcher-input.json", launcher / "launcher-input.sha256"]
+    helper_paths = list(launcher.glob("*.py")) + list(tools.glob("*")) + [launcher / name for name in
+                    ("launcher-input.json", "launcher-input.sha256", "public-pass-origin.json", "public-pass-origin.sha256")]
     record["launcher_before"] = {str(path.relative_to(launcher)): sha(path) for path in helper_paths if path.is_file()}
     record["launcher_commit"] = os.environ["GITHUB_SHA"]
     write(out / "network-result.json", record)
@@ -393,10 +419,14 @@ def qualify():
         logged(out, "worker-inventory", [str(worker), "--list", "--format=pretty"], candidate, env, 30)
         record["required_worker_tests"] = validate_worker_listing((out / "worker-inventory.log").read_text())
         host = {"netns": os.readlink("/proc/self/ns/net"), "mountns": os.readlink("/proc/self/ns/mnt")}
-        public_tests(candidate, out, worker, env, before, imported["worker"], host, record)
+        from public_resume import import_public_passes
+        record["public_tests"], record["public_pass_reuse"] = import_public_passes(candidate, out, imported, sys.modules[__name__])
+        record["public_tests_execution"] = "reused_authenticated_prior_run"
+        write(out / "network-result.json", record)
         preflight = out / "preflight"
         preflight.mkdir()
-        logged(out, "capability-preflight", namespace_argv() + [sys.executable, str(launcher / "namespace_preflight.py"), str(preflight), json.dumps(host)], candidate, env, 60)
+        access_receipt = out / "namespace-preflight-access.json"
+        mapped_logged(out, "capability-preflight", namespace_argv(access_receipt, True) + [sys.executable, str(launcher / "namespace_preflight.py"), str(preflight), json.dumps(host)], candidate, env, access_receipt, 60)
         if include_relay:
             node = shutil.which("node")
             if subprocess.check_output([node, "--version"], text=True).strip() != "v24.9.0":
@@ -438,18 +468,19 @@ def qualify():
                     mode_env["CENTERAL_QA_CASES"] = "relay-to-direct-upgrade"
             try:
                 command = [sys.executable, str(tools / "guarded-run"), "--abort-on-busy", "--quiet-for", "5", "--interval", "0.1", "--poll", "0.1", "--threshold", "0.25", "--"]
-                command += namespace_argv() + ["bash", str(candidate / "centeral/scripts/qualify-network.sh"), "--inside"]
-                logged(out, "matrix-" + mode, command, candidate / "centeral", mode_env)
+                access_receipt = out / ("namespace-" + mode + "-access.json")
+                command += namespace_argv(access_receipt) + ["bash", str(candidate / "centeral/scripts/qualify-network.sh"), "--inside"]
+                mapped_logged(out, "matrix-" + mode, command, candidate / "centeral", mode_env, access_receipt)
                 mode_record.update(validate_matrix(folder / "matrix/results.json", actual_mode, mode == "relay-upgrade"))
                 mode_record["status"] = "success"
             except Exception as error:
                 mode_record["error"] = str(error)
-                if isinstance(error, FatalLaunchError):
-                    raise
                 receipt_path = out / ("matrix-" + mode + ".json")
                 if receipt_path.is_file() and json.loads(receipt_path.read_text()).get("classification") == "host-contamination":
                     mode_record["status"] = "contaminated"
                     record["classification"] = "host-contamination"
+                if isinstance(error, FatalLaunchError):
+                    raise
             finally:
                 shutil.copytree(folder, out / "topologies" / mode)
                 record["modes"].append(mode_record)

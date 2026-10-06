@@ -105,6 +105,9 @@ def outer():
         raise RuntimeError("dedicated hosted Linux only; no watchdog fallback")
     candidate, output = root_paths()
     launcher = Path(__file__).resolve()
+    runner = {"uid": os.getuid(), "gid": os.getgid()}
+    if runner["uid"] <= 0 or runner["gid"] <= 0 or candidate.stat().st_uid != runner["uid"] or launcher.stat().st_uid != runner["uid"]:
+        raise RuntimeError("actual non-root hosted checkout owner required before entering root unit")
     unit = "centeral-network-" + uuid.uuid4().hex + ".service"
     properties = {"MemoryMax": str(MEMORY), "MemorySwapMax": "0", "CPUQuota": "200%",
                   "CPUQuotaPeriodSec": "100ms", "TasksMax": "512", "MemoryAccounting": "yes",
@@ -113,6 +116,7 @@ def outer():
     environment = {key: os.environ[key] for key in ("PATH", "GITHUB_WORKSPACE", "GITHUB_ACTIONS", "RUNNER_OS",
                    "GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT") if key in os.environ}
     environment.update({"PYTHONDONTWRITEBYTECODE": "1", "RUST_TEST_THREADS": "1"})
+    environment.update({"CENTERAL_NETWORK_RUNNER_UID": str(runner["uid"]), "CENTERAL_NETWORK_RUNNER_GID": str(runner["gid"])})
     tmp = output / "tmp"
     tmp.mkdir()
     environment["TMPDIR"] = str(tmp)
@@ -122,6 +126,7 @@ def outer():
     command += ["--setenv=" + key + "=" + value for key, value in environment.items()]
     command += [sys.executable, str(launcher), "--inner", unit]
     record = {"status": "failed", "unit": unit, "properties_requested": properties, "started_unix": time.time()}
+    record["runner_identity"] = runner
     write(output / "hosted-network-cgroup-start.json", record)
     try:
         result = subprocess.run(command, timeout=7020)

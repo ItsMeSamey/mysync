@@ -40,6 +40,7 @@ jobs:
           python3 -B launcher/.ci/network/test_network_helpers.py
           python3 -B launcher/.ci/network/test_evidence_projection.py
           python3 -B launcher/.ci/network/test_network_export.py
+          python3 -B launcher/.ci/network/test_host_quiet_identity.py
       - name: Authenticate exact hosted worker
         env:
           GH_TOKEN: ${{ github.token }}

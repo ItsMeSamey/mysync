@@ -181,7 +181,79 @@ def _executable(command):
     return "unrecognized"
 
 
+def _identity(value, expected_pid=None):
+    return (_keys(value, "pid ppid start_ticks")
+            and _uint(value["pid"], (1 << 31) - 1) and value["pid"] > 0
+            and (expected_pid is None or value["pid"] == expected_pid)
+            and _uint(value["ppid"], (1 << 31) - 1) and _uint(value["start_ticks"]))
+
+
+def _identity_snapshot(value, pid):
+    if (not _keys(value, "identity ignored_tree_member ancestry ancestry_stop ignored_roots ignored_roots_omitted")
+            or not (value["identity"] is None or _identity(value["identity"], pid))
+            or not _bool(value["ignored_tree_member"])
+            or value["ancestry_stop"] not in ("root", "missing", "cycle", "limit")
+            or not isinstance(value["ancestry"], list) or len(value["ancestry"]) > 32
+            or not all(_identity(item) for item in value["ancestry"])
+            or not isinstance(value["ignored_roots"], list) or len(value["ignored_roots"]) > 8
+            or not _uint(value["ignored_roots_omitted"], (1 << 32) - 1)):
+        return False
+    ancestry = value["ancestry"]
+    if (value["identity"] is None) != (not ancestry):
+        return False
+    if ancestry:
+        if ancestry[0] != value["identity"] or len({item["pid"] for item in ancestry}) != len(ancestry):
+            return False
+        if any(parent["ppid"] != child["pid"] for parent, child in zip(ancestry, ancestry[1:])):
+            return False
+    root_pids = set()
+    for root in value["ignored_roots"]:
+        if (not _keys(root, "pid identity") or not _uint(root["pid"], (1 << 31) - 1)
+                or root["pid"] == 0
+                or not (root["identity"] is None or _identity(root["identity"], root["pid"]))):
+            return False
+        if root["pid"] in root_pids:
+            return False
+        root_pids.add(root["pid"])
+    return True
+
+
+def _busy_identity(value):
+    """Validate numeric observations, without deriving process attribution.
+
+    Consumers may consider an identity beside a preceding BUSY observation with
+    the same PID, but must also bind its recorded birth identity and ordering.
+    Standalone, missing, changed or unavailable identity never establishes
+    ownership, attribution or a qualification pass.
+    """
+    if (not _keys(value, "schema pid monitor_pid monitor_ancestor_member before after live")
+            or value["schema"] != "host-quiet-busy-identity-v1"
+            or not _uint(value["pid"], (1 << 31) - 1) or value["pid"] == 0
+            or not _uint(value["monitor_pid"], (1 << 31) - 1) or value["monitor_pid"] == 0
+            or not _bool(value["monitor_ancestor_member"])
+            or not _identity_snapshot(value["before"], value["pid"])
+            or not _identity_snapshot(value["after"], value["pid"])):
+        return False
+    live = value["live"]
+    if (not _keys(live, "status identity cgroup_matches_monitor")
+            or live["status"] not in ("stable", "changed", "unavailable")
+            or not (live["identity"] is None or _identity(live["identity"], value["pid"]))):
+        return False
+    if live["status"] == "stable":
+        return (live["identity"] is not None and live["identity"] == value["after"]["identity"]
+                and _bool(live["cgroup_matches_monitor"]))
+    return live["cgroup_matches_monitor"] is None
+
+
 def _matrix(line):
+    if line.startswith("BUSY_IDENTITY "):
+        try:
+            value = _json(line[len("BUSY_IDENTITY "):])
+        except (ValueError, RecursionError):
+            return None, "malformed_known"
+        if _busy_identity(value):
+            return {"kind": "guard_identity", "value": value}, None
+        return None, "malformed_known"
     if line in ("CONTAMINATED", "HOLD", "QUIET"):
         return {"kind": "guard_marker", "marker": line}, None
     busy = BUSY.fullmatch(line)

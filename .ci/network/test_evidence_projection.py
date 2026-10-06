@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import json
 import unittest
@@ -223,6 +224,255 @@ class ProjectionTests(unittest.TestCase):
                 function("not bytes")
         raw = b"HOLD\nQUIET\n"
         self.assertEqual(p.project_matrix_guard(raw), p.project_matrix_guard(raw))
+
+
+def busy_identity():
+    current = {"pid": 400, "ppid": 300, "start_ticks": 1000}
+    parent = {"pid": 300, "ppid": 1, "start_ticks": 900}
+    root = {"pid": 1, "ppid": 0, "start_ticks": 1}
+    snapshot = {
+        "identity": current, "ignored_tree_member": True,
+        "ancestry": [current, parent, root], "ancestry_stop": "root",
+        "ignored_roots": [{"pid": 300, "identity": parent}], "ignored_roots_omitted": 0,
+    }
+    return {
+        "schema": "host-quiet-busy-identity-v1", "pid": 400, "monitor_pid": 500,
+        "monitor_ancestor_member": False,
+        "before": copy.deepcopy(snapshot), "after": copy.deepcopy(snapshot),
+        "live": {"status": "stable", "identity": copy.deepcopy(current), "cgroup_matches_monitor": True},
+    }
+
+
+class GuardIdentityTests(unittest.TestCase):
+    def projected(self, body):
+        raw = b"BUSY_IDENTITY " + encoded(body) + b"\n"
+        output, metadata = p.project_matrix_guard(raw)
+        self.assertFalse(metadata["qualification_success_inferred"])
+        return output, metadata, json.loads(output), raw
+
+    def assert_rejected(self, body):
+        output, metadata, value, _ = self.projected(body)
+        self.assertEqual(metadata["retained_records"], 0)
+        self.assertEqual(metadata["omitted_by_reason"], {"malformed_known": 1})
+        self.assertEqual(value["records"], [])
+        self.assertNotIn(TOKEN.encode(), output)
+
+    def test_stable_identity_is_independent_hash_bound_observation(self):
+        body = busy_identity()
+        _, metadata, value, raw = self.projected(body)
+        record = value["records"][0]
+        self.assertEqual(record["kind"], "guard_identity")
+        self.assertEqual(record["value"], body)
+        self.assertEqual(record["source_line"], 1)
+        self.assertEqual(record["source_line_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(metadata["source_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertNotIn("attribution", record)
+        self.assertNotIn("paired_pid", record)
+        self.assertEqual(metadata["record_counts"], {"guard_identity": 1})
+
+    def test_pid_reuse_is_retained_without_pairing_or_pass_inference(self):
+        body = busy_identity()
+        body["before"]["identity"]["start_ticks"] = 700
+        body["before"]["ancestry"][0]["start_ticks"] = 700
+        body["live"]["status"] = "changed"
+        body["live"]["identity"]["start_ticks"] = 2000
+        body["live"]["cgroup_matches_monitor"] = None
+        raw = b"BUSY pid=400 cpu=25.0% core cmd=node\nBUSY_IDENTITY " + encoded(body) + b"\n"
+        _, metadata = p.project_matrix_guard(raw)
+        self.assertEqual(metadata["record_counts"], {"guard_busy": 1, "guard_identity": 1})
+        self.assertFalse(metadata["qualification_success_inferred"])
+
+    def test_unavailable_identity_and_null_root_are_observations(self):
+        body = busy_identity()
+        body["after"] = {"identity": None, "ignored_tree_member": False, "ancestry": [],
+                         "ancestry_stop": "missing",
+                         "ignored_roots": [{"pid": 300, "identity": None}], "ignored_roots_omitted": 0}
+        body["live"] = {"status": "unavailable", "identity": None, "cgroup_matches_monitor": None}
+        self.assertEqual(self.projected(body)[1]["retained_records"], 1)
+        body["live"]["identity"] = copy.deepcopy(body["before"]["identity"])
+        self.assertEqual(self.projected(body)[1]["retained_records"], 1)
+
+    def test_unknown_keys_or_private_text_reject_entire_identity(self):
+        paths = [(), ("before",), ("after",), ("live",), ("after", "identity"),
+                 ("after", "ancestry", 0), ("after", "ignored_roots", 0),
+                 ("after", "ignored_roots", 0, "identity")]
+        for path in paths:
+            with self.subTest(path=path):
+                body = busy_identity()
+                target = body
+                for key in path:
+                    target = target[key]
+                target["private_token"] = TOKEN
+                self.assert_rejected(body)
+
+    def test_missing_keys_and_unknown_schema_or_states_rejected(self):
+        for key in busy_identity():
+            body = busy_identity()
+            del body[key]
+            self.assert_rejected(body)
+        for path, value in [(("schema",), "host-quiet-busy-identity-v2"),
+                            (("live", "status"), "verified"),
+                            (("after", "ancestry_stop"), TOKEN),
+                            (("before", "ancestry_stop"), [])]:
+            body = busy_identity()
+            target = body
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            self.assert_rejected(body)
+
+    def test_pid_integer_bounds_and_boolean_rejection(self):
+        for field in ("pid", "monitor_pid"):
+            for value in (0, -1, 1 << 31, True, 400.0, "400"):
+                with self.subTest(field=field, value=value):
+                    body = busy_identity()
+                    body[field] = value
+                    self.assert_rejected(body)
+        for value in (0, None, "false"):
+            body = busy_identity()
+            body["monitor_ancestor_member"] = value
+            self.assert_rejected(body)
+
+    def test_identity_birth_parent_bounds_and_body_pid_match(self):
+        for field, values in {
+            "pid": (401, 0, True),
+            "ppid": (-1, 1 << 31, True, "300"),
+            "start_ticks": (-1, 1 << 64, True, 1.0, "1000"),
+        }.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    body = busy_identity()
+                    body["after"]["identity"][field] = value
+                    self.assert_rejected(body)
+
+    def test_ancestry_wrong_start_broken_chain_duplicates_and_excess_rejected(self):
+        bodies = []
+        body = busy_identity()
+        body["after"]["ancestry"][0]["pid"] = 401
+        bodies.append(body)
+        body = busy_identity()
+        body["after"]["ancestry"][1]["pid"] = 301
+        bodies.append(body)
+        body = busy_identity()
+        body["after"]["ancestry"].append(copy.deepcopy(body["after"]["ancestry"][0]))
+        bodies.append(body)
+        body = busy_identity()
+        body["after"]["ancestry"] = [{"pid": 400 - i, "ppid": 399 - i, "start_ticks": i} for i in range(33)]
+        bodies.append(body)
+        for body in bodies:
+            self.assert_rejected(body)
+
+    def test_bounded_cycle_and_limit_stop_preserve_numeric_evidence(self):
+        for stop in ("cycle", "limit"):
+            body = busy_identity()
+            count = 2 if stop == "cycle" else 32
+            ancestry = [{"pid": 400 - i, "ppid": 399 - i, "start_ticks": i} for i in range(count)]
+            if stop == "cycle":
+                ancestry[-1]["ppid"] = ancestry[0]["pid"]
+            body["after"]["ancestry"] = ancestry
+            body["after"]["ancestry_stop"] = stop
+            body["after"]["identity"] = copy.deepcopy(ancestry[0])
+            body["live"]["identity"] = copy.deepcopy(ancestry[0])
+            self.assertEqual(self.projected(body)[1]["retained_records"], 1)
+
+    def test_snapshot_identity_must_equal_first_ancestry_birth_and_parent(self):
+        for stage in ("before", "after"):
+            for field in ("ppid", "start_ticks"):
+                with self.subTest(stage=stage, field=field):
+                    body = busy_identity()
+                    body[stage]["identity"] = copy.deepcopy(body[stage]["identity"])
+                    body[stage]["identity"][field] += 1
+                    if stage == "after":
+                        body["live"]["identity"] = copy.deepcopy(body[stage]["identity"])
+                    self.assert_rejected(body)
+
+    def test_snapshot_identity_absence_exactly_matches_empty_ancestry(self):
+        for stage in ("before", "after"):
+            for change in ("missing_identity", "missing_ancestry"):
+                with self.subTest(stage=stage, change=change):
+                    body = busy_identity()
+                    if change == "missing_identity":
+                        body[stage]["identity"] = None
+                    else:
+                        body[stage]["ancestry"] = []
+                    body["live"] = {"status": "unavailable", "identity": None,
+                                    "cgroup_matches_monitor": None}
+                    self.assert_rejected(body)
+
+    def test_ignored_root_pids_must_be_unique_even_with_different_birth_records(self):
+        for stage in ("before", "after"):
+            for different_birth in (False, True):
+                with self.subTest(stage=stage, different_birth=different_birth):
+                    body = busy_identity()
+                    duplicate = copy.deepcopy(body[stage]["ignored_roots"][0])
+                    if different_birth:
+                        duplicate["identity"]["start_ticks"] += 1
+                    body[stage]["ignored_roots"].append(duplicate)
+                    self.assert_rejected(body)
+
+    def test_ignored_root_pid_identity_types_and_count_bounds(self):
+        for change in ("mismatch", "zero", "extra", "nine", "bool_omitted", "overflow_omitted", "not_bool"):
+            body = busy_identity()
+            snapshot = body["after"]
+            if change == "mismatch":
+                snapshot["ignored_roots"][0]["identity"]["pid"] = 301
+            elif change == "zero":
+                snapshot["ignored_roots"][0] = {"pid": 0, "identity": None}
+            elif change == "extra":
+                snapshot["ignored_roots"][0]["command"] = TOKEN
+            elif change == "nine":
+                snapshot["ignored_roots"] *= 9
+            elif change == "bool_omitted":
+                snapshot["ignored_roots_omitted"] = False
+            elif change == "overflow_omitted":
+                snapshot["ignored_roots_omitted"] = 1 << 32
+            else:
+                snapshot["ignored_tree_member"] = 1
+            with self.subTest(change=change):
+                self.assert_rejected(body)
+
+    def test_stable_requires_exact_after_identity_and_boolean_cgroup(self):
+        for change in ("null_identity", "new_birth", "new_parent", "no_after", "null_group", "int_group"):
+            body = busy_identity()
+            if change == "null_identity":
+                body["live"]["identity"] = None
+            elif change == "new_birth":
+                body["live"]["identity"]["start_ticks"] += 1
+            elif change == "new_parent":
+                body["live"]["identity"]["ppid"] += 1
+            elif change == "no_after":
+                body["after"]["identity"] = None
+            elif change == "null_group":
+                body["live"]["cgroup_matches_monitor"] = None
+            else:
+                body["live"]["cgroup_matches_monitor"] = 1
+            with self.subTest(change=change):
+                self.assert_rejected(body)
+        body = busy_identity()
+        body["live"]["cgroup_matches_monitor"] = False
+        self.assertEqual(self.projected(body)[1]["retained_records"], 1)
+
+    def test_changed_unavailable_never_claim_cgroup_match(self):
+        for state in ("changed", "unavailable"):
+            for group in (True, False, 0, "same"):
+                body = busy_identity()
+                body["live"]["status"] = state
+                body["live"]["cgroup_matches_monitor"] = group
+                self.assert_rejected(body)
+            body = busy_identity()
+            body["live"]["status"] = state
+            body["live"]["identity"] = None
+            body["live"]["cgroup_matches_monitor"] = None
+            self.assertEqual(self.projected(body)[1]["retained_records"], 1)
+
+    def test_busy_identity_duplicate_keys_nonfinite_malformed_and_partial_rejected(self):
+        good = encoded(busy_identity())
+        duplicate = good.replace(b'"pid":400', b'"pid":400,"pid":400', 1)
+        nonfinite = good.replace(b'"start_ticks":1000', b'"start_ticks":NaN', 1)
+        for raw in (duplicate, nonfinite, b"{", good[:-1], b"null", b"[]"):
+            _, metadata = p.project_matrix_guard(b"BUSY_IDENTITY " + raw + b"\n")
+            self.assertEqual(metadata["retained_records"], 0)
+            self.assertEqual(metadata["omitted_by_reason"], {"malformed_known": 1})
 
 
 if __name__ == "__main__":

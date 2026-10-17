@@ -55,7 +55,7 @@ rocksdb-background = { path = "../rocksdb-background", optional = true }
 [dev-dependencies]
 anyhow = "1.0.70"
 proptest = "1.6.0"
-proptest-derive = "0.8"
+proptest-derive = "0.9"
 data-encoding = "2.2.0"
 serde_json = "1"
 remove_dir_all = "1"

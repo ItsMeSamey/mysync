@@ -6,6 +6,6 @@
   "license": "MIT",
   "dependencies": {
     "hyperbee": "2.27.3",
-    "hypercore": "11.35.4"
+    "hypercore": "11.40.3"
   }
 }

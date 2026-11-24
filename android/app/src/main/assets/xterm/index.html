@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <link rel="stylesheet" href="xterm.css">
+  <style>
+    :root {
+      color-scheme: normal;
+      --canvas: transparent;
+      --text: #e7e8eb;
+      --accent: #8ab4f8;
+      --scrollbar: #737780;
+    }
+    * { box-sizing: border-box; }
+    html, body, #terminal {
+      width: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: var(--canvas);
+    }
+    /* WebView may resolve root percentage heights to zero despite a sized viewport. */
+    html { height: 100vh; height: 100dvh; }
+    body, #terminal { height: 100%; }
+    #terminal { padding: 12px 10px; overflow: auto; visibility: hidden; }
+    .xterm { height: 100%; }
+    #terminal.resize-deferred .xterm {
+      width: var(--retained-width);
+      height: var(--retained-height);
+    }
+    .xterm-viewport { scrollbar-color: var(--scrollbar) transparent; }
+    .xterm .xterm-viewport { background-color: var(--canvas); }
+  </style>
+</head>
+<body>
+  <div id="terminal" aria-label="Remote system shell"></div>
+  <script src="xterm.js"></script>
+  <script src="output-reader.js"></script>
+  <script src="resize-output.js"></script>
+  <script src="terminal-key-encoder.js"></script>
+  <script>
+    const terminal = new Terminal({
+      cursorBlink: false,
+      disableStdin: true,
+      cursorStyle: 'bar',
+      allowTransparency: false,
+      convertEol: true,
+      fontFamily: 'JetBrains Mono, Cascadia Code, monospace',
+      fontSize: 15,
+      minimumContrastRatio: 4.5,
+      lineHeight: 1.18,
+      scrollback: 10000,
+      reflowCursorLine: true,
+      theme: {
+        background: '#111214',
+        foreground: '#e7e8eb',
+        cursor: '#8ab4f8',
+        cursorAccent: '#111214',
+        selectionBackground: '#2a2d33',
+        black: '#111214', red: '#d96f76', green: '#7db88b', yellow: '#d49a55',
+        blue: '#8ab4f8', magenta: '#c58af9', cyan: '#76c7c0', white: '#e7e8eb',
+        brightBlack: '#737780', brightRed: '#ef8b91', brightGreen: '#95cda1',
+        brightYellow: '#e5af6d', brightBlue: '#adc9fa', brightMagenta: '#d8affb',
+        brightCyan: '#95d8d2', brightWhite: '#ffffff'
+      }
+    });
+    const terminalProtocol = typeof CenteralTerminal === 'undefined' ? 'legacy' : CenteralTerminal.protocol();
+    if (terminalProtocol !== 'legacy' && terminalProtocol !== 'centeral.pty.v1')
+      throw new Error('Unsupported terminal protocol');
+    const ptyMode = terminalProtocol === 'centeral.pty.v1';
+    // A PTY owns cursor/layout redraw on resize; only legacy output uses local transcript reflow.
+    const resizeOutput = ptyMode ? { pending: false } : centeralPreserveOutputOnResize(terminal);
+    if (ptyMode) {
+      terminal.options.reflowCursorLine = false;
+      terminal.options.convertEol = false;
+    }
+    terminal.open(document.getElementById('terminal'));
+    // The native editor owns keyboard/IME input. Output remains selectable and scrollable.
+    terminal.textarea.readOnly = true;
+    terminal.textarea.setAttribute('inputmode', 'none');
+    terminal.attachCustomKeyEventHandler(() => false);
+    const outputRoot = document.getElementById('terminal');
+    for (const type of ['paste', 'drop', 'beforeinput']) {
+      outputRoot.addEventListener(type, event => {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }, true);
+    }
+
+    // BEGIN NATIVE INPUT BRIDGE
+    if (typeof centeralTerminalKey !== 'function') {
+      throw new Error('Terminal key encoder could not initialize');
+    }
+    const inputEncoder = new TextEncoder();
+    const maxInputBytes = 65536;
+    let inputLease = null;
+    let replyLease = null;
+    let inputBatch = null;
+    const domInputEvents = new Set();
+    const hasDomInputDispatch = () => {
+      for (const event of domInputEvents) {
+        if (event.eventPhase === 0) domInputEvents.delete(event);
+      }
+      return domInputEvents.size !== 0;
+    };
+    // xterm also emits mouse/focus events on onData/onBinary. They are not parser replies.
+    for (const type of ['keydown', 'keyup', 'keypress', 'beforeinput', 'input', 'paste', 'drop',
+      'compositionstart', 'compositionupdate', 'compositionend', 'mousedown', 'mouseup', 'mousemove',
+      'pointerdown', 'pointerup', 'pointermove', 'wheel', 'touchstart', 'touchmove', 'touchend', 'focus', 'blur']) {
+      document.addEventListener(type, event => {
+        hasDomInputDispatch();
+        domInputEvents.add(event);
+      }, true);
+    }
+    const inputBase64 = bytes => {
+      let binary = '';
+      for (let offset = 0; offset < bytes.length; offset += 8192) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+      }
+      return btoa(binary);
+    };
+    const terminalInputBytes = bytes => {
+      if (!ptyMode || bytes.length === 0) return;
+      if (inputBatch !== null) {
+        if (inputBatch.lease !== inputLease || bytes.length > maxInputBytes - inputBatch.length) {
+          inputBatch.failed = true;
+          return;
+        }
+        inputBatch.chunks.push(bytes);
+        inputBatch.length += bytes.length;
+        return;
+      }
+      // Only remote parser replies may use this path; native actions use one acknowledged batch.
+      if (replyLease !== null && !hasDomInputDispatch() && bytes.length <= maxInputBytes) {
+        CenteralTerminal.replyInput(replyLease, inputBase64(bytes));
+      }
+    };
+    terminal.onData(data => terminalInputBytes(inputEncoder.encode(data)));
+    terminal.onBinary(data => {
+      const bytes = new Uint8Array(data.length);
+      for (let index = 0; index < data.length; index += 1) {
+        const value = data.charCodeAt(index);
+        if (value > 255) {
+          if (inputBatch !== null) inputBatch.failed = true;
+          return;
+        }
+        bytes[index] = value;
+      }
+      terminalInputBytes(bytes);
+    });
+    window.centeralSetInputLease = token => {
+      if (token !== null && (!ptyMode || typeof token !== 'string' || token.length === 0 || token.length > 128)) {
+        return false;
+      }
+      inputLease = token;
+      terminal.options.disableStdin = inputLease === null && replyLease === null;
+      return true;
+    };
+    window.centeralSetReplyLease = token => {
+      if (token !== null && (!ptyMode || typeof token !== 'string' || token.length === 0 || token.length > 128)) {
+        return false;
+      }
+      replyLease = token;
+      terminal.options.disableStdin = inputLease === null && replyLease === null;
+      return true;
+    };
+    window.centeralInput = (token, id, action) => {
+      if (!ptyMode || inputLease === null || inputLease !== token || inputBatch !== null ||
+          typeof id !== 'string' || !/^[1-9][0-9]{0,18}$/.test(id) ||
+          (id.length === 19 && id > '9223372036854775807') ||
+          !action || typeof action !== 'object') return false;
+      let text;
+      if (action.type === 'commit' || action.type === 'paste') {
+        if (typeof action.text !== 'string') return false;
+        text = action.text;
+      } else if (action.type === 'key') {
+        text = centeralTerminalKey(action, terminal.modes);
+        if (typeof text !== 'string') return false;
+      } else return false;
+      // The queue leaves room for bracketed-paste delimiters; the emitted batch is checked again.
+      if (text.length === 0 || inputEncoder.encode(text).length > 65504) return false;
+      const batch = { lease: token, chunks: [], length: 0, failed: false };
+      inputBatch = batch;
+      try {
+        if (action.type === 'paste') terminal.paste(text);
+        else terminal.input(text, true);
+      } finally {
+        inputBatch = null;
+      }
+      if (batch.failed || batch.length === 0 || inputLease !== token) return false;
+      const bytes = new Uint8Array(batch.length);
+      let offset = 0;
+      for (const chunk of batch.chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+      // A thrown native callback is uncertain, not a safe rejection. Let the caller retain it.
+      CenteralTerminal.commitInput(token, id, inputBase64(bytes));
+      return true;
+    };
+    // END NATIVE INPUT BRIDGE
+    let nativeReady = false;
+    let reportedColumns = 0;
+    let reportedRows = 0;
+    function fitTerminal() {
+      // Use the visible viewport when the software keyboard changes its size.
+      const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
+      if (viewportHeight > 0) document.documentElement.style.height = `${viewportHeight}px`;
+      const container = document.getElementById('terminal');
+      const screen = container.querySelector('.xterm-screen');
+      if (!screen) return;
+      const cellWidth = screen.getBoundingClientRect().width / terminal.cols;
+      const cellHeight = screen.getBoundingClientRect().height / terminal.rows;
+      if (!cellWidth || !cellHeight || container.clientWidth <= 0 || container.clientHeight <= 0) return;
+      const cols = Math.min(4096, Math.max(2, Math.floor((container.clientWidth - 20) / cellWidth)));
+      const rows = Math.min(4096, Math.max(1, Math.floor((container.clientHeight - 24) / cellHeight)));
+      if (resizeOutput.pending || cols !== terminal.cols || rows !== terminal.rows) terminal.resize(cols, rows);
+      container.style.setProperty('--retained-width', `${terminal.cols * cellWidth}px`);
+      container.style.setProperty('--retained-height', `${terminal.rows * cellHeight}px`);
+      container.classList.toggle('resize-deferred', resizeOutput.pending);
+      // Publish the actual grid, including a legacy deferred resize, never a zero-size proposal.
+      if (!nativeReady) {
+        nativeReady = true;
+        reportedColumns = terminal.cols;
+        reportedRows = terminal.rows;
+        CenteralTerminal.ready(terminal.cols, terminal.rows);
+      } else if (ptyMode && (reportedColumns !== terminal.cols || reportedRows !== terminal.rows)) {
+        reportedColumns = terminal.cols;
+        reportedRows = terminal.rows;
+        CenteralTerminal.resize(terminal.cols, terminal.rows);
+      }
+    }
+    let pendingFit = 0;
+    function scheduleFit() {
+      if (!pendingFit) pendingFit = requestAnimationFrame(() => { pendingFit = 0; fitTerminal(); });
+    }
+    new ResizeObserver(scheduleFit).observe(document.getElementById('terminal'));
+    window.addEventListener('resize', scheduleFit);
+    window.visualViewport?.addEventListener('resize', scheduleFit);
+    document.fonts.ready.then(scheduleFit);
+    scheduleFit();
+    // The hosting Compose surface supplies its effective saved appearance, including font scale.
+    window.centeralSetAppearance = appearance => {
+      const color = value => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
+      if (!appearance || !['background', 'foreground', 'accent', 'selection'].every(key => color(appearance[key])) ||
+          typeof appearance.dark !== 'boolean' || !Number.isFinite(appearance.fontSize) || appearance.fontSize <= 0 ||
+          !Number.isFinite(appearance.lineHeight) || appearance.lineHeight < 1 ||
+          !Number.isInteger(appearance.fontWeight) || appearance.fontWeight < 100 || appearance.fontWeight > 900) return false;
+      const palette = appearance.dark ? {
+        black: '#111214', red: '#d96f76', green: '#7db88b', yellow: '#d49a55',
+        blue: '#8ab4f8', magenta: '#c58af9', cyan: '#76c7c0', white: '#e7e8eb',
+        brightBlack: '#737780', brightRed: '#ef8b91', brightGreen: '#95cda1',
+        brightYellow: '#e5af6d', brightBlue: '#adc9fa', brightMagenta: '#d8affb',
+        brightCyan: '#95d8d2', brightWhite: '#ffffff'
+      } : {
+        black: '#24262b', red: '#9f2835', green: '#206735', yellow: '#83530b',
+        blue: '#1754a3', magenta: '#7b329e', cyan: '#006875', white: '#59616a',
+        brightBlack: '#5f636d', brightRed: '#a52532', brightGreen: '#12672e',
+        brightYellow: '#795100', brightBlue: '#0b57a0', brightMagenta: '#7d239b',
+        brightCyan: '#006064', brightWhite: '#2f333a'
+      };
+      terminal.options.theme = {
+        ...palette,
+        background: appearance.background, foreground: appearance.foreground,
+        cursor: appearance.accent, cursorAccent: appearance.background,
+        selectionBackground: appearance.selection, selectionForeground: appearance.foreground
+      };
+      terminal.options.fontSize = appearance.fontSize;
+      terminal.options.lineHeight = appearance.lineHeight;
+      terminal.options.fontWeight = appearance.fontWeight;
+      terminal.options.fontWeightBold = Math.min(900, appearance.fontWeight + 300);
+      const style = document.documentElement.style;
+      style.colorScheme = appearance.dark ? 'dark' : 'light';
+      style.setProperty('--canvas', appearance.background);
+      style.setProperty('--text', appearance.foreground);
+      style.setProperty('--accent', appearance.accent);
+      style.setProperty('--scrollbar', appearance.accent);
+      document.getElementById('terminal').style.visibility = 'visible';
+      scheduleFit();
+      return true;
+    };
+    window.centeralReceive = (payload, sequence) => {
+      const binary = atob(payload);
+      const bytes = Uint8Array.from(binary, value => value.charCodeAt(0));
+      terminal.write(bytes, () => {
+        // Retry deferred geometry after ordinary output moves the cursor. The
+        // acknowledgment stays immediate; fitting never gates remote output.
+        if (resizeOutput.pending) scheduleFit();
+        CenteralTerminal.consumed(sequence);
+      });
+    };
+    // Legacy startup remains independent of a visible grid; only PTY Hello needs measured geometry.
+    if (!ptyMode) {
+      nativeReady = true;
+      CenteralTerminal.ready(terminal.cols, terminal.rows);
+    }
+  </script>
+</body>
+</html>

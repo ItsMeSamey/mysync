@@ -1,0 +1,72 @@
+[package]
+name = "centeralssh"
+version = "0.1.0-alpha"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+qa-app-id = ["centeralssh-core/qa-app-id"]
+
+[workspace]
+members = [".", "crates/centeralssh-core", "crates/centeralssh-host", "crates/centeralssh-host-jni"]
+exclude = ["crates/process-wrap"]
+
+[workspace.dependencies]
+centeral-sdk = { path = "../centeral/crates/centeral-sdk" }
+centeralssh-core = { path = "crates/centeralssh-core" }
+centeralssh-host = { path = "crates/centeralssh-host" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[dependencies]
+centeralssh-core.workspace = true
+centeralssh-host.workspace = true
+centeral-sdk.workspace = true
+clap = { version = "4", features = ["derive"] }
+iced = { version = "0.14", features = ["advanced", "tokio"] }
+# Partial native semantics for the explicit Refresh control, via the shared patch.
+iced_winit = { version = "=0.14.0", default-features = false, features = ["accessibility"] }
+mundy = { version = "0.2.3", default-features = false, features = ["accent-color", "color-scheme"] }
+serde_json.workspace = true
+tokio.workspace = true
+futures = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["termios", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+crossterm_winapi = "0.9.1"
+winsafe = { version = "=0.0.28", default-features = false, features = ["kernel"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "=0.30.13", default-features = false }
+
+# Keep macOS Quit pending until the application completes its shutdown path.
+[patch.crates-io]
+process-wrap = { path = "crates/process-wrap" }
+winit = { path = "../centeral/crates/winit" }
+iced_winit = { path = "../centeral/crates/iced_winit" }
+
+# Keep software-rendered shadows inside their damage and layer bounds.
+iced_tiny_skia = { path = "../centeral/crates/iced_tiny_skia" }
+
+# Use random-access advice for Linux font metadata discovery.
+fontdb = { path = "../centeral/crates/fontdb" }
+
+[profile.android-debug]
+inherits = "dev"
+debug = 0
+strip = "debuginfo"
+incremental = false
+opt-level = 1
+panic = "abort"
+
+[dev-dependencies]
+# Exercise the real resize Task against the retained widget tree. Already locked.
+iced_runtime = "=0.14.0"
+tempfile = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
+process-wrap = { version = "=10.0.1", default-features = false, features = ["tokio1", "job-object", "kill-on-drop"] }

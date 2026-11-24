@@ -2,6 +2,7 @@
 /android/.gradle/
 /android/.kotlin/
 /android/app/build/
+/android/build/
 local.properties
 *.iml
 
@@ -10,4 +11,4 @@ local.properties
 /.live/
 /android/gradle/wrapper/gradle-wrapper.jar
 /crates/process-wrap/logo.png
-
+__pycache__/

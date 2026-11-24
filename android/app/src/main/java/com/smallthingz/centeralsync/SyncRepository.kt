@@ -1411,32 +1411,32 @@ class SyncRepository internal constructor(
         }
         if (activity != null) activeFolderSync.value = activity
         val observedCompletion = completion ?: ManagedCompletion()
-        activeNativeAccountGeneration = accountOperation().admission?.accountGeneration
-        if (!client.existingOnly && client.appId == CenteralClient.APP_ID) {
-            // WorkManager and other native repositories invalidate a prior foreground view.
-            // They do not borrow that retained backend or manufacture an idle worker owner.
-            retireOtherNativeBackends(this)
-            synchronized(this) {
-                nativeCompleted.remove(set.id)
-                nativeOwners[set.id]?.let { previous ->
-                    if (previous.identity == NativeAttachmentIdentity.of(set) &&
-                        previous.providerGeneration == client.providerGeneration &&
-                        previous.accountGeneration == activeNativeAccountGeneration) {
-                        val run = try { previous.execution?.begin() } catch (failure: Exception) {
+        try {
+            activeNativeAccountGeneration = accountOperation().admission?.accountGeneration
+            if (!client.existingOnly && client.appId == CenteralClient.APP_ID) {
+                // WorkManager and other native repositories invalidate a prior foreground view.
+                // They do not borrow that retained backend or manufacture an idle worker owner.
+                retireOtherNativeBackends(this)
+                synchronized(this) {
+                    nativeCompleted.remove(set.id)
+                    nativeOwners[set.id]?.let { previous ->
+                        if (previous.identity == NativeAttachmentIdentity.of(set) &&
+                            previous.providerGeneration == client.providerGeneration &&
+                            previous.accountGeneration == activeNativeAccountGeneration) {
+                            val run = try { previous.execution?.begin() } catch (failure: Exception) {
+                                try { previous.execution?.close() } catch (_: Exception) { }
+                                nativeOwners.remove(set.id)
+                                throw failure
+                            }
+                            nativePending += PendingNativeRun(set, previous, observedCompletion, run)
+                            client.nativeRun = run
+                        } else {
                             try { previous.execution?.close() } catch (_: Exception) { }
                             nativeOwners.remove(set.id)
-                            throw failure
                         }
-                        nativePending += PendingNativeRun(set, previous, observedCompletion, run)
-                        client.nativeRun = run
-                    } else {
-                        try { previous.execution?.close() } catch (_: Exception) { }
-                        nativeOwners.remove(set.id)
                     }
                 }
             }
-        }
-        try {
             syncAdmitted(set, observedCompletion) { progress ->
                 if (activity != null) updateFolderActivity(activity, progress)
                 onProgress?.invoke(progress)
@@ -1820,12 +1820,14 @@ class SyncRepository internal constructor(
             override fun close() = scanAccess("close folder listing", prefix) { cursor.close() }
         }
         scanningCursor.trackedUse {
+            val childNames = mutableSetOf<String>()
             requireCompleteChildListing(scanAccess("read folder status", prefix) { it.extras })
             while (scanAccess("read folder listing", prefix) { it.moveToNext() }) {
                 currentCoroutineContext().ensureActive()
                 val id = scanAccess("read folder entry", prefix) { it.getString(0) }
                 val name = scanAccess("read folder entry", prefix) { it.getString(1) }
                     ?: error("Provider returned an unnamed document")
+                require('/' !in name) { "Provider returned a display name containing a path separator" }
                 if (reservedSegment(name)) {
                     val lowerName = name.lowercase()
                     if (onRecoveryDocument != null && (lowerName.startsWith(".centeralsync-backup-") ||
@@ -1836,6 +1838,7 @@ class SyncRepository internal constructor(
                     }
                     continue
                 }
+                check(childNames.add(name)) { "Folder contains duplicate document names" }
                 val path = if (prefix.isEmpty()) name else "$prefix/$name"
                 val mime = scanAccess("read folder entry", path) { it.getString(2) }
                 val modified = scanAccess("read folder entry", path) { it.getLong(3) }
@@ -1852,7 +1855,6 @@ class SyncRepository internal constructor(
             }
             requireCompleteChildListing(scanAccess("read folder status", prefix) { it.extras })
         }
-        check(output.map { it.path }.toSet().size == output.size) { "Folder contains duplicate document names" }
         return output
     }
 

@@ -92,7 +92,7 @@ fn unreadable_pending_list_preserves_rows_and_blocks_duplicate_creation() {
     let expected = pending_fixture(false);
     let mut state = state_with(&expected);
     observe(&mut state, Err("invalid pending store".into()));
-    assert_eq!(state.pending_setup.items, [expected.clone()]);
+    assert_eq!(state.pending_setup.items, std::slice::from_ref(&expected));
     assert!(!current(&state, &expected, Action::Retry));
     assert!(creation_block(&state, std::path::Path::new("/different/folder")).is_some());
     observe(&mut state, Ok(vec![expected.clone()]));
@@ -170,7 +170,10 @@ fn orphan_confirmation_rejects_canceled_and_recreated_intent_with_same_set() {
         0
     );
     assert!(state.pending_setup.operation.is_none());
-    assert_eq!(state.pending_setup.items, [replacement.clone()]);
+    assert_eq!(
+        state.pending_setup.items,
+        std::slice::from_ref(&replacement)
+    );
 
     drop(update(
         &mut state,
@@ -250,7 +253,7 @@ fn admitted_pending_operation_waits_for_matching_result_and_never_retries_automa
         if fails {
             assert!(outcome.contains("unknown operation outcome"));
             assert_eq!(take_completed_close(&mut state), None);
-            assert_eq!(state.pending_setup.items, [expected.clone()]);
+            assert_eq!(state.pending_setup.items, std::slice::from_ref(&expected));
         } else {
             assert!(outcome.contains("setup completed"));
             assert_eq!(take_completed_close(&mut state), Some(window));

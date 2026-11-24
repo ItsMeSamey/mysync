@@ -279,12 +279,32 @@ internal class FileTransferController(
         }
         val complete = CompletableFuture<Unit>()
         CompletableFuture.allOf(result, cancellation).whenComplete { _, failure ->
-            if (interruptsIo && !retiring.get()) cancelIo.set(false)
-            val errors = cancellation.join()
-            when {
-                failure != null -> complete.completeExceptionally(failure)
-                errors.isNotEmpty() -> complete.completeExceptionally(IllegalStateException(errors.joinToString(" ")))
-                else -> complete.complete(Unit)
+            val cleanupFailure = failure ?: cancellation.join().takeIf { it.isNotEmpty() }
+                ?.let { IllegalStateException(it.joinToString(" ")) }
+            fun finish(error: Throwable?) {
+                if (error == null) complete.complete(Unit) else complete.completeExceptionally(error)
+            }
+            // Document cancellation may finish off-worker. Serialize final publication
+            // with retirement's worker shutdown before completing the caller's future.
+            synchronized(this) {
+                val retiringOwner = retirement
+                if (retiringOwner != null) {
+                    retiringOwner.whenComplete { _, retirementFailure -> finish(cleanupFailure ?: retirementFailure) }
+                } else {
+                    try {
+                        worker.execute {
+                            try {
+                                if (interruptsIo && !retiring.get()) cancelIo.set(false)
+                                publish()
+                                finish(cleanupFailure)
+                            } catch (publicationFailure: Exception) {
+                                finish(cleanupFailure ?: publicationFailure)
+                            }
+                        }
+                    } catch (schedulingFailure: Exception) {
+                        finish(cleanupFailure ?: schedulingFailure)
+                    }
+                }
             }
         }
         return complete
@@ -330,7 +350,7 @@ internal class FileTransferController(
         val joined = CompletableFuture<TransferRetirement>()
         retirement = joined
         val cancellation = requestIoCancellation()
-        val cleanup = CompletableFuture<TransferRetirement>()
+        val cleanup = CompletableFuture<Pair<Thread, TransferRetirement>>()
         worker.execute {
             val errors = mutableListOf<String>()
             try {
@@ -372,7 +392,7 @@ internal class FileTransferController(
             runCatching { persistSelections() }.onFailure { errors += "History save: ${message(it)}" }
             publish()
             } catch (failure: Exception) { errors += "Worker cleanup: ${message(failure)}" }
-            finally { cleanup.complete(TransferRetirement(errors)) }
+            finally { cleanup.complete(Thread.currentThread() to TransferRetirement(errors)) }
         }
         worker.shutdown()
         CompletableFuture.runAsync {
@@ -382,7 +402,13 @@ internal class FileTransferController(
                     try { if (worker.awaitTermination(1, TimeUnit.DAYS)) break }
                     catch (_: InterruptedException) { interrupted = true }
                 }
-                val stopped = cleanup.join()
+                val (cleanupThread, stopped) = cleanup.join()
+                // Executor termination is signalled before its last worker returns from run().
+                // Join the thread that performed cleanup before releasing this actor's owner.
+                while (true) {
+                    try { cleanupThread.join(); break }
+                    catch (_: InterruptedException) { interrupted = true }
+                }
                 joined.complete(TransferRetirement(stopped.errors + cancellation.join()))
             } catch (failure: Exception) {
                 joined.completeExceptionally(failure)
@@ -514,9 +540,12 @@ internal class FileTransferController(
         }
     }
 
-    private fun ownsReceive(row: Row, session: String, transport: TransferTransport, owner: TransferOwner): Boolean =
+    private fun ownsSession(row: Row, session: String, transport: TransferTransport, owner: TransferOwner): Boolean =
         rows[row.id] === row && provider === transport && transport.owner == owner &&
-            row.session == session && !row.sessionClosed
+            row.session == session
+
+    private fun ownsReceive(row: Row, session: String, transport: TransferTransport, owner: TransferOwner): Boolean =
+        ownsSession(row, session, transport, owner) && !row.sessionClosed
 
     private fun handle(record: TransferEventRecord, event: JSONObject, receiveBatch: ReceiveBatch) {
         when (event.optString("type")) {
@@ -575,7 +604,10 @@ internal class FileTransferController(
                     }
                 } catch (failure: Exception) {
                     receiveBatch.discard(failure)
-                    if (!row.cancelled.get() && ownsReceive(row, boundSession, boundTransport, boundOwner)) fail(row, failure)
+                    // Outgoing Complete closes the session before settling its operation.
+                    // A settlement failure still belongs to this attempt and invalidates its timing.
+                    if (!row.cancelled.get() && ownsSession(row, boundSession, boundTransport, boundOwner) &&
+                        (!row.incoming || !row.sessionClosed)) fail(row, failure)
                 }
             }
             "session_changed" -> {
@@ -1004,9 +1036,17 @@ internal class FileTransferController(
         if (retiring.get()) return result.apply { completeExceptionally(IllegalStateException("Transfer worker is closing")) }
         try {
             worker.execute {
-                try { check(!retiring.get()); result.complete(action()) }
-                catch (failure: Exception) { globalError = message(failure); result.completeExceptionally(failure) }
-                finally { publish() }
+                try {
+                    check(!retiring.get())
+                    val value = action()
+                    // Completion callbacks can run inline and inspect the snapshot.
+                    publish()
+                    result.complete(value)
+                } catch (failure: Exception) {
+                    globalError = message(failure)
+                    try { publish() }
+                    finally { result.completeExceptionally(failure) }
+                }
             }
         } catch (failure: Exception) { result.completeExceptionally(failure) }
         return result

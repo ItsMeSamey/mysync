@@ -589,7 +589,7 @@ impl IncomingPeer {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "physical-android-proof"))]
 #[derive(Default)]
 struct OrderlyTestShutdown {
     destroy_started: bool,
@@ -598,7 +598,7 @@ struct OrderlyTestShutdown {
     swarm_join: Option<Result<(), String>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "physical-android-proof"))]
 async fn cache_owned_test_join(
     task: &mut tokio::task::JoinHandle<()>,
     result: &mut Option<Result<(), String>>,
@@ -623,9 +623,9 @@ pub struct Swarm {
     swarm_task: tokio::task::JoinHandle<()>,
     connection_task: tokio::task::JoinHandle<()>,
     outgoing_bytes: Arc<Semaphore>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "physical-android-proof"))]
     orderly_test_shutdown: AsyncMutex<OrderlyTestShutdown>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "physical-android-proof"))]
     connection_child_join_errors: Arc<Mutex<Vec<String>>>,
 }
 
@@ -818,7 +818,7 @@ impl Swarm {
     /// Begin ordinary destruction while the Provider still consumes network
     /// events. An interrupted destroy receipt is retained as unknown, not retried
     /// into an inferred success from the actor later disappearing.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "physical-android-proof"))]
     pub(crate) async fn request_orderly_shutdown_for_test(&self) -> Result<(), String> {
         close_all_connection_admission(&self.connections);
         let mut progress = self.orderly_test_shutdown.lock().await;
@@ -840,7 +840,7 @@ impl Swarm {
 
     /// Join the original tasks after event consumers ended naturally and their
     /// Swarm references were released. No forced abort or replacement task.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "physical-android-proof"))]
     pub(crate) async fn shutdown_owned_orderly_for_test(&mut self) -> Result<(), String> {
         let mut progress = self.orderly_test_shutdown.lock().await;
         match &progress.destroy_result {
@@ -865,6 +865,31 @@ impl Swarm {
         } else {
             Err(errors.join("; "))
         }
+    }
+
+    /// Prepare explicit physical qualification shutdown while the Provider still
+    /// drains network events. Finished handles are only an ordering barrier:
+    /// join_qualification_shutdown must still verify their original results.
+    #[cfg(feature = "physical-android-proof")]
+    #[doc(hidden)]
+    pub async fn prepare_qualification_shutdown(&self) -> Result<(), String> {
+        self.request_orderly_shutdown_for_test().await?;
+        // A connection child can be waiting to publish Disconnected behind
+        // accepted frames. Retiring its consumer first could strand that child.
+        // Cancellation retains the destroy receipt and both original handles.
+        while !self.connection_task.is_finished() || !self.swarm_task.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
+    /// Join the exact network tasks after Provider retirement and exclusive
+    /// ownership. Errors (including child panic/cancellation) remain failures;
+    /// an interrupted join retains its handle and any earlier cached result.
+    #[cfg(feature = "physical-android-proof")]
+    #[doc(hidden)]
+    pub async fn join_qualification_shutdown(&mut self) -> Result<(), String> {
+        self.shutdown_owned_orderly_for_test().await
     }
 
     #[cfg(test)]
@@ -1185,13 +1210,18 @@ impl Swarm {
             .ok_or_else(|| "peer connection was closed or replaced".to_string())?;
         let byte_permits = u32::try_from(bytes.len().max(1))
             .map_err(|_| "peer frame exceeds queue byte budget".to_string())?;
-        let byte_permit = tokio::time::timeout(
-            PEER_SEND_TIMEOUT,
-            self.outgoing_bytes.clone().acquire_many_owned(byte_permits),
-        )
-        .await
-        .map_err(|_| "peer send byte budget timed out".to_string())?
-        .map_err(|_| "peer send byte budget is unavailable".to_string())?;
+        // The byte budget is shared across peers. Retirement of this writer
+        // must wake its blocked sends even when other peers hold all capacity.
+        let byte_permit = tokio::select! {
+            biased;
+            _ = sender.closed() => return Err("peer connection closed".into()),
+            result = tokio::time::timeout(
+                PEER_SEND_TIMEOUT,
+                self.outgoing_bytes.clone().acquire_many_owned(byte_permits),
+            ) => result
+                .map_err(|_| "peer send byte budget timed out".to_string())?
+                .map_err(|_| "peer send byte budget is unavailable".to_string())?,
+        };
         if !self.is_current_generation(&peer, generation) {
             return Err("peer connection was closed or replaced".into());
         }
@@ -1348,9 +1378,9 @@ async fn start_with_config(
         bytes: Arc::new(Semaphore::new(NETWORK_INCOMING_QUEUE_BYTES)),
     };
     let outgoing_bytes = Arc::new(Semaphore::new(NETWORK_OUTGOING_QUEUE_BYTES));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "physical-android-proof"))]
     let connection_child_join_errors = Arc::new(Mutex::new(Vec::new()));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "physical-android-proof"))]
     let child_join_errors = connection_child_join_errors.clone();
     let connection_task = tokio::spawn(async move {
         // Dropping the accept task also aborts its connection tasks. Never
@@ -1366,16 +1396,16 @@ async fn start_with_config(
                     );
                 }
                 result = tasks.join_next(), if !tasks.is_empty() => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "physical-android-proof"))]
                     if let Some(Err(error)) = result {
                         child_join_errors.lock().unwrap_or_else(|error| error.into_inner()).push(error.to_string());
                     }
-                    #[cfg(not(test))]
+                    #[cfg(not(any(test, feature = "physical-android-proof")))]
                     let _ = result;
                 }
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "physical-android-proof"))]
         while let Some(result) = tasks.join_next().await {
             if let Err(error) = result {
                 child_join_errors
@@ -1398,9 +1428,9 @@ async fn start_with_config(
         swarm_task: swarm_task.into_inner(),
         connection_task,
         outgoing_bytes,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "physical-android-proof"))]
         orderly_test_shutdown: AsyncMutex::new(OrderlyTestShutdown::default()),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "physical-android-proof"))]
         connection_child_join_errors,
     }))
 }

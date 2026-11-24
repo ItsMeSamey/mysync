@@ -12,6 +12,8 @@ import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import android.system.Os
+import android.system.OsConstants
 import com.smallthingz.centeral.managedsync.ManagedSafRoots
 import java.io.File
 import java.util.concurrent.Callable
@@ -31,8 +33,32 @@ import org.robolectric.shadows.ShadowContentResolver
  * These cases do not establish Binder grants, a physical picker, Foundation output or UI wiring. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, manifest = Config.NONE,
-    shadows = [OwnedSafDescriptorShadowLinux::class, OwnedSafDescriptorShadowPfd::class])
+    shadows = [OwnedSafDescriptorShadowLinux::class, OwnedSafDescriptorShadowPfd::class,
+        OwnedSafDescriptorShadowResolverPfd::class])
 class SafLiveFolderAdapterTest {
+    @Test fun resolverDescriptorBridgePreservesActualSeekReadEofAndClose() = fixture { f ->
+        f.offMain {
+            val uri = DocumentsContract.buildDocumentUriUsingTree(TREE, FILE_ID)
+            val descriptor = checkNotNull(f.app.contentResolver.openFileDescriptor(uri, "r"))
+            descriptor.use {
+                val fd = descriptor.fileDescriptor
+                assertTrue("Resolver must expose a live provider descriptor", fd.valid())
+                assertSame("Resolver wrapping must retain the registered descriptor",
+                    f.provider.descriptors.single().fileDescriptor, fd)
+                assertEquals(5L, descriptor.statSize)
+                assertEquals(2L, Os.lseek(fd, 2, OsConstants.SEEK_SET))
+                val bytes = ByteArray(8)
+                assertEquals(3, Os.read(fd, bytes, 0, bytes.size))
+                assertArrayEquals(byteArrayOf(3, 4, 5), bytes.copyOf(3))
+                assertEquals("EOF must come from an actual descriptor read", 0,
+                    Os.read(fd, bytes, 0, bytes.size))
+                descriptor.checkError()
+            }
+            assertFalse("Closing the resolver owner must close the provider descriptor",
+                f.provider.descriptors.single().fileDescriptor.valid())
+        }
+    }
+
     @Test fun readOnlyResolverListsOpaqueHandlesAndReadsActualSeekedBytes() = fixture { f ->
         val before = f.grants()
         val listed = f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle)) as SafLiveFolderResult.Directory
@@ -41,7 +67,9 @@ class SafLiveFolderAdapterTest {
         assertEquals("sample.bin", file.name)
         assertFalse(file.handle.contains("content:"))
         assertNotEquals(FILE_ID, file.handle)
-        val result = f.run(SafLiveFolderOperation.Read(file.handle, 2, 16)) as SafLiveFolderResult.Bytes
+        val outcome = f.run(SafLiveFolderOperation.Read(file.handle, 2, 16))
+        assertTrue("Seeked read must return Bytes; received $outcome", outcome is SafLiveFolderResult.Bytes)
+        val result = outcome as SafLiveFolderResult.Bytes
         assertArrayEquals(byteArrayOf(3, 4, 5), result.data)
         assertTrue(result.eof)
         assertNull(result.failure)
@@ -94,7 +122,9 @@ class SafLiveFolderAdapterTest {
     @Test fun reliablePipePartialFailureDoesNotBecomeEofOrCompleteRange() = fixture { f ->
         val item = (f.run(SafLiveFolderOperation.ListDirectory(f.adapter.rootHandle)) as SafLiveFolderResult.Directory).entries.single()
         f.provider.pipeError = true
-        val result = f.run(SafLiveFolderOperation.Read(item.handle, 0, 8)) as SafLiveFolderResult.Bytes
+        val outcome = f.run(SafLiveFolderOperation.Read(item.handle, 0, 8))
+        assertTrue("Partial pipe read must return Bytes; received $outcome", outcome is SafLiveFolderResult.Bytes)
+        val result = outcome as SafLiveFolderResult.Bytes
         assertArrayEquals(byteArrayOf(1, 2, 3), result.data)
         assertFalse(result.eof)
         assertEquals(SafLiveFolderProblem.ProviderFailure, result.failure)

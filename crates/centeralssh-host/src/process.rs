@@ -23,12 +23,21 @@ pub(crate) struct OwnedProcess {
     changed: tokio::signal::unix::Signal,
 }
 
+#[derive(Debug)]
+pub(crate) enum SpawnError {
+    Settled(io::Error),
+    Unresolved(io::Error),
+}
+
 impl OwnedProcess {
-    pub(crate) async fn spawn(mut command: Command) -> io::Result<(Self, ShellOutput)> {
+    pub(crate) async fn spawn(mut command: Command) -> Result<(Self, ShellOutput), SpawnError> {
         // Register before spawning/probing so an immediate exit cannot lose its wakeup.
         #[cfg(unix)]
-        let changed = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
-        let output = configure_output(&mut command).await?;
+        let changed = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+            .map_err(SpawnError::Settled)?;
+        let output = configure_output(&mut command)
+            .await
+            .map_err(SpawnError::Settled)?;
         command
             .env("TERM", "xterm-256color")
             .env("CENTERALSSH", "1")
@@ -53,7 +62,9 @@ impl OwnedProcess {
         let child = wrapped.spawn();
         // Command retains custom Stdio handles for reuse. Release those writers now.
         drop(wrapped);
-        let child = child?;
+        // Tokio may fail registering stdio or a reaper after creating the child.
+        // Windows Job setup can also fail after process creation.
+        let child = child.map_err(SpawnError::Unresolved)?;
         #[cfg(unix)]
         let leader = child
             .id()

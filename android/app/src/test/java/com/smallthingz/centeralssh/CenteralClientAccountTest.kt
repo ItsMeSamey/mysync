@@ -145,9 +145,15 @@ class CenteralClientAccountTest {
         assertEquals(listOf("register_app", "register_tunnel"), provider.mutations.map { it.operation })
         assertTrue(provider.mutations.all { it.account == accountA })
         assertFalse(provider.mutations.any { it.operation == "register_resource" || it.operation == "kv_put" })
-        assertTrue(provider.calls.all {
-            it.method == "request_for_account" && it.account == accountA && it.providerGeneration == null
-        })
+        provider.calls.forEach {
+            assertEquals(accountA, it.account)
+            if (it.operation == "get_identity") {
+                assertEquals("request_for_account", it.method)
+                assertNull(it.providerGeneration)
+            } else {
+                assertOwnerScoped(listOf(it), accountA)
+            }
+        }
     }
 
     @Test
@@ -459,7 +465,11 @@ class CenteralClientAccountTest {
         val publication = client.preparePublication(PublishedService("saved-service", "Shell", "127.0.0.1", 47123),
             ownerA, ControlledHostEndpoint(47123, capability))
         provider.after = { if (it.operation == "register_tunnel") provider.generation = "e".repeat(64) }
-        assertTrue(failure { client.publish(publication) }.message.orEmpty().contains("restarted"))
+        val rejected = failure { client.publish(publication) } as ProviderRequestFailure
+        assertEquals("provider_changed", rejected.code)
+        assertEquals("register_resource", provider.calls.last().operation)
+        assertEquals(providerGeneration, provider.calls.last().providerGeneration)
+        assertFalse(provider.mutations.any { it.operation == "register_resource" })
         assertNull(publication.confirmedProviderGeneration)
         assertNull(provider.controlledEndpoint)
         assertFalse(provider.mutations.any { it.operation == "kv_put" })
@@ -472,12 +482,30 @@ class CenteralClientAccountTest {
     }
 
     @Test
+    fun legacyUnpublishCannotRemoveTunnelOnAReplacementProvider() {
+        val provider = Provider()
+        provider.tunnels.put(JSONObject().put("id", "saved-service"))
+        provider.after = { call ->
+            if (call.operation == "list_tunnels") provider.generation = "e".repeat(64)
+        }
+
+        val rejected = failure { provider.client().unpublish("saved-service", ownerA) } as ProviderRequestFailure
+
+        assertEquals("provider_changed", rejected.code)
+        val removal = provider.calls.last()
+        assertEquals("remove_tunnel", removal.operation)
+        assertOwnerScoped(listOf(removal), accountA)
+        assertEquals(listOf("register_app"), provider.mutations.map { it.operation })
+    }
+
+    @Test
     fun absentMalformedOrStaleGenerationNeverBlindlyPublishes() {
         for (generation in listOf(null, "", "not-a-generation", "A".repeat(64))) {
-            val provider = Provider().apply { this.generation = generation }
+            val provider = Provider()
             val client = provider.client()
             val publication = client.preparePublication(PublishedService("saved-service", "Shell", "127.0.0.1", 47123),
                 ownerA, ControlledHostEndpoint(47123, capability))
+            provider.generation = generation
             assertTrue(failure { client.publish(publication) }.message.orEmpty().contains("Update Centeral"))
             assertTrue(provider.mutations.isEmpty())
             assertNull(provider.controlledEndpoint)

@@ -602,6 +602,7 @@ async fn hosted_spawn_failure_never_acknowledges_successful_cleanup() {
     ))
     .await
     .unwrap();
+    let completion = host.completion();
     let result = tokio::time::timeout(
         Duration::from_secs(20),
         AssertUnwindSafe(async {
@@ -618,19 +619,20 @@ async fn hosted_spawn_failure_never_acknowledges_successful_cleanup() {
             )
             .await?;
             let frame = host_control::read_control_frame(&mut control).await?;
-            assert!(matches!(
-                frame,
-                Some(ControlFrame::CleanupComplete { error: Some(_), .. })
-            ));
+            assert!(
+                frame.is_none(),
+                "an unresolved wrapped spawn must close without a cleanup receipt"
+            );
             Ok::<_, io::Error>(())
         })
         .catch_unwind(),
     )
     .await;
-    assert!(
-        host.shutdown().await.is_err(),
-        "spawn uncertainty is retained by host shutdown"
-    );
+    let shutdown = host.shutdown().await;
+    let error = shutdown
+        .expect_err("spawn uncertainty is retained by host shutdown")
+        .to_string();
+    assert_eq!(*completion.borrow(), Some(Err(error)));
     result.unwrap().unwrap().unwrap();
 }
 

@@ -294,12 +294,12 @@ impl PacketPolicy<'_> {
             ));
         }
         ipv6_transport(quoted, true)?;
-        let quoted_source = IpAddr::V6(Ipv6Addr::from(
-            <[u8; 16]>::try_from(&quoted[8..24]).unwrap(),
-        ));
-        let quoted_destination = IpAddr::V6(Ipv6Addr::from(
-            <[u8; 16]>::try_from(&quoted[24..40]).unwrap(),
-        ));
+        let mut quoted_source = [0; 16];
+        quoted_source.copy_from_slice(&quoted[8..24]);
+        let quoted_source = IpAddr::V6(Ipv6Addr::from(quoted_source));
+        let mut quoted_destination = [0; 16];
+        quoted_destination.copy_from_slice(&quoted[24..40]);
+        let quoted_destination = IpAddr::V6(Ipv6Addr::from(quoted_destination));
         let (client, remote, quoted_direction) = match direction {
             PacketDirection::ToClient => (
                 quoted_source,
@@ -399,7 +399,8 @@ fn ipv6_transport(packet: &[u8], quoted: bool) -> Result<bool, VpnError> {
                 (128 | 129, 0) => {}
                 (1, 0..=7) | (2, 0) | (3, 0..=1) | (4, 0..=2) if !quoted => {
                     if payload[0] == 2
-                        && u32::from_be_bytes(payload[4..8].try_into().unwrap()) < 1280
+                        && u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]])
+                            < 1280
                     {
                         return Err(VpnError::Packet("Packet Too Big MTU below IPv6 minimum"));
                     }

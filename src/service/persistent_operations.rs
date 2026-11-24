@@ -709,10 +709,12 @@ impl CenteralService {
             }
             intent
         };
-        let forward_id = operation
-            .forward_id
-            .clone()
-            .expect("validated operation has identity");
+        let Some(forward_id) = operation.forward_id.clone() else {
+            return rejected(
+                "operation_state",
+                "persistent forward operation has no listener identity",
+            );
+        };
         if let Some(actual) = self.persistent_listener_get(app_id, &forward_id, transport) {
             if !forward_matches(&operation, &actual) {
                 return rejected(
@@ -1025,10 +1027,12 @@ impl CenteralService {
                 generic,
             );
         }
-        let forward_id = operation
-            .forward_id
-            .clone()
-            .expect("validated operation has identity");
+        let Some(forward_id) = operation.forward_id.clone() else {
+            return rejected(
+                "operation_state",
+                "persistent forward operation has no listener identity",
+            );
+        };
         let previous_phase = operation.phase;
         if operation.phase == Phase::Pending
             && self

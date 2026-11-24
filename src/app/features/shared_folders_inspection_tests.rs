@@ -461,11 +461,24 @@ async fn closing_waits_for_original_inspection_chooser_without_retiring_saved_de
         }
     });
     let original_id = original.id();
-    *owner.actor.lock().await = Some(original);
+    *owner
+        .actor
+        .get()
+        .expect("initialized test actor slot")
+        .lock()
+        .await = Some(original);
     let entered_pending = entering.await.unwrap();
     owner.request_stop();
     let pending = owner.join().await;
-    let still_owned = owner.actor.lock().await.as_ref().map(|task| task.id()) == Some(original_id);
+    let still_owned = owner
+        .actor
+        .get()
+        .expect("initialized test actor slot")
+        .lock()
+        .await
+        .as_ref()
+        .map(|task| task.id())
+        == Some(original_id);
     let chooser_still_pending = owner.stops.lock().unwrap().inspection_picker;
     // Release and join before assertions, including if the first observation failed.
     let released = release.send(None).is_ok();
@@ -477,7 +490,17 @@ async fn closing_waits_for_original_inspection_chooser_without_retiring_saved_de
         "Recovery inspection is waiting for the system folder chooser. Cancel the chooser to continue closing Centeral."));
     assert_eq!(selected, Ok(None));
     assert!(!owner.stops.lock().unwrap().inspection_picker);
-    assert!(owner.actor.lock().await.is_none() && joined.tasks_joined && !joined.actor_running);
+    assert!(
+        owner
+            .actor
+            .get()
+            .expect("initialized test actor slot")
+            .lock()
+            .await
+            .is_none()
+            && joined.tasks_joined
+            && !joined.actor_running
+    );
     assert!(
         joined.can_release_current_owner() && !joined.fully_closed(),
         "joining the new chooser task must keep the saved recovery obligation distinct"

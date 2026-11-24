@@ -764,7 +764,7 @@ async fn process(
             .map_err(|_| "Upload storage unavailable")?;
         let store = store.as_mut().ok_or("Upload capability unavailable")?;
         match command {
-            upload::Command::Capabilities => unreachable!(),
+            upload::Command::Capabilities => Err("Invalid upload storage command".into()),
             upload::Command::Get { operation } => {
                 if operation < request.id && store.not_admitted(&binding, operation) {
                     Ok(upload::Reply::NotAdmitted {

@@ -207,6 +207,61 @@ async fn endpoint(swarm: &Swarm, listener: bool) -> Result<SocketAddrV4, String>
     }
 }
 
+// Choose only where to bind our fixture sockets. The transport still chooses
+// its own route, and must deliver a successful ping to the chosen alias.
+fn fixture_alias_ip(
+    advertised: impl Iterator<Item = (Ipv4Addr, u16)>,
+    port: u16,
+    interfaces: &[(IpAddr, IpAddr, bool)],
+) -> Option<Ipv4Addr> {
+    advertised
+        .filter(|(ip, hinted_port)| {
+            *hinted_port == port
+                && ip.is_private()
+                && interfaces.iter().any(|&(address, netmask, internal)| {
+                    !internal
+                        && address == IpAddr::V4(*ip)
+                        && matches!(netmask, IpAddr::V4(mask) if u32::from(mask) != 0
+                            && (!u32::from(mask)).wrapping_add(1).is_power_of_two())
+                })
+        })
+        .map(|(ip, _)| ip)
+        .min()
+}
+
+#[test]
+fn multihomed_alias_selection_uses_the_lowest_eligible_owned_address() {
+    let first = Ipv4Addr::new(172, 26, 91, 245);
+    let second = Ipv4Addr::new(172, 31, 0, 94);
+    let internal = Ipv4Addr::new(10, 0, 0, 1);
+    let wrong_port = Ipv4Addr::new(10, 0, 1, 1);
+    let unowned = Ipv4Addr::new(10, 0, 2, 1);
+    let mask = IpAddr::V4(Ipv4Addr::new(255, 255, 255, 0));
+    let mut interfaces = [
+        (second.into(), mask, false),
+        (internal.into(), mask, true),
+        (wrong_port.into(), mask, false),
+        (first.into(), mask, false),
+    ];
+    let hints = [
+        (second, 7),
+        (internal, 7),
+        (wrong_port, 8),
+        (unowned, 7),
+        (first, 7),
+    ];
+    assert_eq!(
+        fixture_alias_ip(hints.into_iter(), 7, &interfaces),
+        Some(first)
+    );
+    interfaces.reverse();
+    assert_eq!(
+        fixture_alias_ip(hints.into_iter().rev(), 7, &interfaces),
+        Some(first)
+    );
+    assert_eq!(fixture_alias_ip(hints.into_iter(), 9, &interfaces), None);
+}
+
 impl Fixture {
     async fn exercise(&mut self) -> Result<(), String> {
         self.nodes.push(Node::begin(0xd1, 0xf1));
@@ -245,23 +300,18 @@ impl Fixture {
         // not a captured authenticated server advertisement. Actual preferred
         // probing is observed below; dependency-private selection is separate.
         let candidate_hints = server.handle.dht().noise_addresses4(advertised_port).await;
-        let mut eligible = candidate_hints.iter().filter_map(|address| {
-            let ip: Ipv4Addr = address.host.parse().ok()?;
-            if !ip.is_private() || address.port != advertised_port { return None; }
-            interfaces.iter().any(|interface| !interface.internal && interface.address == IpAddr::V4(ip)
-                && matches!(interface.netmask, IpAddr::V4(mask) if u32::from(mask) != 0 && (!u32::from(mask)).wrapping_add(1).is_power_of_two()))
-                .then_some(ip)
-        }).collect::<Vec<_>>();
-        eligible.sort();
-        eligible.dedup();
-        // The private dependency selector is intentionally not copied here.
-        // Ambiguous fixture inputs fail rather than force or guess its route.
-        let [ip] = eligible.as_slice() else {
-            return Err(format!(
-                "single eligible private-interface prerequisite unavailable: {eligible:?}"
-            ));
-        };
-        let ip = *ip;
+        let local_interfaces = interfaces
+            .iter()
+            .map(|interface| (interface.address, interface.netmask, interface.internal))
+            .collect::<Vec<_>>();
+        let ip = fixture_alias_ip(
+            candidate_hints
+                .iter()
+                .filter_map(|address| Some((address.host.parse().ok()?, address.port))),
+            advertised_port,
+            &local_interfaces,
+        )
+        .ok_or("no eligible advertised private-interface address for owned fixture aliases")?;
         // Reserve the fixed preferred port first; a prior ephemeral alias could
         // otherwise consume the same free private-interface port itself.
         self.aliases.push(

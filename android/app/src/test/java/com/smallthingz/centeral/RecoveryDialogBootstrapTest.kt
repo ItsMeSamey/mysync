@@ -12,15 +12,9 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.AnnotatedString
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.job
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -584,18 +578,23 @@ class RecoveryDialogBootstrapTest {
     }
 
     private fun withActivity(block: (ActivityController<MainActivity>, AccountOperationOwner<Any>) -> Unit) {
-        resetProcessAccountOwner()
         clearPendingProviderReady()
         NoNativeLibrary.gate.set(null)
         NoNativeLibrary.restoreCalls.set(0)
         NoNativeLibrary.joinCalls.set(0)
-        val fixtureApplication = org.robolectric.RuntimeEnvironment.getApplication()
+        val fixtureApplication = org.robolectric.RuntimeEnvironment.getApplication() as CenteralApplication
+        val fixtureOwners = MainActivityProcessFixture(fixtureApplication)
         val controller = Robolectric.buildActivity(MainActivity::class.java)
         var nativeBridgeFixture: AutoCloseable? = null
+        var activitySetupEntered = false
+        var activityReady = false
         var primaryFailure: Throwable? = null
         try {
             nativeBridgeFixture = installFixtureRustBridge()
+            fixtureOwners.acquire()
+            activitySetupEntered = true
             controller.setup().visible()
+            activityReady = true
             val owner = processAccountOwner()
             awaitFrame(controller, "initial signed-out Bootstrap completion") {
                 owner.snapshot().operation == null && owner.snapshot().identity?.let {
@@ -611,19 +610,20 @@ class RecoveryDialogBootstrapTest {
             val compositionCleanupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
             var fixtureRecomposers = emptyList<androidx.compose.runtime.Recomposer>()
             var cleanupFailure: Throwable? = null
-            var recoveryOwnerJoined = false
             for (cleanup in listOf<() -> Unit>(
-                { fixtureRecomposers = captureFixtureRecomposers(controller.get().window.decorView) },
-                { controller.close() },
+                {
+                    if (activitySetupEntered) {
+                        val decor = controller.get().window.decorView
+                        if (activityReady || roots(decor).isNotEmpty()) {
+                            fixtureRecomposers = captureFixtureRecomposers(decor)
+                        }
+                    }
+                },
+                { if (activitySetupEntered) controller.close() },
                 { awaitFixtureCompositionShutdown(fixtureRecomposers, compositionCleanupDeadline) },
                 {
-                    check(cleanupFailure == null) { "Activity and Compose must close before recovery fixture cleanup" }
-                    resetFixtureRemovalRecovery(fixtureApplication)
-                    recoveryOwnerJoined = true
-                },
-                {
-                    check(recoveryOwnerJoined) { "Recovery worker must join before account owner reset" }
-                    resetProcessAccountOwner()
+                    check(cleanupFailure == null) { "Activity and Compose must close before process fixture cleanup" }
+                    fixtureOwners.close()
                 },
                 { clearPendingProviderReady() },
                 {
@@ -649,38 +649,6 @@ class RecoveryDialogBootstrapTest {
     private fun processAccountOwner(): AccountOperationOwner<Any> = requireNotNull(
         ReflectionHelpers.getStaticField<AccountOperationOwner<*>?>(
             Class.forName("com.smallthingz.centeral.ProcessAccountOperations"), "owner")) as AccountOperationOwner<Any>
-
-    private fun resetProcessAccountOwner() {
-        val singleton = Class.forName("com.smallthingz.centeral.ProcessAccountOperations")
-        ReflectionHelpers.getStaticField<AccountOperationOwner<*>?>(singleton, "owner")?.let {
-            it.close()
-            val worker = ReflectionHelpers.getField<ExecutorService>(it, "worker")
-            assertTrue("Account worker must be joined", worker.awaitTermination(3, TimeUnit.SECONDS))
-        }
-        ReflectionHelpers.setStaticField(singleton, "owner", null)
-        ReflectionHelpers.setStaticField(singleton, "filesPath", null)
-    }
-
-    private fun resetFixtureRemovalRecovery(fixtureApplication: android.app.Application) {
-        val singleton = com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryModel::class.java
-        val model = ReflectionHelpers.getStaticField<com.smallthingz.centeral.managedsync.ManagedRemovalRecoveryModel?>(
-            singleton, "instance")
-        val application = ReflectionHelpers.getStaticField<CenteralApplication?>(singleton, "application")
-        if (model == null) {
-            check(application == null) { "Recovery Application exists without its owner" }
-            return
-        }
-        check(application === fixtureApplication) { "Recovery fixture Application ownership changed" }
-        check(model.state.value.active == null) { "Accepted removal recovery must finish before fixture cleanup" }
-        val scope = ReflectionHelpers.getField<CoroutineScope>(model, "scope")
-        runBlocking { withTimeout(3_000) { scope.coroutineContext.job.cancelAndJoin() } }
-        check(ReflectionHelpers.getStaticField<Any?>(singleton, "instance") === model &&
-            ReflectionHelpers.getStaticField<Any?>(singleton, "application") === application) {
-            "Recovery singleton ownership changed before fixture reset"
-        }
-        ReflectionHelpers.setStaticField(singleton, "instance", null)
-        ReflectionHelpers.setStaticField(singleton, "application", null)
-    }
 
     private fun clearPendingProviderReady() {
         ReflectionHelpers.getStaticField<AtomicReference<String?>>(

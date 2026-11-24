@@ -105,10 +105,10 @@ pub(super) fn admission_state(state: &State) -> AdmissionState {
 
 pub(super) fn invalidate_if_changed(state: &mut State, before: AdmissionState) {
     if before != admission_state(state) {
-        state.semantic_revision = state
-            .semantic_revision
-            .checked_add(1)
-            .expect("file transfer semantic revision exhausted");
+        match state.semantic_revision.checked_add(1) {
+            Some(revision) => state.semantic_revision = revision,
+            None => state.exhaust_admission("File transfer action identities are exhausted."),
+        }
     }
 }
 
@@ -179,6 +179,9 @@ pub(super) fn picker_operation_enabled(state: &State, operation: &PickOperation)
 /// Shared by ordinary UI reduction and assistive dispatch. The worker remains the
 /// final authority; stale visible actions must be rejected before opening a picker.
 pub(super) fn action_enabled(state: &State, action: &Action) -> bool {
+    if state.identity_exhausted {
+        return false;
+    }
     if matches!(action, Action::CloseRecipients) {
         return state.recipient_menu;
     }
@@ -242,7 +245,7 @@ pub(super) fn action_enabled(state: &State, action: &Action) -> bool {
                             }
                         })
                 }
-                _ => unreachable!(),
+                _ => false,
             };
         }
         _ => {}

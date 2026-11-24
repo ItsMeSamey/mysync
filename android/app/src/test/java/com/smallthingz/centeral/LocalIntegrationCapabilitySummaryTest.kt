@@ -108,6 +108,7 @@ class LocalIntegrationCapabilitySummaryTest {
         var renderedScale = 0f
         var renderedDark = false
         var host: ComposeView? = null
+        val composition = OwnedComposeFixture(controller.get(), "SavedCapabilitySummary")
         var primary: Throwable? = null
         fun roots(view: View): List<ViewRootForTest> = buildList {
             fun visit(current: View) {
@@ -143,13 +144,37 @@ class LocalIntegrationCapabilitySummaryTest {
                 lastGeometry = geometry
                 Thread.sleep(2)
             } while (System.nanoTime() < deadline)
-            fail("Saved capability presentation did not settle: $expected")
+            val decor = controller.get().window.decorView
+            val views = roots(decor).flatMap { root -> generateSequence(root.view) { it.parent as? View }.toList() }
+            val diagnostic = "expected=$expected; labels=${labels()}; " +
+                "requestedScale=${scale.value}, renderedScale=$renderedScale; " +
+                "requestedDark=${dark.value}, renderedDark=$renderedDark; ${composition.diagnostics()}; " +
+                "views=${views.map { view -> listOf(view.javaClass.simpleName, view.width, view.height,
+                    view.measuredWidth, view.measuredHeight, view.isLayoutRequested) }}"
+            val failure = AssertionError("Saved capability presentation did not settle: $diagnostic")
+            runCatching {
+                System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() }?.let { directory ->
+                    val prefix = "local-saved-capabilities-${if (dark.value) "dark" else "light"}-360x480-${scale.value.toInt()}x-unsettled"
+                    java.nio.file.Files.writeString(File(directory, "$prefix.txt").toPath(), diagnostic,
+                        java.nio.file.StandardOpenOption.CREATE_NEW)
+                    val bitmap = Bitmap.createBitmap(360, 480, Bitmap.Config.ARGB_8888)
+                    try {
+                        decor.draw(Canvas(bitmap))
+                        java.nio.file.Files.newOutputStream(File(directory, "$prefix.png").toPath(),
+                            java.nio.file.StandardOpenOption.CREATE_NEW).use {
+                            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                        }
+                    } finally { bitmap.recycle() }
+                }
+            }.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
         }
         try {
             ShadowChoreographer.setPaused(true)
             ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
             val activity = controller.setup().visible().get()
             host = ComposeView(activity).also { view ->
+                composition.install(view)
                 activity.setContentView(view)
                 view.setContent {
                     CompositionLocalProvider(LocalDensity provides Density(1f, scale.value)) {
@@ -225,7 +250,7 @@ class LocalIntegrationCapabilitySummaryTest {
                 }
                 System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() }?.let { directory ->
                     val file = File(directory, "local-saved-capabilities-${if (night) "dark" else "light"}-360x480-${font.toInt()}x.png")
-                    file.parentFile.mkdirs(); check(!file.exists())
+                    requireNotNull(file.parentFile).mkdirs(); check(!file.exists())
                     val bitmap = Bitmap.createBitmap(360, 480, Bitmap.Config.ARGB_8888)
                     try {
                         activity.window.decorView.draw(Canvas(bitmap))
@@ -245,6 +270,7 @@ class LocalIntegrationCapabilitySummaryTest {
             fun cleanup(action: () -> Unit) { runCatching(action).exceptionOrNull()?.let(failures::add) }
             cleanup { host?.disposeComposition() }
             cleanup { controller.pause().stop().destroy() }
+            cleanup { composition.close() }
             cleanup { ShadowChoreographer.setFrameDelay(delay) }
             cleanup { ShadowChoreographer.setPaused(paused) }
             if (primary != null) failures.forEach { primary!!.addSuppressed(it) }

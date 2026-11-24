@@ -975,12 +975,17 @@ impl CenteralService {
                 .filter(|stored| {
                     stored.remote_may_own_socket
                         && stored.device == device
-                        && stored.local.as_ref().is_some_and(SocketJoin::confirms_join)
                         && (!stored.peer_received_local_join || stored.remote.is_none())
                 })
-                .cloned()
+                .filter_map(|stored| {
+                    let local = stored
+                        .local
+                        .as_ref()
+                        .filter(|local| local.confirms_join())?;
+                    Some((stored.clone(), local.clone()))
+                })
                 .collect();
-            for stored in records {
+            for (stored, local) in records {
                 if Instant::now() >= deadline {
                     break;
                 }
@@ -988,11 +993,6 @@ impl CenteralService {
                 if service.tcp_v2_cleanup_binding(&owner) != Some(binding) {
                     break;
                 }
-                let local = owner
-                    .local
-                    .borrow()
-                    .clone()
-                    .expect("selected joined record");
                 if !matches!(
                     tokio::time::timeout_at(
                         deadline,
@@ -1183,14 +1183,12 @@ impl CenteralService {
         if stored.generation != owner.stored.generation {
             return Err("TCP admission identity changed".into());
         }
-        let previous = stored.remote_may_own_socket;
+        let previous = stored.clone();
         stored.remote_may_own_socket = true;
         if let Err(error) = self.persist(&state) {
             state
                 .tcp_v2_sessions
-                .get_mut(&owner.stored.session.id)
-                .expect("record held under state")
-                .remote_may_own_socket = previous;
+                .insert(owner.stored.session.id.clone(), previous);
             return Err(error);
         }
         owner.request_attempted.store(true, Ordering::Release);
@@ -1207,14 +1205,12 @@ impl CenteralService {
         {
             return Err("TCP acknowledgement precedes local join".into());
         }
-        let previous = record.peer_received_local_join;
+        let previous = record.clone();
         record.peer_received_local_join = true;
         if let Err(error) = self.persist(&state) {
             state
                 .tcp_v2_sessions
-                .get_mut(&owner.stored.session.id)
-                .expect("held record")
-                .peer_received_local_join = previous;
+                .insert(owner.stored.session.id.clone(), previous);
             return Err(error);
         }
         owner
@@ -1231,14 +1227,12 @@ impl CenteralService {
         if record.generation != owner.stored.generation || !record.confirmed() {
             return Err("TCP listener settlement is not durably confirmed".into());
         }
-        let previous = record.listener_released;
+        let previous = record.clone();
         record.listener_released = true;
         if let Err(error) = self.persist(&state) {
             state
                 .tcp_v2_sessions
-                .get_mut(&owner.stored.session.id)
-                .expect("held record")
-                .listener_released = previous;
+                .insert(owner.stored.session.id.clone(), previous);
             return Err(error);
         }
         owner.listener_released.store(true, Ordering::Release);
@@ -1381,7 +1375,7 @@ impl CenteralService {
                 metadata,
             },
             generation: new_id(),
-            forward_id: Some(forward_id),
+            forward_id: Some(forward_id.clone()),
             account,
             device: hex::encode(binding.peer),
             initiated_here: true,
@@ -1401,13 +1395,9 @@ impl CenteralService {
             result.error = Some(error);
             return result;
         }
-        result.transport = Some(PersistentTcpChildTransport {
+        let transport = result.transport.insert(PersistentTcpChildTransport {
             session_id: owner.stored.session.id.clone(),
-            child_forward_id: owner
-                .stored
-                .forward_id
-                .clone()
-                .expect("persistent child forward"),
+            child_forward_id: forward_id,
             account_public_key: owner.stored.account.clone(),
             device_id: owner.stored.device.clone(),
             generation: owner.binding.generation,
@@ -1458,7 +1448,6 @@ impl CenteralService {
         owner.release_window();
         let outcome = match completed {
             Ok((outcome, start, end)) => {
-                let transport = result.transport.as_mut().expect("stored persistent child");
                 transport.start = Some(start);
                 transport.end = Some(end);
                 outcome

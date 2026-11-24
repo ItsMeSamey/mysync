@@ -26,79 +26,103 @@ fn to_hex(b: &[u8]) -> String {
 
 #[tokio::test]
 #[ignore = "requires internet — two Rust nodes announce+lookup on public HyperDHT"]
-async fn rust_announce_rust_lookup() {
-    let _ = tracing_subscriber::fmt::try_init();
-
-    let result = tokio::time::timeout(Duration::from_secs(60), run_rust_only()).await;
-
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => panic!("live announce/lookup test failed: {e}"),
-        Err(_) => panic!("live announce/lookup test timed out after 60s"),
+async fn rust_announce_rust_lookup() -> Result<(), Box<dyn std::error::Error>> {
+    // The future borrows the fixture. An unwind during polling must reach the
+    // owner as a result before it can bypass ordinary unannounce/destroy/join.
+    async fn guarded<F: std::future::Future>(future: F) -> std::thread::Result<F::Output> {
+        use std::task::Poll;
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                future.as_mut().poll(cx)
+            })) {
+                Ok(poll) => poll.map(Ok),
+                Err(panic) => Poll::Ready(Err(panic)),
+            }
+        })
+        .await
     }
-}
-
-async fn run_rust_only() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = UdxRuntime::new()?;
-
-    let config_a = HyperDhtConfig::with_public_bootstrap();
-    let config_b = HyperDhtConfig::with_public_bootstrap();
-
-    let (task_a, handle_a, _rx_a) = hyperdht::spawn(&runtime, config_a).await?;
-    let (task_b, handle_b, _rx_b) = hyperdht::spawn(&runtime, config_b).await?;
-
-    handle_a.bootstrapped().await?;
-    handle_b.bootstrapped().await?;
-    tracing::info!("both Rust nodes bootstrapped");
-
-    let topic = hash(b"peeroxide-live-test-rust-only");
-    let topic_hex = to_hex(&topic);
-    tracing::info!("topic: {topic_hex}");
-
+    let config = HyperDhtConfig::with_public_bootstrap;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let spawn_node = || async {
+        let node = tokio::time::timeout_at(deadline, hyperdht::spawn(&runtime, config())).await??;
+        Ok::<_, Box<dyn std::error::Error>>(node)
+    };
     let kp = KeyPair::generate();
-    tracing::info!("node A announcing...");
-    handle_a.announce(topic, &kp, &[]).await?;
-    tracing::info!("announce complete");
-
-    let relays = handle_a.current_relay_addresses();
-    tracing::info!(
-        "node A current_relay_addresses() returned {} entries",
-        relays.len()
-    );
-    assert!(
-        !relays.is_empty(),
-        "current_relay_addresses() should be populated after a successful announce"
-    );
-    assert!(
-        relays.len() <= 3,
-        "current_relay_addresses() should be capped at 3 (got {})",
-        relays.len()
-    );
-    for relay in &relays {
-        assert_ne!(
-            relay.host, "127.0.0.1",
-            "relay address should NOT be loopback (Bug A)"
+    // Independent of hash(kp.public_key), which has self-announce semantics.
+    let topic = KeyPair::generate().public_key;
+    let (task_a, handle_a, _rx_a) = spawn_node().await?;
+    let (task_b, handle_b, _rx_b) = match guarded(spawn_node()).await {
+        Ok(Ok(node)) => node,
+        failure => {
+            let destroy = guarded(handle_a.destroy()).await;
+            let join = task_a.await;
+            eprintln!(
+                "live_topic second_start_failed first_destroy_ok={} first_joined_ok={}",
+                matches!(&destroy, Ok(Ok(()))),
+                matches!(&join, Ok(Ok(())))
+            );
+            return match failure {
+                Ok(Err(error)) => Err(error),
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(Ok(_)) => unreachable!(),
+            };
+        }
+    };
+    let mut attempted = false;
+    let outcome = guarded(tokio::time::timeout_at(deadline, async {
+        handle_a.bootstrapped().await?;
+        handle_b.bootstrapped().await?;
+        let before = handle_a.current_relay_addresses();
+        attempted = true;
+        handle_a.announce(topic, &kp, &[]).await?;
+        if handle_a.current_relay_addresses() != before {
+            return Err("topic announce changed the self-announce relay list".into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let pages = handle_b.lookup(topic).await?;
+        let found = pages
+            .iter()
+            .flat_map(|page| &page.peers)
+            .any(|peer| peer.public_key == kp.public_key && peer.relay_addresses.is_empty());
+        eprintln!(
+            "live_topic usable_pages={} expected_key_and_relays={found}",
+            pages.len()
         );
-        assert!(!relay.host.is_empty(), "relay host should be non-empty");
-        assert_ne!(relay.port, 0, "relay port should be non-zero");
-    }
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    tracing::info!("node B looking up...");
-    let results = handle_b.lookup(topic).await?;
-    tracing::info!("lookup returned {} node replies", results.len());
-
-    let found_any = results.iter().any(|r| !r.peers.is_empty());
-    assert!(found_any, "node B found no peers after node A announced");
-    tracing::info!("Rust-only announce/lookup passed");
-
-    handle_a.destroy().await?;
-    handle_b.destroy().await?;
-    let _ = task_a.await;
-    let _ = task_b.await;
-    drop(runtime);
-
+        if !found {
+            return Err("lookup missed the generated key with the announced relay list".into());
+        }
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }))
+    .await;
+    // Keep the handles outside the operation deadline so a failed oracle can retire them.
+    let withdrawn = guarded(async {
+        if attempted {
+            handle_a.unannounce(topic, &kp).await
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    let (destroy_a, destroy_b) =
+        tokio::join!(guarded(handle_a.destroy()), guarded(handle_b.destroy()));
+    let (join_a, join_b) = tokio::join!(task_a, task_b);
+    eprintln!(
+        "live_topic unannounce_attempted={attempted} unannounce_ok={} destroy_ok={:?} joined_ok={:?}",
+        matches!(&withdrawn, Ok(Ok(()))),
+        (
+            matches!(&destroy_a, Ok(Ok(()))),
+            matches!(&destroy_b, Ok(Ok(())))
+        ),
+        (matches!(&join_a, Ok(Ok(()))), matches!(&join_b, Ok(Ok(()))))
+    );
+    outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))??;
+    withdrawn.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+    destroy_a.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+    destroy_b.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+    join_a??;
+    join_b??;
     Ok(())
 }
 

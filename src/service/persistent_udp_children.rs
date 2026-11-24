@@ -122,6 +122,13 @@ fn child_mut<'a>(
                 && value.operation_id == authority.operation_id
         })
 }
+fn put_ledger(state: &mut ServiceState, app: &str, account: &str, ledger: UdpChildLedger) {
+    state
+        .udp_forward_children
+        .entry(app.into())
+        .or_default()
+        .insert(account.into(), ledger);
+}
 fn parent<'a>(
     state: &'a ServiceState,
     app: &str,
@@ -573,14 +580,19 @@ impl CenteralService {
             Response::Error { .. } => {}
             _ => return Err("unexpected UDP admission response".into()),
         }
+        let previous = state
+            .udp_forward_children
+            .get(app)
+            .and_then(|accounts| accounts.get(&authority.account))
+            .cloned()
+            .ok_or("UDP child ledger is missing")?;
         let record =
             child_mut(&mut state, app, authority).ok_or("UDP child binding disappeared")?;
-        let previous = record.clone();
         record.admission_finished = true;
         record.no_session_admitted = no_session;
         record.session_id = actual.map(|value| value.id);
         if let Err(error) = self.persist(&state) {
-            *child_mut(&mut state, app, authority).expect("same locked child") = previous;
+            put_ledger(&mut state, app, &authority.account, previous);
             return Err(bounded_error(error));
         }
         Ok(())
@@ -624,15 +636,20 @@ impl CenteralService {
                 return Err("UDP child admission remains unresolved".into());
             }
         }
+        let previous = state
+            .udp_forward_children
+            .get(app)
+            .and_then(|accounts| accounts.get(&authority.account))
+            .cloned()
+            .ok_or("UDP child ledger is missing")?;
         let record =
             child_mut(&mut state, app, authority).ok_or("UDP child binding disappeared")?;
-        let previous = record.clone();
         record.admission_finished = true;
         record.no_session_admitted = session_id.is_none();
         record.local_close_accepted = true;
         record.session_id = session_id.map(str::to_string);
         if let Err(error) = self.persist(&state) {
-            *child_mut(&mut state, app, authority).expect("same locked child") = previous;
+            put_ledger(&mut state, app, &authority.account, previous);
             return Err(bounded_error(error));
         }
         Ok(())
@@ -654,12 +671,17 @@ impl CenteralService {
         {
             return Err("original UDP admission rejection is unconfirmed".into());
         }
+        let previous = state
+            .udp_forward_children
+            .get(app)
+            .and_then(|accounts| accounts.get(&authority.account))
+            .cloned()
+            .ok_or("UDP child ledger is missing")?;
         let record =
             child_mut(&mut state, app, authority).ok_or("UDP child binding disappeared")?;
-        let previous = record.clone();
         record.rejected_admission = true;
         if let Err(error) = self.persist(&state) {
-            *child_mut(&mut state, app, authority).expect("same locked child") = previous;
+            put_ledger(&mut state, app, &authority.account, previous);
             return Err(bounded_error(error));
         }
         Ok(())
@@ -717,29 +739,21 @@ impl CenteralService {
         let association = association.clone();
         let previous_ledger = ledger.clone();
         let namespace = ledger.namespace.clone();
-        state
-            .udp_forward_children
-            .get_mut(app)
-            .expect("locked app")
-            .get_mut(account)
-            .expect("locked account")
+        // Validate and stage the joined receipt before changing either durable
+        // ledger. Prefix rejection leaves the original child ledger untouched.
+        let mut updated_ledger = previous_ledger.clone();
+        updated_ledger
             .associations
             .get_mut(&association)
-            .expect("locked child")
+            .ok_or("UDP child binding disappeared before worker join receipt")?
             .worker_joined = true;
-        let ledger = state
-            .udp_forward_children
-            .get(app)
-            .expect("locked app")
-            .get(account)
-            .expect("locked account");
-        let first_pending = ledger
+        let first_pending = updated_ledger
             .associations
             .values()
             .filter(|value| !value.worker_joined)
             .map(|value| value.operation_id.sequence)
             .min()
-            .unwrap_or(ledger.next);
+            .unwrap_or(updated_ledger.next);
         let through = first_pending - 1;
         let previous_namespace = if through > retired {
             match Self::advance_session_operation_prefix(
@@ -750,11 +764,6 @@ impl CenteralService {
             ) {
                 Ok((previous, _)) => Some(previous),
                 Err(_) => {
-                    state
-                        .udp_forward_children
-                        .get_mut(app)
-                        .expect("locked app")
-                        .insert(account.into(), previous_ledger);
                     return Err("UDP child session prefix is not safely retirable".into());
                 }
             }
@@ -762,21 +771,13 @@ impl CenteralService {
             None
         };
         if through > retired {
-            state
-                .udp_forward_children
-                .get_mut(app)
-                .expect("locked app")
-                .get_mut(account)
-                .expect("locked account")
+            updated_ledger
                 .associations
                 .retain(|_, value| value.operation_id.sequence > through);
         }
+        put_ledger(&mut state, app, account, updated_ledger);
         if let Err(error) = self.persist(&state) {
-            state
-                .udp_forward_children
-                .get_mut(app)
-                .expect("locked app")
-                .insert(account.into(), previous_ledger);
+            put_ledger(&mut state, app, account, previous_ledger);
             if let Some(previous) = previous_namespace {
                 if let Some(previous) = previous {
                     state

@@ -35,6 +35,35 @@ import org.robolectric.shadows.ShadowContentResolver
 @Config(sdk = [35], application = Application::class, manifest = Config.NONE,
     shadows = [DirectoryChannelShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
 class SafCopyDestinationTest {
+    @Test fun originalResultPersistsOnlyItsOfferedReadWriteModes() {
+        for (read in listOf(false, true)) fixture { f ->
+            val destination = f.destination()
+            val expectedModes = Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                (if (read) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0)
+            val flags = expectedModes or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PREFIX_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK
+            assertTrue(destination.selected(destination.request, Activity.RESULT_OK,
+                f.result().setFlags(flags), { true }))
+            val grant = f.context.contentResolver.persistedUriPermissions.single { it.uri == f.uri }
+            assertEquals(read, grant.isReadPermission)
+            assertTrue(grant.isWritePermission)
+            assertEquals(expectedModes, destination.snapshot().getInt("modes"))
+            assertEquals(flags, destination.snapshot().getInt("result_flags"))
+            assertEquals(0, destination.snapshot().getInt("prior_modes"))
+            assertEquals(0, f.provider.writes)
+        }
+        for (flags in listOf(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) fixture { f ->
+            val destination = f.destination()
+            assertThrows(IllegalArgumentException::class.java) {
+                destination.selected(destination.request, Activity.RESULT_OK, f.result().setFlags(flags), { true })
+            }
+            assertEquals("result_received", destination.snapshot().getString("phase"))
+            assertTrue(f.context.contentResolver.persistedUriPermissions.none { it.uri == f.uri })
+            assertEquals(0, f.provider.writes)
+        }
+    }
+
     @Test fun originalPickerResultIsOnceOnlyAndWrongRequestCannotRetarget() = fixture { f ->
         val destination = f.destination()
         assertEquals(Intent.ACTION_CREATE_DOCUMENT, destination.request.intent().action)

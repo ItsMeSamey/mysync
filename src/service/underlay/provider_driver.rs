@@ -147,7 +147,7 @@ fn ensure_private_parent(
             }
             match DirBuilder::new().mode(0o700).create(path) {
                 Ok(()) => {
-                    *owned = Some(ListenerArtifacts {
+                    let receipt = owned.insert(ListenerArtifacts {
                         directory: path.to_owned(),
                         directory_identity: None,
                         socket: None,
@@ -155,10 +155,7 @@ fn ensure_private_parent(
                         directory_removed: false,
                     });
                     let metadata = fs::symlink_metadata(path)?;
-                    owned
-                        .as_mut()
-                        .expect("new directory receipt")
-                        .directory_identity = Some(Identity::of(&metadata));
+                    receipt.directory_identity = Some(Identity::of(&metadata));
                     metadata
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -388,6 +385,12 @@ impl DriverFactory for ConcreteDriverFactory {
             self.state.receipt_timeout,
         )
         .map_err(|_| "Unsupported or invalid protected underlay configuration")?;
+        // Reserve the task slot before any filesystem creation. Lock failure cannot
+        // discard a listener path receipt, and the slot stays locked through spawn.
+        let listener_slot = Arc::new(AsyncMutex::new(OwnedTask::default()));
+        let mut listener_owner = listener_slot
+            .try_lock()
+            .map_err(|_| "New listener task owner unavailable")?;
         ensure_private_parent(
             &self.state.private_parent,
             self.state.expected_uid,
@@ -418,6 +421,13 @@ impl DriverFactory for ConcreteDriverFactory {
         if text.len() >= 108 {
             return Err("Existing Provider runtime path is too long for its private Unix listener");
         }
+        // Every failed setup must retain any artifact whose cleanup is unresolved.
+        // Obtain its storage before creating an artifact rather than after cleanup fails.
+        let mut failed = self
+            .state
+            .failed
+            .lock()
+            .map_err(|_| "failed listener ownership poisoned")?;
         DirBuilder::new()
             .mode(0o700)
             .create(&directory)
@@ -459,11 +469,7 @@ impl DriverFactory for ConcreteDriverFactory {
             Ok(listener) => listener,
             Err(_) => {
                 if artifacts.cleanup().is_err() {
-                    self.state
-                        .failed
-                        .lock()
-                        .map_err(|_| "failed listener ownership poisoned")?
-                        .push(artifacts);
+                    failed.push(artifacts);
                 }
                 return Err("Private listener setup failed; retained cleanup was attempted");
             }
@@ -472,14 +478,11 @@ impl DriverFactory for ConcreteDriverFactory {
         if getrandom::fill(&mut ticket).is_err() {
             drop(listener);
             if artifacts.cleanup().is_err() {
-                self.state
-                    .failed
-                    .lock()
-                    .map_err(|_| "failed listener ownership poisoned")?
-                    .push(artifacts);
+                failed.push(artifacts);
             }
             return Err("Cannot allocate private helper ticket");
         }
+        drop(failed);
         let (events, receive) = event_channel();
         let (stop, stopped) = watch::channel(false);
         let core = Arc::new(Core {
@@ -490,7 +493,7 @@ impl DriverFactory for ConcreteDriverFactory {
             stop,
             closed: AtomicBool::new(false),
             state: Mutex::new(State::default()),
-            listener: AsyncMutex::new(OwnedTask::default()),
+            listener: listener_slot.clone(),
             coordinator: AsyncMutex::new(OwnedTask::default()),
             cleanup: AsyncMutex::new(()),
             artifacts: Mutex::new(Some(artifacts)),
@@ -498,8 +501,6 @@ impl DriverFactory for ConcreteDriverFactory {
             owned_link: AsyncMutex::new(OwnedClientLinkOperation::default()),
             link_pending: AtomicBool::new(false),
         });
-        // No task or external reference can hold this brand-new owner yet.
-        let mut listener_owner = core.listener.try_lock().expect("new listener task owner");
         let listener_core = Arc::downgrade(&core);
         listener_owner.task = Some(tokio::spawn(listen(listener, stopped, listener_core)));
         drop(listener_owner);
@@ -535,7 +536,7 @@ struct Core {
     stop: watch::Sender<bool>,
     closed: AtomicBool,
     state: Mutex<State>,
-    listener: AsyncMutex<OwnedTask>,
+    listener: Arc<AsyncMutex<OwnedTask>>,
     coordinator: AsyncMutex<OwnedTask>,
     cleanup: AsyncMutex<()>,
     artifacts: Mutex<Option<ListenerArtifacts>>,

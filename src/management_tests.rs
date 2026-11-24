@@ -602,24 +602,37 @@ fn actual_invite_replacement_invalidates_even_same_public_expiry_without_payload
 fn actual_home_shortcuts_and_runtime_retry_resolve_only_current_ordinary_paths() {
     let mut renderer = renderer();
     let mut state = state(Tab::Overview);
-    let (view, _) = inspect(
-        &state,
-        Size::new(1100.0, 800.0),
-        &mut renderer,
-        Default::default(),
-    );
-    for label in [
-        "Open SSH",
-        "Open tunnels",
-        "Open files",
-        "Open desktops",
-        "Connect to an account",
-        "Retry now",
-    ] {
-        assert!(
-            view.controls.iter().any(|c| c.0 == label && c.1),
-            "missing {label}"
-        );
+    for size in [Size::new(520.0, 480.0), Size::new(1100.0, 800.0)] {
+        drop(app::update(&mut state, Message::Resized(size.width)));
+        let (view, _) = inspect(&state, size, &mut renderer, Default::default());
+        for label in [
+            "Manage access",
+            "Open files",
+            "Open network services",
+            "Retry now",
+        ] {
+            assert_eq!(
+                view.controls.iter().filter(|c| c.0 == label && c.1).count(),
+                1,
+                "one enabled home action at {size:?}: {label}"
+            );
+        }
+        // SSH and desktop sessions belong to external clients. The current
+        // home links lead to People, Files, and Network instead.
+        for old_label in [
+            "Open SSH",
+            "Open tunnels",
+            "Open desktops",
+            "Connect to an account",
+        ] {
+            assert!(!view.controls.iter().any(|c| c.0 == old_label));
+        }
+        for tab in [Tab::People, Tab::Files, Tab::Tunnels] {
+            assert!(matches!(
+                Target::Navigate(tab).resolve(&state),
+                Some(Message::TabChanged(current)) if current == tab
+            ));
+        }
     }
     assert!(matches!(
         M::RetryRuntime.resolve(&state),

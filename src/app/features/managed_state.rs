@@ -403,18 +403,12 @@ impl State {
     }
     pub fn peer_action_current(&self, action: &PeerAction) -> bool {
         let row = action.attachment();
-        if let PeerAction::Toggle(_) = action {
-            return self.peer_binding(row).is_some();
-        }
-        let Some(peer) = self.peer_view(row) else {
-            return false;
-        };
-        if action.binding() != Some((&peer.binding, peer.generation)) {
-            return false;
-        }
+        let peer = self
+            .peer_view(row)
+            .filter(|peer| action.binding() == Some((&peer.binding, peer.generation)));
         match action {
-            PeerAction::Toggle(_) => unreachable!(),
-            PeerAction::Select { target, .. } => {
+            PeerAction::Toggle(row) => self.peer_binding(row).is_some(),
+            PeerAction::Select { target, .. } => peer.is_some_and(|peer| {
                 peer.inventory_current
                     && peer
                         .candidates
@@ -424,10 +418,12 @@ impl State {
                         })
                         .count()
                         == 1
+            }),
+            PeerAction::Details { .. } => peer.is_some(),
+            PeerAction::Inventory { .. } => {
+                peer.is_some() && self.peer_pending.is_none() && self.deferred.is_none()
             }
-            PeerAction::Details { .. } => true,
-            PeerAction::Inventory { .. } => self.peer_pending.is_none() && self.deferred.is_none(),
-            PeerAction::Check { target, .. } => {
+            PeerAction::Check { target, .. } => peer.is_some_and(|peer| {
                 self.peer_pending.is_none()
                     && self.deferred.is_none()
                     && peer.inventory_current
@@ -438,7 +434,7 @@ impl State {
                         .filter(|c| &c.target == target)
                         .count()
                         == 1
-            }
+            }),
         }
     }
     /// Presentation controls may cancel an observation while its ticket stays owned.
@@ -448,13 +444,16 @@ impl State {
         }
         match action {
             PeerAction::Toggle(row) => {
+                let Some(binding) = self.peer_binding(row) else {
+                    return false;
+                };
                 let opened = self.peer_view(row).is_some();
                 self.peer_revision = self.peer_revision.saturating_add(1);
                 self.peer = if opened {
                     None
                 } else {
                     Some(PeerView {
-                        binding: self.peer_binding(row).expect("checked binding"),
+                        binding,
                         generation: self.peer_revision,
                         candidates: Vec::new(),
                         inventory_current: false,
@@ -469,13 +468,17 @@ impl State {
                 true
             }
             PeerAction::Details { .. } => {
-                let peer = self.peer.as_mut().expect("checked disclosure");
+                let Some(peer) = self.peer.as_mut() else {
+                    return false;
+                };
                 peer.show_identities = !peer.show_identities;
                 self.peer_revision = self.peer_revision.saturating_add(1);
                 true
             }
             PeerAction::Select { target, .. } => {
-                let peer = self.peer.as_mut().expect("checked disclosure");
+                let Some(peer) = self.peer.as_mut() else {
+                    return false;
+                };
                 if peer.selected.as_ref() == Some(target) {
                     return false;
                 }
@@ -516,14 +519,16 @@ impl State {
         };
         if self.context.as_ref() != Some(&completion.ticket.context)
             || self.peer_binding(&binding.attachment).as_ref() != Some(binding)
-            || self
-                .peer
-                .as_ref()
-                .is_none_or(|peer| peer.binding != *binding || peer.generation != generation)
         {
             return;
         }
-        let peer = self.peer.as_mut().expect("checked disclosure");
+        let Some(peer) = self
+            .peer
+            .as_mut()
+            .filter(|peer| peer.binding == *binding && peer.generation == generation)
+        else {
+            return;
+        };
         peer.completed_pair = None;
         match (action, completion.peer.unwrap_or(PeerResult::Unavailable)) {
             (PeerAction::Check { target, .. }, PeerResult::CompletedReport { report, local })
@@ -1049,10 +1054,16 @@ impl State {
             self.peer = None;
             self.peer_revision = self.peer_revision.saturating_add(1);
         }
-        let intent = self.deferred.take()?;
-        let captured = match &intent {
-            Action::Pause(row) | Action::Stop(row) => row,
-            _ => unreachable!(),
+        let intent = self.deferred.as_ref()?;
+        let (captured, rebuild): (&Attachment, fn(Attachment) -> Action) = match intent {
+            Action::Pause(row) => (row, Action::Pause),
+            Action::Stop(row) => (row, Action::Stop),
+            _ => {
+                self.append_error(
+                    "Pending folder action could not be verified. Managed work remains paused.",
+                );
+                return None;
+            }
         };
         let current = self
             .attachments
@@ -1061,19 +1072,14 @@ impl State {
             .cloned();
         let Some(current) = current else {
             // Keep admission paused when a mutation cannot be safely completed.
-            self.deferred = Some(intent);
             self.append_error("Sync has returned, but the current folder could not be verified. Refresh and review the pending pause or stop.");
             return None;
         };
-        let action = match intent {
-            Action::Pause(_) => Action::Pause(current),
-            Action::Stop(_) => Action::Stop(current),
-            _ => unreachable!(),
-        };
+        let action = rebuild(current);
         // Progress/result fields may advance during sync; the configuration
         // revision and every approved target field must remain unchanged.
         let retained_failure = self.error.clone();
-        let ticket = self.admit(action);
+        let ticket = self.confirm_deferred(action);
         self.error = retained_failure;
         ticket
     }
@@ -1102,3 +1108,102 @@ fn same_approval(left: &Attachment, right: &Attachment) -> bool {
 #[cfg(test)]
 #[path = "managed_state_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod deferred_integrity_tests {
+    use super::*;
+
+    fn context() -> Context {
+        Context {
+            account_id: "account-a".into(),
+            generation: 1,
+            endpoint: centeral_sdk::Endpoint {
+                port: 32123,
+                token: "a".repeat(64),
+            },
+            config_dir: "/owned/provider".into(),
+        }
+    }
+
+    #[test]
+    fn invalid_deferred_action_is_retained_without_a_followup_job() {
+        let context = context();
+        let mut state = State::default();
+        state.set_context(Some(context.clone()));
+        let ticket = state.admit(Action::Refresh).unwrap();
+        // An inconsistent retained intent must not be erased or dispatched as
+        // a different operation when the original worker returns.
+        state.deferred = Some(Action::Refresh);
+        assert!(
+            state
+                .finish(Completion {
+                    peer: None,
+                    ticket,
+                    operation: Ok("Refreshed".into()),
+                    snapshot: Ok(Snapshot {
+                        account_id: context.account_id,
+                        attachments: Vec::new(),
+                        requests: Vec::new(),
+                        pending_approvals: Vec::new(),
+                        local_reports: Vec::new(),
+                    }),
+                })
+                .is_none()
+        );
+        assert!(state.pending().is_none());
+        assert_eq!(state.deferred(), Some(&Action::Refresh));
+        assert_eq!(
+            state.error(),
+            Some("Pending folder action could not be verified. Managed work remains paused.")
+        );
+    }
+
+    #[test]
+    fn exhausted_followup_ticket_retains_the_original_pause_intent() {
+        let context = context();
+        let row = Attachment {
+            id: "attachment".into(),
+            revision: 7,
+            account_id: context.account_id.clone(),
+            application_id: "org.example.browser".into(),
+            application_name: "Browser".into(),
+            sync_point_id: "settings-folder".into(),
+            local_root: "/owned/folder".into(),
+            mode: SyncMode::SendReceive,
+            enabled: true,
+            stopped: false,
+            needs_review: false,
+            set: None,
+            last_result: None,
+            last_completed_sync_ms: None,
+        };
+        let mut state = State::default();
+        state.set_context(Some(context.clone()));
+        let intent = Action::Pause(row.clone());
+        // A refresh may revalidate a pause retained after an earlier unknown
+        // snapshot. Its completion must not consume the pause if tickets run out.
+        state.deferred = Some(intent.clone());
+        state.serial = u64::MAX - 1;
+        let ticket = state.admit(Action::Refresh).unwrap();
+        assert_eq!(ticket.serial, u64::MAX);
+        assert!(
+            state
+                .finish(Completion {
+                    peer: None,
+                    ticket,
+                    operation: Ok("Refreshed".into()),
+                    snapshot: Ok(Snapshot {
+                        account_id: context.account_id,
+                        attachments: vec![row.clone()],
+                        requests: Vec::new(),
+                        pending_approvals: Vec::new(),
+                        local_reports: Vec::new(),
+                    }),
+                })
+                .is_none()
+        );
+        assert!(state.pending().is_none());
+        assert_eq!(state.deferred(), Some(&intent));
+        assert!(!state.can_change(&row));
+    }
+}

@@ -496,7 +496,8 @@ class EmptyStateFabGeometryTest {
             assertFalse(PendingFolderPicker(prefs).hasPending())
             assertTrue(application.contentResolver.persistedUriPermissions.isEmpty())
             assertEquals(saved, prefs.all)
-            assertEquals(mutations, provider.mutations)
+            assertEquals("Setup inspection and cancellation must not mutate Provider state; " +
+                "foreground=${owner.state.value}\n${provider.mutationDiagnostics()}", mutations, provider.mutations)
         } catch (failure: Throwable) {
             primaryFailure = failure
             throw failure
@@ -1036,6 +1037,7 @@ class EmptyStateFabGeometryTest {
         val provider: AccountTestProvider,
     ) {
         private val modeledRoots = mutableListOf<Any>()
+        private val repository = SyncRepository(RuntimeEnvironment.getApplication())
         fun activity(): MainActivity = controller.get()
         fun owner(): SyncForegroundOwner = ViewModelProvider(activity(),
             SyncForegroundOwner.Factory(activity().applicationContext))[SyncForegroundOwner::class.java]
@@ -1063,7 +1065,8 @@ class EmptyStateFabGeometryTest {
         fun awaitDialog(description: String, ready: () -> Boolean) {
             awaitFrame(activity().window.decorView, description, diagnostics = {
                 "owned_dialog_count=${ownedDialogRoots(activity()).size}; " +
-                    "account=${owner().state.value.snapshot.accountId}; busy=${owner().state.value.busy}"
+                    "account=${owner().state.value.snapshot.accountId}; busy=${owner().state.value.busy}; " +
+                    "repository_busy=${repository.busy.value}"
             }) {
                 val candidates = ownedDialogRoots(activity())
                 if (candidates.size != 1) return@awaitFrame false
@@ -1074,6 +1077,15 @@ class EmptyStateFabGeometryTest {
             }
         }
         fun editName(text: String) {
+            // Window-focus delivery pumps frames after the initial enabled-field check.
+            // The real periodic worker can reserve the shared repository in that interval,
+            // temporarily disabling Name even after foreground discovery has finished.
+            awaitDialog("current-account Name is ready for editing after window focus") {
+                val state = owner().state.value
+                state.snapshot.accountId == TEST_SYNC_ACCOUNT && !state.busy && !repository.busy.value &&
+                    dialog().view.hasWindowFocus() &&
+                    !nameNode().config.contains(SemanticsProperties.Disabled)
+            }
             assertFalse(nameNode().config.contains(SemanticsProperties.Disabled))
             assertTrue(requireNotNull(nameNode().config[SemanticsActions.RequestFocus].action).invoke())
             assertTrue(requireNotNull(nameNode().config[SemanticsActions.SetText].action)
@@ -2131,7 +2143,9 @@ class EmptyStateFabGeometryTest {
                     assertEquals(recorded, prefs.getString(resultKey, null))
                     assertEquals(cleanupError, prefs.getString("last_error", null))
                     assertTrue(owner.state.value.snapshot.errors.contains(cleanupError))
-                    for (label in listOf(name, selected.mode.label, resultSummary,
+                    // While syncing, the retained result includes its historical timestamp in
+                    // the same text node; the current invocation has separate live progress.
+                    for (label in listOf(name, selected.mode.label, "Last sync on this device: $time\n$resultSummary",
                         "Last conflict resolution: $time\n2 conflicts resolved automatically.")) {
                         assertEquals("The running state preserves full text: $label", 1, textNodes(label).size)
                     }
@@ -2496,7 +2510,8 @@ class EmptyStateFabGeometryTest {
             assertEquals(backups.toString(), prefs.getString("retained_backups", null))
             assertFalse(PendingFolderPicker(prefs).hasPending())
             assertTrue(application.contentResolver.persistedUriPermissions.isEmpty())
-            assertEquals("Expanding and scrolling must not mutate Provider resources", mutationsAfterDiscovery, provider.mutations)
+            assertEquals("Expanding and scrolling must not mutate Provider resources; " +
+                "foreground=${owner.state.value}\n${provider.mutationDiagnostics()}", mutationsAfterDiscovery, provider.mutations)
             assertFalse("Visible Add button and Folder FAB overlap: $geometry", intersects(addVisual, fabVisual))
             assertFalse("Add button and Folder FAB touch targets overlap: $geometry", intersects(addTouch, fabTouch))
             val availableId = "e".repeat(32)

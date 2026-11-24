@@ -1,0 +1,34 @@
+Material Design navigation icons
+
+Attribution: Google (Material Design icons) and the Android Open Source Project
+(AndroidX Compose Material icon definitions).
+License: Apache License, Version 2.0. The complete terms accompany this file
+in LICENSE.txt. These third-party icons are not relicensed under Centeral's
+alternative MIT license.
+
+The following filled icons come from AndroidX Compose Material version 1.7.8:
+- Dashboard -> res/drawable/ic_nav_overview.xml
+- Apps -> res/drawable/ic_nav_apps.xml
+- People -> res/drawable/ic_nav_people.xml
+- SwapHoriz -> res/drawable/ic_nav_tunnels.xml
+- AccountCircle -> res/drawable/ic_nav_account.xml
+
+Modification: the ImageVector PathBuilder commands were converted to Android
+VectorDrawable XML. Path order, coordinates, nonzero fill and the 24 x 24
+viewport are preserved. The application supplies its Material theme tint.
+
+Source coordinates:
+- androidx.compose.material:material-icons-extended-android:1.7.8
+  (Dashboard, Apps, People, SwapHoriz)
+- androidx.compose.material:material-icons-core-android:1.7.8
+  (AccountCircle)
+
+Official project: https://android.googlesource.com/platform/frameworks/support/
+Material icons: https://github.com/google/material-design-icons
+Maven repository: https://dl.google.com/dl/android/maven2/
+
+Source artifact SHA256 values:
+material-icons-extended-release.aar:
+64e86269f1106848981dd76f0046f81b46f3bd92efb22645de8fd044c0402b61
+material-icons-core-release.aar:
+332c06b25e662cc417fb087e76b8faa5cb249f4992ffa3360084a3d4ab882284

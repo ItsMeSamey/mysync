@@ -1,0 +1,23 @@
+{
+  "repository": "https://github.com/SmallThingz/centeral",
+  "main_branch": "handoff-20261124-centeral",
+  "main_base": "8d82cd1b16efa2efe2e3b452862e6b91cf294d3e",
+  "snapshot_type": "source-only, no parents",
+  "layout": "same-parent sibling directories",
+  "companions": [
+    {
+      "directory": "centeralssh",
+      "branch": "handoff-20261124-centeralssh",
+      "commit": "086a128a8520454f24d21977ed340e2a1fdd1a53",
+      "tree": "7e58c5ec77f47f0eb5333156ed6c00b0ac390f50",
+      "base": "b25b6d0b83d668844ecbc57b1e00345cd951c825"
+    },
+    {
+      "directory": "centeralsync",
+      "branch": "handoff-20261124-centeralsync",
+      "commit": "ff8e1b8a422f8061784515592a2b8960d8dbedc4",
+      "tree": "ab7eda287e59cad266f5c7b42f1f21aeb9167a41",
+      "base": "7cefe507202f827b2f1e1043b70476360d473b7c"
+    }
+  ]
+}

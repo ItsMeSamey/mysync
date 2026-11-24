@@ -1,0 +1,64 @@
+{
+  "generated_notice": "android/app/src/main/assets/third_party/endpoint_dns/THIRD_PARTY_NOTICES",
+  "sha256": "6c61f8f9b574559838450e7abadc36dcce6399d1926e2a4aa570e9b2167d5325",
+  "bytes": 25641,
+  "generation": "Concatenate the listed complete upstream files in this order, with package/version/file section headings; license text is not rewritten.",
+  "cargo_lock_sha256": "92564a4453e29f4648363ad018aa012d70a58e1f86f876733fcb6109c00b9247",
+  "sources": [
+    {
+      "crate": "smoltcp",
+      "version": "0.14.0",
+      "license_expression": "0BSD",
+      "repository": "https://github.com/smoltcp-rs/smoltcp.git",
+      "file": "LICENSE-0BSD.txt",
+      "sha256": "beb2cad88fab8447f7975564e21f9506e733e14c344836f146fa02e811216694",
+      "bytes": 644
+    },
+    {
+      "crate": "managed",
+      "version": "0.8.0",
+      "license_expression": "0BSD",
+      "repository": "https://github.com/m-labs/rust-managed.git",
+      "file": "LICENSE-0BSD.txt",
+      "sha256": "cd29cb316eb7a949599133073c5f5fc8d75d19ed21bdae8b0d4d1c32c5ccf117",
+      "bytes": 653
+    },
+    {
+      "crate": "heapless",
+      "version": "0.9.1",
+      "license_expression": "MIT OR Apache-2.0",
+      "repository": "https://github.com/rust-embedded/heapless",
+      "file": "LICENSE-APACHE",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "bytes": 10847
+    },
+    {
+      "crate": "heapless",
+      "version": "0.9.1",
+      "license_expression": "MIT OR Apache-2.0",
+      "repository": "https://github.com/rust-embedded/heapless",
+      "file": "LICENSE-MIT",
+      "sha256": "035e70219855119df4273b3c5b97543ae82e0dd60c520416e759107c602f651b",
+      "bytes": 1058
+    },
+    {
+      "crate": "hash32",
+      "version": "0.3.1",
+      "license_expression": "MIT OR Apache-2.0",
+      "repository": "https://github.com/japaric/hash32",
+      "file": "LICENSE-APACHE",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "bytes": 10847
+    },
+    {
+      "crate": "hash32",
+      "version": "0.3.1",
+      "license_expression": "MIT OR Apache-2.0",
+      "repository": "https://github.com/japaric/hash32",
+      "file": "LICENSE-MIT",
+      "sha256": "c986bcdb83103d4ddf58aeb7b5302359782e54dc4eea14a0cc27c62dcbd50729",
+      "bytes": 1058
+    }
+  ],
+  "scope": "Enabled endpoint-dns library dependencies, not a complete application dependency inventory. The inactive optional defmt/macros/parser lock entries are not represented as linked libraries."
+}

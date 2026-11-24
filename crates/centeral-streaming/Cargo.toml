@@ -1,0 +1,69 @@
+[package]
+name = "centeral-streaming"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Owned desktop media and control sessions for Centeral"
+
+[features]
+default = []
+qa-app-id = []
+input = ["dep:tokio"]
+transport = ["input", "dep:str0m", "dep:str0m-rust-crypto", "dep:rand"]
+provider-route = ["transport"]
+controller = ["provider-route"]
+portable-codec = ["dep:openh264"]
+linux-capture = ["input", "dep:futures", "dep:ashpd", "dep:pipewire"]
+windows-capture = ["input", "dep:windows-capture", "dep:enigo"]
+# Requires the reviewed Enigo Unicode patch in the full workspace graph.
+windows-unicode = ["windows-capture"]
+macos-capture = [
+    "input",
+    "dep:screencapturekit",
+    "dep:core-video-rs",
+    "dep:core-media-rs",
+    "dep:core-foundation",
+    "dep:core-graphics",
+    "dep:macos-accessibility-client",
+]
+desktop = [
+    "controller",
+    "portable-codec",
+    "linux-capture",
+    "windows-capture",
+    "windows-unicode",
+    "macos-capture",
+    "dep:local-ip-address",
+]
+
+[dependencies]
+centeral-sdk = { path = "../centeral-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures = { version = "0.3", default-features = false, features = ["std"], optional = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time"], optional = true }
+str0m = { version = "=0.24.1", default-features = false, optional = true }
+str0m-rust-crypto = { version = "=0.6.0", default-features = false, optional = true }
+rand = { version = "0.10", optional = true }
+openh264 = { version = "=0.9.9", default-features = false, features = ["source"], optional = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+local-ip-address = { version = "=0.6.13", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "=0.13.13", default-features = false, features = ["screencast", "remote_desktop", "tokio"], optional = true }
+pipewire = { version = "=0.10.1", default-features = false, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-capture = { version = "=2.0.1", default-features = false, optional = true }
+enigo = { version = "=0.6.1", default-features = false, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = { version = "=0.3.6", default-features = false, optional = true }
+core-video-rs = { version = "=0.3.5", default-features = false, optional = true }
+core-media-rs = { version = "=0.3.5", default-features = false, optional = true }
+core-foundation = { version = "0.10", optional = true }
+core-graphics = { version = "=0.25.0", default-features = false, features = ["link", "elcapitan", "highsierra"], optional = true }
+macos-accessibility-client = { version = "=0.0.2", optional = true }

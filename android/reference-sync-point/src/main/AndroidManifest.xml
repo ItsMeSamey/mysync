@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission tools:node="removeAll" />
+    <uses-permission android:name="com.smallthingz.centeral.qa.permission.USE_PROVIDER" />
+    <permission tools:node="removeAll" />
+    <queries><provider android:authorities="com.smallthingz.centeral.qa.ipc" /></queries>
+    <application tools:node="replace" android:name="android.app.Application" android:label="Sync point reference QA"
+        android:allowBackup="false" android:testOnly="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".ReferenceActivity" android:exported="true">
+            <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
+        </activity>
+    </application>
+</manifest>

@@ -1,0 +1,378 @@
+use std::sync::Arc;
+
+use tokio::sync::RwLock;
+use tracing::trace;
+
+use crate::{
+    changes::Changes, nearest_node, wchildren, Child, HyperbeeError, KeyValue, KeyValueData, Node,
+    NodePath, SharedNode, Tree, MAX_KEYS,
+};
+
+/// After making changes to a tree, this function updates parent references all the way to the
+/// root.
+#[tracing::instrument(skip(changes, path))]
+pub async fn propagate_changes_up_tree(
+    changes: &mut Changes,
+    mut path: NodePath,
+    new_child: Child,
+) -> Result<(), HyperbeeError> {
+    let mut cur_child = new_child;
+    loop {
+        // this should add children to node
+        // add node to changes, as root or node, and redo loop if not root
+        let (node, index) = match path.pop() {
+            None => break,
+            Some(x) => x,
+        };
+        {
+            let mut node_children = wchildren!(node);
+            let child_count = node_children.len();
+            let slot = node_children.get_mut(index).ok_or_else(|| {
+                HyperbeeError::CorruptTree(format!(
+                    "propagation child index {index} is out of bounds for {child_count} children"
+                ))
+            })?;
+            *slot = cur_child;
+        }
+        cur_child = changes.add_node(node);
+    }
+    Ok(())
+}
+
+impl Node {
+    /// Split an overfilled node into two nodes and a a key.
+    /// Returning: `(left_lower_node, middle_key, right_higher_node)`
+    #[tracing::instrument(skip(self))]
+    async fn split(&mut self) -> Result<(SharedNode, KeyValue, SharedNode), HyperbeeError> {
+        let key_median_index = self.keys.len() >> 1;
+        let children_median_index = self.children.len().await >> 1;
+        let blocks = self.children.blocks()?;
+        trace!(
+            "
+    splitting at key index: {key_median_index}
+    splitting at child index: {children_median_index}
+"
+        );
+        let left = Node::new(
+            self.keys.splice(0..key_median_index, vec![]).collect(),
+            self.children
+                .children
+                .write()
+                .await
+                .splice(0..children_median_index, vec![])
+                .collect(),
+            blocks.clone(),
+        );
+        let mid_key = if self.keys.is_empty() {
+            return Err(HyperbeeError::CorruptTree(
+                "cannot split a node without a median key".to_string(),
+            ));
+        } else {
+            self.keys.remove(0)
+        };
+        let right = Node::new(
+            std::mem::take(&mut self.keys),
+            std::mem::take(&mut *self.children.children.write().await),
+            blocks,
+        );
+        Ok((
+            Arc::new(RwLock::new(left)),
+            mid_key,
+            Arc::new(RwLock::new(right)),
+        ))
+    }
+}
+
+fn cas_always_true(_prev: Option<&KeyValueData>, _next: &KeyValueData) -> bool {
+    true
+}
+impl Tree {
+    #[tracing::instrument(level = "trace", skip(self, cas), ret)]
+    pub async fn put_compare_and_swap(
+        &self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        cas: impl FnOnce(Option<&KeyValueData>, &KeyValueData) -> bool,
+    ) -> Result<(Option<u64>, Option<u64>), HyperbeeError> {
+        if self.checkout.is_some() {
+            return Err(HyperbeeError::ReadOnly);
+        }
+        self.blocks.read().await.clear_cache().await;
+        // NB: do this before we call `version` because it can add the header block
+        let maybe_root = self.get_root(true).await?;
+
+        let seq = self.version().await?;
+        let new_key_data = KeyValueData {
+            seq,
+            key: key.to_vec(),
+            value: value.map(<[u8]>::to_vec),
+        };
+        let mut cur_key = KeyValue::new(seq);
+        let mut children: Vec<Child> = vec![];
+
+        // Run CAS before constructing the mutation journal. The accepted key/value
+        // can then be moved into Changes instead of storing a second full copy for
+        // the duration of every put.
+        let (matched, path) = match maybe_root {
+            None => {
+                if !cas(None, &new_key_data) {
+                    return Ok((None, None));
+                }
+                (None, None)
+            }
+            Some(root) => {
+                let (matched, path) = nearest_node(root, key).await?;
+                let old_key_data = if matched.is_some() {
+                    let (node, index) = path.last().ok_or_else(|| {
+                        HyperbeeError::CorruptTree(
+                            "matched key was returned without a traversal node".to_string(),
+                        )
+                    })?;
+                    Some(node.read().await.get_key_value(*index).await?)
+                } else {
+                    None
+                };
+
+                if !cas(old_key_data.as_ref(), &new_key_data) {
+                    return Ok((matched, None));
+                }
+                (matched, Some(path))
+            }
+        };
+
+        let mut changes = Changes::from_key_value(new_key_data);
+
+        if let Some(mut path) = path {
+            loop {
+                let Some((cur_node, cur_index)) = path.pop() else {
+                    break;
+                };
+
+                // If this is a replacement but we have not replaced yet
+                // OR there is room on this node to insert the current key.
+                let room_for_more_keys = cur_node.read().await.keys.len() < MAX_KEYS;
+                if matched.is_some() || room_for_more_keys {
+                    trace!("room for more keys or key matched");
+                    let stop = if matched.is_some() {
+                        cur_index + 1
+                    } else {
+                        cur_index
+                    };
+
+                    cur_node
+                        .write()
+                        .await
+                        .insert(cur_key, children, cur_index..stop)
+                        .await?;
+
+                    let child = changes.add_node(cur_node);
+                    if !path.is_empty() {
+                        trace!("inserted into some child");
+                        propagate_changes_up_tree(&mut changes, path, child).await?;
+                    }
+                    let _ = self.blocks.read().await.add_changes(changes).await?;
+                    return Ok((matched, Some(seq)));
+                }
+
+                // No room in leaf for another key. So we split and continue.
+                cur_node
+                    .write()
+                    .await
+                    .insert(cur_key, children, cur_index..cur_index)
+                    .await?;
+
+                let (left, mid_key, right) = cur_node.write().await.split().await?;
+
+                children = vec![changes.add_node(left), changes.add_node(right)];
+                cur_key = mid_key;
+            }
+        }
+
+        trace!(
+            "creating a new root with key = [{:#?}] and # children = [{}]",
+            &cur_key,
+            children.len(),
+        );
+        let new_root = Arc::new(RwLock::new(Node::new(
+            vec![cur_key],
+            children,
+            self.blocks.clone(),
+        )));
+
+        changes.add_node(new_root);
+        let _ = self.blocks.read().await.add_changes(changes).await?;
+
+        Ok((matched, Some(seq)))
+    }
+
+    /// Insert the provide key and value into the tree.
+    /// # Returns
+    /// Result<(
+    ///     Option<u64>,    # `seq` for old value, if replaced
+    ///     u64,            # `seq` of the inserted key
+    /// ),
+    ///  HyperbeeError>
+    #[tracing::instrument(level = "trace", skip(self), ret)]
+    pub async fn put(
+        &self,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<(Option<u64>, u64), HyperbeeError> {
+        let (old, new) = self
+            .put_compare_and_swap(key, value, cas_always_true)
+            .await?;
+        let new = new.ok_or_else(|| {
+            HyperbeeError::CorruptTree(
+                "unconditional put unexpectedly failed its compare-and-swap".to_string(),
+            )
+        })?;
+        Ok((old, new))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use crate::{
+        test::{check_tree, i32_key_vec, Rand},
+        Hyperbee, Tree,
+    };
+
+    #[tokio::test]
+    async fn test_cas() -> Result<(), Box<dyn std::error::Error>> {
+        let hb = Hyperbee::from_ram().await?;
+        let k = b"foo";
+        let res = hb.put_compare_and_swap(k, None, |_old, _new| false).await?;
+        assert_eq!(res, (None, None));
+
+        let res = hb.put_compare_and_swap(k, None, |_old, _new| true).await?;
+        assert_eq!(res, (None, Some(1)));
+
+        let res = hb.put_compare_and_swap(k, None, |_old, _new| false).await?;
+        assert_eq!(res, (Some(1), None));
+
+        let res = hb.put_compare_and_swap(k, None, |_old, _new| true).await?;
+        assert_eq!(res, (Some(1), Some(2)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_old_seq() -> Result<(), Box<dyn std::error::Error>> {
+        let hb = Tree::from_ram().await?;
+        let (None, first_seq) = hb.put(b"a", None).await? else {
+            panic!("should be None")
+        };
+        assert_eq!(first_seq, hb.version().await? - 1);
+
+        let (Some(old_seq), _second_seq) = hb.put(b"a", None).await? else {
+            panic!("should be Some")
+        };
+        assert_eq!(first_seq, old_seq);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn basic_put() -> Result<(), Box<dyn std::error::Error>> {
+        let hb = Tree::from_ram().await?;
+        for i in 0..4 {
+            let key = vec![i];
+            let val = vec![i];
+            hb.put(&key, Some(&val)).await?;
+            for j in 0..(i + 1) {
+                let key = vec![j];
+                let val = Some(key.clone());
+                let res = hb.get(&key).await?.unwrap();
+                assert_eq!(res.1, val);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn basic_put_with_replace() -> Result<(), Box<dyn std::error::Error>> {
+        let hb = Tree::from_ram().await?;
+        for i in 0..4 {
+            let key = vec![i];
+            let val = vec![i];
+            // initial values
+            hb.put(&key.clone(), Some(&val)).await?;
+            // replace replace with val + 1
+            let val = vec![i + 1_u8];
+            hb.put(&key, Some(&val)).await?;
+            for j in 0..(i + 1) {
+                let key = vec![j];
+                let val = Some(vec![j + 1]);
+                let res = hb.get(&key).await?.unwrap();
+                assert_eq!(res.1, val);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "debug")]
+    #[tokio::test]
+    async fn print_put() -> Result<(), Box<dyn std::error::Error>> {
+        let hb = Tree::from_ram().await?;
+        for i in 0..3 {
+            let is = i.to_string();
+            let key = is.clone().as_bytes().to_vec();
+            let val: Option<&[u8]> = Some(&key);
+            hb.put(&key, val).await?;
+        }
+        let tree = hb.print().await?;
+        assert_eq!(
+            tree,
+            "0
+1
+2
+"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_put() -> Result<(), Box<dyn std::error::Error>> {
+        let mut hb = Tree::from_ram().await?;
+        for i in 0..100 {
+            let is = i.to_string();
+            let key = is.clone().as_bytes().to_vec();
+            let val = Some(key.clone());
+            hb.put(&key, val.as_deref()).await?;
+            hb = check_tree(hb).await?;
+
+            for j in 0..(i + 1) {
+                let js = j.to_string();
+                let key = js.clone().as_bytes().to_vec();
+                let val = Some(key.clone());
+                let res = hb.get(&key).await?.unwrap();
+                assert_eq!(res.1, val);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shuffled_put() -> Result<(), Box<dyn std::error::Error>> {
+        let rand = Rand::default();
+        let mut hb = Tree::from_ram().await?;
+
+        let keys: Vec<Vec<u8>> = (0..100).map(i32_key_vec).collect();
+        let keys = rand.shuffle(keys);
+        let mut used: Vec<Vec<u8>> = vec![];
+
+        for k in keys {
+            used.push(k.clone());
+
+            let val: Option<&[u8]> = Some(&k);
+            hb.put(&k, val).await?;
+
+            for kj in used.iter() {
+                let val = Some(kj.clone());
+                let res = hb.get(kj).await?.unwrap();
+                assert_eq!(res.1, val);
+            }
+
+            hb = check_tree(hb).await?;
+        }
+        Ok(())
+    }
+}

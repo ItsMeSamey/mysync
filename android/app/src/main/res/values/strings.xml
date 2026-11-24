@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Centeral</string>
+    <string name="permission_use_provider_label">Control Centeral account</string>
+    <string name="provider_notification_channel">%1$s provider</string>
+    <string name="provider_notification_title">%1$s is active</string>
+    <!-- Android inserts this action phrase into its system permission prompt. -->
+    <string name="permission_use_provider_description">access your Centeral account and connected devices</string>
+    <string name="scanner_instruction">Scan a Centeral device code</string>
+    <string name="scanner_cancel">Cancel</string>
+</resources>

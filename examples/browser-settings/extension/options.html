@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Reference settings</title>
+<link rel="stylesheet" href="options.css"><script type="module" src="options.mjs"></script></head>
+<body><main><header><p class="eyebrow">CENTERAL EXAMPLE</p><h1>Reference settings</h1>
+<p>Keep this extension's appearance and note in sync across your linked devices.</p></header>
+<section aria-labelledby="connection-heading"><h2 id="connection-heading">Connection</h2>
+<form id="connect-form"><label for="account">Public account ID</label><input id="account" required pattern="[0-9a-f]{64}" maxlength="64" autocomplete="off" spellcheck="false" aria-describedby="account-help">
+<p id="account-help" class="hint">Use the account that owns the reference settings resource.</p>
+<div class="actions"><button id="connect">Connect</button><button id="disconnect" type="button">Disconnect</button></div></form>
+<p id="status" role="status" aria-live="polite"></p><p id="error" role="alert"></p>
+<details><summary>First-time setup and sharing</summary><p>This reference needs the dedicated app and settings resource provisioned with the SDK example described in its README. Connecting only reads existing settings. Manage sharing in Centeral; existing grants remain effective when you disconnect.</p></details></section>
+<section aria-labelledby="appearance-heading"><h2 id="appearance-heading">Appearance</h2>
+<div class="settings-grid"><form id="theme-form"><label for="theme">Theme</label><select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select>
+<p id="theme-current" class="hint"></p><div class="actions"><button id="save-theme">Save theme</button><button id="remove-theme" type="button">Use default</button></div></form>
+<form id="density-form"><label for="density">Spacing</label><select id="density"><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select>
+<p id="density-current" class="hint"></p><div class="actions"><button id="save-density">Save spacing</button><button id="remove-density" type="button">Use default</button></div></form></div></section>
+<section aria-labelledby="note-heading"><h2 id="note-heading">Note</h2>
+<form id="note-form"><label for="note-mode">Saved note</label><select id="note-mode"><option value="text">Text</option><option value="null">No note (null)</option></select>
+<label for="note-text">Note text</label><textarea id="note-text" rows="3" maxlength="512" aria-describedby="note-help"></textarea>
+<p id="note-help" class="hint">Up to 256 characters. "No note" stores an explicit empty choice; Remove deletes the saved setting.</p>
+<p id="note-current" class="hint"></p><div class="actions"><button id="save-note">Save note</button><button id="remove-note" type="button">Remove</button></div></form><p id="note-preview"></p></section>
+<section id="recovery" hidden aria-labelledby="recovery-heading"><h2 id="recovery-heading">Check an unconfirmed edit</h2><p id="pending"></p>
+<p>Reconnect to read the current value. The earlier edit will not be sent again automatically.</p><button id="retain" type="button">Keep current value without resending</button></section>
+<details class="more"><summary>How these settings sync</summary><p>Connecting reads current values without uploading local defaults. Each Save changes only its named setting. Changes to different settings are independent; a later edit to the same setting may replace an earlier one.</p><p>Unsaved choices stay in this page while it is open. Close it to discard them. Disconnect does not remove shared data or revoke access.</p><p id="identity" class="identity"></p></details>
+</main></body></html>

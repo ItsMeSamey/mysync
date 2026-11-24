@@ -1,0 +1,35 @@
+# Package the Centeral Windows desktop and VPN helper
+
+Use the Windows release binaries from the same locked source revision. The layout places `centeral.exe`, `centeral-windows-adapter-helper.exe` and the architecture-matched `wintun.dll` at the package root. These are the fixed names and paths checked by the desktop and helper at runtime. The helper has a separate hidden application entry. The desktop launches normally at medium integrity and requests Windows UAC for the helper only after an explicit local VPN setup or DNS recovery action.
+
+## Build the binaries and package
+
+From the Centeral workspace, using the installed Windows Rust toolchain and Windows SDK:
+
+```powershell
+cargo build --locked --release --target x86_64-pc-windows-msvc --no-default-features --features desktop -p centeral --bin centeral
+cargo build --locked --release --target x86_64-pc-windows-msvc --no-default-features --features windows-adapter-helper -p centeral-vpn --bin centeral-windows-adapter-helper
+python scripts/package-windows.py --arch x64 --target x86_64-pc-windows-msvc --bin-dir target/x86_64-pc-windows-msvc/release `
+  --wintun-archive <local-wintun-0.14.1.zip> --output <new-layout-directory> `
+  --identity-name <release-msix-identity-name> --publisher '<release-publisher-subject>' `
+  --publisher-display-name '<release-publisher-display-name>' --version <four-part-msix-version>
+MakeAppx.exe pack /d <layout-directory> /p <new-output-file.msix>
+```
+
+For x64 GNU builds, use `x86_64-pc-windows-gnu` for both binaries, pass it as `--target` and select that target's release directory. For ARM64, use `aarch64-pc-windows-msvc` for both builds, `--arch arm64` and the matching `--target`. The Rust target must match the MSIX architecture. The staging command resolves the locked desktop and helper notice graph offline for that exact Rust target from the same workspace. GNU staging uses `llvm-readobj` to read the copied desktop, helper and Wintun PE import tables, including delayed imports. If they import a supported MinGW runtime DLL, also supply `--mingw-qualification <matching-retained-release-qualification.json>` from the release toolchain. The script follows transitive imports, verifies each runtime DLL and toolchain notice against that receipt, and stages the required DLLs at the package root. It stops before publishing the manifest if an import remains unclassified or these inputs differ from the qualification. `share/notices/mingw/imports.json` records the observed imports and hashes. For MSVC builds, use the normal release toolchain and check the required Windows runtime dependencies. Keep the build dependencies and their source license files available. The command refuses an existing layout directory. A remaining `INCOMPLETE` file means assembly failed. The root `AppxManifest.xml` is published only after all payload and notice checks pass. Use the normal validating MakeAppx command on a complete layout.
+
+Supply the original official Wintun 0.14.1 ZIP as a local input. The staging script compares the bytes to Wintun's published archive SHA-256, copies the selected DLL without modification and places the original `wintun/LICENSE.txt` at `share/notices/wintun/LICENSE.txt`. The official release distinguishes its prebuilt-binary license from the source-code GPL license. The layout also includes Centeral's licenses, the desktop notice sidecar and source notice files for the selected Cargo graph. [Wintun official distribution and archive checksum](https://www.wintun.net/) · [Upstream Wintun release layout](https://git.zx2c4.com/wintun/tree/wintun.proj?h=0.14.1)
+
+Normal release signing and deployment use the existing publisher identity. Use the exact certificate subject for `--publisher` and preserve the release identity name and publisher across versions. The staging command works without signing credentials and calls no installer. Use the standard Windows packaging and signing tools to prepare an installable release. [Microsoft MSIX packaging](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-manual-conversion) · [Microsoft MSIX signing](https://learn.microsoft.com/windows/msix/package/sign-msix-package-guide)
+
+## Qualify installed process identity on Windows
+
+The manifest declares `packagedClassicApp` with `mediumIL` for both applications, with `runFullTrust` and `allowElevation` at package scope. Microsoft Store approval of `allowElevation` is subject to separate review. Installation uses the Windows package origin accepted by the existing runtime checks. [Microsoft packaged desktop app behavior](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes) · [Microsoft restricted capabilities](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/app-capability-declarations)
+
+The existing launcher uses the fixed helper image with `ShellExecuteExW` and the `runas` verb. A returned process handle establishes which process Windows launched. Runtime authority requires the package full name of that process to match the Provider's package full name, its image to match the fixed helper under the staged package root, and its token to be elevated under the same user SID. The helper independently checks its own package and the original Provider image on the authenticated pipe. A file within the package directory alone is insufficient evidence of the process's package identity. [Microsoft ShellExecuteExW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw) · [Microsoft GetPackageFullName](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-getpackagefullname) · [Microsoft process package identity](https://learn.microsoft.com/windows/msix/detect-package-identity)
+
+Qualify this on the intended Windows version and signed distribution package. Launch the desktop from the registered app, initiate an explicit helper action and cancel UAC once. In a second attempt, accept UAC with the same administrator account and verify that the helper's local confirmation appears. Decline this confirmation to exercise the actual executable, token and bidirectional package/pipe verification without creating an adapter or changing DNS. Compare the package full names and full image paths of the desktop and the retained elevated helper using the standard Windows process APIs or an attached debugger. Also confirm that an alternate-credential UAC launch or an unpackaged helper fails before receiving startup data. An elevated helper without the matching package identity leaves the feature unavailable on that configuration. This qualification is required because the manifest and a Shell result do not establish that the elevated process retained package identity.
+
+## Offline layout tests
+
+Run `python scripts/test-package-windows.py` to exercise manifest and payload checks with temporary synthetic files. These tests need neither Windows nor the vendor ZIP. They do not exercise MakeAppx, signing, UAC, Wintun or installed Windows state.

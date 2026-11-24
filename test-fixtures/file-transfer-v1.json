@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "protocol": "centeral.file-transfer.v1",
+  "offer_metadata_key": "centeral.file_transfer.offer.v1",
+  "scope": "Independent fixed CTF1 wire examples. Android supports nonnegative signed-64-bit offsets and sizes; SDK u64 values above Long.MAX_VALUE are intentionally rejected on Android. These fixtures are not a runtime or interoperability pass.",
+  "frames": [
+    {"name": "chunk_abc_at_zero", "kind": "chunk", "offset": "0", "data_hex": "616263", "encoded_hex": "435446310000000c000000000000000000616263"},
+    {"name": "chunk_binary_big_endian_offset", "kind": "chunk", "offset": "72623859790382856", "data_hex": "0001feff", "encoded_hex": "435446310000000d0001020304050607080001feff"},
+    {"name": "checkpoint_three", "kind": "checkpoint", "offset": "3", "encoded_hex": "4354463100000009010000000000000003"},
+    {"name": "checkpoint_android_max", "kind": "checkpoint", "offset": "9223372036854775807", "encoded_hex": "4354463100000009017fffffffffffffff"},
+    {"name": "finish", "kind": "finish", "encoded_hex": "435446310000000102"},
+    {"name": "complete", "kind": "complete", "encoded_hex": "435446310000000103"},
+    {"name": "cancel", "kind": "cancel", "encoded_hex": "435446310000000104"}
+  ],
+  "offer_json": "{\"id\":\"44444444444444444444444444444444\",\"file_name\":\"report.txt\",\"size\":3,\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}",
+  "valid_file_names": ["report.txt", ".hidden", "CONSOLE.txt", "com10.txt", "two words.txt", "r\u00e9sum\u00e9.txt"],
+  "invalid_file_names": ["", ".", "..", "../report.txt", "folder/report.txt", "folder\\report.txt", "C:report.txt", "NUL.txt", "con", "COM1.log", "lpt9", "trailing.", "trailing ", "bad\u0000name", "bad\u0085name", "a?b", "a*b", "a|b", "a<b", "a>b", "a\"b"]
+}

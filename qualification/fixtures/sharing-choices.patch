@@ -1,0 +1,298 @@
+--- a/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutActivity.kt
++++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutActivity.kt
+@@ -33,6 +33,7 @@
+ }
+ 
+ class PhysicalLayoutActivity : ComponentActivity() {
++    internal val sharingChoices = PhysicalSharingChoicesFixture()
+     internal lateinit var internet: InternetRoutingModel
+         private set
+     internal val tunnelWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
+@@ -46,7 +47,7 @@
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+         val page = intent.getStringExtra("page")
+-        require(page in setOf("devices", "internet", "files-notice"))
++        require(page in setOf("devices", "internet", "files-notice", "sharing-choices"))
+         val theme = when (intent.getStringExtra("theme")) {
+             "light" -> ThemeMode.Light
+             "dark" -> ThemeMode.Dark
+@@ -70,6 +71,7 @@
+             check(maxWidth >= 360.dp && maxHeight >= 640.dp) { "Physical window too small for matched viewport" }
+             Surface(Modifier.size(360.dp, 640.dp)) {
+                 when (page) {
++                    "sharing-choices" -> sharingChoices.Dialog()
+                     "devices" -> CompositionLocalProvider(LocalInputModeManager provides FixtureKeyboardMode) { PhysicalOverview() }
+                     "internet" -> NetworkWorkspace(tunnels, internet, binding, false, {}, {}, vpnStatus = dns)
+                     "files-notice" -> Column(Modifier.fillMaxSize().padding(16.dp)) {
+--- a/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutInstrumentation.kt
++++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutInstrumentation.kt
+@@ -32,18 +32,26 @@
+         try {
+             check(targetContext.packageName == "com.smallthingz.centeral.layoutfixture")
+             val arm = options.getString("arm").also { require(it == "baseline" || it == "candidate") }
+-            val page = options.getString("page").also { require(it in setOf("devices", "internet", "files-notice")) }
++            val page = options.getString("page").also { require(it in setOf("devices", "internet", "files-notice", "sharing-choices")) }
+             val scale = options.getString("scale")!!.toInt().also { require(it in 1..2) }
+             val theme = requireNotNull(options.getString("theme")).also { require(it in setOf("light", "dark")) }
+             require(page != "files-notice" || scale == 2)
+             report.putString("theme", theme)
+             PhysicalLayoutActivity.fixtureScale = scale
++            val inputDeadline = if (page == "sharing-choices") {
++                val limit = requireNotNull(options.getString("input_deadline_elapsed_ms")).toLong()
++                require(limit - SystemClock.elapsedRealtime() in 1L..120_000L) { "Expired or invalid fixture input turn" }
++                limit
++            } else 0L
+             val owned = startActivitySync(Intent(targetContext, PhysicalLayoutActivity::class.java).putExtra("page", page).putExtra("theme", theme)
+                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as PhysicalLayoutActivity
+             activity = owned
+             check(owned.resources.configuration.fontScale == scale.toFloat())
+             val prefix = "$arm-$page-$scale-$theme"
+-            if (page == "devices") {
++            if (page == "sharing-choices") {
++                report.putString("case", prefix)
++                checkPhysicalSharingChoices(owned, prefix, report, inputDeadline, requireNotNull(options.getString("input_case")))
++            } else if (page == "devices") {
+                 report.putAll(checkPhysicalOverview(owned, arm == "candidate") { phase ->
+                     require(phase in setOf("overview-collapsed", "overview-expanded", "overview-hostname-revealed"))
+                     capture(owned, "$prefix-$phase.png")
+--- /dev/null
++++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalSharingChoicesFixture.kt
+@@ -0,0 +1,237 @@
++package com.smallthingz.centeral
++
++import android.accessibilityservice.AccessibilityServiceInfo
++import android.app.Instrumentation
++import android.graphics.Bitmap
++import android.graphics.Rect
++import android.os.Bundle
++import android.os.SystemClock
++import android.view.accessibility.AccessibilityNodeInfo
++import androidx.compose.runtime.Composable
++import java.io.File
++import org.json.JSONArray
++import org.json.JSONObject
++
++internal class PhysicalSharingChoicesFixture {
++    private val principal = LocalPackagePrincipal("org.example.sharing", 20001, setOf("a".repeat(64)))
++    private val owner = LocalProviderOwner("b".repeat(64), "c".repeat(64))
++    private val permission = LocalPermissionReview(owner, principal, 0)
++    val groupIds = listOf("1".repeat(32) + "2".repeat(32), "1".repeat(32) + "3".repeat(32))
++    val resourceIds = listOf("4".repeat(32) + "5".repeat(32), "4".repeat(32) + "6".repeat(32))
++    val groupLabel = "Settings collaborators"
++    val resourceLabel = "Browser settings"
++    data class Request(val resourceIds: List<String>, val groupId: String, val action: LocalSharingAction)
++    @Volatile var requests: List<Request> = emptyList()
++        private set
++    @Volatile var confirms = 0
++        private set
++
++    private fun group(id: String) = JSONObject().put("id", id).put("name", groupLabel)
++        .put("members", JSONArray().put(JSONObject().put("public_key", owner.accountId).put("role", "admin")))
++        .put("resources", JSONArray())
++
++    private val snapshot = JSONObject().put("local_public_key", owner.accountId)
++        .put("groups", JSONArray(groupIds.map(::group)))
++        .put("resources", JSONArray(resourceIds.mapIndexed { index, id ->
++            JSONObject().put("key", JSONObject().put("app_id", principal.packageName).put("resource_id", id))
++                .put("display_name", resourceLabel).put("kind", "key_value").put("public_key", "${7 + index}".repeat(64))
++        }))
++
++    @Composable
++    fun Dialog() = LocalIntegrationSharingDialog(permission, snapshot, existing = null, enabled = true, busy = false,
++        error = null, loadReview = { choice, groupId, action ->
++            requests = requests + Request(choice.resources.map { it.resourceId }, groupId, action)
++            val response = JSONObject().put("result", "group_access_snapshot")
++                .put("provider_generation", owner.providerGeneration)
++                .put("data", JSONObject().put("revision", "fixture-group-revision").put("group", group(groupId)))
++            localPrepareSharingReview(permission, snapshot, choice, groupId, response, action)
++        }, onConfirm = { _, _ -> confirms++ }, onDismiss = { error("Unexpected fixture dismissal") })
++}
++
++// Shared by the Android accessibility projection and the saved-tree baseline replay.
++internal data class SharingNode<T>(val target: T, val clickable: Boolean, val enabled: Boolean,
++    val visible: Boolean, val labels: Set<String>, val children: List<SharingNode<T>>) {
++    fun walk(): Sequence<SharingNode<T>> = sequence {
++        yield(this@SharingNode)
++        for (child in children) yieldAll(child.walk())
++    }
++    fun ownedLabels(): Set<String> = buildSet {
++        if (visible) addAll(labels)
++        for (child in children) if (!child.clickable) addAll(child.ownedLabels())
++    }
++    fun buttons(name: String, hint: String?): List<SharingNode<T>> = walk().filter { node ->
++        node.clickable && node.enabled && node.visible && node.ownedLabels().let { name in it && (hint == null || hint in it) }
++    }.toList()
++    fun disposition(name: String, hint: String): String? {
++        val merged = buttons(name, hint)
++        check(merged.size <= 1) { "Ambiguous actionable choice" }
++        if (merged.isNotEmpty()) return "merged click"
++        val outside = walk().flatMap { it.children.zipWithNext().asSequence() }.filter { (choice, next) ->
++            choice.clickable && choice.enabled && choice.visible && name in choice.ownedLabels() &&
++                hint !in choice.ownedLabels() && !next.clickable && next.visible && hint in next.labels
++        }.count()
++        check(outside <= 1) { "Ambiguous outside identity" }
++        return if (outside == 1) "adjacent text outside click" else null
++    }
++}
++
++/** Exercise the actual platform accessibility nodes of the fixture's attached Compose dialog. */
++internal fun Instrumentation.checkPhysicalSharingChoices(activity: PhysicalLayoutActivity, prefix: String, report: Bundle, inputDeadline: Long, inputCase: String) {
++    val fixture = activity.sharingChoices
++    val title = "Allow a sharing change"
++    fun tree(node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> = sequence {
++        yield(node)
++        repeat(node.childCount) { index -> node.getChild(index)?.let { yieldAll(tree(it)) } }
++    }
++    fun bounds(node: AccessibilityNodeInfo) = Rect().also(node::getBoundsInScreen)
++    val automation = uiAutomation
++    val config = automation.serviceInfo
++    config.flags = config.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
++    automation.serviceInfo = config
++    var originalWindow: Int? = null
++    fun checkTurn() = check(SystemClock.elapsedRealtime() < inputDeadline) { "Fixture input turn expired" }
++    fun dialog(): AccessibilityNodeInfo? {
++        checkTurn()
++        val root = automation.rootInActiveWindow?.takeIf { candidate ->
++            val window = candidate.window
++            candidate.packageName == activity.packageName && window != null && window.isActive && window.isFocused &&
++                tree(candidate).any { it.text?.toString() == title }
++        }
++        val original = originalWindow
++        if (original != null) check(root != null && root.windowId == original) { "Original sharing dialog lost focus" }
++        else if (root != null) originalWindow = root.windowId
++        return root
++    }
++    require(inputCase.matches(Regex("[a-f0-9]{32}")))
++    val turnDir = File(activity.filesDir, "input-$inputCase")
++    check(turnDir.mkdir()) { "Input case already exists" }
++    var sequence = 0
++    fun requestAction(node: AccessibilityNodeInfo, action: Int): Long {
++        val number = ++sequence
++        val request = "$inputCase:$number:${java.util.UUID.randomUUID()}:$action:${node.windowId}"
++        val tmp = File(turnDir, "request-$number.tmp")
++        tmp.writeText(request)
++        check(tmp.renameTo(File(turnDir, "request-$number")))
++        val grant = File(turnDir, "grant-$number")
++        val until = minOf(inputDeadline, SystemClock.elapsedRealtime() + 10_000)
++        while (!grant.exists()) {
++            checkNotNull(dialog())
++            check(SystemClock.elapsedRealtime() < until) { "Missing current owner authorization for fixture action" }
++            SystemClock.sleep(25)
++        }
++        val parts = grant.readText().split('|')
++        check(parts.size == 2 && parts[0] == request)
++        val expiry = parts[1].toLong()
++        check(expiry <= inputDeadline && expiry - SystemClock.elapsedRealtime() in 1L..3_000L)
++        check(grant.delete())
++        return expiry
++    }
++    fun dispatch(node: AccessibilityNodeInfo, action: Int): Boolean {
++        val root = checkNotNull(dialog())
++        check(node.windowId == root.windowId && node.refresh() && node.isVisibleToUser && node.isEnabled)
++        val grantExpiry = requestAction(node, action)
++        check(node.refresh() && node.isVisibleToUser && node.isEnabled && node.windowId == checkNotNull(dialog()).windowId)
++        checkTurn()
++        check(SystemClock.elapsedRealtime() < grantExpiry)
++        return node.performAction(action)
++    }
++    fun await(description: String, match: () -> Boolean) {
++        val until = SystemClock.uptimeMillis() + 8_000
++        while (!match()) {
++            check(SystemClock.uptimeMillis() < until) { "Missing $description in the attached sharing dialog" }
++            SystemClock.sleep(32)
++        }
++    }
++    fun project(node: AccessibilityNodeInfo): SharingNode<AccessibilityNodeInfo> = SharingNode(
++        node, node.isClickable, node.isEnabled, node.isVisibleToUser && !bounds(node).isEmpty,
++        listOfNotNull(node.text, node.contentDescription).flatMap { it.toString().lines() }.toSet(),
++        (0 until node.childCount).mapNotNull { node.getChild(it)?.let(::project) })
++    fun button(root: AccessibilityNodeInfo, name: String, hint: String? = null): AccessibilityNodeInfo? =
++        project(root).buttons(name, hint).singleOrNull()?.target
++    fun scroll(root: AccessibilityNodeInfo, direction: Int): Boolean {
++        val scroller = tree(root).singleOrNull { node -> node.isVisibleToUser &&
++            node.actionList.any { it.id == direction }
++        }
++        return scroller?.let { dispatch(it, direction) } == true
++    }
++    fun reveal(name: String, hint: String? = null): AccessibilityNodeInfo {
++        repeat(10) {
++            val root = checkNotNull(dialog()) { "Owned sharing dialog lost foreground" }
++            button(root, name, hint)?.let { return it }
++            check(scroll(root, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
++                "No distinct actionable button for $name ($hint)"
++            }
++            SystemClock.sleep(300)
++        }
++        error("Couldn't reveal distinct actionable button for $name ($hint)")
++    }
++    fun capture(phase: String) {
++        val root = checkNotNull(dialog())
++        val rect = bounds(root)
++        val bitmap = checkNotNull(uiAutomation.takeScreenshot())
++        try {
++            val after = checkNotNull(dialog())
++            check(root.windowId == after.windowId && rect == bounds(after))
++            check(Rect(0, 0, bitmap.width, bitmap.height).contains(rect) && !rect.isEmpty)
++            val cropped = Bitmap.createBitmap(bitmap, rect.left, rect.top, rect.width(), rect.height())
++            try {
++                File(activity.filesDir, "$prefix-$phase.png").outputStream().use {
++                    check(cropped.compress(Bitmap.CompressFormat.PNG, 100, it))
++                }
++            } finally { if (cropped !== bitmap) cropped.recycle() }
++        } finally { bitmap.recycle() }
++    }
++    fun hint(id: String) = localPermissionDisplayId(id.take(10) + "..." + id.takeLast(10))
++    fun selectSecond(name: String, ids: List<String>, phase: String) {
++        val first = reveal("Choose: $name", hint(ids.first()))
++        check(hint(ids.last()) !in project(first).ownedLabels())
++        val second = reveal("Choose: $name", hint(ids.last()))
++        check(hint(ids.first()) !in project(second).ownedLabels())
++        capture(phase)
++        val current = checkNotNull(button(checkNotNull(dialog()), "Choose: $name", hint(ids.last())))
++        check(dispatch(current, AccessibilityNodeInfo.ACTION_CLICK))
++        await("selected $phase with its own ID hint") {
++            dialog()?.let { button(it, "Selected: $name", hint(ids.last())) } != null
++        }
++    }
++    await("owned focused sharing dialog") { dialog() != null }
++    val targets = listOf(fixture.resourceLabel to fixture.resourceIds, fixture.groupLabel to fixture.groupIds)
++        .flatMap { (name, ids) -> ids.map { "Choose: $name" to hint(it) } }
++    val observations = linkedMapOf<Pair<String, String>, String>()
++    fun observeChoices() {
++        val root = checkNotNull(dialog()) { "Owned sharing dialog lost foreground" }
++        val projected = project(root)
++        for ((name, hint) in targets) {
++            val target = name to hint
++            if (target in observations) continue
++            projected.disposition(name, hint)?.let { observations[target] = "$name | $hint | $it" }
++        }
++        report.putStringArrayList("preclick_choices", ArrayList(observations.values))
++    }
++    var forward = 0
++    while (true) {
++        observeChoices()
++        if (observations.size == targets.size || forward == 10 ||
++            !scroll(checkNotNull(dialog()), AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) break
++        forward++
++        SystemClock.sleep(300)
++    }
++    report.putInt("preclick_review_requests", fixture.requests.size)
++    report.putInt("preclick_approvals", fixture.confirms)
++    check(fixture.requests.isEmpty() && fixture.confirms == 0)
++    check(observations.size == targets.size) { "Could not observe every fixture choice before dispatch" }
++    check(observations.values.all { it.endsWith(" | merged click") }) { "Clickable labels omit their visible identity hints" }
++    repeat(forward) {
++        if (scroll(checkNotNull(dialog()), AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) SystemClock.sleep(300)
++    }
++    selectSecond(fixture.resourceLabel, fixture.resourceIds, "data-choices")
++    selectSecond(fixture.groupLabel, fixture.groupIds, "group-choices")
++    check(dispatch(reveal("Choose: ${LocalSharingAction.Share.title}"), AccessibilityNodeInfo.ACTION_CLICK))
++    check(dispatch(reveal("Review sharing"), AccessibilityNodeInfo.ACTION_CLICK))
++    await("read-only review with Save available") { dialog()?.let { button(it, "Save approval") } != null }
++    check(fixture.requests == listOf(PhysicalSharingChoicesFixture.Request(
++        listOf(fixture.resourceIds.last()), fixture.groupIds.last(), LocalSharingAction.Share)))
++    check(fixture.confirms == 0)
++    report.putBoolean("exact_review_target", true)
++    report.putBoolean("approval_dispatched", false)
++}

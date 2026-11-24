@@ -1,0 +1,33 @@
+{
+  "authors_declared": [
+    "Peter Atashian <retep998@gmail.com>"
+  ],
+  "cargo_generated_package_entry_sha256": "3d8cc06ae51130df266d7d6b7183a7cee2402a706f80c200bc3d42f21d90ce66",
+  "declared_license": "MIT/Apache-2.0",
+  "format": "centeral.upstream-license-supplement.v1",
+  "notice_observation": "No NOTICE/COPYRIGHT file in published leaf or inspected repository root. Exact root MIT copyright and published source comment attribution are retained without editing their years or owners.",
+  "package": "winapi-x86_64-pc-windows-gnu",
+  "provenance": "Centeral distribution metadata restoring both upstream license files omitted by this exact leaf package. Original license expression and source attribution are retained; no new license grant or sibling-license inference.",
+  "registry_checksum": "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f",
+  "registry_source": "registry+https://github.com/rust-lang/crates.io-index",
+  "repository_declared": "https://github.com/retep998/winapi-rs",
+  "source_fingerprints": {
+    "Cargo.toml": "a88605a11db5def9b6cf73398e83b3edb72228cb43ea935729fac5cd33cec22c",
+    "Cargo.toml.orig": "d158846cdb1259d606bfbeb050e386484cb18f14db41478568114eddb76ec43e",
+    "build.rs": "b4ab421e1dc98159dd4440813cdaf7d9ea98278324bc6118d0f7cf378933f371",
+    "src/lib.rs": "79212a91f610f8a77aa6ed4cc77212c2531eeb35630388bf07323cc328fcca42"
+  },
+  "upstream_commit": "9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa",
+  "upstream_commit_relation": "Published Cargo.toml.orig, build.rs and src/lib.rs match this inspected repository commit byte for byte. The registry package has no VCS receipt; this later commit is source-matching evidence, not an asserted publication commit.",
+  "upstream_license_files": {
+    "LICENSE-APACHE": {
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+      "url": "https://raw.githubusercontent.com/retep998/winapi-rs/9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa/LICENSE-APACHE"
+    },
+    "LICENSE-MIT": {
+      "sha256": "5b19674a1db628a475850a131956ed49521b744e3dda8f5a94141f9aba681219",
+      "url": "https://raw.githubusercontent.com/retep998/winapi-rs/9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa/LICENSE-MIT"
+    }
+  },
+  "version": "0.4.0"
+}

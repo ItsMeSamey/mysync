@@ -1,0 +1,16 @@
+/target
+/android/.gradle/
+/android/local.properties
+/android/app/build/
+/android/app/src/main/jniLibs/
+__pycache__
+/.cache/
+/android/build/
+/crates/hyperbee/tests/common/js/bun.lock
+
+# Local qualification state and downloadable source-checkout assets.
+/.tmp/
+/android/.kotlin/
+/assets/SpaceGrotesk.ttf
+/crates/winit/examples/data/*.png
+/crates/vendor/vte/tests/demo.vte

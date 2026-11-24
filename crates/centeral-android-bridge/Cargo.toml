@@ -1,0 +1,29 @@
+[package]
+name = "centeral-android-bridge"
+version = "0.1.0"
+edition = "2024"
+description = "JNI bridge for the Centeral Android application"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = []
+qa-app-id = ["centeral-streaming?/qa-app-id", "centeral/qa-app-id"]
+android-exit-host = ["centeral/android-exit-host"]
+legacy-client-regressions = ["dep:centeral-streaming"]
+
+[dependencies]
+centeral = { path = "../..", default-features = false, features = ["mesh-core"] }
+centeral-core = { path = "../centeral-core" }
+centeral-sdk = { path = "../centeral-sdk", features = ["endpoint-dns"] }
+centeral-streaming = { path = "../centeral-streaming", optional = true, default-features = false, features = ["controller"] }
+hex = "0.4"
+jni = "0.22"
+peeroxide = { path = "../peeroxide/peeroxide" }
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

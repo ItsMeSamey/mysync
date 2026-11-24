@@ -1,0 +1,37 @@
+[package]
+name = "screencapturekit"
+
+keywords = ["screencapture", "screencapturekit", "macos"]
+description = "Rust wrapper for apple's ScreenCaptureKit"
+
+categories = [
+  "external-ffi-bindings",
+  "multimedia",
+  "multimedia::video",
+  "os::macos-apis",
+]
+
+repository = "https://github.com/svtlabs/screencapturekit-rs"
+authors = ["Per Johansson <per@doom.fish>"]
+homepage = "https://github.com/svtlabs"
+edition = "2021"
+rust-version = "1.72"
+version = "0.3.6"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "./src/lib.rs"
+
+[features]
+ci = []
+cargo-clippy = []
+
+[dependencies]
+core-media-rs = { version = "0.3" }
+core-video-rs = { version = "0.3" }
+core-utils-rs = { version = "0.3" }
+objc = { version = "0.2", features = ["exception"] }
+block2 = "0.6"
+dispatch = "0.2"
+core-foundation = { version = "0.10" }
+core-graphics = { version = "0.25" }

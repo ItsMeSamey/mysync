@@ -1,0 +1,352 @@
+--- a/android/app/src/main/java/com/smallthingz/centeral/transfer/FileTransfersWorkspace.kt
++++ b/android/app/src/main/java/com/smallthingz/centeral/transfer/FileTransfersWorkspace.kt
+@@ -38,7 +38,6 @@
+ import androidx.compose.ui.platform.LocalView
+ import com.smallthingz.centeralsync.LocalEmbeddedFilesControlsReady
+ import androidx.compose.ui.Modifier
+-import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.semantics.Role
+ import androidx.compose.ui.semantics.role
+@@ -167,8 +166,7 @@
+     onFolderSyncVisibilityChanged: (Boolean) -> Unit = {},
+     coldRecovery: com.smallthingz.centeral.sharedfolders.SharedFoldersColdRecovery? = null,
+ ) {
+-    val app = LocalContext.current.applicationContext
+-    val runtime = remember(app) { FileTransferRuntime.get(app) }
++    val runtime = PhysicalSendLookupRuntime
+     val sharedUi = LocalSharedFileActivity.current
+     val composer = sharedUi?.let { sharedFileSnapshot(it) }
+     val currentRouteValidator by rememberUpdatedState(isRecipientSelectionCurrent)
+--- a/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutActivity.kt
++++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutActivity.kt
+@@ -1,6 +1,7 @@
+ package com.smallthingz.centeral
+ 
+ import android.content.Context
++import com.smallthingz.centeral.transfer.PhysicalSendLookupRuntime
+ import android.content.res.Configuration
+ import android.os.Bundle
+ import androidx.activity.ComponentActivity
+@@ -46,7 +47,8 @@
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+         val page = intent.getStringExtra("page")
+-        require(page in setOf("devices", "internet", "files-notice"))
++        require(page in setOf("devices", "internet", "files-notice", "send-lookup"))
++        if (page == "send-lookup") PhysicalSendLookupRuntime.attach(this)
+         val theme = when (intent.getStringExtra("theme")) {
+             "light" -> ThemeMode.Light
+             "dark" -> ThemeMode.Dark
+@@ -70,6 +72,7 @@
+             check(maxWidth >= 360.dp && maxHeight >= 640.dp) { "Physical window too small for matched viewport" }
+             Surface(Modifier.size(360.dp, 640.dp)) {
+                 when (page) {
++                    "send-lookup" -> PhysicalSendLookupRuntime.Workspace()
+                     "devices" -> CompositionLocalProvider(LocalInputModeManager provides FixtureKeyboardMode) { PhysicalOverview() }
+                     "internet" -> NetworkWorkspace(tunnels, internet, binding, false, {}, {}, vpnStatus = dns)
+                     "files-notice" -> Column(Modifier.fillMaxSize().padding(16.dp)) {
+@@ -79,4 +82,9 @@
+             }
+         } } }
+     }
++
++    override fun onDestroy() {
++        if (intent.getStringExtra("page") == "send-lookup") PhysicalSendLookupRuntime.finish()
++        super.onDestroy()
++    }
+ }
+--- a/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutInstrumentation.kt
++++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/PhysicalLayoutInstrumentation.kt
+@@ -1,6 +1,7 @@
+ package com.smallthingz.centeral
+ 
+ import android.app.Activity
++import com.smallthingz.centeral.transfer.checkPhysicalSendLookup
+ import android.app.Instrumentation
+ import android.content.Intent
+ import android.graphics.Bitmap
+@@ -32,18 +33,27 @@
+         try {
+             check(targetContext.packageName == "com.smallthingz.centeral.layoutfixture")
+             val arm = options.getString("arm").also { require(it == "baseline" || it == "candidate") }
+-            val page = options.getString("page").also { require(it in setOf("devices", "internet", "files-notice")) }
++            val page = options.getString("page").also { require(it in setOf("devices", "internet", "files-notice", "send-lookup")) }
+             val scale = options.getString("scale")!!.toInt().also { require(it in 1..2) }
+             val theme = requireNotNull(options.getString("theme")).also { require(it in setOf("light", "dark")) }
+             require(page != "files-notice" || scale == 2)
+             report.putString("theme", theme)
+             PhysicalLayoutActivity.fixtureScale = scale
++            val inputDeadline = if (page == "send-lookup") {
++                val limit = requireNotNull(options.getString("input_deadline_elapsed_ms")).toLong()
++                require(limit - SystemClock.elapsedRealtime() in 1L..120_000L) { "Expired or invalid fixture input turn" }
++                limit
++            } else 0L
+             val owned = startActivitySync(Intent(targetContext, PhysicalLayoutActivity::class.java).putExtra("page", page).putExtra("theme", theme)
+                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as PhysicalLayoutActivity
+             activity = owned
+             check(owned.resources.configuration.fontScale == scale.toFloat())
+             val prefix = "$arm-$page-$scale-$theme"
+-            if (page == "devices") {
++            if (page == "send-lookup") {
++                report.putString("case", prefix)
++                val inputCase = requireNotNull(options.getString("input_case"))
++                report.putAll(checkPhysicalSendLookup(owned, inputCase, inputDeadline) { phase -> capture(owned, "$prefix-$phase.png") })
++            } else if (page == "devices") {
+                 report.putAll(checkPhysicalOverview(owned, arm == "candidate") { phase ->
+                     require(phase in setOf("overview-collapsed", "overview-expanded", "overview-hostname-revealed"))
+                     capture(owned, "$prefix-$phase.png")
+--- /dev/null
++++ b/android/app/src/layoutFixture/java/com/smallthingz/centeral/transfer/PhysicalSendLookupScenario.kt
+@@ -0,0 +1,251 @@
++package com.smallthingz.centeral.transfer
++
++import android.app.Instrumentation
++import android.accessibilityservice.AccessibilityServiceInfo
++import android.view.accessibility.AccessibilityNodeInfo
++import android.net.Uri
++import android.os.Bundle
++import android.os.SystemClock
++import android.view.View
++import android.view.ViewGroup
++import androidx.activity.ComponentActivity
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.CompositionLocalProvider
++import androidx.compose.ui.platform.ViewRootForTest
++import androidx.compose.ui.semantics.SemanticsActions
++import androidx.compose.ui.semantics.SemanticsNode
++import androidx.compose.ui.semantics.SemanticsProperties
++import androidx.compose.ui.semantics.getOrNull
++import java.io.File
++import java.util.UUID
++import java.util.concurrent.CompletableFuture
++
++/** Selected in the private staged workspace only. There is no real transfer runtime or Provider. */
++internal object PhysicalSendLookupRuntime : SharedFileActions {
++    private val listeners = linkedSetOf<(TransferRuntimeSnapshot) -> Unit>()
++    private val ownerA = TransferOwner("a".repeat(64), 1, "test-provider")
++    private val ownerB = ownerA.copy(accountGeneration = 2)
++    private val recipient = TransferRecipient(ownerA.accountId, "b".repeat(64))
++    private val id = "c".repeat(32)
++    private val history = TransferView(id, false, TransferOffer(id, "Fixture paused send.bin", 64L, "d".repeat(64)),
++        recipient, TransferPhase.OutcomeUnknown, 16L, null, null, false, true, true)
++    private var runtime = state(ownerA, 1)
++    private val reads = linkedMapOf<Pair<TransferOwner, Long>, CompletableFuture<List<TransferRecipient>>>()
++    private var reviewActions = 0
++    private lateinit var composer: SharedFileActivity
++    private fun state(owner: TransferOwner, revision: Long) = TransferRuntimeSnapshot(
++        TransferSnapshot(owner, listOf(history), null, false, canStartTransfer = true, recipientRevision = revision),
++        attaching = false, retiring = false, error = null)
++
++    fun attach(activity: ComponentActivity) {
++        check(listeners.isEmpty() && reads.isEmpty())
++        val inbox = SharedFileInbox()
++        composer = SharedFileActivity(activity, inbox.createOwner(activity.taskId), null, this, inbox)
++    }
++    fun finish() { composer.finish(); composer.destroy() }
++
++    @Composable
++    fun Workspace() = CompositionLocalProvider(LocalSharedFileActivity provides composer) {
++        FileTransfersWorkspace(accountName = { "Fixture account" }, deviceName = { "Fixture laptop" },
++            folderSync = { tabs -> tabs?.invoke() }, appFolders = {}, onOpenDevices = {}, onOpenPeople = {},
++            requestedPane = FilesPane.SendFiles)
++    }
++
++    override fun snapshot() = runtime
++    fun subscribe(listener: (TransferRuntimeSnapshot) -> Unit): AutoCloseable {
++        check(listeners.add(listener))
++        listener(runtime)
++        return AutoCloseable { listeners.remove(listener) }
++    }
++    fun connectedRecipients(owner: TransferOwner, observed: () -> Boolean): CompletableFuture<List<TransferRecipient>> {
++        check(observed() && runtime.transfer?.owner == owner)
++        val key = owner to checkNotNull(runtime.transfer).recipientRevision
++        val future = CompletableFuture<List<TransferRecipient>>()
++        check(reads.putIfAbsent(key, future) == null)
++        return future
++    }
++    fun revision(epoch: Int, revision: Long) {
++        runtime = state(if (epoch == 1) ownerA else ownerB, revision)
++        listeners.toList().forEach { it(runtime) }
++    }
++    fun hasRead(epoch: Int, revision: Long) = ((if (epoch == 1) ownerA else ownerB) to revision) in reads
++    fun result(epoch: Int, revision: Long, failure: String?): Boolean {
++        val future = reads[(if (epoch == 1) ownerA else ownerB) to revision] ?: return false
++        if (failure == null) check(future.complete(listOf(recipient)))
++        else check(future.completeExceptionally(IllegalStateException(failure)))
++        return true
++    }
++    fun reconcile(owner: TransferOwner, id: String): CompletableFuture<Unit> {
++        check(owner == ownerB && id == this.id)
++        reviewActions++
++        return CompletableFuture<Unit>().apply { completeExceptionally(IllegalStateException("Fixture action not confirmed")) }
++    }
++    fun assertNoTransfer() { check(reviewActions == 1 && reads.values.all { it.isDone }) }
++    private fun prohibited(): Nothing = error("Unexpected real transfer, picker or cleanup action in fixture")
++    fun acceptSavedDestination(owner: TransferOwner, id: String): CompletableFuture<Unit> = prohibited()
++    fun decline(owner: TransferOwner, id: String): CompletableFuture<Unit> = prohibited()
++    fun cancel(owner: TransferOwner, id: String): CompletableFuture<Unit> = prohibited()
++    fun resume(owner: TransferOwner, id: String): CompletableFuture<Unit> = prohibited()
++    fun retrySessionClose(owner: TransferOwner, id: String): CompletableFuture<Unit> = prohibited()
++    override fun recipients(owner: TransferOwner): CompletableFuture<List<TransferRecipient>> = prohibited()
++    override fun send(owner: TransferOwner, uri: Uri, flags: Int, recipient: TransferRecipient): CompletableFuture<String> = prohibited()
++    override fun chooseDestination(owner: TransferOwner, session: String): CompletableFuture<TransferDestinationRequest> = prohibited()
++    override fun destinationResult(owner: TransferOwner, token: String, uri: Uri?, flags: Int): CompletableFuture<Unit> = prohibited()
++    override fun abandonDestination(owner: TransferOwner, token: String): CompletableFuture<Unit> = prohibited()
++}
++
++internal fun Instrumentation.checkPhysicalSendLookup(activity: ComponentActivity, inputCase: String, inputDeadline: Long,
++    onCapture: (String) -> Unit): Bundle {
++    val runtime = PhysicalSendLookupRuntime
++    fun <T> main(operation: () -> T): T {
++        var result: Result<T>? = null
++        runOnMainSync { result = runCatching(operation) }
++        return checkNotNull(result).getOrThrow()
++    }
++    fun ready(label: String, predicate: () -> Boolean) {
++        val deadline = SystemClock.uptimeMillis() + 8_000
++        do {
++            if (main { activity.hasWindowFocus() && predicate() }) return
++            SystemClock.sleep(32)
++        } while (SystemClock.uptimeMillis() < deadline)
++        error("Send lookup fixture did not observe $label")
++    }
++    fun nodes(): List<SemanticsNode> = buildList {
++        fun visit(node: SemanticsNode) { add(node); node.children.forEach(::visit) }
++        fun visitView(view: View) {
++            if (view is ViewRootForTest) visit(view.semanticsOwner.rootSemanticsNode)
++            if (view is ViewGroup) repeat(view.childCount) { visitView(view.getChildAt(it)) }
++        }
++        visitView(activity.window.decorView)
++    }
++    fun has(node: SemanticsNode, label: String) = node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true
++    fun hasText(label: String) = nodes().any { has(it, label) }
++    fun fullyPlaced(node: SemanticsNode): Boolean {
++        val bounds = node.boundsInRoot
++        val origin = node.positionInRoot
++        return node.size.width > 0 && node.size.height > 0 &&
++            bounds.width + .5f >= node.size.width && bounds.height + .5f >= node.size.height &&
++            kotlin.math.abs(bounds.left - origin.x) <= .5f && kotlin.math.abs(bounds.top - origin.y) <= .5f
++    }
++    fun onScreen(label: String) = nodes().any { has(it, label) && fullyPlaced(it) }
++    fun state(value: String) = nodes().any { it.config.getOrNull(SemanticsProperties.StateDescription) == value &&
++        (has(it, "Recipient") || has(it, "Send a file")) }
++    val automation = uiAutomation
++    val config = automation.serviceInfo
++    config.flags = config.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
++    automation.serviceInfo = config
++    require(inputCase.matches(Regex("[a-f0-9]{32}")))
++    val turn = File(activity.filesDir, "input-$inputCase")
++    check(turn.mkdir())
++    var sequence = 0
++    var windowId: Int? = null
++    fun checkTurn() = check(SystemClock.elapsedRealtime() < inputDeadline) { "Send fixture input turn expired" }
++    fun window(): AccessibilityNodeInfo? {
++        checkTurn()
++        val root = automation.rootInActiveWindow?.takeIf {
++            val window = it.window
++            it.packageName == activity.packageName && window != null && window.isActive && window.isFocused
++        }
++        val original = windowId
++        if (original != null) check(root?.windowId == original) { "Original Send fixture window lost focus" }
++        else if (root != null) windowId = root.windowId
++        return root
++    }
++    fun grant(action: Int): Long {
++        val ownedRoot = checkNotNull(window())
++        val number = ++sequence
++        val request = "$inputCase:$number:${UUID.randomUUID()}:$action:${ownedRoot.windowId}"
++        val tmp = File(turn, "request-$number.tmp")
++        tmp.writeText(request)
++        check(tmp.renameTo(File(turn, "request-$number")))
++        val response = File(turn, "grant-$number")
++        val until = minOf(inputDeadline, SystemClock.elapsedRealtime() + 10_000)
++        while (!response.exists()) {
++            checkNotNull(window())
++            check(SystemClock.elapsedRealtime() < until) { "Missing current Send fixture input authorization" }
++            SystemClock.sleep(25)
++        }
++        val parts = response.readText().split('|')
++        check(parts.size == 2 && parts[0] == request)
++        val expiry = parts[1].toLong()
++        check(expiry <= inputDeadline && expiry - SystemClock.elapsedRealtime() in 1L..3_000L)
++        check(response.delete())
++        return expiry
++    }
++    fun accessibleTree(node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> = sequence {
++        yield(node)
++        repeat(node.childCount) { index -> node.getChild(index)?.let { yieldAll(accessibleTree(it)) } }
++    }
++    fun scroll(direction: Int) {
++        val scroller = accessibleTree(checkNotNull(window())).single { node ->
++            node.isVisibleToUser && node.isEnabled && node.actionList.any { it.id == direction }
++        }
++        val expiry = grant(direction)
++        check(scroller.windowId == checkNotNull(window()).windowId && scroller.refresh() && scroller.isVisibleToUser && scroller.isEnabled)
++        check(SystemClock.elapsedRealtime() < expiry)
++        check(scroller.performAction(direction))
++        SystemClock.sleep(300)
++    }
++    fun reveal(label: String, down: Boolean) {
++        repeat(6) {
++            if (main { onScreen(label) }) return
++            scroll(if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
++        }
++        error("Send fixture target was not fully placed: $label")
++    }
++    fun clickAction(label: String, down: Boolean) {
++        reveal(label, down)
++        fun target() = nodes().single { has(it, label) && it.config.contains(SemanticsActions.OnClick) }
++        val expectedId = main {
++            check(activity.hasWindowFocus() && !activity.isFinishing)
++            target().also { check(fullyPlaced(it) && !it.config.contains(SemanticsProperties.Disabled)) }.id
++        }
++        val expiry = grant(AccessibilityNodeInfo.ACTION_CLICK)
++        checkNotNull(window())
++        main {
++            check(activity.hasWindowFocus() && !activity.isFinishing && SystemClock.elapsedRealtime() < expiry)
++            val node = target()
++            check(node.id == expectedId && fullyPlaced(node) && !node.config.contains(SemanticsProperties.Disabled))
++            check(node.config[SemanticsActions.OnClick].action?.invoke() == true)
++        }
++    }
++    fun complete(epoch: Int, revision: Long, error: String?) = ready("recipient read $epoch:$revision") {
++        runtime.result(epoch, revision, error)
++    }
++    val lookup = "Fixture first lookup failed"
++    val action = "Fixture action not confirmed"
++    ready("owned Send fixture") { hasText("Recipient") }
++    checkNotNull(window())
++    complete(1, 1, lookup)
++    ready("lookup failure and paused history") { hasText(lookup) && hasText("Fixture paused send.bin") }
++    ready("on-screen lookup banner") { onScreen(lookup) }
++    onCapture("lookup-failure")
++    main { runtime.revision(1, 2) }
++    ready("superseded recipient read") { runtime.hasRead(1, 2) }
++    main { runtime.revision(1, 3) }
++    complete(1, 2, null)
++    ready("stale result did not clear current lookup feedback") { runtime.hasRead(1, 3) && hasText(lookup) }
++    complete(1, 3, null)
++    ready("current lookup recovery and compact restored history") {
++        !hasText(lookup) && state("Collapsed") && hasText("Fixture paused send.bin")
++    }
++    onCapture("lookup-recovered")
++    main { runtime.revision(2, 1) }
++    complete(2, 1, lookup)
++    ready("replacement owner lookup failure") { hasText(lookup) && hasText("Finish previous attempt") }
++    clickAction("Finish previous attempt", down = true)
++    ready("independent action failure") { hasText(action) }
++    main { runtime.revision(2, 2) }
++    complete(2, 2, null)
++    ready("action failure remains with fresh recipient") { hasText(action) && state("Expanded") && hasText("Fixture laptop") }
++    reveal(action, down = false)
++    onCapture("action-error-retained")
++    clickAction("Dismiss", down = false)
++    ready("only the action failure was dismissed") { !hasText(action) && !hasText(lookup) && state("Collapsed") }
++    main { runtime.assertNoTransfer() }
++    return Bundle().apply {
++        putBoolean("current_lookup_recovered", true)
++        putBoolean("independent_action_error_preserved", true)
++        putBoolean("real_transfer_or_picker_dispatched", false)
++    }
++}

@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Centeral reference settings",
+  "version": "0.1.0",
+  "description": "An owned example synchronizing only its own theme, density and note settings.",
+  "minimum_chrome_version": "105",
+  "permissions": ["storage", "nativeMessaging"],
+  "background": {"service_worker": "background.mjs", "type": "module"},
+  "action": {"default_title": "Reference settings"},
+  "options_ui": {"page": "options.html", "open_in_tab": true}
+}

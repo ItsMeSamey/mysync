@@ -1,0 +1,1140 @@
+{
+  "accesskit@0.25.1": {
+    "authors_declared": [
+      "The AccessKit contributors"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/3bab8c36f6a85657/AUTHORS",
+        "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/AUTHORS"
+      },
+      {
+        "path": "texts/62c7a1e35f564068/LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/23f18e03dc49df91/LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE-MIT"
+      },
+      {
+        "path": "texts/845022e0c1db1abb/LICENSE.chromium",
+        "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE.chromium"
+      },
+      {
+        "path": "texts/2f2c37da6a856f14/geometry.rs",
+        "sha256": "2f2c37da6a856f1463c593bd2c01d07f237951556c3f72594cb05a2561afa7ed",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/accesskit/src/geometry.rs"
+      },
+      {
+        "lines": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          77,
+          161,
+          607,
+          2070,
+          2296,
+          2304
+        ],
+        "path": "texts/e9d184d8f09a0596/lib-SOURCE-ATTRIBUTIONS.txt",
+        "sha256": "e9d184d8f09a0596af8f6d7380505d4063a6e1a71ff79f1c25f880a2fbbc7471",
+        "source_sha256": "f77ed125614c6e735141bdc5fe8551cfc8dbc2d16ffccf4d52880c2c2bdfeffd",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/accesskit/src/lib.rs"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "accesskit",
+    "name": "accesskit",
+    "published_notices": {},
+    "registry_checksum": "ad442f58ee04714aaa0ba0a2768c1ea1935b29507bb22ddece8cbbc76db02932",
+    "repository_declared": "https://github.com/AccessKit/accesskit",
+    "revision": "ce8164ba92995cfa86005b6259115e08c8244253",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "23c48895b7c1b08bece340b5c6fdaef1ac0c37e9f4aed082fb884ad00bbd93b7",
+      "Cargo.toml.orig": "5f6e2e9473f6a3a69b6216c1d45521edbb9b2200bfec0a6ce342a12dabf64b4f",
+      "src/lib.rs": "f77ed125614c6e735141bdc5fe8551cfc8dbc2d16ffccf4d52880c2c2bdfeffd"
+    },
+    "upstream": "AccessKit/accesskit",
+    "version": "0.25.1"
+  },
+  "accesskit_atspi_common@0.21.0": {
+    "authors_declared": [
+      "The AccessKit contributors"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/3bab8c36f6a85657/AUTHORS",
+        "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/AUTHORS"
+      },
+      {
+        "path": "texts/62c7a1e35f564068/LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/23f18e03dc49df91/LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE-MIT"
+      },
+      {
+        "path": "texts/845022e0c1db1abb/LICENSE.chromium",
+        "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE.chromium"
+      },
+      {
+        "lines": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "path": "texts/37d98237e39c4309/adapter-SOURCE-ATTRIBUTIONS.txt",
+        "sha256": "37d98237e39c43091af1278e2c4768f13db389e9533b6303810f440333f4c8fa",
+        "source_sha256": "2f1a7498903790b4a00934a322d1a363389acb7c6664ecf6ba58e5de08ef3a20",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/adapters/atspi-common/src/adapter.rs"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "adapters/atspi-common",
+    "name": "accesskit_atspi_common",
+    "published_notices": {},
+    "registry_checksum": "52c182f9c282ac9c5638d876d551d15e5f7d397ec263349a0c6a2b61595dd5e4",
+    "repository_declared": "https://github.com/AccessKit/accesskit",
+    "revision": "ce8164ba92995cfa86005b6259115e08c8244253",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "1f0b644b2463327c9e3862a8e6cf8de2d3aac5b51b15965b7b01557b9965c355",
+      "Cargo.toml.orig": "cb57e440d4ef0ff56338de5c19cbdb705344b0685823a3a1d56c633a3e5d50ec",
+      "src/adapter.rs": "2f1a7498903790b4a00934a322d1a363389acb7c6664ecf6ba58e5de08ef3a20"
+    },
+    "upstream": "AccessKit/accesskit",
+    "version": "0.21.0"
+  },
+  "accesskit_consumer@0.39.1": {
+    "authors_declared": [
+      "The AccessKit contributors"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/3bab8c36f6a85657/AUTHORS",
+        "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/AUTHORS"
+      },
+      {
+        "path": "texts/62c7a1e35f564068/LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/23f18e03dc49df91/LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE-MIT"
+      },
+      {
+        "path": "texts/845022e0c1db1abb/LICENSE.chromium",
+        "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE.chromium"
+      },
+      {
+        "lines": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          589,
+          869,
+          931,
+          944,
+          2060,
+          2067,
+          2070,
+          2071,
+          2076,
+          2080,
+          2089,
+          2096,
+          2099,
+          2100,
+          2105,
+          2109,
+          2115
+        ],
+        "path": "texts/ecfb4b7ae7c2032a/node-SOURCE-ATTRIBUTIONS.txt",
+        "sha256": "ecfb4b7ae7c2032a7a963fe9be997e2bbd3037cc8fcd0f70bb1035e51fa37447",
+        "source_sha256": "79686e8c6867cff462dd7920bba8774dc01163829f1cfb75d46af07cbf2ec6a2",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/accesskit_consumer/src/node.rs"
+      },
+      {
+        "lines": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "path": "texts/54d9342970506137/iterators-SOURCE-ATTRIBUTIONS.txt",
+        "sha256": "54d93429705061378bb38a01dad1842be7c9bbd7eab70f48fb6239859486961c",
+        "source_sha256": "454de6ccb571e7bd831c721b8ba4eb76dbefbe97043abfc727b917c2bcc28a1a",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/accesskit_consumer/src/iterators.rs"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "accesskit_consumer",
+    "name": "accesskit_consumer",
+    "published_notices": {},
+    "registry_checksum": "8a45e2bb300bea6d5f33a82c3e051c3ddc6f41c209750f68a0acbe991a284344",
+    "repository_declared": "https://github.com/AccessKit/accesskit",
+    "revision": "ce8164ba92995cfa86005b6259115e08c8244253",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "185b93c89e1b1f25233af955ad0d8eb7dd35a65444b1e650feac2a8d9b4e8268",
+      "Cargo.toml.orig": "32192032336e8d2320da85462a3be6052d8d4a35cd92400813d41da25456baca",
+      "src/iterators.rs": "454de6ccb571e7bd831c721b8ba4eb76dbefbe97043abfc727b917c2bcc28a1a",
+      "src/node.rs": "79686e8c6867cff462dd7920bba8774dc01163829f1cfb75d46af07cbf2ec6a2"
+    },
+    "upstream": "AccessKit/accesskit",
+    "version": "0.39.1"
+  },
+  "accesskit_unix@0.24.0": {
+    "authors_declared": [
+      "The AccessKit contributors"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/3bab8c36f6a85657/AUTHORS",
+        "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/AUTHORS"
+      },
+      {
+        "path": "texts/62c7a1e35f564068/LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/23f18e03dc49df91/LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE-MIT"
+      },
+      {
+        "path": "texts/845022e0c1db1abb/LICENSE.chromium",
+        "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE.chromium"
+      },
+      {
+        "lines": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "path": "texts/50e533dbec6412eb/executor-SOURCE-ATTRIBUTIONS.txt",
+        "sha256": "50e533dbec6412eb307a4aebaa4c95ad021ed61da378005cbef9caec526d6a2c",
+        "source_sha256": "38e4a47fc2afd555d91d8e74156165d7da632c381e488a1c7693ed140ff278fa",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/adapters/unix/src/executor.rs"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "adapters/unix",
+    "name": "accesskit_unix",
+    "published_notices": {},
+    "registry_checksum": "202f24df034a7476d07b7f74284de84f6d62aabd858dbe7ee9cad3b7ad6f8f9d",
+    "repository_declared": "https://github.com/AccessKit/accesskit",
+    "revision": "ce8164ba92995cfa86005b6259115e08c8244253",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "f828aec8dbb47aa188e0e7afa2f0d89aceda2dcd7079e6dece50c26d47d57e64",
+      "Cargo.toml.orig": "108d9165a1eedb575d3bf911d08f026059db7b22e5755e0d1b87fefe86ba0bc5",
+      "src/executor.rs": "38e4a47fc2afd555d91d8e74156165d7da632c381e488a1c7693ed140ff278fa"
+    },
+    "upstream": "AccessKit/accesskit",
+    "version": "0.24.0"
+  },
+  "accesskit_winit@0.34.1": {
+    "authors_declared": [
+      "The AccessKit contributors"
+    ],
+    "declared_license": "Apache-2.0",
+    "files": [
+      {
+        "path": "texts/3bab8c36f6a85657/AUTHORS",
+        "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/AUTHORS"
+      },
+      {
+        "path": "texts/62c7a1e35f564068/LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/23f18e03dc49df91/LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE-MIT"
+      },
+      {
+        "path": "texts/845022e0c1db1abb/LICENSE.chromium",
+        "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/ce8164ba92995cfa86005b6259115e08c8244253/LICENSE.chromium"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "adapters/winit",
+    "name": "accesskit_winit",
+    "published_notices": {},
+    "registry_checksum": "ee96dd150375c05912d8a473f98c2fb155fb3234fac88292d396548a2460fa77",
+    "repository_declared": "https://github.com/AccessKit/accesskit",
+    "revision": "ce8164ba92995cfa86005b6259115e08c8244253",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "8dcf721b6be3d79cdd899a106f8480ef8c96d780acb944455704167b6cdbece2",
+      "Cargo.toml.orig": "913d0c3fd3a481e6317d069daddb70ee5926ce058dcc055970979536b5417e04"
+    },
+    "upstream": "AccessKit/accesskit",
+    "version": "0.34.1"
+  },
+  "gpu-alloc-types@0.3.1": {
+    "authors_declared": [
+      "Zakarum <roman@barykin.me>"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/12121dfa58867700/COPYING",
+        "sha256": "12121dfa588677007848ab922a45a1e3248868f6ff063598fceb3141d7897314",
+        "url": "https://raw.githubusercontent.com/zakarumych/gpu-alloc/7ddd1fe576fcfc503347eb97e476a47581479f22/COPYING"
+      },
+      {
+        "path": "texts/58317934bf818c37/APACHE",
+        "sha256": "58317934bf818c379e4215fad7e8dfb6812edff32c9557b8b039343f69711e08",
+        "url": "https://raw.githubusercontent.com/zakarumych/gpu-alloc/7ddd1fe576fcfc503347eb97e476a47581479f22/license/APACHE"
+      },
+      {
+        "path": "texts/f774bf6815171498/MIT",
+        "sha256": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879",
+        "url": "https://raw.githubusercontent.com/zakarumych/gpu-alloc/7ddd1fe576fcfc503347eb97e476a47581479f22/license/MIT"
+      }
+    ],
+    "homepage_declared": "https://github.com/zakarumych/gpu-alloc",
+    "member": "types",
+    "name": "gpu-alloc-types",
+    "published_notices": {},
+    "registry_checksum": "b2bbed164dd10ed526c2e4fe3e721ca4a71c61730e5aafac6844b417b3227058",
+    "repository_declared": "https://github.com/zakarumych/gpu-alloc",
+    "revision": "7ddd1fe576fcfc503347eb97e476a47581479f22",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "f14ddd012cf204700ca69d068ca98b15174606de0ae8a30cc2586b6a3afeea75",
+      "Cargo.toml.orig": "1b01a661d9e5ed74a93f264d5d5455921570e9bb25f679c8d6d2263133267f62"
+    },
+    "upstream": "zakarumych/gpu-alloc",
+    "version": "0.3.1"
+  },
+  "gpu-alloc@0.6.2": {
+    "authors_declared": [
+      "Zakarum <roman@barykin.me>"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/12121dfa58867700/COPYING",
+        "sha256": "12121dfa588677007848ab922a45a1e3248868f6ff063598fceb3141d7897314",
+        "url": "https://raw.githubusercontent.com/zakarumych/gpu-alloc/61020bdcb4eb04fca6bbf748aeb9570e859236e0/COPYING"
+      },
+      {
+        "path": "texts/58317934bf818c37/APACHE",
+        "sha256": "58317934bf818c379e4215fad7e8dfb6812edff32c9557b8b039343f69711e08",
+        "url": "https://raw.githubusercontent.com/zakarumych/gpu-alloc/61020bdcb4eb04fca6bbf748aeb9570e859236e0/license/APACHE"
+      },
+      {
+        "path": "texts/f774bf6815171498/MIT",
+        "sha256": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879",
+        "url": "https://raw.githubusercontent.com/zakarumych/gpu-alloc/61020bdcb4eb04fca6bbf748aeb9570e859236e0/license/MIT"
+      }
+    ],
+    "homepage_declared": "https://github.com/zakarumych/gpu-alloc",
+    "member": "gpu-alloc",
+    "name": "gpu-alloc",
+    "published_notices": {},
+    "registry_checksum": "45cf04b2726f02df5508c6de726acdc90cdf97ac771a9a0ffd8ba10a6e696bf9",
+    "repository_declared": "https://github.com/zakarumych/gpu-alloc",
+    "revision": "61020bdcb4eb04fca6bbf748aeb9570e859236e0",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "781f1f6a1f0a9ae2c09324412c9c0e00a31a79304b40e42b03bbdfe0594d8e53",
+      "Cargo.toml.orig": "5c9a324870b38b37deca2de624a477ce63b9a46212c53d344dcab120b75d0ce0"
+    },
+    "upstream": "zakarumych/gpu-alloc",
+    "version": "0.6.2"
+  },
+  "gpu-descriptor-types@0.2.0": {
+    "authors_declared": [
+      "Zakarum <zakarumych@ya.ru>"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/f72143f7e9d9fb8b/COPYING",
+        "sha256": "f72143f7e9d9fb8bd336b139fa22f825a299591c29f2f7338c5566347b137613",
+        "url": "https://raw.githubusercontent.com/zakarumych/gpu-descriptor/9f2fb9546591322e7b77ee1e79385e01effd85e4/COPYING"
+      },
+      {
+        "path": "texts/6bec8c944a6d4251/APACHE",
+        "sha256": "6bec8c944a6d4251be50ac86bb4ca360bcce5aea472505dee2800e160bf1cdbf",
+        "url": "https://raw.githubusercontent.com/zakarumych/gpu-descriptor/9f2fb9546591322e7b77ee1e79385e01effd85e4/license/APACHE"
+      },
+      {
+        "path": "texts/5226e27d5fbc683d/MIT",
+        "sha256": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8",
+        "url": "https://raw.githubusercontent.com/zakarumych/gpu-descriptor/9f2fb9546591322e7b77ee1e79385e01effd85e4/license/MIT"
+      }
+    ],
+    "homepage_declared": "https://github.com/zakarumych/gpu-descriptor",
+    "member": "types",
+    "name": "gpu-descriptor-types",
+    "published_notices": {},
+    "registry_checksum": "fdf242682df893b86f33a73828fb09ca4b2d3bb6cc95249707fc684d27484b91",
+    "repository_declared": "https://github.com/zakarumych/gpu-descriptor",
+    "revision": "9f2fb9546591322e7b77ee1e79385e01effd85e4",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "c983f24271f15bd818873b0cb75237cae4c895b0b4ebf16a772d21640599fc44",
+      "Cargo.toml.orig": "8ef585d1ff360285f0a41ae2f29cc1473affc16a5751801759af3bb7f96e7f32"
+    },
+    "upstream": "zakarumych/gpu-descriptor",
+    "version": "0.2.0"
+  },
+  "gpu-descriptor@0.3.2": {
+    "authors_declared": [
+      "Zakarum <zakarumych@ya.ru>"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/f72143f7e9d9fb8b/COPYING",
+        "sha256": "f72143f7e9d9fb8bd336b139fa22f825a299591c29f2f7338c5566347b137613",
+        "url": "https://raw.githubusercontent.com/zakarumych/gpu-descriptor/bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a/COPYING"
+      },
+      {
+        "path": "texts/6bec8c944a6d4251/APACHE",
+        "sha256": "6bec8c944a6d4251be50ac86bb4ca360bcce5aea472505dee2800e160bf1cdbf",
+        "url": "https://raw.githubusercontent.com/zakarumych/gpu-descriptor/bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a/license/APACHE"
+      },
+      {
+        "path": "texts/5226e27d5fbc683d/MIT",
+        "sha256": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8",
+        "url": "https://raw.githubusercontent.com/zakarumych/gpu-descriptor/bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a/license/MIT"
+      }
+    ],
+    "homepage_declared": "https://github.com/zakarumych/gpu-descriptor",
+    "member": "gpu-descriptor",
+    "name": "gpu-descriptor",
+    "published_notices": {},
+    "registry_checksum": "b89c83349105e3732062a895becfc71a8f921bb71ecbbdd8ff99263e3b53a0ca",
+    "repository_declared": "https://github.com/zakarumych/gpu-descriptor",
+    "revision": "bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "045201f2caa0bbaa6f031b28a34dbb3097f54bba5fe928c0e0d6b4ef6b7871ba",
+      "Cargo.toml.orig": "910ea169101f3225effe299ab0d1eca065d2bc06c140b41627ce6c4ac63c3fae"
+    },
+    "upstream": "zakarumych/gpu-descriptor",
+    "version": "0.3.2"
+  },
+  "hexf-parse@0.2.1": {
+    "authors_declared": [
+      "Kang Seonghoon <public+rust@mearie.org>"
+    ],
+    "declared_license": "CC0-1.0",
+    "files": [
+      {
+        "path": "texts/4a56dbdbc12054fd/Cargo.toml",
+        "sha256": "4a56dbdbc12054fd33b7a2634a45cbbe6fe12f5e6f4081002cbfa527f7220c70",
+        "url": "https://raw.githubusercontent.com/lifthrasiir/hexf/4225763d744183d720f575ae96d04161b4d08ea0/parse/Cargo.toml"
+      },
+      {
+        "path": "texts/a2010f343487d3f7/legalcode.txt",
+        "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+        "url": "https://creativecommons.org/publicdomain/zero/1.0/legalcode.txt"
+      }
+    ],
+    "homepage_declared": "https://github.com/lifthrasiir/hexf",
+    "member": "parse",
+    "name": "hexf-parse",
+    "published_notices": {},
+    "registry_checksum": "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df",
+    "repository_declared": "https://github.com/lifthrasiir/hexf",
+    "revision": "4225763d744183d720f575ae96d04161b4d08ea0",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "7c5579b3abe5e2dcdcba1c845849b7d2f20f028de49fb27437227fd32545aae7",
+      "Cargo.toml.orig": "4a56dbdbc12054fd33b7a2634a45cbbe6fe12f5e6f4081002cbfa527f7220c70"
+    },
+    "upstream": "lifthrasiir/hexf",
+    "version": "0.2.1"
+  },
+  "iced_core@0.14.0": {
+    "authors_declared": [
+      "H\u00e9ctor Ram\u00f3n Jim\u00e9nez <hector@hecrj.dev>"
+    ],
+    "declared_license": "MIT",
+    "files": [
+      {
+        "path": "texts/fc9086ba4eba4b77/LICENSE",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "url": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      },
+      {
+        "path": "texts/cfc7749b96f63bd3/DRUID_LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "url": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/core/src/layout/DRUID_LICENSE"
+      },
+      {
+        "path": "texts/fe40902562d443ef/flex.rs",
+        "sha256": "fe40902562d443efb31075c73017b148edc8ceb62510008f07e25a1650abac02",
+        "url": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/core/src/layout/flex.rs"
+      }
+    ],
+    "homepage_declared": "https://iced.rs",
+    "member": "core",
+    "name": "iced_core",
+    "published_notices": {
+      "src/layout/DRUID_LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    "registry_checksum": "91ab1937d699403e7e69252ae743a902bcee9f4ab2052cc4c9a46fcf34729d85",
+    "repository_declared": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "02601143d8b62ceaba64acd408b23761d7777e4cb2b045f36146310adb993a25",
+      "Cargo.toml.orig": "64baee7612d875fb83de2273fcb8095ac542ea4d02ee5ba64e4b2b1e42e06371"
+    },
+    "upstream": "iced-rs/iced",
+    "version": "0.14.0"
+  },
+  "iced_debug@0.14.0": {
+    "authors_declared": [
+      "H\u00e9ctor Ram\u00f3n Jim\u00e9nez <hector@hecrj.dev>"
+    ],
+    "declared_license": "MIT",
+    "files": [
+      {
+        "path": "texts/fc9086ba4eba4b77/LICENSE",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "url": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ],
+    "homepage_declared": "https://iced.rs",
+    "member": "debug",
+    "name": "iced_debug",
+    "published_notices": {},
+    "registry_checksum": "25035ab0215a620e53f4103e36fc4e59a1fb2817e4bfc38a30ad27b4202ea0be",
+    "repository_declared": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "e3fd1b453489652d5ea6894a60b0c65866bfb96385ffe6bbef8414c9ade1aecf",
+      "Cargo.toml.orig": "e643b7d94b1c6fadfbb3896885f08aada0a8efbebee72633dbbff6d70c9c786b"
+    },
+    "upstream": "iced-rs/iced",
+    "version": "0.14.0"
+  },
+  "iced_futures@0.14.0": {
+    "authors_declared": [
+      "H\u00e9ctor Ram\u00f3n Jim\u00e9nez <hector@hecrj.dev>"
+    ],
+    "declared_license": "MIT",
+    "files": [
+      {
+        "path": "texts/fc9086ba4eba4b77/LICENSE",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "url": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ],
+    "homepage_declared": "https://iced.rs",
+    "member": "futures",
+    "name": "iced_futures",
+    "published_notices": {},
+    "registry_checksum": "8c0c85ccad42dfbec7293c36c018af0ea0dbcc52d137a4a9a0b0f6822a3fdf0a",
+    "repository_declared": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "4a2479505ef77bb4518c59360668c85a363ae99e55348c04d981136ce4f24709",
+      "Cargo.toml.orig": "4cd0d718950c742d7b56fe9650bcaf08fafe1640045d49d4a50236fb8a61323e"
+    },
+    "upstream": "iced-rs/iced",
+    "version": "0.14.0"
+  },
+  "iced_graphics@0.14.0": {
+    "authors_declared": [
+      "H\u00e9ctor Ram\u00f3n Jim\u00e9nez <hector@hecrj.dev>"
+    ],
+    "declared_license": "MIT",
+    "files": [
+      {
+        "path": "texts/fc9086ba4eba4b77/LICENSE",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "url": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ],
+    "homepage_declared": "https://iced.rs",
+    "member": "graphics",
+    "name": "iced_graphics",
+    "published_notices": {},
+    "registry_checksum": "234ca1c2cec4155055f68fa5fad1b5242c496ac8238d80a259bca382fb44a102",
+    "repository_declared": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "4bca36b34172471a2179a6d9acc5e2749c26a284110777f369691b70d69b8dde",
+      "Cargo.toml.orig": "3c9c2a328c23052c443fb16df39ecc02b5b4e1de8309e0b2f19fd079424bf6ed"
+    },
+    "upstream": "iced-rs/iced",
+    "version": "0.14.0"
+  },
+  "iced_program@0.14.0": {
+    "authors_declared": [
+      "H\u00e9ctor Ram\u00f3n Jim\u00e9nez <hector@hecrj.dev>"
+    ],
+    "declared_license": "MIT",
+    "files": [
+      {
+        "path": "texts/fc9086ba4eba4b77/LICENSE",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "url": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ],
+    "homepage_declared": "https://iced.rs",
+    "member": "program",
+    "name": "iced_program",
+    "published_notices": {},
+    "registry_checksum": "6dfafec2947cda688d8eb00dac337ba11aa60f9ef6335aed343e189d26e4a673",
+    "repository_declared": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "e8a88cd9f72cc4cfdaf68850ff608c2395191fcb4028b9ec3db9646bd2ef218e",
+      "Cargo.toml.orig": "bbb044b841936af15dfb4f4a541426a5db9c7b95028b8f567f0084f96ddbdae1"
+    },
+    "upstream": "iced-rs/iced",
+    "version": "0.14.0"
+  },
+  "iced_renderer@0.14.0": {
+    "authors_declared": [
+      "H\u00e9ctor Ram\u00f3n Jim\u00e9nez <hector@hecrj.dev>"
+    ],
+    "declared_license": "MIT",
+    "files": [
+      {
+        "path": "texts/fc9086ba4eba4b77/LICENSE",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "url": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ],
+    "homepage_declared": "https://iced.rs",
+    "member": "renderer",
+    "name": "iced_renderer",
+    "published_notices": {},
+    "registry_checksum": "250cc0802408e8c077986ec56c7d07c65f423ee658a4b9fd795a1f2aae5dac05",
+    "repository_declared": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "61689f7811d95617ed7394466ef247f989ac14356d8c2fbecda5e9fbde8802bc",
+      "Cargo.toml.orig": "398be6c016a7acd14457213cb5be7391ecab0074600462c5f4b605da98b441b3"
+    },
+    "upstream": "iced-rs/iced",
+    "version": "0.14.0"
+  },
+  "iced_runtime@0.14.0": {
+    "authors_declared": [
+      "H\u00e9ctor Ram\u00f3n Jim\u00e9nez <hector@hecrj.dev>"
+    ],
+    "declared_license": "MIT",
+    "files": [
+      {
+        "path": "texts/fc9086ba4eba4b77/LICENSE",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "url": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+      }
+    ],
+    "homepage_declared": "https://iced.rs",
+    "member": "runtime",
+    "name": "iced_runtime",
+    "published_notices": {},
+    "registry_checksum": "d1889b819ce4c06674183242e336c8d49465665441396914dc07cc86f44fa8d4",
+    "repository_declared": "https://github.com/iced-rs/iced",
+    "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "8e791bbce11b1f84bcc00cb0a3d1e7236f3677302340c94ea0b4e25714380293",
+      "Cargo.toml.orig": "49a00b66e9bb7f365e44aa172c74457673f87b7580f2dca51a6822eec07baa1a"
+    },
+    "upstream": "iced-rs/iced",
+    "version": "0.14.0"
+  },
+  "iced_widget@0.14.2": {
+    "authors_declared": [
+      "H\u00e9ctor Ram\u00f3n Jim\u00e9nez <hector@hecrj.dev>"
+    ],
+    "declared_license": "MIT",
+    "files": [
+      {
+        "path": "texts/fc9086ba4eba4b77/LICENSE",
+        "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+        "url": "https://raw.githubusercontent.com/iced-rs/iced/54abf81d13fec06d4d9ac754b03ce2c3313e8a1f/LICENSE"
+      }
+    ],
+    "homepage_declared": "https://iced.rs",
+    "member": "widget",
+    "name": "iced_widget",
+    "published_notices": {},
+    "registry_checksum": "b1596afa0d3109c2618e8bc12bae6c11d3064df8f95c42dfce570397dbe957ab",
+    "repository_declared": "https://github.com/iced-rs/iced",
+    "revision": "54abf81d13fec06d4d9ac754b03ce2c3313e8a1f",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "58c111ee6197295ae381d021ab7afd7ac38b02acce90d0ff0f82ae2e1e5f864c",
+      "Cargo.toml.orig": "f9bed37f4aa1edebea47824c1f9678411d410a1546401a14ce6f8b4108c96448"
+    },
+    "upstream": "iced-rs/iced",
+    "version": "0.14.2"
+  },
+  "lyon@1.0.19": {
+    "authors_declared": [
+      "Nicolas Silva <nical@fastmail.com>"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/216486f29671a426/LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "url": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/80f275e90d799911/LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "url": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "crates/lyon",
+    "name": "lyon",
+    "published_notices": {},
+    "registry_checksum": "bd0578bdecb7d6d88987b8b2b1e3a4e2f81df9d0ece1078623324a567904e7b7",
+    "repository_declared": "https://github.com/nical/lyon",
+    "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "0817d84704983bef636dae6a02068bf392a771d349ef4b74a6ea49cef106e526",
+      "Cargo.toml.orig": "f0c70099d53a8e32cda8739e977576060b7e3852478a6081d27949d2f0013375"
+    },
+    "upstream": "nical/lyon",
+    "version": "1.0.19"
+  },
+  "lyon_algorithms@1.0.21": {
+    "authors_declared": [
+      "Nicolas Silva <nical@fastmail.com>"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/216486f29671a426/LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "url": "https://raw.githubusercontent.com/nical/lyon/994526f2766c7e9bc5bb16687232fd7e8999dbdf/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/80f275e90d799911/LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "url": "https://raw.githubusercontent.com/nical/lyon/994526f2766c7e9bc5bb16687232fd7e8999dbdf/LICENSE-MIT"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "crates/algorithms",
+    "name": "lyon_algorithms",
+    "published_notices": {},
+    "registry_checksum": "cdfa8785f95e57914ddb35e3b59994aeba6f5e79e9cfd03da1c269f010f36009",
+    "repository_declared": "https://github.com/nical/lyon",
+    "revision": "994526f2766c7e9bc5bb16687232fd7e8999dbdf",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "5eeeb4a78713008170a2e4768ef05c2b01fcc465d23cea3523063aeeaf6487e8",
+      "Cargo.toml.orig": "1ef8e331d2200ab7a3b7a180f2c2de475f8f55411fccf0145dfa5c66d65cec09"
+    },
+    "upstream": "nical/lyon",
+    "version": "1.0.21"
+  },
+  "lyon_geom@1.0.19": {
+    "authors_declared": [
+      "Nicolas Silva <nical@fastmail.com>"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/216486f29671a426/LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "url": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/80f275e90d799911/LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "url": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "crates/geom",
+    "name": "lyon_geom",
+    "published_notices": {},
+    "registry_checksum": "4336502e29e32af93cf2dad2214ed6003c17ceb5bd499df77b1de663b9042b92",
+    "repository_declared": "https://github.com/nical/lyon",
+    "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "8c49857cc5d6fa15e1745615f47b04f1efc0db7a8b0ff2a999b6f2782b310986",
+      "Cargo.toml.orig": "54b1545d4de812d5fe669890b5a2bec17e65c42b9ade5c7e6a41ffbff0314c5c"
+    },
+    "upstream": "nical/lyon",
+    "version": "1.0.19"
+  },
+  "lyon_path@1.0.19": {
+    "authors_declared": [
+      "Nicolas Silva <nical@fastmail.com>"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/216486f29671a426/LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "url": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/80f275e90d799911/LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "url": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "crates/path",
+    "name": "lyon_path",
+    "published_notices": {},
+    "registry_checksum": "5c463f9c428b7fc5ec885dcd39ce4aa61e29111d0e33483f6f98c74e89d8621e",
+    "repository_declared": "https://github.com/nical/lyon",
+    "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "7332c8538553197480afd9a72955203fadc9ee52bf9103fbaed9b741a42b056d",
+      "Cargo.toml.orig": "f32c18792650c570d5751f9a7b4748931aafa96b88c08565a9a5c23fa3bd73c5"
+    },
+    "upstream": "nical/lyon",
+    "version": "1.0.19"
+  },
+  "lyon_tessellation@1.0.21": {
+    "authors_declared": [
+      "Nicolas Silva <nical@fastmail.com>"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/216486f29671a426/LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+        "url": "https://raw.githubusercontent.com/nical/lyon/994526f2766c7e9bc5bb16687232fd7e8999dbdf/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/80f275e90d799911/LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+        "url": "https://raw.githubusercontent.com/nical/lyon/994526f2766c7e9bc5bb16687232fd7e8999dbdf/LICENSE-MIT"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "crates/tessellation",
+    "name": "lyon_tessellation",
+    "published_notices": {},
+    "registry_checksum": "dabea159dc6eea9171a541b458134b70ca95e3162d068132b2b3b9bc01aad06e",
+    "repository_declared": "https://github.com/nical/lyon",
+    "revision": "994526f2766c7e9bc5bb16687232fd7e8999dbdf",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "157c363d6b1357cf2275634f704e9553f39e3f953682e7da6c41f7ca67976d7e",
+      "Cargo.toml.orig": "c44e392e8f1dc9fadb9f538b491df2e08878dedc89c60887edd5af02d206a7b3"
+    },
+    "upstream": "nical/lyon",
+    "version": "1.0.21"
+  },
+  "profiling@1.0.18": {
+    "authors_declared": [
+      "Philip Degarmo <aclysma@gmail.com>"
+    ],
+    "declared_license": "MIT OR Apache-2.0",
+    "files": [
+      {
+        "path": "texts/10d30a673cd5e934/LICENSE-APACHE",
+        "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+        "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE"
+      },
+      {
+        "path": "texts/c8167fdeeed46d3f/LICENSE-MIT",
+        "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+        "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"
+      }
+    ],
+    "homepage_declared": "https://github.com/aclysma/profiling",
+    "member": "profiling",
+    "name": "profiling",
+    "published_notices": {},
+    "registry_checksum": "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5",
+    "repository_declared": "https://github.com/aclysma/profiling",
+    "revision": "8271551172eb6fa4cba47369aedd93790c623df9",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "15498e60d175e3e5a4a1c4d30a3a4c836c130c79a93b5dd27944d5ae9a3b3b82",
+      "Cargo.toml.orig": "5c2cc51af406c9e636730400d7fd1293c3cc3ef294421113c6af826bb2d47c1b"
+    },
+    "upstream": "aclysma/profiling",
+    "version": "1.0.18"
+  },
+  "spirv@0.3.0+sdk-1.3.268.0": {
+    "authors_declared": [
+      "Lei Zhang <antiagainst@gmail.com>"
+    ],
+    "declared_license": "Apache-2.0",
+    "files": [
+      {
+        "path": "texts/cfc7749b96f63bd3/LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "url": "https://raw.githubusercontent.com/gfx-rs/rspirv/e91a5debc10c395b36db7721dfff6326d697a1e2/LICENSE"
+      },
+      {
+        "extraction": "complete file",
+        "path": "texts/9b243f6f0bf44e29/KHRONOS-LICENSE",
+        "sha256": "9b243f6f0bf44e295ff411a0f7b7642d1d0dff7cdc42507e9f7206f439e51b5a",
+        "source_sha256": "9b243f6f0bf44e295ff411a0f7b7642d1d0dff7cdc42507e9f7206f439e51b5a",
+        "url": "https://raw.githubusercontent.com/KhronosGroup/SPIRV-Headers/e867c06631767a2d96424cbec530f9ee5e78180f/LICENSE"
+      },
+      {
+        "extraction": "copyright string array joined with LF and final LF",
+        "path": "texts/1dc3376826291011/KHRONOS-GRAMMAR-NOTICE",
+        "sha256": "1dc3376826291011b594f8801157a6c04349157df9c281337fee0fc8be577e0b",
+        "source_sha256": "d5a60466b4a2b3ea1aed01d76838ef30aa224dd672f278cccd18fd9b380c89be",
+        "url": "https://raw.githubusercontent.com/KhronosGroup/SPIRV-Headers/e867c06631767a2d96424cbec530f9ee5e78180f/include/spirv/unified1/spirv.core.grammar.json"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "spirv",
+    "name": "spirv",
+    "published_notices": {},
+    "registry_checksum": "eda41003dc44290527a59b13432d4a0379379fa074b70174882adfbdfd917844",
+    "repository_declared": "https://github.com/gfx-rs/rspirv",
+    "revision": "e91a5debc10c395b36db7721dfff6326d697a1e2",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "059540140646d71c1e6773798823651197b31e6cfeee98307c3a504261429432",
+      "Cargo.toml.orig": "abd591a7b2b0a53061bbaa2f3d9eddb97b732cad307a0cbcd88d32cf75ae569f"
+    },
+    "upstream": "gfx-rs/rspirv",
+    "version": "0.3.0+sdk-1.3.268.0"
+  },
+  "svg_fmt@0.4.5": {
+    "authors_declared": [
+      "Nicolas Silva <nical@fastmail.com>"
+    ],
+    "declared_license": "MIT/Apache-2.0",
+    "files": [
+      {
+        "path": "texts/7e98bed7f100747a/LICENSE",
+        "sha256": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1",
+        "url": "https://raw.githubusercontent.com/nical/rust_debug/93f414cd572b5c2781df93dbdc068ed13443d05a/LICENSE"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "svg_fmt",
+    "name": "svg_fmt",
+    "published_notices": {},
+    "registry_checksum": "0193cc4331cfd2f3d2011ef287590868599a2f33c3e69bc22c1a3d3acf9e02fb",
+    "repository_declared": "https://github.com/nical/rust_debug",
+    "revision": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "559575e2ad0bb3d09cde0aac106e9ad2021efad87259da068bffe440e1b4138f",
+      "Cargo.toml.orig": "1ec9c98196c4e873d78f2e07c0803679266835efb6ecd223f0bc67a4ae39ed29"
+    },
+    "upstream": "nical/rust_debug",
+    "version": "0.4.5"
+  },
+  "zune-core@0.4.12": {
+    "authors_declared": [],
+    "declared_license": "MIT OR Apache-2.0 OR Zlib",
+    "files": [
+      {
+        "path": "texts/c6dff146a9f31848/LICENSE.md",
+        "sha256": "c6dff146a9f31848ac296faa5a08a4253caf2c384c86f906dc99e7fc0a39cc8c",
+        "url": "https://raw.githubusercontent.com/etemesi254/zune-image/f8fbb123d5ed04441e8324a555bfcda0cb1bd28f/LICENSE.md"
+      },
+      {
+        "path": "texts/7fa429541e55b150/LICENSE-ZLIB",
+        "sha256": "7fa429541e55b1509909e058f2d21a37467e4958ec713b357f6e0cf9dc4ee352",
+        "url": "https://raw.githubusercontent.com/etemesi254/zune-image/f8fbb123d5ed04441e8324a555bfcda0cb1bd28f/LICENSE-ZLIB"
+      }
+    ],
+    "homepage_declared": "https://github.com/etemesi254/zune-image/tree/dev/zune-core",
+    "member": "crates/zune-core",
+    "name": "zune-core",
+    "published_notices": {},
+    "registry_checksum": "3f423a2c17029964870cfaabb1f13dfab7d092a62a29a89264f4d36990ca414a",
+    "repository_declared": null,
+    "revision": "f8fbb123d5ed04441e8324a555bfcda0cb1bd28f",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "5800ab418f46ded6c368ef3d2177c824f02e7c30411e03e8c19b595496976041",
+      "Cargo.toml.orig": "cc3fa616bb3dd673abbdebce2d8b2a1a1ecb6a3dd9654313d6fcc0ab2d3c5f84"
+    },
+    "upstream": "etemesi254/zune-image",
+    "version": "0.4.12"
+  },
+  "zune-jpeg@0.4.21": {
+    "authors_declared": [
+      "caleb <etemesicaleb@gmail.com>"
+    ],
+    "declared_license": "MIT OR Apache-2.0 OR Zlib",
+    "files": [
+      {
+        "path": "texts/c6dff146a9f31848/LICENSE.md",
+        "sha256": "c6dff146a9f31848ac296faa5a08a4253caf2c384c86f906dc99e7fc0a39cc8c",
+        "url": "https://raw.githubusercontent.com/etemesi254/zune-image/fa2c767a01d7d9373911d0bf63e0588553d67e0e/LICENSE.md"
+      },
+      {
+        "path": "texts/7fa429541e55b150/LICENSE-ZLIB",
+        "sha256": "7fa429541e55b1509909e058f2d21a37467e4958ec713b357f6e0cf9dc4ee352",
+        "url": "https://raw.githubusercontent.com/etemesi254/zune-image/fa2c767a01d7d9373911d0bf63e0588553d67e0e/LICENSE-ZLIB"
+      },
+      {
+        "lines": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          36,
+          38,
+          74
+        ],
+        "path": "texts/731a7ae40d6b0dad/bitstream-SOURCE-ATTRIBUTIONS.txt",
+        "sha256": "731a7ae40d6b0dadb169c9b52614ede0e935f94ee125c5c8c546cb67290f59bb",
+        "source_sha256": "a0282b7dc7bd6650be136ba07d195df4ea35f071e20df156fa44bfb08a15c0de",
+        "url": "https://raw.githubusercontent.com/etemesi254/zune-image/fa2c767a01d7d9373911d0bf63e0588553d67e0e/crates/zune-jpeg/src/bitstream.rs"
+      },
+      {
+        "lines": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          21
+        ],
+        "path": "texts/631df63618afe9c5/worker-SOURCE-ATTRIBUTIONS.txt",
+        "sha256": "631df63618afe9c5293b06d12103174b7d243d1fbce02655b41cbb74e28f0fb7",
+        "source_sha256": "ad40ff4185b60469428b956c8f0f24a666d488eeff9cf063a6c245cb06cddf0d",
+        "url": "https://raw.githubusercontent.com/etemesi254/zune-image/fa2c767a01d7d9373911d0bf63e0588553d67e0e/crates/zune-jpeg/src/worker.rs"
+      },
+      {
+        "lines": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          419,
+          454
+        ],
+        "path": "texts/f6b2928099128dc7/mcu-SOURCE-ATTRIBUTIONS.txt",
+        "sha256": "f6b2928099128dc734fa1f7788bb41236d72cfa8f52b5076404cff68ba0be054",
+        "source_sha256": "4ad7d93dc85efc62612d165cf2dba58378ca1719244e133b6c5b319261186e6f",
+        "url": "https://raw.githubusercontent.com/etemesi254/zune-image/fa2c767a01d7d9373911d0bf63e0588553d67e0e/crates/zune-jpeg/src/mcu.rs"
+      }
+    ],
+    "homepage_declared": null,
+    "member": "crates/zune-jpeg",
+    "name": "zune-jpeg",
+    "published_notices": {},
+    "registry_checksum": "29ce2c8a9384ad323cf564b67da86e21d3cfdff87908bc1223ed5c99bc792713",
+    "repository_declared": "https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg",
+    "revision": "fa2c767a01d7d9373911d0bf63e0588553d67e0e",
+    "source_fingerprints": {
+      ".cargo_vcs_info.json": "dc9b021583ee70d84e4ecdbf91ea545587babc819e9d3e51a3c7064c2e38b898",
+      "Cargo.toml.orig": "b84874c67f2b66aa79164f0a946d36b673a8e2a3e6bcc6a5ecdfc1b1c1e04530",
+      "src/bitstream.rs": "a0282b7dc7bd6650be136ba07d195df4ea35f071e20df156fa44bfb08a15c0de",
+      "src/mcu.rs": "4ad7d93dc85efc62612d165cf2dba58378ca1719244e133b6c5b319261186e6f",
+      "src/worker.rs": "ad40ff4185b60469428b956c8f0f24a666d488eeff9cf063a6c245cb06cddf0d"
+    },
+    "upstream": "etemesi254/zune-image",
+    "version": "0.4.21"
+  }
+}

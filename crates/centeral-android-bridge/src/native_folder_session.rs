@@ -306,7 +306,7 @@ fn invoke(
         return Err("Original native session closed".into());
     }
     let Call::Command { command, .. } = call else {
-        unreachable!()
+        return Err("Invalid retained operation".into());
     };
     let mut slot = owner
         .handler

@@ -92,8 +92,10 @@ pub(super) fn select(
     expected: SyncSet,
     mode: SyncMode,
 ) -> Task<Message> {
-    if current(state, id, &expected) {
-        state.mode_review.as_mut().unwrap().selected = mode;
+    if current(state, id, &expected)
+        && let Some(review) = &mut state.mode_review
+    {
+        review.selected = mode;
         state.error = None;
     }
     Task::none()
@@ -143,21 +145,29 @@ pub(super) fn confirm(
     )
 }
 
+enum OptionsSource<'a> {
+    Draft(&'a Draft),
+    Review(&'a Review),
+}
+
 fn options<'a>(
     state: &'a State,
     owner: &Accessibility,
-    draft: Option<&Draft>,
+    source: OptionsSource<'_>,
 ) -> Element<'a, Message> {
-    let selected = draft
-        .map(|draft| draft.mode)
-        .unwrap_or_else(|| state.mode_review.as_ref().unwrap().selected);
+    let selected = match &source {
+        OptionsSource::Draft(draft) => draft.mode,
+        OptionsSource::Review(review) => review.selected,
+    };
     let mut body = column![text("Sync direction").size(15)].spacing(6);
     for (slug, mode) in [
         ("both", SyncMode::SendReceive),
         ("send", SyncMode::SendOnly),
         ("receive", SyncMode::ReceiveOnly),
     ] {
-        if draft.is_some_and(|draft| !draft_allowed(draft, mode)) {
+        if let OptionsSource::Draft(draft) = &source
+            && !draft_allowed(draft, mode)
+        {
             continue;
         }
         let description = if selected == mode {
@@ -165,19 +175,17 @@ fn options<'a>(
         } else {
             label(mode).into()
         };
-        let (id, message, enabled) = if let Some(draft) = draft {
-            (
+        let (id, message, enabled) = match &source {
+            OptionsSource::Draft(draft) => (
                 format!("draft-mode:{slug}"),
                 Message::DraftModeSelected(draft.review_id, mode),
                 draft_editable(state) && draft_allowed(draft, mode),
-            )
-        } else {
-            let review = state.mode_review.as_ref().unwrap();
-            (
+            ),
+            OptionsSource::Review(review) => (
                 format!("mode-choice:{slug}"),
                 Message::ModeSelected(review.id, review.expected.clone(), mode),
                 current(state, review.id, &review.expected),
-            )
+            ),
         };
         body = body.push(control(state, owner, &id, &description, enabled, message));
     }
@@ -204,7 +212,7 @@ pub(super) fn draft_options<'a>(
     owner: &Accessibility,
     draft: &'a Draft,
 ) -> Element<'a, Message> {
-    options(state, owner, Some(draft))
+    options(state, owner, OptionsSource::Draft(draft))
 }
 
 pub(super) fn view<'a>(state: &'a State, owner: &Accessibility) -> Element<'a, Message> {
@@ -230,7 +238,7 @@ pub(super) fn view<'a>(state: &'a State, owner: &Accessibility) -> Element<'a, M
                 text(review.expected.local_root.display().to_string())
                     .size(13)
                     .wrapping(text::Wrapping::WordOrGlyph),
-                options(state, owner, None),
+                options(state, owner, OptionsSource::Review(review)),
             ]
             .spacing(10),
         )

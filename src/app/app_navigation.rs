@@ -1,6 +1,6 @@
 //! Reveal a selected integration's identity together with its return control.
 use iced::advanced::widget::{
-    Id, Operation,
+    Id, Operation, Tree,
     operation::{Focusable, Outcome, Scrollable},
 };
 use iced::widget::scrollable::AbsoluteOffset;
@@ -218,6 +218,43 @@ pub(super) fn restore_missing_focus<Message: Send + 'static>(
         focused: false,
         reveal: None,
         prior_folder_focus: false,
+        require_app_focus: false,
+        prior_app_focus: false,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct RemovedAppFocus {
+    pub(super) scope: Option<Id>,
+    pub(super) pending: bool,
+}
+
+pub(super) fn tree_has_app_focus(tree: &Tree) -> bool {
+    fn editor_focused(tree: &Tree) -> bool {
+        type Editor = iced::widget::text_input::State<
+            <iced::Renderer as iced::advanced::text::Renderer>::Paragraph,
+        >;
+        (tree.tag == iced::advanced::widget::tree::Tag::of::<Editor>()
+            && tree.state.downcast_ref::<Editor>().is_focused())
+            || tree.children.iter().any(editor_focused)
+    }
+    super::keyboard::tree_contains_focused_control(tree) || editor_focused(tree)
+}
+
+pub(super) fn restore_removed_app_focus<Message: Send + 'static>(
+    scope: Id,
+    targets: Vec<Id>,
+) -> Task<Message> {
+    iced::advanced::widget::operate(MissingFocus {
+        scope,
+        targets,
+        present: Vec::new(),
+        scope_present: false,
+        focused: false,
+        reveal: None,
+        prior_folder_focus: false,
+        require_app_focus: true,
+        prior_app_focus: false,
     })
 }
 
@@ -251,6 +288,8 @@ pub(super) fn restore_missing_focus_and_reveal<Message: Send + 'static>(
         focused: false,
         reveal: Some(region),
         prior_folder_focus: false,
+        require_app_focus: false,
+        prior_app_focus: false,
     })
 }
 
@@ -262,6 +301,8 @@ struct MissingFocus {
     focused: bool,
     reveal: Option<Id>,
     prior_folder_focus: bool,
+    require_app_focus: bool,
+    prior_app_focus: bool,
 }
 
 impl<Message: Send + 'static> Operation<Message> for MissingFocus {
@@ -292,6 +333,12 @@ impl<Message: Send + 'static> Operation<Message> for MissingFocus {
         }
     }
     fn custom(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn std::any::Any) {
+        if self.require_app_focus
+            && let Some(removed) = state.downcast_mut::<RemovedAppFocus>()
+            && removed.scope.as_ref() == Some(&self.scope)
+        {
+            self.prior_app_focus |= std::mem::take(&mut removed.pending);
+        }
         if self.reveal.is_some()
             && let Some(removed) = state.downcast_mut::<RemovedFolderFocus>()
         {
@@ -301,6 +348,7 @@ impl<Message: Send + 'static> Operation<Message> for MissingFocus {
     fn finish(&self) -> Outcome<Message> {
         if self.scope_present
             && !self.focused
+            && (!self.require_app_focus || self.prior_app_focus)
             && (self.reveal.is_none() || self.prior_folder_focus)
             && let Some(target) = self
                 .targets

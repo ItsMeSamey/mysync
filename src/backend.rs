@@ -92,6 +92,7 @@ async fn backend_read_until_stopped<T>(
 struct QueuedCommand {
     command: Command,
     byte_permit: OwnedSemaphorePermit,
+    ownership: Option<CompletionOwnership>,
 }
 
 struct BackendReply<T> {
@@ -111,10 +112,6 @@ fn send_backend_reply<T>(
 }
 
 enum Command {
-    Owned {
-        command: Box<Command>,
-        ownership: CompletionOwnership,
-    },
     #[cfg(test)]
     TestPauseWithoutBudget {
         entered: oneshot::Sender<()>,
@@ -361,18 +358,14 @@ impl BackendWorker {
                         let QueuedCommand {
                             command,
                             byte_permit,
+                            ownership,
                         } = queued;
-                        let command = match command {
-                            Command::Owned { command, ownership } => {
-                                active_ownership = Some(ownership);
-                                *command
-                            }
-                            command => command,
-                        };
+                        // Queue ownership is separate from the command, so it
+                        // cannot be nested or lost while unwrapping a command.
+                        if let Some(ownership) = ownership {
+                            active_ownership = Some(ownership);
+                        }
                         match command {
-                            Command::Owned { .. } => {
-                                unreachable!("ownership wrappers are created once by call")
-                            }
                             #[cfg(test)]
                             Command::TestPauseWithoutBudget { entered, resume } => {
                                 // A read reserves the full byte budget; this synthetic
@@ -630,7 +623,8 @@ impl BackendWorker {
 
     /// Retire this actor, including all accepted mutations and cached handles.
     /// Canceling this wait does not cancel retirement; any clone can resume it.
-    /// Both Ok and Err are published only after the private runtime is dropped.
+    /// A published result follows private runtime destruction. A missing
+    /// completion receipt is an error and never confirms successful retirement.
     pub async fn shutdown(&self) -> Result<(), String> {
         self.request_shutdown();
         let mut completion = self.completion.clone();
@@ -641,7 +635,7 @@ impl BackendWorker {
             completion
                 .changed()
                 .await
-                .expect("storage completion guard disappeared without publishing retirement");
+                .map_err(|_| "storage retirement completion receipt is unavailable".to_owned())?;
         }
     }
 
@@ -800,17 +794,10 @@ impl BackendWorker {
             .map_err(|_| "storage worker stopped".to_string())?;
         let (reply, receive) = oneshot::channel();
         let command = command(reply);
-        let command = if let Some(ownership) = &self.completion_ownership {
-            Command::Owned {
-                command: Box::new(command),
-                ownership: ownership.clone(),
-            }
-        } else {
-            command
-        };
         let queued = QueuedCommand {
             command,
             byte_permit,
+            ownership: self.completion_ownership.clone(),
         };
         if let Some(admission) = &self.admission {
             self.send_with_admission(queued, admission.as_ref(), &mut stop)
@@ -1066,12 +1053,21 @@ mod tests {
     use super::*;
 
     pub(super) async fn enqueue(worker: &BackendWorker, command: Command) {
+        enqueue_with_ownership(worker, command, None).await;
+    }
+
+    async fn enqueue_with_ownership(
+        worker: &BackendWorker,
+        command: Command,
+        ownership: Option<CompletionOwnership>,
+    ) {
         let byte_permit = worker.queue_bytes.clone().acquire_owned().await.unwrap();
         worker
             .sender
             .send(QueuedCommand {
                 command,
                 byte_permit,
+                ownership,
             })
             .await
             .unwrap();
@@ -1325,29 +1321,25 @@ mod tests {
         };
         // Commit both owners before allowing the existing actual panic path to run.
         let resume = pause_actor(&worker).await;
-        enqueue(
+        enqueue_with_ownership(
             &worker,
-            Command::Owned {
-                ownership: ownership(active_dropped.clone()),
-                command: Box::new(Command::TestPanic {
-                    entered,
-                    release: released,
-                    runtime_work_finished: finished.clone(),
-                }),
+            Command::TestPanic {
+                entered,
+                release: released,
+                runtime_work_finished: finished.clone(),
             },
+            Some(ownership(active_dropped.clone())),
         )
         .await;
         let (reply, abandoned) = oneshot::channel();
-        enqueue(
+        enqueue_with_ownership(
             &worker,
-            Command::Owned {
-                ownership: ownership(queued_dropped.clone()),
-                command: Box::new(Command::Append {
-                    path: path.clone(),
-                    block: b"must not execute after actor panic".to_vec(),
-                    reply,
-                }),
+            Command::Append {
+                path: path.clone(),
+                block: b"must not execute after actor panic".to_vec(),
+                reply,
             },
+            Some(ownership(queued_dropped.clone())),
         )
         .await;
         drop(abandoned);
@@ -1514,6 +1506,7 @@ mod tests {
                         .send(QueuedCommand {
                             command,
                             byte_permit,
+                            ownership: None,
                         })
                         .await
                         .map_err(|error| error.to_string())

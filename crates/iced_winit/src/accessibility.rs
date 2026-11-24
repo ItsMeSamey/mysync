@@ -444,6 +444,11 @@ fn semantic_nodes(description: &Description, text_id: NodeId) -> (Node, Option<N
                 TextRole::Status => Role::Status,
             });
             node.set_value(description.label.clone());
+            // AccessKit derives a Label's accessible name from its value, but
+            // AT-SPI requires an explicit label for the other text roles.
+            if *role != TextRole::Label {
+                node.set_label(description.label.clone());
+            }
             node.set_live(if *announce {
                 accesskit::Live::Polite
             } else {

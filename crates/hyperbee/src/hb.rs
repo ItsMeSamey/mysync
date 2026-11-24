@@ -141,14 +141,12 @@ impl Hyperbee {
         blocks.read().await.clear_cache().await;
     }
 
-    /// Create a [`Hyperbee`] from a storage directory
-    /// # Panics
-    /// when storage path is incorrect
-    /// when Hypercore fails to build
-    /// when Blocks fails to build
+    /// Create a [`Hyperbee`] from a storage directory.
     ///
     /// # Errors
-    /// when Hyperbee fails to build
+    /// Returns an error if storage cannot be opened or Hyperbee cannot be built.
+    /// Corestore directories require the `corestore` feature; without it only
+    /// legacy seven-file storage is supported.
     pub async fn from_storage_dir<T: AsRef<Path>>(
         path_to_storage_dir: T,
     ) -> Result<Hyperbee, HyperbeeError> {

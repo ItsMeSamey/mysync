@@ -263,11 +263,39 @@ struct HostCleanupTestGate {
     entered: tokio::sync::oneshot::Sender<()>,
     released: tokio::sync::oneshot::Receiver<()>,
 }
+#[cfg(test)]
+struct HostSessionRetirementObservation {
+    session: String,
+    admitted: tokio::sync::oneshot::Sender<Arc<Job>>,
+}
+/// Observes an original hosted cleanup job; cannot admit or replace one.
+#[cfg(test)]
+pub(super) struct HostSessionRetirementObserver {
+    admitted: tokio::sync::oneshot::Receiver<Arc<Job>>,
+}
+#[cfg(test)]
+impl HostSessionRetirementObserver {
+    pub(super) async fn join(self) -> Result<()> {
+        let job = self
+            .admitted
+            .await
+            .map_err(|_| "Original hosted session cleanup was not observed")?;
+        // Cancellation drops only this observation. The host and maintenance
+        // map retain the same job, whose actual handle is joined in place.
+        let (joined, result) = job.join().await;
+        if !joined {
+            return Err("Original hosted session cleanup ownership remains unresolved".into());
+        }
+        result
+    }
+}
 struct Owner {
     #[cfg(test)]
     diagnostic_owner: u64,
     #[cfg(test)]
     host_cleanup_test_gate: SyncMutex<Option<HostCleanupTestGate>>,
+    #[cfg(test)]
+    host_session_retirement_observation: SyncMutex<Option<HostSessionRetirementObservation>>,
     approved: ApprovedExport,
     audience: Audience,
     provider_instance: String,
@@ -1578,6 +1606,13 @@ impl Export {
                 }))
             })?
         };
+        #[cfg(test)]
+        if host.is_some()
+            && let Ok(mut observation) = self.owner.host_session_retirement_observation.lock()
+            && let Some(observation) = observation.take_if(|value| value.session == session)
+        {
+            let _ = observation.admitted.send(job.clone());
+        }
         let (joined, result) = job.join().await;
         if !joined {
             return Err("Shared folder cleanup ownership remains unresolved".into());
@@ -1912,6 +1947,27 @@ async fn cancelled(receiver: &mut watch::Receiver<bool>) {
     }
 }
 #[cfg(test)]
+pub(super) fn observe_host_session_retirement(
+    export: &Export,
+    session: &str,
+) -> Result<HostSessionRetirementObserver> {
+    let mut observation = export
+        .owner
+        .host_session_retirement_observation
+        .lock()
+        .map_err(|_| "Hosted session cleanup observation unavailable")?;
+    if observation.is_some() {
+        return Err("Hosted session cleanup observation is already armed".into());
+    }
+    let (admitted, receiver) = tokio::sync::oneshot::channel();
+    *observation = Some(HostSessionRetirementObservation {
+        session: session.into(),
+        admitted,
+    });
+    Ok(HostSessionRetirementObserver { admitted: receiver })
+}
+
+#[cfg(test)]
 pub(super) async fn verify_maintenance_stop(export: &Export) -> Result<Closure> {
     use std::{future::Future, task::Poll};
     let (release, released) = std::sync::mpsc::channel();
@@ -2205,6 +2261,8 @@ impl CenteralService {
             diagnostic_owner: maintenance_diagnostic::next_owner(),
             #[cfg(test)]
             host_cleanup_test_gate: SyncMutex::new(None),
+            #[cfg(test)]
+            host_session_retirement_observation: SyncMutex::new(None),
             approved: approved.clone(),
             audience: reviewed_audience.clone(),
             provider_instance: self.persistent_forward_instance.clone(),

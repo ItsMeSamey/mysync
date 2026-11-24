@@ -224,13 +224,9 @@ impl State {
         Some(self.stamp.clone())
     }
     fn finish(&mut self, stamp: &Stamp, result: std::result::Result<Outcome, Failure>) {
-        if !self.pending.as_ref().is_some_and(|p| p.stamp == *stamp) {
+        let Some(pending) = self.pending.take_if(|pending| pending.stamp == *stamp) else {
             return;
-        }
-        let pending = self
-            .pending
-            .take()
-            .expect("matched pending publication action");
+        };
         if let Some(sequence) = self.stamp.sequence.checked_add(1) {
             self.stamp.sequence = sequence;
         } else {

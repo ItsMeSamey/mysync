@@ -320,8 +320,10 @@ impl Journal {
         let mut expected = old.clone();
         let changed = if !previous.entered && next.entered {
             expected.enter(previous)
-        } else if previous.session.is_none() && next.session.is_some() {
-            expected.bind_session(previous, next.session.clone().unwrap())
+        } else if previous.session.is_none()
+            && let Some(session) = &next.session
+        {
+            expected.bind_session(previous, session.clone())
         } else if !previous.native_entered && next.native_entered {
             expected.mark_native_entered(previous)
         } else if !previous.native_joined && next.native_joined {

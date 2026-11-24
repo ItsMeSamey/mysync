@@ -353,6 +353,8 @@ pub(super) struct ManagedRuntime {
     pub(super) enrollment: std::sync::Mutex<bool>,
     #[cfg(test)]
     admission_test_hook: std::sync::Mutex<Option<Arc<ManagedAdmissionTestHook>>>,
+    #[cfg(test)]
+    reply_test_hook: std::sync::Mutex<Option<Arc<ManagedReplyTestHook>>>,
 }
 impl Default for ManagedRuntime {
     fn default() -> Self {
@@ -366,6 +368,8 @@ impl Default for ManagedRuntime {
             enrollment: std::sync::Mutex::new(false),
             #[cfg(test)]
             admission_test_hook: Default::default(),
+            #[cfg(test)]
+            reply_test_hook: Default::default(),
         }
     }
 }
@@ -623,13 +627,13 @@ impl ManagedSyncLease {
         let owner = self.owner.clone();
         let (send, receive) = tokio::sync::oneshot::channel();
         if !self.owner.tasks.spawn(async move {
-            let _call_permit = call_permit;
-            let _memory_permit = memory_permit;
+            let call_guard = call_permit;
+            let memory_guard = memory_permit;
             let mut completion = CompletionGuard {
                 owner: owner.clone(),
                 finished: false,
             };
-            let _serial = owner.serial.lock().await;
+            let serial_guard = owner.serial.lock().await;
             let kind = operation.kind();
             let admission = Arc::new(ExecutionAdmission {
                 state: service.state.clone(),
@@ -649,7 +653,27 @@ impl ManagedSyncLease {
                 owner.journal_debt(&admission.receipt.nonce, error);
             }
             completion.finished = true;
+            // Receiving the reply permits the next sequential data call. Retire
+            // the completed operation's guards before waking that caller; the
+            // retained task may still be finishing on another runtime thread.
+            drop(serial_guard);
+            drop(completion);
+            drop(memory_guard);
+            drop(call_guard);
             let _ = send.send(result);
+            #[cfg(test)]
+            {
+                let hook = service
+                    .managed_runtime
+                    .reply_test_hook
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+                if let Some(hook) = hook {
+                    hook.replied.notify_one();
+                    hook.release.notified().await;
+                }
+            }
         }) {
             return Err(failure("managed attachment is stopping"));
         }
@@ -1151,6 +1175,13 @@ impl ExecutionAdmission {
 #[derive(Default)]
 struct ManagedAdmissionTestHook {
     entered: Notify,
+    release: Notify,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ManagedReplyTestHook {
+    replied: Notify,
     release: Notify,
 }
 

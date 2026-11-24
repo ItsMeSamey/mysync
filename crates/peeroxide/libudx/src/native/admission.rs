@@ -194,6 +194,7 @@ impl Admission {
     }
 }
 impl Source {
+    #[cfg(windows)]
     pub(super) fn belongs_to(&self, gate: &Arc<Admission>) -> bool {
         Arc::ptr_eq(&self.gate, gate)
     }
@@ -244,6 +245,10 @@ impl Source {
             Some(_) => return Err(refused("UDP operation is fenced")),
             None => None,
         };
+        #[allow(
+            deprecated,
+            reason = "try_update requires Rust 1.95; the workspace MSRV is 1.91"
+        )]
         {
             self.gate
                 .1

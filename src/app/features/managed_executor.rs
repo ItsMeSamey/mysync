@@ -389,7 +389,7 @@ async fn execute_inner(
 ) -> Result<String, String> {
     let registry = Registry::open(&ticket.context.config_dir)?;
     let mut data = registry.load()?;
-    match &ticket.action {
+    let expected = match &ticket.action {
         Action::Approve(review) => {
             if review.request.intent.expected_account != ticket.context.account_id
                 || !review.caller_relinquished
@@ -451,9 +451,6 @@ async fn execute_inner(
             )
             .await;
         }
-        _ => {}
-    }
-    let expected = match &ticket.action {
         Action::Refresh => return Ok("Managed folders refreshed".into()),
         Action::Peer(_) => return Err("Device reports require their observation owner".into()),
         Action::Sync(row)
@@ -462,12 +459,9 @@ async fn execute_inner(
         | Action::Stop(row)
         | Action::Recover(row)
         | Action::FinishSetup(row) => row,
-        Action::Approve(_)
-        | Action::ResolveApproval(_)
-        | Action::CancelApproval(_)
-        | Action::Decline(_)
-        | Action::StopApplication(_)
-        | Action::AcknowledgeDrain(_) => unreachable!(),
+        Action::AcknowledgeDrain(_) => {
+            return Err("Drain acknowledgments require the original local completion owner".into());
+        }
     };
     if expected.account_id != ticket.context.account_id {
         return Err("Managed folder account changed".into());
@@ -605,7 +599,9 @@ async fn execute_inner(
         | Action::Decline(_)
         | Action::StopApplication(_)
         | Action::Recover(_)
-        | Action::AcknowledgeDrain(_) => unreachable!(),
+        | Action::AcknowledgeDrain(_) => {
+            Err("Action is not an executable managed attachment mutation".into())
+        }
     }
 }
 

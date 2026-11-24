@@ -1042,7 +1042,19 @@ impl<'a, F: Fn(SemanticTarget) -> Option<Target> + Copy + 'a> Pane<'a, F> {
         review: &'a Review,
         draft: &'a AdditionsDraft,
     ) -> Element<'a, Message> {
-        let choices = review.access.as_ref().expect("original additions choices");
+        let Some(choices) = review.access.as_ref() else {
+            return self.form(
+                self.status(
+                    "Folder access choices are no longer available.".into(),
+                    true,
+                ),
+                self.simple(
+                    Control::CancelAdditionsEdit(review.id),
+                    "Back",
+                    Appearance::Plain,
+                ),
+            );
+        };
         let mut content = column![text("Choose new-file additions").size(20),
             text(format!("Local folder: {}", review.local_path)).size(14).wrapping(text::Wrapping::WordOrGlyph),
             text("New files only. Existing files cannot be replaced, changed or deleted.")
@@ -1729,13 +1741,12 @@ impl<'a, F: Fn(SemanticTarget) -> Option<Target> + Copy + 'a> Pane<'a, F> {
     }
 
     fn stop_review(&self, key: &'a ShareKey) -> Element<'a, Message> {
-        let share = self
-            .state
-            .projection
-            .own
-            .iter()
-            .find(|row| row.key == *key)
-            .expect("current Stop review belongs to the projected share");
+        let Some(share) = self.state.projection.own.iter().find(|row| row.key == *key) else {
+            return self.form(
+                self.status("This shared folder is no longer available.".into(), true),
+                self.simple(Control::CancelStop(key.clone()), "Back", Appearance::Plain),
+            );
+        };
         let finish_cleanup = share
             .upload_cleanup
             .as_ref()

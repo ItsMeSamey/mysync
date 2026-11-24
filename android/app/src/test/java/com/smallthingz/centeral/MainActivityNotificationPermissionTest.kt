@@ -30,7 +30,6 @@ import org.robolectric.annotation.LooperMode
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -38,9 +37,11 @@ import java.util.concurrent.atomic.AtomicInteger
 @Config(sdk = [35], shadows = [MainActivityNotificationPermissionTest.NoNativeLibrary::class])
 @LooperMode(LooperMode.Mode.PAUSED)
 class MainActivityNotificationPermissionTest {
+    private lateinit var fixtureOwners: MainActivityProcessFixture
+
     @Before
     fun prepareTestApplication() {
-        resetProcessAccountOwner()
+        fixtureOwners = MainActivityProcessFixture(RuntimeEnvironment.getApplication() as CenteralApplication)
         clearPendingProviderReadyForTest()
         NoNativeLibrary.bootstrapFailure = null
         NoNativeLibrary.bootstrapCalls.set(0)
@@ -49,7 +50,7 @@ class MainActivityNotificationPermissionTest {
 
     @After
     fun releaseTestApplication() {
-        resetProcessAccountOwner()
+        if (::fixtureOwners.isInitialized) fixtureOwners.close()
         clearPendingProviderReadyForTest()
     }
 
@@ -266,20 +267,6 @@ class MainActivityNotificationPermissionTest {
         assertNull("Account worker must finish", owner.snapshot().operation)
     }
 
-    private fun resetProcessAccountOwner() {
-        // Robolectric changes Application/filesDir between methods while reusing this singleton.
-        // Preserve it across the multiple activities within each test, as in one real process.
-        val processOwner = Class.forName("com.smallthingz.centeral.ProcessAccountOperations")
-        val previous = ReflectionHelpers.getStaticField<AccountOperationOwner<*>?>(processOwner, "owner")
-        previous?.let {
-            it.close()
-            val worker = ReflectionHelpers.getField<ExecutorService>(it, "worker")
-            assertTrue("Account worker must be joined", worker.awaitTermination(3, TimeUnit.SECONDS))
-        }
-        ReflectionHelpers.setStaticField(processOwner, "owner", null)
-        ReflectionHelpers.setStaticField(processOwner, "filesPath", null)
-    }
-
     private fun assertNotificationsDenied(activity: MainActivity) {
         assertEquals(
             PackageManager.PERMISSION_DENIED,
@@ -297,6 +284,7 @@ class MainActivityNotificationPermissionTest {
         savedState: Bundle? = null,
         block: (ActivityController<MainActivity>) -> Unit,
     ) {
+        fixtureOwners.acquire()
         Robolectric.buildActivity(MainActivity::class.java).use { owner ->
             owner.create(savedState)
             val activity = owner.get()

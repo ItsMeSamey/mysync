@@ -20,7 +20,21 @@ pub use file_drop::{inspect_drop_window, reconcile_drop_workspace, window_drop_m
 use iced::widget::{button, column, container, progress_bar, responsive, row, scrollable, text};
 use iced::{Element, Length, Subscription, Task};
 pub use semantic_adapter::{SemanticTarget, resolve_semantic, semantic_revision};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+/// Process-local identity retained by both the original close and its reply.
+/// An older reply keeps its allocation alive, so a retry cannot share its identity.
+#[derive(Clone, Debug)]
+pub struct CloseIdentity(Arc<()>);
+
+impl CloseIdentity {
+    fn new() -> Self {
+        Self(Arc::new(()))
+    }
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -289,6 +303,7 @@ pub enum Message {
     },
     Closed {
         request: u64,
+        owner: CloseIdentity,
         result: Result<(), String>,
     },
 }
@@ -335,6 +350,7 @@ pub struct State {
     current: Option<Context>,
     engine: Option<Engine>,
     pending: Option<(u64, Job)>,
+    close_owner: Option<CloseIdentity>,
     sequence: u64,
     epoch: u64,
     snapshot: Snapshot,
@@ -354,27 +370,57 @@ pub struct State {
     recipient_menu: bool,
     recipient_details: bool,
     semantic_revision: u64,
+    identity_exhausted: bool,
     #[cfg(test)]
     pub(crate) stacked_history_fixture: bool,
 }
 impl State {
-    fn next_id(&mut self) -> u64 {
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .expect("file transfer request sequence exhausted");
-        self.sequence
+    fn exhaust_admission(&mut self, message: &str) {
+        self.identity_exhausted = true;
+        self.error = Some(message.into());
+        self.desired = None;
+        self.retiring |= self.current.is_some();
+        self.confirmed_receive = None;
+        self.recipient = None;
+        self.send_selection = None;
+        self.drop_files.clear_account();
+        retire_device_picker_cancel_focus(self);
+        self.expanded.clear();
+        self.recipient_menu = false;
+        self.recipient_details = false;
+        self.picker_error_origin = None;
+        if let Some(engine) = &self.engine {
+            engine.request_stop();
+        }
+        for engine in self.orphans.values() {
+            engine.request_stop();
+        }
     }
-    fn next(&mut self, kind: Job) -> u64 {
-        let id = self.next_id();
+    fn next_id(&mut self) -> Option<u64> {
+        let Some(next) = self.sequence.checked_add(1) else {
+            self.exhaust_admission("File transfer request identities are exhausted.");
+            // Keep the pending request. Once it drains, cleanup uses its own
+            // retained allocation identity rather than reusing this counter.
+            return None;
+        };
+        self.sequence = next;
+        Some(next)
+    }
+    fn next(&mut self, kind: Job) -> Option<u64> {
+        if self.identity_exhausted {
+            return None;
+        }
+        let id = self.next_id()?;
         self.pending = Some((id, kind));
-        id
+        Some(id)
     }
     fn ready(&self) -> bool {
-        self.desired.is_some()
+        !self.identity_exhausted
+            && self.desired.is_some()
             && self.current == self.desired
             && self.engine.is_some()
             && self.pending.is_none()
+            && self.close_owner.is_none()
             && !self.needs_retry
             && !self.retiring
             && self.orphans.is_empty()
@@ -404,10 +450,14 @@ fn set_context_inner(state: &mut State, context: Option<Context>) -> Task<Messag
     if state.desired == context {
         return Task::none();
     }
-    state.epoch = state
-        .epoch
-        .checked_add(1)
-        .expect("file transfer view epoch exhausted");
+    if state.identity_exhausted {
+        return drive(state);
+    }
+    let Some(epoch) = state.epoch.checked_add(1) else {
+        state.exhaust_admission("File transfer view identities are exhausted.");
+        return drive(state);
+    };
+    state.epoch = epoch;
     state.retiring |= state.current.is_some();
     state.needs_retry = false;
     state.desired = context;
@@ -432,6 +482,7 @@ pub fn suspend_context(state: &mut State) -> Task<Message> {
 pub fn is_quiescent(state: &State) -> bool {
     state.engine.is_none()
         && state.pending.is_none()
+        && state.close_owner.is_none()
         && state.current.is_none()
         && state.orphans.is_empty()
 }
@@ -446,7 +497,7 @@ pub fn retry_shutdown(state: &mut State) -> Task<Message> {
     task
 }
 fn retry_shutdown_inner(state: &mut State) -> Task<Message> {
-    if state.pending.is_some() {
+    if state.pending.is_some() || state.close_owner.is_some() {
         return Task::none();
     }
     state.shutdown_error = None;
@@ -520,14 +571,25 @@ pub fn subscription(state: &State) -> Subscription<Message> {
     }
 }
 fn drive(state: &mut State) -> Task<Message> {
-    if state.pending.is_some() || state.shutdown_error.is_some() || !state.orphans.is_empty() {
+    if state.pending.is_some()
+        || state.close_owner.is_some()
+        || state.shutdown_error.is_some()
+        || !state.orphans.is_empty()
+    {
         return Task::none();
     }
     if state.retiring || state.current != state.desired {
         if let Some(engine) = state.engine.clone() {
-            let request = state.next(Job::Close);
+            let request = state.sequence;
+            let owner = CloseIdentity::new();
+            state.close_owner = Some(owner.clone());
+            state.pending = Some((request, Job::Close));
             return Task::perform(async move { engine.shutdown().await }, move |result| {
-                Message::Closed { request, result }
+                Message::Closed {
+                    request,
+                    owner: owner.clone(),
+                    result,
+                }
             });
         }
         state.current = None;
@@ -538,8 +600,10 @@ fn drive(state: &mut State) -> Task<Message> {
         && !state.needs_retry
         && let Some(context) = state.desired.clone()
     {
+        let Some(request) = state.next(Job::Open) else {
+            return Task::none();
+        };
         state.current = Some(context.clone());
-        let request = state.next(Job::Open);
         return Task::perform(Engine::connect(context), move |result| Message::Opened {
             request,
             result,
@@ -551,7 +615,9 @@ fn command(state: &mut State, command: core::Command) -> Task<Message> {
     let Some(engine) = state.engine.clone() else {
         return Task::none();
     };
-    let request = state.next(Job::Command);
+    let Some(request) = state.next(Job::Command) else {
+        return Task::none();
+    };
     Task::perform(
         async move { engine.command_with_receipt(command).await },
         move |result| Message::Completed { request, result },
@@ -686,10 +752,20 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
             }
             Err(error) => state.shutdown_error = Some(error),
         },
-        Message::Closed { request, result } => {
-            if !state.take(request, Job::Close) {
+        Message::Closed {
+            request,
+            owner,
+            result,
+        } => {
+            if !state
+                .close_owner
+                .as_ref()
+                .is_some_and(|original| original.same(&owner))
+                || !state.take(request, Job::Close)
+            {
                 return Task::none();
             }
+            state.close_owner = None;
             match result {
                 Ok(()) => {
                     state.engine = None;
@@ -765,7 +841,9 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                     return show_picker_error(state, epoch, PickOperation::Send(recipient), error);
                 }
             };
-            let request = state.next(Job::Picker);
+            let Some(request) = state.next(Job::Picker) else {
+                return Task::none();
+            };
             state.device_picker_cancel_focus = restore_focus.then_some(request);
             return Task::perform(
                 managed_folder_picker::choose_transfer_files(parent),
@@ -928,7 +1006,9 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                     let epoch = state.epoch;
                     #[cfg(target_os = "linux")]
                     {
-                        let request = state.next_id();
+                        let Some(request) = state.next_id() else {
+                            return Task::none();
+                        };
                         let task = iced::window::oldest().then(move |id| {
                             let recipient = recipient.clone();
                             let failure = managed_folder_picker::file_parent_failure;
@@ -968,7 +1048,9 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                         return task;
                     }
                     #[cfg(not(target_os = "linux"))]
-                    let request = state.next(Job::Picker);
+                    let Some(request) = state.next(Job::Picker) else {
+                        return Task::none();
+                    };
                     #[cfg(not(target_os = "linux"))]
                     return Task::perform(
                         managed_folder_picker::choose_transfer_files(),
@@ -991,19 +1073,23 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                     ));
                 }
                 Action::SendReviewedFile { .. } => {
-                    let selection = state.send_selection.as_ref().expect("admitted selection");
-                    let path = selection.paths[selection.index].clone();
-                    let recipient =
+                    let Some(selection) = state.send_selection.as_ref() else {
+                        return Task::none();
+                    };
+                    let Some(path) = selection.paths.get(selection.index).cloned() else {
+                        return Task::none();
+                    };
+                    let Some(recipient) =
                         semantic_adapter::selected_send_recipient(state, &selection.recipient)
-                            .expect("admitted recipient")
-                            .clone();
+                            .cloned()
+                    else {
+                        return Task::none();
+                    };
                     let task = command(state, core::Command::Send { path, recipient });
                     let request = state.pending.map(|(request, _)| request);
-                    state
-                        .send_selection
-                        .as_mut()
-                        .expect("admitted selection")
-                        .request = request;
+                    if let Some(selection) = state.send_selection.as_mut() {
+                        selection.request = request;
+                    }
                     return task;
                 }
                 Action::DiscardFileSelection(_) => {
@@ -1014,7 +1100,9 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                     ));
                 }
                 Action::Receive { id, resume } => {
-                    let request = state.next(Job::Picker);
+                    let Some(request) = state.next(Job::Picker) else {
+                        return Task::none();
+                    };
                     let epoch = state.epoch;
                     return Task::perform(
                         managed_folder_picker::choose_transfer_folder(),
@@ -2331,7 +2419,7 @@ pub(crate) fn picker_completion_fixture(
         state, &operation
     ));
     let failure = managed_folder_picker::transfer_failure_fixture(receive.is_some());
-    let request = state.next(Job::Picker);
+    let request = state.next(Job::Picker).expect("fixture request identity");
     (
         Message::Picked {
             request,
@@ -2403,7 +2491,7 @@ pub(crate) fn send_review_picker_fixture(state: &mut State) -> Message {
     assert!(semantic_adapter::picker_operation_enabled(
         state, &operation
     ));
-    let request = state.next(Job::Picker);
+    let request = state.next(Job::Picker).expect("fixture request identity");
     Message::Picked {
         request,
         epoch: state.epoch,
@@ -2896,6 +2984,120 @@ pub(crate) async fn populated_recipient_fixture(context: Context) -> Result<Stat
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn exhausted_view_identities_reject_stale_actions_and_join_original_engine() {
+        use futures::StreamExt;
+        for revision in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut context = context(1);
+            context.config_dir = directory.path().into();
+            let mut state = empty_recipient_fixture(context.clone()).await.unwrap();
+            let task = if revision {
+                state.semantic_revision = u64::MAX;
+                let before = semantic_adapter::admission_state(&state);
+                state.error = Some("changed admission".into());
+                semantic_adapter::invalidate_if_changed(&mut state, before);
+                let epoch = state.epoch;
+                update(&mut state, Message::Tick(epoch))
+            } else {
+                state.epoch = u64::MAX;
+                set_context(&mut state, None)
+            };
+            assert!(state.identity_exhausted);
+            assert!(!state.ready() && !is_quiescent(&state));
+            assert!(state.engine.is_some());
+            assert!(!semantic_adapter::action_enabled(&state, &Action::Refresh));
+            let mut outputs = iced_runtime::task::into_stream(task).expect("ordinary shutdown");
+            let message = tokio::time::timeout(Duration::from_secs(5), outputs.next())
+                .await
+                .unwrap()
+                .unwrap();
+            let iced_runtime::Action::Output(message @ Message::Closed { result: Ok(()), .. }) =
+                message
+            else {
+                panic!("original engine must return a successful shutdown receipt");
+            };
+            drop(update(&mut state, message));
+            assert!(is_quiescent(&state));
+            assert_eq!(set_context(&mut state, Some(context)).units(), 0);
+            assert!(state.desired.is_none() && state.engine.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_request_ids_preserve_pending_receipt_and_original_owner() {
+        use futures::StreamExt;
+        let directory = tempfile::tempdir().unwrap();
+        let mut context = context(1);
+        context.config_dir = directory.path().into();
+        let mut state = empty_recipient_fixture(context).await.unwrap();
+        state.sequence = u64::MAX;
+        state.pending = Some((17, Job::Command));
+        assert_eq!(state.next(Job::Command), None);
+        assert_eq!(state.sequence, u64::MAX);
+        assert_eq!(state.pending, Some((17, Job::Command)));
+        assert!(state.identity_exhausted && state.error.is_some());
+        assert!(state.engine.is_some() && !is_quiescent(&state));
+        drop(update(
+            &mut state,
+            Message::Closed {
+                request: u64::MAX,
+                owner: CloseIdentity::new(),
+                result: Ok(()),
+            },
+        ));
+        assert_eq!(state.pending, Some((17, Job::Command)));
+        assert!(state.engine.is_some() && !is_quiescent(&state));
+        let task = update(
+            &mut state,
+            Message::Completed {
+                request: 17,
+                result: Ok(core::CommandReceipt::Applied),
+            },
+        );
+        let original_close = state
+            .close_owner
+            .clone()
+            .expect("retained shutdown identity");
+        let mut outputs =
+            iced_runtime::task::into_stream(task).expect("normal shutdown after drain");
+        let Some(iced_runtime::Action::Output(message @ Message::Closed { result: Ok(()), .. })) =
+            tokio::time::timeout(Duration::from_secs(5), outputs.next())
+                .await
+                .unwrap()
+        else {
+            panic!("original engine shutdown must complete normally")
+        };
+        // Exercise an error/retry transition while keeping the older successful
+        // callback alive. Even its identical numeric marker cannot close a retry.
+        drop(update(
+            &mut state,
+            Message::Closed {
+                request: u64::MAX,
+                owner: original_close.clone(),
+                result: Err("injected uncertain close reply".into()),
+            },
+        ));
+        assert!(state.engine.is_some() && !is_quiescent(&state));
+        let retry = retry_shutdown(&mut state);
+        let retry_owner = state.close_owner.clone().expect("fresh retry ownership");
+        assert!(!retry_owner.same(&original_close));
+        drop(update(&mut state, message));
+        assert!(state.close_owner.as_ref().unwrap().same(&retry_owner));
+        assert!(state.engine.is_some() && !is_quiescent(&state));
+        let mut outputs = iced_runtime::task::into_stream(retry).expect("normal retry");
+        let Some(iced_runtime::Action::Output(message @ Message::Closed { result: Ok(()), .. })) =
+            tokio::time::timeout(Duration::from_secs(5), outputs.next())
+                .await
+                .unwrap()
+        else {
+            panic!("normal retry must join its original engine")
+        };
+        drop(update(&mut state, message));
+        assert!(is_quiescent(&state));
+        assert_eq!(state.sequence, u64::MAX);
+    }
+
+    #[tokio::test]
     async fn incoming_offer_actions_open_picker_and_cancellation_preserves_offer() {
         let directory = tempfile::tempdir().unwrap();
         let mut context = context(1);
@@ -3016,7 +3218,15 @@ mod tests {
             .shutdown_with(async { panic!("No Provider RPC required") })
             .await;
         assert!(result.is_ok());
-        let _ = update(&mut state, Message::Closed { request, result });
+        let owner = state.close_owner.clone().unwrap();
+        let _ = update(
+            &mut state,
+            Message::Closed {
+                request,
+                owner,
+                result,
+            },
+        );
         assert!(is_quiescent(&state));
         drop(engine);
         std::fs::remove_dir_all(directory).unwrap();
@@ -3205,7 +3415,7 @@ mod recipient_navigation_tests {
         state.recipient = Some(recipient.clone());
         state.snapshot.recipients.push(recipient.clone());
         let epoch = state.epoch;
-        let cancelled = state.next(Job::Picker);
+        let cancelled = state.next(Job::Picker).expect("fixture request identity");
         drop(update(
             &mut state,
             Message::Picked {
@@ -3216,7 +3426,7 @@ mod recipient_navigation_tests {
             },
         ));
         assert!(state.pending.is_none() && state.send_selection.is_none());
-        let single = state.next(Job::Picker);
+        let single = state.next(Job::Picker).expect("fixture request identity");
         drop(update(
             &mut state,
             Message::Picked {
@@ -3237,7 +3447,7 @@ mod recipient_navigation_tests {
         let message = state.action(Action::DiscardFileSelection(single));
         drop(update(&mut state, message));
         assert!(state.pending.is_none() && state.send_selection.is_none());
-        let request = state.next(Job::Picker);
+        let request = state.next(Job::Picker).expect("fixture request identity");
         drop(update(
             &mut state,
             Message::Picked {

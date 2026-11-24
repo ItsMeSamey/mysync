@@ -1236,6 +1236,8 @@ async fn linux_adapter_exercise(
         ),
         "old item handle ignored an observed source edit",
     )?;
+    let host_cleanup =
+        crate::service::folder_read_linux::observe_host_session_retirement(&export, &session)?;
     sdk(requester.acknowledge(7))?;
     sdk(requester.acknowledge_and_close().await)?;
     loop {
@@ -1252,6 +1254,10 @@ async fn linux_adapter_exercise(
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // Provider terminal state precedes the host's local cleanup. Join that
+    // exact admitted job before injecting the separate maintenance/Stop case.
+    // The enclosing fixture deadline bounds this observation.
+    host_cleanup.join().await?;
     // A known exact-session cleanup failure must not skip an already admitted
     // blocking maintenance worker, nor make a later explicit Stop unrecoverable.
     let before_cleanup = {

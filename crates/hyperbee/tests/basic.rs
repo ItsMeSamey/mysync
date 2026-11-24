@@ -1,3 +1,6 @@
+// The pinned JavaScript Hypercore writes Corestore storage, not legacy files.
+#![cfg(feature = "corestore")]
+
 mod common;
 use common::{get_data_dir, join_paths, Result};
 

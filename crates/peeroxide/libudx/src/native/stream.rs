@@ -312,10 +312,10 @@ impl StreamRegistration {
         {
             rollback_registered_socket(&pending, self.local_id, &self.incoming_tx);
         }
-        if let Some(old) = old {
-            if !Arc::ptr_eq(&old.map, &current_map) {
-                self.unregister_owned(&old.map);
-            }
+        if let Some(old) = old
+            && !Arc::ptr_eq(&old.map, &current_map)
+        {
+            self.unregister_owned(&old.map);
         }
     }
 
@@ -3900,9 +3900,11 @@ mod mtu_tests {
         assert_eq!(inner.route_revision, None);
     }
 
-    #[test]
-    fn route_snapshots_reject_replacement_stream_and_same_endpoint_aba() {
-        fn fixture() -> (
+    #[tokio::test]
+    async fn route_snapshots_reject_replacement_stream_and_same_endpoint_aba() {
+        fn fixture(
+            sender: super::super::socket::SocketSender,
+        ) -> (
             Arc<Mutex<StreamInner>>,
             super::super::async_stream::UdxStreamControl,
             oneshot::Receiver<()>,
@@ -3912,6 +3914,7 @@ mod mtu_tests {
             state.close_tx = Some(close_tx);
             state.close_watch_tx = watch::channel(false).0;
             state.connected = true;
+            state.udp = Some(sender);
             state.remote_addr = Some("127.0.0.1:4242".parse().unwrap());
             state.advance_route_revision();
             let inner = Arc::new(Mutex::new(state));
@@ -3923,37 +3926,51 @@ mod mtu_tests {
             );
             (inner, control, close_rx)
         }
-        let (inner, control, _closed) = fixture();
-        assert!(!control.is_closed());
-        let first = control.route_snapshot().unwrap();
-        assert!(first.same_route(&control.route_snapshot().unwrap()));
-        let (_replacement_inner, replacement, _replacement_closed) = fixture();
-        assert!(!first.same_route(&replacement.route_snapshot().unwrap()));
-        {
-            let mut state = inner.lock().unwrap();
-            state.remote_addr = Some("127.0.0.1:4243".parse().unwrap());
-            state.advance_route_revision();
-            state.remote_addr = Some(first.remote_addr());
-            state.advance_route_revision();
+        let runtime = crate::UdxRuntime::new().unwrap();
+        let socket = runtime.create_socket().await.unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let exercise = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (inner, control, _closed) = fixture(socket.sender().unwrap());
+            assert!(!control.is_closed());
+            let sender = inner.lock().unwrap().udp.take();
+            assert!(control.route_snapshot().is_none());
+            inner.lock().unwrap().udp = sender;
+            let first = control.route_snapshot().unwrap();
+            assert!(first.same_route(&control.route_snapshot().unwrap()));
+            let (_replacement_inner, replacement, _replacement_closed) =
+                fixture(socket.sender().unwrap());
+            assert!(!first.same_route(&replacement.route_snapshot().unwrap()));
+            {
+                let mut state = inner.lock().unwrap();
+                state.remote_addr = Some("127.0.0.1:4243".parse().unwrap());
+                state.advance_route_revision();
+                state.remote_addr = Some(first.remote_addr());
+                state.advance_route_revision();
+            }
+            let returned = control.route_snapshot().unwrap();
+            assert_eq!(first.remote_addr(), returned.remote_addr());
+            assert!(!first.same_route(&returned));
+            inner.lock().unwrap().route_revision = None;
+            assert!(control.route_snapshot().is_none());
+            {
+                let mut state = inner.lock().unwrap();
+                state.route_revision = Some(3);
+                state.connected = false;
+            }
+            assert!(control.route_snapshot().is_none());
+            inner.lock().unwrap().connected = true;
+            assert!(control.route_snapshot().is_some());
+            inner.lock().unwrap().terminate_immediately();
+            assert!(control.is_closed());
+            // A stale connected bit cannot revive a closed stream's route evidence.
+            inner.lock().unwrap().connected = true;
+            assert!(control.route_snapshot().is_none());
+        }));
+        let cleanup = socket.close().await;
+        if let Err(panic) = exercise {
+            std::panic::resume_unwind(panic);
         }
-        let returned = control.route_snapshot().unwrap();
-        assert_eq!(first.remote_addr(), returned.remote_addr());
-        assert!(!first.same_route(&returned));
-        inner.lock().unwrap().route_revision = None;
-        assert!(control.route_snapshot().is_none());
-        {
-            let mut state = inner.lock().unwrap();
-            state.route_revision = Some(3);
-            state.connected = false;
-        }
-        assert!(control.route_snapshot().is_none());
-        inner.lock().unwrap().connected = true;
-        assert!(control.route_snapshot().is_some());
-        inner.lock().unwrap().terminate_immediately();
-        assert!(control.is_closed());
-        // A stale connected bit cannot revive a closed stream's route evidence.
-        inner.lock().unwrap().connected = true;
-        assert!(control.route_snapshot().is_none());
+        cleanup.unwrap();
     }
 
     fn make_stream_inner() -> StreamInner {

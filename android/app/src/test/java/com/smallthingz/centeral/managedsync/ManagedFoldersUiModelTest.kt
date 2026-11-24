@@ -257,6 +257,7 @@ class ManagedFoldersUiModelTest {
             val paused = org.robolectric.shadows.ShadowChoreographer.isPaused()
             val delay = org.robolectric.shadows.ShadowChoreographer.getFrameDelay()
             var host: androidx.compose.ui.platform.ComposeView? = null
+            val composition = com.smallthingz.centeral.OwnedComposeFixture(controller.get(), "ManagedFoldersWorkspace")
             var feedbackBitmap: android.graphics.Bitmap? = null
             var feedbackCanvas: android.graphics.Canvas? = null
             var primaryFailure: Throwable? = null
@@ -342,6 +343,7 @@ class ManagedFoldersUiModelTest {
                         f.queue.drain()
                         queueNanos += System.nanoTime() - stageStarted
                         stageStarted = System.nanoTime()
+                        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
                         org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(16, java.util.concurrent.TimeUnit.MILLISECONDS)
                         looperNanos += System.nanoTime() - stageStarted
                         stageStarted = System.nanoTime()
@@ -358,7 +360,7 @@ class ManagedFoldersUiModelTest {
                         if (reached) return
                         Thread.sleep(2)
                     } while (System.nanoTime() < deadline)
-                    fail("Managed folder workspace did not reach $label at ${width}x$height")
+                    fail("Managed folder workspace did not reach $label at ${width}x$height; ${composition.diagnostics()}")
                 } catch (failure: Throwable) {
                     try {
                         val current = f.model.state.value
@@ -378,6 +380,7 @@ class ManagedFoldersUiModelTest {
                             "elapsedMs=${(System.nanoTime() - started) / 1_000_000} queueMs=${queueNanos / 1_000_000} " +
                             "looperMs=${looperNanos / 1_000_000} layoutMs=${layoutNanos / 1_000_000} predicateMs=${predicateNanos / 1_000_000} " +
                             "modelOwnerMatches=${current.owner == OWNER} bindingMatches=${current.binding == BINDING} " +
+                            "activeAttachment=${current.activeAttachmentId != null} requestedFontScale=${stoppedFontScale.value} " +
                             "busy=${current.busy} picker=${current.picker != null} requests=${current.requests.size} folders=${current.folders.size} " +
                             "errorPresent=${current.error != null} noticePresent=${current.notice != null} queuePending=${f.queue.pendingCount} " +
                             "expectedEmptyLabel=${managedRequestsEmptyMessage(OWNER, current)} " +
@@ -386,6 +389,9 @@ class ManagedFoldersUiModelTest {
                             "viewFocus=${host?.hasFocus()} windowFocus=${decor.hasWindowFocus()} " +
                             "rootCount=${ownRoots.size} rootSizes=${ownRoots.take(2).map { it.view.width to it.view.height }} " +
                             "recomposers=${recomposers.take(2).map { it.currentState.value }} " +
+                            "scrollRanges=${semantics.filter { it.config.contains(androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange) }
+                                .map { it.config[androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange] }
+                                .map { listOf(it.value(), it.maxValue()) }} " +
                             "choreographerPaused=${org.robolectric.shadows.ShadowChoreographer.isPaused()} " +
                             "nodeCount=${semantics.size} knownLabels=${knownLabels.filter { text -> semantics.any { hasText(it, text) } }} " +
                             "nodeGeometry=${semantics.take(16).map { node -> listOf(node.id, node.positionInRoot, node.size, node.boundsInRoot) }} " +
@@ -451,6 +457,7 @@ class ManagedFoldersUiModelTest {
                 org.robolectric.shadows.ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16))
                 val activity = controller.setup().visible().get()
                 host = androidx.compose.ui.platform.ComposeView(activity).also { view ->
+                    composition.install(view)
                     activity.setContentView(view)
                     view.setContent {
                         val density = androidx.compose.ui.platform.LocalDensity.current
@@ -1203,7 +1210,8 @@ class ManagedFoldersUiModelTest {
                 var cleanupFailure: Throwable? = null
                 for (cleanup in listOf<() -> Unit>(
                     { feedbackCanvas = null; feedbackBitmap?.recycle(); feedbackBitmap = null },
-                    { controller.close() }, { host?.disposeComposition() },
+                    { host?.disposeComposition() }, { controller.close() },
+                    { composition.close() },
                     { org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(16, java.util.concurrent.TimeUnit.MILLISECONDS) },
                     { org.robolectric.shadows.ShadowChoreographer.setFrameDelay(delay) },
                     { org.robolectric.shadows.ShadowChoreographer.setPaused(paused) },

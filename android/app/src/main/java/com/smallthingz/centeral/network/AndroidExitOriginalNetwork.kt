@@ -47,7 +47,7 @@ internal class AndroidExitOriginalNetwork private constructor(
     private val dnsQueries: EndpointDnsQueries? = dnsSelection?.let {
         check(Build.VERSION.SDK_INT >= 29)
         EndpointDnsQueries(
-            newCall = { EndpointDnsApi29.newCall(network) },
+            newCall = { newEndpointDnsCall(network) },
             requireCurrent = { check(isCurrent() && registered && protected != null) },
             isOpen = { !stopped.get() },
             correlate = EndpointDnsQuestion::checkedSystemProxyAnswer,
@@ -194,7 +194,9 @@ internal class AndroidExitOriginalNetwork private constructor(
     fun beginUdp(flowId: Long, bytes: ByteArray, port: Int): Boolean = synchronized(gate) {
         if (!newId(flowId)) return false
         val address = destination(bytes, port)
-        val socket = Udp(Os.socket(OsConstants.AF_INET, OsConstants.SOCK_DGRAM or OsConstants.SOCK_NONBLOCK,
+        // Android documents O_NONBLOCK (API21) as the identical socket flag on older APIs.
+        // Keep creation atomic: no blocking descriptor is published to this owner.
+        val socket = Udp(Os.socket(OsConstants.AF_INET, OsConstants.SOCK_DGRAM or OsConstants.O_NONBLOCK,
             OsConstants.IPPROTO_UDP), address, port)
         udp[flowId] = socket
         try {

@@ -3,25 +3,38 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
 
+# These pinned, locally modified upstream libraries are project source.
+SOURCE_VENDOR_LIBRARIES = {
+    "ashpd-0.11.1", "enigo", "iced_runtime-0.14.0", "screencapturekit", "vte",
+    "windows-capture",
+}
 FORBIDDEN_PARTS = {"vendor", "node_modules", "target", ".gradle"}
 FORBIDDEN_SUFFIXES = {
-    ".a", ".class", ".dll", ".dylib", ".exe", ".jar", ".lib", ".o", ".obj", ".so", ".wasm",
+    ".a", ".class", ".dll", ".dylib", ".exe", ".jar", ".lib", ".o", ".obj", ".so", ".ttf", ".wasm",
 }
 
 
 def tracked_files() -> list[Path]:
     output = subprocess.check_output(["git", "ls-files", "-z"])
-    return [Path(item.decode()) for item in output.split(b"\0") if item]
+    return [Path(os.fsdecode(item)) for item in output.split(b"\0") if item]
+
+
+def in_generated_tree(path: Path) -> bool:
+    parts = path.parts
+    if parts[:2] == ("crates", "vendor") and len(parts) > 3 and parts[2] in SOURCE_VENDOR_LIBRARIES:
+        parts = parts[3:]
+    return bool(FORBIDDEN_PARTS.intersection(parts))
 
 
 def main() -> int:
     violations: list[str] = []
     for path in tracked_files():
-        if FORBIDDEN_PARTS.intersection(path.parts):
+        if in_generated_tree(path):
             violations.append(f"generated/dependency tree is tracked: {path}")
         if path.suffix.lower() in FORBIDDEN_SUFFIXES:
             violations.append(f"compiled/archive blob is tracked: {path}")

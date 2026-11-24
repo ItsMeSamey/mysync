@@ -184,7 +184,21 @@ impl Tree {
                 Storage::new_disk(&p, false).await?
             };
         #[cfg(not(feature = "corestore"))]
-        let storage = Storage::new_disk(&p, false).await?;
+        let storage = {
+            // Do not create an empty legacy database beside an unsupported
+            // Corestore database, even if legacy files already coexist there.
+            for marker in ["CORESTORE", "db"] {
+                if p.join(marker)
+                    .try_exists()
+                    .map_err(hypercore::HypercoreError::from)?
+                {
+                    return Err(HyperbeeError::InvalidArgument(
+                        "opening a Corestore directory requires the corestore feature".into(),
+                    ));
+                }
+            }
+            Storage::new_disk(&p, false).await?
+        };
         let hc = SharedCore::from_hypercore(HypercoreBuilder::new(storage).build().await?);
         let blocks = BlocksBuilder::default().core(hc).build()?;
         Self::from_blocks(blocks)

@@ -102,10 +102,10 @@ impl Fixture {
     }
     async fn cleanup(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
-        if let Some(forwarder) = &mut self.forwarder {
-            if let Err(error) = forwarder.close().await {
-                errors.push(error);
-            }
+        if let Some(forwarder) = &mut self.forwarder
+            && let Err(error) = forwarder.close().await
+        {
+            errors.push(error);
         }
         let controls = self
             .controls

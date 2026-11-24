@@ -204,11 +204,9 @@ pub(super) fn banner(state: &State) -> Element<'_, Message> {
 }
 
 pub(super) fn header<'a>(state: &'a State, header: Element<'a, Message>) -> Element<'a, Message> {
-    if state.pending_setup.items.is_empty() && state.pending_setup.load_error.is_none() {
-        header
-    } else {
-        column![header, banner(state)].spacing(8).into()
-    }
+    // Keep the header at the same widget-tree position when a refresh adds or
+    // clears the pending-setup banner, preserving the user's existing focus.
+    column![header, banner(state)].spacing(8).into()
 }
 
 pub(super) fn update(state: &mut State, message: PendingMessage) -> Task<Message> {

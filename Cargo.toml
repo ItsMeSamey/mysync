@@ -32,6 +32,8 @@ iced_runtime = "=0.14.0"
 
 # Keep macOS Quit pending until the application completes its shutdown path.
 [patch.crates-io]
+lru = { path = "../centeral/crates/lru" }
+pretty-hash = { path = "../centeral/crates/pretty-hash" }
 winit = { path = "../centeral/crates/winit" }
 iced_winit = { path = "../centeral/crates/iced_winit" }
 iced_runtime = { path = "../centeral/crates/vendor/iced_runtime-0.14.0" }

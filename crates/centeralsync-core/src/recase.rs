@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use unicode_normalization::UnicodeNormalization;
 
+const MAX_JOURNAL_BYTES: usize = 32 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
     device: u64,
@@ -143,7 +145,7 @@ impl Journal {
         old: String,
         new: String,
     ) -> Result<Self> {
-        if storage::read_optional(state, journal_name)?.is_some() {
+        if storage::read_optional_bounded(state, journal_name, MAX_JOURNAL_BYTES)?.is_some() {
             return Err(Error::Centeral(
                 "a directory case change still needs recovery".into(),
             ));
@@ -184,14 +186,10 @@ impl Journal {
     }
 
     pub(crate) fn load(state: &Dir, name: &str) -> Result<Option<Self>> {
-        let Some(bytes) = storage::read_optional(state, name)? else {
+        let Some((bytes, _)) = storage::read_optional_bounded(state, name, MAX_JOURNAL_BYTES)?
+        else {
             return Ok(None);
         };
-        if bytes.len() > 32 * 1024 {
-            return Err(Error::Centeral(
-                "directory recovery record is too large".into(),
-            ));
-        }
         let journal: Self = serde_json::from_slice(&bytes)?;
         journal.validate()?;
         Ok(Some(journal))
@@ -455,6 +453,29 @@ mod tests {
         fn contents(&self, path: &str) -> Vec<u8> {
             std::fs::read(self.root.path().join(path)).unwrap()
         }
+    }
+
+    #[test]
+    fn oversized_recase_record_blocks_recovery_and_new_moves() {
+        let f = Fixture::new();
+        let bytes = vec![b' '; MAX_JOURNAL_BYTES + 1];
+        storage::atomic_write(&f.state_dir, "case.json", &bytes).unwrap();
+        let error = Journal::load(&f.state_dir, "case.json").unwrap_err();
+        assert!(error.to_string().contains("bounded read limit"));
+        let error = Journal::begin(
+            &f.root_dir,
+            &f.state_dir,
+            "case.json",
+            "Docs".into(),
+            "docs".into(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("bounded read limit"));
+        assert_eq!(
+            std::fs::read(f.state.path().join("case.json")).unwrap(),
+            bytes
+        );
+        assert_eq!(f.contents("Docs/note"), b"original");
     }
 
     #[test]

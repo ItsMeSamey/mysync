@@ -45,9 +45,12 @@ winit = { version = "=0.30.13", default-features = false }
 
 # Keep macOS Quit pending until the application completes its shutdown path.
 [patch.crates-io]
+lru = { path = "../centeral/crates/lru" }
+pretty-hash = { path = "../centeral/crates/pretty-hash" }
 process-wrap = { path = "crates/process-wrap" }
 winit = { path = "../centeral/crates/winit" }
 iced_winit = { path = "../centeral/crates/iced_winit" }
+iced_runtime = { path = "../centeral/crates/vendor/iced_runtime-0.14.0" }
 
 # Keep software-rendered shadows inside their damage and layer bounds.
 iced_tiny_skia = { path = "../centeral/crates/iced_tiny_skia" }

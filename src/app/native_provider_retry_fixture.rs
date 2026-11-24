@@ -94,7 +94,19 @@ fn record(fixture: &Fixture, event: &'static str) {
         .push((event, fixture.started.elapsed().as_millis()));
 }
 
+fn runtime_stop_id(message: &Message) -> Option<u64> {
+    match message {
+        Message::RuntimeStopped(id) => Some(*id),
+        #[cfg(unix)]
+        Message::RuntimeStoppedWithRemovalProof { id, .. } => Some(*id),
+        _ => None,
+    }
+}
+
 fn allowed(message: &Message) -> bool {
+    if runtime_stop_id(message).is_some() {
+        return true;
+    }
     #[cfg(feature = "legacy-client-regressions")]
     if matches!(message, Message::WorkspaceFocused(_)) {
         return true;
@@ -105,7 +117,6 @@ fn allowed(message: &Message) -> bool {
             | Message::Poll
             | Message::PeerPoll
             | Message::SnapshotLoaded { .. }
-            | Message::RuntimeStopped(_)
             | Message::WindowCloseRequested(_)
             | Message::Resized(_)
             | Message::MoveFocus(_)
@@ -145,10 +156,9 @@ fn forward(fixture: &mut Fixture, message: Message) -> Task<Event> {
         let mut evidence = receipt(fixture);
         evidence.retry_messages += 1;
     }
-    if let Message::RuntimeStopped(id) = &message {
-        let valid = *id == fixture.stop_id
-            && fixture.held.is_none()
-            && fixture.app.closing_window.is_some();
+    if let Some(id) = runtime_stop_id(&message) {
+        let valid =
+            id == fixture.stop_id && fixture.held.is_none() && fixture.app.closing_window.is_some();
         if !valid {
             receipt(fixture).failure = true;
             record(fixture, "unexpected-runtime-completion");
@@ -612,10 +622,16 @@ mod checks {
             {
                 match action {
                     iced_runtime::Action::Output(Event::App(message)) => {
-                        let Message::RuntimeStopped(id) = *message else {
-                            panic!("only the retained RuntimeStopped completion is expected");
-                        };
-                        assert!(actual_stop.replace(id).is_none());
+                        let id = runtime_stop_id(&message)
+                            .expect("only the retained runtime completion is expected");
+                        #[cfg(unix)]
+                        assert!(matches!(
+                            &*message,
+                            Message::RuntimeStoppedWithRemovalProof { result: Ok(_), .. }
+                        ));
+                        // Dispatch the original joined proof; reconstructing the
+                        // older ID-only event would discard actual closure evidence.
+                        assert!(actual_stop.replace((id, *message)).is_none());
                     }
                     iced_runtime::Action::Widget(_) => {}
                     iced_runtime::Action::Exit => exited = true,
@@ -632,16 +648,14 @@ mod checks {
                 continue;
             }
             assert!(!exited);
-            let actual_stop = actual_stop.expect("the retained production Task must finish");
+            let (actual_stop, completion) =
+                actual_stop.expect("the retained production Task must finish");
             assert_eq!(actual_stop, fixture.stop_id);
             assert!(fixture.held.is_none());
             assert_eq!(fixture.app.closing_window, Some(window));
             assert!(receipt(&fixture).release_after_close);
             assert!(!fixture.app.final_close_started);
-            let close = update_fixture(
-                &mut fixture,
-                app_event(Message::RuntimeStopped(actual_stop)),
-            );
+            let close = update_fixture(&mut fixture, app_event(completion));
             let mut close_actions = iced_runtime::task::into_stream(close).unwrap();
             let mut closed = Vec::new();
             while let Some(action) = tokio::time::timeout(JOIN_BOUND, close_actions.next())

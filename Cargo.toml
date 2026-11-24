@@ -18,6 +18,8 @@ tui = ["local-account", "dep:ratatui", "dep:crossterm", "tokio/signal"]
 qa-app-id = ["centeralsync-core?/qa-app-id", "centeralssh-core?/qa-app-id", "centeral-streaming?/qa-app-id"]
 # Selects only the opt-in Linux native regression example, never normal startup.
 native-provider-retry-fixture = []
+# Enables owned network completion evidence only for explicit physical qualification.
+physical-android-proof = []
 # Shared same-account mesh admission/session/storage; no native backend or automatic activation.
 mesh-core = ["dep:rustix"]
 # Optional Linux VPN product backend; ordinary consent is still required at runtime.
@@ -45,6 +47,11 @@ name = "centeral-focused-engine"
 path = "src/focused_engine.rs"
 test = false
 required-features = ["desktop", "linux-vpn"]
+
+[[test]]
+name = "live_android_pairing"
+path = "tests/live_android_pairing.rs"
+required-features = ["physical-android-proof"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(centeral_focused_engine_harness)'] }

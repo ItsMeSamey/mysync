@@ -593,7 +593,11 @@ impl Inner {
         };
         self.accept_receipt(id, receipt)?;
         self.save().await?;
-        if !self.forward_operations.entries[id]
+        if !self
+            .forward_operations
+            .entries
+            .get(id)
+            .ok_or("Listener intent disappeared before cleanup confirmation")?
             .receipt
             .as_ref()
             .is_some_and(terminal)
@@ -606,7 +610,7 @@ impl Inner {
             .forward_operations
             .entries
             .remove(id)
-            .expect("owned operation");
+            .ok_or("Listener intent disappeared before durable retirement")?;
         if let Err(error) = self.save().await {
             self.forward_operations.entries.insert(id.into(), retained);
             return Err(error);

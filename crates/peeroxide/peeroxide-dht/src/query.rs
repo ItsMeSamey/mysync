@@ -1467,11 +1467,13 @@ mod tests {
             assert!(runtime.lookup_any("fe80::1%1").await.is_err());
             let resolution =
                 resolve_bootstrap_nodes_with_fallbacks_on_runtime(&names, &runtime).await;
-            let mut config = crate::rpc::DhtConfig::default();
-            config.bootstrap = names;
-            config.host = "127.0.0.1".into();
-            config.port = 0;
-            config.ephemeral = Some(false);
+            let config = crate::rpc::DhtConfig {
+                bootstrap: names,
+                host: "127.0.0.1".into(),
+                port: 0,
+                ephemeral: Some(false),
+                ..crate::rpc::DhtConfig::default()
+            };
             let started = crate::rpc::spawn(&runtime, config).await;
             let rejected_before_bind = started.is_err();
             if let Ok((task, handle)) = started {

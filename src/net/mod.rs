@@ -589,7 +589,7 @@ impl IncomingPeer {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "physical-android-proof"))]
 #[derive(Default)]
 struct OrderlyTestShutdown {
     destroy_started: bool,
@@ -598,7 +598,7 @@ struct OrderlyTestShutdown {
     swarm_join: Option<Result<(), String>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "physical-android-proof"))]
 async fn cache_owned_test_join(
     task: &mut tokio::task::JoinHandle<()>,
     result: &mut Option<Result<(), String>>,
@@ -623,9 +623,9 @@ pub struct Swarm {
     swarm_task: tokio::task::JoinHandle<()>,
     connection_task: tokio::task::JoinHandle<()>,
     outgoing_bytes: Arc<Semaphore>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "physical-android-proof"))]
     orderly_test_shutdown: AsyncMutex<OrderlyTestShutdown>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "physical-android-proof"))]
     connection_child_join_errors: Arc<Mutex<Vec<String>>>,
 }
 
@@ -818,7 +818,7 @@ impl Swarm {
     /// Begin ordinary destruction while the Provider still consumes network
     /// events. An interrupted destroy receipt is retained as unknown, not retried
     /// into an inferred success from the actor later disappearing.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "physical-android-proof"))]
     pub(crate) async fn request_orderly_shutdown_for_test(&self) -> Result<(), String> {
         close_all_connection_admission(&self.connections);
         let mut progress = self.orderly_test_shutdown.lock().await;
@@ -840,7 +840,7 @@ impl Swarm {
 
     /// Join the original tasks after event consumers ended naturally and their
     /// Swarm references were released. No forced abort or replacement task.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "physical-android-proof"))]
     pub(crate) async fn shutdown_owned_orderly_for_test(&mut self) -> Result<(), String> {
         let mut progress = self.orderly_test_shutdown.lock().await;
         match &progress.destroy_result {
@@ -865,6 +865,31 @@ impl Swarm {
         } else {
             Err(errors.join("; "))
         }
+    }
+
+    /// Prepare explicit owned qualification shutdown while the Provider still
+    /// drains network events. Finished handles are only an ordering barrier:
+    /// join_qualification_shutdown must still verify their original results.
+    #[cfg(any(test, feature = "physical-android-proof"))]
+    #[doc(hidden)]
+    pub async fn prepare_qualification_shutdown(&self) -> Result<(), String> {
+        self.request_orderly_shutdown_for_test().await?;
+        // A connection child can be waiting to publish Disconnected behind
+        // accepted frames. Retiring its consumer first could strand that child.
+        // Cancellation retains the destroy receipt and both original handles.
+        while !self.connection_task.is_finished() || !self.swarm_task.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
+    /// Join the exact network tasks after Provider retirement and exclusive
+    /// ownership. Errors (including child panic/cancellation) remain failures;
+    /// an interrupted join retains its handle and any earlier cached result.
+    #[cfg(any(test, feature = "physical-android-proof"))]
+    #[doc(hidden)]
+    pub async fn join_qualification_shutdown(&mut self) -> Result<(), String> {
+        self.shutdown_owned_orderly_for_test().await
     }
 
     #[cfg(test)]
@@ -1185,13 +1210,18 @@ impl Swarm {
             .ok_or_else(|| "peer connection was closed or replaced".to_string())?;
         let byte_permits = u32::try_from(bytes.len().max(1))
             .map_err(|_| "peer frame exceeds queue byte budget".to_string())?;
-        let byte_permit = tokio::time::timeout(
-            PEER_SEND_TIMEOUT,
-            self.outgoing_bytes.clone().acquire_many_owned(byte_permits),
-        )
-        .await
-        .map_err(|_| "peer send byte budget timed out".to_string())?
-        .map_err(|_| "peer send byte budget is unavailable".to_string())?;
+        // The byte budget is shared across peers. Retirement of this writer
+        // must wake its blocked sends even when other peers hold all capacity.
+        let byte_permit = tokio::select! {
+            biased;
+            _ = sender.closed() => return Err("peer connection closed".into()),
+            result = tokio::time::timeout(
+                PEER_SEND_TIMEOUT,
+                self.outgoing_bytes.clone().acquire_many_owned(byte_permits),
+            ) => result
+                .map_err(|_| "peer send byte budget timed out".to_string())?
+                .map_err(|_| "peer send byte budget is unavailable".to_string())?,
+        };
         if !self.is_current_generation(&peer, generation) {
             return Err("peer connection was closed or replaced".into());
         }
@@ -1262,8 +1292,10 @@ pub async fn start_for_account(
 struct SwarmStartupTask(Option<tokio::task::JoinHandle<()>>);
 
 impl SwarmStartupTask {
-    fn into_inner(mut self) -> tokio::task::JoinHandle<()> {
-        self.0.take().expect("startup task is present")
+    fn into_inner(mut self) -> Result<tokio::task::JoinHandle<()>, String> {
+        self.0
+            .take()
+            .ok_or_else(|| "swarm startup task is unavailable".into())
     }
 }
 
@@ -1348,10 +1380,13 @@ async fn start_with_config(
         bytes: Arc::new(Semaphore::new(NETWORK_INCOMING_QUEUE_BYTES)),
     };
     let outgoing_bytes = Arc::new(Semaphore::new(NETWORK_OUTGOING_QUEUE_BYTES));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "physical-android-proof"))]
     let connection_child_join_errors = Arc::new(Mutex::new(Vec::new()));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "physical-android-proof"))]
     let child_join_errors = connection_child_join_errors.clone();
+    // Complete the fallible ownership transfer before starting a second task.
+    // There is no cancellation point before both handles enter Swarm below.
+    let swarm_task = swarm_task.into_inner()?;
     let connection_task = tokio::spawn(async move {
         // Dropping the accept task also aborts its connection tasks. Never
         // detach streams that can outlive the owning account's Swarm.
@@ -1366,16 +1401,16 @@ async fn start_with_config(
                     );
                 }
                 result = tasks.join_next(), if !tasks.is_empty() => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "physical-android-proof"))]
                     if let Some(Err(error)) = result {
                         child_join_errors.lock().unwrap_or_else(|error| error.into_inner()).push(error.to_string());
                     }
-                    #[cfg(not(test))]
+                    #[cfg(not(any(test, feature = "physical-android-proof")))]
                     let _ = result;
                 }
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "physical-android-proof"))]
         while let Some(result) = tasks.join_next().await {
             if let Err(error) = result {
                 child_join_errors
@@ -1395,12 +1430,12 @@ async fn start_with_config(
         handle,
         connections,
         incoming: AsyncMutex::new(incoming_rx),
-        swarm_task: swarm_task.into_inner(),
+        swarm_task,
         connection_task,
         outgoing_bytes,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "physical-android-proof"))]
         orderly_test_shutdown: AsyncMutex::new(OrderlyTestShutdown::default()),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "physical-android-proof"))]
         connection_child_join_errors,
     }))
 }
@@ -1985,7 +2020,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let _ = released.await;
         });
-        let task = SwarmStartupTask(Some(task)).into_inner();
+        let task = SwarmStartupTask(Some(task)).into_inner().unwrap();
         assert!(!task.is_finished());
         release.send(()).unwrap();
         task.await
@@ -2411,44 +2446,349 @@ mod tests {
         );
     }
 
+    // Only the synthetic ignored test installs this subscriber. Format the dedicated
+    // endpoint-free discovery events and whitelist message literals for dial stages.
+    mod frame_probe {
+        use super::*;
+        use futures::FutureExt;
+        use std::hash::BuildHasher;
+        use std::panic::{AssertUnwindSafe, resume_unwind};
+        use std::time::Duration;
+        struct StageLog {
+            started: std::time::Instant,
+            a_prefix: String,
+            b_prefix: String,
+        }
+
+        #[derive(Default)]
+        struct Fields {
+            stage: String,
+            counts: String,
+            peer_prefix: String,
+        }
+
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                match field.name() {
+                    "pk" => self.peer_prefix = format!("{value:?}"),
+                    "message" => {
+                        let msg = format!("{value:?}");
+                        if matches!(
+                            msg.as_str(),
+                            "announce complete"
+                                | "discovered peer"
+                                | "connecting to peer"
+                                | "connect failed"
+                                | "handshake complete, deciding direct route"
+                        ) {
+                            self.stage = msg;
+                        }
+                    }
+                    "phase" => self.stage = format!("{value:?}"),
+                    "local_prefix" | "topic_prefix" | "generation" | "refresh_ordinal"
+                    | "raw_replies" | "eligible_nodes" | "accepted_nodes" | "response_errors"
+                    | "transport_errors" | "usable_pages" | "advertised_peers"
+                    | "server_announce" | "advertised_relays" | "relay_count" | "bootstrap_ok"
+                    | "outcome" | "next_delay_ms" => {
+                        let _ = write!(self.counts, " {}={value:?}", field.name());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // This callsite records %SwarmError::Dht, so the typed error is
+        // already erased. Only these fixed categories may leave the visitor.
+        struct DialError(&'static str);
+
+        impl tracing::field::Visit for DialError {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() != "err" {
+                    return;
+                }
+                let display = format!("{value:?}");
+                let Some(inner) = display.strip_prefix("DHT error: ") else {
+                    return;
+                };
+                self.0 = match inner {
+                    "DHT error: request failed: timeout" => "dht_request_timeout",
+                    "holepunch probe timed out" => "holepunch_probe_timeout",
+                    "handshake failed: relay connect timeout" => "relay_connect_timeout",
+                    "handshake failed: relay open/pair timeout" => "relay_pair_timeout",
+                    "peer not found" => "peer_not_found",
+                    "no relay nodes available" => "no_relay_nodes",
+                    "holepunch failed"
+                    | "holepunch aborted"
+                    | "cannot holepunch to remote"
+                    | "remote is not holepunching"
+                    | "remote is not holepunchable"
+                    | "both local and remote NATs are randomized" => "holepunch",
+                    "firewall rejected" => "firewall_rejected",
+                    "remote aborted handshake"
+                    | "remote protocol version mismatch"
+                    | "remote asked to try again later" => "remote_handshake",
+                    _ if inner.starts_with("noise error: ")
+                        || inner.starts_with("noise wrap error: ") =>
+                    {
+                        "noise"
+                    }
+                    _ if inner.starts_with("router error: ") => "router",
+                    _ if inner.starts_with("handshake failed: ") => "handshake",
+                    _ if inner.starts_with("relay error: ") => "relay",
+                    _ if inner.starts_with("UDX error: ")
+                        || inner.starts_with("stream establishment failed: ") =>
+                    {
+                        "transport"
+                    }
+                    _ if inner.starts_with("secret stream error: ") => "secret_stream",
+                    _ if inner.starts_with("server error: ") => "server",
+                    _ if inner.starts_with("DHT error: ") => "dht",
+                    _ => "unclassified",
+                };
+            }
+        }
+
+        impl tracing::Subscriber for StageLog {
+            fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+                m.is_event()
+                    && *m.level() == tracing::Level::DEBUG
+                    && matches!(
+                        m.target(),
+                        "centeral_owned_discovery_diag"
+                            | "peeroxide::swarm"
+                            | "peeroxide::peer_discovery"
+                            | "peeroxide_dht::hyperdht"
+                    )
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = Fields::default();
+                event.record(&mut fields);
+                if !fields.stage.is_empty() {
+                    let peer = if fields.peer_prefix.is_empty() {
+                        "unspecified"
+                    } else if fields.peer_prefix == self.a_prefix {
+                        "A"
+                    } else if fields.peer_prefix == self.b_prefix {
+                        "B"
+                    } else {
+                        "other"
+                    };
+                    if fields.stage == "connect failed"
+                        && event.metadata().target() == "peeroxide::swarm"
+                    {
+                        let mut error = DialError("unclassified");
+                        event.record(&mut error);
+                        fields.counts.push_str(" dial_error=");
+                        fields.counts.push_str(error.0);
+                    }
+                    eprintln!(
+                        "frame_probe ms={} stage={} peer_prefix_match={peer}{}",
+                        self.started.elapsed().as_millis(),
+                        fields.stage,
+                        fields.counts
+                    );
+                }
+            }
+        }
+
+        fn relay_label(
+            key: &std::collections::hash_map::RandomState,
+            relays: &[peeroxide::Ipv4Peer],
+        ) -> u64 {
+            let mut addresses: Vec<_> = relays.iter().map(|r| (&r.host, r.port)).collect();
+            addresses.sort_unstable();
+            addresses.dedup();
+            key.hash_one(addresses)
+        }
+
+        async fn cleanup(mut swarm: Arc<Swarm>) -> Result<(), &'static str> {
+            let drain = async {
+                while swarm.receive().await.is_some() {}
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                result = swarm.prepare_qualification_shutdown() => result.map_err(|_| "destroy failed")?,
+                () = drain => unreachable!(),
+            }
+            Arc::get_mut(&mut swarm)
+                .ok_or("swarm still shared")?
+                .join_qualification_shutdown()
+                .await
+                .map_err(|_| "original task join failed")
+        }
+
+        async fn exchange(
+            first: &Swarm,
+            second: &Swarm,
+            first_public: [u8; 32],
+            second_public: [u8; 32],
+            started: std::time::Instant,
+        ) -> Result<(), &'static str> {
+            second
+                .connect_account(first_public)
+                .await
+                .map_err(|_| "join failed")?;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while let Some(event) = second.receive().await {
+                    if matches!(event, NetworkEvent::Connected { peer, .. } if peer == first_public)
+                    {
+                        return Ok(());
+                    }
+                }
+                Err("second event stream closed")
+            })
+            .await
+            .map_err(|_| "Connected timeout")??;
+            eprintln!(
+                "frame_probe ms={} stage=expected_connected expected_retained={}",
+                started.elapsed().as_millis(),
+                second.connected_keys().contains(&first_public)
+            );
+            second
+                .send(first_public, b"encrypted ping".to_vec())
+                .await
+                .map_err(|_| "send failed")?;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while let Some(event) = first.receive().await {
+                    if let NetworkEvent::Frame { peer, bytes, .. } = event
+                        && peer == second_public
+                    {
+                        return if bytes == b"encrypted ping" {
+                            Ok(())
+                        } else {
+                            Err("payload mismatch")
+                        };
+                    }
+                }
+                Err("first event stream closed")
+            })
+            .await
+            .map_err(|_| "frame timeout")?
+        }
+
+        async fn snapshot(
+            side: &str,
+            swarm: &Swarm,
+            target: [u8; 32],
+            labels: &std::collections::hash_map::RandomState,
+        ) {
+            let dht = swarm.handle.dht();
+            let relays = dht.current_relay_addresses();
+            eprintln!(
+                "frame_probe side={side} current_self_relays={} label={:x}",
+                relays.len(),
+                relay_label(labels, &relays)
+            );
+            // This helper normalizes errors and prints counters and four-byte ID prefixes.
+            eprintln!(
+                "frame_probe side={side} {}",
+                swarm.dht_state_for_test().await
+            );
+            let role = swarm.handle.status(account_discovery_key(&target)).await;
+            match role {
+                Ok(Some(r)) => eprintln!(
+                    "frame_probe side={side} server={} client={} refreshed={}",
+                    r.server, r.client, r.refreshed
+                ),
+                Ok(None) => eprintln!("frame_probe side={side} topic_absent"),
+                Err(_) => eprintln!("frame_probe side={side} status_unavailable"),
+            }
+            match swarm.handle.peers().get(&target).await {
+                Ok(Some(peer)) => eprintln!(
+                    "frame_probe side={side} expected_cached=true queued={} connecting={} tried={} attempts={} cached_peer_relays={} label={:x}",
+                    peer.queued,
+                    peer.connecting,
+                    peer.tried,
+                    peer.attempts,
+                    peer.relay_addresses.len(),
+                    relay_label(labels, &peer.relay_addresses)
+                ),
+                Ok(None) => eprintln!("frame_probe side={side} expected_cached=false"),
+                Err(_) => eprintln!("frame_probe side={side} peer_cache_unavailable"),
+            }
+        }
+
+        pub(super) async fn run() {
+            // Both actors run on this test's current-thread Tokio runtime.
+            let labels = std::collections::hash_map::RandomState::new();
+            let first_key = peeroxide::KeyPair::from_seed([41; 32]);
+            let first_public = first_key.public_key;
+            let second_key = peeroxide::KeyPair::from_seed([42; 32]);
+            let second_public = second_key.public_key;
+            let started = std::time::Instant::now();
+            let _trace = tracing::subscriber::set_default(StageLog {
+                started,
+                a_prefix: hex::encode(&first_public[..4]),
+                b_prefix: hex::encode(&second_public[..4]),
+            });
+            let first = start(first_key)
+                .await
+                .unwrap_or_else(|_| panic!("first startup failed"));
+            // Ownership stays outside the unwind boundary, including during B startup.
+            let mut second_owner = None;
+            let exercise = AssertUnwindSafe(async {
+                second_owner = Some(
+                    start(second_key)
+                        .await
+                        .map_err(|_| "second startup failed")?,
+                );
+                let second = second_owner.as_ref().expect("second owner installed");
+                eprintln!(
+                    "frame_probe ms={} stage=both_started topic_A={:?} topic_B={:?}",
+                    started.elapsed().as_millis(),
+                    &account_discovery_key(&first_public)[..4],
+                    &account_discovery_key(&second_public)[..4]
+                );
+                let outcome = exchange(&first, second, first_public, second_public, started).await;
+                eprintln!(
+                    "frame_probe ms={} original={outcome:?} expected_retained={}",
+                    started.elapsed().as_millis(),
+                    second.connected_keys().contains(&first_public)
+                );
+                snapshot("A", &first, second_public, &labels).await;
+                snapshot("B", second, first_public, &labels).await;
+                outcome
+            })
+            .catch_unwind()
+            .await;
+            let retire_second = async {
+                match second_owner {
+                    Some(swarm) => cleanup(swarm).await.map(Some),
+                    None => Ok(None),
+                }
+            };
+            let (a, b) = tokio::join!(
+                AssertUnwindSafe(cleanup(first)).catch_unwind(),
+                AssertUnwindSafe(retire_second).catch_unwind()
+            );
+            // Never print a panic payload. Preserve the original unwind after both cleanups.
+            eprintln!(
+                "frame_probe cleanup A={:?} B={:?}",
+                a.as_ref().map_err(|_| "panic"),
+                b.as_ref().map_err(|_| "panic")
+            );
+            let outcome = exercise.unwrap_or_else(|panic| resume_unwind(panic));
+            let a = a.unwrap_or_else(|panic| resume_unwind(panic));
+            let b = b.unwrap_or_else(|panic| resume_unwind(panic));
+            assert!(
+                outcome.is_ok() && a.is_ok() && b.is_ok(),
+                "original={outcome:?} cleanup A={a:?} B={b:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires access to the public HyperDHT bootstrap nodes"]
     async fn two_peeroxide_instances_exchange_encrypted_frames() {
-        let first_key = peeroxide::KeyPair::from_seed([41; 32]);
-        let first_public = first_key.public_key;
-        let second_key = peeroxide::KeyPair::from_seed([42; 32]);
-        let second_public = second_key.public_key;
-        let first = start(first_key).await.unwrap();
-        let second = start(second_key).await.unwrap();
-        second.connect_account(first_public).await.unwrap();
-
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                if let Some(NetworkEvent::Connected { peer, .. }) = second.receive().await
-                    && peer == first_public
-                {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        second
-            .send(first_public, b"encrypted ping".to_vec())
-            .await
-            .unwrap();
-        let bytes = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                if let Some(NetworkEvent::Frame { peer, bytes, .. }) = first.receive().await
-                    && peer == second_public
-                {
-                    break bytes;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(bytes, b"encrypted ping");
+        frame_probe::run().await;
     }
 
     #[tokio::test]

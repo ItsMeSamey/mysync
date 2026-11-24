@@ -382,15 +382,12 @@ pub(super) fn reviewed(
 }
 
 pub(super) fn cancel(state: &mut State, id: u64) -> Task<Message> {
-    if state.pending.is_some()
-        || !state
-            .sharing_review
-            .as_ref()
-            .is_some_and(|review| review.id == id)
-    {
+    if state.pending.is_some() {
         return Task::none();
     }
-    let review = state.sharing_review.take().unwrap();
+    let Some(review) = state.sharing_review.take_if(|review| review.id == id) else {
+        return Task::none();
+    };
     state.error = None;
     let description = review.capability.description();
     let origin = if let Some(pending) = review.capability.pending_creation() {
@@ -491,11 +488,16 @@ pub(super) fn confirm(state: &mut State, id: u64) -> Task<Message> {
     if !can_confirm(state, id) {
         return Task::none();
     }
-    let capability = state.sharing_review.as_ref().unwrap().capability.clone();
-    let Some(ticket) = admit(state, "Applying folder sharing", true) else {
+    let Some(mut review) = state.sharing_review.take() else {
         return Task::none();
     };
-    state.sharing_review.as_mut().unwrap().consumed = true;
+    let Some(ticket) = admit(state, "Applying folder sharing", true) else {
+        state.sharing_review = Some(review);
+        return Task::none();
+    };
+    review.consumed = true;
+    let capability = review.capability.clone();
+    state.sharing_review = Some(review);
     state.error = None;
     Task::perform(
         async move {

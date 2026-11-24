@@ -48,6 +48,18 @@ pub enum Action {
     ToggleSetupDetails,
 }
 #[derive(Clone, Debug)]
+pub struct CloseAttempt(std::sync::Arc<()>);
+
+impl CloseAttempt {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(()))
+    }
+    fn same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum Message {
     Action {
         epoch: u64,
@@ -65,10 +77,12 @@ pub enum Message {
     },
     Closed {
         request: u64,
+        attempt: CloseAttempt,
         result: Result<(), String>,
     },
     OrphanClosed {
         request: u64,
+        attempt: CloseAttempt,
         result: Result<(), String>,
     },
 }
@@ -93,10 +107,13 @@ pub struct State {
     engine: Option<core::Engine>,
     orphans: BTreeMap<u64, core::Engine>,
     pending: Option<(u64, Job)>,
+    close_attempt: Option<CloseAttempt>,
     pending_action: Option<PendingAction>,
     sequence: u64,
     epoch: u64,
     revision: u64,
+    // Sticky: a saturated scalar must never validate an earlier UI action.
+    identity_exhausted: bool,
     picker_visible: bool,
     discovery: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     retiring: bool,
@@ -113,13 +130,28 @@ pub struct State {
     shutdown_error: Option<String>,
 }
 impl State {
-    fn next(&mut self, job: Job) -> u64 {
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .expect("VPN operation sequence exhausted");
+    fn exhaust_identity(&mut self, detail: &str) {
+        self.identity_exhausted = true;
+        self.retiring |= self.current.is_some() || self.pending.is_some() || self.engine.is_some();
+        self.clear_discovery();
+        self.error.get_or_insert_with(|| detail.into());
+        if let Some(engine) = &self.engine {
+            engine.request_stop();
+        }
+    }
+    fn next(&mut self, job: Job) -> Option<u64> {
+        let Some(sequence) = self.sequence.checked_add(1) else {
+            let error = "VPN operation identity exhausted; the original owner is retained.";
+            self.exhaust_identity(error);
+            if self.engine.is_some() {
+                self.shutdown_error.get_or_insert_with(|| error.into());
+            }
+            self.needs_retry = true;
+            return None;
+        };
+        self.sequence = sequence;
         self.pending = Some((self.sequence, job));
-        self.sequence
+        Some(self.sequence)
     }
     fn take(&mut self, request: u64, job: Job) -> bool {
         if self.pending == Some((request, job)) {
@@ -129,11 +161,34 @@ impl State {
             false
         }
     }
+    fn begin_close(&mut self, request: u64) -> CloseAttempt {
+        let attempt = CloseAttempt::new();
+        // The numeric request marks UI busy state (or the orphan map key).
+        // Only this allocation identifies the close receipt, including retries
+        // after ordinary operation IDs have been exhausted.
+        self.pending = Some((request, Job::Close));
+        self.close_attempt = Some(attempt.clone());
+        attempt
+    }
+    fn take_close(&mut self, request: u64, attempt: &CloseAttempt) -> bool {
+        if !self
+            .close_attempt
+            .as_ref()
+            .is_some_and(|owned| owned.same(attempt))
+            || !self.take(request, Job::Close)
+        {
+            return false;
+        }
+        self.close_attempt = None;
+        true
+    }
     pub(super) fn ready(&self) -> bool {
-        self.desired.is_some()
+        !self.identity_exhausted
+            && self.desired.is_some()
             && self.current == self.desired
             && self.engine.is_some()
             && self.pending.is_none()
+            && self.close_attempt.is_none()
             && !self.retiring
             && !self.needs_retry
             && self.orphans.is_empty()
@@ -161,10 +216,10 @@ impl State {
         }
     }
     fn changed(&mut self) {
-        self.revision = self
-            .revision
-            .checked_add(1)
-            .expect("VPN view revision exhausted");
+        match self.revision.checked_add(1) {
+            Some(revision) => self.revision = revision,
+            None => self.exhaust_identity("VPN view identity exhausted; new actions are disabled until the workspace restarts."),
+        }
     }
     fn refresh_snapshot(&mut self) {
         if let Some(engine) = &self.engine
@@ -238,10 +293,10 @@ pub fn set_context(state: &mut State, context: Option<Context>) -> Task<Message>
     if state.desired == context {
         return Task::none();
     }
-    state.epoch = state
-        .epoch
-        .checked_add(1)
-        .expect("VPN context generation exhausted");
+    match state.epoch.checked_add(1) {
+        Some(epoch) => state.epoch = epoch,
+        None => state.exhaust_identity("VPN context identity exhausted; new actions are disabled until the workspace restarts."),
+    }
     state.clear_discovery();
     state.desired = context;
     state.retiring |= state.current.is_some() || state.pending.is_some();
@@ -252,7 +307,9 @@ pub fn set_context(state: &mut State, context: Option<Context>) -> Task<Message>
     state.allow_dns = false;
     state.host_ipv6_draft = false;
     state.duration_minutes = 15;
-    state.error = None;
+    if !state.identity_exhausted {
+        state.error = None;
+    }
     state.setup_details_open = false;
     state.snapshot = core::Snapshot::default();
     state.snapshot.loading =
@@ -269,6 +326,7 @@ pub fn suspend_context(state: &mut State) -> Task<Message> {
 pub fn is_quiescent(state: &State) -> bool {
     state.engine.is_none()
         && state.pending.is_none()
+        && state.close_attempt.is_none()
         && state.current.is_none()
         && state.orphans.is_empty()
 }
@@ -276,7 +334,7 @@ pub fn shutdown_error(state: &State) -> Option<&str> {
     state.shutdown_error.as_deref()
 }
 pub fn retry_shutdown(state: &mut State) -> Task<Message> {
-    if state.pending.is_some() {
+    if state.pending.is_some() || state.close_attempt.is_some() {
         return Task::none();
     }
     // Only this explicit retry permits recovery of saved host approvals.
@@ -288,9 +346,13 @@ pub fn retry_shutdown(state: &mut State) -> Task<Message> {
         engine.request_cleanup_retry();
     }
     state.needs_retry = false;
-    state.shutdown_error = None;
     state.changed();
-    drive(state)
+    let task = drive(state);
+    // Keep the prior cleanup failure if no new owned wait could be admitted.
+    if state.pending.is_some() {
+        state.shutdown_error = None;
+    }
+    task
 }
 pub fn subscription(state: &State) -> Subscription<Message> {
     if state.engine.is_none() {
@@ -312,13 +374,20 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 return Task::none();
             }
             state.changed();
+            if state.identity_exhausted {
+                return drive(state);
+            }
             return handle_action(state, action);
         }
         Message::Tick(epoch) => {
             if epoch == state.epoch {
                 state.refresh_snapshot();
             }
-            return Task::none();
+            return if state.identity_exhausted {
+                drive(state)
+            } else {
+                Task::none()
+            };
         }
         Message::Opened { request, result } => {
             if !state.take(request, Job::Open) {
@@ -363,8 +432,12 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             state.refresh_snapshot();
         }
-        Message::Closed { request, result } => {
-            if !state.take(request, Job::Close) {
+        Message::Closed {
+            request,
+            attempt,
+            result,
+        } => {
+            if !state.take_close(request, &attempt) {
                 return Task::none();
             }
             match result {
@@ -380,8 +453,12 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 }
             }
         }
-        Message::OrphanClosed { request, result } => {
-            if !state.take(request, Job::Close) {
+        Message::OrphanClosed {
+            request,
+            attempt,
+            result,
+        } => {
+            if !state.take_close(request, &attempt) {
                 return Task::none();
             }
             match result {
@@ -400,30 +477,44 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
     drive(state)
 }
 fn drive(state: &mut State) -> Task<Message> {
-    if state.pending.is_some() || state.needs_retry {
+    if state.pending.is_some() || state.close_attempt.is_some() || state.needs_retry {
         return Task::none();
     }
     if let Some((&request, engine)) = state.orphans.iter().next() {
         let engine = engine.clone();
-        state.pending = Some((request, Job::Close));
+        let attempt = state.begin_close(request);
         return Task::perform(async move { engine.shutdown().await }, move |result| {
-            Message::OrphanClosed { request, result }
+            Message::OrphanClosed {
+                request,
+                attempt: attempt.clone(),
+                result,
+            }
         });
     }
-    if state.engine.is_some() && (state.retiring || state.current != state.desired) {
-        let engine = state.engine.as_ref().unwrap().clone();
+    if let Some(engine) = state.engine.clone()
+        && (state.retiring || state.current != state.desired || state.identity_exhausted)
+    {
         engine.request_stop();
-        let request = state.next(Job::Close);
+        let request = state.sequence;
+        let attempt = state.begin_close(request);
         return Task::perform(async move { engine.shutdown().await }, move |result| {
-            Message::Closed { request, result }
+            Message::Closed {
+                request,
+                attempt: attempt.clone(),
+                result,
+            }
         });
     }
     if state.engine.is_none() {
         state.current = None;
         state.retiring = false;
-        if let Some(context) = state.desired.clone() {
+        if let Some(context) = state.desired.clone()
+            && !state.identity_exhausted
+        {
+            let Some(request) = state.next(Job::Open) else {
+                return Task::none();
+            };
             state.current = Some(context.clone());
-            let request = state.next(Job::Open);
             return Task::perform(core::Engine::open(context), move |result| Message::Opened {
                 request,
                 result,
@@ -474,6 +565,9 @@ fn review_live(state: &State) -> bool {
     }
 }
 pub(super) fn action_enabled(state: &State, action: &Action) -> bool {
+    if state.identity_exhausted {
+        return false;
+    }
     if matches!(action, Action::OpenDevices) {
         return state.desired.is_some()
             && state.current == state.desired
@@ -675,10 +769,12 @@ fn handle_action(state: &mut State, action: Action) -> Task<Message> {
                 .discovery_result()
                 .map_or(0, core::AvailabilityWave::next);
             state.clear_discovery();
-            let id = state
-                .sequence
-                .checked_add(1)
-                .expect("VPN operation sequence exhausted");
+            let Some(id) = state.sequence.checked_add(1) else {
+                state.exhaust_identity(
+                    "VPN operation identity exhausted; the original owner is retained.",
+                );
+                return drive(state);
+            };
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             state.discovery = Some((id, cancel.clone()));
             core::Command::DiscoverOwnAvailability { id, start, cancel }
@@ -701,13 +797,17 @@ fn handle_action(state: &mut State, action: Action) -> Task<Message> {
             return focus_new_review(state);
         }
         Action::ReviewHost(request) => {
+            let Some(enable_ipv6) = state.snapshot.host_enable_ipv6 else {
+                state.error = Some(
+                    "Host settings changed. Review the current host before approving access."
+                        .into(),
+                );
+                return Task::none();
+            };
             state.review = Some(Review::Host {
                 request,
                 dns: state.snapshot.host_dns.clone(),
-                enable_ipv6: state
-                    .snapshot
-                    .host_enable_ipv6
-                    .expect("enabled host review"),
+                enable_ipv6,
             });
             state.allow_private = false;
             state.allow_dns = false;
@@ -774,7 +874,11 @@ fn handle_action(state: &mut State, action: Action) -> Task<Message> {
                 state.error = Some("The access expiry is outside the supported range.".into());
                 return Task::none();
             };
-            match state.review.take().expect("enabled review") {
+            let Some(review) = state.review.take() else {
+                state.error = Some("Open a current access review before confirming.".into());
+                return Task::none();
+            };
+            match review {
                 Review::Connect {
                     exit,
                     require_ipv6,
@@ -820,11 +924,13 @@ fn handle_action(state: &mut State, action: Action) -> Task<Message> {
         Action::Reject(request) => core::Command::Reject(request),
         Action::RetryCleanup => core::Command::RetryCleanup,
     };
-    let engine = state
-        .engine
-        .as_ref()
-        .expect("enabled command has owner")
-        .clone();
+    let Some(engine) = state.engine.clone() else {
+        state.error = Some("The original VPN owner is unavailable.".into());
+        return Task::none();
+    };
+    let Some(request) = state.next(Job::Command) else {
+        return Task::none();
+    };
     state.pending_action = match &command {
         core::Command::Connect { .. } => {
             state.clear_discovery();
@@ -835,7 +941,6 @@ fn handle_action(state: &mut State, action: Action) -> Task<Message> {
         core::Command::Approve { .. } => Some(PendingAction::Approve),
         _ => None,
     };
-    let request = state.next(Job::Command);
     state.error = None;
     // Bind the new intent synchronously; later cancellation must not be reset
     // when the runtime first polls the returned owned future.
@@ -959,8 +1064,56 @@ mod controller_regressions {
             },
             ..State::default()
         };
-        let request = state.next(Job::Open);
+        let request = state.next(Job::Open).unwrap();
         (state, request)
+    }
+
+    #[test]
+    fn exhausted_context_keeps_pending_completion_and_blocks_replacement() {
+        let (mut state, request) = opening();
+        state.epoch = u64::MAX;
+        assert_eq!(set_context(&mut state, Some(context(2))).units(), 0);
+        assert!(state.identity_exhausted);
+        assert!(state.pending == Some((request, Job::Open)));
+        assert!(!is_quiescent(&state));
+        assert_eq!(
+            update(
+                &mut state,
+                Message::Opened {
+                    request,
+                    result: Err("Original open failed".into()),
+                }
+            )
+            .units(),
+            0
+        );
+        assert!(is_quiescent(&state));
+        assert!(!action_enabled(&state, &Action::Refresh));
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn exhausted_revision_rejects_previously_enabled_actions() {
+        let mut state = State {
+            revision: u64::MAX,
+            review: Some(Review::Connect {
+                exit: core::ExitIdentity {
+                    name: "Fixture".into(),
+                    account_id: "a".repeat(64),
+                    device_id: "b".repeat(64),
+                },
+                require_ipv6: false,
+                system_dns: None,
+            }),
+            ..State::default()
+        };
+        let old = state.action(Action::CancelReview);
+        assert!(action_enabled(&state, &Action::CancelReview));
+        state.changed();
+        assert!(state.identity_exhausted);
+        assert_eq!(update(&mut state, old).units(), 0);
+        assert!(state.review.is_some());
+        assert!(!action_enabled(&state, &Action::ConfirmReview));
     }
 
     #[test]
@@ -1171,6 +1324,111 @@ mod persisted_host_retry_regression {
     use super::*;
 
     #[tokio::test]
+    async fn exhausted_request_ids_drain_then_run_shutdown_and_fence_retry_receipts() {
+        use futures::StreamExt;
+        let (engine, fixture) = core::host_recovery_signal_fixture();
+        let context = Context {
+            account_id: "a".repeat(64),
+            generation: 1,
+            endpoint: centeral_sdk::Endpoint {
+                port: 1,
+                token: "unused-owned-fixture".into(),
+            },
+            config_dir: "/unused-owned-fixture".into(),
+        };
+        let mut state = State {
+            desired: Some(context.clone()),
+            current: Some(context),
+            engine: Some(engine),
+            pending: Some((17, Job::Command)),
+            sequence: u64::MAX,
+            ..State::default()
+        };
+        assert_eq!(state.next(Job::Command), None);
+        assert!(state.pending == Some((17, Job::Command)));
+        assert_eq!(set_context(&mut state, None).units(), 0);
+        assert!(fixture.stop_requested());
+        assert!(state.close_attempt.is_none());
+        assert!(!is_quiescent(&state));
+        let close = update(
+            &mut state,
+            Message::Completed {
+                request: 17,
+                result: Ok(()),
+            },
+        );
+        let first = state.close_attempt.clone().unwrap();
+        let mut outputs = iced_runtime::task::into_stream(close).expect("ordinary owned close");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), outputs.next())
+                .await
+                .is_err()
+        );
+        assert!(!is_quiescent(&state));
+        // Drop only releases the fixture's runner gate. The State-produced task
+        // below, not SignalFixture::finish, must perform Engine::shutdown/join.
+        drop(fixture);
+        let iced_runtime::Action::Output(old @ Message::Closed { result: Ok(()), .. }) =
+            tokio::time::timeout(Duration::from_secs(5), outputs.next())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("ordinary close must join the original engine");
+        };
+        assert!(outputs.next().await.is_none());
+        // Inject a negative controller receipt to exercise retry, while retaining
+        // the actual old success callback as the adversarial delayed message.
+        drop(update(
+            &mut state,
+            Message::Closed {
+                request: u64::MAX,
+                attempt: first.clone(),
+                result: Err("Injected close observer failure".into()),
+            },
+        ));
+        assert!(state.engine.is_some() && !is_quiescent(&state));
+        let retry = retry_shutdown(&mut state);
+        let second = state.close_attempt.clone().unwrap();
+        assert!(!first.same(&second));
+        assert_eq!(update(&mut state, old).units(), 0);
+        assert_eq!(
+            update(
+                &mut state,
+                Message::Completed {
+                    request: u64::MAX,
+                    result: Ok(()),
+                }
+            )
+            .units(),
+            0
+        );
+        assert!(
+            state
+                .close_attempt
+                .as_ref()
+                .is_some_and(|owned| owned.same(&second))
+        );
+        assert!(state.pending == Some((u64::MAX, Job::Close)));
+        assert!(state.engine.is_some() && !is_quiescent(&state));
+        let mut outputs = iced_runtime::task::into_stream(retry).expect("ordinary owned retry");
+        let iced_runtime::Action::Output(message @ Message::Closed { result: Ok(()), .. }) =
+            tokio::time::timeout(Duration::from_secs(5), outputs.next())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("retry must read the original engine's joined receipt");
+        };
+        assert_eq!(update(&mut state, message).units(), 0);
+        assert!(outputs.next().await.is_none());
+        assert!(state.engine.is_none() && is_quiescent(&state));
+        assert!(state.close_attempt.is_none());
+        assert!(shutdown_error(&state).is_none());
+        assert_eq!(state.sequence, u64::MAX);
+    }
+
+    #[tokio::test]
     async fn explicit_shutdown_retry_targets_only_retained_primary_and_orphan_owners() {
         let (primary, primary_fixture) = core::host_recovery_signal_fixture();
         let (orphan, orphan_fixture) = core::host_recovery_signal_fixture();
@@ -1199,11 +1457,13 @@ mod persisted_host_retry_regression {
         let (request, Job::Close) = state.pending.unwrap() else {
             panic!("normal close expected");
         };
+        let attempt = state.close_attempt.clone().unwrap();
         assert_eq!(
             update(
                 &mut state,
                 Message::Closed {
                     request,
+                    attempt,
                     result: Err("Original cleanup remains recorded".into())
                 }
             )
@@ -1227,10 +1487,12 @@ mod persisted_host_retry_regression {
         let (request, Job::Close) = state.pending.unwrap() else {
             panic!("orphan close expected");
         };
+        let attempt = state.close_attempt.clone().unwrap();
         let primary_close = update(
             &mut state,
             Message::OrphanClosed {
                 request,
+                attempt,
                 result: Ok(()),
             },
         );
@@ -1239,11 +1501,13 @@ mod persisted_host_retry_regression {
         let (request, Job::Close) = state.pending.unwrap() else {
             panic!("primary close expected");
         };
+        let attempt = state.close_attempt.clone().unwrap();
         assert_eq!(
             update(
                 &mut state,
                 Message::Closed {
                     request,
+                    attempt,
                     result: Ok(())
                 }
             )

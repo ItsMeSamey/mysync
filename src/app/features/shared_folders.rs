@@ -17,6 +17,7 @@ use centeral_sdk::live_folder_policy::{FolderGrant, FolderPolicy, FolderPrincipa
 use iced::Task;
 use iced::advanced::widget::Id;
 use iced_winit::accessibility::OpaqueId;
+use std::sync::Mutex;
 
 impl OwnShare {
     fn cleanup_pending(&self) -> bool {
@@ -111,7 +112,7 @@ pub(crate) struct State {
     stop_review: Option<ShareKey>,
     pending: bool,
     return_focus: Option<Control>,
-    ids: Vec<(Control, Id, Id)>,
+    ids: Mutex<Vec<(Control, Id, Id)>>,
     root_id: Id,
     status_id: Id,
     scroll_id: Id,
@@ -134,7 +135,7 @@ impl State {
             stop_review: None,
             pending: false,
             return_focus: None,
-            ids: Vec::new(),
+            ids: Mutex::new(Vec::new()),
             root_id: Id::unique(),
             status_id: Id::unique(),
             scroll_id: Id::unique(),
@@ -379,21 +380,31 @@ impl State {
     }
 
     pub fn id(&self, control: &Control) -> Id {
-        self.ids
-            .iter()
-            .find(|(key, _, _)| key == control)
-            .expect("visible Shared folders control was registered")
-            .1
-            .clone()
+        self.control_ids(control).0
     }
 
     fn semantic_id(&self, control: &Control) -> Id {
-        self.ids
-            .iter()
-            .find(|(key, _, _)| key == control)
-            .expect("visible Shared folders group was registered")
-            .2
-            .clone()
+        self.control_ids(control).1
+    }
+
+    fn control_ids(&self, control: &Control) -> (Id, Id) {
+        // Intern the exact control, including locally revealed controls. Both
+        // keyboard and semantic lookups reuse its pair. Identity allocation
+        // confers no authority: target/resolve still require current eligibility.
+        // The registry contains only presentation IDs, never grants or owners.
+        // Recover its original pairs on poison; eligibility remains separate.
+        // No callbacks run under the lock. collect_ids prunes each projection.
+        let mut ids = match self.ids.lock() {
+            Ok(ids) => ids,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((_, keyboard, semantic)) = ids.iter().find(|(key, _, _)| key == control) {
+            (keyboard.clone(), semantic.clone())
+        } else {
+            let pair = (Id::unique(), Id::unique());
+            ids.push((control.clone(), pair.0.clone(), pair.1.clone()));
+            pair
+        }
     }
 
     pub fn expanded(&self, key: &ShareKey) -> bool {
@@ -848,7 +859,7 @@ impl State {
             | Control::CancelUpload(id)
             | Control::CloseUpload(id) => {
                 let Screen::AddFile(upload) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
                 let share = upload.key.clone();
                 match &control {
@@ -871,20 +882,18 @@ impl State {
             }
             Control::ChangeAdditions(id) => {
                 let Screen::Review(review) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
                 let Some(AdditionsPreparation::Available {
                     policy_revision, ..
                 }) = review.additions
                 else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
-                let policy = review
-                    .access
-                    .as_ref()
-                    .expect("original additions choices")
-                    .policy
-                    .clone();
+                let Some(choices) = review.access.as_ref() else {
+                    return (Task::none(), None);
+                };
+                let policy = choices.policy.clone();
                 let entry = if policy.ceiling.read {
                     Control::AdditionsConsent(*id)
                 } else {
@@ -928,10 +937,9 @@ impl State {
                 );
             }
             Control::AdditionsReadEnabled(_) | Control::AdditionsConsent(_) => {
-                let (_, _, _, draft) = self
-                    .additions_draft
-                    .as_mut()
-                    .expect("eligible additions draft");
+                let Some((_, _, _, draft)) = self.additions_draft.as_mut() else {
+                    return (Task::none(), None);
+                };
                 if matches!(control, Control::AdditionsReadEnabled(_)) {
                     draft.policy.ceiling.read = !draft.policy.ceiling.read;
                     if !draft.policy.ceiling.read {
@@ -950,10 +958,9 @@ impl State {
                 let add_available = matches!(&self.projection.screen, Screen::Review(review)
                     if review.access.as_ref().is_some_and(|choices| choices.options.iter()
                         .any(|option| option.principal == *principal && option.add_available)));
-                let (_, _, _, draft) = self
-                    .additions_draft
-                    .as_mut()
-                    .expect("eligible additions draft");
+                let Some((_, _, _, draft)) = self.additions_draft.as_mut() else {
+                    return (Task::none(), None);
+                };
                 if matches!(control, Control::AdditionsReadPrincipal(..)) {
                     if let Some(index) = draft
                         .policy
@@ -983,12 +990,14 @@ impl State {
                             .sort_by(|a, b| a.principal.cmp(&b.principal));
                     }
                 } else {
-                    let grant = draft
+                    let Some(grant) = draft
                         .policy
                         .grants
                         .iter_mut()
                         .find(|grant| grant.principal == *principal)
-                        .expect("eligible read rule");
+                    else {
+                        return (Task::none(), None);
+                    };
                     grant.rights.write = !grant.rights.write;
                 }
                 self.semantic_revision = OpaqueId::new();
@@ -1009,13 +1018,12 @@ impl State {
             }
             Control::PrepareAdditions(id) => {
                 let Screen::Review(review) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
-                let policy = self
-                    .additions_draft(review)
-                    .expect("consented additions draft")
-                    .policy
-                    .clone();
+                let Some(draft) = self.additions_draft(review) else {
+                    return (Task::none(), None);
+                };
+                let policy = draft.policy.clone();
                 self.pending_additions = Some((*id, review.key.clone()));
                 Operation::PrepareAdditions {
                     review: *id,
@@ -1025,7 +1033,7 @@ impl State {
             }
             Control::StartAdditions(id, confirmation) => {
                 let Screen::Review(review) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
                 self.return_focus = Some(Control::Details(review.key.clone()));
                 Operation::StartAdditions {
@@ -1036,14 +1044,12 @@ impl State {
             }
             Control::ChangeAccess(id) => {
                 let Screen::Review(review) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
-                let policy = review
-                    .access
-                    .as_ref()
-                    .expect("eligible access choices")
-                    .policy
-                    .clone();
+                let Some(choices) = review.access.as_ref() else {
+                    return (Task::none(), None);
+                };
+                let policy = choices.policy.clone();
                 if matches!(
                     review.additions,
                     Some(AdditionsPreparation::Prepared { .. })
@@ -1082,7 +1088,9 @@ impl State {
                 );
             }
             Control::AccessEnabled(_) => {
-                let (_, _, draft) = self.access_draft.as_mut().expect("eligible access draft");
+                let Some((_, _, draft)) = self.access_draft.as_mut() else {
+                    return (Task::none(), None);
+                };
                 draft.ceiling.read = !draft.ceiling.read;
                 if !draft.ceiling.read {
                     draft.ceiling.write = false;
@@ -1094,7 +1102,9 @@ impl State {
                 let add_available = matches!(&self.projection.screen, Screen::Review(review)
                     if review.access.as_ref().is_some_and(|access| access.options.iter()
                         .any(|option| option.principal == *principal && option.add_available)));
-                let (_, _, draft) = self.access_draft.as_mut().expect("eligible access draft");
+                let Some((_, _, draft)) = self.access_draft.as_mut() else {
+                    return (Task::none(), None);
+                };
                 if let Some(index) = draft
                     .grants
                     .iter()
@@ -1136,12 +1146,11 @@ impl State {
             }
             Control::PreviewAccess(id) => {
                 let Screen::Review(review) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
-                let policy = self
-                    .access_draft(review)
-                    .expect("eligible access draft")
-                    .clone();
+                let Some(policy) = self.access_draft(review).cloned() else {
+                    return (Task::none(), None);
+                };
                 Operation::PreviewAccess {
                     review: *id,
                     share: review.key.clone(),
@@ -1154,7 +1163,7 @@ impl State {
             }
             Control::ApplyAccess(id, preview) => {
                 let Screen::Review(review) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
                 self.return_focus = Some(Control::ManageAccess(review.key.clone()));
                 Operation::ApplyAccess {
@@ -1165,7 +1174,7 @@ impl State {
             }
             Control::ReloadAccess(id) => {
                 let Screen::Review(review) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
                 Operation::ReloadAccess {
                     review: *id,
@@ -1214,7 +1223,7 @@ impl State {
             Control::InspectRecovery(key) => Operation::InspectRecovery(key.clone()),
             Control::RetireEmptyRecovery(id) => {
                 let Screen::Review(review) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
                 Operation::RetireEmptyRecovery {
                     review: *id,
@@ -1225,7 +1234,7 @@ impl State {
             Control::Browse(key) => Operation::Browse(key.clone()),
             Control::Start(id) | Control::CancelReview(id) => {
                 let Screen::Review(review) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
                 if matches!(control, Control::Start(_)) {
                     self.return_focus = Some(Control::Details(review.key.clone()));
@@ -1267,7 +1276,7 @@ impl State {
             }
             Control::Back(id) => {
                 let Screen::Browse(listing) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
                 self.return_focus = Some(Control::Browse(listing.share.clone()));
                 Operation::LeaveBrowser {
@@ -1280,16 +1289,18 @@ impl State {
             | Control::More(id, _)
             | Control::Entry(id, _) => {
                 let Screen::Browse(listing) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
                 match &control {
                     Control::Entry(_, handle) => {
-                        let entry = listing
+                        let Some(entry) = listing
                             .entries
                             .iter()
                             .find(|entry| &entry.handle == handle)
-                            .expect("eligible entry")
-                            .clone();
+                            .cloned()
+                        else {
+                            return (Task::none(), None);
+                        };
                         if entry.directory {
                             Operation::List {
                                 listing: *id,
@@ -1305,12 +1316,17 @@ impl State {
                             }
                         }
                     }
-                    Control::Parent(_) => Operation::List {
-                        listing: *id,
-                        share: listing.share.clone(),
-                        directory: listing.parent.as_ref().expect("eligible parent").1.clone(),
-                        cursor: None,
-                    },
+                    Control::Parent(_) => {
+                        let Some((_, directory)) = &listing.parent else {
+                            return (Task::none(), None);
+                        };
+                        Operation::List {
+                            listing: *id,
+                            share: listing.share.clone(),
+                            directory: directory.clone(),
+                            cursor: None,
+                        }
+                    }
                     Control::More(_, cursor) => Operation::List {
                         listing: *id,
                         share: listing.share.clone(),
@@ -1327,7 +1343,7 @@ impl State {
             }
             Control::CancelCopy(id) => {
                 let Screen::Browse(listing) = &self.projection.screen else {
-                    unreachable!()
+                    return (Task::none(), None);
                 };
                 Operation::CancelCopy {
                     listing: listing.id,
@@ -1464,11 +1480,97 @@ impl State {
         }
         // Preserve current rows through refresh and local disclosure, but do not
         // accumulate identities from every directory visited in this controller.
-        self.ids.retain(|(key, _, _)| controls.contains(key));
+        let ids = match self.ids.get_mut() {
+            Ok(ids) => ids,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        ids.retain(|(key, _, _)| controls.contains(key));
         for control in controls {
-            if !self.ids.iter().any(|(key, _, _)| key == &control) {
-                self.ids.push((control, Id::unique(), Id::unique()));
+            if !ids.iter().any(|(key, _, _)| key == &control) {
+                ids.push((control, Id::unique(), Id::unique()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    fn projection() -> Projection {
+        Projection {
+            scope: Scope {
+                controller: OpaqueId::new(),
+                account_id: "owned-widget-account".into(),
+                generation: 1,
+            },
+            revision: 1,
+            catalog: CatalogState::Ready,
+            own: Vec::new(),
+            available: Vec::new(),
+            addition_recovery: Vec::new(),
+            pending_notifications: 0,
+            choose_available: true,
+            refresh_available: true,
+            screen: Screen::Overview,
+        }
+    }
+
+    #[test]
+    fn control_ids_preserve_focus_identity_without_granting_action_authority() {
+        let mut state = State::new(projection());
+        let choose = state.id(&Control::Choose);
+        let choose_semantic = state.semantic_id(&Control::Choose);
+        let absent = Control::Entry(OpaqueId::new(), "unlisted-file".into());
+        let absent_id = state.id(&absent);
+        let absent_semantic = state.semantic_id(&absent);
+        assert_eq!(state.id(&absent), absent_id);
+        assert_eq!(state.semantic_id(&absent), absent_semantic);
+        assert_ne!(absent_id, absent_semantic);
+        assert_ne!(absent_id, choose);
+        assert!(state.target(&absent).is_none());
+        let stale = SemanticTarget {
+            scope: state.projection.scope.clone(),
+            revision: state.semantic_revision,
+            control: absent.clone(),
+        };
+        assert!(state.resolve(stale.clone()).is_none());
+        let (_, intent) = state.update(Message::Activate(stale.clone()));
+        assert!(intent.is_none());
+        assert!(!state.pending);
+
+        let mut refreshed = state.projection.clone();
+        refreshed.revision += 1;
+        drop(state.observe(refreshed));
+        assert_eq!(state.id(&Control::Choose), choose);
+        assert_eq!(state.semantic_id(&Control::Choose), choose_semantic);
+        assert_eq!(
+            state.ids.get_mut().unwrap().len(),
+            2,
+            "obsolete controls are pruned"
+        );
+        assert!(state.resolve(stale).is_none());
+        let refreshed_absent = state.id(&absent);
+        assert_ne!(refreshed_absent, absent_id);
+        assert!(state.target(&absent).is_none());
+        let replacement = State::new(projection());
+        assert_ne!(replacement.id(&Control::Choose), choose);
+        let mut foreign = state.target(&Control::Choose).unwrap();
+        foreign.scope = replacement.projection.scope.clone();
+        assert!(state.resolve(foreign.clone()).is_none());
+        assert!(state.update(Message::Activate(foreign)).1.is_none());
+        assert!(!state.pending);
+
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ids = state.ids.lock().unwrap();
+                panic!("interrupt presentation identity registration");
+            }))
+            .is_err()
+        );
+        assert_eq!(state.id(&Control::Choose), choose);
+        assert_eq!(state.semantic_id(&Control::Choose), choose_semantic);
+        assert_eq!(state.id(&absent), refreshed_absent);
+        assert!(state.target(&absent).is_none());
     }
 }

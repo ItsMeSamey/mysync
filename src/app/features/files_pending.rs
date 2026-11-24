@@ -123,10 +123,12 @@ pub(super) fn ask_cancel(state: &mut State, expected: PendingSyncCreation) -> Ta
     if state.pending.is_some() || !no_form(state) || !cancelable(state, &expected) {
         return Task::none();
     }
+    let Some(context) = state.context.clone() else {
+        return Task::none();
+    };
     state.sequence = state.sequence.wrapping_add(1);
     let id = state.sequence;
     let set_id = expected.set.id.clone();
-    let context = state.context.as_ref().unwrap().clone();
     state.pending_setup_action = Some(Action::Cancel {
         id,
         context,
@@ -143,10 +145,12 @@ pub(super) fn ask_confirm(state: &mut State, expected: PendingSyncCreation) -> T
     if state.pending.is_some() || !no_form(state) || !confirmable(state, &expected) {
         return Task::none();
     }
+    let Some(context) = state.context.clone() else {
+        return Task::none();
+    };
     state.sequence = state.sequence.wrapping_add(1);
     let id = state.sequence;
     let set_id = expected.set.id.clone();
-    let context = state.context.as_ref().unwrap().clone();
     state.pending_setup_action = Some(Action::ConfirmAccount {
         id,
         context,
@@ -194,7 +198,9 @@ pub(super) fn cancel_review(
     if !review_matches(state, id, &expected) {
         return Task::none();
     }
-    let action = state.pending_setup_action.take().unwrap();
+    let Some(action) = state.pending_setup_action.take() else {
+        return Task::none();
+    };
     state.error = None;
     let origin = match action {
         Action::Cancel { .. } if cancelable(state, &expected) => {

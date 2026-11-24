@@ -273,34 +273,26 @@ fn refresh_closure_ready(
 }
 
 fn release_closed(state: &mut State) -> Option<(features::Context, AppRegistrationBinding)> {
-    let closed = state.shared_folders.current.as_ref().is_some_and(|owner| {
+    let owner = state.shared_folders.current.take_if(|owner| {
         retirement_ready(
             owner.retiring,
             owner.observation.is_some(),
             owner.joining.is_some(),
             owner.closure.as_deref(),
         )
-    });
-    if closed {
-        let owner = state
-            .shared_folders
-            .current
-            .take()
-            .expect("checked original owner");
-        let recover = refresh_closure_ready(
-            owner.retiring,
-            owner.observation.is_some(),
-            owner.joining.is_some(),
-            owner.closure.as_deref(),
-        );
-        let registration = owner.registration_refresh.filter(|_| recover);
-        state.shared_folders.last_closure = owner.closure;
-        // Current workers/replies and the shell observation must all return.
-        // Historical recovery evidence stays in the durable journal and this
-        // retained closure; it is not a live worker or renewed root authority.
-        return registration.map(|registration| (owner.context, registration));
-    }
-    None
+    })?;
+    let recover = refresh_closure_ready(
+        owner.retiring,
+        owner.observation.is_some(),
+        owner.joining.is_some(),
+        owner.closure.as_deref(),
+    );
+    let registration = owner.registration_refresh.filter(|_| recover);
+    state.shared_folders.last_closure = owner.closure;
+    // Current workers/replies and the shell observation must all return.
+    // Historical recovery evidence stays in the durable journal and this
+    // retained closure; it is not a live worker or renewed root authority.
+    registration.map(|registration| (owner.context, registration))
 }
 
 fn begin_registration_refresh(state: &mut State) -> Task<AppMessage> {
@@ -366,11 +358,9 @@ pub(super) fn update(state: &mut State, message: Message) -> Task<AppMessage> {
             if state.shared_folders_fixture.is_some() {
                 return super::update(state, AppMessage::SharedFoldersFixture(message));
             }
-            let owner = state
-                .shared_folders
-                .current
-                .as_mut()
-                .expect("checked real owner");
+            let Some(owner) = state.shared_folders.current.as_mut() else {
+                return Task::none();
+            };
             let (focus, intent) = owner.presentation.update(message);
             let observed = if let Some(intent) = intent {
                 if let Err(issue) = owner.controller.dispatch(intent) {

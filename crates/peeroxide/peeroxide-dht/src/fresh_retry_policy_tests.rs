@@ -99,16 +99,20 @@ async fn elapsed_episode_cannot_mint_retry_after_cleanup() {
 
 #[tokio::test]
 async fn custom_constructor_and_explicit_ordinary_options_preserve_no_retry_policy() {
-    let mut ordinary = ConnectOpts::default();
-    ordinary.local_connection = false;
+    let ordinary = ConnectOpts {
+        local_connection: false,
+        ..ConnectOpts::default()
+    };
     let mut state = FreshRetry::new(&ordinary);
     assert!(state.deadline.is_none());
     observe(&mut state, true, &interrupted(true));
     assert!(state.take().is_none());
-    let mut custom = ConnectOpts::default();
-    custom.create_secret_stream = Some(std::sync::Arc::new(|_, _| {
-        Box::pin(async { Err(HyperDhtError::Destroyed) })
-    }));
+    let custom = ConnectOpts {
+        create_secret_stream: Some(std::sync::Arc::new(|_, _| {
+            Box::pin(async { Err(HyperDhtError::Destroyed) })
+        })),
+        ..ConnectOpts::default()
+    };
     let mut state = FreshRetry::new(&custom);
     assert!(
         state.deadline.is_none(),

@@ -50,6 +50,7 @@ enum RetiredDrag {
 pub(super) struct Workspace {
     window: Option<(window::Id, bool)>,
     scope: u64,
+    exhausted: bool,
     target: Option<(u64, Recipient)>,
     // The backend can repeat hover events for the same item. Only this workspace keeps fingerprints.
     hover: HashSet<u64>,
@@ -60,10 +61,10 @@ pub(super) struct Workspace {
 
 impl Workspace {
     fn retire(&mut self) {
-        self.scope = self
-            .scope
-            .checked_add(1)
-            .expect("file drop scope exhausted");
+        match self.scope.checked_add(1) {
+            Some(scope) => self.scope = scope,
+            None => self.exhausted = true,
+        }
         self.target = None;
         if !self.hover.is_empty() {
             self.hover.clear();
@@ -93,6 +94,9 @@ impl Workspace {
 }
 
 pub fn reconcile_drop_workspace(state: &mut State, context: Option<&Context>) {
+    if state.drop_files.exhausted {
+        return;
+    }
     let recipient = state.recipient.as_ref().filter(|recipient| {
         state
             .drop_files
@@ -113,7 +117,9 @@ pub fn reconcile_drop_workspace(state: &mut State, context: Option<&Context>) {
     let target = recipient.map(|recipient| (state.epoch, recipient.clone()));
     if target != state.drop_files.target {
         state.drop_files.retire();
-        state.drop_files.target = target;
+        if !state.drop_files.exhausted {
+            state.drop_files.target = target;
+        }
     }
 }
 
@@ -124,6 +130,9 @@ pub fn inspect_drop_window() -> Task<Message> {
 // This application's single main window delivers every item through its widget event batch.
 // In particular, a multi-file drop never competes for a bounded subscription queue.
 pub fn window_drop_message(state: &State, event: &window::Event) -> Option<Message> {
+    if state.drop_files.exhausted {
+        return None;
+    }
     let (window, true) = state.drop_files.window? else {
         return None;
     };
@@ -150,6 +159,9 @@ pub(crate) fn project_drop_backend(state: &mut State, id: window::Id, supported:
 }
 
 pub(super) fn update(state: &mut State, event: Event) -> Task<Message> {
+    if state.drop_files.exhausted {
+        return Task::none();
+    }
     match event {
         Event::Probe(id) if state.drop_files.window.is_none() => {
             state.drop_files.window = Some((id, false));
@@ -220,7 +232,9 @@ pub(super) fn update(state: &mut State, event: Event) -> Task<Message> {
                     return Task::none();
                 }
                 let first = state.drop_files.batch.is_none();
-                let id = state.next_id();
+                let Some(id) = state.next_id() else {
+                    return Task::none();
+                };
                 let batch = state.drop_files.batch.get_or_insert_with(|| Batch {
                     id,
                     recipient,
@@ -250,10 +264,14 @@ pub(super) fn update(state: &mut State, event: Event) -> Task<Message> {
             && state.drop_files.admission() == Some((selection, true)) =>
         {
             if valid {
-                let batch = state.drop_files.batch.take().unwrap();
+                let Some(batch) = state.drop_files.batch.take() else {
+                    return Task::none();
+                };
                 return review_files(state, batch.id, batch.recipient, batch.paths);
             }
-            let batch = state.drop_files.batch.as_mut().unwrap();
+            let Some(batch) = state.drop_files.batch.as_mut() else {
+                return Task::none();
+            };
             batch.checking = false;
             batch.invalid = true;
         }
@@ -263,7 +281,8 @@ pub(super) fn update(state: &mut State, event: Event) -> Task<Message> {
 }
 
 pub(super) fn can_review(state: &State, selection: u64, scope: u64) -> bool {
-    state.drop_files.target.is_some()
+    !state.drop_files.exhausted
+        && state.drop_files.target.is_some()
         && state.drop_files.scope == scope
         && state.drop_files.admission() == Some((selection, false))
 }
@@ -281,9 +300,55 @@ async fn regular_files(paths: &[PathBuf]) -> bool {
     !paths.is_empty()
 }
 
+#[cfg(test)]
+#[test]
+fn exhausted_drop_scope_rejects_old_validation_and_keeps_selection_discardable() {
+    let recipient = Recipient {
+        name: "Owned device".into(),
+        target: centeral_sdk::protocol::Target::Device {
+            device_id: "ab".repeat(32),
+        },
+    };
+    let mut state = State::default();
+    state.drop_files.scope = u64::MAX;
+    state.drop_files.target = Some((1, recipient.clone()));
+    state.drop_files.batch = Some(Batch {
+        id: 5,
+        recipient,
+        paths: vec!["/owned/selection.txt".into()],
+        checking: true,
+        invalid: false,
+    });
+    state.drop_files.retire();
+    assert_eq!(state.drop_files.scope, u64::MAX);
+    assert!(state.drop_files.exhausted && state.drop_files.target.is_none());
+    assert!(!can_review(&state, 5, u64::MAX));
+    assert_eq!(
+        update(
+            &mut state,
+            Event::Validated {
+                scope: u64::MAX,
+                selection: 5,
+                valid: true,
+            }
+        )
+        .units(),
+        0
+    );
+    assert!(state.send_selection.is_none());
+    assert!(state.drop_files.can_discard(5, u64::MAX));
+    state.drop_files.discard();
+    assert!(state.drop_files.batch.is_none() && state.drop_files.exhausted);
+}
+
 pub(super) fn review(state: &mut State, selection: u64) -> Task<Message> {
     let scope = state.drop_files.scope;
-    let batch = state.drop_files.batch.as_mut().unwrap();
+    if !can_review(state, selection, scope) {
+        return Task::none();
+    }
+    let Some(batch) = state.drop_files.batch.as_mut() else {
+        return Task::none();
+    };
     batch.checking = true;
     let paths = batch.paths.clone();
     Task::perform(async move { regular_files(&paths).await }, move |valid| {

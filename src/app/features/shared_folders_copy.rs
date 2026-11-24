@@ -13,7 +13,7 @@ use centeralsync_core::RootProof;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 use std::time::Duration;
@@ -87,14 +87,18 @@ pub struct CopyStop {
     wake: Arc<Mutex<Option<mpsc::Sender<StorageCommand>>>>,
 }
 impl CopyStop {
+    fn wake_sender(&self) -> MutexGuard<'_, Option<mpsc::Sender<StorageCommand>>> {
+        // The slot holds only a sender. The admission fence and destination
+        // recovery state are independent of this lock.
+        self.wake.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn stop(&self) {
         self.requested.store(true, Ordering::Release);
         let _ = self
             .phase
             .compare_exchange(OPEN, STOPPED, Ordering::AcqRel, Ordering::Acquire);
-        if let Ok(sender) = self.wake.lock()
-            && let Some(sender) = sender.as_ref()
-        {
+        if let Some(sender) = self.wake_sender().as_ref() {
             let _ = sender.try_send(StorageCommand::Stop);
         }
     }
@@ -432,7 +436,7 @@ impl CopyWorker {
         let identity = destination.identity().clone();
         let durable_bytes = Arc::new(AtomicU64::new(destination.bytes()));
         let progress = durable_bytes.clone();
-        *stop.wake.lock().expect("new stop owner") = Some(sender.clone());
+        *stop.wake_sender() = Some(sender.clone());
         let worker = tokio::task::spawn_blocking(move || {
             let result = loop {
                 if destination.stop.requested() {
@@ -476,9 +480,7 @@ impl CopyWorker {
                     }
                 }
             };
-            if let Ok(mut wake) = destination.stop.wake.lock() {
-                wake.take();
-            }
+            destination.stop.wake_sender().take();
             CopyOutcome {
                 destination,
                 result,
@@ -924,6 +926,52 @@ mod tests {
             .expect("actual original worker joined");
         assert!(outcome.result.is_err());
         outcome.destination.cleanup_owned_partial().unwrap();
+        assert!(!root.path().join("saved.txt").exists());
+    }
+    #[tokio::test]
+    async fn poisoned_wake_stops_idle_worker_and_retains_failed_cleanup() {
+        let identity = identity();
+        let (root, owner) = storage(identity.clone());
+        let partial_identity = owner.partial_identity;
+        let mut worker = CopyWorker::start(owner);
+        assert_eq!(
+            worker
+                .write_chunk(&identity, 0, b"abc".to_vec())
+                .await
+                .unwrap(),
+            3
+        );
+        assert!(
+            worker
+                .join(Duration::from_millis(1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let stage = root.path().join(".centeral-folder-copy-operation1");
+        // Block cancellation journal persistence so join must retain recovery.
+        std::fs::write(stage.join("journal.next"), b"blocked").unwrap();
+        let stop = worker.stop_handle();
+        let poison = std::panic::catch_unwind(|| {
+            let _wake = stop.wake.lock().unwrap();
+            panic!("deliberately poison the wake sender");
+        });
+        assert!(poison.is_err());
+        assert!(stop.wake.is_poisoned());
+
+        stop.stop();
+        let outcome = worker.join(Duration::from_secs(2)).await.unwrap();
+        if outcome.is_none() {
+            // Let the idle worker exit when the test drops its command sender.
+            stop.wake.lock().unwrap_err().into_inner().take();
+        }
+        let mut outcome = outcome.expect("stop woke and joined the original worker");
+        assert_eq!(outcome.result.unwrap_err(), "Copy stopped");
+        assert_eq!(outcome.destination.identity(), &identity);
+        assert_eq!(outcome.destination.partial_identity, partial_identity);
+        assert!(outcome.destination.cleanup_owned_partial().is_err());
+        assert_eq!(std::fs::read(stage.join(DATA)).unwrap(), b"abc");
         assert!(!root.path().join("saved.txt").exists());
     }
     #[test]

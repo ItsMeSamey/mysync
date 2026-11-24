@@ -545,16 +545,44 @@ class DeviceMeshLayoutTest {
                             controller.get().dispatchKeyEvent(android.view.KeyEvent(now, now, direction, android.view.KeyEvent.KEYCODE_ENTER, 0))
                         }
                     }
-                    // The first measure can finish after the ordinary reveal deadline on a cold host.
-                    // Wait for repeatable layout before scrolling; the row and clip assertions below still apply.
+                    // Wait for repeatable layout before finding the comparison anchor. At 2x text
+                    // the status card can put the first device below the initial viewport; scrolling
+                    // below establishes visibility before the row, target and focus assertions.
                     frame("initial mixed-peer Overview settles", System.nanoTime() + TimeUnit.SECONDS.toNanos(30)) {
-                        nodes().any { hasText(it, names.first()) && visible(it) } &&
-                            nodes().any { hasText(it, labels.first()) && visible(it) }
+                        listOf(names.first(), labels.first()).all { value -> nodes().any {
+                            hasText(it, value) && it.size.width > 0 && it.size.height > 0 &&
+                                it.positionInRoot.x.isFinite() && it.positionInRoot.y.isFinite()
+                        } }
                     }
                     val first = text(names.first())
+                    if (rowDensityOnly) {
+                        println("Owned matched-row startup: theme=$themeMode fontScale=$fontScale " +
+                            listOf(names.first(), labels.first()).joinToString { value ->
+                                val node = text(value)
+                                "$value[position=${node.positionInRoot},size=${node.size}," +
+                                    "clipped=${node.boundsInRoot},visible=${visible(node)}]"
+                            })
+                    }
                     val scroll = nodes().last { contains(it, first.id) && it.config.contains(SemanticsActions.ScrollBy) &&
                         it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
                     val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
+                    fun revealDetails() {
+                        reveal(names[1])
+                        val disclosure = details()
+                        val viewport = nodes().single { it.id == scroll.id }.boundsInRoot
+                        if (!visible(disclosure)) {
+                            // At 2x the centered 48dp button extends beyond the shorter title.
+                            // Reveal its complete bounds without changing keyboard focus.
+                            val top = disclosure.positionInRoot.y
+                            val bottom = top + disclosure.size.height
+                            val pixels = if (top < viewport.top) kotlin.math.floor(top - viewport.top)
+                                else kotlin.math.ceil(bottom - viewport.bottom)
+                            assertTrue(requireNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, pixels))
+                        }
+                        frame("Details and its title are fully visible") {
+                            visible(details()) && visible(text(names[1]))
+                        }
+                    }
                     fun cardLayout(node: SemanticsNode) = generateSequence(node.layoutInfo) { it.parentInfo }
                         .first { it.parentInfo === scroll.layoutInfo }
                     fun cardBounds(node: SemanticsNode): Rect {
@@ -687,16 +715,7 @@ class DeviceMeshLayoutTest {
                                 texts.any { overlaps(control.touchBoundsInRoot, laidOut(it)) }
                             })
                         }
-                        reveal(names[1])
-                        val disclosure = details()
-                        val viewportAtFocus = nodes().single { it.id == scroll.id }.boundsInRoot
-                        if (!visible(disclosure)) {
-                            val box = laidOut(disclosure)
-                            val pixels = if (box.top < viewportAtFocus.top) kotlin.math.floor(box.top - viewportAtFocus.top)
-                                else kotlin.math.ceil(box.bottom - viewportAtFocus.bottom)
-                            assertTrue(requireNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, pixels))
-                            frame("Details is fully visible before keyboard focus") { visible(details()) }
-                        }
+                        revealDetails()
                     } else capture("devices-mixed-peers-$suffix-list")
                     controller.windowFocusChanged(true)
                     val root = owner(details()).second
@@ -732,12 +751,23 @@ class DeviceMeshLayoutTest {
                         assertTrue(nodes().none { hasText(it, hostname) })
                         reveal("Show hostname")
                         assertTrue(requireNotNull(action("Show hostname").config[SemanticsActions.OnClick].action).invoke())
+                        frame("explicit hostname disclosure completes") {
+                            nodes().any { hasText(it, hostname) } && nodes().any { hasText(it, "Hide hostname") }
+                        }
                         expectUnclipped(hostname)
                         reveal("Hide hostname")
                         assertTrue(requireNotNull(action("Hide hostname").config[SemanticsActions.OnClick].action).invoke())
+                        frame("hostname disclosure closes") {
+                            nodes().none { hasText(it, hostname) } && nodes().any { hasText(it, "Show hostname") }
+                        }
                     }
-                    reveal(names[1])
-                    assertTrue(details().id == disclosureId && focused() && visible(details()))
+                    assertEquals("Hostname disclosure keeps the original Details identity at $themeMode/$fontScale",
+                        disclosureId, details().id)
+                    assertTrue("Hostname disclosure retains actual Details focus at $themeMode/$fontScale", focused())
+                    revealDetails()
+                    assertEquals("Scrolling preserves Details identity", disclosureId, details().id)
+                    assertTrue("Scrolling preserves actual Details focus", focused())
+                    assertTrue("The complete focused Details control is visible", visible(details()))
                     assertFalse(action("Rename device").config.contains(SemanticsProperties.Disabled))
                     assertFalse(action("Send files").config.contains(SemanticsProperties.Disabled))
                     assertTrue("Network access editing remains locked during active routing",
@@ -996,19 +1026,24 @@ class DeviceMeshLayoutTest {
                         details().size == 1 && has(address) && !has(label)
                     }
                     assertTrue(requireNotNull(details().single().config[SemanticsActions.OnClick].action).invoke())
-                    frame("explicit Details reveals the full installed hostname") {
-                        details().single().config[SemanticsProperties.StateDescription] == "Expanded" && has(label)
+                    frame("explicit Details offers the installed hostname") {
+                        details().single().config[SemanticsProperties.StateDescription] == "Expanded" &&
+                            has("IP address") && has(address) && has("Show hostname")
                     }
-                    reveal(label)
-                    val row = text(label)
+                    assertFalse(has(hostname))
+                    reveal("Show hostname")
+                    assertTrue(requireNotNull(action("Show hostname").config[SemanticsActions.OnClick].action).invoke())
+                    frame("explicit hostname disclosure completes") { has(hostname) && has("Hide hostname") }
+                    reveal(hostname)
+                    val row = text(hostname)
                     assertTrue(visible(row))
                     val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
                     assertTrue(requireNotNull(row.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
                     val layout = layouts.single()
-                    assertEquals(label, layout.layoutInput.text.text)
+                    assertEquals(hostname, layout.layoutInput.text.text)
                     assertTrue(layout.lineCount > 1)
                     assertFalse(layout.didOverflowHeight)
-                    assertEquals(label.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = false))
+                    assertEquals(hostname.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = false))
                     for (line in 0 until layout.lineCount) {
                         assertFalse(layout.isLineEllipsized(line))
                         assertTrue(layout.getLineLeft(line) >= -.5f && layout.getLineRight(line) <= row.size.width + .5f)

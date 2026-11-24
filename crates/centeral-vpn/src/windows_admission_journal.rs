@@ -226,14 +226,14 @@ impl Image {
         provider: &WindowsProviderBinding,
         operation: &SessionOperationId,
     ) -> Result<bool> {
-        if let Some(retired) = &self.last_retired {
-            if retired.intent()?.operation == *operation {
-                return if retired.provider() == provider {
-                    Ok(false)
-                } else {
-                    Err(Failure::OwnerChanged)
-                };
-            }
+        if let Some(retired) = &self.last_retired
+            && retired.intent()?.operation == *operation
+        {
+            return if retired.provider() == provider {
+                Ok(false)
+            } else {
+                Err(Failure::OwnerChanged)
+            };
         }
         let pending = self.pending.as_ref().ok_or(Failure::Journal)?;
         if pending.provider() != provider {
@@ -281,7 +281,7 @@ pub enum LocalAdmissionInspection {
     /// never read as trusted pending records.
     MissingGuardWithArtifacts,
     Guarded {
-        pending: Option<WindowsAdmissionRecord>,
+        pending: Option<Box<WindowsAdmissionRecord>>,
         draft: AdmissionDraftStatus,
         issued: IssuedStagingStatus,
     },
@@ -331,7 +331,7 @@ fn inspect_guarded(
         IssuedStagingStatus::Absent
     };
     Ok(LocalAdmissionInspection::Guarded {
-        pending,
+        pending: pending.map(Box::new),
         draft,
         issued,
     })
@@ -728,7 +728,7 @@ mod tests {
             assert_eq!(
                 inspect_guarded(&scope, Some(&live), None, draft, false).unwrap(),
                 LocalAdmissionInspection::Guarded {
-                    pending: Some(pending.clone()),
+                    pending: Some(Box::new(pending.clone())),
                     draft,
                     issued: IssuedStagingStatus::Absent
                 }
@@ -756,7 +756,7 @@ mod tests {
                 )
                 .unwrap(),
                 LocalAdmissionInspection::Guarded {
-                    pending: Some(pending.clone()),
+                    pending: Some(Box::new(pending.clone())),
                     draft: AdmissionDraftStatus::Blocked,
                     issued: IssuedStagingStatus::Blocked
                 }
@@ -772,7 +772,7 @@ mod tests {
             )
             .unwrap(),
             LocalAdmissionInspection::Guarded {
-                pending: Some(pending),
+                pending: Some(Box::new(pending)),
                 draft: AdmissionDraftStatus::Absent,
                 issued: IssuedStagingStatus::Verified
             }

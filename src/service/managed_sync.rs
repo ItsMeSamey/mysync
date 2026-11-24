@@ -472,17 +472,15 @@ impl CenteralService {
         } else {
             ManagedSyncStatus::Cancelled
         };
-        let previous = state
-            .managed_sync_requests
-            .get(app_id)
-            .and_then(|ns| ns.get(&operation_id.namespace))
-            .cloned();
-        state
+        let Some(namespace) = state
             .managed_sync_requests
             .get_mut(app_id)
-            .unwrap()
-            .get_mut(&operation_id.namespace)
-            .unwrap()
+            .and_then(|namespaces| namespaces.get_mut(&operation_id.namespace))
+        else {
+            return rejected("managed_not_found", "managed sync request was not found");
+        };
+        let previous = Some(namespace.clone());
+        namespace
             .records
             .insert(operation_id.sequence, updated.clone());
         if let Err(error) = self.persist(&state) {

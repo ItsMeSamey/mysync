@@ -354,6 +354,12 @@ impl<Message, R: renderer::Renderer> Widget<Message, Theme, R> for Control<'_, M
             expanded: self.metadata.expanded,
         };
         operation.custom(Some(&self.keyboard_id), layout.bounds(), &mut described);
+        // Tests may observe the target actually rendered by this control. This
+        // clone grants no native ActionPermit and cannot change the live target.
+        #[cfg(test)]
+        if let Some(mut target) = self.target.clone() {
+            operation.custom(Some(&self.keyboard_id), layout.bounds(), &mut target);
+        }
         // Preserve the existing keyboard focus traversal and all stock widget
         // operations. The bridge ignores unannotated text and controls.
         self.content
@@ -1545,6 +1551,63 @@ mod network_pane_admission_tests {
     use super::*;
     use crate::app::{self, Message, NetworkPane, Screen, Tab, features};
 
+    fn rendered_error_target(state: &app::State) -> Target {
+        struct Probe {
+            id: Id,
+            controls: Vec<(String, bool, bool)>,
+            targets: Vec<Target>,
+        }
+        impl Operation for Probe {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn custom(&mut self, id: Option<&Id>, _: Rectangle, value: &mut dyn std::any::Any) {
+                if id != Some(&self.id) {
+                    return;
+                }
+                if let Some(control) = value.downcast_ref::<SemanticRoleControl>() {
+                    self.controls.push((
+                        control.control.label.clone(),
+                        control.control.enabled,
+                        control.control.activate.is_some(),
+                    ));
+                }
+                if let Some(target @ Target::NetworkVpn(_)) = value.downcast_ref::<Target>() {
+                    self.targets.push(target.clone());
+                }
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut renderer = runtime
+            .block_on(<Renderer as iced::advanced::renderer::Headless>::new(
+                iced::Font::default(),
+                16.0.into(),
+                Some("tiny-skia"),
+            ))
+            .expect("existing CPU renderer");
+        let mut ui = iced_runtime::UserInterface::build(
+            app::view(state),
+            Size::new(1100.0, 800.0),
+            iced_runtime::user_interface::Cache::default(),
+            &mut renderer,
+        );
+        let mut probe = Probe {
+            id: Id::from("centeral-vpn:11:dismiss-error"),
+            controls: Vec::new(),
+            targets: Vec::new(),
+        };
+        ui.operate(&mut renderer, &mut probe);
+        assert_eq!(probe.controls, [("Dismiss message".to_owned(), true, true)]);
+        assert_eq!(
+            probe.targets.len(),
+            1,
+            "one current rendered VPN error target"
+        );
+        probe.targets.pop().unwrap()
+    }
+
     #[test]
     fn hidden_network_pane_targets_and_stale_tree_cannot_dispatch_actions() {
         let mut state = app::empty_fixture_state::empty_state();
@@ -1572,7 +1635,7 @@ mod network_pane_admission_tests {
             features::network_vpn::resolve_semantic(&state.network_vpn, vpn_target.clone())
                 .unwrap();
         assert_eq!(
-            app::update(&mut state, Message::NetworkVpn(vpn_message)).units(),
+            app::update(&mut state, Message::NetworkVpn(vpn_message.clone())).units(),
             0
         );
         assert!(
@@ -1589,10 +1652,29 @@ mod network_pane_admission_tests {
                 .resolve(&state)
                 .is_none()
         );
+        // Becoming visible advances the picker revision. A target or widget
+        // message captured while hidden must not gain authority on showing it.
+        assert!(
+            Target::NetworkVpn(vpn_target.clone())
+                .resolve(&state)
+                .is_none()
+        );
+        let visible_target = rendered_error_target(&state);
         assert!(matches!(
-            Target::NetworkVpn(vpn_target.clone()).resolve(&state),
+            visible_target.clone().resolve(&state),
             Some(Message::NetworkVpn(_))
         ));
+        assert_eq!(
+            app::update(&mut state, Message::NetworkVpn(vpn_message)).units(),
+            0
+        );
+        assert!(
+            matches!(
+                visible_target.clone().resolve(&state),
+                Some(Message::NetworkVpn(_))
+            ),
+            "the stale ordinary message did not dismiss the current rendered error"
+        );
         let tunnel_message =
             features::tunnels::resolve_semantic(&state.tunnels, tunnel_target.clone()).unwrap();
         assert_eq!(
@@ -1606,6 +1688,10 @@ mod network_pane_admission_tests {
             &mut state,
             Message::NetworkPaneChanged(NetworkPane::Tunnels),
         ));
+        assert!(
+            visible_target.resolve(&state).is_none(),
+            "hidden pane rejects its previously visible target"
+        );
         let consumed = std::cell::Cell::new(false);
         assert!(!state.accessibility.admit(old_tree, || {
             consumed.set(true);

@@ -483,6 +483,11 @@ private fun SensitiveScreenGuard() {
 class MainActivity : ComponentActivity() {
     private val filesTabInputEpoch = com.smallthingz.centeral.transfer.FilesTabInputEpoch()
 
+    // Activity's public interception hook requires normal events to continue through super.
+    // AndroidX core 1.19.0 marks its base class restricted; that inherited annotation also
+    // flags this platform override. Keep AndroidX's full dispatch inside the original epoch.
+    // https://developer.android.com/reference/android/app/Activity#dispatchKeyEvent(android.view.KeyEvent)
+    @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
         filesTabInputEpoch.dispatchKey { super.dispatchKeyEvent(event) }
 

@@ -486,7 +486,9 @@ fn start_query(state: &mut State, action: Action, automatic: bool) -> Task<Messa
     if !state.completed_queries.joined() || !action_current(state, &action) {
         return Task::none();
     }
-    let context = state.context.clone().expect("checked context");
+    let Some(context) = state.context.clone() else {
+        return Task::none();
+    };
     let Some((session, binding)) = state.native_runs.session(&context, action.set()) else {
         return Task::none();
     };
@@ -666,7 +668,9 @@ pub(super) fn update(state: &mut State, message: QueryMessage) -> Task<Message> 
             }
             if !state.completed_queries.joined() {
                 // Let an admitted serial exchange finish before the explicit action.
-                let context = state.context.clone().expect("admitted context");
+                let Some(context) = state.context.clone() else {
+                    return Task::none();
+                };
                 if let Some(binding) = state.native_runs.binding(&context, action.set()) {
                     state.completed_queries.manual_next = Some(QueryTicket {
                         sequence: state.completed_queries.revision,

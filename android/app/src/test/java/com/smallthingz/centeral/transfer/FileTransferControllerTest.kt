@@ -163,12 +163,16 @@ class FileTransferControllerTest {
                 fixture.wire.routeChanged("connection_changed")
                 fixture.wire.releasePoll.countDown()
                 await("authenticated route arrival revision") { fixture.controller.snapshot().recipientRevision == 1L }
+                // snapshot() is visible before publish() finishes posting to the paused looper.
+                // Fence the actor without issuing another command that would publish for it.
+                fixture.awaitActorIdle()
                 deliver()
                 fixture.wire.eventsTogether {
                     routeChanged("connection_changed")
                     routeChanged("device_changed")
                 }
                 await("coalesced route revision") { fixture.controller.snapshot().recipientRevision == 3L }
+                fixture.awaitActorIdle()
                 deliver()
                 assertEquals("A burst does not start concurrent recipient reads", 1, reads.size)
                 val peer = TransferRecipient(PEER, DEVICE)
@@ -181,7 +185,9 @@ class FileTransferControllerTest {
                 assertEquals(listOf(listOf(peer)), answers)
                 fixture.wire.routeChanged("connection_changed")
                 await("route departure revision") { fixture.controller.snapshot().recipientRevision == 4L }
+                fixture.awaitActorIdle()
                 deliver()
+                assertEquals("Route departure starts exactly one fresh recipient read", 3, reads.size)
                 reads[2].complete(emptyList())
                 deliver()
                 assertTrue("The current list drops the departed route", answers.last().isEmpty())

@@ -1287,10 +1287,7 @@ impl Worker {
                                 .as_ref()
                                 .is_some_and(|record| !record.terminal())
                     });
-                    if can_batch && matches!(&frame, TransferFrame::Chunk { .. }) {
-                        let TransferFrame::Chunk { offset, bytes } = frame else {
-                            unreachable!()
-                        };
+                    if can_batch && let TransferFrame::Chunk { offset, bytes } = frame {
                         let pending = batch.get_or_insert_with(|| ReceiveBatch {
                             id: id.clone(),
                             session: session_id.clone(),

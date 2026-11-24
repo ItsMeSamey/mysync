@@ -28,7 +28,6 @@ const MAX_QUEUED_FRAMES: usize = 2;
 const MAX_SDP_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_SEND_WAIT: Duration = Duration::from_millis(50);
-const VIDEO_REORDER_WAIT: Duration = Duration::from_millis(50);
 const CONTROL_LABEL: &str = "centeral.desktop.control";
 const MAX_CONTROL_BYTES: usize = 1024;
 const MAX_CONTROL_BUFFER: usize = 32 * MAX_CONTROL_BYTES;
@@ -939,7 +938,8 @@ fn make_rtc(config: &TransportConfig) -> Rtc {
         .set_crypto_provider(Arc::new(str0m_rust_crypto::default_provider()))
         .clear_codecs()
         .enable_bwe(Some(Bitrate::bps(config.initial_bitrate_bps)))
-        .set_reordering_timeout_video(Some(VIDEO_REORDER_WAIT))
+        // str0m 0.25 recovers video using NACK timing, RTT, and a complete successor
+        // frame; it no longer exposes a fixed reordering deadline.
         // Packet units, large enough for the maximum accepted access unit.
         .set_reordering_size_video(4096)
         .set_send_buffer_video(4096)
@@ -1199,7 +1199,7 @@ impl Worker {
 
     // Called only after draining all currently ready RTC output/events. A
     // closed/error channel must not turn buffered_amount's fallback zero into
-    // success. Pinned str0m 0.24.1 / sctp-proto 0.10.7 retain reliable bytes until
+    // success. Pinned str0m 0.25.0 / sctp-proto 0.10.9 retain reliable bytes until
     // SCTP acknowledgement; this still says nothing about application handling.
     #[cfg(feature = "provider-route")]
     fn poll_control_flush(&mut self) {
@@ -1929,6 +1929,102 @@ mod tests {
             queue.push(frame(true, 10), false).unwrap(),
             SubmitResult::Closed
         );
+    }
+
+    #[tokio::test]
+    async fn owned_udp_pair_rejects_mismatched_dtls_fingerprint_and_joins() {
+        let host_binding = BoundSession {
+            local_account: "fingerprint-host".into(),
+            remote_account: "fingerprint-viewer".into(),
+            session_id: "fingerprint-regression".into(),
+            generation: 1,
+        };
+        let viewer_binding = BoundSession {
+            local_account: host_binding.remote_account.clone(),
+            remote_account: host_binding.local_account.clone(),
+            ..host_binding.clone()
+        };
+        let config = |peer_routes| TransportConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            peer_routes,
+            h264_profile_level_id: 0x42e01f,
+            initial_bitrate_bps: 2_000_000,
+        };
+        let (mut host, offer) = start_host(host_binding.clone(), config(vec![]))
+            .await
+            .unwrap();
+        let viewer_start = start_viewer(
+            viewer_binding,
+            config(vec![offer.local_candidate]),
+            &offer.sdp,
+        )
+        .await;
+        let (mut viewer, answer) = match viewer_start {
+            Ok(value) => value,
+            Err(error) => {
+                let joined = host.stop().await;
+                assert!(host.task.is_none(), "host worker did not join: {joined:?}");
+                panic!("viewer setup failed: {error}; host cleanup: {joined:?}");
+            }
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(8), async {
+            // Keep SDP and digest syntax valid, but bind the real DTLS peer to a
+            // different certificate. A parser rejection would not test DTLS.
+            let mut changed = 0;
+            let mut tampered = String::new();
+            for line in answer.sdp.lines() {
+                if let Some(digest) = line.strip_prefix("a=fingerprint:sha-256 ") {
+                    if !digest.is_ascii() || digest.len() != 95 {
+                        return Err("unexpected generated SHA-256 fingerprint".to_owned());
+                    }
+                    tampered.push_str("a=fingerprint:sha-256 ");
+                    tampered.push(if digest.starts_with('0') { '1' } else { '0' });
+                    tampered.push_str(&digest[1..]);
+                    changed += 1;
+                } else {
+                    tampered.push_str(line);
+                }
+                tampered.push_str("\r\n");
+            }
+            if changed == 0 {
+                return Err("answer did not contain a SHA-256 fingerprint".to_owned());
+            }
+            host.apply_answer(&host_binding, &tampered, vec![answer.local_candidate])
+                .await?;
+            let mut state = host.state();
+            loop {
+                match &*state.borrow() {
+                    TransportState::Failed(error) => return Ok(error.clone()),
+                    TransportState::Connected => {
+                        return Err("DTLS admitted a mismatched certificate".to_owned());
+                    }
+                    TransportState::Closed => {
+                        return Err("DTLS mismatch became a clean close".to_owned());
+                    }
+                    TransportState::Negotiating => {}
+                }
+                state.changed().await.map_err(|_| "host state closed")?;
+            }
+        })
+        .await;
+        let control_ready = host.encoder_feedback().borrow().control_ready;
+        let control_rejected = host.send_control(&host_binding, vec![1]).is_err();
+        let viewer_stop = viewer.stop().await;
+        let host_stop = host.stop().await;
+        assert!(host.task.is_none() && viewer.task.is_none());
+        let failure = outcome
+            .expect("DTLS mismatch timed out")
+            .expect("DTLS mismatch was not rejected");
+        // Fingerprint verification fails while polling the engine, after the
+        // syntactically valid answer was accepted, rather than on timeout.
+        assert_eq!(failure, "desktop media engine failed");
+        assert!(!control_ready && control_rejected);
+        assert_eq!(host_stop, Err(failure));
+        match viewer.state().borrow().clone() {
+            TransportState::Closed => assert_eq!(viewer_stop, Ok(())),
+            TransportState::Failed(error) => assert_eq!(viewer_stop, Err(error)),
+            state => panic!("viewer remained nonterminal after join: {state:?}"),
+        }
     }
 
     #[tokio::test]

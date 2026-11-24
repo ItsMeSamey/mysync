@@ -385,22 +385,28 @@ impl EndpointDns {
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = random_seed;
         let mut interface = Interface::new(config, &mut device, now);
+        let mut address_added = false;
         interface.update_ip_addrs(|addrs| {
-            addrs
-                .push(IpCidr::new(dns.into(), 32))
-                .expect("one address");
+            address_added = addrs.push(IpCidr::new(dns.into(), 32)).is_ok();
         });
+        if !address_added {
+            return Err(Error::Stack);
+        }
         // This is solely an in-memory host route, not a host OS route or gateway.
+        let mut route_added = false;
         interface.routes_mut().update(|routes| {
-            routes
+            route_added = routes
                 .push(Route {
                     cidr: IpCidr::new(local.into(), 32),
                     via_router: local.into(),
                     preferred_until: None,
                     expires_at: None,
                 })
-                .expect("one route");
+                .is_ok();
         });
+        if !route_added {
+            return Err(Error::Stack);
+        }
         interface.set_reassembly_timeout(Duration::from_millis(DEADLINE_MS));
         let mut sockets = SocketSet::new(Vec::new());
         let buffer = || {
@@ -758,8 +764,8 @@ impl EndpointDns {
             .filter_map(|(&token, p)| p.answer.is_some().then_some(token))
             .collect();
         for token in ready {
-            let p = self.pending.get(&token).expect("selected entry");
-            let answer = p.answer.as_ref().expect("selected answer");
+            let p = self.pending.get(&token).ok_or(Error::Stack)?;
+            let answer = p.answer.as_ref().ok_or(Error::Stack)?;
             match p.destination {
                 Destination::Udp(endpoint) => {
                     let limit = p.question.udp_limit.min(self.device.mtu - 28);

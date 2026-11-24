@@ -1,4 +1,5 @@
 """Deadlines and exact direct-child ownership for the isolated network matrix."""
+import json
 import os
 import queue
 import select
@@ -6,6 +7,35 @@ import signal
 import subprocess
 import time
 from contextlib import contextmanager
+
+
+WORKER_COMPLETION_FIELDS = (
+    'complete', 'payload_jobs_joined', 'echo_tasks_joined',
+    'provider_retired', 'network_tasks_joined',
+)
+
+
+def worker_completed(text, exit_code):
+    """Require one structured owned-completion record and actual test success."""
+    if exit_code != 0 or 'test result: ok. 1 passed; 0 failed;' not in text:
+        return False
+    completions = []
+    for line in text.splitlines():
+        position = line.find('QA {')
+        if position < 0:
+            continue
+        try:
+            payload = line[position + 3:]
+            record, end = json.JSONDecoder().raw_decode(payload)
+        except ValueError:
+            return False
+        if payload[end:].strip():
+            return False
+        if record.get('complete') is True:
+            completions.append(record)
+    return len(completions) == 1 and all(
+        completions[0].get(field) is True for field in WORKER_COMPLETION_FIELDS
+    )
 
 
 class Deadline:

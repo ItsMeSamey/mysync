@@ -1072,8 +1072,8 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                     .sets
                     .iter()
                     .any(|set| set.id == id && eligible(state, set) && set.enabled)
-            }) {
-                let expected = owned_set(state, &id).unwrap().clone();
+            }) && let Some(expected) = owned_set(state, &id).cloned()
+            {
                 return begin(state, "Syncing folder", Operation::Sync(vec![expected]));
             }
         }
@@ -2687,7 +2687,7 @@ fn view_listing<'a>(
                     Message::Attach(available.id.clone()),
                 );
                 if size.width < 560.0 {
-                    column![name, attach].spacing(12).into()
+                    column![name, attach].spacing(8).into()
                 } else {
                     row![name, attach]
                         .spacing(16)
@@ -2706,7 +2706,7 @@ fn view_listing<'a>(
                 ),
                 container(row)
                     .id(control_id(state, &format!("available-context:attach:{}", available.id)))
-                    .padding(16)
+                    .padding(if compact { 12 } else { 16 })
                     .width(Length::Fill)
                     .style(super::super::elevated_surface_style),
             ));
@@ -3165,11 +3165,8 @@ fn compact_overview_name(state: &State, set: &SyncSet) -> String {
     }
     let mut parent = set.local_root.as_path();
     while let Some(ancestor) = parent.parent() {
-        let suffix = set
-            .local_root
-            .strip_prefix(ancestor)
-            .expect("local ancestor");
-        if !suffix.as_os_str().is_empty()
+        if let Ok(suffix) = set.local_root.strip_prefix(ancestor)
+            && !suffix.as_os_str().is_empty()
             && peers.iter().all(|row| !row.local_root.ends_with(suffix))
         {
             return format!("{} · …/{}", set.name, suffix.display());
@@ -3495,8 +3492,11 @@ fn view_set<'a>(
         ])
         .width(Length::Fill)
         .spacing(8);
-        if own && discovery_ready(state) {
-            let groups = &state.snapshot.as_ref().unwrap().groups;
+        if own
+            && discovery_ready(state)
+            && let Some(snapshot) = &state.snapshot
+        {
+            let groups = &snapshot.groups;
             let mut shown = false;
             for group in groups {
                 let count = sharing::granted_resources(group, set);

@@ -189,9 +189,6 @@ impl Retirement {
         let owner = self.clone();
         // Construct the guard before spawn: even an unpolled cancelled task
         // publishes debt. The registry still owns all actual resources.
-        let task = Arc::new(SupervisorTask {
-            join: AsyncMutex::new(None),
-        });
         let guard = SupervisorGuard {
             owner: owner.clone(),
             completed: false,
@@ -199,9 +196,11 @@ impl Retirement {
         let handle = self.executor.spawn(async move {
             owner.run(explicit_retry, guard).await;
         });
-        // No reference to task is published to waiters until its handle is
-        // stored; the fresh mutex cannot be contended here.
-        *task.join.try_lock().expect("unpublished supervisor handle") = Some(handle);
+        // Initialize the original handle before publishing its owner. No lock
+        // acquisition or cancellation point can separate spawn from storage.
+        let task = Arc::new(SupervisorTask {
+            join: AsyncMutex::new(Some(handle)),
+        });
         *supervisor = Some(task);
         true
     }
@@ -227,7 +226,9 @@ impl Retirement {
             }
             match &*worker {
                 Worker::Complete(result) => result.clone(),
-                Worker::Idle | Worker::Running(_) => unreachable!("joined worker has no receipt"),
+                Worker::Idle | Worker::Running(_) => {
+                    Err("retirement cleanup has no completion receipt".into())
+                }
             }
         };
         match result {
@@ -288,49 +289,45 @@ impl Retirement {
 /// actual resource is acquired. Drop requests the same retained owner; it never
 /// detaches a cleanup task. Not Clone: construction has one handoff point.
 pub(crate) struct StartupGuard {
-    retirement: Option<Arc<Retirement>>,
+    retirement: Arc<Retirement>,
+    transferred: bool,
 }
 
 impl StartupGuard {
     #[cfg(any(test, all(target_os = "linux", feature = "linux-vpn")))]
     pub(crate) fn new(cleanup: Cleanup) -> Result<Self, String> {
         Ok(Self {
-            retirement: Some(Retirement::new(cleanup)?),
+            retirement: Retirement::new(cleanup)?,
+            transferred: false,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn id(&self) -> u64 {
-        self.retirement
-            .as_ref()
-            .expect("startup owner exists until transfer")
-            .id()
+        self.retirement.id()
     }
 
     /// Install full runtime cleanup before spawning any runtime producers.
     /// Registry retries are debt-only, so the sole constructor handle cannot be
     /// externally started or replaced while this guard is Active.
     pub(crate) fn replace_cleanup(&mut self, cleanup: Cleanup) -> Result<(), String> {
-        self.retirement
-            .as_ref()
-            .expect("startup owner exists until transfer")
-            .replace_cleanup(cleanup)
+        self.retirement.replace_cleanup(cleanup)
     }
 
     /// Transfer exactly one external handle to ServiceRuntime. This does not
     /// mark the startup resources Closed, remove their registry entry, or run a
     /// second cleanup owner. The receiving runtime must balance Clone/Drop.
     pub(crate) fn into_runtime(mut self) -> Arc<Retirement> {
-        self.retirement
-            .take()
-            .expect("startup owner transferred once")
+        let retirement = self.retirement.clone();
+        self.transferred = true;
+        retirement
     }
 }
 
 impl Drop for StartupGuard {
     fn drop(&mut self) {
-        if let Some(owner) = self.retirement.take() {
-            owner.drop_external();
+        if !self.transferred {
+            self.retirement.drop_external();
         }
     }
 }

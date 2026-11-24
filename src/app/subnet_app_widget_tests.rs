@@ -134,7 +134,16 @@ fn subnet_review_stop_and_outcome_fit_compact_and_wide_layouts() {
             // The actual unconfigured app has no runtime: checking setup cannot
             // silently start a Provider or imply that the feature is available.
             harness.settle(&mut state);
-            assert!(harness.inspect(&state).texts.iter().any(|(text, _)| text == "Subnet setup needs the local connection service. Close details to check the service status on this page."));
+            let compact = size.width == 520.0;
+            assert_eq!(device_inspection::blocks_background(&state), compact);
+            assert!(runtime_retry_button_action(&state).is_some());
+            let offline_hint = if compact {
+                "The local service is offline. Close details to use Retry now."
+            } else {
+                "The local service is offline. Use Retry now on this page."
+            };
+            assert_eq!(harness.inspect(&state).texts.iter().filter(|(text, _)| text == offline_hint).count(), 1,
+                "offline guidance must describe the current inspection layout");
             let rows = Arc::new(Mutex::new(Vec::new()));
             harness.apply(&state, iced::advanced::widget::operate(CheckProbe {
                 id: Id::from(format!("subnet-open:{}:{}:{}", binding.account_id, binding.generation, binding.device_id)),

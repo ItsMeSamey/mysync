@@ -74,8 +74,9 @@ class DiscoveryErrorTest {
                     assertEquals(listOf(AvailableSet("a".repeat(32), "Shared", accountId = TEST_SYNC_ACCOUNT, canWrite = true)), found.available)
                 }, { repository.syncAll() })
             }
+            // Successful discovery rechecks its pinned Provider owner after owned cleanup.
             assertEquals(listOf("get_identity", "get_identity", "get_identity", "register_app", "list_groups", "list_resources",
-                "get_resource_access", "get_resource_access", "get_resource_access"), provider.events)
+                "get_resource_access", "get_resource_access", "get_resource_access", "get_identity"), provider.events)
             assertNull(repository.lastError())
             assertFalse(repository.busy.value)
         }

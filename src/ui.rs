@@ -6477,6 +6477,7 @@ mod tests {
             controls: Vec<(Option<Id>, Rectangle)>,
             focused: Vec<Id>,
             guidance: Option<Rectangle>,
+            diagnostic: Option<Rectangle>,
         }
         impl Operation for Probe {
             fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
@@ -6496,6 +6497,8 @@ mod tests {
             fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
                 if text.starts_with("Downloads are verified before replacing your files.") {
                     assert!(self.guidance.replace(bounds).is_none());
+                } else if text.starts_with("Could not synchronize these files:\n") {
+                    assert!(self.diagnostic.replace(bounds).is_none());
                 }
             }
             fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
@@ -6539,7 +6542,7 @@ mod tests {
             state.notice = Some(format!(
                 "Could not synchronize these files:\n{}",
                 "A long nested folder could not be read; retry after restoring access.\n"
-                    .repeat(32)
+                    .repeat(64)
             ));
             let set = selected_set(&state).unwrap().clone();
             let id = Id::from(folder_detail_scroll_id(&set));
@@ -6592,16 +6595,18 @@ mod tests {
                 .find(|row| row.0.as_ref() == Some(&open_id))
                 .unwrap()
                 .1;
+            let diagnostic = initial
+                .diagnostic
+                .expect("the selected folder's error text");
+            assert!(sync.y + sync.height <= diagnostic.y);
+            assert!(diagnostic.y + diagnostic.height <= open.y);
+            assert!(diagnostic.height > 2.0 * viewport.height);
             assert!(
-                open.y - sync.y - sync.height > viewport.height * 2.0,
-                "diagnostic text must really extend across otherwise unreachable pages"
-            );
-            assert!(
-                initial.controls.iter().all(|row| row.1.y <= sync.y
-                    || row.1.y >= open.y
-                    || row.1.x + row.1.width <= viewport.x
-                    || row.1.x >= viewport.x + viewport.width),
-                "the long diagnostic has no intervening focus stop"
+                initial
+                    .controls
+                    .iter()
+                    .all(|(_, bounds)| !bounds.intersects(&diagnostic)),
+                "the diagnostic paragraph itself has no focus stop"
             );
             let mut messages = Vec::new();
             let _ = ui.update(
@@ -6624,9 +6629,19 @@ mod tests {
             assert_eq!(moved.focused, [Id::new("sync-refresh")]);
             let steps = ((content.height - viewport.height) / viewport.height).ceil() as usize + 1;
             assert!(steps <= 128);
+            let mut reached_diagnostic = false;
             for _ in 0..steps {
+                let page = inspect(&mut ui, &renderer);
+                let top = viewport.y + target(&page, &id).2.y;
+                reached_diagnostic |= top >= diagnostic.y
+                    && top + viewport.height <= diagnostic.y + diagnostic.height;
+                assert_eq!(page.focused, [Id::new("sync-refresh")]);
                 apply_focus_task(&mut ui, &renderer, keyboard::scroll_page(id.clone(), true));
             }
+            assert!(
+                reached_diagnostic,
+                "paging must reveal a full page of error text"
+            );
             let bottom = target(&inspect(&mut ui, &renderer), &id);
             assert_eq!(bottom.2.y, (bottom.1.height - bottom.0.height).round());
             apply_focus_task(&mut ui, &renderer, up);
@@ -6777,8 +6792,14 @@ mod tests {
                 resources: vec![],
                 created_at: 0,
             }];
+            let prior = state.form_generation;
             drop(update(&mut state, Message::ChooseFolder));
             let generation = state.form_generation;
+            assert_eq!(generation, prior.wrapping_add(1));
+            assert_eq!(
+                state.form_operation,
+                Some(FormOperation::Choosing(generation))
+            );
             drop(update(
                 &mut state,
                 Message::FolderChosen(
@@ -6789,6 +6810,10 @@ mod tests {
                     ))),
                 ),
             ));
+            assert_eq!(
+                state.form_operation,
+                Some(FormOperation::Saving(generation))
+            );
             drop(update(
                 &mut state,
                 Message::Configured(
@@ -6807,11 +6832,15 @@ mod tests {
                     .unwrap()
                     .contains("Cannot save folder")
             );
-            assert_eq!(state.form_generation, 2);
+            assert_eq!(state.form_generation, generation);
             state
         }
 
-        for attaching in [false, true] {
+        // The attach fixture already opened and canceled one picker before the failed save.
+        for (attaching, fields_id) in [
+            (false, "sync-create-fields:2"),
+            (true, "sync-create-fields:3"),
+        ] {
             let mut state = failed_form(attaching, 96);
             let replacement = failed_form(attaching, 112);
             let mut reopened = failed_form(attaching, 96);
@@ -6843,7 +6872,7 @@ mod tests {
                 Some(view(&reopened)),
                 down,
                 up,
-                "sync-create-fields:2",
+                fields_id,
                 "centeralsync-control-7:",
                 Size::new(560.0, 480.0),
             );
@@ -10032,6 +10061,22 @@ mod tests {
                         expected_focus,
                         "{operation}/{departure}/{width}"
                     );
+                    if operation == "refresh-error" {
+                        // A successful reload removes the pending-error banner.
+                        // Preserve whichever control (or no control) the user
+                        // retained, without refocusing the original retry action.
+                        let cache = ui.into_cache();
+                        let mut recovered = existing_space_outcome().loaded;
+                        recovered.sets = state.sets.clone();
+                        recovered.account_id = state.account_id.clone();
+                        drop(update(&mut state, Message::Loaded(Ok(recovered))));
+                        ui = test_ui(&state, cache, &mut renderer);
+                        assert_eq!(
+                            focused_ids(&mut ui, &renderer),
+                            expected_focus,
+                            "recovered/{departure}/{width}"
+                        );
+                    }
                     let messages = press_enter(&mut ui, &mut renderer);
                     if departure == "stay" {
                         if remove {

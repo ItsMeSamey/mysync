@@ -264,6 +264,7 @@ class ApplicationFolderSyncTest {
         endpoint.provision(CenteralClient.APP_ID, SPACE, "Native folder")
         val events = mutableListOf<String>()
         val peer = NativeFolderPeerTarget(ACCOUNT, "d".repeat(64), 1)
+        var failBegin = false
         var targetsGate: Gate? = null
         var checkGate: Gate? = null
         var checkedSample: NativeCompletedDetails? = null
@@ -293,6 +294,7 @@ class ApplicationFolderSyncTest {
                         }
                         override fun begin(): NativeFolderRun {
                             events += "begin"
+                            check(!failBegin) { "Injected begin failure" }
                             assertFalse(ShadowSyncLocalSocket.boundNames().isEmpty())
                             return object : NativeFolderRun {
                                 override fun request(requestJson: String): String = checkNotNull(syncProviderTransport.request(requestJson, ACCOUNT))
@@ -405,6 +407,12 @@ class ApplicationFolderSyncTest {
             assertMissingReportingSession() // A background completion does not create a foreground owner.
             repository.sync(repository.sets().single())
             assertFalse(repository.nativeCompletedViews(repository.sets(), ACCOUNT, OWNER_ONE).isEmpty())
+            failBegin = true
+            assertTrue(runCatching { repository.sync(repository.sets().single()) }.isFailure)
+            assertEquals("retire", events.last())
+            assertNull(repository.folderActivity(repository.sets(), ACCOUNT, OWNER_ONE))
+            failBegin = false
+            repository.sync(repository.sets().single())
             assertTrue(repository.nativeCompletedViews(repository.sets(), ACCOUNT, "f".repeat(64)).isEmpty())
             assertMissingReportingSession() // Retired Provider-bound ownership is not silently restored.
         } finally {

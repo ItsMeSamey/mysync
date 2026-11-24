@@ -11,11 +11,11 @@ use rustix::process::{Pid, PidfdFlags, Signal, getsid, pidfd_open, pidfd_send_si
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::time::Duration;
-use tokio::io::{Interest, unix::AsyncFd};
 use tokio::time::Instant;
 
 const HUP_GRACE: Duration = Duration::from_millis(500);
 const EXIT_WAIT: Duration = Duration::from_secs(2);
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_CLEANUP_SCANS: usize = 16;
 
 pub(super) fn check_available() -> io::Result<()> {
@@ -23,9 +23,6 @@ pub(super) fn check_available() -> io::Result<()> {
     // owns only a descriptor for the current process and sends no signal.
     let fd = pidfd_open(rustix::process::getpid(), PidfdFlags::empty())?;
     let _ = pidfd_exited(fd.as_fd())?;
-    let registered =
-        AsyncFd::try_with_interest(fd, Interest::READABLE).map_err(|error| error.into_parts().1)?;
-    drop(registered);
     let mut entries = std::fs::read_dir("/proc")?;
     if let Some(entry) = entries.next() {
         entry?;
@@ -33,23 +30,15 @@ pub(super) fn check_available() -> io::Result<()> {
     Ok(())
 }
 
-enum MemberFd {
-    Plain(OwnedFd),
-    Registered(AsyncFd<OwnedFd>),
-}
-
 struct Member {
     pid: Pid,
-    fd: Option<MemberFd>,
+    fd: OwnedFd,
     hup_requested: bool,
 }
 
 impl Member {
     fn descriptor(&self) -> BorrowedFd<'_> {
-        match self.fd.as_ref().expect("member descriptor is retained") {
-            MemberFd::Plain(fd) => fd.as_fd(),
-            MemberFd::Registered(fd) => fd.get_ref().as_fd(),
-        }
+        self.fd.as_fd()
     }
 
     fn exited(&self) -> io::Result<bool> {
@@ -67,45 +56,15 @@ impl Member {
         }
     }
 
-    fn register(&mut self) -> io::Result<()> {
-        if matches!(self.fd.as_ref(), Some(MemberFd::Registered(_))) {
-            return Ok(());
+    async fn wait_exited(&self) -> io::Result<()> {
+        // Each poll is nonblocking. Sleep between observations so the owning
+        // task remains cancellable without a reactor registration or a detached
+        // waiter. The same descriptor stays owned on cancellation and errors;
+        // finish's existing grace/exit deadlines bound the whole wait.
+        while !self.exited()? {
+            tokio::time::sleep(EXIT_POLL_INTERVAL).await;
         }
-        let Some(MemberFd::Plain(fd)) = self.fd.take() else {
-            unreachable!("member registration retains exactly one descriptor");
-        };
-        match AsyncFd::try_with_interest(fd, Interest::READABLE) {
-            Ok(fd) => {
-                self.fd = Some(MemberFd::Registered(fd));
-                Ok(())
-            }
-            Err(error) => {
-                let (fd, error) = error.into_parts();
-                self.fd = Some(MemberFd::Plain(fd));
-                Err(error)
-            }
-        }
-    }
-
-    async fn wait_exited(&mut self) -> io::Result<()> {
-        if self.exited()? {
-            return Ok(());
-        }
-        self.register()?;
-        let Some(MemberFd::Registered(fd)) = self.fd.as_ref() else {
-            unreachable!("member registration completed");
-        };
-        loop {
-            if pidfd_exited(fd.get_ref().as_fd())? {
-                return Ok(());
-            }
-            let mut ready = fd.readable().await?;
-            // AsyncFd permits spurious readiness; a pidfd cannot be read.
-            if pidfd_exited(fd.get_ref().as_fd())? {
-                return Ok(());
-            }
-            ready.clear_ready();
-        }
+        Ok(())
     }
 }
 
@@ -177,7 +136,7 @@ impl SessionMembers {
             let new_index = self.members.len();
             self.members.push(Member {
                 pid,
-                fd: Some(MemberFd::Plain(fd)),
+                fd,
                 hup_requested: false,
             });
             if self.members[new_index].exited()? {
@@ -301,3 +260,7 @@ impl SessionMembers {
         let _ = self.signal_kill();
     }
 }
+
+#[cfg(test)]
+#[path = "linux_pty_session_tests.rs"]
+mod tests;

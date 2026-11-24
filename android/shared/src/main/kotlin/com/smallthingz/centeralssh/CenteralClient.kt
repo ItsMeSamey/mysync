@@ -203,14 +203,18 @@ internal class CenteralClient(private val providerCall: (String, String, String?
         return ShellOwner(account, device.getString("id"))
     }
 
-    fun validateOwner(owner: ShellOwner) = validateOwner(owner) { request(it, owner.accountId) }
+    fun validateOwner(owner: ShellOwner) {
+        val sequence = PublicationRequests(owner) { true }
+        validateOwner(owner, sequence::send)
+    }
 
-    private fun validateOwner(owner: ShellOwner, send: (JSONObject) -> JSONObject) {
+    private fun validateOwner(owner: ShellOwner, send: (JSONObject) -> JSONObject): JSONObject {
         require(owner.accountId.isNotBlank() && owner.deviceId.isNotBlank()) { "The saved shell has no complete account identity" }
         val identity = data(send(JSONObject().put("operation", "get_identity")))
         check(identity.getString("public_key") == owner.accountId) { "The Provider account changed" }
         val device = currentDevice(dataArray(send(JSONObject().put("operation", "list_devices"))))
         check(device.getString("id") == owner.deviceId) { "The Provider device changed; review the saved shell's device identity" }
+        return device
     }
 
     /** Existing own record and tunnel prove legacy continuity; absence never authorizes adoption. */
@@ -236,9 +240,8 @@ internal class CenteralClient(private val providerCall: (String, String, String?
     /** Prepare an immutable retirement record before any controlled registration can be created. */
     fun preparePublication(service: PublishedService, owner: ShellOwner, endpoint: ControlledHostEndpoint): ControlledPublication {
         require(service.host == "127.0.0.1" && service.port == endpoint.port) { "Invalid controlled shell endpoint" }
-        validateOwner(owner)
-        val device = currentDevice(dataArray(request(JSONObject().put("operation", "list_devices"), owner.accountId)))
-        check(device.getString("id") == owner.deviceId) { "The Provider device changed" }
+        val sequence = PublicationRequests(owner) { true }
+        val device = validateOwner(owner, sequence::send)
         val resource = resourceId(owner, service.id)
         val record = JSONObject().put("service_id", service.id).put("name", service.name)
             .put("account_id", owner.accountId).put("device_id", owner.deviceId)
@@ -294,16 +297,14 @@ internal class CenteralClient(private val providerCall: (String, String, String?
 
         fun send(value: JSONObject): JSONObject {
             check(stillCurrent()) { "Shell publication was superseded" }
-            val response = request(value, owner.accountId)
+            val captured = generation
+            val response = if (captured == null) request(value, owner.accountId)
+                else requestForOwner(value, OutgoingOwner(owner.accountId, captured))
             check(stillCurrent()) { "Shell publication was superseded" }
-            val actual = response.optString("provider_generation")
-            check(CAPABILITY.matches(actual)) {
-                "Update ${BuildConfig.CENTERAL_PROVIDER_NAME} to support verified shell publication recovery, then retry"
+            if (captured == null) {
+                generation = (response.opt("provider_generation") as? String)?.takeIf { CAPABILITY.matches(it) }
+                    ?: error("Update ${BuildConfig.CENTERAL_PROVIDER_NAME} to support verified shell publication recovery, then retry")
             }
-            check(generation == null || generation == actual) {
-                "Centeral restarted while publishing the shell; availability is not yet confirmed"
-            }
-            generation = actual
             return response
         }
     }
@@ -320,26 +321,28 @@ internal class CenteralClient(private val providerCall: (String, String, String?
     }
 
     fun unpublish(id: String, owner: ShellOwner) {
-        validateOwner(owner)
-        register(owner.accountId)
+        val sequence = PublicationRequests(owner) { true }
+        validateOwner(owner, sequence::send)
+        register(owner.accountId, sequence::send)
         val resource = resourceId(owner, id)
-        val resources = dataArray(request(JSONObject().put("operation", "list_resources"), owner.accountId))
+        val resources = dataArray(sequence.send(JSONObject().put("operation", "list_resources")))
         val present = (0 until resources.length()).any {
             val key = resources.getJSONObject(it).getJSONObject("key")
             key.getString("app_id") == APP_ID && key.getString("resource_id") == resource
         }
         if (present) {
-            val bytes = request(JSONObject().put("operation", "kv_get").put("resource_id", resource)
-                .put("key", "service"), owner.accountId).optJSONArray("data")
+            val bytes = sequence.send(JSONObject().put("operation", "kv_get").put("resource_id", resource)
+                .put("key", "service")).optJSONArray("data")
             if (bytes != null) {
                 val record = decodeRecord(bytes)
                 check(recordMatches(record, id, owner)) { "The saved shell record belongs to a different account or device" }
-                putRecord(resource, record.put("active", false).put("updated_at", System.currentTimeMillis()), owner.accountId)
+                putRecord(resource, record.put("active", false).put("updated_at", System.currentTimeMillis()),
+                    owner.accountId, sequence::send)
             }
         }
-        val tunnels = dataArray(request(JSONObject().put("operation", "list_tunnels"), owner.accountId))
+        val tunnels = dataArray(sequence.send(JSONObject().put("operation", "list_tunnels")))
         if ((0 until tunnels.length()).any { tunnels.getJSONObject(it).getString("id") == id }) {
-            request(JSONObject().put("operation", "remove_tunnel").put("tunnel_id", id), owner.accountId)
+            sequence.send(JSONObject().put("operation", "remove_tunnel").put("tunnel_id", id))
         }
     }
 

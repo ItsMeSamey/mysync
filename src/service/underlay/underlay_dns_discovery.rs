@@ -603,8 +603,9 @@ async fn monitor(
                     Err(error) => core.invalidate(error),
                 }
             }
-            if active.connection.is_closed() {
-                let old = session.take().expect("original bus session");
+            if active.connection.is_closed()
+                && let Some(old) = session.take()
+            {
                 let _ = old.connection.close().await;
             }
         }

@@ -188,6 +188,34 @@ def load_state() -> dict:
     return state
 
 
+def validate_identity_bytes(value, length: int) -> None:
+    if (not isinstance(value, list) or len(value) != length
+            or any(type(byte) is not int or not 0 <= byte <= 255 for byte in value) or not any(value)):
+        raise ValueError("Invalid terminal identity")
+
+
+def validate_mesh_terminal(record: dict, allocation: str) -> None:
+    """Mirror MeshRouteLease::close and HostBinding::new for the retained host lease."""
+    if (not isinstance(record, dict) or set(record) != {"format", "host", "network_closed"}
+            or record["format"] != "centeral.mesh.host.v1" or record["network_closed"] is not True):
+        raise ValueError("An original mesh host has unresolved cleanup")
+    host = record["host"]
+    if not isinstance(host, dict) or set(host) != {
+        "version", "lease", "account", "local_device", "provider_instance", "local", "mtu"
+    }:
+        raise ValueError("Unknown or incomplete mesh host binding")
+    for key, length in (("lease", 16), ("account", 32), ("local_device", 32), ("provider_instance", 16)):
+        validate_identity_bytes(host[key], length)
+    if bytes(host["lease"]).hex() != allocation:
+        raise ValueError("Mesh terminal belongs to another host lease")
+    if (type(host["version"]) is not int or host["version"] != 1
+            or type(host["mtu"]) is not int or not 576 <= host["mtu"] <= 1280):
+        raise ValueError("Unsupported mesh host version or MTU")
+    if (not isinstance(host["local"], str)
+            or ipaddress.IPv4Address(host["local"]) not in ipaddress.IPv4Network("100.64.0.0/10")):
+        raise ValueError("Invalid mesh host overlay address")
+
+
 def validate_subnet_terminal(record: dict, allocation: str) -> None:
     """Mirror subnet_consumer's terminal Spec::new check, without live admission."""
     if (not isinstance(record, dict) or set(record) != {"format", "spec", "network_closed"}
@@ -201,10 +229,7 @@ def validate_subnet_terminal(record: dict, allocation: str) -> None:
         raise ValueError("Unknown or incomplete subnet terminal binding")
     for key, length in (("allocation", 16), ("account", 32), ("local_device", 32),
                         ("remote_device", 32), ("provider_instance", 16)):
-        value = fields[key]
-        if (not isinstance(value, list) or len(value) != length
-                or any(type(byte) is not int or not 0 <= byte <= 255 for byte in value) or not any(value)):
-            raise ValueError("Invalid subnet terminal identity")
+        validate_identity_bytes(fields[key], length)
     if (not re.fullmatch(r"[0-9a-f]{32}", allocation) or bytes(fields["allocation"]).hex() != allocation
             or fields["local_device"] == fields["remote_device"]
             or fields["family"] != "centeral.mesh.subnet.helper.v1"
@@ -244,37 +269,37 @@ def validate_subnet_terminal(record: dict, allocation: str) -> None:
         raise ValueError("Overlapping or repeated subnet terminal underlays")
 
 
-def subnet_record_metadata(item) -> None:
+def terminal_record_metadata(item) -> None:
     if (not stat.S_ISREG(item.st_mode) or item.st_uid != 0 or item.st_nlink != 1
             or stat.S_IMODE(item.st_mode) != 0o600 or item.st_size > 32768):
-        raise ValueError("Subnet terminal is not a bounded private root-owned regular file")
+        raise ValueError("Terminal record is not a bounded private root-owned regular file")
 
 
-def read_subnet_terminal(path: Path) -> dict:
+def read_terminal_record(path: Path) -> dict:
     # Retain the checked descriptor; a swapped FIFO cannot block the installer.
     trusted_file(path, 0o600)
     before = path.lstat()
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     try:
         current = os.fstat(fd)
-        subnet_record_metadata(current)
+        terminal_record_metadata(current)
         if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):
-            raise ValueError("Subnet terminal changed before opening")
+            raise ValueError("Terminal record changed before opening")
         with os.fdopen(fd, "rb") as stream:
             fd = None
             data = stream.read(32769)
             after = os.fstat(stream.fileno())
-            subnet_record_metadata(after)
+            terminal_record_metadata(after)
         named = path.lstat()
         if (len(data) > 32768 or (named.st_dev, named.st_ino) != (current.st_dev, current.st_ino)
                 or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
                 != (current.st_size, current.st_mtime_ns, current.st_ctime_ns)):
-            raise ValueError("Subnet terminal changed during its bounded read")
+            raise ValueError("Terminal record changed during its bounded read")
         def unique_object(pairs):
             result = {}
             for key, value in pairs:
                 if key in result:
-                    raise ValueError("Repeated subnet terminal field")
+                    raise ValueError("Repeated terminal field")
                 result[key] = value
             return result
         return json.loads(data, object_pairs_hook=unique_object)
@@ -283,17 +308,17 @@ def read_subnet_terminal(path: Path) -> dict:
             os.close(fd)
 
 
-def confirm_subnet_journals_closed(directory: Path) -> None:
+def confirm_allocation_journals_closed(directory: Path, validate_terminal) -> None:
     trusted_directory(directory)
     if stat.S_IMODE(directory.lstat().st_mode) != 0o700:
-        raise ValueError("Subnet journal directory permissions differ")
+        raise ValueError("Journal directory permissions differ")
     for count, allocation in enumerate(directory.iterdir()):
         if count >= 1024 or not re.fullmatch(r"[0-9a-f]{32}", allocation.name):
-            raise ValueError("Unknown or excessive subnet journal inventory; preserve it")
+            raise ValueError("Unknown or excessive allocation journal inventory; preserve it")
         trusted_directory(allocation)
         if stat.S_IMODE(allocation.lstat().st_mode) != 0o700:
-            raise ValueError("Subnet allocation directory permissions differ")
-        validate_subnet_terminal(read_subnet_terminal(allocation / "closed.json"), allocation.name)
+            raise ValueError("Allocation directory permissions differ")
+        validate_terminal(read_terminal_record(allocation / "closed.json"), allocation.name)
 
 
 def confirm_journals_closed() -> None:
@@ -302,7 +327,10 @@ def confirm_journals_closed() -> None:
         if entry.name == "allocator.lock":
             continue
         if entry.name == "subnet-consumers":
-            confirm_subnet_journals_closed(entry)
+            confirm_allocation_journals_closed(entry, validate_subnet_terminal)
+            continue
+        if entry.name == "mesh-hosts":
+            confirm_allocation_journals_closed(entry, validate_mesh_terminal)
             continue
         if entry.name == "clients":
             trusted_directory(entry)

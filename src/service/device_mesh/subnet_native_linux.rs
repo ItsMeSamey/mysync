@@ -132,10 +132,7 @@ impl Consumer {
         }
     }
     fn start(prepared: DeviceSubnetNativePrepared) -> Result<Arc<Self>> {
-        let original = prepared
-            .original
-            .as_ref()
-            .ok_or("Original subnet preparation consumed")?;
+        let original = &prepared.original;
         if original.packet.peer.gate.closed() {
             return Err("Original subnet consumer admission stopped".into());
         }
@@ -229,23 +226,15 @@ impl Consumer {
             .prepared
             .take()
             .ok_or("Original consumer preparation absent")?;
-        let gate = prepared
-            .original
-            .as_ref()
-            .ok_or("Original preparation consumed")?
-            .packet
-            .peer
-            .gate
-            .clone();
+        let gate = prepared.original.packet.peer.gate.clone();
         let (lease, cleanup) = self.until_stopped(&gate, prepared.activate()).await?;
         // Both returned capabilities are retained before any further await/creation.
         owned.cleanup = Some(cleanup);
-        owned.lease = Some(lease);
-        let lease = owned.lease.as_ref().expect("retained lease");
+        let lease = owned.lease.insert(lease);
         let service = lease.original.packet.controller.service(false)?;
         let peer = &lease.original.packet.peer;
         let route_gate = peer.gate.clone();
-        owned.route = Some(
+        let route = owned.route.insert(
             service
                 .network
                 .as_ref()
@@ -259,58 +248,39 @@ impl Consumer {
                     move || route_gate.close(),
                 )?,
         );
-        owned.route.as_ref().expect("retained route").validate()?;
+        route.validate()?;
         let underlays = self.until_stopped(&gate, current_underlays(lease)).await?;
         let spec = make_spec(lease.plan(), underlays)?;
         if *self.stop.borrow() {
             return Ok(());
         }
         self.until_stopped(&gate, lease.validate_current()).await?;
-        owned.spec = Some(spec.clone());
+        let spec = owned.spec.insert(spec);
         self.phase(DeviceSubnetConsumerPhase::AwaitingConsent);
-        owned.child = Some(
-            OriginalChild::launch_with_ordinary_consent(spec)
+        let child = owned.child.insert(
+            OriginalChild::launch_with_ordinary_consent(spec.clone())
                 .map_err(|_| "Ordinary installed subnet helper unavailable")?,
         );
         if *self.stop.borrow() {
             return Ok(());
         }
-        owned
-            .child
-            .as_mut()
-            .expect("retained child")
-            .open_original_channel()?;
+        child.open_original_channel()?;
         let mut stop = self.stop.subscribe();
         let mut next_check = Instant::now();
         loop {
             if *stop.borrow_and_update() {
                 return Ok(());
             }
-            let lease = owned.lease.as_ref().expect("retained lease");
-            owned
-                .route
-                .as_ref()
-                .ok_or("Original native route absent")?
-                .validate()?;
+            route.validate()?;
             if Instant::now() >= next_check {
                 self.until_stopped(&gate, lease.validate_current()).await?;
                 if self.until_stopped(&gate, current_underlays(lease)).await?
-                    != owned
-                        .spec
-                        .as_ref()
-                        .expect("retained spec")
-                        .fields()
-                        .underlays
+                    != spec.fields().underlays
                 {
                     return Err("Original consumer transport underlays changed".into());
                 }
                 if owned.prepared_link.is_none() {
-                    owned
-                        .child
-                        .as_mut()
-                        .expect("retained child")
-                        .channel_mut()?
-                        .heartbeat(now_ms()?)?;
+                    child.channel_mut()?.heartbeat(now_ms()?)?;
                 }
                 next_check = Instant::now() + Duration::from_secs(1);
             }
@@ -320,23 +290,13 @@ impl Consumer {
                     .await?;
                 owned.pending_from_tun.take();
             }
-            let child = owned.child.as_mut().expect("retained child");
             if owned.prepared_link.is_some() && child.channel_mut()?.can_queue_enable() {
                 // A Prepared receipt can race a partially flushed heartbeat. Retain
                 // its intent until the original frame finishes, then revalidate.
                 self.until_stopped(&gate, lease.validate_current()).await?;
-                owned
-                    .route
-                    .as_ref()
-                    .ok_or("Original native route absent")?
-                    .validate()?;
+                route.validate()?;
                 if self.until_stopped(&gate, current_underlays(lease)).await?
-                    != owned
-                        .spec
-                        .as_ref()
-                        .expect("retained spec")
-                        .fields()
-                        .underlays
+                    != spec.fields().underlays
                     || *stop.borrow()
                 {
                     return Err("Original consumer authority changed before Enable".into());

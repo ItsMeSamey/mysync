@@ -2022,41 +2022,50 @@ fn ensure_no_unclosed_exit_record() -> Result<(), String> {
             continue;
         }
         let record = read_root_record(&path)?;
-        let generation = record
-            .get("generation")
-            .and_then(Value::as_str)
-            .ok_or("Unknown root helper record")?;
-        if !matches!(integer(record.get("version")), Some(1 | 2))
-            || (integer(record.get("version")) == Some(1)
-                && record
-                    .get("request_nonce")
-                    .is_some_and(|value| !value.is_null()))
-            || (integer(record.get("version")) == Some(2)
-                && !record
-                    .get("request_nonce")
-                    .and_then(Value::as_array)
-                    .is_some_and(|bytes| {
-                        bytes.len() == 16
-                            && bytes
-                                .iter()
-                                .all(|byte| byte.as_u64().is_some_and(|n| n <= 255))
-                    }))
-            || !hex_id(generation, 32)
-            || path.file_stem().and_then(|value| value.to_str()) != Some(generation)
-            || record.get("table").and_then(Value::as_str)
-                != Some(format!("centeral_vpn_{generation}").as_str())
-            || record.get("phase").and_then(Value::as_str) != Some("closed")
-            || record.get("host_dns_changed").and_then(Value::as_bool) != Some(false)
-            || record
-                .get("global_forwarding_changed")
-                .and_then(Value::as_bool)
-                != Some(false)
-        {
-            return Err("Original exit-helper cleanup must finish before client allocation; unknown records are preserved".into());
-        }
+        validate_closed_exit_record(&path, &record)?;
     }
     Ok(())
 }
+fn validate_closed_exit_record(path: &Path, record: &Value) -> Result<(), String> {
+    // Inspect only shared version fields. Older direct-exit v1 records and
+    // installed-helper records have different surrounding metadata.
+    #[derive(Deserialize)]
+    struct VersionFields {
+        version: u8,
+        request_nonce: Option<[u8; 16]>,
+        ipv6: Option<crate::protocol::Ipv6Lease>,
+    }
+    let fields: VersionFields = serde_json::from_value(record.clone())
+        .map_err(|_| "Invalid exit journal version, nonce or IPv6 pair")?;
+    crate::platform::validate_exit_journal_version(
+        fields.version,
+        fields.request_nonce,
+        fields.ipv6,
+    )
+    .map_err(|_| "Unsupported exit journal version, nonce or IPv6 pair")?;
+    let generation = record
+        .get("generation")
+        .and_then(Value::as_str)
+        .ok_or("Unknown root helper record")?;
+    if record
+        .get("ipv6")
+        .is_some_and(|value| !value.is_null() && !value.is_object())
+        || !hex_id(generation, 32)
+        || path.file_stem().and_then(|value| value.to_str()) != Some(generation)
+        || record.get("table").and_then(Value::as_str)
+            != Some(format!("centeral_vpn_{generation}").as_str())
+        || record.get("phase").and_then(Value::as_str) != Some("closed")
+        || record.get("host_dns_changed").and_then(Value::as_bool) != Some(false)
+        || record
+            .get("global_forwarding_changed")
+            .and_then(Value::as_bool)
+            != Some(false)
+    {
+        return Err("Original exit-helper cleanup must finish before client allocation; unknown records are preserved".into());
+    }
+    Ok(())
+}
+
 fn read_root_record(path: &Path) -> Result<Value, String> {
     trusted(path, false, Some(0o600))?;
     let file = File::from(
@@ -2102,6 +2111,214 @@ pub(super) fn hex_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn closed_exit_record(version: u8) -> (PathBuf, Value) {
+        let generation = "ab".repeat(16);
+        let path = PathBuf::from(format!("{generation}.json"));
+        let mut record = json!({
+            "version": version,
+            "generation": generation,
+            "interface": "tun7",
+            "interface_index": 17,
+            "table": format!("centeral_vpn_{generation}"),
+            "phase": "closed",
+            "invoking_uid": 1000,
+            "lease_id": vec![0xab; 16],
+            "host": "100.90.0.1",
+            "client": "100.90.0.2",
+            "owner_pid": 42,
+            "owner_start_ticks": 1,
+            "owner_boot_id": "fixture",
+            "namespace_device": 1,
+            "namespace_inode": 1,
+            "firewall_attempted": true,
+            "host_dns_changed": false,
+            "global_forwarding_changed": false
+        });
+        if version >= 2 {
+            record["request_nonce"] = json!(vec![0; 16]);
+        }
+        if version == 3 {
+            record["ipv6"] = json!({"host": "fd12::1", "client": "fd12::2"});
+        }
+        (path, record)
+    }
+
+    #[test]
+    fn closed_exit_guard_preserves_v1_v2_and_accepts_valid_v3() {
+        for version in 1..=3 {
+            let (path, record) = closed_exit_record(version);
+            let original = record.clone();
+            assert!(
+                validate_closed_exit_record(&path, &record).is_ok(),
+                "v{version}"
+            );
+            assert_eq!(record, original);
+        }
+        // The direct backend's v1 schema has no installed-helper UID/lease fields.
+        let direct = crate::linux::ExitCleanupJournal {
+            version: 1,
+            generation: "ab".repeat(16),
+            table: format!("centeral_vpn_{}", "ab".repeat(16)),
+            phase: "closed".into(),
+            interface: "tun7".into(),
+            interface_index: Some(17),
+            session_id: "retired-direct-session".into(),
+            owner_pid: 42,
+            owner_start_ticks: 1,
+            owner_boot_id: "fixture".into(),
+            host_dns_changed: false,
+            global_forwarding_changed: false,
+        };
+        let path = PathBuf::from(format!("{}.json", direct.generation));
+        assert!(validate_closed_exit_record(&path, &serde_json::to_value(direct).unwrap()).is_ok());
+        for version in [1, 2] {
+            let (path, mut record) = closed_exit_record(version);
+            record["ipv6"] = Value::Null;
+            if version == 1 {
+                record["request_nonce"] = Value::Null;
+            }
+            assert!(validate_closed_exit_record(&path, &record).is_ok());
+        }
+        for (host, client) in [
+            ("fc00::1", "fc00::2"),
+            (
+                "fdff:ffff:ffff:ffff:ffff:ffff:ffff:fffd",
+                "fdff:ffff:ffff:ffff:ffff:ffff:ffff:fffe",
+            ),
+        ] {
+            let (path, mut record) = closed_exit_record(3);
+            record["ipv6"] = json!({"host": host, "client": client});
+            assert!(validate_closed_exit_record(&path, &record).is_ok());
+        }
+    }
+
+    #[test]
+    fn closed_exit_guard_refuses_unsupported_versions_and_invalid_nonces() {
+        let (path, valid) = closed_exit_record(3);
+        for version in [
+            json!(0),
+            json!(4),
+            json!(256),
+            json!(true),
+            json!("3"),
+            json!(3.0),
+        ] {
+            let mut record = valid.clone();
+            record["version"] = version;
+            assert!(
+                validate_closed_exit_record(&path, &record).is_err(),
+                "{record}"
+            );
+        }
+        for version in [2, 3] {
+            let (path, valid) = closed_exit_record(version);
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove("request_nonce");
+            assert!(validate_closed_exit_record(&path, &missing).is_err());
+            for nonce in [
+                Value::Null,
+                json!(vec![0; 15]),
+                json!(vec![0; 17]),
+                json!(vec![256; 16]),
+                json!(vec![-1; 16]),
+                json!(vec![true; 16]),
+                json!(vec![1.0; 16]),
+                json!("0000000000000000"),
+            ] {
+                let mut record = valid.clone();
+                record["request_nonce"] = nonce;
+                assert!(
+                    validate_closed_exit_record(&path, &record).is_err(),
+                    "{record}"
+                );
+            }
+        }
+        let (path, mut legacy) = closed_exit_record(1);
+        legacy["request_nonce"] = json!(vec![0; 16]);
+        assert!(validate_closed_exit_record(&path, &legacy).is_err());
+    }
+
+    #[test]
+    fn closed_exit_guard_requires_exact_v3_pair_and_no_pair_in_v1_v2() {
+        let (path, valid) = closed_exit_record(3);
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("ipv6");
+        assert!(validate_closed_exit_record(&path, &missing).is_err());
+        for pair in [
+            Value::Null,
+            json!({"host": "fd12::1"}),
+            json!({"client": "fd12::2"}),
+            json!(["fd12::1", "fd12::2"]),
+            json!({"host": "fd12::1", "client": "fd12::2", "extra": 0}),
+            json!({"host": "2001:db8::1", "client": "2001:db8::2"}),
+            json!({"host": "fe80::1", "client": "fe80::2"}),
+            json!({"host": "fd12::", "client": "fd12::1"}),
+            json!({"host": "fd12::2", "client": "fd12::3"}),
+            json!({"host": "fd12::1", "client": "fd12::1"}),
+            json!({"host": "fd12::1", "client": "fd12::6"}),
+            json!({"host": "fd12::1", "client": "fd13::2"}),
+            json!({"host": "fd12::1", "client": "not-an-address"}),
+            json!({"host": "fd12::1", "client": "100.64.0.2"}),
+            json!({"host": "fd12::1%eth0", "client": "fd12::2"}),
+        ] {
+            let mut record = valid.clone();
+            record["ipv6"] = pair;
+            assert!(
+                validate_closed_exit_record(&path, &record).is_err(),
+                "{record}"
+            );
+        }
+        for version in [1, 2] {
+            let (path, mut record) = closed_exit_record(version);
+            record["ipv6"] = valid["ipv6"].clone();
+            assert!(validate_closed_exit_record(&path, &record).is_err());
+        }
+    }
+
+    #[test]
+    fn closed_exit_guard_retains_terminal_and_identity_checks() {
+        for version in 1..=3 {
+            let (path, valid) = closed_exit_record(version);
+            for (field, value) in [
+                ("generation", json!("cd".repeat(16))),
+                ("generation", json!("ab".repeat(15))),
+                ("generation", json!("zz".repeat(16))),
+                ("table", json!("centeral_vpn_foreign")),
+                ("phase", json!("ready")),
+                ("phase", json!("tun-closed-cleanup-pending")),
+                ("phase", json!("address6-dispatch-pending")),
+                ("host_dns_changed", json!(true)),
+                ("host_dns_changed", json!(0)),
+                ("global_forwarding_changed", json!(true)),
+                ("global_forwarding_changed", Value::Null),
+            ] {
+                let mut record = valid.clone();
+                record[field] = value;
+                assert!(
+                    validate_closed_exit_record(&path, &record).is_err(),
+                    "{record}"
+                );
+            }
+            for field in [
+                "version",
+                "generation",
+                "table",
+                "phase",
+                "host_dns_changed",
+                "global_forwarding_changed",
+            ] {
+                let mut record = valid.clone();
+                record.as_object_mut().unwrap().remove(field);
+                assert!(
+                    validate_closed_exit_record(&path, &record).is_err(),
+                    "{field}"
+                );
+            }
+            let wrong_path = PathBuf::from(format!("{}.json", "cd".repeat(16)));
+            assert!(validate_closed_exit_record(&wrong_path, &valid).is_err());
+        }
+    }
+
     fn offer() -> AllocatedClientPolicy {
         AllocatedClientPolicy {
             allocation_id: [7; 16],

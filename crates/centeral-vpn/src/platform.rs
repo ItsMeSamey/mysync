@@ -1326,22 +1326,35 @@ mod platform_tests {
     }
 }
 
+/// Shared schema compatibility for exit recovery and cross-role admission.
+pub(crate) fn validate_exit_journal_version(
+    version: u8,
+    request_nonce: Option<[u8; 16]>,
+    ipv6: Option<Ipv6Lease>,
+) -> std::result::Result<(), FailureCode> {
+    if !matches!(version, 1..=3)
+        || (version >= 2 && request_nonce.is_none())
+        || (version == 3) != ipv6.is_some()
+        || ipv6.is_some_and(|pair| pair.validate().is_err())
+        || (version == 1 && request_nonce.is_some())
+    {
+        return Err(FailureCode::CleanupPending);
+    }
+    Ok(())
+}
+
 fn validate_cleanup_journal(
     path: &Path,
     journal: &ExitCleanupJournal,
 ) -> std::result::Result<(), FailureCode> {
-    if !matches!(journal.version, 1..=3)
-        || (journal.version >= 2 && journal.request_nonce.is_none())
-        || (journal.version == 3) != journal.ipv6.is_some()
-        || journal.ipv6.is_some_and(|pair| pair.validate().is_err())
-        || (journal.version == 1 && journal.request_nonce.is_some())
-        || journal.generation
-            != journal
-                .lease_id
-                .0
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+    validate_exit_journal_version(journal.version, journal.request_nonce, journal.ipv6)?;
+    if journal.generation
+        != journal
+            .lease_id
+            .0
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
         || journal.generation.len() != 32
         || !journal.generation.bytes().all(|b| b.is_ascii_hexdigit())
         || journal.table != format!("centeral_vpn_{}", journal.generation)

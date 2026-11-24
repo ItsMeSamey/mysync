@@ -240,13 +240,14 @@ struct Original {
 /// No native task exists yet. Drop abandons this preparation and closes admission.
 /// This capability cannot send, poll or settle native writes.
 pub struct DeviceSubnetNativePrepared {
-    original: Option<Arc<Original>>,
+    original: Arc<Original>,
+    abandon_on_drop: bool,
 }
 impl Drop for DeviceSubnetNativePrepared {
     fn drop(&mut self) {
-        if let Some(original) = &self.original {
-            original.packet.request_stop();
-            original.writer.abandon_prepared();
+        if self.abandon_on_drop {
+            self.original.packet.request_stop();
+            self.original.writer.abandon_prepared();
         }
     }
 }
@@ -272,24 +273,17 @@ impl Drop for DeviceSubnetNativeCleanup {
 }
 impl DeviceSubnetNativePrepared {
     pub fn plan(&self) -> &DeviceSubnetNativePlan {
-        &self.original.as_ref().expect("owned preparation").plan
+        &self.original.plan
     }
     pub fn request_stop(&self) {
-        self.original
-            .as_ref()
-            .expect("owned preparation")
-            .packet
-            .request_stop();
+        self.original.packet.request_stop();
     }
     /// Retain the returned cleanup capability in the task owner before OS/task creation.
     /// Cancellation during validation leaves this Prepared capability safely droppable.
     pub async fn activate(
         mut self,
     ) -> Result<(DeviceSubnetNativeLease, DeviceSubnetNativeCleanup)> {
-        let original = self
-            .original
-            .as_ref()
-            .ok_or("Original native preparation consumed")?;
+        let original = &self.original;
         original.packet.validate_current().await?;
         {
             let mut ledger = original
@@ -303,12 +297,14 @@ impl DeviceSubnetNativePrepared {
             ledger.activate()?;
         }
         // No await between activation and delivery of both original capabilities.
-        let original = self.original.take().expect("validated preparation");
+        self.abandon_on_drop = false;
         Ok((
             DeviceSubnetNativeLease {
                 original: original.clone(),
             },
-            DeviceSubnetNativeCleanup { original },
+            DeviceSubnetNativeCleanup {
+                original: original.clone(),
+            },
         ))
     }
 }
@@ -359,11 +355,12 @@ impl DeviceSubnetPacketLease {
             *owned = Some(writer.clone());
         }
         Ok(DeviceSubnetNativePrepared {
-            original: Some(Arc::new(Original {
+            original: Arc::new(Original {
                 packet: self,
                 writer,
                 plan,
-            })),
+            }),
+            abandon_on_drop: true,
         })
     }
 }

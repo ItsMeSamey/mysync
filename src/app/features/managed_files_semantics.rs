@@ -466,28 +466,34 @@ pub fn resolve(ui: &UiState, state: &State, target: SemanticTarget) -> Option<Me
             let item = row(state, key)?;
             let action = match operation {
                 PeerOperation::Toggle => PeerAction::Toggle(Box::new(item.clone())),
-                other => {
+                PeerOperation::Inventory => {
                     let peer = state.peer_view(item)?;
-                    match other {
-                        PeerOperation::Inventory => PeerAction::Inventory {
-                            binding: Box::new(peer.binding.clone()),
-                            generation: peer.generation,
-                        },
-                        PeerOperation::Details => PeerAction::Details {
-                            binding: Box::new(peer.binding.clone()),
-                            generation: peer.generation,
-                        },
-                        PeerOperation::Select(target) => PeerAction::Select {
-                            binding: Box::new(peer.binding.clone()),
-                            generation: peer.generation,
-                            target: target.clone(),
-                        },
-                        PeerOperation::Check(target) => PeerAction::Check {
-                            binding: Box::new(peer.binding.clone()),
-                            generation: peer.generation,
-                            target: target.clone(),
-                        },
-                        PeerOperation::Toggle => unreachable!(),
+                    PeerAction::Inventory {
+                        binding: Box::new(peer.binding.clone()),
+                        generation: peer.generation,
+                    }
+                }
+                PeerOperation::Details => {
+                    let peer = state.peer_view(item)?;
+                    PeerAction::Details {
+                        binding: Box::new(peer.binding.clone()),
+                        generation: peer.generation,
+                    }
+                }
+                PeerOperation::Select(target) => {
+                    let peer = state.peer_view(item)?;
+                    PeerAction::Select {
+                        binding: Box::new(peer.binding.clone()),
+                        generation: peer.generation,
+                        target: target.clone(),
+                    }
+                }
+                PeerOperation::Check(target) => {
+                    let peer = state.peer_view(item)?;
+                    PeerAction::Check {
+                        binding: Box::new(peer.binding.clone()),
+                        generation: peer.generation,
+                        target: target.clone(),
                     }
                 }
             };

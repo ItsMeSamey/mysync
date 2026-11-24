@@ -148,6 +148,14 @@ fn windows_identity(request: &Request) -> WindowsUnderlayProviderIdentity {
     }
 }
 
+fn original_provider(request: &Request) -> WindowsProviderBinding {
+    serde_json::from_value(serde_json::json!({
+        "app_id": APP,
+        "identity": windows_identity(request),
+    }))
+    .unwrap()
+}
+
 async fn serve(
     listener: TcpListener,
     request: &Request,
@@ -425,7 +433,8 @@ async fn public_client_reports_windows_dns_policy_refusal_and_retires_without_ro
         request.access,
         ClientDnsPolicy::ExitOnly,
         expires,
-    );
+    )
+    .bind_original(&original_provider(&request));
     let journal = Arc::new(JournalProbe::default());
     let (_stop, user_stop) = watch::channel(false);
     let (_owner, owner_revoked) = watch::channel(None);
@@ -930,6 +939,7 @@ async fn public_client_can_attempt_routes_before_ready_and_joins_original_binary
         expires,
         PositiveActivation(state.clone()),
     )
+    .bind_original(&original_provider(&request))
     .with_signals(&signals);
     let journal = Arc::new(JournalProbe::default());
     let (result, ()) = tokio::time::timeout(Duration::from_secs(12), async {

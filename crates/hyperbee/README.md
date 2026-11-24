@@ -44,7 +44,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The compatibility baseline is JavaScript Hyperbee **2.27.3** with Hypercore
 **11.35.4**. New disk stores use HypercoreStorage/Corestore; legacy seven-file
-Hypercore stores remain readable.
+Hypercore stores remain readable. Corestore disk support requires the default
+`corestore` feature. With default features disabled, only legacy disk stores are
+supported and opening a Corestore directory returns an error without writing
+legacy files into it. The disk interoperability tests run in the Corestore
+feature graph in `scripts/test-holepunch-compat.sh`.
 
 - [x] full functional interoperability with JS Hyperbee files
 - [x] read, write, and delete operations

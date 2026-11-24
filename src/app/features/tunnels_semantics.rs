@@ -150,10 +150,15 @@ pub(super) fn admission_state(state: &State) -> AdmissionState {
 
 pub(super) fn invalidate_if_changed(state: &mut State, before: AdmissionState) {
     if before != admission_state(state) {
-        state.semantic_revision = state
-            .semantic_revision
-            .checked_add(1)
-            .expect("tunnel semantic revision exhausted");
+        match state.semantic_revision.checked_add(1) {
+            Some(revision) => state.semantic_revision = revision,
+            None => {
+                state.identity_exhausted = true;
+                state.error.get_or_insert_with(|| {
+                    "Tunnel view identity exhausted; new actions are disabled until the workspace restarts.".into()
+                });
+            }
+        }
     }
 }
 
@@ -170,7 +175,7 @@ pub(super) fn control_target(state: &State, message: &Message) -> Option<Semanti
     let Message::Action { epoch, command } = message else {
         return None;
     };
-    if *epoch != state.epoch {
+    if state.identity_exhausted || *epoch != state.epoch {
         return None;
     }
     let action = match command {
@@ -241,7 +246,8 @@ pub(super) fn control_metadata(state: &State, key: &str) -> Metadata {
 
 /// Caller also admits the current main window/page/modal and consumes its permit.
 pub fn resolve_semantic(state: &State, target: SemanticTarget) -> Option<Message> {
-    if target.account != account(state)
+    if state.identity_exhausted
+        || target.account != account(state)
         || target.epoch != state.epoch
         || target.revision != state.semantic_revision
     {
@@ -392,7 +398,10 @@ impl SemanticFieldTarget {
 }
 
 pub fn semantic_field_target(state: &State, field: SemanticFieldId) -> Option<SemanticFieldTarget> {
-    if state.desired.is_none() || !state.presentation_availability().connected || !state.draft_open
+    if state.identity_exhausted
+        || state.desired.is_none()
+        || !state.presentation_availability().connected
+        || !state.draft_open
     {
         return None;
     }

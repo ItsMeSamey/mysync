@@ -2,12 +2,15 @@
 """No-device regressions for the physical qualification safety boundary."""
 import importlib.util
 import json
+import io
 import shlex
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from contextlib import redirect_stdout
 
 SPEC = importlib.util.spec_from_file_location("android_proof", Path(__file__).with_name("android-proof.py"))
 proof = importlib.util.module_from_spec(SPEC)
@@ -268,6 +271,9 @@ class HostedImportTests(unittest.TestCase):
                  "sha256": proof.sha_path(source)}
         digest = hashlib.sha256(b"src/probe.rs\0" + bytes.fromhex(entry["sha256"])).hexdigest()
         state = {"head": "a" * 40, "source_sha256": digest, "source_files": 1}
+        state["source_repositories"] = {"centeral": dict(state), **{
+            name: {"head": "a" * 40, "source_sha256": hashlib.sha256().hexdigest(), "source_files": 0}
+            for name in ("centeralsync", "centeralssh")}}
         with patch.object(proof.Path, "cwd", return_value=local), \
                 patch.object(proof, "source_state", return_value=state):
             self.assertEqual(proof.verify_snapshot_locally({"files": [entry]}), state)
@@ -276,6 +282,324 @@ class HostedImportTests(unittest.TestCase):
                 proof.verify_snapshot_locally({"files": [entry]})
 
 
+
+
+class SourceGuardTests(unittest.TestCase):
+    """Real tiny Git siblings exercise receipts without a compiler or device."""
+    def setUp(self):
+        parent = Path(".tmp/quality-20261006")
+        parent.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(prefix="source-guard-unit-", dir=parent)
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        checkout = Path.cwd()
+        self.main = self.root / "centeral"
+        self.sources = {}
+        for project, name in (
+            ("centeral", "src/probe.rs"),
+            ("centeralsync", "android/app/src/main/java/SyncRepository.kt"),
+            ("centeralssh", "crates/process-wrap/src/lib.rs"),
+        ):
+            repo = self.root / project
+            source = repo / name
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"original source\n")
+            (repo / ".gitignore").write_text("/.tmp/\n/build/\n/target/\n")
+            self.git(repo, "init", "-q")
+            self.git(repo, "add", ".")
+            self.git(repo, "-c", "user.name=Offline Fixture", "-c", "user.email=fixture@example.invalid",
+                     "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture", "--no-gpg-sign")
+            self.sources[project] = source
+        cwd = patch.object(proof.Path, "cwd", return_value=self.main)
+        cwd.start()
+        self.addCleanup(cwd.stop)
+        self.android = object.__new__(proof.Android)
+        self.android.apk = self.main / ".tmp/app.apk"
+        self.android.apk.parent.mkdir()
+        self.android.apk.write_bytes(b"synthetic apk")
+        self.android.receipt = self.main / ".tmp/build.json"
+        self.android.evidence = self.main / ".tmp/evidence"
+        self.test_executable = self.main / ".tmp/artifacts/live_android_pairing"
+        self.test_receipt = self.main / ".tmp/test-build.json"
+        self.executable_relative = str(self.test_executable.relative_to(checkout))
+        environment = patch.dict(proof.os.environ, {
+            "CENTERAL_ANDROID_TEST_EXECUTABLE": self.executable_relative,
+            "CENTERAL_ANDROID_TEST_BUILD_RECEIPT": str(self.test_receipt.relative_to(checkout)),
+            "CENTERAL_ANDROID_RUNNING_TEST_EXECUTABLE": self.executable_relative,
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        remote = patch.object(self.android, "remote", side_effect=[
+            subprocess.CompletedProcess([], 0, b"package:/data/app/fixture/base.apk\n", b""),
+            subprocess.CompletedProcess([], 0, b"synthetic apk", b""),
+        ])
+        self.remote = remote.start()
+        self.addCleanup(remote.stop)
+
+    def git(self, repo, *arguments):
+        return subprocess.run(["git", *arguments], cwd=repo, check=True,
+                              capture_output=True, timeout=10).stdout
+
+    def record_build(self, code="pass"):
+        # A harmless child stands in for the actual build command, never Cargo/Gradle.
+        with patch.object(proof.sys, "argv", ["android-proof.py", "record-build", "--",
+                                              sys.executable, "-c", code]), \
+                patch.object(proof, "locations", return_value=(self.android.apk, self.android.receipt,
+                                                              self.android.evidence)), \
+                redirect_stdout(io.StringIO()):
+            proof.main()
+
+    def record_test_build(self, after_stage=""):
+        code = (f"from pathlib import Path; p = Path({str(self.test_executable)!r}); "
+                "p.parent.mkdir(parents=True, exist_ok=True); "
+                "p.write_bytes(b'synthetic physical test'); p.chmod(0o700); " + after_stage)
+        with patch.object(proof.sys, "argv", ["android-proof.py", "record-test-build", "--",
+                                              sys.executable, "-c", code]), \
+                redirect_stdout(io.StringIO()):
+            proof.main()
+
+    def test_successful_receipt_covers_all_siblings_and_user_zero_apk(self):
+        self.record_build()
+        self.record_test_build()
+        receipt = self.android.build_guard()
+        self.assertEqual(set(receipt["source_repositories"]), set(proof.SOURCE_PROJECTS))
+        self.assertEqual(receipt["source_repositories"]["centeral"],
+                         {key: receipt[key] for key in ("head", "source_sha256", "source_files")})
+        self.assertEqual(self.remote.call_args_list[0].args[0],
+                         ["pm", "path", "--user", "0", proof.PACKAGE])
+        self.assertEqual(receipt["physical_test_build"]["physical_test_sha256"],
+                         proof.sha_path(self.test_executable))
+
+    def test_each_sibling_edit_addition_and_deletion_invalidates_receipt_before_adb(self):
+        self.record_build()
+        before = proof.source_state()
+        for project in ("centeralsync", "centeralssh"):
+            source = self.sources[project]
+            original = source.read_bytes()
+            extra = source.with_name("extra-source.rs")
+            for change in ("edit", "add", "delete"):
+                with self.subTest(project=project, change=change):
+                    if change == "edit":
+                        source.write_bytes(b"changed source")
+                    elif change == "add":
+                        extra.write_bytes(b"new compiled source")
+                    else:
+                        source.unlink()
+                    self.assertEqual(proof.source_state()["source_sha256"], before["source_sha256"])
+                    with self.assertRaisesRegex(RuntimeError, "stale"):
+                        self.android.build_guard()
+                    self.remote.assert_not_called()
+                    source.write_bytes(original)
+                    if extra.exists():
+                        extra.unlink()
+
+    def test_sibling_change_during_build_does_not_write_receipt(self):
+        for project in ("centeralsync", "centeralssh"):
+            with self.subTest(project=project):
+                source = self.sources[project]
+                original = source.read_bytes()
+                with self.assertRaisesRegex(RuntimeError, "source changed during"):
+                    self.record_build(f"from pathlib import Path; Path({str(source)!r}).write_bytes(b'changed')")
+                self.assertFalse(self.android.receipt.exists())
+                source.write_bytes(original)
+
+    def test_failed_build_does_not_write_receipt(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.record_build("raise SystemExit(7)")
+        self.assertFalse(self.android.receipt.exists())
+
+    def test_legacy_main_only_receipt_is_rejected_before_adb(self):
+        self.record_build()
+        receipt = json.loads(self.android.receipt.read_text())
+        del receipt["source_repositories"]
+        proof.write_json(self.android.receipt, receipt)
+        with self.assertRaisesRegex(RuntimeError, "stale"):
+            self.android.build_guard()
+        self.remote.assert_not_called()
+
+    def test_final_guard_rejects_sibling_change_without_success_evidence(self):
+        self.record_build()
+        receipt = json.loads(self.android.receipt.read_text())
+        proof.write_json(self.android.evidence / "preflight.json", {"build": receipt})
+        self.sources["centeralsync"].write_bytes(b"changed after preflight")
+        with patch.object(proof, "Android", return_value=self.android), \
+                patch.object(proof.sys, "argv", ["android-proof.py", "verify"]), \
+                self.assertRaisesRegex(RuntimeError, "stale"):
+            proof.main()
+        self.assertFalse((self.android.evidence / "source-guard.json").exists())
+        self.remote.assert_not_called()
+
+    def test_missing_or_symlinked_sibling_is_not_silently_omitted(self):
+        sibling = self.root / "centeralsync"
+        moved = self.root / "moved-sync"
+        sibling.rename(moved)
+        with self.assertRaisesRegex(RuntimeError, "source repository"):
+            proof.source_state()
+        sibling.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "source repository"):
+            proof.source_state()
+
+    def test_generated_outputs_do_not_change_source_fingerprints(self):
+        before = proof.source_state()
+        for project in proof.SOURCE_PROJECTS:
+            for name in (".tmp/evidence.json", "build/output.bin", "target/debug/output.bin"):
+                output = self.root / project / name
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_bytes(b"generated")
+        self.assertEqual(proof.source_state(), before)
+
+    def test_hosted_snapshot_rejects_extra_sibling_source_inventory(self):
+        entries = []
+        for project in proof.SOURCE_PROJECTS:
+            repo = self.root / project
+            for name in self.git(repo, "ls-files").decode().splitlines():
+                path = repo / name
+                entries.append({"path": project + "/" + name, "bytes": path.stat().st_size,
+                                "sha256": proof.sha_path(path)})
+        manifest = {"files": entries}
+        self.assertEqual(proof.verify_snapshot_locally(manifest), proof.source_state())
+        (self.root / "centeralsync/extra.kt").write_bytes(b"not in compiled snapshot")
+        with self.assertRaisesRegex(RuntimeError, "inventory differs.*centeralsync"):
+            proof.verify_snapshot_locally(manifest)
+
+    def test_activity_start_is_pinned_to_user_zero(self):
+        self.android.evidence.mkdir()
+        with patch.object(self.android, "remote", return_value=
+                          subprocess.CompletedProcess([], 0, b"Status: ok\n", b"")) as remote:
+            self.android.begin("bootstrap")
+        self.assertEqual(remote.call_args.args[0][:7],
+                         ["am", "start", "--user", "0", "-W", "-n", proof.PACKAGE + "/.DebugCommandActivity"])
+
+    def test_failed_test_build_cannot_record_staged_output(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.record_test_build("raise SystemExit(7)")
+        self.assertFalse(self.test_receipt.exists())
+
+    def test_preexisting_staged_test_is_not_recertified(self):
+        self.record_test_build()
+        before = self.test_receipt.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "stale output"):
+            self.record_test_build()
+        self.assertEqual(self.test_receipt.read_bytes(), before)
+
+    def test_test_build_detects_each_sibling_change_during_command(self):
+        for project in proof.SOURCE_PROJECTS:
+            with self.subTest(project=project):
+                source = self.sources[project]
+                original = source.read_bytes()
+                with self.assertRaisesRegex(RuntimeError, "source changed during physical"):
+                    self.record_test_build(f"Path({str(source)!r}).write_bytes(b'changed')")
+                self.assertFalse(self.test_receipt.exists())
+                self.test_executable.unlink()
+                source.write_bytes(original)
+
+    def test_fresh_apk_cannot_use_test_built_from_old_sibling_source(self):
+        self.record_test_build()
+        self.sources["centeralsync"].write_bytes(b"new source for apk")
+        self.record_build()
+        with self.assertRaisesRegex(RuntimeError, "stale.*physical test"):
+            self.android.build_guard()
+        self.remote.assert_not_called()
+
+    def test_missing_and_legacy_test_receipts_fail_before_adb(self):
+        self.record_build()
+        with self.assertRaises(FileNotFoundError):
+            self.android.build_guard()
+        self.record_test_build()
+        record = json.loads(self.test_receipt.read_text())
+        del record["source_repositories"]
+        proof.write_json(self.test_receipt, record)
+        with self.assertRaisesRegex(RuntimeError, "stale.*physical test"):
+            self.android.build_guard()
+        self.remote.assert_not_called()
+
+    def test_running_executable_must_be_reported_independently_of_staging_selection(self):
+        self.record_build()
+        self.record_test_build()
+        with patch.dict(proof.os.environ):
+            del proof.os.environ["CENTERAL_ANDROID_RUNNING_TEST_EXECUTABLE"]
+            with self.assertRaises(KeyError):
+                self.android.build_guard()
+        self.remote.assert_not_called()
+
+    def test_different_running_path_is_rejected_even_with_identical_bytes(self):
+        self.record_build()
+        self.record_test_build()
+        other = self.test_executable.with_name("other-test")
+        other.write_bytes(self.test_executable.read_bytes())
+        other.chmod(0o700)
+        with patch.dict(proof.os.environ, {
+                "CENTERAL_ANDROID_RUNNING_TEST_EXECUTABLE": str(Path(self.executable_relative).with_name("other-test"))}), \
+                self.assertRaisesRegex(RuntimeError, "running physical test differs"):
+            self.android.build_guard()
+        self.remote.assert_not_called()
+
+    def test_replaced_executable_fails_final_guard_without_completion_evidence(self):
+        self.record_build()
+        self.record_test_build()
+        before = self.android.build_guard()
+        proof.write_json(self.android.evidence / "preflight.json", {"build": before})
+        self.remote.reset_mock()
+        self.test_executable.write_bytes(b"replacement executable")
+        with patch.object(proof, "Android", return_value=self.android), \
+                patch.object(proof.sys, "argv", ["android-proof.py", "verify"]), \
+                self.assertRaisesRegex(RuntimeError, "running physical test differs"):
+            proof.main()
+        self.assertFalse((self.android.evidence / "source-guard.json").exists())
+        self.remote.assert_not_called()
+
+    def test_final_guard_rejects_replaced_test_receipt_even_for_identical_binary(self):
+        self.record_build()
+        self.record_test_build()
+        before = self.android.build_guard()
+        proof.write_json(self.android.evidence / "preflight.json", {"build": before})
+        record = json.loads(self.test_receipt.read_text())
+        record["built_at_unix"] += 1
+        proof.write_json(self.test_receipt, record)
+        self.remote.side_effect = [
+            subprocess.CompletedProcess([], 0, b"package:/data/app/fixture/base.apk\n", b""),
+            subprocess.CompletedProcess([], 0, b"synthetic apk", b""),
+        ]
+        with patch.object(proof, "Android", return_value=self.android), \
+                patch.object(proof.sys, "argv", ["android-proof.py", "verify"]), \
+                self.assertRaisesRegex(RuntimeError, "build evidence changed"):
+            proof.main()
+        self.assertFalse((self.android.evidence / "source-guard.json").exists())
+
+    def test_test_executable_rejects_escape_symlink_directory_and_nonexecutable(self):
+        for path in ("../outside", str(self.test_executable), "src/probe.rs"):
+            with self.subTest(path=path), self.assertRaises(RuntimeError):
+                proof.checked_test_executable(path)
+        self.test_executable.parent.mkdir()
+        self.test_executable.symlink_to(self.sources["centeral"])
+        with self.assertRaisesRegex(RuntimeError, "symlink"):
+            proof.checked_test_executable(self.executable_relative)
+        self.test_executable.unlink()
+        self.test_executable.mkdir()
+        with self.assertRaisesRegex(RuntimeError, "regular executable"):
+            proof.checked_test_executable(self.executable_relative)
+        self.test_executable.rmdir()
+        self.test_executable.write_bytes(b"not executable")
+        self.test_executable.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, "regular executable"):
+            proof.checked_test_executable(self.executable_relative)
+
+    def test_hosted_guard_uses_authenticated_executable_without_local_receipt(self):
+        self.record_build()
+        self.record_test_build()
+        test_build = json.loads(self.test_receipt.read_text())
+        self.test_receipt.unlink()
+        hosted = json.loads(self.android.receipt.read_text())
+        hosted.update(kind="imported-hosted-build", evidence_checks=[], verified_downloads=[],
+                      physical_test_executable=test_build["physical_test_executable"],
+                      physical_test_sha256=test_build["physical_test_sha256"])
+        proof.write_json(self.android.receipt, hosted)
+        self.assertEqual(self.android.build_guard(), hosted)
+        self.remote.reset_mock()
+        self.test_executable.write_bytes(b"replaced hosted executable")
+        with self.assertRaisesRegex(RuntimeError, "running physical test differs"):
+            self.android.build_guard()
+        self.remote.assert_not_called()
 
 
 class RemoteStatusTests(unittest.TestCase):
@@ -304,8 +628,8 @@ class RemoteStatusTests(unittest.TestCase):
             self.assertEqual(argv[4:7], ["-T", "-e", "none"])
         command = shlex.split(argv[-1])
         if command[:1] == ["run-as"]:
-            self.assertEqual(command[1], proof.PACKAGE)
-            command = command[2:]
+            self.assertEqual(command[:4], ["run-as", proof.PACKAGE, "--user", "0"])
+            command = command[4:]
         result = self.real_run(["sh", "-c", shlex.join(command)], input=input,
                                capture_output=True, timeout=2, cwd=self.root)
         if protocol != "shell":

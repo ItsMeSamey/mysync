@@ -17,6 +17,14 @@ import java.net.InetAddress
 
 internal fun endpointDnsUpstreamAvailable(sdk: Int = Build.VERSION.SDK_INT) = sdk >= 29
 
+/** Keep the SDK boundary at invocation, including calls made by a deferred query factory. */
+internal fun newEndpointDnsCall(network: Network): EndpointDnsCall {
+    if (Build.VERSION.SDK_INT >= 29) {
+        return EndpointDnsApi29.newCall(network)
+    }
+    throw IllegalStateException("Device-name DNS requires Android 10 or later; device routing can still be used without it")
+}
+
 internal fun snapshotEndpointDnsLink(source: LinkProperties): LinkProperties {
     val parcel = Parcel.obtain()
     try {
@@ -77,7 +85,7 @@ internal class AndroidEndpointDnsUpstream private constructor(
             check(ownerOpen())
             check(Build.VERSION.SDK_INT >= 29)
             queries = EndpointDnsQueries(
-                newCall = { EndpointDnsApi29.newCall(network) },
+                newCall = { newEndpointDnsCall(network) },
                 requireCurrent = { requireOwner(); underlay.requireCurrent() },
                 isOpen = { ownerOpen() && underlay.isOpen() },
             )

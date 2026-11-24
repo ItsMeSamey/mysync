@@ -274,7 +274,7 @@ pub(super) fn exchange(raw: &str) -> Result<String> {
             }
         },
         Operation::Configure {} | Operation::Stop {} => {
-            unreachable!("handled before mutable exchange")
+            return Err("DNS lifecycle operation cannot enter a packet exchange".into());
         }
     };
     // Returned bytes remain observations: the original Kotlin writer fences

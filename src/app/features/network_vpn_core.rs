@@ -1432,8 +1432,11 @@ impl Actor {
                 centeral_vpn::helper_host::HostPhase::Stopped => HostPhase::Disabled,
             };
         }
-        if self.host_join.as_ref().is_some_and(JoinHandle::is_finished) {
-            let result = self.host_join.take().expect("checked host join").await;
+        if let Some(task) = self.host_join.as_mut()
+            && task.is_finished()
+        {
+            let result = task.await;
+            self.host_join = None;
             match result {
                 Ok((host, Ok(()))) if host.is_quiescent() => {
                     self.host_dns_binding = None;
@@ -1509,14 +1512,10 @@ impl Actor {
     }
 
     async fn retry_persisted_host(&mut self) -> Result<(), String> {
-        if self.host_recovery_owner.is_some() {
+        if let Some(owner) = self.host_recovery_owner.as_mut() {
             if !self.host_recovery_wait_failed {
                 return Ok(());
             }
-            let owner = self
-                .host_recovery_owner
-                .as_mut()
-                .expect("checked recovery owner");
             if !owner
                 .join_after_worker_failure(tokio::time::Instant::now() + Duration::from_millis(10))
                 .await?

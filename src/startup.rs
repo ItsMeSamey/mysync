@@ -984,10 +984,12 @@ mod tests {
         assert!(!state.app.high_contrast);
         assert!(!state.app.reduced_motion);
         assert_eq!(state.app.accent, failed_accent);
-        assert_eq!(
-            theme(&state).palette().background,
-            iced::theme::Palette::DARK.background
-        );
+        // Startup uses the authored workspace palette while preserving the
+        // system accent; high-contrast overrides were checked above.
+        let palette = theme(&state).palette();
+        assert_eq!(palette.background, iced::Color::from_rgb8(0x10, 0x1b, 0x20));
+        assert_eq!(palette.text, iced::Color::from_rgb8(0xe7, 0xf0, 0xef));
+        assert_eq!(palette.primary, failed_accent);
         assert!(state.deferred_boot.is_none());
         assert_eq!(started.load(Ordering::SeqCst), 0);
         assert!(!state.app.service_starting);

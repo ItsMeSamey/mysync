@@ -497,6 +497,106 @@ async fn suspended_transport_closes_admission_with_full_event_queue() {
     wait_disconnected(&first, peer).await;
 }
 
+#[cfg(feature = "physical-android-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qualification_shutdown_waits_for_real_connection_child_backpressure() {
+    let (mut first, mut second) = connected_pair().await;
+    let first_key = first.local_public_key();
+    let second_key = second.local_public_key();
+    let outcome = timeout(Duration::from_secs(20), async {
+        // Real encrypted traffic holds every admission permit for this peer.
+        // No consumer is running yet, so its final Disconnected cannot enqueue.
+        for sequence in 0..PEER_INCOMING_SLOTS {
+            second
+                .send(first_key, (sequence as u64).to_le_bytes().to_vec())
+                .await?;
+        }
+        while first.incoming.lock().await.len() != PEER_INCOMING_SLOTS {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let mut preparing = Box::pin(first.prepare_qualification_shutdown());
+        tokio::select! {
+            biased;
+            result = &mut preparing => {
+                return Err(format!("qualification ended before releasing event capacity: {result:?}"));
+            }
+            _ = async {
+                loop {
+                    if first.orderly_test_shutdown.lock().await.destroy_result == Some(Ok(())) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            } => {}
+        }
+        if first.connection_task.is_finished()
+            || first.incoming.lock().await.len() != PEER_INCOMING_SLOTS
+        {
+            return Err("fixture lost the blocked original connection child".into());
+        }
+        // Cancel only the readiness waiter after observing the successful real
+        // destroy receipt. Retry must retain that receipt and the same tasks.
+        drop(preparing);
+        let (prepared, drained) = tokio::join!(first.prepare_qualification_shutdown(), async {
+            let mut frames = 0usize;
+            let mut disconnected = false;
+            while let Some(event) = first.receive().await {
+                match event {
+                    NetworkEvent::Frame { peer, bytes, .. } => {
+                        if peer != second_key
+                            || bytes != (frames as u64).to_le_bytes()
+                            || disconnected
+                        {
+                            return Err("accepted encrypted frames changed during shutdown".to_owned());
+                        }
+                        frames += 1;
+                    }
+                    NetworkEvent::Disconnected { peer, .. }
+                        if peer == second_key && !disconnected =>
+                    {
+                        disconnected = true;
+                    }
+                    _ => return Err("unexpected shutdown lifecycle event".to_owned()),
+                }
+            }
+            if frames != PEER_INCOMING_SLOTS || !disconnected {
+                return Err("shutdown lost accepted frames or final Disconnected".to_owned());
+            }
+            Ok(())
+        });
+        prepared?;
+        drained?;
+        Ok::<(), String>(())
+    })
+    .await;
+
+    // Always attempt ordinary cleanup of both real peers before asserting the
+    // regression result. A failed/timed-out cleanup never becomes a test pass.
+    async fn finish(swarm: &mut Arc<Swarm>) -> Result<(), String> {
+        let (prepared, ()) = tokio::join!(swarm.prepare_qualification_shutdown(), async {
+            while swarm.receive().await.is_some() {}
+        });
+        prepared?;
+        let exclusive =
+            Arc::get_mut(swarm).ok_or("qualification fixture retains another network owner")?;
+        exclusive.join_qualification_shutdown().await
+    }
+    let first_cleanup = timeout(Duration::from_secs(10), finish(&mut first)).await;
+    let second_cleanup = timeout(Duration::from_secs(10), finish(&mut second)).await;
+    assert!(
+        matches!(&first_cleanup, Ok(Ok(()))),
+        "first cleanup: {first_cleanup:?}"
+    );
+    assert!(
+        matches!(&second_cleanup, Ok(Ok(()))),
+        "second cleanup: {second_cleanup:?}"
+    );
+    assert!(
+        matches!(&outcome, Ok(Ok(()))),
+        "backpressure proof: {outcome:?}"
+    );
+}
+
 #[tokio::test]
 async fn generation_pinned_send_rejects_replacement_before_queueing() {
     let swarm = local_swarm().await;
@@ -535,6 +635,15 @@ async fn generation_pinned_send_rejects_replacement_before_queueing() {
 
 #[tokio::test]
 async fn byte_budget_wait_does_not_move_send_to_replacement_generation() {
+    check_byte_budget_wait_on_replacement(false).await;
+}
+
+#[tokio::test]
+async fn retiring_writer_cancels_send_waiting_for_shared_bytes() {
+    check_byte_budget_wait_on_replacement(true).await;
+}
+
+async fn check_byte_budget_wait_on_replacement(retire_writer: bool) {
     let swarm = local_swarm().await;
     let peer = [22; 32];
     let (sender, mut old_outgoing) = mpsc::channel(1);
@@ -580,13 +689,19 @@ async fn byte_budget_wait_does_not_move_send_to_replacement_generation() {
             _generation_lifetime: generation_lifetime,
         },
     );
-    drop(budget);
-    assert!(
-        timeout(Duration::from_secs(1), &mut send)
-            .await
-            .unwrap()
-            .is_err()
-    );
+    if retire_writer {
+        // Other peers may hold the global byte budget past this writer's exit.
+        old_outgoing.close();
+    } else {
+        drop(budget);
+    }
+    let error = timeout(Duration::from_secs(1), &mut send)
+        .await
+        .expect("send must finish when its writer retires or budget returns")
+        .unwrap_err();
+    if retire_writer {
+        assert_eq!(error, "peer connection closed");
+    }
     assert!(matches!(
         old_outgoing.try_recv(),
         Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected)

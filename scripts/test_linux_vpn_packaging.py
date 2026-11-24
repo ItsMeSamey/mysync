@@ -89,7 +89,155 @@ class SubnetPolicyTests(unittest.TestCase):
         self.assertEqual(INSTALL.FILES[helper], (Path(self.helper_path()), 0o755))
 
 
-class SubnetJournalTests(unittest.TestCase):
+class AllocationJournalScanCases:
+    @contextlib.contextmanager
+    def fixture(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory = root / self.directory_name; directory.mkdir(mode=0o700)
+            allocation = directory / ("01" * 16); allocation.mkdir(mode=0o700)
+            terminal = allocation / "closed.json"
+            fd = os.open(terminal, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(json.dumps(self.record()).encode())
+            real_fstat = os.fstat
+            def directory_check(path, **kwargs):
+                self.assertTrue(path == root or root in path.parents)
+                item = path.lstat()
+                if not stat.S_ISDIR(item.st_mode) or item.st_uid != os.getuid() or item.st_mode & 0o022:
+                    raise ValueError("Untrusted temporary directory")
+            def file_check(path, mode=None):
+                directory_check(path.parent)
+                item = path.lstat()
+                if (not stat.S_ISREG(item.st_mode) or item.st_uid != os.getuid() or item.st_nlink != 1
+                        or mode is not None and stat.S_IMODE(item.st_mode) != mode):
+                    raise ValueError("Untrusted temporary file")
+            def root_owned_fd(fd):
+                item = real_fstat(fd)
+                return SimpleNamespace(**{key: 0 if key == "st_uid" else getattr(item, key) for key in
+                    ("st_uid", "st_mode", "st_nlink", "st_size", "st_dev", "st_ino", "st_mtime_ns", "st_ctime_ns")})
+            # Only root ownership/ancestor trust is modeled for this test's own
+            # temporary tree; modes/types/link counts/descriptor reads remain real.
+            with mock.patch.object(INSTALL, "RUNTIME", root), \
+                    mock.patch.object(INSTALL, "trusted_directory", side_effect=directory_check), \
+                    mock.patch.object(INSTALL, "trusted_file", side_effect=file_check), \
+                    mock.patch.object(INSTALL.os, "fstat", side_effect=root_owned_fd):
+                yield root, directory, allocation, terminal
+
+    def test_terminal_metadata_rejects_foreign_owner_links_modes_and_types(self):
+        base = {"st_uid": 0, "st_mode": stat.S_IFREG | 0o600, "st_nlink": 1, "st_size": 128}
+        INSTALL.terminal_record_metadata(SimpleNamespace(**base))
+        for key, value in (("st_uid", 1), ("st_nlink", 2), ("st_size", 32769),
+                           ("st_mode", stat.S_IFREG | 0o644), ("st_mode", stat.S_IFIFO | 0o600)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                INSTALL.terminal_record_metadata(SimpleNamespace(**{**base, key: value}))
+
+    def test_closed_inventory_preserves_all_existing_journal_bytes(self):
+        with self.fixture() as (root, directory, allocation, terminal):
+            history = allocation / "0001-operation.json"
+            history.write_bytes(b'{"operation":"Close"}')
+            before = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+            INSTALL.confirm_journals_closed()
+            self.assertEqual(before, {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()})
+
+    def test_missing_truncated_oversized_duplicate_and_unknown_state_is_preserved(self):
+        for payload in (b"{", b" " * 32769, b'{"format":"one","format":"two"}'):
+            with self.subTest(payload=payload[:20]), self.fixture() as (_, _, _, terminal):
+                terminal.write_bytes(payload)
+                with self.assertRaises((ValueError, OSError)):
+                    INSTALL.confirm_journals_closed()
+                self.assertEqual(terminal.read_bytes(), payload)
+        with self.fixture() as (root, directory, allocation, terminal):
+            terminal.unlink()
+            with self.assertRaises(FileNotFoundError):
+                INSTALL.confirm_journals_closed()
+            self.assertFalse(terminal.exists())
+        with self.fixture() as (root, directory, allocation, terminal):
+            unknown = directory / "unknown"; unknown.mkdir(mode=0o700)
+            with self.assertRaises(ValueError):
+                INSTALL.confirm_journals_closed()
+            self.assertTrue(unknown.exists()); self.assertTrue(terminal.exists())
+        with self.fixture() as (root, directory, allocation, terminal):
+            unknown = root / "another-helper-state"; unknown.mkdir(mode=0o700)
+            with self.assertRaises(ValueError):
+                INSTALL.confirm_journals_closed()
+            self.assertTrue(unknown.exists())
+
+    def test_symlink_hardlink_fifo_and_wrong_directory_mode_are_refused(self):
+        for kind in ("symlink", "hardlink", "fifo", "wide-file", "wide-directory", "symlink-directory"):
+            with self.subTest(kind=kind), self.fixture() as (_, directory, allocation, terminal):
+                if kind in ("symlink", "hardlink"):
+                    retained = allocation / "retained.json"; terminal.rename(retained)
+                    if kind == "symlink": terminal.symlink_to(retained.name)
+                    else: os.link(retained, terminal)
+                elif kind == "fifo":
+                    terminal.unlink(); os.mkfifo(terminal, 0o600)
+                elif kind == "wide-file":
+                    terminal.chmod(0o644)
+                elif kind == "wide-directory":
+                    wide = directory / ("02" * 16)
+                    wide.mkdir()
+                    wide.chmod(0o755)
+                else:
+                    linked = directory / ("02" * 16); linked.symlink_to(allocation.name, target_is_directory=True)
+                with self.assertRaises((ValueError, OSError)):
+                    INSTALL.confirm_journals_closed()
+                self.assertTrue(terminal.exists() or terminal.is_symlink())
+
+    def test_opened_replacement_is_not_adopted(self):
+        with self.fixture() as (_, _, allocation, terminal):
+            replacement = allocation / "replacement.json"
+            fd = os.open(replacement, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream: stream.write(terminal.read_bytes())
+            real_open = os.open
+            def replaced(path, flags, *args, **kwargs):
+                return real_open(replacement if path == terminal else path, flags, *args, **kwargs)
+            with mock.patch.object(INSTALL.os, "open", side_effect=replaced), self.assertRaises(ValueError):
+                INSTALL.confirm_journals_closed()
+            self.assertEqual(terminal.read_bytes(), replacement.read_bytes())
+
+    def test_inventory_checks_each_allocation_and_stops_at_helper_bound(self):
+        with self.fixture() as (_, directory, allocation, _):
+            original_iterdir = Path.iterdir
+            for count in (1024, 1025):
+                def entries(path):
+                    if path == directory:
+                        return iter([allocation] * count)
+                    return original_iterdir(path)
+                with self.subTest(count=count), mock.patch.object(Path, "iterdir", entries), \
+                        mock.patch.object(INSTALL, "read_terminal_record", return_value=self.record()) as read:
+                    if count == 1024:
+                        INSTALL.confirm_journals_closed()
+                    else:
+                        with self.assertRaises(ValueError):
+                            INSTALL.confirm_journals_closed()
+                    self.assertEqual(read.call_count, 1024)
+
+    def test_scan_rechecks_descriptor_ownership_and_stability(self):
+        for change in ("foreign-owner", "changed-during-read"):
+            with self.subTest(change=change), self.fixture() as (_, _, _, terminal):
+                payload = terminal.read_bytes()
+                current_stat = INSTALL.os.fstat
+                calls = 0
+
+                def changed_stat(fd):
+                    nonlocal calls
+                    item = current_stat(fd)
+                    calls += 1
+                    if change == "foreign-owner":
+                        item.st_uid = 1
+                    elif calls == 2:
+                        item.st_ctime_ns += 1
+                    return item
+
+                with mock.patch.object(INSTALL.os, "fstat", side_effect=changed_stat), self.assertRaises(ValueError):
+                    INSTALL.confirm_journals_closed()
+                self.assertEqual(terminal.read_bytes(), payload)
+
+
+class SubnetJournalTests(AllocationJournalScanCases, unittest.TestCase):
+    directory_name = "subnet-consumers"
+
     def record(self, role="consumer"):
         return {"format": "centeral.mesh.subnet.consumer.v1", "network_closed": True, "spec": {
             "family": "centeral.mesh.subnet.helper.v1", "allocation": [1] * 16, "role": role,
@@ -142,123 +290,96 @@ class SubnetJournalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             INSTALL.validate_subnet_terminal(self.record(), "02" * 16)
 
-    @contextlib.contextmanager
-    def fixture(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            directory = root / "subnet-consumers"; directory.mkdir(mode=0o700)
-            allocation = directory / ("01" * 16); allocation.mkdir(mode=0o700)
-            terminal = allocation / "closed.json"
-            fd = os.open(terminal, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(json.dumps(self.record()).encode())
-            real_fstat = os.fstat
-            def directory_check(path, **kwargs):
-                self.assertTrue(path == root or root in path.parents)
-                item = path.lstat()
-                if not stat.S_ISDIR(item.st_mode) or item.st_uid != os.getuid() or item.st_mode & 0o022:
-                    raise ValueError("Untrusted temporary directory")
-            def file_check(path, mode=None):
-                directory_check(path.parent)
-                item = path.lstat()
-                if (not stat.S_ISREG(item.st_mode) or item.st_uid != os.getuid() or item.st_nlink != 1
-                        or mode is not None and stat.S_IMODE(item.st_mode) != mode):
-                    raise ValueError("Untrusted temporary file")
-            def root_owned_fd(fd):
-                item = real_fstat(fd)
-                return SimpleNamespace(**{key: 0 if key == "st_uid" else getattr(item, key) for key in
-                    ("st_uid", "st_mode", "st_nlink", "st_size", "st_dev", "st_ino", "st_mtime_ns", "st_ctime_ns")})
-            # Only root ownership/ancestor trust is modeled for this test's own
-            # temporary tree; modes/types/link counts/descriptor reads remain real.
-            with mock.patch.object(INSTALL, "RUNTIME", root), \
-                    mock.patch.object(INSTALL, "trusted_directory", side_effect=directory_check), \
-                    mock.patch.object(INSTALL, "trusted_file", side_effect=file_check), \
-                    mock.patch.object(INSTALL.os, "fstat", side_effect=root_owned_fd):
-                yield root, directory, allocation, terminal
 
-    def test_terminal_metadata_rejects_foreign_owner_links_modes_and_types(self):
-        base = {"st_uid": 0, "st_mode": stat.S_IFREG | 0o600, "st_nlink": 1, "st_size": 128}
-        INSTALL.subnet_record_metadata(SimpleNamespace(**base))
-        for key, value in (("st_uid", 1), ("st_nlink", 2), ("st_size", 32769),
-                           ("st_mode", stat.S_IFREG | 0o644), ("st_mode", stat.S_IFIFO | 0o600)):
-            with self.subTest(key=key), self.assertRaises(ValueError):
-                INSTALL.subnet_record_metadata(SimpleNamespace(**{**base, key: value}))
+class MeshJournalTests(AllocationJournalScanCases, unittest.TestCase):
+    directory_name = "mesh-hosts"
 
-    def test_closed_inventory_preserves_all_existing_journal_bytes(self):
-        with self.fixture() as (root, directory, allocation, terminal):
-            history = allocation / "0001-operation.json"
-            history.write_bytes(b'{"operation":"Close"}')
-            before = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    def record(self):
+        return {"format": "centeral.mesh.host.v1", "network_closed": True, "host": {
+            "version": 1, "lease": [1] * 16, "account": [2] * 32, "local_device": [3] * 32,
+            "provider_instance": [4] * 16, "local": "100.64.0.0", "mtu": 576}}
+
+    def test_scan_accepts_host_binding_boundaries_and_preserves_sibling_history(self):
+        with self.fixture() as (_, directory, allocation, terminal):
+            second = directory / ("02" * 16)
+            second.mkdir(mode=0o700)
+            host = self.record()
+            host["host"].update(lease=[2] * 16, local="100.127.255.255", mtu=1280)
+            other = second / "closed.json"
+            other.write_text(json.dumps(host))
+            other.chmod(0o600)
+            history = allocation / "reserved.json"
+            history.write_text(json.dumps({"host": self.record()["host"], "owner_pid": 123}))
+            history.chmod(0o600)
+            before = {path: path.read_bytes() for path in (terminal, other, history)}
             INSTALL.confirm_journals_closed()
-            self.assertEqual(before, {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()})
-
-    def test_missing_truncated_oversized_duplicate_and_unknown_state_is_preserved(self):
-        for payload in (b"{", b" " * 32769, b'{"format":"one","format":"two"}'):
-            with self.subTest(payload=payload[:20]), self.fixture() as (_, _, _, terminal):
-                terminal.write_bytes(payload)
-                with self.assertRaises((ValueError, OSError)):
-                    INSTALL.confirm_journals_closed()
-                self.assertEqual(terminal.read_bytes(), payload)
-        with self.fixture() as (root, directory, allocation, terminal):
-            terminal.unlink()
+            self.assertEqual({path: path.read_bytes() for path in before}, before)
+            other.unlink()
             with self.assertRaises(FileNotFoundError):
                 INSTALL.confirm_journals_closed()
-            self.assertFalse(terminal.exists())
-        with self.fixture() as (root, directory, allocation, terminal):
-            unknown = directory / "unknown"; unknown.mkdir(mode=0o700)
-            with self.assertRaises(ValueError):
+            self.assertEqual(history.read_bytes(), before[history])
+
+    def test_coexisting_mesh_and_subnet_allocations_require_their_own_terminals(self):
+        with self.fixture() as (root, _, allocation, terminal):
+            subnet = root / "subnet-consumers"
+            subnet.mkdir(mode=0o700)
+            other = subnet / allocation.name
+            other.mkdir(mode=0o700)
+            subnet_terminal = other / "closed.json"
+            mesh_bytes = terminal.read_bytes()
+            subnet_bytes = json.dumps(SubnetJournalTests().record("router")).encode()
+            subnet_terminal.write_bytes(subnet_bytes)
+            subnet_terminal.chmod(0o600)
+            INSTALL.confirm_journals_closed()
+            for target, wrong, original in ((terminal, subnet_bytes, mesh_bytes),
+                                             (subnet_terminal, mesh_bytes, subnet_bytes)):
+                with self.subTest(target=target):
+                    target.write_bytes(wrong)
+                    with self.assertRaises(ValueError):
+                        INSTALL.confirm_journals_closed()
+                    self.assertEqual(target.read_bytes(), wrong)
+                    target.write_bytes(original)
+
+    def test_scan_rejects_wrong_mesh_schema_binding_and_resource_state(self):
+        with self.fixture() as (_, _, _, terminal):
+            changes = [
+                ("format", "centeral.mesh.subnet.consumer.v1"), ("network_closed", False),
+                ("network_closed", 1), ("extra", 1), ("host", []),
+                ("host.version", True), ("host.version", 1.0), ("host.version", 2),
+                ("host.lease", [2] * 16), ("host.lease", [True] * 16),
+                ("host.account", [0] * 32), ("host.account", [256] * 32),
+                ("host.local_device", [0] * 32), ("host.provider_instance", [4] * 15),
+                ("host.local", "100.63.255.255"), ("host.local", "100.128.0.0"),
+                ("host.local", 1681915904), ("host.local", "::1"),
+                ("host.mtu", 575), ("host.mtu", 1281), ("host.mtu", 576.0),
+                ("host.unknown", "future"),
+            ]
+            for key, value in changes:
+                with self.subTest(key=key, value=value):
+                    record = self.record()
+                    target = record["host"] if key.startswith("host.") else record
+                    target[key.removeprefix("host.")] = value
+                    payload = json.dumps(record).encode()
+                    terminal.write_bytes(payload)
+                    with self.assertRaises(ValueError):
+                        INSTALL.confirm_journals_closed()
+                    self.assertEqual(terminal.read_bytes(), payload)
+            for key in self.record()["host"]:
+                with self.subTest(missing=key):
+                    record = self.record()
+                    del record["host"][key]
+                    terminal.write_text(json.dumps(record))
+                    with self.assertRaises(ValueError):
+                        INSTALL.confirm_journals_closed()
+
+    def test_duplicate_host_field_cannot_hide_a_different_binding(self):
+        with self.fixture() as (_, _, _, terminal):
+            payload = terminal.read_bytes().replace(b'"version": 1', b'"version": 2, "version": 1')
+            self.assertEqual(json.loads(payload), self.record())
+            terminal.write_bytes(payload)
+            with self.assertRaisesRegex(ValueError, "Repeated terminal field"):
                 INSTALL.confirm_journals_closed()
-            self.assertTrue(unknown.exists()); self.assertTrue(terminal.exists())
-        with self.fixture() as (root, directory, allocation, terminal):
-            unknown = root / "another-helper-state"; unknown.mkdir(mode=0o700)
-            with self.assertRaises(ValueError):
-                INSTALL.confirm_journals_closed()
-            self.assertTrue(unknown.exists())
-
-    def test_symlink_hardlink_fifo_and_wrong_directory_mode_are_refused(self):
-        for kind in ("symlink", "hardlink", "fifo", "wide-file", "wide-directory", "symlink-directory"):
-            with self.subTest(kind=kind), self.fixture() as (_, directory, allocation, terminal):
-                original = terminal.read_bytes()
-                if kind in ("symlink", "hardlink"):
-                    retained = allocation / "retained.json"; terminal.rename(retained)
-                    if kind == "symlink": terminal.symlink_to(retained.name)
-                    else: os.link(retained, terminal)
-                elif kind == "fifo":
-                    terminal.unlink(); os.mkfifo(terminal, 0o600)
-                elif kind == "wide-file":
-                    terminal.unlink()
-                    fd = os.open(terminal, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-                    with os.fdopen(fd, "wb") as stream: stream.write(original)
-                elif kind == "wide-directory":
-                    wide = directory / ("02" * 16); wide.mkdir(mode=0o755)
-                else:
-                    linked = directory / ("02" * 16); linked.symlink_to(allocation.name, target_is_directory=True)
-                with self.assertRaises((ValueError, OSError)):
-                    INSTALL.confirm_journals_closed()
-                self.assertTrue(terminal.exists() or terminal.is_symlink())
-
-    def test_opened_replacement_is_not_adopted(self):
-        with self.fixture() as (_, _, allocation, terminal):
-            replacement = allocation / "replacement.json"
-            fd = os.open(replacement, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as stream: stream.write(terminal.read_bytes())
-            real_open = os.open
-            def replaced(path, flags, *args, **kwargs):
-                return real_open(replacement if path == terminal else path, flags, *args, **kwargs)
-            with mock.patch.object(INSTALL.os, "open", side_effect=replaced), self.assertRaises(ValueError):
-                INSTALL.read_subnet_terminal(terminal)
-            self.assertEqual(terminal.read_bytes(), replacement.read_bytes())
-
-    def test_subnet_allocation_inventory_stops_at_existing_helper_bound(self):
-        with self.fixture() as (_, directory, allocation, terminal):
-            for count in (1024, 1025):
-                with mock.patch.object(Path, "iterdir", return_value=iter([allocation] * count)), \
-                        mock.patch.object(INSTALL, "read_subnet_terminal", return_value=self.record()):
-                    if count == 1024:
-                        INSTALL.confirm_subnet_journals_closed(directory)
-                    else:
-                        with self.assertRaises(ValueError):
-                            INSTALL.confirm_subnet_journals_closed(directory)
+            self.assertEqual(terminal.read_bytes(), payload)
 
 
 class NoticeAttributionTests(unittest.TestCase):

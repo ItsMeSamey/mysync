@@ -16,7 +16,7 @@ use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddrV4},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
@@ -95,13 +95,13 @@ pub(super) trait StreamRunner: Send + Sync {
 }
 
 pub(super) struct Registry {
-    gate: Mutex<RegistryState>,
+    gate: Arc<Mutex<RegistryState>>,
     listener_budget: Arc<Semaphore>,
 }
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            gate: Mutex::default(),
+            gate: Arc::default(),
             listener_budget: Arc::new(Semaphore::new(MAX_LISTENERS)),
         }
     }
@@ -110,12 +110,14 @@ impl Default for Registry {
 #[derive(Default)]
 struct RegistryState {
     stopping: bool,
+    poisoned: bool,
     blocked_apps: HashSet<String>,
     entries: HashMap<String, Arc<Entry>>,
 }
 
 struct Entry {
     _listener_permit: OwnedSemaphorePermit,
+    registry: Weak<Mutex<RegistryState>>,
     app_id: String,
     operation_owned: bool,
     close_receipt_durable: std::sync::atomic::AtomicBool,
@@ -128,6 +130,7 @@ struct Entry {
 }
 
 struct EntryState {
+    integrity_error: Option<&'static str>,
     record: PersistentForwardRecord,
     pending: HashMap<String, PersistentForwardPendingConnection>,
     // A panicking worker cannot supply trustworthy session/forward IDs. Keep
@@ -140,9 +143,41 @@ struct EntryState {
 }
 
 impl Registry {
+    fn lock_gate(&self) -> MutexGuard<'_, RegistryState> {
+        match self.gate.lock() {
+            Ok(gate) => gate,
+            Err(poisoned) => {
+                // Close shared listener admission before inspecting interrupted
+                // state. Keep every original entry/permit/worker for cleanup.
+                self.listener_budget.close();
+                let mut gate = poisoned.into_inner();
+                gate.stopping = true;
+                gate.poisoned = true;
+                for entry in gate.entries.values() {
+                    entry.stop.send_replace(true);
+                }
+                for entry in gate.entries.values() {
+                    entry
+                        .lock_state()
+                        .mark_integrity_error("persistent admission poisoned");
+                }
+                gate
+            }
+        }
+    }
+
     /// TCP and UDP listeners share the existing aggregate listener bound.
     /// The exact owner retains its permit through unresolved cleanup.
     pub(super) fn reserve_listener_permit(&self) -> Result<OwnedSemaphorePermit, String> {
+        let gate = self.lock_gate();
+        if gate.stopping {
+            return Err("persistent forward admission is stopped".into());
+        }
+        self.acquire_listener_permit()
+    }
+
+    // The caller already holds the registry gate through admission.
+    fn acquire_listener_permit(&self) -> Result<OwnedSemaphorePermit, String> {
         self.listener_budget
             .clone()
             .try_acquire_owned()
@@ -195,7 +230,10 @@ impl Registry {
     ) -> Result<PersistentForwardRecord, String> {
         let operation_owned = reserved_id.is_some();
         let forward_id = reserved_id.unwrap_or_else(super::new_id);
-        let mut gate = self.gate.lock().expect("persistent admission poisoned");
+        let mut gate = self.lock_gate();
+        if gate.poisoned {
+            return Err("persistent admission poisoned".into());
+        }
         if forward_id.is_empty() || forward_id.len() > 256 || gate.entries.contains_key(&forward_id)
         {
             return Err("persistent forward identity is invalid or already owned".into());
@@ -206,7 +244,7 @@ impl Registry {
         if gate.entries.len() >= MAX_LISTENERS {
             return Err("persistent forward limit reached; close an existing forward".into());
         }
-        let listener_permit = self.reserve_listener_permit()?;
+        let listener_permit = self.acquire_listener_permit()?;
         let socket = TcpSocket::new_v4().map_err(|error| error.to_string())?;
         // Match Tokio's ordinary Unix TCP listener behavior so closed children
         // in TIME_WAIT do not prevent reopening the listener. Never SO_REUSEPORT;
@@ -239,11 +277,13 @@ impl Registry {
         };
         let (stop, receiver) = watch::channel(false);
         let entry = Arc::new(Entry {
+            registry: Arc::downgrade(&self.gate),
             _listener_permit: listener_permit,
             app_id,
             operation_owned,
             close_receipt_durable: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(EntryState {
+                integrity_error: None,
                 record: record.clone(),
                 pending: HashMap::new(),
                 untracked_cleanup: 0,
@@ -257,17 +297,26 @@ impl Registry {
             worker: AsyncMutex::new(None),
             close_serial: AsyncMutex::new(()),
         });
-        // No await exists between worker creation and installing its owner.
+        // Acquire the owner slot before spawning: an unavailable slot must not
+        // create a task whose JoinHandle is lost. No await separates install.
         // Holding admission gate prevents another caller from closing before
         // ownership is installed. Worker never needs the Registry gate.
-        let task = tokio::spawn(run_listener(entry.clone(), listener, receiver));
-        *entry.worker.try_lock().expect("new worker lock") = Some(task);
+        let mut worker = entry
+            .worker
+            .try_lock()
+            .map_err(|_| "persistent forward worker ownership is unavailable".to_string())?;
+        *worker = Some(tokio::spawn(run_listener(
+            entry.clone(),
+            listener,
+            receiver,
+        )));
+        drop(worker);
         gate.entries.insert(record.id.clone(), entry);
         Ok(record)
     }
 
     pub(super) fn list(&self, app_id: &str) -> Vec<PersistentForwardRecord> {
-        let gate = self.gate.lock().expect("persistent admission poisoned");
+        let gate = self.lock_gate();
         let mut records: Vec<_> = gate
             .entries
             .values()
@@ -279,9 +328,7 @@ impl Registry {
     }
 
     pub(super) fn get(&self, app_id: &str, forward_id: &str) -> Option<PersistentForwardRecord> {
-        self.gate
-            .lock()
-            .expect("persistent admission poisoned")
+        self.lock_gate()
             .entries
             .get(forward_id)
             .filter(|entry| entry.app_id == app_id)
@@ -296,12 +343,12 @@ impl Registry {
         account: &str,
         provider_instance: &str,
     ) -> Option<PersistentTcpForwardObservations> {
-        let registry = self.gate.lock().expect("persistent admission poisoned");
+        let registry = self.lock_gate();
         let entry = registry
             .entries
             .get(forward_id)
             .filter(|entry| entry.app_id == app_id)?;
-        let state = entry.state.lock().expect("persistent state poisoned");
+        let state = entry.lock_state();
         Some(PersistentTcpForwardObservations {
             forward_id: state.record.id.clone(),
             account_public_key: account.into(),
@@ -367,7 +414,7 @@ impl Registry {
         String,
     > {
         let entry = {
-            let gate = self.gate.lock().expect("persistent admission poisoned");
+            let gate = self.lock_gate();
             gate.entries
                 .get(forward_id)
                 .filter(|entry| entry.app_id == app_id)
@@ -375,7 +422,12 @@ impl Registry {
                 .ok_or_else(|| "persistent forward not found for this application".to_string())?
         };
         entry.request_stop();
-        let outcome = entry.close().await;
+        entry.close().await;
+        let mut gate = self.lock_gate();
+        // Re-read both registry and entry integrity after joining, before an
+        // outcome can authorize retirement. An earlier clean snapshot is stale
+        // if either lock was poisoned in the meantime.
+        let outcome = entry.close_outcome();
         // The original worker was joined by close(). Capture never waits for a
         // new lock and never looks up a replacement listener or transport.
         let observations = capture.and_then(|(account, provider)| {
@@ -398,17 +450,18 @@ impl Registry {
                 children: state.children.iter().cloned().collect(),
             })
         });
-        if !retain && !entry.operation_owned && outcome.local_closed && outcome.remote_confirmed {
-            let mut gate = self.gate.lock().expect("persistent admission poisoned");
-            if gate
+        if !retain
+            && !entry.operation_owned
+            && outcome.local_closed
+            && outcome.remote_confirmed
+            && gate
                 .entries
                 .get(forward_id)
                 .is_some_and(|current| Arc::ptr_eq(current, &entry))
-            {
-                gate.entries.remove(forward_id);
-                if !gate.entries.values().any(|entry| entry.app_id == app_id) {
-                    gate.blocked_apps.remove(app_id);
-                }
+        {
+            gate.entries.remove(forward_id);
+            if !gate.entries.values().any(|entry| entry.app_id == app_id) {
+                gate.blocked_apps.remove(app_id);
             }
         }
         Ok((outcome, observations))
@@ -422,7 +475,10 @@ impl Registry {
         forward_id: &str,
         outcome: &PersistentForwardCloseOutcome,
     ) -> Result<(), String> {
-        let gate = self.gate.lock().expect("persistent admission poisoned");
+        let gate = self.lock_gate();
+        if gate.poisoned {
+            return Err("persistent admission poisoned".into());
+        }
         let entry = gate
             .entries
             .get(forward_id)
@@ -432,7 +488,7 @@ impl Registry {
             .worker
             .try_lock()
             .map_err(|_| "persistent forward join is still in progress".to_string())?;
-        let state = entry.state.lock().expect("persistent state poisoned");
+        let state = entry.lock_state();
         if !entry.operation_owned
             || worker.is_some()
             || !state.listener_closed
@@ -472,12 +528,18 @@ impl Registry {
             return Err("persistent forward cleanup remains pending".into());
         }
         self.acknowledge_durable_close(app_id, forward_id, outcome)?;
-        let mut gate = self.gate.lock().expect("persistent admission poisoned");
+        let mut gate = self.lock_gate();
+        if gate.poisoned {
+            return Err("persistent admission poisoned".into());
+        }
         let entry = gate
             .entries
             .get(forward_id)
             .filter(|entry| entry.app_id == app_id)
             .ok_or_else(|| "persistent forward receipt owner is missing".to_string())?;
+        if let Some(error) = entry.lock_state().integrity_error {
+            return Err(error.into());
+        }
         if !entry
             .close_receipt_durable
             .load(std::sync::atomic::Ordering::Acquire)
@@ -492,7 +554,7 @@ impl Registry {
     }
 
     pub(super) fn stop_all(&self) {
-        let mut gate = self.gate.lock().expect("persistent admission poisoned");
+        let mut gate = self.lock_gate();
         gate.stopping = true;
         for entry in gate.entries.values() {
             entry.request_stop();
@@ -500,7 +562,7 @@ impl Registry {
     }
 
     pub(super) fn stop_forward(&self, app_id: &str, forward_id: &str) {
-        let gate = self.gate.lock().expect("persistent admission poisoned");
+        let gate = self.lock_gate();
         if let Some(entry) = gate
             .entries
             .get(forward_id)
@@ -513,7 +575,7 @@ impl Registry {
     /// Used by app removal before dropping app permissions. Re-registration
     /// must explicitly reopen admission only after authorization is restored.
     pub(super) fn stop_app(&self, app_id: &str) {
-        let mut gate = self.gate.lock().expect("persistent admission poisoned");
+        let mut gate = self.lock_gate();
         // Block state only exists for apps with retained listeners; otherwise
         // lifetime-many removed app IDs would create unbounded tombstones.
         // The service registration gate + current registration validation
@@ -527,26 +589,15 @@ impl Registry {
     }
 
     pub(super) fn allow_app(&self, app_id: &str) {
-        self.gate
-            .lock()
-            .expect("persistent admission poisoned")
-            .blocked_apps
-            .remove(app_id);
+        self.lock_gate().blocked_apps.remove(app_id);
     }
 
     /// Caller supplies account/device matching (Account vs AccountDevice
     /// revocation semantics must not be reduced to Target equality).
     pub(super) fn stop_matching(&self, matches: impl Fn(&Target) -> bool) {
-        let gate = self.gate.lock().expect("persistent admission poisoned");
+        let gate = self.lock_gate();
         for entry in gate.entries.values() {
-            let matched = matches(
-                &entry
-                    .state
-                    .lock()
-                    .expect("persistent state poisoned")
-                    .record
-                    .target,
-            );
+            let matched = matches(&entry.lock_state().record.target);
             if matched {
                 entry.request_stop();
             }
@@ -557,10 +608,10 @@ impl Registry {
     /// receives the saved caller/target/tunnel and MUST NOT acquire service.state
     /// or another registry lock. No network or file I/O happens here.
     pub(super) fn stop_invalid(&self, is_allowed: impl Fn(&str, &Target, &str) -> bool) {
-        let gate = self.gate.lock().expect("persistent admission poisoned");
+        let gate = self.lock_gate();
         for entry in gate.entries.values() {
             let allowed = {
-                let state = entry.state.lock().expect("persistent state poisoned");
+                let state = entry.lock_state();
                 is_allowed(&entry.app_id, &state.record.target, &state.record.tunnel_id)
             };
             if !allowed {
@@ -574,42 +625,37 @@ impl Registry {
     /// Provider must retain this registry if any returned cleanup is pending.
     pub(super) async fn join_all(&self) -> Vec<PersistentForwardCloseOutcome> {
         self.stop_all();
-        let entries: Vec<_> = self
-            .gate
-            .lock()
-            .expect("persistent admission poisoned")
-            .entries
-            .values()
-            .cloned()
-            .collect();
-        let closes: Vec<Work<'_, (Arc<Entry>, PersistentForwardCloseOutcome)>> = entries
+        let entries: Vec<_> = self.lock_gate().entries.values().cloned().collect();
+        let closes: Vec<Work<'_, Arc<Entry>>> = entries
             .into_iter()
             .map(|entry| {
                 Box::pin(async move {
-                    let outcome = entry.close().await;
-                    (entry, outcome)
+                    entry.close().await;
+                    entry
                 }) as Work<'_, _>
             })
             .collect();
         let completed = join_cleanup_queries(closes).await;
         let mut outcomes = Vec::with_capacity(completed.len());
-        for (entry, outcome) in completed {
-            let id = entry.snapshot().id;
-            if !entry.operation_owned && outcome.local_closed && outcome.remote_confirmed {
-                let mut gate = self.gate.lock().expect("persistent admission poisoned");
-                if gate
+        for entry in completed {
+            let mut gate = self.lock_gate();
+            let outcome = entry.close_outcome();
+            let id = &outcome.forward_id;
+            if !entry.operation_owned
+                && outcome.local_closed
+                && outcome.remote_confirmed
+                && gate
                     .entries
-                    .get(&id)
+                    .get(id)
                     .is_some_and(|current| Arc::ptr_eq(current, &entry))
+            {
+                gate.entries.remove(id);
+                if !gate
+                    .entries
+                    .values()
+                    .any(|current| current.app_id == entry.app_id)
                 {
-                    gate.entries.remove(&id);
-                    if !gate
-                        .entries
-                        .values()
-                        .any(|current| current.app_id == entry.app_id)
-                    {
-                        gate.blocked_apps.remove(&entry.app_id);
-                    }
+                    gate.blocked_apps.remove(&entry.app_id);
                 }
             }
             outcomes.push(outcome);
@@ -625,7 +671,10 @@ impl Registry {
         &self,
         durably_recorded_forward_ids: &HashSet<String>,
     ) -> Result<(), String> {
-        let mut gate = self.gate.lock().expect("persistent admission poisoned");
+        let mut gate = self.lock_gate();
+        if gate.poisoned {
+            return Err("persistent admission poisoned".into());
+        }
         if !gate.stopping {
             return Err("persistent forward admission is not stopped".into());
         }
@@ -644,7 +693,7 @@ impl Registry {
             if worker.is_some() {
                 return Err("persistent forward worker has not been joined".into());
             }
-            let state = entry.state.lock().expect("persistent state poisoned");
+            let state = entry.lock_state();
             if !state.listener_closed
                 || state.record.active_connections != 0
                 || state.untracked_cleanup != 0
@@ -661,10 +710,52 @@ impl Registry {
     }
 }
 
+impl EntryState {
+    fn mark_integrity_error(&mut self, error: &'static str) {
+        let error = *self.integrity_error.get_or_insert(error);
+        // Interrupted accounting cannot prove that every child was recorded.
+        // This sticky debt is never cleared by later successful settlements.
+        self.untracked_cleanup = self.untracked_cleanup.max(1);
+        self.record.state = PersistentForwardState::CleanupPending;
+        self.record.last_error = Some(error.into());
+    }
+}
+
 impl Entry {
+    fn lock_state(&self) -> MutexGuard<'_, EntryState> {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => {
+                // Wake the original listener and children before recovering
+                // their accounting. Never replace it or discard their handles.
+                self.stop.send_replace(true);
+                let mut state = poisoned.into_inner();
+                state.mark_integrity_error("persistent state poisoned");
+                state
+            }
+        };
+        // Listeners must fence admission even before any registry API observes
+        // poison. Inspect only the poison flag: never take the registry lock
+        // under EntryState, which would reverse cleanup's lock order.
+        let registry_error = match self.registry.upgrade() {
+            Some(gate) if gate.is_poisoned() => Some("persistent admission poisoned"),
+            Some(_) => None,
+            None => Some("original persistent registry is unavailable"),
+        };
+        if let Some(error) = registry_error {
+            self.stop.send_replace(true);
+            state.mark_integrity_error(error);
+        }
+        state
+    }
+
     fn snapshot(&self) -> PersistentForwardRecord {
-        let state = self.state.lock().expect("persistent state poisoned");
+        let state = self.lock_state();
         let mut record = state.record.clone();
+        if let Some(error) = state.integrity_error {
+            record.state = PersistentForwardState::CleanupPending;
+            record.last_error = Some(error.into());
+        }
         record.pending_cleanup_connections = state.pending.len() as u32;
         record.untracked_cleanup_connections = state.untracked_cleanup;
         record
@@ -673,8 +764,10 @@ impl Entry {
     fn request_stop(&self) {
         // This remains observable even if all receivers have gone.
         self.stop.send_replace(true);
-        let mut state = self.state.lock().expect("persistent state poisoned");
-        state.record.state = PersistentForwardState::Closing;
+        let mut state = self.lock_state();
+        if state.integrity_error.is_none() {
+            state.record.state = PersistentForwardState::Closing;
+        }
     }
 
     async fn close(&self) -> PersistentForwardCloseOutcome {
@@ -683,7 +776,7 @@ impl Entry {
             let mut worker = self.worker.lock().await;
             if let Some(task) = worker.as_mut() {
                 if task.await.is_err() {
-                    let mut state = self.state.lock().expect("persistent state poisoned");
+                    let mut state = self.lock_state();
                     state.untracked_cleanup = state.untracked_cleanup.saturating_add(1);
                     state.record.last_error =
                         Some("listener worker did not report owned cleanup".into());
@@ -691,14 +784,7 @@ impl Entry {
                 worker.take();
             }
         }
-        let pending: Vec<_> = self
-            .state
-            .lock()
-            .expect("persistent state poisoned")
-            .pending
-            .keys()
-            .cloned()
-            .collect();
+        let pending: Vec<_> = self.lock_state().pending.keys().cloned().collect();
         // All bounded settlement queries run together. Serial three-second
         // deadlines would otherwise accumulate to 96 seconds per listener.
         // Cancelled IPC leaves every unresolved identity retained; retry never
@@ -712,25 +798,26 @@ impl Entry {
                     // whose controlled owner was retired by successful settlement.
                     match self.runner.settle(&id).await {
                         Ok(()) => {
-                            self.state
-                                .lock()
-                                .expect("persistent state poisoned")
-                                .pending
-                                .remove(&id);
+                            self.lock_state().pending.remove(&id);
                         }
                         Err(error) => {
-                            self.state
-                                .lock()
-                                .expect("persistent state poisoned")
-                                .record
-                                .last_error = Some(error);
+                            self.lock_state().record.last_error = Some(error);
                         }
                     }
                 }) as Work<'_, _>
             })
             .collect();
         join_cleanup_queries(settles).await;
-        let mut state = self.state.lock().expect("persistent state poisoned");
+        self.close_outcome()
+    }
+
+    // Only called after close has joined the retained listener handle. This
+    // also refreshes an outcome when registry poison is discovered afterward.
+    fn close_outcome(&self) -> PersistentForwardCloseOutcome {
+        let mut state = self.lock_state();
+        if let Some(error) = state.integrity_error {
+            state.mark_integrity_error(error);
+        }
         let local_closed = state.listener_closed
             && state.untracked_cleanup == 0
             && state.pending.values().all(|child| child.local_closed);
@@ -755,7 +842,7 @@ impl Entry {
     fn complete_child(&self, result: Result<CompletedChild, tokio::task::JoinError>) {
         let mut fatal;
         {
-            let mut state = self.state.lock().expect("persistent state poisoned");
+            let mut state = self.lock_state();
             state.record.active_connections = state.record.active_connections.saturating_sub(1);
             match result {
                 Ok(child) => {
@@ -839,7 +926,7 @@ async fn run_listener(entry: Arc<Entry>, listener: TcpListener, mut stop: watch:
                 let (socket, remote) = match accepted {
                     Ok(pair) => pair,
                     Err(error) => {
-                        entry.state.lock().expect("persistent state poisoned").record.last_error = Some(format!("local TCP accept failed: {error}"));
+                        entry.lock_state().record.last_error = Some(format!("local TCP accept failed: {error}"));
                         break;
                     }
                 };
@@ -847,7 +934,7 @@ async fn run_listener(entry: Arc<Entry>, listener: TcpListener, mut stop: watch:
                 // no network query or await belongs under that cleanup lock.
                 let socket_local = socket.local_addr().ok().map(|value| value.to_string());
                 let socket_remote = remote.to_string();
-                let mut state = entry.state.lock().expect("persistent state poisoned");
+                let mut state = entry.lock_state();
                 // Lock + latest stop value serialize admission against a stop
                 // sender. Even a just-admitted child sees true before its ACL
                 // or remote setup; its runner must honor that initial value.
@@ -874,11 +961,7 @@ async fn run_listener(entry: Arc<Entry>, listener: TcpListener, mut stop: watch:
     // No accept socket survives cancellation while child joins/remote ack wait.
     drop(listener);
     entry.request_stop();
-    entry
-        .state
-        .lock()
-        .expect("persistent state poisoned")
-        .listener_closed = true;
+    entry.lock_state().listener_closed = true;
     while let Some(child) = children.join_next().await {
         entry.complete_child(child);
     }
@@ -1013,6 +1096,202 @@ mod tests {
             port,
             runner,
         )
+    }
+
+    async fn poisoned_owner_keeps_join_and_cleanup_debt(poison_registry: bool) {
+        timeout(Duration::from_secs(5), async {
+            let registry = Registry::default();
+            let (mut runner, mut entered) = fixture(Mode::Hold, false, None);
+            let (release, receiver) = watch::channel(false);
+            Arc::get_mut(&mut runner).unwrap().release_after_stop = Some(receiver);
+            let record = open(&registry, runner.clone(), 0).unwrap();
+            let entry = registry.gate.lock().unwrap().entries[&record.id].clone();
+            let mut client = TcpStream::connect((record.host.as_str(), record.port)).await.unwrap();
+            assert_eq!(entered.recv().await, Some(1));
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if poison_registry {
+                    let _guard = registry.gate.lock().unwrap();
+                    panic!("interrupt retained listener accounting");
+                } else {
+                    let _guard = entry.state.lock().unwrap();
+                    panic!("interrupt retained child accounting");
+                }
+            }));
+            assert!(failed.is_err());
+            if poison_registry {
+                // Reservation is deliberately the first registry call after
+                // poison: UDP shares this budget without opening a TCP owner.
+                assert!(registry.reserve_listener_permit().is_err());
+                assert!(*entry.stop.borrow());
+            }
+            let observed = registry.get("test.app", &record.id).unwrap();
+            assert_eq!(observed.state, PersistentForwardState::CleanupPending);
+            assert_eq!(observed.untracked_cleanup_connections, 1);
+            assert!(*entry.stop.borrow());
+            if poison_registry {
+                registry.allow_app("test.app");
+                assert!(open(&registry, runner.clone(), 0).is_err());
+                assert!(registry.reserve_listener_permit().is_err());
+            }
+            {
+                let closing = registry.close("test.app", &record.id);
+                tokio::pin!(closing);
+                tokio::select! {
+                    result = &mut closing => panic!("lost join while child is still held: {result:?}"),
+                    event = entered.recv() => assert_eq!(event, Some(1001)),
+                }
+                // Cancel this caller, not the original worker or child.
+            }
+            assert!(entry.worker.try_lock().unwrap().is_some());
+            release.send_replace(true);
+            let closed = registry.close("test.app", &record.id).await.unwrap();
+            assert!(entry.worker.try_lock().unwrap().is_none());
+            assert!(!closed.local_closed && !closed.remote_confirmed);
+            assert_eq!(closed.untracked_cleanup_connections, 1);
+            assert_eq!(closed.pending_connections.len(), 1);
+            assert_eq!(closed.pending_connections[0].forward_id, "child-1");
+            assert_eq!(closed.pending_connections[0].session_id, "session-1");
+            assert_eq!(closed.last_error, observed.last_error);
+            let mut byte = [0];
+            assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+            let rebound = TcpListener::bind((Ipv4Addr::LOCALHOST, record.port)).await.unwrap();
+            runner.settled.store(true, Ordering::SeqCst);
+            let retried = registry.join_all().await;
+            assert_eq!(retried.len(), 1);
+            assert!(retried[0].pending_connections.is_empty());
+            assert!(!retried[0].local_closed && !retried[0].remote_confirmed);
+            assert_eq!(retried[0].untracked_cleanup_connections, 1);
+            assert_eq!(retried[0].last_error, observed.last_error);
+            assert!(registry.release_after_shutdown(&HashSet::new()).is_err());
+            assert_eq!(registry.list("test.app").len(), 1);
+            assert_eq!(runner.sequence.load(Ordering::SeqCst), 1);
+            drop(rebound);
+        }).await.expect("bounded poisoned ownership fixture");
+    }
+
+    #[tokio::test]
+    async fn poisoned_registry_stops_admission_and_retains_original_joins() {
+        poisoned_owner_keeps_join_and_cleanup_debt(true).await;
+    }
+
+    #[tokio::test]
+    async fn poisoned_registry_rejects_accept_before_any_registry_observation() {
+        timeout(Duration::from_secs(5), async {
+            let registry = Registry::default();
+            let (runner, _entered) = fixture(Mode::Hold, false, None);
+            let record = open(&registry, runner.clone(), 0).unwrap();
+            let entry = registry.gate.lock().unwrap().entries[&record.id].clone();
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = registry.gate.lock().unwrap();
+                panic!("interrupt admission before a real incoming connection");
+            }));
+            assert!(failed.is_err());
+            // No registry call or state inspection may trigger recovery before
+            // the actual listener has rejected this socket without a runner.
+            let mut client = TcpStream::connect((record.host.as_str(), record.port))
+                .await
+                .unwrap();
+            assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0);
+            assert_eq!(runner.sequence.load(Ordering::SeqCst), 0);
+            assert!(entry.worker.try_lock().unwrap().is_some());
+            let closed = registry.close("test.app", &record.id).await.unwrap();
+            assert!(entry.worker.try_lock().unwrap().is_none());
+            assert!(!closed.local_closed && !closed.remote_confirmed);
+            assert_eq!(closed.untracked_cleanup_connections, 1);
+            assert!(closed.pending_connections.is_empty());
+            assert_eq!(registry.list("test.app").len(), 1);
+        })
+        .await
+        .expect("listener must reject poisoned admission without an API observation");
+    }
+
+    #[tokio::test]
+    async fn poisoned_entry_preserves_child_identity_and_sticky_cleanup_debt() {
+        poisoned_owner_keeps_join_and_cleanup_debt(false).await;
+    }
+
+    #[tokio::test]
+    async fn missing_registry_rejects_accept_and_retains_original_join() {
+        timeout(Duration::from_secs(5), async {
+            let registry = Registry::default();
+            let (runner, _entered) = fixture(Mode::Hold, false, None);
+            let record = open(&registry, runner.clone(), 0).unwrap();
+            let entry = registry.gate.lock().unwrap().entries[&record.id].clone();
+            drop(registry);
+            let mut client = TcpStream::connect((record.host.as_str(), record.port))
+                .await
+                .unwrap();
+            assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0);
+            assert_eq!(runner.sequence.load(Ordering::SeqCst), 0);
+            assert!(entry.worker.try_lock().unwrap().is_some());
+            let closed = entry.close().await;
+            assert!(entry.worker.try_lock().unwrap().is_none());
+            assert!(!closed.local_closed && !closed.remote_confirmed);
+            assert_eq!(closed.untracked_cleanup_connections, 1);
+            assert_eq!(
+                closed.last_error.as_deref(),
+                Some("original persistent registry is unavailable")
+            );
+        })
+        .await
+        .expect("missing registry cannot admit a new runner");
+    }
+
+    #[tokio::test]
+    async fn poison_rejects_an_operation_owners_previously_durable_close() {
+        timeout(Duration::from_secs(5), async {
+            for poison_registry in [false, true] {
+                let registry = Registry::default();
+                let (runner, _entered) = fixture(Mode::Hold, true, None);
+                let record = registry
+                    .open_identified(
+                        "test.app".into(),
+                        Target::Account {
+                            public_key: "owned-test-account".into(),
+                        },
+                        "owned-test-tunnel".into(),
+                        0,
+                        runner,
+                        "reserved-listener".into(),
+                    )
+                    .unwrap();
+                let entry = registry.gate.lock().unwrap().entries[&record.id].clone();
+                let closed = registry
+                    .close_retained("test.app", &record.id)
+                    .await
+                    .unwrap();
+                assert!(closed.local_closed && closed.remote_confirmed);
+                registry
+                    .acknowledge_durable_close("test.app", &record.id, &closed)
+                    .unwrap();
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if poison_registry {
+                            let _guard = registry.gate.lock().unwrap();
+                            panic!("interrupt registry after a durable close");
+                        } else {
+                            let _guard = entry.state.lock().unwrap();
+                            panic!("interrupt entry after a durable close");
+                        }
+                    }))
+                    .is_err()
+                );
+                assert!(
+                    registry
+                        .release_confirmed("test.app", &record.id, &closed)
+                        .is_err()
+                );
+                assert!(entry.worker.try_lock().unwrap().is_none());
+                let outcomes = registry.join_all().await;
+                assert_eq!(outcomes.len(), 1);
+                assert!(!outcomes[0].local_closed && !outcomes[0].remote_confirmed);
+                assert_eq!(outcomes[0].untracked_cleanup_connections, 1);
+                assert!(registry.release_after_shutdown(&HashSet::new()).is_err());
+                assert_eq!(registry.list("test.app").len(), 1);
+            }
+        })
+        .await
+        .expect("bounded stale durable receipt fixture");
     }
 
     #[tokio::test]

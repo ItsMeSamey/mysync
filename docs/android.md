@@ -9,19 +9,40 @@ reviewed package and resource permissions.
 
 ## Requirements
 
-- Android Studio with Android SDK 37.2 and NDK 29.0.14206865 installed
+- Android SDK platform 37.2, Build Tools 37.0.0, and NDK 29.0.14206865
 - JDK 17 through 26, or JDK 27 with Gradle 9.8 or newer (the app targets Java 17 bytecode)
-- Gradle 9.7.1 or newer
+- Installed Gradle 9.7.1 or newer for Main
 - Rust target for the ABI being built (`aarch64-linux-android` by default;
   `x86_64-linux-android` when selecting x86_64)
-- cargo-ndk: `cargo install cargo-ndk`
+- cargo-ndk: `cargo install cargo-ndk --version 4.1.2 --locked`
 
-Set `ANDROID_HOME`; the build pins and selects NDK 29.0.14206865 automatically.
-Then build the default ARM64 APK:
+With Android SDK Command-line Tools on `PATH`, set `ANDROID_HOME` to your SDK
+directory and install the required packages after reviewing the licenses.
+
+```bash
+sdkmanager --licenses
+sdkmanager "platforms;android-37.2" "build-tools;37.0.0" "ndk;29.0.14206865"
+rustup target add aarch64-linux-android
+```
+
+Main uses the Sync feature from the sibling checkout and builds it with the
+installed Gradle. For standalone Android builds of the companion checkouts,
+restore their omitted wrapper JARs from the Main repository root.
+
+```bash
+python3 scripts/prepare-source.py wrappers
+```
+
+The setup verifies the pinned launcher against the handoff SHA-256 and writes
+the ignored `android/gradle/wrapper/gradle-wrapper.jar` in each checkout. The companion
+wrapper properties select Gradle 9.5.0. Use JDK 21 for both Main and companion
+builds and for Main's Robolectric tests.
+
+Build the ARM64 APKs for Main with the installed Gradle.
 
 ```bash
 cd android
-gradle :app:assembleDebug -PcenteralAndroidAbi=arm64-v8a
+gradle --no-daemon --max-workers=1 :app:assembleDebug :app:assembleRelease -PcenteralAndroidAbi=arm64-v8a
 ```
 
 Use `-PcenteralAndroidAbi=x86_64` for an x86_64 APK. The matching variant's

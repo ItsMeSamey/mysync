@@ -444,6 +444,10 @@ fn semantic_nodes(description: &Description, text_id: NodeId) -> (Node, Option<N
                 TextRole::Status => Role::Status,
             });
             node.set_value(description.label.clone());
+            // AT-SPI reads a heading's accessible name from its label.
+            if *role == TextRole::Heading {
+                node.set_label(description.label.clone());
+            }
             node.set_live(if *announce {
                 accesskit::Live::Polite
             } else {

@@ -1746,15 +1746,18 @@ mod tests {
         }
         let mut input = std::io::Cursor::new(b"\n");
         let mut output = Vec::new();
-        finish_terminal_connection(
-            Ok(std::process::ExitStatus::from_raw(11)),
-            true,
-            &mut input,
-            &mut output,
-            || Ok(()),
-            |_| panic!("successful input reset must not delay"),
-        )
-        .unwrap();
+        assert_eq!(
+            finish_terminal_connection(
+                Ok(std::process::ExitStatus::from_raw(11)),
+                true,
+                &mut input,
+                &mut output,
+                || Ok(()),
+                |_| panic!("successful input reset must not delay"),
+            )
+            .unwrap(),
+            std::process::ExitCode::FAILURE,
+        );
         assert_eq!(input.position(), 1);
         assert!(String::from_utf8(output).unwrap().contains("Press Enter"));
     }

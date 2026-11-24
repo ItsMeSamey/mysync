@@ -808,7 +808,11 @@ internal class AccountTestProvider : android.content.ContentProvider() {
     var beforeScoped: (() -> Unit)? = null
     val scopedAccounts = mutableListOf<String>()
     var unscopedRequests = 0
-    var mutations = 0
+    private val mutationCalls = mutableListOf<Throwable>()
+    val mutations: Int get() = synchronized(mutationCalls) { mutationCalls.size }
+    fun mutationDiagnostics(): String = synchronized(mutationCalls) {
+        mutationCalls.joinToString("\n") { it.stackTraceToString() }
+    }
     var groups = JSONArray()
     @Volatile var availableResources = JSONArray()
     @Volatile var canWrite = true
@@ -843,7 +847,12 @@ internal class AccountTestProvider : android.content.ContentProvider() {
         val current = account ?: error("Centeral is not signed in")
         val data: Any = when (operation) {
             "get_identity" -> JSONObject().put("public_key", current)
-            "register_app", "register_resource" -> { mutations++; JSONObject.NULL }
+            "register_app", "register_resource" -> {
+                synchronized(mutationCalls) {
+                    mutationCalls += Throwable("$operation via $method on ${Thread.currentThread().name}")
+                }
+                JSONObject.NULL
+            }
             "list_groups" -> { groupReads++; groups }
             "list_resources" -> availableResources
             "get_resource_access" -> syncFixtureAccess(JSONObject(extras.getString("request")!!), availableResources, canWrite)

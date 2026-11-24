@@ -6,6 +6,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import java.net.Inet4Address
 import java.util.concurrent.atomic.AtomicLong
 
@@ -71,6 +72,21 @@ internal class SubnetObservationRegistration(private val register: () -> Unit, p
     }
 }
 
+internal fun subnetObservationRequest(): NetworkRequest {
+    val builder = NetworkRequest.Builder()
+    if (Build.VERSION.SDK_INT >= 30) {
+        builder.clearCapabilities()
+    } else {
+        // API26-29 builders start with exactly these three capabilities. Remove all
+        // of them so restricted, untrusted and unclassified/VPN networks also invalidate
+        // the inventory checked by validateCurrent(). This is observation, not admission.
+        builder.removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+    }
+    return builder.build()
+}
+
 /** Ordinary OS observations, not a route/permission grant or proof of physical egress.
  * The original VPN worker owns this registration and must close it on every exit. */
 internal class SubnetUnderlayMonitor private constructor(
@@ -88,7 +104,7 @@ internal class SubnetUnderlayMonitor private constructor(
     private val registration = SubnetObservationRegistration(register = {
         // Observe a superset of the inventory below. A newly unclassified network
         // must invalidate cached checks too; this does not request a network.
-        connectivity.registerNetworkCallback(NetworkRequest.Builder().clearCapabilities().build(), callback)
+        connectivity.registerNetworkCallback(subnetObservationRequest(), callback)
     }, unregister = { connectivity.unregisterNetworkCallback(callback) })
     companion object {
         fun create(context: Context, selected: SubnetRoutePrefix): SubnetUnderlayMonitor {

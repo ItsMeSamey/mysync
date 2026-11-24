@@ -38,7 +38,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -53,6 +53,8 @@ const REQUEST_WAIT: Duration = Duration::from_secs(10);
 const JOIN_POLL: Duration = Duration::from_secs(1);
 const MAX_CATALOG: usize = 64;
 const MAX_BREADCRUMBS: usize = 32;
+const PUBLICATION_FAILURE: &str =
+    "Shared-folder observation state is unavailable; the original owner is retiring.";
 type Result<T> = std::result::Result<T, ui::Issue>;
 type CloseJob = JoinHandle<std::result::Result<(), String>>;
 
@@ -223,11 +225,12 @@ pub(crate) struct Controller {
     cancelled_upload: Mutex<Option<(OpaqueId, ui::ShareKey)>>,
     commands: mpsc::Sender<ui::Intent>,
     stopping: AtomicBool,
+    publication_failed: AtomicBool,
     admission: Mutex<()>,
     stop_signal: watch::Sender<bool>,
     stops: Mutex<Stops>,
     close_jobs: Mutex<Vec<CloseJob>>,
-    actor: AsyncMutex<Option<JoinHandle<Closure>>>,
+    actor: OnceLock<AsyncMutex<Option<JoinHandle<Closure>>>>,
     closure: Mutex<Option<Closure>>,
     registration_refresh: Mutex<Option<AppRegistrationBinding>>,
     #[cfg(test)]
@@ -294,11 +297,12 @@ impl Controller {
             cancelled_upload: Mutex::new(None),
             commands,
             stopping: AtomicBool::new(false),
+            publication_failed: AtomicBool::new(false),
             admission: Mutex::new(()),
             stop_signal,
             stops: Mutex::new(Stops::default()),
             close_jobs: Mutex::new(Vec::new()),
-            actor: AsyncMutex::new(None),
+            actor: OnceLock::new(),
             closure: Mutex::new(None),
             registration_refresh: Mutex::new(None),
             #[cfg(test)]
@@ -312,10 +316,11 @@ impl Controller {
         });
         // Attach owns its task before returning; the caller's Task only observes.
         let owner = controller.clone();
-        let task = tokio::spawn(async move {
-            Actor::run(owner, context, runtime, receiver, registration).await
+        controller.actor.get_or_init(|| {
+            AsyncMutex::new(Some(tokio::spawn(async move {
+                Actor::run(owner, context, runtime, receiver, registration).await
+            })))
         });
-        *controller.actor.try_lock().expect("new actor slot") = Some(task);
         controller
     }
     #[cfg(test)]
@@ -428,6 +433,9 @@ impl Controller {
     }
 
     pub(crate) fn take_registration_refresh(&self) -> Option<AppRegistrationBinding> {
+        if self.publication_failed.load(Ordering::Acquire) {
+            return None;
+        }
         self.registration_refresh.lock().ok()?.take()
     }
     fn request_registration_refresh(&self, registration: AppRegistrationBinding) -> Result<()> {
@@ -452,7 +460,11 @@ impl Controller {
             p.choose_available = false;
             p.refresh_available = false;
         });
-        Ok(())
+        if self.publication_failed.load(Ordering::Acquire) {
+            Err(ui::Issue::Unavailable)
+        } else {
+            Ok(())
+        }
     }
     pub fn scope(&self) -> ui::Scope {
         self.scope.clone()
@@ -462,23 +474,84 @@ impl Controller {
     }
     pub async fn observe(&self, after_revision: u64) -> ui::Projection {
         let mut receiver = self.projection.subscribe();
+        let mut stop = self.stop_signal.subscribe();
         loop {
             let value = receiver.borrow_and_update().clone();
             if value.revision > after_revision || self.stopping.load(Ordering::Acquire) {
                 return value;
             }
-            if receiver.changed().await.is_err() {
-                return receiver.borrow().clone();
+            loop {
+                tokio::select! {
+                    changed = receiver.changed() => {
+                        if changed.is_err() {
+                            return receiver.borrow().clone();
+                        }
+                        break;
+                    }
+                    changed = stop.changed() => {
+                        if changed.is_err() || self.publication_failed.load(Ordering::Acquire) {
+                            return receiver.borrow().clone();
+                        }
+                        // Ordinary Stop still publishes its disabled controls.
+                        // A failed publication cannot rely on that later wake.
+                    }
+                }
             }
         }
+    }
+    fn stop_publication(&self) {
+        // Called from publication while admission/feedback locks may be held.
+        // Signal the original actor without recursively locking or publishing;
+        // its ordinary cleanup still owns every reader, writer and Close job.
+        self.publication_failed.store(true, Ordering::Release);
+        self.stopping.store(true, Ordering::Release);
+        self.stop_signal.send_replace(true);
+    }
+    fn publication_lock<'a, T>(&self, lock: &'a Mutex<T>) -> Option<MutexGuard<'a, T>> {
+        match lock.lock() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                self.stop_publication();
+                None
+            }
+        }
+    }
+    fn advance_feedback(&self, feedback: &mut CatalogFeedback) -> bool {
+        let Some(next) = feedback.generation.checked_add(1) else {
+            self.stop_publication();
+            return false;
+        };
+        feedback.generation = next;
+        true
+    }
+    fn publication_closure(&self, mut closure: Closure) -> Closure {
+        if self.publication_failed.load(Ordering::Acquire)
+            && !closure
+                .errors
+                .iter()
+                .any(|error| error == PUBLICATION_FAILURE)
+        {
+            closure.errors.push(PUBLICATION_FAILURE.into());
+        }
+        closure
     }
     fn publish(&self, change: impl FnOnce(&mut ui::Projection)) {
         // Serialize cancellation admission with completion publication. A new
         // view ID must not revive actions in an editor whose Cancel is queued.
-        let cancelled = self.cancelled_access.lock().expect("access cancellation");
-        let cancelled_review = self.cancelled_review.lock().expect("review cancellation");
-        let cancelled_upload = self.cancelled_upload.lock().expect("upload cancellation");
+        let Some(cancelled) = self.publication_lock(&self.cancelled_access) else {
+            return;
+        };
+        let Some(cancelled_review) = self.publication_lock(&self.cancelled_review) else {
+            return;
+        };
+        let Some(cancelled_upload) = self.publication_lock(&self.cancelled_upload) else {
+            return;
+        };
         self.projection.send_modify(|view| {
+            let Some(revision) = view.revision.checked_add(1) else {
+                self.stop_publication();
+                return;
+            };
             change(view);
             if let Some(cancelled) = cancelled_review.as_ref()
                 && let ui::Screen::Review(review) = &mut view.screen
@@ -517,14 +590,13 @@ impl Controller {
                 upload.cancel_available = false;
                 upload.close_available = false;
             }
-            view.revision = view
-                .revision
-                .checked_add(1)
-                .expect("projection revision exhausted");
+            view.revision = revision;
         });
     }
     fn settle_access_cancellation(&self, editor: OpaqueId, key: &ui::ShareKey) {
-        let mut cancelled = self.cancelled_access.lock().expect("access cancellation");
+        let Some(mut cancelled) = self.publication_lock(&self.cancelled_access) else {
+            return;
+        };
         if cancelled
             .as_ref()
             .is_some_and(|(current, share)| *current == editor && share == key)
@@ -535,29 +607,36 @@ impl Controller {
     fn publish_catalog(&self, change: impl FnOnce(&mut ui::Projection)) {
         // Serialize provenance with the projection update, including errors from
         // dispatch outside the actor. Ordinary progress publications keep it.
-        let mut feedback = self.catalog_feedback.lock().expect("catalog feedback");
-        feedback.generation = feedback
-            .generation
-            .checked_add(1)
-            .expect("feedback generation");
+        let Some(mut feedback) = self.publication_lock(&self.catalog_feedback) else {
+            return;
+        };
+        if !self.advance_feedback(&mut feedback) {
+            return;
+        }
         feedback.chooser_previous = None;
         self.publish(change);
     }
     fn choose_generation(&self) -> u64 {
-        self.catalog_feedback
-            .lock()
-            .expect("catalog feedback")
-            .generation
+        match self.catalog_feedback.lock() {
+            Ok(feedback) => feedback.generation,
+            Err(poisoned) => {
+                self.stop_publication();
+                // Preserve the original generation; stopping prevents this
+                // observation from admitting a chooser or later feedback.
+                poisoned.into_inner().generation
+            }
+        }
     }
     fn fail_choose(&self, generation: u64, issue: ui::Issue) {
-        let mut feedback = self.catalog_feedback.lock().expect("catalog feedback");
+        let Some(mut feedback) = self.publication_lock(&self.catalog_feedback) else {
+            return;
+        };
         if feedback.generation != generation || self.stopping.load(Ordering::Acquire) {
             return;
         }
-        feedback.generation = feedback
-            .generation
-            .checked_add(1)
-            .expect("feedback generation");
+        if !self.advance_feedback(&mut feedback) {
+            return;
+        }
         self.publish(|view| {
             if matches!(view.screen, ui::Screen::Overview) {
                 feedback
@@ -568,14 +647,15 @@ impl Controller {
         });
     }
     fn cancel_choose(&self, generation: u64) {
-        let mut feedback = self.catalog_feedback.lock().expect("catalog feedback");
+        let Some(mut feedback) = self.publication_lock(&self.catalog_feedback) else {
+            return;
+        };
         if feedback.generation != generation || self.stopping.load(Ordering::Acquire) {
             return;
         }
-        feedback.generation = feedback
-            .generation
-            .checked_add(1)
-            .expect("feedback generation");
+        if !self.advance_feedback(&mut feedback) {
+            return;
+        }
         self.publish(|view| {
             // Explicit chooser cancellation does not invalidate the catalogue.
             // Only this chooser's overlay can be retired; newer errors own theirs.
@@ -587,24 +667,26 @@ impl Controller {
         });
     }
     fn restore_choose_feedback(&self) {
-        let mut feedback = self.catalog_feedback.lock().expect("catalog feedback");
+        let Some(mut feedback) = self.publication_lock(&self.catalog_feedback) else {
+            return;
+        };
         if self.stopping.load(Ordering::Acquire) {
             return;
         }
-        if let Some(previous) = feedback.chooser_previous.take() {
-            feedback.generation = feedback
-                .generation
-                .checked_add(1)
-                .expect("feedback generation");
+        if feedback.chooser_previous.is_some()
+            && self.advance_feedback(&mut feedback)
+            && let Some(previous) = feedback.chooser_previous.take()
+        {
             self.publish(|view| view.catalog = previous);
         }
     }
     fn fail(&self, issue: ui::Issue) {
-        let mut feedback = self.catalog_feedback.lock().expect("catalog feedback");
-        feedback.generation = feedback
-            .generation
-            .checked_add(1)
-            .expect("feedback generation");
+        let Some(mut feedback) = self.publication_lock(&self.catalog_feedback) else {
+            return;
+        };
+        if !self.advance_feedback(&mut feedback) {
+            return;
+        }
         let previous = feedback.chooser_previous.take();
         self.publish(|view| {
             // A Review/Browse failure owns its screen's feedback. Remove only
@@ -676,7 +758,11 @@ impl Controller {
                     }
                 }
             });
-            return Ok(());
+            return if self.publication_failed.load(Ordering::Acquire) {
+                Err(ui::Issue::Unavailable)
+            } else {
+                Ok(())
+            };
         }
         if let ui::Operation::CancelReview { review, share } = &intent.operation
             && matches!(&current.screen, ui::Screen::Review(shown)
@@ -730,6 +816,9 @@ impl Controller {
             });
         }
         self.publish(|p| inflight(p, &intent.operation));
+        if self.publication_failed.load(Ordering::Acquire) {
+            return Err(ui::Issue::Unavailable);
+        }
         permit.send(intent);
         Ok(())
     }
@@ -880,25 +969,32 @@ impl Controller {
                 vec!["Shared-folder cleanup status is unavailable. Keep Centeral open.".into()]
             }
         };
-        Closure {
+        self.publication_closure(Closure {
             actor_running: true,
             cleanup_pending: true,
             errors,
             ..Closure::default()
-        }
+        })
     }
     pub async fn join(&self) -> Closure {
         self.request_stop();
         if let Some(closure) = self.closure.lock().ok().and_then(|v| v.clone()) {
-            return closure;
+            return self.publication_closure(closure);
         }
-        let mut slot = self.actor.lock().await;
-        let Some(original) = slot.as_mut() else {
-            return Closure {
+        let Some(actor) = self.actor.get() else {
+            return self.publication_closure(Closure {
                 cleanup_pending: true,
                 errors: vec!["Original Shared folders owner is unavailable.".into()],
                 ..Closure::default()
-            };
+            });
+        };
+        let mut slot = actor.lock().await;
+        let Some(original) = slot.as_mut() else {
+            return self.publication_closure(Closure {
+                cleanup_pending: true,
+                errors: vec!["Original Shared folders owner is unavailable.".into()],
+                ..Closure::default()
+            });
         };
         match tokio::time::timeout(JOIN_POLL, original).await {
             Err(_) => self.pending_closure(),
@@ -909,10 +1005,11 @@ impl Controller {
                     ..Closure::default()
                 });
                 *slot = None;
+                self.publish(|_| {});
+                let closure = self.publication_closure(closure);
                 if let Ok(mut saved) = self.closure.lock() {
                     *saved = Some(closure.clone());
                 }
-                self.publish(|_| {});
                 closure
             }
         }
@@ -1789,6 +1886,9 @@ impl Actor {
             return Err(ui::Issue::Unavailable);
         }
         let generation = self.controller.choose_generation();
+        if self.controller.stopping.load(Ordering::Acquire) {
+            return Err(ui::Issue::Unavailable);
+        }
         let selection = self.controller.select_path(true, "").await;
         self.check_context().await?;
         let selection = match selection {
@@ -5911,11 +6011,12 @@ pub(crate) mod tests {
                 cancelled_upload: Mutex::new(None),
                 commands,
                 stopping: AtomicBool::new(false),
+                publication_failed: AtomicBool::new(false),
                 admission: Mutex::new(()),
                 stop_signal,
                 stops: Mutex::new(Stops::default()),
                 close_jobs: Mutex::new(Vec::new()),
-                actor: AsyncMutex::new(None),
+                actor: OnceLock::from(AsyncMutex::new(None)),
                 closure: Mutex::new(None),
                 registration_refresh: Mutex::new(None),
                 #[cfg(test)]
@@ -5996,6 +6097,114 @@ pub(crate) mod tests {
             matches!(owner.snapshot().screen, ui::Screen::Browse(ref r) if !r.back_available && matches!(r.copy.as_ref().unwrap().phase, ui::CopyPhase::Cancelling))
         );
     }
+    #[test]
+    fn projection_exhaustion_rejects_dispatch_without_reusing_revision_or_claiming_cleanup() {
+        let mut initial = view();
+        initial.screen = ui::Screen::Overview;
+        initial.refresh_available = true;
+        initial.revision = u64::MAX;
+        let (owner, mut commands) = controller(initial.clone());
+        assert_eq!(
+            owner.dispatch(ui::Intent {
+                scope: initial.scope.clone(),
+                projection_revision: initial.revision,
+                operation: ui::Operation::Refresh,
+            }),
+            Err(ui::Issue::Unavailable)
+        );
+        assert!(commands.try_recv().is_err());
+        assert_eq!(owner.snapshot(), initial);
+        assert!(owner.stopping.load(Ordering::Acquire));
+        assert!(*owner.stop_signal.borrow());
+        let closure = owner.pending_closure();
+        assert!(!closure.fully_closed() && !closure.can_release_current_owner());
+        assert!(
+            closure
+                .errors
+                .iter()
+                .any(|error| error == PUBLICATION_FAILURE)
+        );
+    }
+
+    #[test]
+    fn feedback_exhaustion_retains_original_chooser_provenance_and_error() {
+        let mut initial = view();
+        initial.screen = ui::Screen::Overview;
+        initial.catalog = ui::CatalogState::Failed(ui::Issue::Io);
+        let (owner, mut commands) = controller(initial.clone());
+        {
+            let mut feedback = owner.catalog_feedback.lock().unwrap();
+            feedback.generation = u64::MAX;
+            feedback.chooser_previous = Some(ui::CatalogState::Failed(ui::Issue::PermissionLost));
+        }
+        owner.restore_choose_feedback();
+        owner.cancel_choose(u64::MAX);
+        owner.fail_choose(u64::MAX, ui::Issue::Changed);
+        owner.fail(ui::Issue::Unavailable);
+        assert_eq!(owner.snapshot(), initial);
+        assert!(commands.try_recv().is_err());
+        let feedback = owner.catalog_feedback.lock().unwrap();
+        assert_eq!(feedback.generation, u64::MAX);
+        assert_eq!(
+            feedback.chooser_previous,
+            Some(ui::CatalogState::Failed(ui::Issue::PermissionLost))
+        );
+        assert!(owner.stopping.load(Ordering::Acquire));
+        assert!(!owner.pending_closure().can_release_current_owner());
+    }
+
+    #[tokio::test]
+    async fn poisoned_cancellation_wakes_observation_and_retains_original_identity() {
+        let mut initial = view();
+        initial.screen = ui::Screen::Overview;
+        initial.refresh_available = true;
+        let (owner, mut commands) = controller(initial.clone());
+        let editor = OpaqueId::new();
+        let share = key();
+        *owner.cancelled_access.lock().unwrap() = Some((editor, share.clone()));
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = owner.cancelled_access.lock().unwrap();
+            panic!("owned cancellation poison fixture");
+        }));
+        assert!(poisoned.is_err());
+
+        let observation = owner.observe(initial.revision);
+        tokio::pin!(observation);
+        assert!(futures::poll!(observation.as_mut()).is_pending());
+        assert_eq!(
+            owner.dispatch(ui::Intent {
+                scope: initial.scope.clone(),
+                projection_revision: initial.revision,
+                operation: ui::Operation::Refresh,
+            }),
+            Err(ui::Issue::Unavailable)
+        );
+        assert!(commands.try_recv().is_err());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), observation)
+                .await
+                .expect("publication failure must wake the original observer"),
+            initial
+        );
+        owner.settle_access_cancellation(editor, &share);
+        assert_eq!(
+            *owner
+                .cancelled_access
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Some((editor, share))
+        );
+        let closure = owner.pending_closure();
+        assert!(closure.actor_running && closure.cleanup_pending);
+        assert!(!closure.tasks_joined && !closure.local_io_joined && !closure.sessions_settled);
+        assert!(
+            closure
+                .errors
+                .iter()
+                .any(|error| error == PUBLICATION_FAILURE)
+        );
+    }
+
     #[test]
     fn stale_intent_clears_pending_with_new_observation_without_admission() {
         let initial = view();

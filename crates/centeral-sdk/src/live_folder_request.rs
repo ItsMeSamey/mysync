@@ -245,9 +245,12 @@ impl RequestDecoder {
                     if &self.partial[..4] != MAGIC {
                         return Err(invalid("invalid live folder request magic"));
                     }
-                    let count =
-                        u32::from_be_bytes(self.partial[4..8].try_into().expect("checked prefix"))
-                            as usize;
+                    let count = u32::from_be_bytes([
+                        self.partial[4],
+                        self.partial[5],
+                        self.partial[6],
+                        self.partial[7],
+                    ]) as usize;
                     if count == 0 || count > MAX_REQUEST_BYTES - 8 {
                         return Err(invalid("invalid live folder request length"));
                     }

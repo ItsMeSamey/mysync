@@ -27,6 +27,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.smallthingz.centeral.CenteralTheme
+import com.smallthingz.centeral.OwnedComposeFixture
 import com.smallthingz.centeral.ThemeMode
 import com.smallthingz.centeral.livefolder.*
 import com.smallthingz.centeral.transfer.FilesTabInputEpoch
@@ -108,6 +109,8 @@ class SharedFoldersLayoutTest {
         val previousDelay = ShadowChoreographer.getFrameDelay()
         val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
         var compose: ComposeView? = null
+        val composition = OwnedComposeFixture(controller.get(), "SharedFoldersLayout")
+        var primaryFailure: Throwable? = null
         var observedFont = 0f
         var layoutWidth = width
         var layoutHeight = height
@@ -155,7 +158,7 @@ class SharedFoldersLayoutTest {
                 confirmationFocusTrace.addLast(facts)
             }
         }
-        fun frame(label: String, ready: () -> Boolean) {
+        fun frame(label: String, diagnostics: (() -> String)? = null, ready: () -> Boolean) {
             val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
             var failure: Throwable? = null
             do {
@@ -173,7 +176,10 @@ class SharedFoldersLayoutTest {
             if (label == "review" || label == "confirmation safely restores Cancel") {
                 println("SHARED_CONFIRMATION_FOCUS_FAILURE " + confirmationFocusTrace.joinToString(" | "))
             }
-            fail("Shared folders did not settle: $label; ${failure?.javaClass?.simpleName}: ${failure?.message}")
+            fail("Shared folders did not settle: $label; ${failure?.javaClass?.simpleName}: ${failure?.message}; " +
+                "${composition.diagnostics()}; page=${current.value.page.javaClass.simpleName}; " +
+                "lastIntent=${actions.lastOrNull()?.javaClass?.simpleName}; " +
+                runCatching { diagnostics?.invoke().orEmpty() }.getOrElse { "diagnosticFailure=${it.javaClass.simpleName}" })
         }
         fun reveal(label: String) {
             repeat(8) {
@@ -182,9 +188,14 @@ class SharedFoldersLayoutTest {
                 if (node.positionInRoot.y >= bounds.top && node.positionInRoot.y + node.size.height <= bounds.bottom) return
                 val delta = node.positionInRoot.y - bounds.center.y
                 val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
-                val target = (range.value() + delta).coerceIn(0f, range.maxValue())
+                val before = range.value()
+                val target = (before + delta).coerceIn(0f, range.maxValue())
                 assertTrue(checkNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, delta))
-                frame("reveal $label") { kotlin.math.abs(nodes().single { it.config.contains(SemanticsActions.ScrollBy) }
+                frame("reveal $label", diagnostics = {
+                    val current = nodes().single { it.config.contains(SemanticsActions.ScrollBy) }
+                        .config[SemanticsProperties.VerticalScrollAxisRange]
+                    "scrollBefore=$before; scrollCurrent=${current.value()}; target=$target; max=${current.maxValue()}"
+                }) { kotlin.math.abs(nodes().single { it.config.contains(SemanticsActions.ScrollBy) }
                     .config[SemanticsProperties.VerticalScrollAxisRange].value() - target) <= 1f }
             }
             fail("Could not reveal $label")
@@ -329,7 +340,9 @@ class SharedFoldersLayoutTest {
             RuntimeEnvironment.setFontScale(scale)
             ShadowChoreographer.setPaused(true); ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
             controller.setup().visible()
-            compose = ComposeView(controller.get()).apply { setContent {
+            compose = ComposeView(controller.get()).apply {
+                composition.install(this)
+                setContent {
                 CompositionLocalProvider(LocalDensity provides Density(1f, scale), LocalFilesTabInputEpoch provides epoch) {
                     CenteralTheme(theme) {
                         SideEffect { observedFont = scale }
@@ -813,13 +826,22 @@ class SharedFoldersLayoutTest {
             assertEquals(SharedFoldersIntent.DismissUpload(context, export, "upload-original"), actions.last())
             assertNull(shadowOf(controller.get()).peekNextStartedActivity())
             assertNull(shadowOf(controller.get()).lastRequestedPermission)
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
         } finally {
-            compose?.disposeComposition()
-            controller.pause().stop().destroy()
-            shadowOf(Looper.getMainLooper()).idle()
-            RuntimeEnvironment.setFontScale(previousScale)
-            instrumentation.setInTouchMode(previousTouch)
-            ShadowChoreographer.setPaused(previousPause); ShadowChoreographer.setFrameDelay(previousDelay)
+            val failures = mutableListOf<Throwable>()
+            fun cleanup(action: () -> Unit) { runCatching(action).exceptionOrNull()?.let(failures::add) }
+            cleanup { compose?.disposeComposition() }
+            cleanup { controller.pause().stop().destroy() }
+            cleanup { composition.close() }
+            cleanup { shadowOf(Looper.getMainLooper()).idle() }
+            cleanup { RuntimeEnvironment.setFontScale(previousScale) }
+            cleanup { instrumentation.setInTouchMode(previousTouch) }
+            cleanup { ShadowChoreographer.setFrameDelay(previousDelay) }
+            cleanup { ShadowChoreographer.setPaused(previousPause) }
+            if (primaryFailure != null) failures.forEach { primaryFailure!!.addSuppressed(it) }
+            else if (failures.isNotEmpty()) throw failures.first().also { first -> failures.drop(1).forEach(first::addSuppressed) }
         }
     }
 }

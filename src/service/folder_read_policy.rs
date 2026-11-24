@@ -39,7 +39,9 @@ pub(super) fn deserialize_policies<'de, D: Deserializer<'de>>(
                                 .bytes()
                                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
                     })
-                    || key != identity_scope(&record.scope, record.durable_root.as_deref())
+                    || key
+                        != identity_scope(&record.scope, record.durable_root.as_deref())
+                            .map_err(serde::de::Error::custom)?
                 {
                     return Err(serde::de::Error::custom(
                         "invalid original folder policy storage",
@@ -52,20 +54,19 @@ pub(super) fn deserialize_policies<'de, D: Deserializer<'de>>(
     }
     deserializer.deserialize_map(BoundedPolicies)
 }
-fn identity_scope(scope: &FolderPolicyScope, durable_root: Option<&str>) -> String {
-    digest(
-        &serde_json::to_vec(&(
-            &scope.account,
-            &scope.device,
-            &scope.resource.app_id,
-            &scope.resource,
-            &scope.public_key,
-            durable_root
-                .map(|root| ("root", root))
-                .unwrap_or(("export", scope.target.export_id.as_str())),
-        ))
-        .expect("string tuple serializes"),
-    )
+fn identity_scope(scope: &FolderPolicyScope, durable_root: Option<&str>) -> Result<String, String> {
+    serde_json::to_vec(&(
+        &scope.account,
+        &scope.device,
+        &scope.resource.app_id,
+        &scope.resource,
+        &scope.public_key,
+        durable_root
+            .map(|root| ("root", root))
+            .unwrap_or(("export", scope.target.export_id.as_str())),
+    ))
+    .map(|bytes| digest(&bytes))
+    .map_err(|_| "Folder policy identity unavailable".into())
 }
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -100,14 +101,14 @@ pub(super) fn validate_retired_recovery_binding(
         || row.revision == 0
         || row.durable_root.as_deref() != Some(durable_root)
         || row.policy.validate().is_err()
-        || *key != identity_scope(original_scope, Some(durable_root))
+        || *key != identity_scope(original_scope, Some(durable_root))?
     {
         return Err("Original recovery policy binding changed".into());
     }
     Ok(())
 }
 #[cfg(test)]
-fn identity(export: &ApprovedExport) -> String {
+fn identity(export: &ApprovedExport) -> Result<String, String> {
     identity_scope(&scope("", export), None)
 }
 fn family(row: &StoredPolicy, export: &ApprovedExport) -> bool {
@@ -451,11 +452,12 @@ pub(super) fn prospective(
     intent: Option<&FolderPolicyUpdate>,
 ) -> Result<FolderPolicyState, String> {
     let expected = scope(instance, export);
-    let same_root = durable_root.and_then(|root| {
-        state
+    let same_root = match durable_root {
+        Some(root) => state
             .folder_policies
-            .get(&identity_scope(&expected, Some(root)))
-    });
+            .get(&identity_scope(&expected, Some(root))?),
+        None => None,
+    };
     let exact = current(state, instance, export);
     let stored = same_root.or(exact).or_else(|| latest(state, export));
     let revision = stored
@@ -517,12 +519,13 @@ pub(super) fn preview_owned(
 ) -> Result<FolderPolicyPreview, String> {
     validate_principals(state, export, &policy)?;
     let before = prospective(state, instance, export, durable_root, None)?;
-    let stored_revision = durable_root
-        .and_then(|root| {
-            state
-                .folder_policies
-                .get(&identity_scope(&before.scope, Some(root)))
-        })
+    let stored = match durable_root {
+        Some(root) => state
+            .folder_policies
+            .get(&identity_scope(&before.scope, Some(root))?),
+        None => None,
+    };
+    let stored_revision = stored
         .map_or(0, |row| row.revision)
         .max(revision(state, export));
     let update = FolderPolicyUpdate {
@@ -559,7 +562,7 @@ impl CenteralService {
             durable_root,
             intent,
         )?;
-        let key = identity_scope(&preview.scope, durable_root);
+        let key = identity_scope(&preview.scope, durable_root)?;
         let existing = state.folder_policies.get(&key).cloned();
         let Some(policy) = intent.map(|value| value.policy.clone()).or_else(|| {
             durable_root
@@ -694,7 +697,7 @@ impl CenteralService {
             }
             validate_principals(&state, &export, &update.policy)?;
             audience(&state, &export, Some(&update.policy), true)?;
-            let key = identity_scope(&update.scope, durable_root.as_deref());
+            let key = identity_scope(&update.scope, durable_root.as_deref())?;
             if let Some(previous) = state.folder_policies.get(&key) {
                 if (previous.retired || previous.scope != update.scope)
                     && export.revision <= previous.scope.target.export_revision
@@ -830,7 +833,7 @@ pub(super) async fn verify_policy_storage(
 
     let policy = saved
         .folder_policies
-        .get(&identity(export))
+        .get(&identity(export)?)
         .ok_or("Fixture policy missing")?
         .policy
         .clone();
@@ -860,7 +863,7 @@ pub(super) async fn verify_policy_storage(
             retired.id = format!("retired-capacity-{number}");
             number += 1;
             state.folder_policies.insert(
-                identity(&retired),
+                identity(&retired)?,
                 StoredPolicy {
                     scope: scope(instance, &retired),
                     revision: 2,
@@ -892,7 +895,7 @@ pub(super) async fn verify_policy_storage(
         return Err("Full policy map evicted a retained tombstone".into());
     }
 
-    let key = identity(export);
+    let key = identity(export)?;
     let original = {
         let mut state = service.state.lock().await;
         let previous = state

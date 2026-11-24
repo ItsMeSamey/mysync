@@ -13,6 +13,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
@@ -26,11 +27,14 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Density
 import com.smallthingz.centeral.CenteralTheme
+import com.smallthingz.centeral.OwnedComposeFixture
 import com.smallthingz.centeral.ThemeMode
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestName
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -47,6 +51,8 @@ import org.robolectric.util.ReflectionHelpers
 @LooperMode(LooperMode.Mode.PAUSED)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FileTransfersPanelLayoutTest {
+    @get:Rule val testName = TestName()
+
     @Test fun folderPaneVisibilityReportsReplacementOwnerAndPendingNavigation() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java)
         val paused = ShadowChoreographer.isPaused()
@@ -58,9 +64,9 @@ class FileTransfersPanelLayoutTest {
         val replacement = mutableListOf<Boolean>()
         val callback = mutableStateOf<(Boolean) -> Unit>({ first += it })
         var host: ComposeView? = null
-        var recomposer: androidx.compose.runtime.Recomposer? = null
+        var composition: OwnedComposeFixture? = null
         var primaryFailure: Throwable? = null
-        fun pump(ready: () -> Boolean) {
+        fun pump(description: String, ready: () -> Boolean) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
             do {
                 androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
@@ -68,53 +74,47 @@ class FileTransfersPanelLayoutTest {
                 if (ready()) return
                 Thread.sleep(2)
             } while (System.nanoTime() < deadline)
-            fail("Folder visibility composition did not settle")
+            fail("Folder visibility composition did not reach $description: " +
+                "mode=${mode.value},requested=${requested.value},mounted=${mounted.value}," +
+                "first=$first,replacement=$replacement; ${composition?.diagnostics()}")
         }
         try {
             ShadowChoreographer.setPaused(true)
             ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
             controller.setup().visible()
+            composition = OwnedComposeFixture(controller.get(), "Folder visibility")
             host = ComposeView(controller.get()).apply {
+                checkNotNull(composition).install(this)
                 setContent {
                     if (mounted.value) ReportFolderSyncVisibility(mode.value, requested.value, callback.value)
                 }
             }
             controller.get().setContentView(host)
-            pump { first.isNotEmpty() }
+            pump("initial pending Send visibility") { first.isNotEmpty() }
             assertTrue("Pending Send must not admit the saved sync pane", first.none { it })
-            fun findRecomposer(view: View): androidx.compose.runtime.Recomposer? {
-                (view.getTag(androidx.compose.ui.R.id.androidx_compose_ui_view_composition_context)
-                    as? androidx.compose.runtime.Recomposer)?.let { return it }
-                if (view is ViewGroup) repeat(view.childCount) {
-                    findRecomposer(view.getChildAt(it))?.let { found -> return found }
-                }
-                return null
-            }
-            recomposer = findRecomposer(controller.get().window.decorView)
-            check(recomposer != null) { "Own visibility Recomposer is unavailable" }
             requested.value = null
-            pump { first.lastOrNull() == true }
+            pump("saved sync pane visible") { first.lastOrNull() == true }
             callback.value = { replacement += it }
-            pump { replacement.lastOrNull() == true }
+            pump("replacement owner receives visible pane") { replacement.lastOrNull() == true }
             assertEquals("Same mounted pane reports to replacement owner", listOf(true), replacement)
             mode.value = "send"
-            pump { replacement.lastOrNull() == false }
+            pump("Send pane hides sync") { replacement.lastOrNull() == false }
             requested.value = FilesPane.FolderSync
-            pump { recomposer?.currentState?.value == androidx.compose.runtime.Recomposer.State.Idle }
+            pump("pending sync navigation settles") { composition?.isIdle() == true }
             assertFalse("Requested sync is not visible before the pane changes", replacement.last())
             mode.value = "sync"
             requested.value = null
-            pump { replacement.lastOrNull() == true }
+            pump("sync pane visible after navigation") { replacement.lastOrNull() == true }
             mounted.value = false
-            pump { replacement.lastOrNull() == false }
+            pump("unmounted pane hidden") { replacement.lastOrNull() == false }
         } catch (failure: Throwable) {
             primaryFailure = failure
             throw failure
         } finally {
             var cleanupFailure: Throwable? = null
-            for (cleanup in listOf<() -> Unit>({ controller.close() }, { host?.disposeComposition() }, {
-                pump { recomposer == null || recomposer?.currentState?.value == androidx.compose.runtime.Recomposer.State.ShutDown }
-            }, { ShadowChoreographer.setFrameDelay(delay) }, { ShadowChoreographer.setPaused(paused) })) {
+            for (cleanup in listOf<() -> Unit>({ host?.disposeComposition() }, { controller.close() },
+                { composition?.close() }, { ShadowChoreographer.setFrameDelay(delay) },
+                { ShadowChoreographer.setPaused(paused) })) {
                 try { cleanup() } catch (failure: Throwable) {
                     val previous = cleanupFailure
                     if (previous == null) cleanupFailure = failure else previous.addSuppressed(failure)
@@ -149,6 +149,7 @@ class FileTransfersPanelLayoutTest {
         for ((width, height, mode) in cases) {
             var viewportWidth = width
             val textScale = mutableStateOf(1f)
+            var renderedTextScale: Float? = null
             val showDevices = mutableStateOf(false)
             val reviewActive = mutableStateOf(true)
             val heldDraft = mutableStateOf(false)
@@ -180,7 +181,7 @@ class FileTransfersPanelLayoutTest {
             val paused = ShadowChoreographer.isPaused()
             val delay = ShadowChoreographer.getFrameDelay()
             var host: ComposeView? = null
-            var ownedRecomposer: androidx.compose.runtime.Recomposer? = null
+            var composition: OwnedComposeFixture? = null
             var primaryFailure: Throwable? = null
             fun roots(view: View): List<ViewRootForTest> = buildList {
                 fun visit(current: View) {
@@ -212,7 +213,18 @@ class FileTransfersPanelLayoutTest {
                     if (ready()) return
                     Thread.sleep(2)
                 } while (System.nanoTime() < deadline)
-                fail("Send panel did not reach $description at ${width}x$height")
+                val rendered = runCatching {
+                    nodes().filter { it.config.contains(SemanticsProperties.Text) }.take(40).map { node ->
+                        val focused = if (node.config.contains(SemanticsProperties.Focused))
+                            node.config[SemanticsProperties.Focused] else null
+                        "id=${node.id},text=${node.config[SemanticsProperties.Text].joinToString { it.text }.take(240)}," +
+                            "position=${node.positionInRoot},size=${node.size},focused=$focused"
+                    }
+                }.getOrElse { listOf("Unable to inspect semantics: ${it.javaClass.name}: ${it.message}") }
+                fail("Send panel did not reach $description at ${viewportWidth}x$height (initial ${width}x$height): " +
+                    "requestedFont=${textScale.value},renderedFont=$renderedTextScale," +
+                    "entries=${state.value.entries.map { it.id to it.phase }}; " +
+                    "${composition?.diagnostics()}; semantics=$rendered")
             }
             fun scroll() = nodes().single { it.config.contains(SemanticsActions.ScrollBy) &&
                 it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
@@ -312,7 +324,7 @@ class FileTransfersPanelLayoutTest {
                                 view.draw(android.graphics.Canvas(image))
                                 val directory = java.io.File(captureDirectory).toPath()
                                 check(java.nio.file.Files.isDirectory(directory))
-                                val output = directory.resolve("send-touch-failure-${width}x$height-${mode.name.lowercase()}.png")
+                                val output = directory.resolve("${testName.methodName}-send-touch-failure-${width}x$height-${mode.name.lowercase()}.png")
                                 java.nio.file.Files.newOutputStream(output, java.nio.file.StandardOpenOption.CREATE_NEW,
                                     java.nio.file.StandardOpenOption.WRITE).use { check(image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)) }
                             } finally { image.recycle() }
@@ -384,9 +396,13 @@ class FileTransfersPanelLayoutTest {
                 ShadowChoreographer.setPaused(true)
                 ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
                 controller.setup().visible()
+                composition = OwnedComposeFixture(controller.get(), "Send panel ${width}x$height $mode")
                 host = ComposeView(controller.get()).apply {
+                    checkNotNull(composition).install(this)
                     setContent {
                         CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, textScale.value)) {
+                            val density = LocalDensity.current
+                            SideEffect { renderedTextScale = density.fontScale }
                             CenteralTheme(mode) {
                                 Surface(Modifier.fillMaxSize()) {
                                     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
@@ -423,10 +439,6 @@ class FileTransfersPanelLayoutTest {
                 assertEquals(width, composeRoot.view.width)
                 assertEquals(height, composeRoot.view.height)
                 println("Owned Send panel viewport=${composeRoot.view.width}x${composeRoot.view.height}, density=${controller.get().resources.displayMetrics.density}, theme=$mode")
-                ownedRecomposer = generateSequence(composeRoot.view) { it.parent as? View }.map {
-                    it.getTag(androidx.compose.ui.R.id.androidx_compose_ui_view_composition_context)
-                }.filterIsInstance<androidx.compose.runtime.Recomposer>().firstOrNull()
-                check(ownedRecomposer != null) { "Own panel Recomposer is unavailable for cleanup observation" }
                 val inputMode = ReflectionHelpers.callInstanceMethod<InputModeManager>(composeRoot, "getInputModeManager")
                 assertTrue(inputMode.requestInputMode(InputMode.Keyboard))
                 assertEquals(0, nodes().count { hasText(it, "Send files") })
@@ -456,7 +468,7 @@ class FileTransfersPanelLayoutTest {
                         view.draw(android.graphics.Canvas(image))
                         val directory = java.io.File(captureDirectory).toPath()
                         check(java.nio.file.Files.isDirectory(directory))
-                        val output = directory.resolve("send-panel-${width}x$height-${mode.name.lowercase()}.png")
+                        val output = directory.resolve("${testName.methodName}-send-panel-${width}x$height-${mode.name.lowercase()}.png")
                         java.nio.file.Files.newOutputStream(output, java.nio.file.StandardOpenOption.CREATE_NEW,
                             java.nio.file.StandardOpenOption.WRITE).use { check(image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)) }
                     } finally { image.recycle() }
@@ -467,7 +479,7 @@ class FileTransfersPanelLayoutTest {
                     try {
                         requireNotNull(host).draw(android.graphics.Canvas(image))
                         val output = java.io.File(captureDirectory).toPath()
-                            .resolve("send-history-$label-${width}x$height-${mode.name.lowercase()}.png")
+                            .resolve("${testName.methodName}-send-history-$label-${width}x$height-${mode.name.lowercase()}.png")
                         java.nio.file.Files.newOutputStream(output, java.nio.file.StandardOpenOption.CREATE_NEW,
                             java.nio.file.StandardOpenOption.WRITE).use { check(image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)) }
                     } finally { image.recycle() }
@@ -607,6 +619,16 @@ class FileTransfersPanelLayoutTest {
                             it.config.contains(SemanticsProperties.ContentDescription) &&
                             it.config[SemanticsProperties.ContentDescription] == listOf(description)
                     }
+                    fun focusReferencedIdentity(reference: String): Int {
+                        val description = "Identity details for transfer $reference"
+                        val identity = referencedControl(description, "Identity details")
+                        assertTrue(requireNotNull(identity.config[SemanticsActions.RequestFocus].action).invoke())
+                        frame("exact transfer $reference identity takes visible keyboard focus") {
+                            val current = referencedControl(description, "Identity details")
+                            current.id == identity.id && current.config[SemanticsProperties.Focused] && fullTouchVisible(current)
+                        }
+                        return identity.id
+                    }
                     val scales = if (wideDoubledCollisionOnly || knownPausedRecipientOnly) listOf(2f) else listOf(1f, 2f)
                     for (scale in scales) {
                         textScale.value = scale
@@ -665,6 +687,9 @@ class FileTransfersPanelLayoutTest {
                         if (!pausedReferenceOnly && scale == 2f) captureHistory("same-file-reference")
 
                         // A colliding compact prefix must not make the two references identical again.
+                        // Keep the surviving row focused while replacing its neighbor, and observe
+                        // its real identity/focus before deliberately navigating to the other card.
+                        val retainedIdentity = if (!pausedReferenceOnly) focusReferencedIdentity("12345678…") else null
                         val collidingOffer = secondOffer.copy(id = "12345678" + "2".repeat(24))
                         state.value = state.value.copy(entries = listOf(firstCopy,
                             secondCopy.copy(id = collidingOffer.id, offer = collidingOffer)))
@@ -672,10 +697,48 @@ class FileTransfersPanelLayoutTest {
                             nodes().any { hasText(it, "Transfer ${firstOffer.id}") } &&
                                 nodes().any { hasText(it, "Transfer ${collidingOffer.id}") }
                         }
+                        if (retainedIdentity != null) {
+                            fun retainedControl() = referencedControl("Identity details for transfer ${firstOffer.id}", "Identity details")
+                            frame("neighbor replacement preserves the same focused transfer identity") {
+                                val current = retainedControl()
+                                current.id == retainedIdentity && current.config[SemanticsProperties.Focused]
+                            }
+                            // The neighbor's expanded reference changes this control's position,
+                            // not its size or disclosure state. Reveal the already focused node
+                            // through the owned scroller; never refocus it to satisfy retention.
+                            val retained = retainedControl()
+                            if (!fullTouchVisible(retained)) {
+                                val scrolling = scroll()
+                                val viewport = scrolling.boundsInRoot
+                                val density = controller.get().resources.displayMetrics.density
+                                val touchInset = maxOf(0f, (48f * density - retained.size.height) / 2f)
+                                val top = retained.positionInRoot.y - touchInset
+                                val bottom = retained.positionInRoot.y + retained.size.height + touchInset
+                                val pixels = if (top < viewport.top) kotlin.math.floor(top - viewport.top)
+                                    else kotlin.math.ceil(bottom - viewport.bottom)
+                                assertTrue(requireNotNull(scrolling.config[SemanticsActions.ScrollBy].action).invoke(0f, pixels))
+                            }
+                            frame("scroll reveals the same focused transfer identity and its full touch target") {
+                                val current = referencedControl("Identity details for transfer ${firstOffer.id}", "Identity details")
+                                current.id == retainedIdentity && current.config[SemanticsProperties.Focused] && fullTouchVisible(current)
+                            }
+                        }
                         if (pausedReferenceOnly) inspectEarlyPausedReference(listOf(collidingOffer.id, firstOffer.id), scale, "collision")
                         assertFalse(nodes().any { hasText(it, "Transfer 12345678…") })
                         assertFullText("Transfer ${firstOffer.id}")
+                        // Full-text inspection of another card is a separate navigation step.
+                        // Otherwise ScrollBy competes with the previous card's focus relocation.
+                        val neighborIdentity = if (retainedIdentity != null) focusReferencedIdentity(collidingOffer.id) else null
                         assertFullText("Transfer ${collidingOffer.id}")
+                        if (neighborIdentity != null) {
+                            val neighbor = referencedControl("Identity details for transfer ${collidingOffer.id}", "Identity details")
+                            assertEquals(neighborIdentity, neighbor.id)
+                            assertTrue("Reading the neighbor's full reference keeps its exact identity focused",
+                                neighbor.config[SemanticsProperties.Focused])
+                            val retained = referencedControl("Identity details for transfer ${firstOffer.id}", "Identity details")
+                            assertEquals(retainedIdentity, retained.id)
+                            assertFalse("Only explicit neighbor navigation moves keyboard focus", retained.config[SemanticsProperties.Focused])
+                        }
                         for (reference in listOf(firstOffer.id, collidingOffer.id)) {
                             referencedControl("Identity details for transfer $reference", "Identity details")
                             referencedControl("Resume transfer $reference", "Resume")
@@ -918,7 +981,7 @@ class FileTransfersPanelLayoutTest {
                         try {
                             view.draw(android.graphics.Canvas(image))
                             val output = java.io.File(captureDirectory).toPath()
-                                .resolve("send-blocked-recipient-${width}x$height-${mode.name.lowercase()}.png")
+                                .resolve("${testName.methodName}-send-blocked-recipient-${width}x$height-${mode.name.lowercase()}.png")
                             java.nio.file.Files.newOutputStream(output, java.nio.file.StandardOpenOption.CREATE_NEW,
                                 java.nio.file.StandardOpenOption.WRITE).use { check(image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)) }
                         } finally { image.recycle() }
@@ -937,7 +1000,7 @@ class FileTransfersPanelLayoutTest {
                     try {
                         requireNotNull(host).draw(android.graphics.Canvas(image))
                         val output = java.io.File(captureDirectory).toPath()
-                            .resolve("send-recovery-action-${width}x$height-${mode.name.lowercase()}.png")
+                            .resolve("${testName.methodName}-send-recovery-action-${width}x$height-${mode.name.lowercase()}.png")
                         java.nio.file.Files.newOutputStream(output, java.nio.file.StandardOpenOption.CREATE_NEW,
                             java.nio.file.StandardOpenOption.WRITE).use { check(image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)) }
                     } finally { image.recycle() }
@@ -1087,7 +1150,7 @@ class FileTransfersPanelLayoutTest {
                                     "position=${node.positionInRoot},size=${node.size},bounds=${node.boundsInRoot}," +
                                     "touch=${node.touchBoundsInRoot},viewport=${scrolling.boundsInRoot}," +
                                     "scroll=${range.value()}/${range.maxValue()},visible=${visible(node)}," +
-                                    "recomposer=${ownedRecomposer?.currentState?.value}"
+                                    "composition=${composition?.diagnostics()}"
                             }
                             println("Identity collapse original failure viewport=${viewportWidth}x$height theme=$mode " +
                                 "font=$scale density=${controller.get().resources.displayMetrics.density}; " +
@@ -1102,7 +1165,7 @@ class FileTransfersPanelLayoutTest {
                                 previousGeometry = geometry
                                 observedFrames++
                                 if (observedFrames <= 6) println("Identity collapse diagnostic frame=$observedFrames $geometry")
-                                stableFrames >= 3 && ownedRecomposer?.currentState?.value == androidx.compose.runtime.Recomposer.State.Idle
+                                stableFrames >= 3 && composition?.isIdle() == true
                             }
                             println("Identity collapse settled after=$observedFrames frames ${collapseGeometry()}")
                             captureHistory("identity-collapse-failure-settled-font${scale.toInt()}")
@@ -2121,14 +2184,14 @@ class FileTransfersPanelLayoutTest {
                     freshHistory(listOf(pausedCheckpoint.copy(offer = checkpointOffer.copy(fileName = routeHistoryName))))
                     frame("explicit Devices send route is actually composed and remains expanded") {
                         nodes().any { hasText(it, routeHistoryName) } &&
-                        ownedRecomposer?.currentState?.value == androidx.compose.runtime.Recomposer.State.Idle &&
+                        composition?.isIdle() == true &&
                         action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" &&
                         nodes().any { hasText(it, "Choose files") } }
                     explicitRecipientSelection.value = false
                     state.value = state.value.copy(entries = listOf(pausedCheckpoint.copy(transferredBytes = 256L * 1024)))
                     frame("clearing the explicit route does not belatedly collapse it") {
                         nodes().none { hasText(it, routeHistoryName) } &&
-                        ownedRecomposer?.currentState?.value == androidx.compose.runtime.Recomposer.State.Idle &&
+                        composition?.isIdle() == true &&
                         action("Recipient").config[SemanticsProperties.StateDescription] == "Expanded" }
                     assertEquals(unchangedActions, actions)
                 }
@@ -2167,18 +2230,8 @@ class FileTransfersPanelLayoutTest {
                 throw failure
             } finally {
                 var cleanupFailure: Throwable? = null
-                for (cleanup in listOf<() -> Unit>({ controller.close() }, { host?.disposeComposition() },
-                    {
-                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-                        val recomposer = ownedRecomposer
-                        do {
-                            shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
-                            if (recomposer == null || recomposer.currentState.value == androidx.compose.runtime.Recomposer.State.ShutDown) break
-                            Thread.sleep(2)
-                        } while (System.nanoTime() < deadline)
-                        assertTrue("Owned panel composition must close", recomposer == null ||
-                            recomposer.currentState.value == androidx.compose.runtime.Recomposer.State.ShutDown)
-                    },
+                for (cleanup in listOf<() -> Unit>({ host?.disposeComposition() }, { controller.close() },
+                    { composition?.close() },
                     { ShadowChoreographer.setFrameDelay(delay) }, { ShadowChoreographer.setPaused(paused) })) {
                     try { cleanup() } catch (failure: Throwable) {
                         val previous = cleanupFailure

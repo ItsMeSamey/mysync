@@ -906,7 +906,10 @@
             harness.render_view = super::view;
             harness.dispatch(&mut state, Message::Resized(520.0));
             harness.settle(&mut state);
-            for label in ["Files", "Folder sync", "Send files", "App folders", "Shared folders"] {
+            // The compact shell names Files semantically; the selected pane is
+            // its visible heading, so it does not repeat a second Files title.
+            assert!(observe_view(&mut harness, &state).groups.iter().any(|(label, _)| label == "Files"));
+            for label in ["Folder sync", "Send files", "App folders", "Shared folders"] {
                 let probe = harness.inspect(&state);
                 let bounds = probe.texts.iter().find(|(value, _)| value == label).unwrap().1;
                 unified_visible(bounds, Rectangle::with_size(harness.size), label);

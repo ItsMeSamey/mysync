@@ -150,7 +150,23 @@ class TransferSessionOperationsTest {
         actor.connectedRecipients().get(10, TimeUnit.SECONDS)
         assertEquals(TransferPhase.ReadyToResume, actor.snapshot().entries.single().phase)
         assertEquals("interrupted", f.store.read().single().getString("state"))
-        actor.resume(id).get(10, TimeUnit.SECONDS)
+        val openEntered = CountDownLatch(1)
+        val releaseOpen = CountDownLatch(1)
+        wire.onOpen = {
+            openEntered.countDown()
+            check(releaseOpen.await(10, TimeUnit.SECONDS)) { "Test did not release resumed admission" }
+        }
+        val resume = actor.resume(id)
+        try {
+            assertTrue(openEntered.await(10, TimeUnit.SECONDS))
+            // Register before admission finishes so the callback runs inside completion.
+            val completed = resume.thenApply { actor.snapshot() }
+            releaseOpen.countDown()
+            assertEquals(TransferPhase.AwaitingAcceptance, completed.get(10, TimeUnit.SECONDS).entries.single().phase)
+        } finally {
+            releaseOpen.countDown()
+            wire.onOpen = null
+        }
         assertEquals(TransferPhase.AwaitingAcceptance, actor.snapshot().entries.single().phase)
         assertEquals(2, wire.opened.size)
     }
@@ -552,7 +568,25 @@ class TransferSessionOperationsTest {
         assertEquals("Incomplete or closed transfer stream", actor.snapshot().entries.single().error)
         assertTrue(wire.retired.isNotEmpty())
         wire.loseRetireReply = false
-        actor.retrySessionClose(id).get(10, TimeUnit.SECONDS)
+        val queryEntered = CountDownLatch(1)
+        val releaseQuery = CountDownLatch(1)
+        wire.beforeQuery = {
+            queryEntered.countDown()
+            check(releaseQuery.await(10, TimeUnit.SECONDS)) { "Test did not release settlement query" }
+        }
+        val retry = actor.retrySessionClose(id)
+        try {
+            assertTrue(queryEntered.await(10, TimeUnit.SECONDS))
+            val completed = retry.thenApply { actor.snapshot() }
+            releaseQuery.countDown()
+            val settled = completed.get(10, TimeUnit.SECONDS).entries.single()
+            assertEquals(TransferPhase.ReadyToResume, settled.phase)
+            assertEquals("Incomplete or closed transfer stream", settled.error)
+            assertFalse(settled.sessionCleanupPending)
+        } finally {
+            releaseQuery.countDown()
+            wire.beforeQuery = null
+        }
         assertEquals(TransferPhase.ReadyToResume, actor.snapshot().entries.single().phase)
         assertEquals("Successful explicit cleanup must retain the failed stream result",
             "Incomplete or closed transfer stream", actor.snapshot().entries.single().error)
@@ -619,7 +653,7 @@ class TransferSessionOperationsTest {
             val records = CopyOnWriteArrayList<String>()
             val ticks = AtomicLong(1)
             val payloadNow = AtomicLong(1)
-            sending(7, clock = payloadNow::get, diagnosticFactory = { SenderAggregate(1, ticks::getAndIncrement, records::add) }) { _, actor, wire, _ ->
+            sending(7, clock = payloadNow::get, diagnosticFactory = { SenderAggregate(1, ticks::getAndIncrement, records::add) }) { f, actor, wire, _ ->
                 deliver(actor, wire, "session-1", TransferFrame.Checkpoint(0))
                 payloadNow.set(2)
                 deliver(actor, wire, "session-1", TransferFrame.Checkpoint(7))
@@ -629,16 +663,34 @@ class TransferSessionOperationsTest {
                 assertTrue(records.isEmpty())
                 if (retire) {
                     assertEquals(TransferTimingSummary(7, 1, 1), actor.snapshot().entries.single().timing)
-                    actor.retire().get(10, TimeUnit.SECONDS)
-                } else {
-                    assertTrue(wire.retired.isNotEmpty())
-                    assertTrue(actor.snapshot().entries.single().error!!.contains("Retire acknowledgement lost"))
+                    assertTrue(actor.retire().get(10, TimeUnit.SECONDS).errors.isEmpty())
+                    assertWorkerStopped(wire)
+                    assertTrue(actor.snapshot().retiring)
                     assertNull(actor.snapshot().entries.single().timing)
+                } else {
+                    val operation = wire.opened.single().id
+                    assertEquals(listOf(operation), wire.retired.toList())
+                    val failed = actor.snapshot().entries.single()
+                    assertEquals("Retire acknowledgement lost", failed.error)
+                    assertEquals(TransferPhase.Completed, failed.phase)
+                    assertTrue(failed.sessionCleanupPending)
+                    assertFalse(actor.snapshot().canStartTransfer)
+                    assertNull(failed.timing)
+                    assertEquals(operation, f.journal(wire).pending()?.id)
                     wire.loseRetireReply = false
                     val closed = wire.closedEvent("session-1")
                     await { wire.delivered >= closed }
                     actor.connectedRecipients().get(10, TimeUnit.SECONDS)
+                    assertNull(f.journal(wire).pending())
+                    assertTrue(f.journal(wire).retirementAcknowledged(operation))
+                    assertEquals(listOf(operation), wire.opened.map { it.id })
+                    assertEquals(listOf(operation), wire.retired.toList())
+                    assertFalse(actor.snapshot().entries.single().sessionCleanupPending)
+                    assertTrue(actor.snapshot().canStartTransfer)
+                    assertNull(actor.snapshot().entries.single().timing)
                 }
+                assertEquals(TransferPhase.Completed, actor.snapshot().entries.single().phase)
+                assertEquals("completed", f.store.read().single().getString("state"))
                 assertTrue(records.isEmpty())
             }
         }
@@ -809,6 +861,139 @@ class TransferSessionOperationsTest {
                 if (retire) assertWorkerStopped(wire)
                 else assertEquals(TransferPhase.Cancelled, actor.snapshot().entries.single().phase)
             } finally { release.countDown() }
+        }
+    }
+
+    @Test fun retirementWaitsForActualThreadExitAfterExecutorTermination() = fixture { f ->
+        f.store.write(emptyList())
+        val executorRunnableReturned = CountDownLatch(1)
+        val releaseThreadExit = CountDownLatch(1)
+        val terminationObserved = CountDownLatch(1)
+        val ownedThread = AtomicReference<Thread>()
+        val joiningThread = AtomicReference<Thread>()
+        val executor = java.util.concurrent.ScheduledThreadPoolExecutor(1, java.util.concurrent.ThreadFactory { command ->
+            Thread({
+                try { command.run() }
+                finally {
+                    executorRunnableReturned.countDown()
+                    var interrupted = false
+                    while (true) {
+                        try { releaseThreadExit.await(); break }
+                        catch (_: InterruptedException) { interrupted = true }
+                    }
+                    if (interrupted) Thread.currentThread().interrupt()
+                }
+            }, "Transfer-retirement-exit-fixture").also { ownedThread.set(it) }
+        }).apply { setExecuteExistingDelayedTasksAfterShutdownPolicy(false) }
+        val scheduler = object : java.util.concurrent.ScheduledExecutorService by executor {
+            override fun awaitTermination(timeout: Long, unit: TimeUnit): Boolean =
+                executor.awaitTermination(timeout, unit).also { terminated ->
+                    if (terminated) {
+                        joiningThread.set(Thread.currentThread())
+                        terminationObserved.countDown()
+                    }
+                }
+        }
+        val wire = f.transport()
+        val actor = FileTransferController(f.context, ACCOUNT, 7, workerFactory = { scheduler }) { _, _, _ -> wire }
+        try {
+            actor.connectedRecipients().get(10, TimeUnit.SECONDS)
+            val retirement = actor.retire()
+            assertSame(retirement, actor.retire())
+            val aliveAtCompletion = retirement.thenApply { checkNotNull(ownedThread.get()).isAlive }
+            assertTrue(executorRunnableReturned.await(10, TimeUnit.SECONDS))
+            assertTrue(terminationObserved.await(10, TimeUnit.SECONDS))
+            val workerThread = checkNotNull(ownedThread.get())
+            assertSame(wire.worker.get(), workerThread)
+            assertTrue(executor.isTerminated)
+            assertTrue(workerThread.isAlive)
+            val joiner = checkNotNull(joiningThread.get())
+            fun joiningWorker(): Boolean = joiner.stackTrace.any {
+                it.className == "java.lang.Thread" && it.methodName == "join"
+            }
+            // Observe actual progress after awaitTermination, so merely delaying the join task
+            // cannot make the old implementation pass this pending-future assertion.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!retirement.isDone && !joiningWorker()) {
+                check(System.nanoTime() < deadline) { "Retirement did not join the held worker" }
+                Thread.yield()
+            }
+            assertFalse("Executor termination must not complete retirement while its worker is alive", retirement.isDone)
+            assertTrue(joiningWorker())
+            releaseThreadExit.countDown()
+            assertTrue(retirement.get(10, TimeUnit.SECONDS).errors.isEmpty())
+            assertFalse(aliveAtCompletion.get(10, TimeUnit.SECONDS))
+            assertWorkerStopped(wire)
+        } finally {
+            releaseThreadExit.countDown()
+            actor.retire().get(10, TimeUnit.SECONDS)
+            assertWorkerStopped(wire)
+        }
+    }
+
+    @Test fun cancellationCompletionPublishesAdmissionAndUnresolvedCleanupWithoutAnotherPoll() {
+        for ((loseRetirementReply, retire) in listOf(false to false, true to false, false to true)) fixture { f ->
+            f.store.write(emptyList())
+            val pausePolls = java.util.concurrent.atomic.AtomicBoolean()
+            val polls = java.util.concurrent.atomic.AtomicInteger()
+            val executor = java.util.concurrent.ScheduledThreadPoolExecutor(1).apply {
+                setExecuteExistingDelayedTasksAfterShutdownPolicy(false)
+            }
+            val scheduler = object : java.util.concurrent.ScheduledExecutorService by executor {
+                override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): java.util.concurrent.ScheduledFuture<*> =
+                    executor.schedule(Runnable {
+                        if (!pausePolls.get()) { polls.incrementAndGet(); command.run() }
+                    }, delay, unit)
+            }
+            val chunkEntered = CountDownLatch(1)
+            val releaseChunk = CountDownLatch(1)
+            val documentEntered = CountDownLatch(1)
+            val releaseDocument = CountDownLatch(1)
+            val wire = f.transport().apply { allowPayload = true }
+            val actor = FileTransferController(f.context, ACCOUNT, 7, cancelDocumentIo = { storage ->
+                documentEntered.countDown()
+                check(releaseDocument.await(10, TimeUnit.SECONDS)) { "Test did not release document cancellation" }
+                storage.cancelPendingIo()
+            }, workerFactory = { scheduler }) { _, _, _ -> wire }
+            try {
+                await { actor.snapshot().canStartTransfer }
+                val id = actor.send(f.sourceUri, Intent.FLAG_GRANT_READ_URI_PERMISSION, RECIPIENT).get(10, TimeUnit.SECONDS)
+                wire.onWrite = { _, frame ->
+                    if (frame is TransferFrame.Chunk) {
+                        chunkEntered.countDown()
+                        check(releaseChunk.await(10, TimeUnit.SECONDS)) { "Test did not release payload write" }
+                    }
+                }
+                wire.data("session-1", TransferFrame.Checkpoint(0))
+                assertTrue(chunkEntered.await(10, TimeUnit.SECONDS))
+                pausePolls.set(true)
+                wire.loseRetireReply = loseRetirementReply
+                val cancellation = actor.cancel(id)
+                val completed = cancellation.handle { _, failure -> actor.snapshot() to failure }
+                releaseChunk.countDown()
+                assertTrue(documentEntered.await(10, TimeUnit.SECONDS))
+                await { actor.snapshot().entries.single().phase == TransferPhase.Cancelled &&
+                    actor.snapshot().startBlock == TransferStartBlock.DocumentClosing }
+                assertFalse(cancellation.isDone)
+                val pollsBeforeCompletion = polls.get()
+                val retirement = if (retire) actor.retire() else null
+                releaseDocument.countDown()
+                val (snapshot, failure) = completed.get(10, TimeUnit.SECONDS)
+                assertEquals(pollsBeforeCompletion, polls.get())
+                assertEquals(TransferPhase.Cancelled, snapshot.entries.single().phase)
+                assertEquals(retire, snapshot.retiring)
+                assertEquals(!loseRetirementReply && !retire, snapshot.canStartTransfer)
+                assertEquals(if (loseRetirementReply) TransferStartBlock.PreviousTransferRecovery else null, snapshot.startBlock)
+                assertEquals(loseRetirementReply, snapshot.entries.single().sessionCleanupPending)
+                assertEquals(loseRetirementReply, f.journal(wire).pending() != null)
+                if (loseRetirementReply) assertNotNull(failure) else assertNull(failure)
+                retirement?.let { assertTrue(it.get(10, TimeUnit.SECONDS).errors.isEmpty()) }
+            } finally {
+                releaseChunk.countDown()
+                releaseDocument.countDown()
+                actor.retire().get(10, TimeUnit.SECONDS)
+                assertWorkerStopped(wire)
+            }
         }
     }
 

@@ -462,7 +462,7 @@ use chacha20poly1305::{
     Tag, XChaCha20Poly1305, XNonce,
     aead::{AeadInOut, KeyInit},
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::Rng;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -3432,7 +3432,7 @@ fn verify_account_hello(
         return false;
     };
     VerifyingKey::from_bytes(&public).is_ok_and(|key| {
-        key.verify(
+        key.verify_strict(
             &account_hello_bytes(account_public_key, device_id, device_name, platform),
             &Signature::from_bytes(&signature),
         )
@@ -3817,6 +3817,13 @@ impl OwnedServiceTasks {
         }
         while state.tasks.try_join_next().is_some() {}
         Some(state.tasks.spawn(future))
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .closed
     }
 
     fn is_finished(&self) -> bool {
@@ -4407,14 +4414,13 @@ impl CenteralService {
     ) -> bool {
         match incoming {
             crate::net::NetworkEvent::Connected { peer, generation } => {
+                // A repeated notification for the same socket must preserve its
+                // authenticated route, pending mutations and replay work.
+                if generations.get(peer) == Some(generation) {
+                    return false;
+                }
                 replays.cancel(&self.peer_replays, *peer);
-                // The scheduler reaches this only after all preceding events
-                // for this physical peer have completed, across generations.
-                // Retire only the prior consumed generation; a duplicate event
-                // must not cancel the currently authenticated v2 socket owner.
-                if let Some(previous) = generations.get(peer).copied()
-                    && previous != *generation
-                {
+                if let Some(previous) = generations.get(peer).copied() {
                     self.tcp_v2.disconnect(*peer, previous);
                     self.vpn_packet_capabilities.disconnect(peer, previous);
                     self.file_payload_received_hello.disconnect(peer, previous);
@@ -5690,6 +5696,12 @@ impl CenteralService {
         if !validate_resource_id(&tunnel_id) {
             return rejected("tunnel", "invalid remote tunnel id");
         }
+        if self.relay_tasks.is_closed() {
+            return rejected(
+                "runtime",
+                "service runtime stopped before local forward startup",
+            );
+        }
         let relay_permit = match self.active_tunnel_relays.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => return rejected("tunnel_limit", "active tunnel relay limit reached"),
@@ -5974,6 +5986,7 @@ impl CenteralService {
     async fn spawn_incoming_tunnel_relay<F, Fut>(
         &self,
         session: &SessionRecord,
+        route: SessionRoute,
         input: TunnelInput,
         run: F,
     ) -> bool
@@ -5983,12 +5996,7 @@ impl CenteralService {
     {
         // State precedes handle/input maps everywhere. A successful local close
         // either sees this published handle or prevents admission entirely.
-        let state = self.state.lock().await;
-        if !state.sessions.iter().any(|current| {
-            Self::same_session_identity(current, session) && current.status == SessionStatus::Open
-        }) {
-            return false;
-        }
+        let mut state = self.state.lock().await;
         let mut tasks = self.incoming_tunnel_tasks.lock().await;
         let mut inputs = self.tunnel_inputs.lock().await;
         let (start, started) = tokio::sync::oneshot::channel();
@@ -6005,6 +6013,13 @@ impl CenteralService {
         }) else {
             return false;
         };
+        // Admission linearizes at spawn, before recording Open. The worker
+        // waits for publication, so a failed commit cannot start socket I/O.
+        if let Err(error) = self.persist_incoming_tunnel_session_locked(&mut state, session, route)
+        {
+            tracing::warn!(%error, session_id = %session.id, "failed to persist incoming tunnel session");
+            return false;
+        }
         let id = task.id();
         if let Some(previous) = tasks.insert(session.id.clone(), task) {
             previous.abort();
@@ -6163,6 +6178,9 @@ impl CenteralService {
                 .await;
             return;
         }
+        if self.relay_tasks.is_closed() {
+            return;
+        }
         let transport = match tunnel.transport {
             TunnelTransport::Tcp => centeral_core::tunnel::Transport::Tcp,
             TunnelTransport::Udp => centeral_core::tunnel::Transport::Udp,
@@ -6259,19 +6277,12 @@ impl CenteralService {
                     }
                 };
                 session.status = SessionStatus::Open;
-                if let Err(error) = self
-                    .persist_incoming_tunnel_session(&session, route.clone())
-                    .await
-                {
-                    tracing::warn!(%error, session_id = %session.id, "failed to persist accepted TCP tunnel session");
-                    return;
-                }
                 let service = self.clone();
                 let network = self.network.clone();
                 let session_id = session.id.clone();
                 let app_id = session.owner_app.clone();
                 let admitted = self.spawn_incoming_tunnel_relay(
-                    &session, TunnelInput { datagram, sender: input }, move |task_id| async move {
+                    &session, route, TunnelInput { datagram, sender: input }, move |task_id| async move {
                     let _relay_permit = relay_permit;
                     let mut socket = socket;
                     let mut buffer = vec![0; 64 * 1024];
@@ -6356,16 +6367,12 @@ impl CenteralService {
                     return;
                 }
                 session.status = SessionStatus::Open;
-                if let Err(error) = self.persist_incoming_tunnel_session(&session, route).await {
-                    tracing::warn!(%error, session_id = %session.id, "failed to persist accepted UDP tunnel session");
-                    return;
-                }
                 let service = self.clone();
                 let network = self.network.clone();
                 let session_id = session.id.clone();
                 let app_id = session.owner_app.clone();
                 let admitted = self.spawn_incoming_tunnel_relay(
-                    &session, TunnelInput { datagram, sender: input }, move |task_id| async move {
+                    &session, route, TunnelInput { datagram, sender: input }, move |task_id| async move {
                     let _relay_permit = relay_permit;
                     let mut buffer = vec![0; MAX_DATAGRAM];
                     let result = async {
@@ -6435,7 +6442,16 @@ impl CenteralService {
         route: SessionRoute,
     ) -> Result<(), String> {
         let mut state = self.state.lock().await;
-        if !Self::controlled_incoming_still_allowed(&state, session, &route) {
+        self.persist_incoming_tunnel_session_locked(&mut state, session, route)
+    }
+
+    fn persist_incoming_tunnel_session_locked(
+        &self,
+        state: &mut ServiceState,
+        session: &SessionRecord,
+        route: SessionRoute,
+    ) -> Result<(), String> {
+        if !Self::controlled_incoming_still_allowed(state, session, &route) {
             return Err("terminal permission changed before admission".into());
         }
         let existing_session = state
@@ -6461,18 +6477,18 @@ impl CenteralService {
                 return Ok(());
             }
         }
-        if !Self::session_route_capacity_available(&state, &session.id, &route) {
+        if !Self::session_route_capacity_available(state, &session.id, &route) {
             return Err("session route limit reached".into());
         }
 
         let existing_rollback = if existing_session.is_some() {
-            snapshot_existing_session_state(&state, &session.owner_app, &session.id)
+            snapshot_existing_session_state(state, &session.owner_app, &session.id)
         } else {
             None
         };
         let capacity_rollback = if existing_session.is_none() {
             Some(
-                Self::ensure_session_capacity(&mut state)
+                Self::ensure_session_capacity(state)
                     .ok_or_else(|| "durable session limit reached".to_string())?,
             )
         } else {
@@ -6500,17 +6516,17 @@ impl CenteralService {
             routes.push(route);
         }
         let event_rollback = push_event_with_rollback(
-            &mut state,
+            state,
             &session.owner_app,
             Event::SessionChanged(session.clone()),
         );
-        if let Err(error) = self.persist(&state) {
+        if let Err(error) = self.persist(state) {
             if let Some(rollback) = existing_rollback {
-                restore_existing_session_state(&mut state, rollback);
-                restore_app_event_push(&mut state, event_rollback);
+                restore_existing_session_state(state, rollback);
+                restore_app_event_push(state, event_rollback);
             } else if let Some(capacity) = capacity_rollback {
                 restore_new_session(
-                    &mut state,
+                    state,
                     NewSessionRollback {
                         session_id: session.id.clone(),
                         previous_routes,
@@ -27220,13 +27236,7 @@ mod tests {
                 .await
         }
 
-        async fn run_case(
-            &mut self,
-            add_member_last: bool,
-            seeded_identity: bool,
-        ) -> Result<(), String> {
-            self.setup_with_identity(true, seeded_identity, false)
-                .await?;
+        async fn share_initial_history(&mut self, add_member_last: bool) -> Result<(), String> {
             let group = match self.nodes[0]
                 .service
                 .handle(
@@ -27396,10 +27406,10 @@ mod tests {
 
     async fn sharing_history_case(add_member_last: bool) {
         let mut fixture = SharingHistoryPair::new();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(90),
-            fixture.run_case(add_member_last, false),
-        )
+        let result = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+            fixture.setup_with_identity(true, false, false).await?;
+            fixture.share_initial_history(add_member_last).await
+        })
         .await;
         // Preserve the test result while retiring every resource even on failure/timeout.
         let cleanup =
@@ -27687,18 +27697,10 @@ mod tests {
             Ok((people, resources))
         }
 
-        // Return before polling so future construction does not share the caller's poll frame.
-        #[inline(never)]
-        fn pinned_initial_case(
+        async fn exercise_outage(
             fixture: &mut SharingHistoryPair,
-        ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<(), String>> + '_>>
-        {
-            Box::pin(fixture.run_case(true, true))
-        }
-
-        let mut fixture = SharingHistoryPair::new();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(90), async {
-            pinned_initial_case(&mut fixture).await?;
+            delete_group: bool,
+        ) -> Result<(), String> {
             let (
                 _initial,
                 target_id,
@@ -27793,10 +27795,11 @@ mod tests {
             }
             .await?;
 
-            let (route_person, route_cursor, route_present) = route_snapshot(
-                &fixture.nodes[0].service, &reader_account, reader_peer,
-            ).await?;
-            if !route_present { return Err("initial authenticated route missing".into()); }
+            let (route_person, route_cursor, route_present) =
+                route_snapshot(&fixture.nodes[0].service, &reader_account, reader_peer).await?;
+            if !route_present {
+                return Err("initial authenticated route missing".into());
+            }
 
             let _disconnected = async {
                 fixture.check_generations()?;
@@ -27877,13 +27880,13 @@ mod tests {
             if retained(&fixture.nodes[0].service).await? != retained_before[0] {
                 return Err("transport outage changed persisted owner trust or resources".into());
             }
-            let (offline_person, _, offline_present) = route_snapshot(
-                &fixture.nodes[0].service, &reader_account, reader_peer,
-            ).await?;
+            let (offline_person, _, offline_present) =
+                route_snapshot(&fixture.nodes[0].service, &reader_account, reader_peer).await?;
             if offline_present || offline_person != route_person {
                 return Err("outage did not remove only the ephemeral route".into());
             }
-            require_route_invalidation(&fixture.nodes[0].service, &route_person, route_cursor).await?;
+            require_route_invalidation(&fixture.nodes[0].service, &route_person, route_cursor)
+                .await?;
             let operation = if delete_group {
                 Request::DeleteGroup {
                     group_id: target_id.clone(),
@@ -27910,7 +27913,9 @@ mod tests {
                     .is_some()
                     || groups(&fixture.nodes[0].service).await? != expected_owner
                 {
-                    return Err("offline removal did not retain the expected owner group state".into());
+                    return Err(
+                        "offline removal did not retain the expected owner group state".into(),
+                    );
                 }
 
                 fixture.nodes[0].replays.tasks.shutdown().await;
@@ -27920,9 +27925,9 @@ mod tests {
                 let owner = CenteralService::open(fixture.temp.path().join("0"))?
                     .with_network(fixture.swarms[1].clone())
                     .with_pairing_seed(Some(fixture.swarm_settings[1].0));
-                owner.set_current_device_identity(hex::encode(
-                    fixture.swarms[1].local_public_key(),
-                )).await?;
+                owner
+                    .set_current_device_identity(hex::encode(fixture.swarms[1].local_public_key()))
+                    .await?;
                 fixture.nodes.push(SharingHistoryNode {
                     service: owner,
                     replays: super::PeerReplayTasks::default(),
@@ -27933,14 +27938,18 @@ mod tests {
                     || retained(&fixture.nodes[0].service).await? != retained_before[0]
                     || fixture.read(0).await != value_before
                 {
-                    return Err("sender restart did not preserve committed removal and owned data".into());
+                    return Err(
+                        "sender restart did not preserve committed removal and owned data".into(),
+                    );
                 }
 
                 // Open the recipient before restoring its transport: its public group
                 // list must still contain the old membership, so replay has real work.
                 let reader = CenteralService::open(fixture.temp.path().join("1"))?
                     .with_pairing_seed(Some(reader_setting.0));
-                reader.set_current_device_identity(hex::encode(reader_peer)).await?;
+                reader
+                    .set_current_device_identity(hex::encode(reader_peer))
+                    .await?;
                 fixture.nodes.push(SharingHistoryNode {
                     service: reader,
                     replays: super::PeerReplayTasks::default(),
@@ -27971,9 +27980,14 @@ mod tests {
                     return Err("restarted reader changed transport identity".into());
                 }
                 let (_, reconnect_cursor, route_before_reconnect) = route_snapshot(
-                    &fixture.nodes[0].service, &route_person.public_key, reader_peer,
-                ).await?;
-                if route_before_reconnect { return Err("route appeared before ordinary reconnect".into()); }
+                    &fixture.nodes[0].service,
+                    &route_person.public_key,
+                    reader_peer,
+                )
+                .await?;
+                if route_before_reconnect {
+                    return Err("route appeared before ordinary reconnect".into());
+                }
                 // No SDK Connect/Disconnect/approval is involved in a transport outage.
                 fixture.swarms[1]
                     .connect_peer_at(reader_peer, &[format!("127.0.0.1:{reader_port}")])
@@ -28011,7 +28025,8 @@ mod tests {
                 fixture.fifo_barrier().await?;
                 if groups(&fixture.nodes[1].service).await? != expected_reader {
                     return Err(
-                        "offline recipient retained removed membership after sender restart/replay".into(),
+                        "offline recipient retained removed membership after sender restart/replay"
+                            .into(),
                     );
                 }
                 if groups(&fixture.nodes[0].service).await? != expected_owner {
@@ -28019,25 +28034,63 @@ mod tests {
                 }
                 for (index, node) in fixture.nodes.iter().enumerate() {
                     if retained(&node.service).await? != retained_before[index] {
-                        return Err("reconnect changed retained account connections or resources".into());
+                        return Err(
+                            "reconnect changed retained account connections or resources".into(),
+                        );
                     }
                 }
                 if fixture.read(0).await != value_before {
                     return Err("reconnect changed the owner's stored bytes".into());
                 }
                 let (reconnected_person, _, reconnected_route) = route_snapshot(
-                    &fixture.nodes[0].service, &route_person.public_key, reader_peer,
-                ).await?;
+                    &fixture.nodes[0].service,
+                    &route_person.public_key,
+                    reader_peer,
+                )
+                .await?;
                 if !reconnected_route || reconnected_person != route_person {
                     return Err("reconnect did not restore the route with unchanged trust".into());
                 }
-                require_route_invalidation(&fixture.nodes[0].service, &route_person, reconnect_cursor).await?;
+                require_route_invalidation(
+                    &fixture.nodes[0].service,
+                    &route_person,
+                    reconnect_cursor,
+                )
+                .await?;
                 Ok::<_, String>((reader_port, new_generations))
             }
             .await?;
             fixture.check_generations()
-        })
-        .await;
+        }
+
+        let mut fixture = SharingHistoryPair::new();
+        // Poll each phase from the same shallow driver. In debug builds the
+        // combined setup, outage and provider handler poll frames exceed the
+        // default test thread stack even when the root future is heap-pinned.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+        let result = match tokio::time::timeout_at(
+            deadline,
+            Box::pin(fixture.setup_with_identity(true, true, false)),
+        )
+        .await
+        {
+            Ok(Ok(())) => match tokio::time::timeout_at(
+                deadline,
+                Box::pin(fixture.share_initial_history(true)),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    tokio::time::timeout_at(
+                        deadline,
+                        Box::pin(exercise_outage(&mut fixture, delete_group)),
+                    )
+                    .await
+                }
+                failure => failure,
+            },
+            failure => failure,
+        };
         let cleanup =
             tokio::time::timeout(std::time::Duration::from_secs(30), fixture.shutdown()).await;
         assert!(
@@ -30438,6 +30491,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_connected_preserves_authenticated_route_and_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = super::CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = [72; 32];
+        let account = hex::encode([73; 32]);
+        let mut generations = std::collections::HashMap::from([(peer, 1)]);
+        let mut replays = super::PeerReplayTasks::default();
+        service
+            .peer_accounts
+            .write()
+            .unwrap()
+            .insert(peer, account.clone());
+        service.peer_replays.enqueue(
+            super::PeerReplayRequest {
+                peer,
+                generation: 1,
+                account: account.clone(),
+                sessions: true,
+            },
+            || true,
+        );
+
+        for generation in [1, 2] {
+            service
+                .handle_peer_event(
+                    crate::net::NetworkEvent::Connected { peer, generation },
+                    &mut generations,
+                    &mut replays,
+                )
+                .await;
+            assert_eq!(generations.get(&peer), Some(&generation));
+            let expected = generation == 1;
+            assert_eq!(service.peer_account_id(peer) == account, expected);
+            assert_eq!(
+                service
+                    .peer_replays
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .contains_key(&peer),
+                expected
+            );
+        }
+    }
+
+    async fn signed_route_hello(
+        peer: [u8; 32],
+        generation: u64,
+        seed: [u8; 32],
+    ) -> crate::net::NetworkEvent {
+        let account = SigningKey::from_bytes(&seed);
+        let account_id = hex::encode(account.verifying_key().to_bytes());
+        let device_id = hex::encode(peer);
+        let signature = account.sign(&account_hello_bytes(
+            &account_id,
+            &device_id,
+            "Retained route",
+            "test",
+        ));
+        let bytes = serde_json::to_vec(&PeerFrame::AccountHello {
+            account_public_key: account_id,
+            device_id,
+            device_name: "Retained route".into(),
+            platform: "test".into(),
+            signature: hex::encode(signature.to_bytes()),
+            stream_control_v1: false,
+            tcp_stream_v2: false,
+            tcp_payload_v1: false,
+            tcp_window_v1: false,
+            vpn_packet_v1: false,
+            file_payload_v1: false,
+            late_lan_prepare_v1: false,
+            late_lan_activate_v1: false,
+            late_lan_refresh_v1: false,
+            managed_folder_run_v1: false,
+            completed_folder_view_v1: false,
+            folder_action_report_v1: false,
+        })
+        .unwrap();
+        let permit = Arc::new(tokio::sync::Semaphore::new(bytes.len()))
+            .acquire_many_owned(bytes.len() as u32)
+            .await
+            .unwrap();
+        crate::net::NetworkEvent::Frame {
+            peer,
+            generation,
+            bytes,
+            _byte_permit: permit,
+        }
+    }
+    async fn route_events(service: &CenteralService, after: u64) -> Vec<Event> {
+        let state = service.state.lock().await;
+        events_after(&state, SHARING_HISTORY_APP, after, MAX_EVENT_POLL)
+            .into_iter()
+            .map(|record| record.event)
+            .collect()
+    }
+
+    async fn register_route_observer(service: &CenteralService) {
+        assert!(matches!(
+            service
+                .handle(
+                    SHARING_HISTORY_APP,
+                    Request::RegisterApp(AppRegistration {
+                        display_name: "Route invalidation".into(),
+                        protocols: vec![]
+                    })
+                )
+                .await,
+            Response::App(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn replacement_event_rejects_stale_frames_and_stale_disconnect() {
         let temp = tempfile::tempdir().unwrap();
         let service = super::CenteralService::open(temp.path().to_path_buf()).unwrap();
@@ -30496,71 +30663,25 @@ mod tests {
             Some("current")
         );
         drop(state);
+    }
 
-        async fn hello(
-            peer: [u8; 32],
-            generation: u64,
-            seed: [u8; 32],
-        ) -> crate::net::NetworkEvent {
-            let account = SigningKey::from_bytes(&seed);
-            let account_id = hex::encode(account.verifying_key().to_bytes());
-            let device_id = hex::encode(peer);
-            let signature = account.sign(&account_hello_bytes(
-                &account_id,
-                &device_id,
-                "Retained route",
-                "test",
-            ));
-            let bytes = serde_json::to_vec(&PeerFrame::AccountHello {
-                account_public_key: account_id,
-                device_id,
-                device_name: "Retained route".into(),
-                platform: "test".into(),
-                signature: hex::encode(signature.to_bytes()),
-                stream_control_v1: false,
-                tcp_stream_v2: false,
-                tcp_payload_v1: false,
-                tcp_window_v1: false,
-                vpn_packet_v1: false,
-                file_payload_v1: false,
-                late_lan_prepare_v1: false,
-                late_lan_activate_v1: false,
-                late_lan_refresh_v1: false,
-                managed_folder_run_v1: false,
-                completed_folder_view_v1: false,
-                folder_action_report_v1: false,
-            })
-            .unwrap();
-            let permit = Arc::new(tokio::sync::Semaphore::new(bytes.len()))
-                .acquire_many_owned(bytes.len() as u32)
-                .await
-                .unwrap();
-            crate::net::NetworkEvent::Frame {
-                peer,
-                generation,
-                bytes,
-                _byte_permit: permit,
-            }
-        }
-        async fn route_events(service: &CenteralService, after: u64) -> Vec<Event> {
-            let state = service.state.lock().await;
-            events_after(&state, SHARING_HISTORY_APP, after, MAX_EVENT_POLL)
-                .into_iter()
-                .map(|record| record.event)
-                .collect()
-        }
-        assert!(matches!(
+    #[tokio::test]
+    async fn replacement_event_tracks_authenticated_account_routes() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = super::CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let peer = peeroxide::KeyPair::from_seed([72; 32]).public_key;
+        let mut generations = std::collections::HashMap::new();
+        let mut replays = super::PeerReplayTasks::default();
+        for generation in [1, 2] {
             service
-                .handle(
-                    SHARING_HISTORY_APP,
-                    Request::RegisterApp(AppRegistration {
-                        display_name: "Route invalidation".into(),
-                        protocols: vec![]
-                    })
+                .handle_peer_event(
+                    crate::net::NetworkEvent::Connected { peer, generation },
+                    &mut generations,
+                    &mut replays,
                 )
-                .await,
-            Response::App(_)
-        ));
+                .await;
+        }
+        register_route_observer(&service).await;
         let account_seed = [76; 32];
         let person = AccountRecord {
             public_key: hex::encode(
@@ -30580,7 +30701,7 @@ mod tests {
         assert!(route_events(&service, cursor).await.is_empty());
         service
             .handle_peer_event(
-                hello(peer, 2, account_seed).await,
+                signed_route_hello(peer, 2, account_seed).await,
                 &mut generations,
                 &mut replays,
             )
@@ -30592,7 +30713,7 @@ mod tests {
         // A duplicate signed Hello and a stale closure change neither mapping nor event queue.
         service
             .handle_peer_event(
-                hello(peer, 2, account_seed).await,
+                signed_route_hello(peer, 2, account_seed).await,
                 &mut generations,
                 &mut replays,
             )
@@ -30633,7 +30754,7 @@ mod tests {
         );
         service
             .handle_peer_event(
-                hello(sibling, 1, account_seed).await,
+                signed_route_hello(sibling, 1, account_seed).await,
                 &mut generations,
                 &mut replays,
             )
@@ -30696,7 +30817,7 @@ mod tests {
             .await;
         service
             .handle_peer_event(
-                hello(unknown, 1, [79; 32]).await,
+                signed_route_hello(unknown, 1, [79; 32]).await,
                 &mut generations,
                 &mut replays,
             )
@@ -30716,7 +30837,15 @@ mod tests {
             vec![Event::ConnectionChanged(person.clone()); 4]
         );
         assert_eq!(service.state.lock().await.people, vec![person]);
+    }
 
+    #[tokio::test]
+    async fn replacement_event_preserves_own_device_enrollment() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = super::CenteralService::open(temp.path().to_path_buf()).unwrap();
+        let mut generations = std::collections::HashMap::new();
+        let mut replays = super::PeerReplayTasks::default();
+        register_route_observer(&service).await;
         // Own-device routes use the same authenticated map, without changing enrollment.
         let own_seed = [80; 32];
         let own_account = hex::encode(SigningKey::from_bytes(&own_seed).verifying_key().to_bytes());
@@ -30736,8 +30865,15 @@ mod tests {
             current: false,
             revoked: false,
         };
+        let person = AccountRecord {
+            public_key: hex::encode(SigningKey::from_bytes(&[76; 32]).verifying_key().to_bytes()),
+            display_name: Some("Retained person".into()),
+            status: ConnectionStatus::Connected,
+            connected_at: Some(123),
+        };
         let own_cursor = {
             let mut state = service.state.lock().await;
+            state.people.push(person.clone());
             // Keep the independent last-seen persistence path out of this route-only assertion.
             state.devices.push(own_device.clone());
             state.devices.push(DeviceRecord {
@@ -30764,7 +30900,7 @@ mod tests {
         }
         service
             .handle_peer_event(
-                hello(own_peer, 1, own_seed).await,
+                signed_route_hello(own_peer, 1, own_seed).await,
                 &mut generations,
                 &mut replays,
             )
@@ -30779,7 +30915,7 @@ mod tests {
         assert!(route_events(&service, own_cursor).await.is_empty());
         service
             .handle_peer_event(
-                hello(own_peer, 2, own_seed).await,
+                signed_route_hello(own_peer, 2, own_seed).await,
                 &mut generations,
                 &mut replays,
             )
@@ -30794,7 +30930,7 @@ mod tests {
         );
         service
             .handle_peer_event(
-                hello(own_peer, 2, own_seed).await,
+                signed_route_hello(own_peer, 2, own_seed).await,
                 &mut generations,
                 &mut replays,
             )
@@ -30840,7 +30976,7 @@ mod tests {
         );
         service
             .handle_peer_event(
-                hello(own_peer, 3, own_seed).await,
+                signed_route_hello(own_peer, 3, own_seed).await,
                 &mut generations,
                 &mut replays,
             )
@@ -30899,7 +31035,7 @@ mod tests {
                 .await;
             service
                 .handle_peer_event(
-                    hello(untrusted, 1, own_seed).await,
+                    signed_route_hello(untrusted, 1, own_seed).await,
                     &mut generations,
                     &mut replays,
                 )
@@ -30927,14 +31063,18 @@ mod tests {
             vec![Event::DeviceChanged(own_device); 4]
         );
         assert_eq!(service.state.lock().await.devices, devices_before);
+        assert_eq!(service.state.lock().await.people, vec![person]);
         assert_eq!(
             std::fs::read(super::state_path(temp.path())).unwrap(),
             registry_before,
             "Route invalidation must not persist enrollment, account trust or ACL changes"
         );
+    }
 
-        // Reuse the existing owned linked-device fixture for actual public metric membership.
-        // The preceding synthetic events test generations; they cannot prove a live metric row.
+    #[tokio::test]
+    async fn replacement_event_live_linked_device_metrics_follow_authenticated_route() {
+        let own_seed = [80; 32];
+        let own_account = hex::encode(SigningKey::from_bytes(&own_seed).verifying_key().to_bytes());
         let mut linked = SharingHistoryPair::new();
         let result = tokio::time::timeout(std::time::Duration::from_secs(90), async {
             linked_device_setup(&mut linked, own_seed).await?;
@@ -40143,6 +40283,12 @@ mod tests {
             groups[0].members,
             vec![sent.members[0].clone(), sent.members[2].clone()]
         );
+    }
+
+    #[tokio::test]
+    async fn group_roles_and_app_owned_shares_legacy_admission() {
+        // Keep independent scenarios in separate futures: the combined debug
+        // poll frame plus provider dispatch exceeds the default thread stack.
         // Persist legacy spellings before exercising the real incoming and local paths.
         for (local_shape, remote_shape, incoming_allowed, local_allowed) in [
             ("canonical", "canonical", true, true),
@@ -40680,7 +40826,10 @@ mod tests {
             let reopened = CenteralService::open(temp.path().to_path_buf()).unwrap();
             assert_eq!(reopened.state.lock().await.groups, vec![group], "{case}");
         }
+    }
 
+    #[tokio::test]
+    async fn group_roles_and_app_owned_shares_legacy_resource_access() {
         for (shape, role, readable, writable) in [
             ("canonical", GroupRole::Admin, true, true),
             ("alias", GroupRole::Admin, true, true),
@@ -43928,6 +44077,76 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn retiring_raw_relays_rejects_in_flight_publication_before_recording_open() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let AcceptedTcpCloseRelay {
+            service,
+            runtime,
+            _listener: listener,
+            peer,
+            _temp,
+            sink: _original_sink,
+            input: _original_input,
+        } = accepted_tcp_close_relay().await;
+        let mut requested = service
+            .state
+            .lock()
+            .await
+            .sessions
+            .iter()
+            .find(|session| session.id == CLOSE_RELAY_SESSION)
+            .unwrap()
+            .clone();
+        requested.id = "retired-before-publication".into();
+        requested.status = SessionStatus::Requested;
+        let session_id = requested.id.clone();
+        let handles = service.incoming_tunnel_tasks.lock().await;
+        let incoming_service = service.clone();
+        let incoming = tokio::spawn(async move {
+            incoming_service
+                .handle_peer_frame(
+                    peer,
+                    PeerFrame::SessionRequest {
+                        app_id: CLOSE_RELAY_APP.into(),
+                        session: requested,
+                    },
+                )
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut target, _) = listener.accept().await.unwrap();
+            // The target socket is connected, but the request cannot publish
+            // while we own the handle map. Use shutdown's actual roster close.
+            service.relay_tasks.close();
+            drop(handles);
+            incoming.await.unwrap();
+            assert_eq!(target.read(&mut [0]).await.unwrap(), 0);
+            let state = service.state.lock().await;
+            assert!(
+                !state
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == session_id)
+            );
+            assert!(!state.session_routes.contains_key(&session_id));
+            drop(state);
+            assert!(!service.tunnel_inputs.lock().await.contains_key(&session_id));
+            assert!(
+                !service
+                    .incoming_tunnel_tasks
+                    .lock()
+                    .await
+                    .contains_key(&session_id)
+            );
+        })
+        .await
+        .expect("in-flight admission did not retire");
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn incoming_tcp_publication_serializes_with_explicit_close() {
         use std::time::Duration;
         use tokio::io::AsyncReadExt;
@@ -44392,11 +44611,20 @@ mod tests {
         let state = Arc::downgrade(&service.state);
         let backend = service.backends.clone();
         let permits = service.active_tunnel_relays.clone();
+        let retirement = runtime.retirement.clone();
         let other_runtime = runtime.clone();
         drop(service);
         drop(runtime);
         assert!(!input.is_closed());
+        assert_eq!(retirement.status(), super::RetirementStatus::Active);
         drop(other_runtime);
+        // Last drop publishes Retiring before scheduling the supervisor.
+        // Storage remains available to settle the original runtime's relays.
+        assert_eq!(retirement.status(), super::RetirementStatus::Retiring);
+        tokio::time::timeout(Duration::from_secs(2), retirement.wait_closed())
+            .await
+            .expect("last drop must complete retirement without an explicit shutdown");
+        drop(retirement);
         assert!(
             tokio::time::timeout(
                 Duration::from_secs(2),
@@ -44405,7 +44633,7 @@ mod tests {
             .await
             .unwrap()
             .is_err(),
-            "last-runtime drop left backend admission open"
+            "completed retirement left backend admission open"
         );
         // Drop requests cancellation; unlike shutdown it is not a join barrier.
         tokio::time::timeout(Duration::from_secs(2), input.closed())
@@ -44485,6 +44713,7 @@ mod tests {
                 .status,
             SessionStatus::Requested
         );
+        let sessions_before = service.state.lock().await.sessions.clone();
         let late = service
             .handle(
                 "shutdown.forward",
@@ -44496,6 +44725,7 @@ mod tests {
             )
             .await;
         assert!(matches!(late, Response::Error { ref code, .. } if code == "runtime"));
+        assert_eq!(service.state.lock().await.sessions, sessions_before);
         assert_eq!(
             service.active_tunnel_relays.available_permits(),
             MAX_ACTIVE_TUNNEL_RELAYS
@@ -44519,16 +44749,38 @@ mod tests {
         // after runtime construction rather than only during preparation.
         assert!(service.schedule_pairing_invite_expiry("cd".repeat(32), unix_millis() + 60_000));
         assert!(endpoint.exists());
+        assert_eq!(
+            service
+                .pairing_invite_tasks
+                .state
+                .lock()
+                .unwrap()
+                .tasks
+                .len(),
+            2
+        );
+        let state = Arc::downgrade(&service.state);
 
         runtime.shutdown().await;
         assert!(!endpoint.exists());
-        assert_eq!(Arc::strong_count(&service.state), 1);
+        // Inspect the original JoinSet without reaping it: shutdown itself
+        // must join both expiry tasks even while a runtime clone is retained.
+        assert!(
+            service
+                .pairing_invite_tasks
+                .state
+                .lock()
+                .unwrap()
+                .tasks
+                .is_empty()
+        );
         assert!(!service.schedule_pairing_invite_expiry("ef".repeat(32), unix_millis()));
-        assert_eq!(Arc::strong_count(&service.state), 1);
-        other_runtime.shutdown().await;
 
         let replacement = CenteralService::open(temp.path().join("replacement")).unwrap();
         let replacement = bind_service(replacement, endpoint.clone()).await.unwrap();
+        drop(service);
+        other_runtime.shutdown().await;
+        await_service_state_release(state).await;
         assert!(endpoint.exists());
         replacement.shutdown().await;
         assert!(!endpoint.exists());

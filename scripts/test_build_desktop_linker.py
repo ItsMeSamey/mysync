@@ -72,7 +72,10 @@ class DesktopLinkerTests(unittest.TestCase):
                 ] if app == "centeral" else [(app, None)]
                 self.assertEqual(builds.call_count, len(expected))
                 for call, (binary, feature) in zip(builds.call_args_list, expected):
-                    command = ["cargo", "build", "--target", triple]
+                    command = ["cargo", "build"]
+                    if app == "centeral":
+                        command.append("--locked")
+                    command.extend(["--target", triple])
                     if feature:
                         command += ["--no-default-features", "--features", feature, "--bin", binary]
                     self.assertEqual(call.args, (command,))
@@ -83,7 +86,10 @@ class DesktopLinkerTests(unittest.TestCase):
                         self.assertEqual(handed[GNU_LINKER], environment.get(GNU_LINKER, DEFAULT_LINKER))
                     elif GNU_LINKER not in environment:
                         self.assertNotIn(GNU_LINKER, handed)
-                metadata.assert_called_once_with(builds.call_args_list[-1].kwargs["env"])
+                metadata_env = builds.call_args_list[-1].kwargs["env"].copy()
+                if app == "centeral" and target == "macos" and "MACOSX_DEPLOYMENT_TARGET" not in environment:
+                    del metadata_env["MACOSX_DEPLOYMENT_TARGET"]
+                metadata.assert_called_once_with(metadata_env)
                 suffix = ".exe" if target == "windows" else ""
                 artifacts = result if isinstance(result, list) else [result]
                 self.assertEqual(artifacts, [self.output / triple / "debug" / (binary + suffix) for binary, _ in expected])
@@ -187,6 +193,10 @@ class DesktopLinkerTests(unittest.TestCase):
                 str(FAMILY / app / "build-debug.py"), "windows", *arguments,
             ]))
             stack.enter_context(patch.object(helper, "require", side_effect=lambda name, _: name))
+            if app == "centeral":
+                stack.enter_context(patch.object(helper, "validate_source_checkout"))
+                # Notice packaging is covered in test_distribution_notices.py.
+                stack.enter_context(patch.object(helper, "package_windows_notices"))
             stack.enter_context(patch.object(helper.subprocess, "run", side_effect=command))
             stack.enter_context(patch("builtins.print"))
             helper.main()

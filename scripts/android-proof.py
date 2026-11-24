@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -21,6 +22,7 @@ ACK = "I_OWN_THIS_FRESH_TEST_INSTALL"
 OWNER_FILE = "files/quality-owner.json"
 RESULT_FILE = "files/debug-command-result.json"
 MAX_RESULT = 64 * 1024 * 1024
+SOURCE_PROJECTS = ("centeral", "centeralsync", "centeralssh")
 
 
 def checked_path(value, temporary=False):
@@ -49,25 +51,45 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def source_state():
-    """Hash actual tracked and untracked source, including dirty vendored crates."""
+def repository_state(root):
+    """Hash one exact Git working tree, including dirty and untracked source."""
+    if root.is_symlink() or not root.is_dir():
+        raise RuntimeError("missing or symlinked source repository: " + root.name)
+    top = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"], cwd=root,
+        check=True, capture_output=True, timeout=15,
+    ).stdout.decode().strip()
+    if Path(top).resolve() != root.resolve():
+        raise RuntimeError("source directory is not its own Git working tree: " + root.name)
     names = subprocess.run(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        check=True, capture_output=True, timeout=30,
+        cwd=root, check=True, capture_output=True, timeout=30,
     ).stdout.split(b"\0")
     paths = sorted(set(os.fsdecode(name) for name in names if name))
     digest = hashlib.sha256()
     count = 0
     for name in paths:
-        path = Path(name)
-        if any(part in {".tmp", ".git", ".gradle", ".cxx", "target", "build", "node_modules"} for part in path.parts):
+        relative = Path(name)
+        if any(part in {".tmp", ".git", ".gradle", ".cxx", "target", "build", "node_modules"} for part in relative.parts):
             continue
+        path = root / relative
+        if any((root / part).is_symlink() for part in (relative, *relative.parents)):
+            raise RuntimeError("source traverses a symlink: " + root.name + "/" + name)
         if not path.is_file():
             continue
         digest.update(name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
         count += 1
-    head = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, timeout=15).stdout.decode().strip()
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root,
+                          check=True, capture_output=True, timeout=15).stdout.decode().strip()
     return {"head": head, "source_sha256": digest.hexdigest(), "source_files": count}
+
+
+def source_state():
+    """Keep the flat Main fingerprint and require all three current siblings."""
+    main = Path.cwd()
+    repositories = {name: repository_state(main if name == "centeral" else main.parent / name)
+                    for name in SOURCE_PROJECTS}
+    return {**repositories["centeral"], "source_repositories": repositories}
 
 
 def locations():
@@ -76,6 +98,42 @@ def locations():
         checked_path(os.environ.get("CENTERAL_ANDROID_BUILD_RECEIPT", ".tmp/quality-20261006/android-build.json"), True),
         checked_path(os.environ["CENTERAL_ANDROID_EVIDENCE"], True),
     )
+
+
+def test_build_locations():
+    return (
+        checked_path(os.environ.get("CENTERAL_ANDROID_TEST_EXECUTABLE",
+                                    ".tmp/physical-proof/artifacts/live_android_pairing"), True),
+        checked_path(os.environ.get("CENTERAL_ANDROID_TEST_BUILD_RECEIPT",
+                                    ".tmp/physical-proof/test-build.json"), True),
+    )
+
+
+def checked_test_executable(value):
+    path = checked_path(value, True)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or not info.st_size or not info.st_mode & 0o111:
+        raise RuntimeError("physical test must be a nonempty regular executable under .tmp")
+    return path
+
+
+def test_executable_guard(receipt, current):
+    if receipt.get("kind") == "imported-hosted-build":
+        test_build = receipt  # Already authenticated against the hosted archive/origin.
+    else:
+        _, path = test_build_locations()
+        test_build = json.loads(path.read_text())
+        if (test_build.get("kind") != "local-physical-test-build"
+                or test_build.get("build_exit_code") != 0
+                or any(test_build.get(k) != current[k] for k in current)):
+            raise RuntimeError("missing/stale successful physical test build receipt for current source")
+        # Both runtime guards retain and compare this receipt, not just its file path.
+        receipt = {**receipt, "physical_test_build": test_build}
+    running = checked_test_executable(os.environ["CENTERAL_ANDROID_RUNNING_TEST_EXECUTABLE"])
+    recorded = checked_test_executable(test_build["physical_test_executable"])
+    if running != recorded or sha_path(running) != test_build["physical_test_sha256"]:
+        raise RuntimeError("running physical test differs from the recorded executable")
+    return receipt
 
 
 class Android:
@@ -116,7 +174,8 @@ class Android:
                                 b"" if data is None else data, allow_failure)
 
     def private(self, args, data=None, allow_failure=False):
-        return self.remote(["run-as", PACKAGE, *args], data, allow_failure)
+        # AOSP run-as parses --user after the package, before the command.
+        return self.remote(["run-as", PACKAGE, "--user", "0", *args], data, allow_failure)
 
     def upload(self, name, data):
         if name not in {OWNER_FILE, "files/quality-request.json"}:
@@ -140,7 +199,8 @@ class Android:
             for item in receipt["verified_downloads"]:
                 if sha_path(checked_path(item["archive_path"], True)) != item["archive_sha256"]:
                     raise RuntimeError("verified hosted artifact archive changed")
-        paths = self.remote(["pm", "path", PACKAGE]).stdout.decode().splitlines()
+        receipt = test_executable_guard(receipt, current)
+        paths = self.remote(["pm", "path", "--user", "0", PACKAGE]).stdout.decode().splitlines()
         if len(paths) != 1 or not paths[0].startswith("package:"):
             raise RuntimeError("expected exactly one installed base APK")
         installed = self.remote(["cat", paths[0].removeprefix("package:")]).stdout
@@ -152,7 +212,7 @@ class Android:
         if command not in {"bootstrap", "join-device", "request"}:
             raise RuntimeError("command is outside the non-resetting qualification allowlist")
         request_id = uuid.uuid4().hex
-        args = ["am", "start", "-W", "-n", PACKAGE + "/.DebugCommandActivity",
+        args = ["am", "start", "--user", "0", "-W", "-n", PACKAGE + "/.DebugCommandActivity",
                 "--es", "command", command, "--es", "request_id", request_id]
         for key, value in (extras or {}).items():
             args += ["--es", key, str(value)]
@@ -211,7 +271,7 @@ class Android:
         fresh = identity.get("authenticated") is False
         if not fresh and identity.get("public_id") != public_id:
             raise RuntimeError("Android account does not match the owned synthetic fixture; refusing replacement")
-        record = {"serial": self.serial, "fresh": fresh, "build": receipt,
+        record = {"serial": self.serial, "android_user": 0, "fresh": fresh, "build": receipt,
                   "android_release": self.remote(["getprop", "ro.build.version.release"]).stdout.decode().strip(),
                   "android_sdk": self.remote(["getprop", "ro.build.version.sdk"]).stdout.decode().strip(),
                   "abi": self.remote(["getprop", "ro.product.cpu.abi"]).stdout.decode().strip()}
@@ -284,12 +344,12 @@ def verify_downloaded_archive(archive_path, artifact_metadata, extracted, requir
 def verify_snapshot_locally(manifest):
     """Compare captured app bytes against the actual sibling repositories."""
     sibling_root = Path.cwd().parent
-    centeral_digest = hashlib.sha256()
-    centeral_count = 0
+    digests = {name: hashlib.sha256() for name in SOURCE_PROJECTS}
+    counts = dict.fromkeys(SOURCE_PROJECTS, 0)
     seen = set()
     for entry in sorted(manifest["files"], key=lambda item: item["path"]):
         relative = checked_path(entry["path"])
-        if relative.parts[0] not in {"centeral", "centeralssh", "centeralsync"} or len(relative.parts) < 2:
+        if relative.parts[0] not in SOURCE_PROJECTS or len(relative.parts) < 2:
             raise RuntimeError("unexpected source project in hosted snapshot")
         if str(relative) in seen:
             raise RuntimeError("duplicate source entry in hosted snapshot")
@@ -299,14 +359,16 @@ def verify_snapshot_locally(manifest):
             raise RuntimeError("local source traverses a symlink")
         if not path.is_file() or path.stat().st_size != entry["bytes"] or sha_path(path) != entry["sha256"]:
             raise RuntimeError("current local source differs from compiled snapshot: " + str(relative))
-        if relative.parts[0] == "centeral":
-            name = Path(*relative.parts[1:]).as_posix()
-            centeral_digest.update(name.encode() + b"\0" + bytes.fromhex(entry["sha256"]))
-            centeral_count += 1
+        project = relative.parts[0]
+        name = Path(*relative.parts[1:]).as_posix()
+        digests[project].update(name.encode() + b"\0" + bytes.fromhex(entry["sha256"]))
+        counts[project] += 1
     current = source_state()
-    if (current["source_sha256"] != centeral_digest.hexdigest()
-            or current["source_files"] != centeral_count):
-        raise RuntimeError("local provider source inventory differs from hosted snapshot")
+    for project in SOURCE_PROJECTS:
+        state = current["source_repositories"][project]
+        if (state["source_sha256"] != digests[project].hexdigest()
+                or state["source_files"] != counts[project]):
+            raise RuntimeError("local source inventory differs from hosted snapshot: " + project)
     return current
 
 
@@ -403,6 +465,27 @@ def main():
         return
     if operation == "fingerprint":
         print(json.dumps(source_state()))
+        return
+    if operation == "record-test-build":
+        if len(sys.argv) < 4 or sys.argv[2] != "--":
+            raise RuntimeError("record-test-build requires -- followed by the actual build-and-stage command")
+        executable, receipt = test_build_locations()
+        if executable.exists():
+            raise RuntimeError("staged physical test already exists; refusing to certify a stale output")
+        if executable == receipt:
+            raise RuntimeError("physical test executable and receipt must have different paths")
+        before = source_state()
+        completed = subprocess.run(sys.argv[3:], check=True)
+        executable = checked_test_executable(str(executable))
+        digest = sha_path(executable)
+        after = source_state()
+        if before != after:
+            raise RuntimeError("source changed during physical test build; no receipt recorded")
+        record = {**after, "kind": "local-physical-test-build",
+                  "physical_test_executable": str(executable), "physical_test_sha256": digest,
+                  "build_exit_code": completed.returncode, "built_at_unix": time.time()}
+        write_json(receipt, record)
+        print(json.dumps(record))
         return
     if operation == "record-build":
         if len(sys.argv) < 4 or sys.argv[2] != "--":

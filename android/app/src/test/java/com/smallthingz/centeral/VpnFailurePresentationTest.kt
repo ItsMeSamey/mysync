@@ -1,9 +1,11 @@
 package com.smallthingz.centeral
 
 import android.app.Application
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.os.ParcelFileDescriptor
+import android.view.Choreographer
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -12,8 +14,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.AndroidUiFrameClock
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -23,6 +27,8 @@ import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.android.asCoroutineDispatcher
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -60,7 +66,9 @@ class VpnFailurePresentationTest {
         f.show()
         f.frame { f.has(START_FAILURE) && !f.model.state.value.loading }
         assertTrue(f.has("Connection unavailable"))
-        assertFalse(f.texts().any { it.contains("blocked", ignoreCase = true) && !it.contains("while the VPN is established") })
+        assertFalse(f.texts().any { it.contains("Traffic remains blocked") || it.contains("stays blocked") ||
+            it.contains("traffic blocked") })
+        assertTrue(f.has("While connected, IPv6 is blocked unless you require it and the exit device offers it. Always-on and lockdown are unavailable."))
         f.assertNoAction("Stop"); f.assertNoAction("Retry connection"); f.assertNoAction("Retry cleanup")
         f.capture(if (awaitingDns) "startup-dns" else "startup-network")
         f.chooseForNewReview()
@@ -103,7 +111,13 @@ class VpnFailurePresentationTest {
         } catch (_: IllegalStateException) { }
         f.finishWorker(); f.slot.sessionClosed = true
         VpnRun.joined(f.slot, f.worker)
-        f.frame { f.has("The exit connection was interrupted.") && !f.model.state.value.loading }
+        // Failed is rendered before its LaunchedEffect refreshes pendingCleanup.
+        // Wait for that production refresh and its rendered controls to settle.
+        f.frame {
+            f.has("The exit connection was interrupted.") &&
+                !f.model.state.value.loading && !f.model.state.value.pendingCleanup &&
+                listOf("Stop", "Retry connection", "Retry cleanup").none { f.hasAction(it) }
+        }
         assertTrue(VpnRun.status.value is VpnStatus.Failed)
         assertTrue(f.has("Connection unavailable"))
         assertFalse(f.texts().any { it.contains("Traffic remains blocked") || it.contains("stays blocked") || it.contains("traffic blocked") })
@@ -141,13 +155,20 @@ class VpnFailurePresentationTest {
         private lateinit var controller: org.robolectric.android.controller.ActivityController<ComponentActivity>
         private var host: ComposeView? = null
         private val recomposers = linkedSetOf<Recomposer>()
+        private val loadsStarted = AtomicInteger()
+        private val loadsCompleted = AtomicInteger()
         private val wasPaused = ShadowChoreographer.isPaused()
         private val frameDelay = ShadowChoreographer.getFrameDelay()
         // Acquisition happens only after fixture() installs its finally block.
         fun initialize() {
             val executor = Executors.newSingleThreadExecutor().also { tunnelExecutor = it }
             model = InternetRoutingModel(application, object : InternetDeviceReader {
-                override fun load(binding: BuiltInTunnelBinding) = InternetChoices(owner, listOf(device))
+                override fun load(binding: BuiltInTunnelBinding): InternetChoices {
+                    loadsStarted.incrementAndGet()
+                    val choices = InternetChoices(owner, listOf(device))
+                    loadsCompleted.incrementAndGet()
+                    return choices
+                }
                 override fun revalidate(start: InternetStart) { error("No new VPN request is permitted by this fixture") }
                 override fun observeHost(choices: InternetChoices, device: InternetDevice): InternetHostObservation {
                     val now = SystemClock.elapsedRealtime()
@@ -168,12 +189,28 @@ class VpnFailurePresentationTest {
         fun show() {
             ShadowChoreographer.setPaused(true); ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
             controller.setup().visible()
-            host = ComposeView(controller.get()).apply { setContent {
-                CenteralTheme(ThemeMode.Light) { Surface(Modifier.fillMaxSize()) {
-                    NetworkWorkspace(tunnels, model, binding, true, {}, {})
-                } }
-            } }
+            host = ComposeView(controller.get()).apply {
+                // Own the effect dispatcher and frame clock across this fixture's lifecycle.
+                // Robolectric can clear queued callbacks while Compose's cached dispatcher
+                // still considers its next dispatch scheduled.
+                val context = Handler.createAsync(Looper.getMainLooper())
+                    .asCoroutineDispatcher("VpnFailurePresentation") +
+                    AndroidUiFrameClock(Choreographer.getInstance())
+                val recomposer = createLifecycleAwareWindowRecomposer(context, controller.get().lifecycle)
+                recomposers += recomposer
+                setParentCompositionContext(recomposer)
+                setContent {
+                    CenteralTheme(ThemeMode.Light) { Surface(Modifier.fillMaxSize()) {
+                        NetworkWorkspace(tunnels, model, binding, true, {}, {})
+                    } }
+                }
+            }
             controller.get().setContentView(host)
+            // The production LaunchedEffect must initiate and publish the device read.
+            frame {
+                loadsStarted.get() > 0 && loadsCompleted.get() == loadsStarted.get() &&
+                    model.state.value.choices?.devices == listOf(device) && !model.state.value.loading
+            }
         }
         private fun roots(): List<ViewRootForTest> = buildList {
             fun visit(view: View) {
@@ -191,8 +228,11 @@ class VpnFailurePresentationTest {
         fun texts() = nodes().flatMap { if (it.config.contains(SemanticsProperties.Text)) it.config[SemanticsProperties.Text].map { text -> text.text } else emptyList() }
         fun has(value: String) = nodes().any { hasText(it, value) }
         fun action(value: String) = nodes().single { hasText(it, value) && it.config.contains(SemanticsActions.OnClick) }
+        fun hasAction(value: String) = nodes().any { hasText(it, value) && it.config.contains(SemanticsActions.OnClick) }
         fun assertAction(value: String) { assertFalse(action(value).config.contains(SemanticsProperties.Disabled)) }
-        fun assertNoAction(value: String) { assertFalse(nodes().any { hasText(it, value) && it.config.contains(SemanticsActions.OnClick) }) }
+        fun assertNoAction(value: String) {
+            assertFalse("Unexpected action '$value': ${texts()}, ${diagnostics()}", hasAction(value))
+        }
         fun click(value: String) { assertAction(value); assertTrue(checkNotNull(action(value).config[SemanticsActions.OnClick].action).invoke()) }
         fun chooseForNewReview() {
             frame { has("Choose device") && !model.state.value.loading }
@@ -260,7 +300,15 @@ class VpnFailurePresentationTest {
                 if (ready()) return
                 Thread.sleep(2)
             } while (System.nanoTime() < deadline)
-            throw AssertionError("VPN presentation did not settle: ${texts()}")
+            throw AssertionError("VPN presentation did not settle: ${texts()}, ${diagnostics()}")
+        }
+        private fun diagnostics(): String {
+            val modelState = if (::model.isInitialized) model.state.value.toString() else "uninitialized"
+            val lifecycleState = if (::controller.isInitialized) controller.get().lifecycle.currentState.toString()
+                else "uninitialized"
+            val recomposerStates = recomposers.map { it.currentState.value }
+            return "loadsStarted=${loadsStarted.get()}, loadsCompleted=${loadsCompleted.get()}, " +
+                "model=$modelState, lifecycle=$lifecycleState, recomposers=$recomposerStates"
         }
         override fun close() {
             var failure: Throwable? = null
@@ -277,7 +325,8 @@ class VpnFailurePresentationTest {
                     while (recomposers.any { it.currentState.value != Recomposer.State.ShutDown } && System.nanoTime() < deadline) {
                         shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS); Thread.sleep(2)
                     }
-                    assertTrue(recomposers.all { it.currentState.value == Recomposer.State.ShutDown })
+                    assertTrue("VPN recomposers did not shut down: ${diagnostics()}",
+                        recomposers.all { it.currentState.value == Recomposer.State.ShutDown })
                 }, { ShadowChoreographer.setFrameDelay(frameDelay); ShadowChoreographer.setPaused(wasPaused) },
             )) try { close() } catch (problem: Throwable) { if (failure == null) failure = problem else failure!!.addSuppressed(problem) }
             failure?.let { throw it }

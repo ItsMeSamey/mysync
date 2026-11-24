@@ -271,7 +271,7 @@ fn actual_main_tree_names_navigation_and_keeps_modal_background_inert() {
         "Settings",
         "Manage access",
         "Open files",
-        "Network services",
+        "Open network services",
     ] {
         assert_eq!(
             browser

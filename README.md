@@ -13,6 +13,32 @@ sync points and shared configuration, including current platform limits.
 
 ## Debug builds
 
+For a fresh source handoff, verify the sibling revisions against
+`handoff-sources.json` before building. Desktop builds also require the static
+Space Grotesk font. Restore it from the repository root in an isolated Python
+environment.
+
+```bash
+python3 -m venv /tmp/centeral-source-prep
+/tmp/centeral-source-prep/bin/python -m pip install fonttools==4.67.0
+/tmp/centeral-source-prep/bin/python scripts/prepare-source.py font
+```
+
+On Windows, choose a local venv path and use its `Scripts\python.exe` for the
+last two commands. The setup verifies the upstream font and the regenerated
+font against the handoff SHA-256 hashes. It preserves an existing verified font
+and reports an error if an existing file differs. The generated font is ignored
+by Git. See [Android](docs/android.md) for the companion Gradle launchers.
+
+Use a current stable Rust toolchain (the workspace declares Rust 1.91 as its
+minimum) and a native linker for the build target. On a small Linux build
+host, run one build at a time. To reduce memory and disk use for debug builds,
+set these variables in the shell running Cargo or Gradle.
+
+```bash
+export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+```
+
 Use the same build entry point for every supported target:
 
 ```bash
@@ -24,6 +50,10 @@ python3 build-debug.py android
 
 On Windows, `py -3 build-debug.py windows` works with the standard Python
 launcher.
+
+On native Linux, the debug script also installs the executables under
+`~/.local/bin`. To build the desktop application without installing it, run
+`cargo build --locked --no-default-features --features desktop --bin centeral`.
 
 Desktop and Android builds accept `--arch x86_64` or `--arch aarch64`; Android
 defaults to ARM64 and packages only the selected ABI. The script checks Rust

@@ -2,6 +2,7 @@ package com.smallthingz.centeral.transfer
 
 import android.app.Activity
 import android.app.Application
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Bundle
 import android.os.Looper
@@ -20,7 +21,42 @@ import org.robolectric.annotation.LooperMode
 @Config(sdk = [35], application = Application::class, manifest = Config.NONE)
 @LooperMode(LooperMode.Mode.PAUSED)
 class SharedFilePickersTest {
-    class PickerActivity : ComponentActivity()
+    class PickerActivity : ComponentActivity() {
+        var pickerAvailable = true
+
+        override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
+            if (!pickerAvailable) throw ActivityNotFoundException()
+            super.startActivityForResult(intent, requestCode, options)
+        }
+    }
+
+    @Test
+    fun unavailablePickerReleasesItsClaimSoAnotherLaunchCanSucceed() {
+        val controller = Robolectric.buildActivity(PickerActivity::class.java).create().start().resume()
+        val activity = controller.get()
+        val inbox = SharedFileInbox()
+        val owner = inbox.createOwner(activity.taskId)
+        val delivered = mutableListOf<String>()
+        val pickers = SharedFilePickers(activity, owner, { id, _ -> delivered += id }, { _, _ -> fail("Unexpected destination") })
+        try {
+            val failed = "1".repeat(32)
+            activity.pickerAvailable = false
+            assertThrows(ActivityNotFoundException::class.java) { pickers.launchSource(sourceIntent(), failed) }
+            assertFalse(registeredKeys(activity).contains("centeral.file-picker.${owner.token}.Source.$failed"))
+            assertTrue(delivered.isEmpty())
+
+            val retried = "2".repeat(32)
+            activity.pickerAvailable = true
+            pickers.launchSource(sourceIntent(), retried)
+            val request = checkNotNull(shadowOf(activity).nextStartedActivityForResult)
+            assertTrue(activity.activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_CANCELED, null))
+            assertEquals(listOf(retried), delivered)
+        } finally {
+            pickers.close(finalDestroy = true)
+            inbox.finalDestroy(owner)
+            controller.pause().stop().destroy()
+        }
+    }
 
     @Test
     fun registryDeliversOriginalClaimWithoutAnyFilesComposition() {

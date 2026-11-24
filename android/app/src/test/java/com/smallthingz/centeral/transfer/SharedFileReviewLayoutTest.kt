@@ -19,6 +19,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import com.smallthingz.centeral.CenteralTheme
+import com.smallthingz.centeral.OwnedComposeFixture
 import com.smallthingz.centeral.ThemeMode
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
@@ -90,6 +91,7 @@ class SharedFileReviewLayoutTest {
         var cancellations = 0
         var closes = 0
         var host: ComposeView? = null
+        var compose: OwnedComposeFixture? = null
         var primary: Throwable? = null
         val recipientRefresh = TransferRecipientRefresh(
             isCurrent = { open.value && lookupScene.value },
@@ -133,7 +135,7 @@ class SharedFileReviewLayoutTest {
             return "decor=${state(view)},androidFocusClass=${view.findFocus()?.javaClass?.simpleName}," +
                 "activityDecor=${state(controller.get().window.decorView)},composeHost=${host?.let(::state)}," +
                 "dialogCount=${ShadowDialog.getShownDialogs().count { it.isShowing }},roots=$rootStates,semantics=$focusStates; " +
-                presentationDiagnostic
+                "$presentationDiagnostic; ${compose?.diagnostics()}"
         }
         fun frame(label: String, ready: () -> Boolean) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
@@ -274,7 +276,10 @@ class SharedFileReviewLayoutTest {
             ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
             if (RuntimeEnvironment.getFontScale() != initialFontScale) RuntimeEnvironment.setFontScale(initialFontScale)
             controller.setup()
+            val ownedCompose = OwnedComposeFixture(controller.get(), "Shared file review")
+                .also { compose = it }
             host = ComposeView(controller.get()).apply {
+                ownedCompose.install(this)
                 setContent {
                     CompositionLocalProvider(LocalDensity provides Density(1f, font.value)) {
                         CenteralTheme(theme.value) {
@@ -704,6 +709,7 @@ class SharedFileReviewLayoutTest {
             attempt { recipientRefresh.close() }
             attempt { host?.disposeComposition() }
             attempt { controller.pause().stop().destroy() }
+            attempt { compose?.close() }
             attempt {
                 if (RuntimeEnvironment.getFontScale() != previousFontScale) RuntimeEnvironment.setFontScale(previousFontScale)
                 check(RuntimeEnvironment.getFontScale() == previousFontScale)

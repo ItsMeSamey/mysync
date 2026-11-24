@@ -580,11 +580,10 @@ async fn run_session(
         }
         Ok(Some(data)) => {
             let spawning = async {
-                // Validation cannot create a child; wrapper spawn errors may have.
-                let command = config.command(local_echo).map_err(|error| (error, false))?;
-                OwnedProcess::spawn(command)
-                    .await
-                    .map_err(|error| (error, true))
+                let command = config
+                    .command(local_echo)
+                    .map_err(process::SpawnError::Settled)?;
+                OwnedProcess::spawn(command).await
             };
             tokio::pin!(spawning);
             let spawned = tokio::select! {
@@ -595,15 +594,11 @@ async fn run_session(
             };
             match spawned {
                 None => (CleanupReason::Cancelled, None, None),
-                Some(Err((error, ownership_unresolved))) => {
-                    // Retain the session error in both cases. Only a failure before
-                    // wrapper spawn proves there is no child ownership to settle.
-                    let text = bounded_error(&error);
-                    (
-                        CleanupReason::Cancelled,
-                        Some(text.clone()),
-                        ownership_unresolved.then_some(text),
-                    )
+                Some(Err(process::SpawnError::Settled(error))) => {
+                    (CleanupReason::Cancelled, Some(bounded_error(&error)), None)
+                }
+                Some(Err(process::SpawnError::Unresolved(error))) => {
+                    (CleanupReason::Cancelled, None, Some(bounded_error(&error)))
                 }
                 Some(Ok((mut child, output))) => {
                     let started = send_frame(
@@ -630,7 +625,7 @@ async fn run_session(
                     match cleanup {
                         Err(error) => {
                             let text = bounded_error(&error);
-                            (CleanupReason::Cancelled, Some(text.clone()), Some(text))
+                            (CleanupReason::Cancelled, None, Some(text))
                         }
                         Ok(()) => match outcome {
                             Ok(reason) => (reason, None, None),
@@ -645,16 +640,19 @@ async fn run_session(
         Ok(None) => (CleanupReason::Cancelled, None, None),
         Err(error) => (CleanupReason::Cancelled, Some(bounded_error(&error)), None),
     };
-    let _ = send_frame(
-        &mut write,
-        &ControlFrame::CleanupComplete {
-            session_id: key.0.clone(),
-            attempt: key.1.clone(),
-            reason,
-            error,
-        },
-    )
-    .await;
+    // Closing without a receipt leaves the provider's cleanup unconfirmed.
+    if unresolved.is_none() {
+        let _ = send_frame(
+            &mut write,
+            &ControlFrame::CleanupComplete {
+                session_id: key.0.clone(),
+                attempt: key.1.clone(),
+                reason,
+                error,
+            },
+        )
+        .await;
+    }
     control.close().await;
     drop(write);
     match unresolved {
@@ -876,11 +874,12 @@ mod bash_configuration_tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(unix, windows)))]
 mod configuration_tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn configuration_error_reports_failure_and_allows_clean_host_shutdown() {
         let mut config = HostConfig::system_shell(None);
@@ -889,9 +888,57 @@ mod configuration_tests {
         let host = Host::start(config).await.unwrap();
         let endpoint = host.endpoint();
         let completion = host.completion();
+        let scenario = failed_start_frames(&endpoint).await;
+        let shutdown = tokio::time::timeout(Duration::from_secs(20), host.shutdown()).await;
+        assert!(shutdown.is_ok_and(|result| result.is_ok()));
+        assert_eq!(*completion.borrow(), Some(Ok(())));
+        let (first, end) = scenario.unwrap();
+        assert!(
+            matches!(
+                first,
+                Some(ControlFrame::CleanupComplete {
+                    reason: CleanupReason::Cancelled,
+                    error: Some(error),
+                    ..
+                }) if error.contains("absolute ComSpec path to cmd.exe")
+            ),
+            "configuration failure must report an error without a Started frame"
+        );
+        assert!(end.is_none(), "the failed control session must close");
+        assert!(
+            TcpStream::connect(("127.0.0.1", endpoint.port))
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ambiguous_spawn_failure_closes_control_without_a_cleanup_receipt() {
+        // Force the real wrapped spawn to return an error without creating a
+        // live child. Its error contract does not prove that cleanup is settled.
+        let directory = tempfile::tempdir().unwrap();
+        let config =
+            HostConfig::local_command(directory.path().join("missing-shell"), Vec::new(), None);
+        let host = Host::start(config).await.unwrap();
+        let completion = host.completion();
+        let scenario = failed_start_frames(&host.endpoint()).await;
+        let shutdown = tokio::time::timeout(Duration::from_secs(20), host.shutdown()).await;
+        let error = shutdown.unwrap().unwrap_err().to_string();
+        assert_eq!(*completion.borrow(), Some(Err(error)));
+        let (first, end) = scenario.unwrap();
+        assert!(
+            first.is_none() && end.is_none(),
+            "expected EOF without a cleanup receipt"
+        );
+    }
+
+    async fn failed_start_frames(
+        endpoint: &HostEndpoint,
+    ) -> io::Result<(Option<ControlFrame>, Option<ControlFrame>)> {
         let id = "configuration-error";
-        let attempt = ControlCapability::generate().unwrap().to_hex();
-        let scenario = tokio::time::timeout(Duration::from_secs(20), async {
+        let attempt = ControlCapability::generate()?.to_hex();
+        tokio::time::timeout(Duration::from_secs(20), async {
             let mut control = TcpStream::connect(("127.0.0.1", endpoint.port)).await?;
             host_control::write_control_frame(
                 &mut control,
@@ -929,34 +976,16 @@ mod configuration_tests {
             )
             .await?;
             let first = host_control::read_control_frame(&mut control).await?;
+            if first
+                .as_ref()
+                .is_some_and(|frame| frame.identity() != (id, attempt.as_str()))
+            {
+                return Err(io::Error::other("unexpected control response identity"));
+            }
             let end = host_control::read_control_frame(&mut control).await?;
             Ok::<_, io::Error>((first, end))
         })
-        .await;
-        // Join even when the protocol scenario fails or times out, before asserting.
-        let shutdown = tokio::time::timeout(Duration::from_secs(20), host.shutdown()).await;
-        assert!(shutdown.is_ok_and(|result| result.is_ok()));
-        assert_eq!(*completion.borrow(), Some(Ok(())));
-        let (first, end) = scenario.unwrap().unwrap();
-        assert!(
-            matches!(
-                first,
-                Some(ControlFrame::CleanupComplete {
-                    session_id,
-                    attempt: actual,
-                    reason: CleanupReason::Cancelled,
-                    error: Some(error),
-                }) if session_id == id && actual == attempt
-                    && error.contains("absolute ComSpec path to cmd.exe")
-            ),
-            "configuration failure must report an error without a Started frame"
-        );
-        assert!(end.is_none(), "the failed control session must close");
-        assert!(
-            TcpStream::connect(("127.0.0.1", endpoint.port))
-                .await
-                .is_err()
-        );
+        .await?
     }
 }
 

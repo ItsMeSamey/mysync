@@ -1,0 +1,13 @@
+/target/
+/android/.gradle/
+/android/local.properties
+/android/app/build/
+/android/app/src/main/jniLibs/
+*.log
+
+# Downloaded bootstrap assets and local qualification state.
+/.tmp/
+/.live/
+/android/.kotlin/
+/android/gradle/wrapper/gradle-wrapper.jar
+

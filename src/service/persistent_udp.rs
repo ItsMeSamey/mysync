@@ -12,7 +12,7 @@ use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
 use tokio::{
@@ -175,14 +175,14 @@ pub(super) trait Runner: Send + Sync {
 }
 
 pub(super) struct Registry {
-    state: Mutex<RegistryState>,
+    state: Arc<Mutex<RegistryState>>,
     budget: Arc<Semaphore>,
     timing: Timing,
 }
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            state: Mutex::new(RegistryState::default()),
+            state: Arc::new(Mutex::new(RegistryState::default())),
             budget: Arc::new(Semaphore::new(QUEUE_BYTES)),
             timing: Timing::default(),
         }
@@ -196,22 +196,37 @@ struct RegistryState {
 }
 struct Entry {
     app_id: String,
+    listener: Arc<Listener>,
+    worker: AsyncMutex<Option<JoinHandle<()>>>,
+    close_serial: AsyncMutex<()>,
+    durable_close: std::sync::atomic::AtomicBool,
+}
+struct Listener {
+    registry: Weak<Mutex<RegistryState>>,
     state: Mutex<EntryState>,
     stop: watch::Sender<bool>,
     runner: Arc<dyn Runner>,
-    worker: AsyncMutex<Option<JoinHandle<()>>>,
-    close_serial: AsyncMutex<()>,
     budget: Arc<Semaphore>,
     timing: Timing,
-    durable_close: std::sync::atomic::AtomicBool,
     _listener_permit: OwnedSemaphorePermit,
 }
+
+#[cfg(test)]
+impl std::ops::Deref for Entry {
+    type Target = Listener;
+
+    fn deref(&self) -> &Listener {
+        &self.listener
+    }
+}
+
 struct EntryState {
     record: PersistentForwardRecord,
     pending: HashMap<String, Pending>,
     listener_joined: bool,
     workers_joined: bool,
     untracked: u32,
+    integrity_error: Option<&'static str>,
     dropped: u64,
     rejected_admissions: u64,
 }
@@ -239,7 +254,26 @@ struct ChildReport {
     error: Option<String>,
 }
 
+const REGISTRY_POISONED: &str = "UDP registry poisoned";
+const STATE_POISONED: &str = "UDP listener state poisoned";
+
 impl Registry {
+    fn lock_registry(&self) -> MutexGuard<'_, RegistryState> {
+        match self.state.lock() {
+            Ok(registry) => registry,
+            Err(poisoned) => {
+                // The mutex remains poisoned, fencing every listener's admission
+                // before we recover the original entries to signal their stops.
+                let mut registry = poisoned.into_inner();
+                registry.stopping = true;
+                for entry in registry.entries.values() {
+                    entry.listener.stop.send_replace(true);
+                }
+                registry
+            }
+        }
+    }
+
     /// The caller holds the registration gate and validated service state. The
     /// aggregate permit is shared with TCP and remains owned through durable close.
     // Keep the seven admission/ownership inputs explicit; the consumed semaphore
@@ -258,7 +292,10 @@ impl Registry {
         if !matches!(target, Target::Device { .. } | Target::AccountDevice { .. }) {
             return Err("UDP forwarding requires one exact device".into());
         }
-        let mut registry = self.state.lock().expect("UDP registry poisoned");
+        let mut registry = self.lock_registry();
+        if self.state.is_poisoned() {
+            return Err(REGISTRY_POISONED.into());
+        }
         if forward_id.is_empty()
             || forward_id.len() > 256
             || registry.entries.contains_key(&forward_id)
@@ -293,59 +330,67 @@ impl Registry {
             last_error: None,
         };
         let (stop, receiver) = watch::channel(false);
-        let entry = Arc::new(Entry {
-            app_id,
+        let listener = Arc::new(Listener {
+            registry: Arc::downgrade(&self.state),
             state: Mutex::new(EntryState {
                 record: record.clone(),
                 pending: HashMap::new(),
                 listener_joined: false,
                 workers_joined: false,
                 untracked: 0,
+                integrity_error: None,
                 dropped: 0,
                 rejected_admissions: 0,
             }),
             stop,
             runner,
-            worker: AsyncMutex::new(None),
-            close_serial: AsyncMutex::new(()),
             budget: self.budget.clone(),
             timing: self.timing,
-            durable_close: std::sync::atomic::AtomicBool::new(false),
             _listener_permit: listener_permit,
         });
-        let task = tokio::spawn(run_listener(entry.clone(), socket, receiver));
-        *entry.worker.try_lock().expect("new UDP worker lock") = Some(task);
-        registry.entries.insert(record.id.clone(), entry);
+        let mut entry = Entry {
+            app_id,
+            listener,
+            worker: AsyncMutex::new(None),
+            close_serial: AsyncMutex::new(()),
+            durable_close: std::sync::atomic::AtomicBool::new(false),
+        };
+        // Only the listener state is shared with the task. The entry and its
+        // join slot stay exclusively owned until the handle is installed.
+        *entry.worker.get_mut() = Some(tokio::spawn(run_listener(
+            entry.listener.clone(),
+            socket,
+            receiver,
+        )));
+        registry.entries.insert(record.id.clone(), Arc::new(entry));
         Ok(record)
     }
 
     pub(super) fn get(&self, app: &str, id: &str) -> Option<PersistentForwardRecord> {
-        self.state
-            .lock()
-            .expect("UDP registry poisoned")
+        self.lock_registry()
             .entries
             .get(id)
             .filter(|entry| entry.app_id == app)
-            .map(|entry| entry.snapshot())
+            .map(|entry| entry.listener.snapshot())
     }
     pub(super) fn is_admitting(&self, app: &str, id: &str) -> bool {
-        let registry = self.state.lock().expect("UDP registry poisoned");
+        let registry = self.lock_registry();
         !registry.stopping
             && !registry.blocked_apps.contains(app)
             && registry.entries.get(id).is_some_and(|entry| {
-                entry.app_id == app && !*entry.stop.borrow() && entry.runner.admission_open()
+                entry.app_id == app
+                    && !*entry.listener.stop.borrow()
+                    && entry.listener.admission_open()
             })
     }
     #[cfg(test)]
     pub(super) fn list(&self, app: &str) -> Vec<PersistentForwardRecord> {
         let mut records: Vec<_> = self
-            .state
-            .lock()
-            .expect("UDP registry poisoned")
+            .lock_registry()
             .entries
             .values()
             .filter(|entry| entry.app_id == app)
-            .map(|entry| entry.snapshot())
+            .map(|entry| entry.listener.snapshot())
             .collect();
         records.sort_by(|a, b| a.id.cmp(&b.id));
         records
@@ -356,38 +401,36 @@ impl Registry {
         id: &str,
     ) -> Result<UdpForwardCloseOutcome, String> {
         let entry = self
-            .state
-            .lock()
-            .expect("UDP registry poisoned")
+            .lock_registry()
             .entries
             .get(id)
             .filter(|entry| entry.app_id == app)
             .cloned()
             .ok_or_else(|| "UDP forward not found for this application".to_string())?;
-        entry.request_stop();
-        Ok(entry.close().await)
+        entry.listener.request_stop();
+        entry.close().await;
+        let _registry = self.lock_registry();
+        Ok(entry.listener.outcome())
     }
     pub(super) fn stop_forward(&self, app: &str, id: &str) {
         if let Some(entry) = self
-            .state
-            .lock()
-            .expect("UDP registry poisoned")
+            .lock_registry()
             .entries
             .get(id)
             .filter(|entry| entry.app_id == app)
         {
-            entry.request_stop();
+            entry.listener.request_stop();
         }
     }
     pub(super) fn stop_all(&self) {
-        let mut registry = self.state.lock().expect("UDP registry poisoned");
+        let mut registry = self.lock_registry();
         registry.stopping = true;
         for entry in registry.entries.values() {
-            entry.request_stop();
+            entry.listener.request_stop();
         }
     }
     pub(super) fn stop_app(&self, app: &str) {
-        let mut registry = self.state.lock().expect("UDP registry poisoned");
+        let mut registry = self.lock_registry();
         if registry.entries.values().any(|entry| entry.app_id == app) {
             registry.blocked_apps.insert(app.into());
         }
@@ -396,72 +439,55 @@ impl Registry {
             .values()
             .filter(|entry| entry.app_id == app)
         {
-            entry.request_stop();
+            entry.listener.request_stop();
         }
     }
     pub(super) fn allow_app(&self, app: &str) {
-        self.state
-            .lock()
-            .expect("UDP registry poisoned")
-            .blocked_apps
-            .remove(app);
+        self.lock_registry().blocked_apps.remove(app);
     }
     pub(super) fn stop_matching(&self, matches: impl Fn(&Target) -> bool) {
-        for entry in self
-            .state
-            .lock()
-            .expect("UDP registry poisoned")
-            .entries
-            .values()
-        {
+        for entry in self.lock_registry().entries.values() {
             let matched = {
-                let state = entry.state.lock().expect("UDP state poisoned");
-                matches(&state.record.target)
+                let state = entry.listener.lock_state();
+                state.integrity_error.is_some() || matches(&state.record.target)
             };
             if matched {
-                entry.request_stop();
+                entry.listener.request_stop();
             }
         }
     }
     pub(super) fn stop_invalid(&self, allowed: impl Fn(&str, &Target, &str) -> bool) {
-        for entry in self
-            .state
-            .lock()
-            .expect("UDP registry poisoned")
-            .entries
-            .values()
-        {
+        for entry in self.lock_registry().entries.values() {
             let valid = {
-                let state = entry.state.lock().expect("UDP state poisoned");
-                allowed(&entry.app_id, &state.record.target, &state.record.tunnel_id)
+                let state = entry.listener.lock_state();
+                state.integrity_error.is_none()
+                    && allowed(&entry.app_id, &state.record.target, &state.record.tunnel_id)
             };
             if !valid {
-                entry.request_stop();
+                entry.listener.request_stop();
             }
         }
     }
     pub(super) async fn join_all(&self) -> Vec<UdpForwardCloseOutcome> {
         self.stop_all();
-        let entries: Vec<_> = self
-            .state
-            .lock()
-            .expect("UDP registry poisoned")
-            .entries
-            .values()
-            .cloned()
-            .collect();
+        let entries: Vec<_> = self.lock_registry().entries.values().cloned().collect();
         // Each receiver/worker observes Stop before any wait; only bounded query
         // futures live here. Cancellation leaves every Entry owning its worker.
         let mut work: Vec<_> = entries
-            .iter()
-            .map(|entry| Box::pin(entry.close()))
+            .into_iter()
+            .map(|entry| {
+                Box::pin(async move {
+                    entry.close().await;
+                    entry
+                })
+            })
             .collect();
-        let mut outcomes = Vec::with_capacity(work.len());
+        let mut joined = Vec::with_capacity(work.len());
         std::future::poll_fn(|context| {
             let mut index = 0;
             while index < work.len() {
-                if let std::task::Poll::Ready(outcome) = work[index].as_mut().poll(context) {
-                    outcomes.push(outcome);
+                if let std::task::Poll::Ready(entry) = work[index].as_mut().poll(context) {
+                    joined.push(entry);
                     drop(work.swap_remove(index));
                 } else {
                     index += 1;
@@ -474,7 +500,12 @@ impl Registry {
             }
         })
         .await;
-        outcomes
+        let _registry = self.lock_registry();
+        // An earlier join's state may have been poisoned while other joins ran.
+        joined
+            .iter()
+            .map(|entry| entry.listener.outcome())
+            .collect()
     }
     pub(super) fn acknowledge_durable_close(
         &self,
@@ -482,7 +513,10 @@ impl Registry {
         id: &str,
         outcome: &UdpForwardCloseOutcome,
     ) -> Result<(), String> {
-        let registry = self.state.lock().expect("UDP registry poisoned");
+        let registry = self.lock_registry();
+        if self.state.is_poisoned() {
+            return Err(REGISTRY_POISONED.into());
+        }
         let entry = registry
             .entries
             .get(id)
@@ -492,7 +526,11 @@ impl Registry {
             .worker
             .try_lock()
             .map_err(|_| "UDP join is still in progress".to_string())?;
-        if worker.is_some() || entry.outcome() != *outcome {
+        let state = entry.listener.lock_state();
+        if let Some(error) = state.integrity_error {
+            return Err(error.into());
+        }
+        if worker.is_some() || state.outcome() != *outcome {
             return Err("UDP outcome does not match this joined owner".into());
         }
         entry
@@ -510,11 +548,15 @@ impl Registry {
             return Err("UDP local cleanup remains pending".into());
         }
         self.acknowledge_durable_close(app, id, outcome)?;
-        let mut registry = self.state.lock().expect("UDP registry poisoned");
+        let mut registry = self.lock_registry();
+        if self.state.is_poisoned() {
+            return Err(REGISTRY_POISONED.into());
+        }
         let entry = registry
             .entries
             .get(id)
             .filter(|entry| entry.app_id == app)
+            .cloned()
             .ok_or_else(|| "UDP close owner is missing".to_string())?;
         if !entry
             .durable_close
@@ -522,18 +564,27 @@ impl Registry {
         {
             return Err("UDP close is not durable".into());
         }
+        let state = entry.listener.lock_state();
+        if state.outcome() != *outcome {
+            return Err("UDP outcome no longer matches this joined owner".into());
+        }
         registry.entries.remove(id);
+        drop(state);
         if !registry.entries.values().any(|entry| entry.app_id == app) {
             registry.blocked_apps.remove(app);
         }
         Ok(())
     }
     pub(super) fn release_after_shutdown(&self) -> Result<(), String> {
-        let mut registry = self.state.lock().expect("UDP registry poisoned");
+        let mut registry = self.lock_registry();
+        if self.state.is_poisoned() {
+            return Err(REGISTRY_POISONED.into());
+        }
         if !registry.stopping {
             return Err("UDP admission has not stopped".into());
         }
         for entry in registry.entries.values() {
+            let outcome = entry.listener.outcome();
             if !entry
                 .durable_close
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -542,9 +593,9 @@ impl Registry {
                     .try_lock()
                     .map_err(|_| "UDP join is still in progress")?
                     .is_some()
-                || !entry.outcome().local_workers_joined
-                || !entry.outcome().local_listener_joined
-                || entry.outcome().untracked_cleanup_associations != 0
+                || !outcome.local_workers_joined
+                || !outcome.local_listener_joined
+                || outcome.untracked_cleanup_associations != 0
             {
                 return Err("UDP shutdown cleanup is not durably retained".into());
             }
@@ -562,50 +613,96 @@ pub(super) fn terminal(outcome: &UdpForwardCloseOutcome) -> bool {
         && outcome.pending_associations.is_empty()
         && outcome.untracked_cleanup_associations == 0
 }
-impl Entry {
+impl Listener {
+    fn registry_error(&self) -> Option<&'static str> {
+        match self.registry.upgrade() {
+            Some(registry) if registry.is_poisoned() => Some(REGISTRY_POISONED),
+            Some(_) => None,
+            None => Some("UDP registry owner is missing"),
+        }
+    }
+
+    fn admission_open(&self) -> bool {
+        self.registry_error().is_none() && !self.state.is_poisoned() && self.runner.admission_open()
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, EntryState> {
+        let (mut state, integrity_error) = match self.state.lock() {
+            Ok(state) => (state, self.registry_error()),
+            Err(poisoned) => {
+                self.stop.send_replace(true);
+                (poisoned.into_inner(), Some(STATE_POISONED))
+            }
+        };
+        if let Some(error) = integrity_error {
+            self.stop.send_replace(true);
+            // Known operations can still settle. Mutex recovery cannot establish
+            // that the recovered state accounts for every operation.
+            state.integrity_error.get_or_insert(error);
+            state.untracked = state.untracked.max(1);
+            state.record.state = PersistentForwardState::CleanupPending;
+        }
+        state
+    }
+
     fn request_stop(&self) {
         self.stop.send_replace(true);
-        let mut state = self.state.lock().expect("UDP state poisoned");
-        if state.record.state != PersistentForwardState::Closed {
+        let mut state = self.lock_state();
+        if state.integrity_error.is_none() && state.record.state != PersistentForwardState::Closed {
             state.record.state = PersistentForwardState::Closing;
         }
     }
     fn snapshot(&self) -> PersistentForwardRecord {
-        let state = self.state.lock().expect("UDP state poisoned");
+        let state = self.lock_state();
         let mut result = state.record.clone();
         result.pending_cleanup_connections = state.pending.len() as u32;
         result.untracked_cleanup_connections = state.untracked;
+        result.last_error = state.last_error();
         result
     }
     fn outcome(&self) -> UdpForwardCloseOutcome {
-        let state = self.state.lock().expect("UDP state poisoned");
-        let mut pending_associations: Vec<_> = state
+        self.lock_state().outcome()
+    }
+}
+
+impl EntryState {
+    fn last_error(&self) -> Option<String> {
+        self.integrity_error
+            .map(str::to_owned)
+            .or_else(|| self.record.last_error.clone())
+    }
+
+    fn outcome(&self) -> UdpForwardCloseOutcome {
+        let mut pending_associations: Vec<_> = self
             .pending
             .values()
             .map(|pending| pending.public.clone())
             .collect();
         pending_associations.sort_by(|a, b| a.association_id.cmp(&b.association_id));
         UdpForwardCloseOutcome {
-            forward_id: state.record.id.clone(),
-            local_listener_joined: state.listener_joined,
-            local_workers_joined: state.workers_joined && state.untracked == 0,
-            local_session_closes_accepted: state.pending.is_empty()
-                && state.untracked == 0
-                && state.workers_joined,
+            forward_id: self.record.id.clone(),
+            local_listener_joined: self.listener_joined,
+            local_workers_joined: self.workers_joined && self.untracked == 0,
+            local_session_closes_accepted: self.pending.is_empty()
+                && self.untracked == 0
+                && self.workers_joined,
             remote_socket_join: UdpRemoteSocketJoin::NotObserved,
-            rejected_admissions: state.rejected_admissions,
+            rejected_admissions: self.rejected_admissions,
             pending_associations,
-            untracked_cleanup_associations: state.untracked,
-            last_error: state.record.last_error.clone(),
+            untracked_cleanup_associations: self.untracked,
+            last_error: self.last_error(),
         }
     }
-    async fn close(&self) -> UdpForwardCloseOutcome {
+}
+
+impl Entry {
+    async fn close(&self) {
         let _serial = self.close_serial.lock().await;
         {
             let mut worker = self.worker.lock().await;
             if let Some(task) = worker.as_mut() {
                 if task.await.is_err() {
-                    let mut state = self.state.lock().expect("UDP state poisoned");
+                    let mut state = self.listener.lock_state();
                     state.untracked = state.untracked.saturating_add(1);
                     state.record.last_error =
                         Some("UDP listener did not report owned worker cleanup".into());
@@ -614,9 +711,8 @@ impl Entry {
             }
         }
         let pending: Vec<_> = self
-            .state
-            .lock()
-            .expect("UDP state poisoned")
+            .listener
+            .lock_state()
             .pending
             .values()
             .cloned()
@@ -624,7 +720,7 @@ impl Entry {
         let mut work: Vec<Work<'_, ()>> = pending
             .into_iter()
             .map(|pending| {
-                Box::pin(async move { self.settle_joined(pending).await }) as Work<'_, ()>
+                Box::pin(async move { self.listener.settle_joined(pending).await }) as Work<'_, ()>
             })
             .collect();
         std::future::poll_fn(|context| {
@@ -643,14 +739,17 @@ impl Entry {
             }
         })
         .await;
-        let outcome = self.outcome();
-        self.state.lock().expect("UDP state poisoned").record.state = if terminal(&outcome) {
+        let mut state = self.listener.lock_state();
+        let outcome = state.outcome();
+        state.record.state = if terminal(&outcome) {
             PersistentForwardState::Closed
         } else {
             PersistentForwardState::CleanupPending
         };
-        outcome
     }
+}
+
+impl Listener {
     async fn settle_joined(&self, mut pending: Pending) {
         if pending.disposition.is_none() {
             match self
@@ -664,11 +763,7 @@ impl Entry {
             {
                 Ok(disposition) => {
                     if !disposition.validates_session(pending.public.session_id.as_deref()) {
-                        self.state
-                            .lock()
-                            .expect("UDP state poisoned")
-                            .record
-                            .last_error =
+                        self.lock_state().record.last_error =
                             Some("UDP close returned another session identity".into());
                         return;
                     }
@@ -677,7 +772,7 @@ impl Entry {
                         .map(str::to_owned)
                         .or(pending.public.session_id);
                     pending.disposition = Some(disposition.clone());
-                    let mut state = self.state.lock().expect("UDP state poisoned");
+                    let mut state = self.lock_state();
                     if matches!(disposition, LocalClose::Rejected { .. }) {
                         state.rejected_admissions = state.rejected_admissions.saturating_add(1);
                     }
@@ -686,11 +781,7 @@ impl Entry {
                         .insert(pending.public.association_id.clone(), pending.clone());
                 }
                 Err(error) => {
-                    self.state
-                        .lock()
-                        .expect("UDP state poisoned")
-                        .record
-                        .last_error = Some(error);
+                    self.lock_state().record.last_error = Some(error);
                     return;
                 }
             }
@@ -699,19 +790,11 @@ impl Entry {
         // A cancelled waiter retains both the ID and the positive disposition.
         match self.runner.joined(&pending.public.operation_id).await {
             Ok(()) => {
-                self.state
-                    .lock()
-                    .expect("UDP state poisoned")
+                self.lock_state()
                     .pending
                     .remove(&pending.public.association_id);
             }
-            Err(error) => {
-                self.state
-                    .lock()
-                    .expect("UDP state poisoned")
-                    .record
-                    .last_error = Some(error)
-            }
+            Err(error) => self.lock_state().record.last_error = Some(error),
         }
     }
     async fn complete(
@@ -721,7 +804,7 @@ impl Entry {
         let report = match report {
             Ok(report) => report,
             Err(_) => {
-                let mut state = self.state.lock().expect("UDP state poisoned");
+                let mut state = self.lock_state();
                 state.record.active_connections = state.record.active_connections.saturating_sub(1);
                 state.untracked = state.untracked.saturating_add(1);
                 state.record.last_error =
@@ -739,7 +822,7 @@ impl Entry {
             disposition: report.disposition,
         };
         {
-            let mut state = self.state.lock().expect("UDP state poisoned");
+            let mut state = self.lock_state();
             state.record.active_connections = state.record.active_connections.saturating_sub(1);
             if let Some(error) = report.error {
                 state.record.last_error = Some(error);
@@ -756,7 +839,7 @@ impl Entry {
         Some((report.source, report.id))
     }
     fn dropped(&self) {
-        let mut state = self.state.lock().expect("UDP state poisoned");
+        let mut state = self.lock_state();
         state.dropped = state.dropped.saturating_add(1);
     }
 }
@@ -772,12 +855,16 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn run_listener(entry: Arc<Entry>, socket: Arc<UdpSocket>, mut stop: watch::Receiver<bool>) {
+async fn run_listener(
+    entry: Arc<Listener>,
+    socket: Arc<UdpSocket>,
+    mut stop: watch::Receiver<bool>,
+) {
     let mut children = JoinSet::new();
     let mut sources: HashMap<SocketAddr, (String, Ingress)> = HashMap::new();
     let mut buffer = vec![0; super::MAX_DATAGRAM + 1];
     loop {
-        if *stop.borrow() || !entry.runner.admission_open() {
+        if *stop.borrow() || !entry.admission_open() {
             break;
         }
         tokio::select! { biased;
@@ -792,16 +879,16 @@ async fn run_listener(entry: Arc<Entry>, socket: Arc<UdpSocket>, mut stop: watch
             received = socket.recv_from(&mut buffer) => {
                 let (length, source) = match received {
                     Ok(value) => value,
-                    Err(error) => { entry.state.lock().expect("UDP state poisoned").record.last_error = Some(format!("UDP receive failed: {error}")); break; }
+                    Err(error) => { entry.lock_state().record.last_error = Some(format!("UDP receive failed: {error}")); break; }
                 };
-                if !entry.runner.admission_open() { break; }
+                if *stop.borrow() || !entry.admission_open() { break; }
                 if !source.ip().is_loopback() || length > super::MAX_DATAGRAM { entry.dropped(); continue; }
                 if let Some((_, input)) = sources.get(&source) {
                     if input.try_copy(&buffer[..length]) != Delivery::Accepted { entry.dropped(); }
                     continue;
                 }
                 let association_id = {
-                    let mut state = entry.state.lock().expect("UDP state poisoned");
+                    let mut state = entry.lock_state();
                     if *stop.borrow() || children.len() + state.pending.len() + state.untracked as usize >= MAX_ASSOCIATIONS {
                         state.dropped = state.dropped.saturating_add(1); continue;
                     }
@@ -811,15 +898,21 @@ async fn run_listener(entry: Arc<Entry>, socket: Arc<UdpSocket>, mut stop: watch
                 };
                 let (outbound, outgoing) = Ingress::channel(entry.budget.clone());
                 if outbound.try_copy(&buffer[..length]) != Delivery::Accepted { entry.dropped(); continue; }
+                if *stop.borrow() || !entry.admission_open() { break; }
                 // This future is not detached or cancelled by Stop. No remote
                 // admission is attempted until its durable identity is returned.
                 let operation = match entry.runner.reserve(&association_id).await {
                     Ok(operation) => operation,
-                    Err(error) => { entry.state.lock().expect("UDP state poisoned").record.last_error = Some(error); continue; }
+                    Err(error) => { entry.lock_state().record.last_error = Some(error); continue; }
                 };
+                // Even if Stop arrived during reservation, the owned child
+                // closes the exact operation without attempting admission.
                 let (ingress, incoming) = Ingress::channel(entry.budget.clone());
                 sources.insert(source, (association_id.clone(), outbound));
-                entry.state.lock().expect("UDP state poisoned").record.active_connections += 1;
+                {
+                    let mut state = entry.lock_state();
+                    state.record.active_connections = state.record.active_connections.saturating_add(1);
+                }
                 let worker_entry = entry.clone();
                 let worker_socket = socket.clone();
                 let worker_stop = stop.clone();
@@ -839,7 +932,7 @@ async fn run_listener(entry: Arc<Entry>, socket: Arc<UdpSocket>, mut stop: watch
     while let Some(joined) = children.join_next().await {
         entry.complete(joined).await;
     }
-    let mut state = entry.state.lock().expect("UDP state poisoned");
+    let mut state = entry.lock_state();
     state.listener_joined = true;
     state.workers_joined = state.untracked == 0;
 }
@@ -865,7 +958,7 @@ async fn next_data(
 }
 
 async fn run_association(
-    entry: Arc<Entry>,
+    entry: Arc<Listener>,
     socket: Arc<UdpSocket>,
     mut stop: watch::Receiver<bool>,
     mut association: Association,
@@ -879,7 +972,7 @@ async fn run_association(
         disposition: None,
         error: None,
     };
-    if !*stop.borrow() && entry.runner.admission_open() {
+    if !*stop.borrow() && entry.admission_open() {
         report.admission_attempted = true;
         let deadline = Instant::now() + entry.timing.admission;
         let mut opening = entry
@@ -906,14 +999,14 @@ async fn run_association(
                 if usable
                     && *session.status.borrow() == SessionStatus::Open
                     && !*stop.borrow()
-                    && entry.runner.admission_open()
+                    && entry.admission_open()
                 {
                     let mut idle = Instant::now() + entry.timing.idle;
                     let mut prefer_outgoing = false;
                     loop {
                         if *stop.borrow()
                             || *session.status.borrow() != SessionStatus::Open
-                            || !entry.runner.admission_open()
+                            || !entry.admission_open()
                         {
                             break;
                         }
@@ -924,7 +1017,7 @@ async fn run_association(
                             data = next_data(&mut association.incoming, &mut association.outgoing, prefer_outgoing) => {
                                 let (incoming, packet) = data;
                                 let Some(packet) = packet else { break; };
-                                if *stop.borrow() || !entry.runner.admission_open() { break; }
+                                if *stop.borrow() || !entry.admission_open() { break; }
                                 prefer_outgoing = incoming;
                                 if incoming {
                                     let sent = tokio::select! { biased; _ = stopped(&mut stop) => break,
@@ -983,3 +1076,146 @@ async fn run_association(
 #[cfg(test)]
 #[path = "persistent_udp_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct NoTrafficRunner;
+
+    impl Runner for NoTrafficRunner {
+        fn admission_open(&self) -> bool {
+            true
+        }
+
+        fn reserve<'a>(&'a self, _: &'a str) -> Work<'a, Result<SessionOperationId, String>> {
+            Box::pin(async { Err("unexpected reservation".into()) })
+        }
+
+        fn admit<'a>(
+            &'a self,
+            _: &'a SessionOperationId,
+            _: Ingress,
+        ) -> Work<'a, Result<AdmittedSession, String>> {
+            Box::pin(async { Err("unexpected admission".into()) })
+        }
+
+        fn send<'a>(&'a self, _: &'a str, _: &'a [u8]) -> Work<'a, Result<(), String>> {
+            Box::pin(async { Err("unexpected send".into()) })
+        }
+
+        fn close<'a>(
+            &'a self,
+            _: &'a SessionOperationId,
+            _: Option<&'a str>,
+            _: bool,
+        ) -> Work<'a, Result<LocalClose, String>> {
+            Box::pin(async { Err("unexpected association close".into()) })
+        }
+
+        fn joined<'a>(&'a self, _: &'a SessionOperationId) -> Work<'a, Result<(), String>> {
+            Box::pin(async { Err("unexpected association join".into()) })
+        }
+    }
+
+    const APP: &str = "test.udp.poison";
+    const ID: &str = "poison-forward";
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn open(registry: &Registry, budget: &Arc<Semaphore>) {
+        registry
+            .open_identified(
+                APP.into(),
+                Target::Device {
+                    device_id: "device".into(),
+                },
+                "tunnel".into(),
+                0,
+                Arc::new(NoTrafficRunner),
+                ID.into(),
+                budget.clone().try_acquire_owned().unwrap(),
+            )
+            .unwrap();
+    }
+
+    fn poison<T>(mutex: &Mutex<T>) {
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _guard = mutex.lock().unwrap();
+                panic!("inject UDP mutex poison");
+            }))
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn poison_preserves_the_worker_and_keeps_close_pending() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            for registry_poison in [false, true] {
+                let registry = Registry::default();
+                let budget = Arc::new(Semaphore::new(1));
+                open(&registry, &budget);
+                let entry = registry.lock_registry().entries.get(ID).unwrap().clone();
+                let error = if registry_poison {
+                    poison(&registry.state);
+                    REGISTRY_POISONED
+                } else {
+                    poison(&entry.listener.state);
+                    STATE_POISONED
+                };
+
+                assert!(!registry.is_admitting(APP, ID));
+                let snapshot = registry.get(APP, ID).unwrap();
+                assert_eq!(snapshot.id, ID);
+                assert_eq!(snapshot.last_error.as_deref(), Some(error));
+                assert_eq!(snapshot.state, PersistentForwardState::CleanupPending);
+                assert!(entry.worker.try_lock().unwrap().is_some());
+
+                let outcome = registry.close_retained(APP, ID).await.unwrap();
+                assert!(entry.worker.try_lock().unwrap().is_none());
+                assert!(outcome.local_listener_joined);
+                assert!(!terminal(&outcome));
+                assert_eq!(outcome.untracked_cleanup_associations, 1);
+                assert_eq!(outcome.last_error.as_deref(), Some(error));
+                assert_eq!(registry.close_retained(APP, ID).await.unwrap(), outcome);
+                assert!(
+                    registry
+                        .acknowledge_durable_close(APP, ID, &outcome)
+                        .is_err()
+                );
+                registry.stop_all();
+                assert!(registry.release_after_shutdown().is_err());
+                drop(entry);
+                assert_eq!(budget.available_permits(), 0);
+            }
+        })
+        .await
+        .expect("UDP poison test timed out");
+    }
+
+    #[tokio::test]
+    async fn registry_poison_rejects_a_previously_terminal_outcome() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let registry = Registry::default();
+            let budget = Arc::new(Semaphore::new(1));
+            open(&registry, &budget);
+            let outcome = registry.close_retained(APP, ID).await.unwrap();
+            assert!(terminal(&outcome));
+            registry
+                .acknowledge_durable_close(APP, ID, &outcome)
+                .unwrap();
+
+            poison(&registry.state);
+            assert!(registry.release_confirmed(APP, ID, &outcome).is_err());
+            assert!(registry.release_after_shutdown().is_err());
+            assert_eq!(budget.available_permits(), 0);
+            let outcomes = registry.join_all().await;
+            assert_eq!(outcomes.len(), 1);
+            assert!(!terminal(&outcomes[0]));
+            assert_eq!(outcomes[0].last_error.as_deref(), Some(REGISTRY_POISONED));
+        })
+        .await
+        .expect("UDP poison test timed out");
+    }
+}

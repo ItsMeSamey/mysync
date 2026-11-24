@@ -287,10 +287,9 @@ impl Root {
         }
         operation.validate().map_err(|_| ReadError::Unsupported)?;
         // Releasing an exact retained copy does not require new root/IO admission.
-        if let FolderReadOperation::CloseCopy { token } = operation {
-            return self.close_copy(session, token);
+        if !matches!(operation, FolderReadOperation::CloseCopy { .. }) {
+            self.check_inner(stopped, operation_stop)?;
         }
-        self.check_inner(stopped, operation_stop)?;
         let batch = match operation {
             // Mutating operations validate fully before committing, with no fallible postcommit check.
             FolderReadOperation::List { directory, cursor } => {
@@ -313,8 +312,8 @@ impl Root {
             FolderReadOperation::FinishCopy { token } => {
                 return self.finish_copy(session, token, stopped, operation_stop);
             }
-            FolderReadOperation::CloseCopy { .. } => {
-                unreachable!("cleanup handled before IO admission")
+            FolderReadOperation::CloseCopy { token } => {
+                return self.close_copy(session, token);
             }
             FolderReadOperation::Stat { item } => {
                 let file = self.resolve(session, item, stopped, operation_stop)?;
@@ -435,10 +434,7 @@ impl Root {
         if stamp(&current)? != issued {
             return Err(ReadError::Changed);
         }
-        let copy = self
-            .copies
-            .get_mut(token)
-            .expect("retained copy under exclusive Root owner");
+        let copy = self.copies.get_mut(token).ok_or(ReadError::Unavailable)?;
         let held = copy.held.as_mut().ok_or(ReadError::Unavailable)?;
         if stamp(held)? != issued {
             return Err(ReadError::Changed);
@@ -461,10 +457,7 @@ impl Root {
             return Err(ReadError::Changed);
         }
         self.check_inner(stop, operation_stop)?;
-        let copy = self
-            .copies
-            .get_mut(token)
-            .expect("retained copy under exclusive Root owner");
+        let copy = self.copies.get_mut(token).ok_or(ReadError::Unavailable)?;
         copy.offset = offset + batch.bytes; // Bounded by descriptor.size above.
         copy.digest = digest;
         Ok(batch)
@@ -501,10 +494,7 @@ impl Root {
         if stamp(&current)? != issued {
             return Err(ReadError::Changed);
         }
-        let copy = self
-            .copies
-            .get_mut(token)
-            .expect("retained copy under exclusive Root owner");
+        let copy = self.copies.get_mut(token).ok_or(ReadError::Unavailable)?;
         let held = copy.held.as_mut().ok_or(ReadError::Unavailable)?;
         if stamp(held)? != issued {
             return Err(ReadError::Changed);
@@ -538,10 +528,7 @@ impl Root {
         };
         completion.validate().map_err(|_| ReadError::Unsupported)?;
         self.check_inner(stop, operation_stop)?;
-        let copy = self
-            .copies
-            .get_mut(token)
-            .expect("retained copy under exclusive Root owner");
+        let copy = self.copies.get_mut(token).ok_or(ReadError::Unavailable)?;
         copy.held = None;
         copy.completion = Some(completion.clone());
         Ok(ReadBatch {
@@ -712,13 +699,9 @@ impl Root {
                 {
                     return Err(ReadError::Unsupported);
                 }
-                let mut path = parent_path.clone();
-                path.push(Segment { name, identity });
-                staged.push((path, held, issued));
+                staged.push((name, held, issued));
             }
-            staged.sort_by(|(left, _, _), (right, _, _)| {
-                left.last().unwrap().name.cmp(&right.last().unwrap().name)
-            });
+            staged.sort_by(|(left, _, _), (right, _, _)| left.cmp(right));
             if stamp(&file)? != before {
                 return Err(ReadError::Changed);
             }
@@ -728,7 +711,12 @@ impl Root {
             }
             self.check_inner(stop, operation_stop)?;
             let mut handles = Vec::with_capacity(staged.len());
-            for (path, held, issued) in staged {
+            for (name, held, issued) in staged {
+                let mut path = parent_path.clone();
+                path.push(Segment {
+                    name,
+                    identity: issued.identity,
+                });
                 if let Some((id, _)) = self.handles.iter().find(|(_, item)| {
                     item.session == session && item.path == path && item.issued == issued
                 }) {
@@ -822,16 +810,16 @@ impl Root {
             None
         };
         cancelled(stop, operation_stop)?;
+        if let Some(previous) = cursor {
+            // Resolve the retained cursor before committing any table/ID changes.
+            self.cursors
+                .get_mut(previous)
+                .ok_or(ReadError::Changed)?
+                .next = next_cursor.clone();
+        }
         self.handles.extend(pending);
         if let Some((id, page)) = pending_cursor {
             self.cursors.insert(id, page);
-        }
-        if let Some(previous) = cursor {
-            // The same serial owner validated this cursor above; no intervening removal is possible.
-            self.cursors
-                .get_mut(previous)
-                .expect("validated original cursor")
-                .next = next_cursor.clone();
         }
         self.next_id = next_id;
         Ok(ReadBatch {

@@ -431,6 +431,71 @@ async fn real_reopen_retains_a_saved_process_loss_cycle_until_recovery_acknowled
 }
 
 #[tokio::test]
+async fn completed_reply_admits_next_data_call_before_retained_task_returns() {
+    let (temp, service, runtime, intent) = fixture().await;
+    let lease = approve(&service, &runtime, &intent).await;
+    let cycle = lease.begin_cycle().await.unwrap();
+    let owner = lease.owner.clone();
+    let hook = Arc::new(ManagedReplyTestHook::default());
+    *service.managed_runtime.reply_test_hook.lock().unwrap() = Some(hook.clone());
+    let payload = b"sequential managed calls must observe this exact owned payload";
+    let observed = tokio::time::timeout(Duration::from_secs(15), async {
+        if !matches!(
+            cycle
+                .execute(ManagedSyncOperation::FilePut {
+                    path: "reply-boundary.bin".into(),
+                    bytes: payload.to_vec(),
+                })
+                .await,
+            Ok(ManagedSyncReply::Applied)
+        ) {
+            return Err("first actual managed write failed");
+        }
+        hook.replied.notified().await;
+        if owner.tasks.is_finished() {
+            return Err("post-reply barrier did not retain the original task");
+        }
+        // Hold the first task after its actual reply. The next operation must
+        // succeed without waiting for that task's return, sleeping or retrying.
+        match cycle
+            .execute(ManagedSyncOperation::FileGet {
+                path: "reply-boundary.bin".into(),
+            })
+            .await
+        {
+            Ok(ManagedSyncReply::Value(Some(bytes))) if bytes.as_slice() == payload => Ok(()),
+            _ => Err("completed write did not admit the next exact payload read"),
+        }
+    })
+    .await;
+
+    // Release the fixture barrier even on an operation error/timeout, then join
+    // retained work and perform ordinary cycle/Provider cleanup before failing.
+    hook.release.notify_one();
+    let _ = service
+        .managed_runtime
+        .reply_test_hook
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !owner.tasks.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let finished = cycle.finish(Ok(())).await;
+        let stopped = runtime.managed_sync_controller().stop(lease.record()).await;
+        shutdown(runtime, &service, temp.path()).await;
+        assert!(finished.is_ok(), "owned cycle did not finish");
+        assert!(stopped.is_ok(), "owned attachment did not stop");
+    })
+    .await
+    .expect("post-reply fixture cleanup must join within its bound");
+    observed
+        .expect("actual sequential managed operations must finish within their bound")
+        .expect("a completed operation must release admission before publishing its reply");
+}
+
+#[tokio::test]
 async fn cancelled_caller_cannot_queue_more_three_megabyte_owned_operations() {
     let (temp, service, runtime, intent) = fixture().await;
     let lease = approve(&service, &runtime, &intent).await;

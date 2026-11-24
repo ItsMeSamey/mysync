@@ -8,7 +8,7 @@ That case seeds enrollment fixtures and exercises real connection/session traffi
 """
 import hashlib,json,os,queue,secrets,subprocess,sys,threading,time,traceback,socket,struct
 from pathlib import Path
-from qualify_network_process import Processes
+from qualify_network_process import Processes, worker_completed
 OUT=Path(os.environ['CENTERAL_QA_DIR']); WORKER=(OUT/'worker-path.txt').read_text().strip()
 MODE=os.environ.get('CENTERAL_QA_MODE','cone'); ACCOUNT_DEVICE=os.environ.get('CENTERAL_QA_ACCOUNT_DEVICE')=='1'; RUN=OUT/os.environ.get('CENTERAL_QA_RUN','matrix-'+MODE);RUN.mkdir(exist_ok=True)
 assert os.readlink('/proc/self/ns/net')!=os.environ['CENTERAL_QA_HOST_NETNS']
@@ -168,12 +168,12 @@ class Worker:
   if self.proc.poll() is None:
    try:processes.send(self.owner,'{"action":"stop"}\n',cleanup=True)
    except (OSError,TimeoutError):pass
-  self.owner.finish(processes.cleanup_budget())
+  self.owner.finish(processes.cleanup_budget(),wait=30)
   self.thread.join(timeout=processes.cleanup_budget().remaining(2))
   if self.thread.is_alive():raise RuntimeError(f'{self.name} log reader did not join; log retained open')
   self.log.close()
   text=Path(self.log.name).read_text()
-  if self.proc.returncode!=0 or 'test result: ok. 1 passed;' not in text or '"complete":true' not in text:
+  if not worker_completed(text,self.proc.returncode):
    results.append({'case':'worker-completion-'+self.name,'passed':False,'exit_code':self.proc.returncode})
 class Relay:
  def __init__(self):
@@ -372,6 +372,18 @@ def outage(a,b,seconds):
   (RUN/f'outage-{seconds}-duration.json').write_text(json.dumps({'minimum_seconds':seconds,'actual_blocked_seconds':time.monotonic()-started}))
  until(lambda:b.req('kv_get',resource_id='kv',key='outage-a-'+str(seconds)).get('data')==[24] and a.req('kv_get',resource_id='kv',key='outage-b-'+str(seconds)).get('data')==[42],'bidirectional outage recovery',120)
 
+def renumber_upstream():
+ # With promote_secondaries=0, deleting a primary address also deletes its
+ # secondaries. Remove the old address before adding the new primary address.
+ ns('nat1','ip','addr','del','198.18.0.1/24','dev','wan')
+ ns('nat1','ip','addr','add','198.18.0.10/24','dev','wan')
+ addresses=json.loads(ns('nat1','ip','-j','-4','addr','show','dev','wan'))
+ routes=json.loads(ns('nat1','ip','-j','-4','route','show'))
+ (RUN/'handover-wan-network.json').write_text(json.dumps({'addresses':addresses,'routes':routes},indent=2))
+ current={address['local'] for interface in addresses for address in interface['addr_info']}
+ assert '198.18.0.10' in current and '198.18.0.1' not in current,addresses
+ assert any(route.get('dst')=='198.18.0.0/24' and route.get('dev')=='wan' and route.get('prefsrc')=='198.18.0.10' and route.get('scope')=='link' for route in routes),routes
+
 def handover(a,b):
  (RUN/'handover-before.json').write_text(json.dumps({w.name:w.call('status') for w in(a,b)},indent=2))
  translated = MODE!='routed'
@@ -381,8 +393,7 @@ def handover(a,b):
   # A network handover gets a new upstream/NAT identity. Keeping the same
   # public address would make Linux conntrack preserve the old .2 endpoint,
   # which models an address rename behind one NAT rather than changing networks.
-  ns('nat1','ip','addr','add','198.18.0.10/24','dev','wan')
-  ns('nat1','ip','addr','del','198.18.0.1/24','dev','wan')
+  renumber_upstream()
   if cone_mapping:
    ns('nat1','nft','flush','set','ip','qa','ports')
    ns('nat1','nft','flush','map','ip','qa','endpoints')

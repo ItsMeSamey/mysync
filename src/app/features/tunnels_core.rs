@@ -460,15 +460,14 @@ impl Inner {
         // The worker also owns the file lock until its actual filesystem work ends.
         self.join_pending_write().await?;
         let lock = Arc::clone(&self.store._lock);
-        self.store.pending_write = Some(tokio::task::spawn_blocking(move || {
-            let _owned_lock = lock;
-            save_bytes(&root, &bytes)
-        }));
-        let result = self
+        let write = self
             .store
             .pending_write
-            .as_mut()
-            .expect("owned write")
+            .insert(tokio::task::spawn_blocking(move || {
+                let _owned_lock = lock;
+                save_bytes(&root, &bytes)
+            }));
+        let result = write
             .await
             .map_err(|_| "Tunnel storage worker stopped".to_owned());
         self.store.pending_write = None;

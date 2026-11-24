@@ -12,6 +12,11 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import com.smallthingz.centeral.transfer.FileTransferRuntime
+import com.smallthingz.centeral.transfer.FileTransferProvider
+import com.smallthingz.centeral.transfer.DirectoryChannelShadowLinux
+import com.smallthingz.centeral.transfer.DirectoryChannelShadowBlockGuardOs
+import com.smallthingz.centeral.transfer.TransferForegroundSession
+import com.smallthingz.centeral.transfer.TRANSFER_PROTOCOL
 import com.smallthingz.centeral.livefolder.SafCopyProcessEnvironment
 import com.smallthingz.centeral.livefolder.SafCopyProcessOwner
 import com.smallthingz.centeral.livefolder.SafUploadProcessEnvironment
@@ -47,6 +52,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
+import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
@@ -64,8 +70,10 @@ import org.robolectric.util.ReflectionHelpers
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class DashboardRowIdentityTest {
     @Test
+    @Config(shadows = [NoNativeLibrary::class, DirectoryChannelShadowLinux::class, DirectoryChannelShadowBlockGuardOs::class])
     fun sendShortcutsKeepContentAndPrimarySelectionTogether() {
-        withDashboard(snapshot(), initializeSyncScheduler = true) { controller, owner ->
+        withDashboard(snapshot(), initializeSyncScheduler = true, initializeTransferService = true) { controller, owner ->
+            val provider = checkNotNull(NoNativeLibrary.shortcutProvider.get())
             val activityShadow = shadowOf(controller.get())
             val startupIntent = activityShadow.peekNextStartedActivity()
             val startupPermission = activityShadow.lastRequestedPermission
@@ -89,6 +97,9 @@ class DashboardRowIdentityTest {
             }
             fun assertNoMutation() {
                 assertTrue("Navigation must not send a request", NoNativeLibrary.requests.isEmpty())
+                assertEquals("Navigation reuses the registered transfer listener", 1, provider.registrations.get())
+                assertTrue("Only registration and read operations are admitted: ${provider.unexpectedOperations}",
+                    provider.unexpectedOperations.isEmpty())
                 assertNull(owner.snapshot().dashboard.operation)
                 assertSame("Navigation must not open a picker", startupIntent, activityShadow.peekNextStartedActivity())
                 assertSame("Navigation must not request permissions", startupPermission, activityShadow.lastRequestedPermission)
@@ -100,6 +111,7 @@ class DashboardRowIdentityTest {
                 assertSelection("Files")
                 click(requireNotNull(button(activityNodes(controller), "Send files")))
                 awaitFrame(controller, "Send empty-recipient $destination shortcut") { shortcut(destination) != null }
+                assertTrue("The empty-recipient shortcut follows a successful Provider read", provider.recipientReads.get() > 0)
                 click(requireNotNull(shortcut(destination)))
                 // Wait for content, never for the selection being asserted: a stale bar must fail.
                 awaitFrame(controller, "$destination content after Send shortcut") {
@@ -533,15 +545,24 @@ class DashboardRowIdentityTest {
             withDashboard(initial) { controller, _ ->
                 val decor = controller.get().window.decorView
                 val label = "Linux · Connected · Direct · local address"
-                fun status(): SemanticsNode? {
+                fun status(text: String = label): SemanticsNode? {
                     fun find(node: SemanticsNode): SemanticsNode? {
-                        if (hasText(node, label) && node.config.contains(SemanticsActions.GetTextLayoutResult)) return node
+                        if (hasText(node, text) && node.config.contains(SemanticsActions.GetTextLayoutResult)) return node
                         return node.children.firstNotNullOfOrNull(::find)
                     }
                     return find(roots(decor).single().semanticsOwner.unmergedRootSemanticsNode)
                 }
-                awaitFrame(controller, "generation-bound confirmed local address") { status() != null }
-                val node = requireNotNull(status())
+                val condensed = "Connected · Direct · local address"
+                awaitFrame(controller, "generation-bound confirmed local address") { status(condensed) != null }
+                assertEquals(listOf(label), requireNotNull(status(condensed)).config[SemanticsProperties.ContentDescription])
+                val details = activityNodes(controller).single {
+                    it.config.contains(SemanticsProperties.ContentDescription) &&
+                        it.config[SemanticsProperties.ContentDescription] == listOf("Details for Studio laptop") &&
+                        it.config.contains(SemanticsActions.OnClick)
+                }
+                click(details)
+                awaitFrame(controller, "expanded platform and confirmed local address") { status() != null }
+                val node = requireNotNull(status("Studio laptop"))
                 fun scrollFor(item: SemanticsNode) = generateSequence(item.parent) { it.parent }.first {
                     it.config.contains(SemanticsActions.ScrollBy) && it.config.contains(SemanticsProperties.VerticalScrollAxisRange)
                 }
@@ -566,12 +587,16 @@ class DashboardRowIdentityTest {
                 val bitmap = android.graphics.Bitmap.createBitmap(decor.width, decor.height, android.graphics.Bitmap.Config.ARGB_8888)
                 try {
                     decor.draw(android.graphics.Canvas(bitmap))
-                    val lineHeight = with(text.layoutInput.density) { text.layoutInput.style.lineHeight.toPx() }
-                    val x = shown.positionInRoot.x.toInt() - 4 // mdpi, LTR fixture
-                    val y = (shown.positionInRoot.y + lineHeight / 2).toInt()
+                    val title = requireNotNull(status("Studio laptop"))
+                    val titleLayouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+                    assertTrue(requireNotNull(title.config[SemanticsActions.GetTextLayoutResult].action).invoke(titleLayouts))
+                    val titleLayout = titleLayouts.single()
+                    val lineHeight = with(titleLayout.layoutInput.density) { titleLayout.layoutInput.style.lineHeight.toPx() }
+                    val x = title.positionInRoot.x.toInt() - 6 // mdpi, LTR fixture
+                    val y = (title.positionInRoot.y + lineHeight / 2).toInt()
                     val ink = android.graphics.Color.luminance(bitmap.getPixel(x, y))
                     val surface = android.graphics.Color.luminance(bitmap.getPixel(x, y + 5))
-                    assertTrue("Live mark contrasts against the subtitle gutter at 2×",
+                    assertTrue("Live mark contrasts against the title gutter at 2×",
                         (maxOf(ink, surface) + 0.05f) / (minOf(ink, surface) + 0.05f) >= 3f)
                     System.getenv("CENTERAL_TEST_CAPTURE_DIR")?.takeIf { it.isNotBlank() }?.let { directory ->
                         val path = java.nio.file.Path.of(directory).resolve("device-confirmed-local-address-font-2-360x480.png")
@@ -780,7 +805,7 @@ class DashboardRowIdentityTest {
                         // The affected guidance frame shows its own full text;
                         // the whole search/header need not remain onscreen.
                         visibleGuidance?.let {
-                            assertTrue("Add device guidance precedes search", fullBounds(unmergedText(it)).bottom <= fullBounds(input).top)
+                            assertTrue("First-device guidance follows search", fullBounds(unmergedText(it)).top >= fullBounds(input).bottom)
                             if (fontScale == 2f) {
                                 assertTrue("Focused search capture retains keyboard focus", isFocused(input))
                                 writeSearchCapture(decor, "$state-focused-search")
@@ -1527,11 +1552,15 @@ class DashboardRowIdentityTest {
         }
 
     @Test
-    fun outgoingCancellationDialogRejectsReplacedPendingOrNowConnectedTarget() {
-        for (replacement in listOf(
-            snapshot(outgoing = listOf("replacement-b" to "b")),
-            snapshot(people = listOf("b")),
-        )) withDashboard(snapshot(outgoing = listOf("pending-b" to "b"))) { controller, owner ->
+    fun outgoingCancellationDialogRejectsReplacedPendingTarget() =
+        rejectReplacedOutgoingCancellation(snapshot(outgoing = listOf("replacement-b" to "b")))
+
+    @Test
+    fun outgoingCancellationDialogRejectsNowConnectedTarget() =
+        rejectReplacedOutgoingCancellation(snapshot(people = listOf("b")))
+
+    private fun rejectReplacedOutgoingCancellation(replacement: String) {
+        withDashboard(snapshot(outgoing = listOf("pending-b" to "b"))) { controller, owner ->
             openPeople(controller)
             awaitFrame(controller, "original outgoing cancellation control") {
                 rowButtons(controller, "Cancel request").size == 1
@@ -1694,13 +1723,20 @@ class DashboardRowIdentityTest {
 
     private fun openPeople(controller: ActivityController<MainActivity>) {
         awaitFrame(controller, "idle compact dashboard navigation") {
-            button(activityNodes(controller), "People")?.let {
+            (button(activityNodes(controller), "People") ?: button(activityNodes(controller), "Choose section"))?.let {
                 !it.config.contains(SemanticsProperties.Disabled)
             } == true
         }
-        click(requireNotNull(button(activityNodes(controller), "People")))
+        val direct = button(activityNodes(controller), "People")
+        if (direct != null) click(direct) else {
+            click(requireNotNull(button(activityNodes(controller), "Choose section")))
+            awaitFrame(controller, "People choice in compact navigation") {
+                button(removeDialog("Choose section")?.second.orEmpty(), "People") != null
+            }
+            click(requireNotNull(button(removeDialog("Choose section")?.second.orEmpty(), "People")))
+        }
         awaitFrame(controller, "People destination from primary navigation") {
-            ownedPopupViews(controller).isEmpty() &&
+            ownedPopupViews(controller).isEmpty() && removeDialog("Choose section") == null &&
                 button(activityNodes(controller), "Connect another account") != null
         }
     }
@@ -2004,11 +2040,13 @@ class DashboardRowIdentityTest {
     private fun withDashboard(
         initial: String,
         initializeSyncScheduler: Boolean = false,
+        initializeTransferService: Boolean = false,
         recoveryScanFailure: String? = null,
         block: (ActivityController<MainActivity>, AccountOperationOwner<Any>) -> Unit,
     ) {
         requireNoFixtureTransferRuntime()
         requireNoFixtureSharedFolders()
+        check(NoNativeLibrary.shortcutProvider.get() == null) { "Previous shortcut Provider fixture must close" }
         resetProcessAccountOwner()
         clearPendingProviderReady()
         NoNativeLibrary.bootstrapCalls.set(0)
@@ -2026,12 +2064,15 @@ class DashboardRowIdentityTest {
         var fixtureDrafts: SafExportDraftProcessOwner? = null
         var fixtureSharedFolders: SharedFoldersController? = null
         var syncWorkManager: androidx.work.WorkManager? = null
+        var transferService: ServiceController<ShortcutTransferService>? = null
+        val shortcutProvider = if (initializeTransferService) ShortcutProviderFixture() else null
         var primaryFailure: Throwable? = null
         try {
             // Popup position polling requests infinite animation frames; give each a bounded tick.
             ShadowChoreographer.setPaused(true)
             ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
             nativeBridgeFixture = installFixtureRustBridge()
+            shortcutProvider?.let { check(NoNativeLibrary.shortcutProvider.compareAndSet(null, it)) }
             if (initializeSyncScheduler) {
                 // Files mounts the real SyncRoot, including its ordinary scheduling effect.
                 syncWorkManager = androidx.startup.AppInitializer.getInstance(fixtureApplication)
@@ -2082,6 +2123,29 @@ class DashboardRowIdentityTest {
                     ReflectionHelpers.getField<Boolean>(it, "authenticated")
                 } == true && activityNodes(controller).any { hasText(it, "Devices") }
             }
+            if (shortcutProvider != null) {
+                // Robolectric records startForegroundService; it does not create the service.
+                // Run its ordinary promotion, account observation and listener admission here.
+                val service = Robolectric.buildService(ShortcutTransferService::class.java)
+                    .also { transferService = it }.create().get()
+                assertEquals(android.app.Service.START_STICKY, service.onStartCommand(null, 0, 1))
+                assertNotNull(shadowOf(service).getLastForegroundNotification())
+                assertEquals(android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
+                    service.foregroundServiceType)
+                val runtime = checkNotNull(fixtureTransferRuntime)
+                awaitFrame(controller, "owned foreground transfer listener ready") {
+                    val current = runtime.snapshot()
+                    val transfer = current.transfer
+                    val transferOwner = transfer?.owner
+                    owner.snapshot().operation == null && !current.attaching && !current.retiring &&
+                        current.error == null && transfer != null && transferOwner != null &&
+                        transfer.error == null && transfer.canStartTransfer &&
+                        transferOwner.accountId == "f".repeat(64) &&
+                        transferOwner.accountGeneration == owner.snapshot().accountGeneration &&
+                        transferOwner.providerGeneration == ShortcutProviderFixture.GENERATION &&
+                        shortcutProvider.registrations.get() == 1
+                }
+            }
             // This fixture exercises keyboard focus; ordinary clickables reject Touch mode.
             val composeRoot = roots(controller.get().window.decorView).single()
             val inputModeManager = ReflectionHelpers.callInstanceMethod<InputModeManager>(composeRoot, "getInputModeManager")
@@ -2122,6 +2186,10 @@ class DashboardRowIdentityTest {
                     }
                 },
                 {
+                    check(cleanupFailure == null) { "Activity and Compose must close before shortcut service cleanup" }
+                    transferService?.destroy()
+                },
+                {
                     check(cleanupFailure == null) { "Activity and Compose must close before transfer fixture cleanup" }
                     fixtureTransferRuntime?.let { closeFixtureTransferRuntime(fixtureApplication, it) }
                 },
@@ -2141,6 +2209,10 @@ class DashboardRowIdentityTest {
                     resetProcessAccountOwner()
                 },
                 { clearPendingProviderReady() },
+                { shortcutProvider?.let {
+                    check(cleanupFailure == null) { "Shortcut Provider restoration owed: prior owned cleanup failed" }
+                    check(NoNativeLibrary.shortcutProvider.compareAndSet(it, null))
+                } },
                 { nativeBridgeFixture?.let {
                     check(cleanupFailure == null) { "Fixture RustBridge restoration owed: prior owned cleanup failed" }
                     it.close()
@@ -2382,6 +2454,56 @@ class DashboardRowIdentityTest {
             })
         }.toString()
 
+    /** Exercise the actual service/transfer boundary without admitting unrelated folder owners. */
+    class ShortcutTransferService : CenteralBackgroundService() {
+        internal override fun announceTransferForeground(session: TransferForegroundSession) {
+            FileTransferRuntime.get(applicationContext).foregroundStarted(session)
+        }
+        internal override fun retireTransferForeground(session: TransferForegroundSession) {
+            FileTransferRuntime.get(applicationContext).foregroundLost(session)
+        }
+        internal override fun announceManagedAccount(accountId: String, generation: Long) = Unit
+    }
+
+    class ShortcutProviderFixture {
+        val registrations = AtomicInteger()
+        val recipientReads = AtomicInteger()
+        val unexpectedOperations = ConcurrentLinkedQueue<String>()
+
+        fun identity(request: String, account: String): String {
+            check(account == "f".repeat(64))
+            check(JSONObject(request).getString("operation") == "get_identity")
+            return response("identity", JSONObject().put("public_key", account))
+        }
+
+        fun request(request: String, account: String, generation: String): String {
+            check(account == "f".repeat(64) && generation == GENERATION)
+            val value = JSONObject(request)
+            return when (val operation = value.getString("operation")) {
+                "register_app" -> {
+                    check(value.getJSONArray("protocols").toString() == JSONArray().put(TRANSFER_PROTOCOL).toString())
+                    check(registrations.incrementAndGet() == 1) { "Transfer app registered twice" }
+                    response("app", JSONObject().put("id", FileTransferProvider.applicationId())
+                        .put("protocols", JSONArray().put(TRANSFER_PROTOCOL)))
+                }
+                "get_connection_metrics" -> {
+                    recipientReads.incrementAndGet()
+                    response("connection_metrics", JSONArray())
+                }
+                "wait_events" -> response("events", JSONArray())
+                else -> {
+                    unexpectedOperations += operation
+                    error("Unexpected shortcut fixture transfer operation: $operation")
+                }
+            }
+        }
+
+        private fun response(result: String, data: Any): String = JSONObject().put("result", result)
+            .put("provider_generation", GENERATION).put("data", data).toString()
+
+        companion object { const val GENERATION = "shortcut-fixture-provider" }
+    }
+
     @Implements(value = RustBridge::class, isInAndroidSdk = false)
     class NoNativeLibrary {
         @Implementation
@@ -2395,6 +2517,9 @@ class DashboardRowIdentityTest {
 
         @Implementation
         fun nativeRequestForAccount(appId: String, requestJson: String, expectedAccount: String): String? {
+            shortcutProvider.get()?.takeIf { appId == FileTransferProvider.applicationId() }?.let {
+                return it.identity(requestJson, expectedAccount)
+            }
             renameRejection.get()?.takeIf { JSONObject(requestJson).optString("operation") == "rename_device" }?.let {
                 check(appId == "com.smallthingz.centeral.android" && expectedAccount == "f".repeat(64))
                 requests.add(requestJson)
@@ -2419,6 +2544,9 @@ class DashboardRowIdentityTest {
         @Implementation
         fun nativeRequestForOwner(appId: String, requestJson: String, expectedAccount: String,
             expectedProviderGeneration: String): String? {
+            shortcutProvider.get()?.takeIf { appId == FileTransferProvider.applicationId() }?.let {
+                return it.request(requestJson, expectedAccount, expectedProviderGeneration)
+            }
             val response = renderConnectionMetrics.get() ?: return null
             check(appId == "com.smallthingz.centeral.android")
             check(JSONObject(requestJson).getString("operation") == "get_connection_metrics")
@@ -2441,6 +2569,7 @@ class DashboardRowIdentityTest {
         }
 
         companion object {
+            val shortcutProvider = AtomicReference<ShortcutProviderFixture?>()
             const val renderProviderGeneration = "layout-fixture-provider"
             val renderConnectionMetrics = AtomicReference<String?>()
             val renameRejection = AtomicReference<String?>()

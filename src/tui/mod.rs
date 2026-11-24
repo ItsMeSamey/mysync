@@ -729,12 +729,13 @@ impl std::error::Error for SessionExitError<Box<dyn std::error::Error>> {
 
 impl SessionExitError<Box<dyn std::error::Error>> {
     fn into_boxed(self) -> Box<dyn std::error::Error> {
-        if self.failures.is_empty() {
+        match self {
             // Preserve the original error's type and source when shutdown succeeded.
-            self.primary
-                .expect("a session error has a primary or late failure")
-        } else {
-            Box::new(self)
+            Self {
+                primary: Some(primary),
+                failures,
+            } if failures.is_empty() => primary,
+            error => Box::new(error),
         }
     }
 }
@@ -1089,6 +1090,19 @@ impl Provider {
     where
         Future: std::future::Future<Output = Result<OperationOutcome, String>> + Send + 'static,
     {
+        self.start_operation_with_purpose(model, submitted, OperationPurpose::Mutation, request)
+    }
+
+    fn start_operation_with_purpose<Future>(
+        &mut self,
+        model: &mut Model,
+        submitted: Option<Form>,
+        purpose: OperationPurpose,
+        request: Future,
+    ) -> bool
+    where
+        Future: std::future::Future<Output = Result<OperationOutcome, String>> + Send + 'static,
+    {
         if self.operation.is_some() {
             model.operation_notice(OPERATION_IN_PROGRESS);
             return false;
@@ -1106,7 +1120,7 @@ impl Provider {
             form.pending = true;
         }
         self.operation = Some(PendingOperation {
-            purpose: OperationPurpose::Mutation,
+            purpose,
             account: model.public_key.clone(),
             base_path: model.base_path.clone(),
             page: model.page,
@@ -1142,14 +1156,12 @@ impl Provider {
         load: impl FnOnce() -> Result<Option<KeyPair>, String>,
         start: impl FnOnce(&mut Self, &mut Model, KeyPair, bool) -> Result<(), String>,
     ) {
-        if !self
+        let Some(operation) = self
             .operation
-            .as_ref()
-            .is_some_and(|operation| operation.task.is_finished())
-        {
+            .take_if(|operation| operation.task.is_finished())
+        else {
             return;
-        }
-        let operation = self.operation.take().expect("finished operation");
+        };
         // is_finished makes joining ready: accepted IPC work is never awaited
         // by the input loop while it is still running.
         let result = self.runtime.block_on(operation.task).unwrap_or_else(|_| {
@@ -1205,15 +1217,20 @@ impl Provider {
                             Err(error) => model.notice(format!("account: {error}"), true),
                         }
                     }
-                    outcome @ (OperationOutcome::ProviderStarted(_)
-                    | OperationOutcome::NetworkStarted(_)) => {
+                    OperationOutcome::ProviderStarted(started) => {
                         if model.should_quit {
-                            self.discard_startup_result(model, Ok(outcome));
+                            self.discard_startup_result(
+                                model,
+                                Ok(OperationOutcome::ProviderStarted(started)),
+                            );
                             return;
                         }
                         let current = with_current_account(model, load, |_, _| ());
                         if !matches!(current, Ok(Some(()))) {
-                            self.discard_startup_result(model, Ok(outcome));
+                            self.discard_startup_result(
+                                model,
+                                Ok(OperationOutcome::ProviderStarted(started)),
+                            );
                             model.notice(
                                 match current {
                                     Err(error) => format!("account: {error}"),
@@ -1223,41 +1240,58 @@ impl Provider {
                             );
                             return;
                         }
-                        match outcome {
-                            OperationOutcome::ProviderStarted(started) => {
-                                if self.external || self.service.is_some() {
-                                    self.discard_startup_result(
-                                        model,
-                                        Ok(OperationOutcome::ProviderStarted(started)),
-                                    );
-                                    return;
-                                }
-                                self.service = Some(started.service);
-                                self.swarm = started.swarm;
-                                model.provider_online = true;
-                                model.dht_online = self.swarm.is_some();
-                                if let Some((snapshot, modified)) = started.snapshot {
-                                    model.replace_snapshot_preserving_selection(snapshot);
-                                    self.registry_modified = modified;
-                                }
-                                let (notice, error) = started
-                                    .notice
-                                    .unwrap_or_else(|| ("Provider ready".into(), false));
-                                model.notice(notice, error);
-                            }
-                            OperationOutcome::NetworkStarted(swarm) => {
-                                // Keep the old local Provider available throughout
-                                // bootstrap. Retire it only after the network is ready.
-                                self.request_service_restart_with(
-                                    model,
-                                    Some(swarm),
-                                    |retiring| async move {
-                                        retiring.shutdown().await;
-                                    },
-                                );
-                            }
-                            _ => unreachable!(),
+                        if self.external || self.service.is_some() {
+                            self.discard_startup_result(
+                                model,
+                                Ok(OperationOutcome::ProviderStarted(started)),
+                            );
+                            return;
                         }
+                        self.service = Some(started.service);
+                        self.swarm = started.swarm;
+                        model.provider_online = true;
+                        model.dht_online = self.swarm.is_some();
+                        if let Some((snapshot, modified)) = started.snapshot {
+                            model.replace_snapshot_preserving_selection(snapshot);
+                            self.registry_modified = modified;
+                        }
+                        let (notice, error) = started
+                            .notice
+                            .unwrap_or_else(|| ("Provider ready".into(), false));
+                        model.notice(notice, error);
+                    }
+                    OperationOutcome::NetworkStarted(swarm) => {
+                        if model.should_quit {
+                            self.discard_startup_result(
+                                model,
+                                Ok(OperationOutcome::NetworkStarted(swarm)),
+                            );
+                            return;
+                        }
+                        let current = with_current_account(model, load, |_, _| ());
+                        if !matches!(current, Ok(Some(()))) {
+                            self.discard_startup_result(
+                                model,
+                                Ok(OperationOutcome::NetworkStarted(swarm)),
+                            );
+                            model.notice(
+                                match current {
+                                    Err(error) => format!("account: {error}"),
+                                    _ => "Account is no longer available · reopen Centeral".into(),
+                                },
+                                true,
+                            );
+                            return;
+                        }
+                        // Keep the old local Provider available throughout
+                        // bootstrap. Retire it only after the network is ready.
+                        self.request_service_restart_with(
+                            model,
+                            Some(swarm),
+                            |retiring| async move {
+                                retiring.shutdown().await;
+                            },
+                        );
                     }
                     OperationOutcome::Applied(message) => {
                         finish_successful_action(model, message, |model| refresh(self, model));
@@ -1621,26 +1655,23 @@ impl Provider {
         if model.should_quit {
             self.cancel_service_restart();
         }
-        let Some(restart) = &mut self.service_restart else {
+        let Some(mut restart) = self.service_restart.take() else {
             return;
         };
-        let Some(task) = &restart.task else {
+        let Some(task) = restart.task.take_if(|task| task.is_finished()) else {
+            self.service_restart = Some(restart);
             return;
         };
-        if !task.is_finished() {
-            return;
-        }
         // is_finished makes this join immediately ready; shutdown itself never
         // runs synchronously on the input thread.
-        let task = restart.task.take().expect("finished retirement waiter");
         if let Err(error) = self.runtime.block_on(task) {
+            self.service_restart = Some(restart);
             model.notice(
                 format!("Provider cleanup stopped · {error}. Ctrl+R retries cleanup."),
                 true,
             );
             return;
         }
-        let restart = self.service_restart.take().expect("owned retirement");
         if restart.cancelled
             || model.should_quit
             || self.external
@@ -2392,18 +2423,19 @@ fn handle_overlay_key(key: KeyEvent, model: &mut Model, provider: &mut Provider)
         _ => None,
     };
     match model.overlay.as_mut() {
-        Some(Overlay::Details { scroll, .. }) => match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => model.overlay = None,
-            _ => {
-                let body = text_overlay_body(model.terminal_size, 22);
-                scroll_overlay(
-                    key.code,
-                    scroll,
-                    body,
-                    text_scroll_max(details.unwrap(), body),
-                );
+        Some(Overlay::Details { scroll, .. }) => {
+            let Some(details) = details else {
+                model.notice("Details are no longer available", true);
+                return;
+            };
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => model.overlay = None,
+                _ => {
+                    let body = text_overlay_body(model.terminal_size, 22);
+                    scroll_overlay(key.code, scroll, body, text_scroll_max(details, body));
+                }
             }
-        },
+        }
         Some(Overlay::FormError { form, scroll }) => {
             let body = text_overlay_body(model.terminal_size, 22);
             scroll_overlay(
@@ -3089,19 +3121,19 @@ fn respond_selected_with<Request, Response>(
             return;
         }
         let expected = AttachmentIdentity::from_model(model);
-        if provider.start_operation(model, None, async move {
-            request(expected, pairing, id, accept).await?;
-            Ok(OperationOutcome::Applied(if accept {
-                "Request approved"
-            } else {
-                "Request declined"
-            }))
-        }) {
-            provider
-                .operation
-                .as_mut()
-                .expect("accepted response")
-                .purpose = OperationPurpose::RequestResponse;
+        if provider.start_operation_with_purpose(
+            model,
+            None,
+            OperationPurpose::RequestResponse,
+            async move {
+                request(expected, pairing, id, accept).await?;
+                Ok(OperationOutcome::Applied(if accept {
+                    "Request approved"
+                } else {
+                    "Request declined"
+                }))
+            },
+        ) {
             model.requests_refresh_required = true;
         }
     }
@@ -3227,7 +3259,7 @@ fn execute_delete(action: DeleteAction, model: &mut Model, provider: &mut Provid
                 })
                 .await
             }
-            DeleteAction::Logout => unreachable!("logout uses the account flow"),
+            DeleteAction::Logout => Err("Log out must use the account flow".into()),
         }?;
         Ok(OperationOutcome::Applied("Done"))
     });
@@ -3308,10 +3340,11 @@ fn draw(frame: &mut Frame<'_>, model: &mut Model, pairing_in_progress: bool) {
     };
     match &mut model.overlay {
         Some(Overlay::Details { scroll, .. }) => {
-            *scroll = (*scroll).min(text_scroll_max(
-                details.unwrap(),
-                text_overlay_body(area, 22),
-            ));
+            if let Some(details) = details {
+                *scroll = (*scroll).min(text_scroll_max(details, text_overlay_body(area, 22)));
+            } else {
+                model.notice("Details are no longer available", true);
+            }
         }
         Some(Overlay::FormError { form, scroll }) => {
             *scroll = (*scroll).min(text_scroll_max(

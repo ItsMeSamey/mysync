@@ -271,7 +271,7 @@ fn actual_main_tree_names_navigation_and_keeps_modal_background_inert() {
         "Settings",
         "Manage access",
         "Open files",
-        "Network services",
+        "Open network services",
     ] {
         assert_eq!(
             browser
@@ -367,8 +367,21 @@ fn actual_main_tree_names_navigation_and_keeps_modal_background_inert() {
                 .iter()
                 .any(|row| row.0 == "Use device names on this computer" && row.1 && row.2)
         );
+        assert_eq!(
+            expanded
+                .controls
+                .iter()
+                .filter(|row| row.0 == "Review selected devices (1)" && !row.1 && !row.2)
+                .count(),
+            1,
+            "expanded setup exposes its exact review scope without native admission"
+        );
         let expanded_epoch = state.accessibility.epoch;
         let close = device_mesh_app::setup_toggle(&state.device_mesh, &binding);
+        let device_mesh_app::Message::ToggleSetup(_, sequence, _, _) = &close else {
+            panic!("the ordinary setup control must retain its current sequence");
+        };
+        let sequence = *sequence;
         drop(app::update(&mut state, Message::DeviceMesh(close)));
         // Assert the original epoch is revoked before publishing a replacement tree.
         assert!(!state.accessibility.admit(expanded_epoch, || panic!(
@@ -382,13 +395,41 @@ fn actual_main_tree_names_navigation_and_keeps_modal_background_inert() {
                 .any(|row| row.0 == "Use device names on this computer"
                     || row.0 == "Clear selection")
         );
-        assert!(
+        // The collapsed, unowned singleton keeps setup and disabled status
+        // refresh; unavailable Review is shown only inside expanded setup.
+        assert!(!collapsed.controls.iter().any(
+            |row| row.0 == "Review connection" || row.0.starts_with("Review selected devices")
+        ));
+        assert_eq!(
             collapsed
                 .controls
                 .iter()
-                .any(|row| row.0 == "Review selected devices (1)" && !row.1 && !row.2),
-            "inert fixture retains direct Review without manufacturing an owner"
+                .filter(|row| row.0 == "Edit connection setup" && row.1 && row.2)
+                .count(),
+            1
         );
+        assert_eq!(
+            collapsed
+                .controls
+                .iter()
+                .filter(|row| row.0 == "Refresh IP networking status" && !row.1 && !row.2)
+                .count(),
+            1
+        );
+        // Use the real control's current sequence so rejection cannot be
+        // explained by a stale message instead of the missing runtime owner.
+        let review = Message::DeviceMesh(device_mesh_app::Message::ReviewSet(
+            binding.clone(),
+            sequence,
+        ));
+        assert!(
+            Target::from_message(&review)
+                .unwrap()
+                .resolve(&state)
+                .is_none()
+        );
+        assert_eq!(app::update(&mut state, review).units(), 0);
+        assert!(device_mesh_app::is_quiescent(&state.device_mesh));
         let collapsed_epoch = state.accessibility.epoch;
         let open = device_mesh_app::setup_toggle(&state.device_mesh, &binding);
         drop(app::update(&mut state, Message::DeviceMesh(open)));
@@ -404,6 +445,17 @@ fn actual_main_tree_names_navigation_and_keeps_modal_background_inert() {
                 .iter()
                 .any(|row| row.0 == "Use device names on this computer" && row.1 && row.2)
         );
+        assert_eq!(
+            reopened
+                .controls
+                .iter()
+                .filter(|row| row.0 == "Review selected devices (1)" && !row.1 && !row.2)
+                .count(),
+            1,
+            "reopening restores the same disabled review scope"
+        );
+        assert_eq!(state.device_inspection.as_ref(), Some(&binding));
+        assert!(device_mesh_app::is_quiescent(&state.device_mesh));
         assert!(state.service_runtime.is_none() && state.swarm.is_none());
     }
 }

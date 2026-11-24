@@ -767,7 +767,12 @@ async fn perform(owner: &Owner, state: &mut State, command: Command) -> Result<V
                 .ok_or("Original folder lease unavailable")?
                 .admit_io(&ticket)
                 .await?;
-            if *watch.borrow() || !same_ticket(state.tickets.get(&ticket).unwrap(), &record) {
+            if *watch.borrow()
+                || state
+                    .tickets
+                    .get(&ticket)
+                    .is_none_or(|original| !same_ticket(original, &record))
+            {
                 return Err("Original folder I/O admission changed".into());
             }
             state.io.insert(ticket);
@@ -784,7 +789,12 @@ async fn perform(owner: &Owner, state: &mut State, command: Command) -> Result<V
                 .ok_or("Original folder lease unavailable")?
                 .watch(&ticket)
                 .await?;
-            if *watch.borrow() || !same_ticket(state.tickets.get(&ticket).unwrap(), &record) {
+            if *watch.borrow()
+                || state
+                    .tickets
+                    .get(&ticket)
+                    .is_none_or(|original| !same_ticket(original, &record))
+            {
                 return Err("Original folder I/O policy changed".into());
             }
             Ok(json!({"ticket":record,"io_current":true}))

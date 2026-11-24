@@ -63,7 +63,11 @@ internal class SafCopyDestination private constructor(
         require(uri.scheme == "content" && DocumentsContract.isDocumentUri(context, uri))
         require(flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
         require(flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0)
-        val modes = flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        // Write was required above; retain read only when the original result also offered it.
+        // Spell out the allowed modes so ContentResolver's flag contract remains lint-visible.
+        val modes = if (flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        else Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         val prior = resolver.persistedUriPermissions.singleOrNull { it.uri == uri }
         val priorModes = (if (prior?.isReadPermission == true) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
             (if (prior?.isWritePermission == true) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)

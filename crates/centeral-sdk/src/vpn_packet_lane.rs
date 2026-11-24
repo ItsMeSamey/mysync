@@ -378,8 +378,14 @@ async fn read_frame<R: AsyncRead + Unpin>(stream: &mut R) -> Result<Frame> {
     let count = usize::from(u16::from_be_bytes([header[6], header[7]]));
     let mut frame = Frame {
         kind: header[5],
-        ticket: u64::from_be_bytes(header[8..16].try_into().unwrap()),
-        cursor: u64::from_be_bytes(header[16..24].try_into().unwrap()),
+        ticket: u64::from_be_bytes([
+            header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+            header[15],
+        ]),
+        cursor: u64::from_be_bytes([
+            header[16], header[17], header[18], header[19], header[20], header[21], header[22],
+            header[23],
+        ]),
         wait_ms: u16::from_be_bytes([header[24], header[25]]),
         packets: Vec::new(),
     };

@@ -334,6 +334,7 @@ class TransferSafStorageTest {
     }
 
     @Test fun pipeProviderUsesCloseAndReadbackWithoutRequiringPosixFsync() {
+        storage = SafTransferStorage(context) { fail("A pipe destination must not require provider fsync") }
         val bytes = ByteArray(MAX_TRANSFER_CHUNK + 7) { (it % 251).toByte() }
         val destination = provider.document("cloud", "cloud.bin", ByteArray(0))
         provider.pipeWrites = true
@@ -346,6 +347,7 @@ class TransferSafStorageTest {
         }
         assertArrayEquals(bytes, provider.file(destination).readBytes())
         assertEquals(listOf("wa"), provider.writeModes)
+        provider.assertPipesClosed()
     }
 
     @Test fun unsupportedProviderFsyncStillRequiresSuccessfulCloseAndFullReadback() {
@@ -387,10 +389,12 @@ class TransferSafStorageTest {
 
     internal class Documents(private val root: File) : ContentProvider() {
         private val files = linkedMapOf<String, Pair<File, String>>()
-        private val writers = mutableListOf<ParcelFileDescriptor>()
+        private class Pipe(val input: ParcelFileDescriptor, val output: ParcelFileDescriptor, val file: File) {
+            var drainStarted = false
+        }
+        private val pipes = mutableListOf<Pipe>()
         private val regularDescriptors = mutableListOf<ParcelFileDescriptor>()
-        private val readers = mutableListOf<Thread>()
-        @Volatile private var pipeFailure: Throwable? = null
+        private var pipeFailure: Throwable? = null
         var writes = 0
         val writeModes = mutableListOf<String>()
         var failNextReadAfterWrite = false
@@ -422,8 +426,24 @@ class TransferSafStorageTest {
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
             val file = file(uri)
             if (mode == "r") {
-                readers.forEach { it.join(3000); check(!it.isAlive) }
                 pipeFailure?.let { throw IOExceptionForTest(it) }
+                // Robolectric createPipe is a pair of regular-file handles, so a concurrent
+                // reader can observe EOF before any write. Drain only after actual writer
+                // closure, then let production reopen and verify the real received bytes.
+                // This models provider completion; it does not qualify kernel pipe blocking.
+                for (pipe in pipes.filter { it.file == file && !it.drainStarted }) {
+                    check(!pipe.output.fileDescriptor.valid()) { "Readback began before the provider writer closed" }
+                    pipe.drainStarted = true
+                    try {
+                        ParcelFileDescriptor.AutoCloseInputStream(pipe.input).use { input ->
+                            FileOutputStream(file, true).use { output -> input.copyTo(output) }
+                        }
+                    } catch (failure: Throwable) {
+                        pipeFailure = failure
+                        throw failure
+                    }
+                    check(!pipe.input.fileDescriptor.valid()) { "Provider read descriptor did not close after EOF" }
+                }
                 if (failReads > 0) { failReads--; throw FileNotFoundException("Synthetic readback interruption") }
                 return regularDescriptor(file, ParcelFileDescriptor.MODE_READ_ONLY)
             }
@@ -434,14 +454,7 @@ class TransferSafStorageTest {
             if (failNextReadAfterWrite) { failNextReadAfterWrite = false; failReads++ }
             if (!pipeWrites) return regularDescriptor(file, ParcelFileDescriptor.parseMode(mode))
             val pipe = ParcelFileDescriptor.createPipe()
-            writers += pipe[1]
-            readers += Thread({
-                try {
-                    ParcelFileDescriptor.AutoCloseInputStream(pipe[0]).use { input ->
-                        FileOutputStream(file, true).use { output -> input.copyTo(output) }
-                    }
-                } catch (failure: Throwable) { pipeFailure = failure }
-            }, "owned-transfer-provider").also { it.start() }
+            pipes += Pipe(pipe[0], pipe[1], file)
             return pipe[1]
         }
         private fun regularDescriptor(file: File, mode: Int): ParcelFileDescriptor =
@@ -461,6 +474,15 @@ class TransferSafStorageTest {
             if (mode == "r") beforeReadOpen?.invoke(signal)
             return super.openAssetFile(uri, mode, signal)
         }
+        fun assertPipesClosed() {
+            assertTrue("The fixture must exercise a provider pipe", pipes.isNotEmpty())
+            for (pipe in pipes) {
+                assertTrue("The provider must consume actual bytes through EOF", pipe.drainStarted)
+                assertFalse("Provider input remains open", pipe.input.fileDescriptor.valid())
+                assertFalse("Provider output remains open", pipe.output.fileDescriptor.valid())
+            }
+            assertNull(pipeFailure)
+        }
         fun closePipes() {
             var failure: Throwable? = null
             fun attempt(close: () -> Unit) {
@@ -470,11 +492,10 @@ class TransferSafStorageTest {
                 }
             }
             regularDescriptors.forEach { descriptor -> attempt { descriptor.close() } }
-            writers.forEach { descriptor -> attempt { descriptor.close() } }
-            readers.forEach { reader -> attempt {
-                reader.join(3000)
-                assertFalse("Owned provider thread must close", reader.isAlive)
-            } }
+            pipes.forEach { pipe ->
+                attempt { pipe.output.close() }
+                attempt { pipe.input.close() }
+            }
             pipeFailure?.let { attempt { throw AssertionError(it) } }
             failure?.let { throw it }
         }

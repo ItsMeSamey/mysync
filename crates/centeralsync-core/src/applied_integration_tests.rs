@@ -49,6 +49,7 @@ struct RemoteState {
     swap_endpoint_on_identity: Option<(PathBuf, Vec<u8>)>,
     fail_registration: bool,
     mutations: usize,
+    app_registrations: usize,
 }
 
 #[derive(Clone, Default)]
@@ -220,11 +221,14 @@ impl Handler for FakeProvider {
                     grants: vec![ResourceAccessGrant::LocalOwner { can_write: true }],
                 })
             }
-            Request::RegisterApp(registration) => Response::App(AppRecord {
-                id: app_id.into(),
-                display_name: registration.display_name,
-                protocols: registration.protocols,
-            }),
+            Request::RegisterApp(registration) => {
+                state.app_registrations += 1;
+                Response::App(AppRecord {
+                    id: app_id.into(),
+                    display_name: registration.display_name,
+                    protocols: registration.protocols,
+                })
+            }
             Request::RegisterResource(registration) => {
                 let record = ResourceRecord {
                     key: ResourceKey {
@@ -1745,12 +1749,38 @@ async fn legacy_account_confirmation_is_explicit_exact_and_locally_removable() {
         fixture.write_at("keep.txt", b"local bytes", 10);
         let mut engine = fixture.open();
         let set = engine
-            .add_set(
+            .attach_set(
+                "11".repeat(16),
                 "legacy",
                 fixture.folder.path().canonicalize().unwrap(),
                 vec![],
             )
             .unwrap();
+        // An old attachment has existing resource identities and no new-space
+        // creation intent. add_set would authorize fresh resource registration.
+        assert!(!set.resource_creation_pending);
+        assert!(engine.pending_creations().unwrap().is_empty());
+        let resources = [
+            (files_resource(&set.id), ResourceKind::Hyperdrive, "1"),
+            (manifest_resource(&set.id), ResourceKind::KeyValue, "2"),
+            (entries_resource(&set.id), ResourceKind::AppendOnlyLog, "3"),
+        ]
+        .into_iter()
+        .map(|(id, kind, key)| {
+            let record = ResourceRecord {
+                key: ResourceKey {
+                    app_id: APP_ID.into(),
+                    resource_id: id.clone(),
+                },
+                display_name: id.clone(),
+                kind,
+                public_key: key.repeat(64),
+                metadata: resource_metadata(&set),
+            };
+            (id, record)
+        })
+        .collect::<BTreeMap<_, _>>();
+        fixture.remote.0.lock().unwrap().resources = resources.clone();
         let config_path = fixture.config.path().join("config.json");
         let mut old: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
@@ -1772,6 +1802,7 @@ async fn legacy_account_confirmation_is_explicit_exact_and_locally_removable() {
             Err(Error::AccountMismatch { .. })
         ));
         assert_eq!(std::fs::read(&config_path).unwrap(), before);
+        assert_eq!(fixture.remote.0.lock().unwrap().mutations, 0);
         engine.set_enabled(&set.id, false).unwrap();
         let changed = std::fs::read(&config_path).unwrap();
         assert!(
@@ -1781,6 +1812,7 @@ async fn legacy_account_confirmation_is_explicit_exact_and_locally_removable() {
                 .is_err()
         );
         assert_eq!(std::fs::read(&config_path).unwrap(), changed);
+        assert_eq!(fixture.remote.0.lock().unwrap().mutations, 0);
         let reviewed = engine.sets()[0].clone();
         let owned = engine
             .confirm_account(&reviewed, &"a".repeat(64))
@@ -1799,7 +1831,17 @@ async fn legacy_account_confirmation_is_explicit_exact_and_locally_removable() {
                 .is_err()
         );
         assert_eq!(std::fs::read(&config_path).unwrap(), confirmed);
-        assert_eq!(fixture.remote.0.lock().unwrap().mutations, 0);
+        {
+            let remote = fixture.remote.0.lock().unwrap();
+            // Confirmation registers application metadata, then admits the
+            // existing bundle without registering resources or publishing data.
+            assert_eq!(remote.app_registrations, 1);
+            assert_eq!(remote.mutations, remote.app_registrations);
+            assert_eq!(remote.resources, resources);
+            assert!(remote.objects.is_empty());
+            assert!(remote.records.is_empty());
+            assert!(remote.authored.is_empty());
+        }
         engine.endpoint_path = Some(fixture.config.path().join("offline-endpoint"));
         engine.remove_set(&set.id).unwrap();
         assert!(fixture.open().sets().is_empty());
@@ -1945,22 +1987,55 @@ async fn one_sync_stays_pinned_and_a_same_account_restart_gets_a_fresh_pin() {
                 digest(b"changed while endpoint is replaced")
             );
             assert_eq!(
-                replacement.remote.0.lock().unwrap().mutations,
+                replacement.remote.0.lock().unwrap().requests,
                 0,
                 "an endpoint-file replacement during identity must not redirect later requests"
             );
+            let config_path = first.config.path().join("config.json");
+            let config_before = std::fs::read(&config_path).unwrap();
+            let baseline_before = engine.load_manifest(&set.id).unwrap();
+            let original_requests = first.remote.0.lock().unwrap().requests;
             let result = engine.sync(&set.id).await;
             if same_account {
-                assert_eq!(result.unwrap().uploaded, 1);
+                // A replacement with the same account but no saved resources
+                // cannot recreate a previously bound bundle.
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("a previously bound resource is missing")
+                );
+                assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+                assert_eq!(engine.load_manifest(&set.id).unwrap(), baseline_before);
+                {
+                    let remote = replacement.remote.0.lock().unwrap();
+                    assert_eq!(remote.app_registrations, 1);
+                    assert_eq!(remote.mutations, remote.app_registrations);
+                    assert!(remote.resources.is_empty());
+                    assert!(remote.objects.is_empty());
+                    assert!(remote.records.is_empty());
+                }
+                // Restore the exact resource descriptors, modeling a restart
+                // with retained keys and incomplete history. The next operation
+                // must acquire the replacement endpoint and repair that history.
+                let resources = first.remote.0.lock().unwrap().resources.clone();
+                replacement.remote.0.lock().unwrap().resources = resources.clone();
+                assert_eq!(engine.sync(&set.id).await.unwrap().uploaded, 1);
                 assert_eq!(
                     replacement.remote.reduced(&set.id).entries["keep.txt"],
                     expected
                 );
-                assert!(replacement.remote.0.lock().unwrap().mutations > 0);
+                assert_eq!(replacement.remote.0.lock().unwrap().resources, resources);
+                assert_eq!(replacement.remote.authored_len(&set.id), 1);
             } else {
                 assert!(matches!(result, Err(Error::AccountMismatch { .. })));
                 assert_eq!(replacement.remote.0.lock().unwrap().mutations, 0);
             }
+            assert_eq!(first.remote.0.lock().unwrap().requests, original_requests);
+            assert_eq!(
+                std::fs::read(first.folder.path().join("keep.txt")).unwrap(),
+                b"changed while endpoint is replaced"
+            );
             assert_eq!(
                 engine.sets()[0].account_id.as_deref(),
                 Some("a".repeat(64).as_str())

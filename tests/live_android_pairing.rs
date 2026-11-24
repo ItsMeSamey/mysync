@@ -73,7 +73,22 @@ async fn helper(arguments: Vec<String>) -> Value {
             !Path::new(&python).is_absolute(),
             "Python must be on PATH or relative"
         );
+        // Report this process's actual image, never a caller-selected build artifact.
+        // The helper rejects symlinks and checks its receipt/hash at preflight and end.
+        let executable = std::env::current_exe().expect("running physical test executable");
+        let directory = std::env::current_dir().expect("physical test working directory");
+        let executable = executable
+            .strip_prefix(&directory)
+            .expect("run the staged physical test from its source repository");
+        assert!(
+            executable.starts_with(".tmp")
+                && !executable
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir)),
+            "running physical test must be staged under repository-relative .tmp"
+        );
         let output = Command::new(python)
+            .env("CENTERAL_ANDROID_RUNNING_TEST_EXECUTABLE", executable)
             .arg("scripts/android-proof.py")
             .args(arguments)
             .output()
@@ -254,7 +269,7 @@ async fn live_physical_android_device_pairs_with_host() {
     let seed = owned_fixture(&fixture, &owner);
     let public_id = hex::encode(KeyPair::from_seed(seed).public_key);
     let preflight = helper(vec!["prepare".into(), public_id.clone()]).await;
-    let (swarm, runtime, client) = host(seed, &fixture).await;
+    let (mut swarm, runtime, client) = host(seed, &fixture).await;
     client
         .register_app("Physical Android proof", vec![])
         .await
@@ -388,14 +403,30 @@ async fn live_physical_android_device_pairs_with_host() {
         );
         exchanges.push(verify_exchange(&client, &run, cycle).await);
     }
-    helper(vec!["verify".into()]).await;
     drop(client);
-    drop(runtime);
+    // Keep the real Provider consumer alive through ordinary destroy and the
+    // connection-child drain. Readiness is not a replacement for the joins below.
+    timeout(WAIT, swarm.prepare_qualification_shutdown())
+        .await
+        .expect("owned network destruction or event drain timed out")
+        .expect("ordinary owned network destruction failed");
+    timeout(WAIT, runtime.shutdown())
+        .await
+        .expect("owned provider retirement must actually complete");
+    // Retain the original Arc on an ownership failure. Do not clear other
+    // owners or manufacture a replacement Swarm to obtain a completion receipt.
+    let exclusive = Arc::get_mut(&mut swarm)
+        .expect("owned network retains another strong or weak owner after Provider retirement");
+    timeout(WAIT, exclusive.join_qualification_shutdown())
+        .await
+        .expect("original owned network tasks did not join")
+        .expect("owned network task or connection child failed");
     drop(swarm);
-    tokio::task::yield_now().await;
+    helper(vec!["verify".into()]).await;
     let result = json!({"status": "passed", "physical_android": true,
         "account_public_id": public_id, "android_device_id": android_id,
         "source_apk_guard": true, "recovery_cycles": cycles, "exchanges": exchanges,
+        "provider_retired": true, "network_tasks_joined": true,
         "scope": "real pairing, bidirectional file replication, encrypted peer-stream close/reconnect; no UI or physical network-handover claim"});
     private_write(
         &evidence().join("runtime-complete.json"),

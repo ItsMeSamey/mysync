@@ -1,3 +1,6 @@
+// Byte-for-byte disk interoperability uses the pinned JS Corestore format.
+#![cfg(feature = "corestore")]
+
 mod common;
 
 use std::path::Path;

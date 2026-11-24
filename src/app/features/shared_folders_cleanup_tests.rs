@@ -44,11 +44,24 @@ async fn live_original_join_keeps_cleanup_error_visible_and_remains_pollable() {
         }
     });
     let original_id = original.id();
-    *owner.actor.lock().await = Some(original);
+    *owner
+        .actor
+        .get()
+        .expect("initialized test actor slot")
+        .lock()
+        .await = Some(original);
     entered.notified().await;
     owner.set_cleanup_failure(CleanupStage::Host, ui::Issue::Io);
     let pending = owner.join().await;
-    let still_owned = owner.actor.lock().await.as_ref().map(|task| task.id()) == Some(original_id);
+    let still_owned = owner
+        .actor
+        .get()
+        .expect("initialized test actor slot")
+        .lock()
+        .await
+        .as_ref()
+        .map(|task| task.id())
+        == Some(original_id);
     // Release before assertions so an assertion failure cannot strand this task.
     release.notify_one();
     let joined = owner.join().await;
@@ -72,7 +85,15 @@ async fn live_original_join_keeps_cleanup_error_visible_and_remains_pollable() {
         "the bridge must receive fixed stage feedback rather than raw IO details or an empty wait"
     );
     assert!(
-        !joined.actor_running && joined.fully_closed() && owner.actor.lock().await.is_none(),
+        !joined.actor_running
+            && joined.fully_closed()
+            && owner
+                .actor
+                .get()
+                .expect("initialized test actor slot")
+                .lock()
+                .await
+                .is_none(),
         "only the original actual join may stop polling and release this controlled owner"
     );
     let misleading = Closure {
@@ -122,7 +143,12 @@ async fn missing_or_panicked_actor_never_looks_like_retryable_live_cleanup() {
         "missing original owner cannot authorize polling or cleanup success"
     );
     let panicked = owner();
-    *panicked.actor.lock().await = Some(tokio::spawn(async {
+    *panicked
+        .actor
+        .get()
+        .expect("initialized test actor slot")
+        .lock()
+        .await = Some(tokio::spawn(async {
         panic!("owned test actor panic before any IO");
         #[allow(unreachable_code)]
         Closure::default()

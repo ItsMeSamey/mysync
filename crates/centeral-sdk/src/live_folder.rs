@@ -549,7 +549,7 @@ pub fn decode_result_frame(bytes: &[u8]) -> Result<FolderResultFrame> {
     if bytes.len() < 9 || bytes.len() > MAX_FRAME_BYTES || &bytes[..4] != MAGIC {
         return Err(invalid("invalid live folder frame"));
     }
-    let length = u32::from_be_bytes(bytes[4..8].try_into().expect("checked prefix")) as usize;
+    let length = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
     if length != bytes.len() - 8 {
         return Err(invalid("invalid live folder frame length"));
     }
@@ -566,17 +566,25 @@ pub fn decode_result_frame(bytes: &[u8]) -> Result<FolderResultFrame> {
             if bytes.len() < 40 || bytes[35] > 1 {
                 return Err(invalid("invalid live folder binary header"));
             }
-            let count =
-                u32::from_be_bytes(bytes[36..40].try_into().expect("checked header")) as usize;
+            let count = u32::from_be_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]) as usize;
             if count > MAX_CHUNK_BYTES || count != bytes.len() - 40 {
                 return Err(invalid("invalid live folder binary length"));
             }
             FolderResultFrame {
-                version: u16::from_be_bytes(bytes[9..11].try_into().expect("checked header")),
-                request_id: u64::from_be_bytes(bytes[11..19].try_into().expect("checked header")),
-                sequence: u64::from_be_bytes(bytes[19..27].try_into().expect("checked header")),
+                version: u16::from_be_bytes([bytes[9], bytes[10]]),
+                request_id: u64::from_be_bytes([
+                    bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17],
+                    bytes[18],
+                ]),
+                sequence: u64::from_be_bytes([
+                    bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25],
+                    bytes[26],
+                ]),
                 result: FolderReadResult::Chunk {
-                    offset: u64::from_be_bytes(bytes[27..35].try_into().expect("checked header")),
+                    offset: u64::from_be_bytes([
+                        bytes[27], bytes[28], bytes[29], bytes[30], bytes[31], bytes[32],
+                        bytes[33], bytes[34],
+                    ]),
                     eof: bytes[35] == 1,
                     bytes: bytes[40..].to_vec(),
                 },
@@ -623,9 +631,12 @@ impl FolderFrameDecoder {
                 if &self.buffer[..4] != MAGIC {
                     return Err(invalid("invalid live folder frame magic"));
                 }
-                let length =
-                    u32::from_be_bytes(self.buffer[4..8].try_into().expect("checked prefix"))
-                        as usize;
+                let length = u32::from_be_bytes([
+                    self.buffer[4],
+                    self.buffer[5],
+                    self.buffer[6],
+                    self.buffer[7],
+                ]) as usize;
                 if length == 0 || length > MAX_FRAME_BYTES - 8 {
                     return Err(invalid("invalid live folder frame length"));
                 }

@@ -108,16 +108,27 @@ impl<A: FlowAuthority, S: FlowStream> TcpFlow<A, S> {
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = seed;
         let mut iface = Interface::new(config, &mut dev, instant(now).map_err(io::Error::other)?);
-        iface.update_ip_addrs(|a| a.push(IpCidr::new((*destination.ip()).into(), 32)).unwrap());
-        iface.routes_mut().update(|r| {
-            r.push(Route {
-                cidr: IpCidr::new((*consumer.ip()).into(), 32),
-                via_router: (*consumer.ip()).into(),
-                preferred_until: None,
-                expires_at: None,
-            })
-            .unwrap()
+        let mut address_added = false;
+        iface.update_ip_addrs(|a| {
+            address_added = a.push(IpCidr::new((*destination.ip()).into(), 32)).is_ok();
         });
+        if !address_added {
+            return Err(io::Error::other("TCP stack address capacity exhausted"));
+        }
+        let mut route_added = false;
+        iface.routes_mut().update(|r| {
+            route_added = r
+                .push(Route {
+                    cidr: IpCidr::new((*consumer.ip()).into(), 32),
+                    via_router: (*consumer.ip()).into(),
+                    preferred_until: None,
+                    expires_at: None,
+                })
+                .is_ok();
+        });
+        if !route_added {
+            return Err(io::Error::other("TCP stack route capacity exhausted"));
+        }
         let buf = || tcp::SocketBuffer::new(vec![0; BUFFER]);
         let mut socket = tcp::Socket::new(buf(), buf());
         socket
@@ -250,10 +261,6 @@ impl<A: FlowAuthority, S: FlowStream> TcpFlow<A, S> {
             self.stop()
         }
         result
-    }
-    #[cfg(test)]
-    pub(super) fn pending_return(&self) -> bool {
-        !self.dev.0.tx.is_empty()
     }
     pub fn drained(&self) -> bool {
         self.sockets.get::<tcp::Socket>(self.tcp).state() == tcp::State::Closed

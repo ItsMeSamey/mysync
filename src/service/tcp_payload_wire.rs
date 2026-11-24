@@ -98,7 +98,9 @@ pub(super) fn decode(bytes: &[u8]) -> Result<PeerFrame, String> {
     let session_len = usize::from(u16::from_be_bytes([bytes[8], bytes[9]]));
     let generation_len = usize::from(u16::from_be_bytes([bytes[10], bytes[11]]));
     let payload_len = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-    let sequence = u64::from_be_bytes(bytes[16..24].try_into().expect("checked fixed header"));
+    let sequence = u64::from_be_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+    ]);
     if app_len > MAX_APP_BYTES
         || session_len > MAX_SESSION_ID_BYTES
         || generation_len > MAX_SESSION_ID_BYTES

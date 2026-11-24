@@ -356,7 +356,7 @@ impl NativeFolderSessionHandler for Session {
                 | Command::BeginWithActions {
                     attachment_incarnation,
                 } => {
-                    let Some(entry) = self.attachments.get(&attachment_incarnation) else {
+                    let Some(entry) = self.attachments.get_mut(&attachment_incarnation) else {
                         return self.refused("native_attachment", "attachment unavailable");
                     };
                     if entry.run.is_some() {
@@ -380,10 +380,7 @@ impl NativeFolderSessionHandler for Session {
                     } else {
                         Response::Applied
                     };
-                    self.attachments
-                        .get_mut(&attachment_incarnation)
-                        .expect("original attachment retained")
-                        .run = Some(run);
+                    entry.run = Some(run);
                     response
                 }
                 Command::Request {
@@ -474,19 +471,20 @@ impl NativeFolderSessionHandler for Session {
                 Command::Retire {
                     attachment_incarnation,
                 } => {
-                    let Some(entry) = self.attachments.get(&attachment_incarnation) else {
-                        return self.refused("native_attachment", "attachment unavailable");
+                    let entry = match self.attachments.entry(attachment_incarnation) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry,
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            drop(entry);
+                            return self.refused("native_attachment", "attachment unavailable");
+                        }
                     };
-                    if !entry.owner.is_joined() {
+                    if !entry.get().owner.is_joined() {
                         return self.refused(
                             "native_run",
                             "active run retirement has unknown worker closure",
                         );
                     }
-                    let entry = self
-                        .attachments
-                        .remove(&attachment_incarnation)
-                        .expect("checked original attachment");
+                    let entry = entry.remove();
                     entry.owner.retire();
                     self.fence
                         .peer_reports

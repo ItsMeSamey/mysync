@@ -582,18 +582,15 @@ pub(super) fn folder_prepared(
     id: u64,
     result: Result<Review, String>,
 ) -> Task<Message> {
-    if state.pending_operation != Some(PREPARING_FOLDER)
-        || !state
-            .folder_permission_preparation
-            .as_ref()
-            .is_some_and(|preparation| preparation.id == id)
-    {
+    if state.pending_operation != Some(PREPARING_FOLDER) {
         return Task::none();
     }
-    let preparation = state
+    let Some(preparation) = state
         .folder_permission_preparation
-        .take()
-        .expect("matched preparation");
+        .take_if(|preparation| preparation.id == id)
+    else {
+        return Task::none();
+    };
     state.pending_operation = None;
     let current = state.feature_context.as_ref() == Some(&preparation.intent.provider)
         && !state.logging_out
@@ -1023,7 +1020,9 @@ async fn apply(review: Review) -> Result<String, String> {
                 )
                 .await
         }
-        Change::FolderBundle(_) => unreachable!("folder bundle dispatched above"),
+        Change::FolderBundle(_) => {
+            return Err("Folder access requires its pinned Provider review.".into());
+        }
         Change::Resource {
             resource,
             share: false,

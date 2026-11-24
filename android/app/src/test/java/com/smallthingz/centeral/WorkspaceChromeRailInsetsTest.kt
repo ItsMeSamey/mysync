@@ -34,6 +34,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.core.view.WindowCompat
 import com.smallthingz.centeral.transfer.LocalSharedFileActivity
+import com.smallthingz.centeral.transfer.OwnedTransferRuntimeFixture
 import com.smallthingz.centeral.transfer.SharedFileActivity
 import com.smallthingz.centeral.transfer.SharedFileInbox
 import com.smallthingz.centeral.transfer.SharedFileLoggedOutNotice
@@ -48,6 +49,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -65,26 +67,36 @@ class WorkspaceChromeRailInsetsTest {
     @Config(qualifiers = "w360dp-h640dp-port-mdpi")
     fun accountWorkspaceConsumesTopInsetOnceAcrossNoticesAndHeader() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java)
-        val activity = controller.setup().visible().get()
-        WindowCompat.setDecorFitsSystemWindows(activity.window, false)
-        val inbox = SharedFileInbox()
-        val owner = inbox.createOwner(activity.taskId)
-        val share = SharedFileActivity(activity, owner, null, inbox = inbox)
-        val draft = inbox.receive(owner, SharedFileSource(android.net.Uri.parse("content://owned.test/file")), null)
+        val compose = OwnedComposeFixture(controller.get(), "WorkspaceChrome account notices")
+        val transfer = OwnedTransferRuntimeFixture(RuntimeEnvironment.getApplication())
+        var share: SharedFileActivity? = null
+        var host: ComposeView? = null
+        var primaryFailure: Throwable? = null
         val loggedOut = mutableStateOf(false)
         val cleanup = mutableStateOf(false)
-        val host = ComposeView(activity)
         val observedTop = AtomicReference(-1)
+        var currentTop: (() -> Int)? = null
+        fun diagnostics() = "observedTop=${observedTop.get()},currentTop=${currentTop?.invoke()}; ${compose.diagnostics()}"
         val wasPaused = ShadowChoreographer.isPaused()
         val frameDelay = ShadowChoreographer.getFrameDelay()
         try {
             ShadowChoreographer.setPaused(true)
             ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
-            activity.setContentView(host)
-            host.setContent {
-                val statusTop = WindowInsets.statusBars.getTop(LocalDensity.current)
-                SideEffect { observedTop.set(statusTop) }
-                CompositionLocalProvider(LocalSharedFileActivity provides share) {
+            val activity = controller.setup().visible().get()
+            WindowCompat.setDecorFitsSystemWindows(activity.window, false)
+            transfer.acquire()
+            val inbox = SharedFileInbox()
+            val owner = inbox.createOwner(activity.taskId)
+            val ownedShare = SharedFileActivity(activity, owner, null, inbox = inbox).also { share = it }
+            val draft = inbox.receive(owner, SharedFileSource(android.net.Uri.parse("content://owned.test/file")), null)
+            val ownedHost = ComposeView(activity).also { host = it; compose.install(it) }
+            activity.setContentView(ownedHost)
+            ownedHost.setContent {
+                val bars = WindowInsets.statusBars
+                val density = LocalDensity.current
+                val statusTop = bars.getTop(density)
+                SideEffect { observedTop.set(statusTop); currentTop = { bars.getTop(density) } }
+                CompositionLocalProvider(LocalSharedFileActivity provides ownedShare) {
                     AccountWorkspaceColumn {
                         if (loggedOut.value) SharedFileLoggedOutNotice()
                         ConnectionCleanupNotice(TransferAccountTransition(null, null, cleanupPending = cleanup.value)) {}
@@ -107,17 +119,17 @@ class WorkspaceChromeRailInsetsTest {
                         .setInsetsIgnoringVisibility(bars, inset).setVisible(bars, pixels > 0).build())
                 }
                 setTop(0)
-                awaitFrame(decor, "zero-inset notice layout", 360, 640, true) {
+                awaitFrame(decor, "zero-inset notice layout", 360, 640, true, ::diagnostics) {
                     observedTop.get() == 0 && labels.all { top(it) != null }
                 }
                 val baseline = labels.map { checkNotNull(top(it)) }
                 setTop(32)
-                awaitFrame(decor, "each notice and header moves down exactly one 32px inset", 360, 640, true) {
+                awaitFrame(decor, "each notice and header moves down exactly one 32px inset", 360, 640, true, ::diagnostics) {
                     observedTop.get() == 32 && labels.indices.all { index -> top(labels[index]) == baseline[index] + 32f }
                 }
                 assertTrue(checkNotNull(top(labels.first())) >= 32f)
             }
-            awaitFrame(decor, "attached account workspace", 360, 640) { roots(decor).size == 1 }
+            awaitFrame(decor, "attached account workspace", 360, 640, diagnostics = ::diagnostics) { roots(decor).size == 1 }
             val pending = "A shared file is ready to review."
             val header = "App integrations"
             checkScene(pending, header)
@@ -130,14 +142,21 @@ class WorkspaceChromeRailInsetsTest {
             loggedOut.value = false
             cleanup.value = false
             checkScene(header)
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
         } finally {
-            host.disposeComposition()
-            activity.finish()
-            share.finish()
-            share.destroy()
-            controller.close()
-            ShadowChoreographer.setFrameDelay(frameDelay)
-            ShadowChoreographer.setPaused(wasPaused)
+            var cleanupFailure: Throwable? = null
+            for (close in listOf<() -> Unit>(
+                { host?.disposeComposition() }, { controller.get().finish() },
+                { share?.finish() }, { share?.destroy() }, { controller.close() },
+                { compose.close() }, { transfer.close() },
+                { ShadowChoreographer.setFrameDelay(frameDelay) }, { ShadowChoreographer.setPaused(wasPaused) },
+            )) try { close() } catch (failure: Throwable) {
+                val previous = cleanupFailure
+                if (previous == null) cleanupFailure = failure else previous.addSuppressed(failure)
+            }
+            cleanupFailure?.let { primaryFailure?.addSuppressed(it) ?: throw it }
         }
     }
 
@@ -168,6 +187,7 @@ class WorkspaceChromeRailInsetsTest {
     @Config(qualifiers = "w412dp-h800dp-port-mdpi")
     fun compactNavigationKeepsFullLabelsSelectionAndDismissalAtLargeText() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+        val compose = OwnedComposeFixture(controller.get(), "WorkspaceChrome compact navigation")
         val wasPaused = ShadowChoreographer.isPaused()
         val frameDelay = ShadowChoreographer.getFrameDelay()
         var host: ComposeView? = null
@@ -187,6 +207,7 @@ class WorkspaceChromeRailInsetsTest {
             val contentOwner = AtomicReference<Any>()
             val actualFontScale = AtomicReference(0f)
             host = ComposeView(activity).also { view ->
+                compose.install(view)
                 activity.setContentView(view)
                 view.setContent {
                     CompositionLocalProvider(LocalDensity provides Density(1f, fontScale.value)) {
@@ -255,7 +276,7 @@ class WorkspaceChromeRailInsetsTest {
                         }
                     }.toString()
                 }.getOrElse { "focus diagnostics unavailable: ${it.javaClass.simpleName}" }
-                fail("Navigation did not reach $label; scale=${actualFontScale.get()}, selected=${selected.value}, callbacks=$selections; $focusDiagnostics")
+                fail("Navigation did not reach $label; scale=${actualFontScale.get()}, selected=${selected.value}, callbacks=$selections; $focusDiagnostics; ${compose.diagnostics()}")
             }
             fun opener() = activityNodes().single {
                 hasText(it, "Choose section") && it.config.contains(SemanticsActions.OnClick)
@@ -590,7 +611,7 @@ class WorkspaceChromeRailInsetsTest {
         } finally {
             var cleanupFailure: Throwable? = null
             for (cleanup in listOf<() -> Unit>(
-                { controller.close() }, { host?.disposeComposition() },
+                { controller.close() }, { host?.disposeComposition() }, { compose.close() },
                 { shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS) },
                 { ShadowChoreographer.setFrameDelay(frameDelay) }, { ShadowChoreographer.setPaused(wasPaused) },
             )) try { cleanup() } catch (failure: Throwable) {
@@ -604,6 +625,7 @@ class WorkspaceChromeRailInsetsTest {
     @Test
     fun shortFilesHeaderPreservesAccountAndFocusWhileRecoveringContentSpace() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+        val compose = OwnedComposeFixture(controller.get(), "WorkspaceChrome Files header")
         val wasPaused = ShadowChoreographer.isPaused()
         val frameDelay = ShadowChoreographer.getFrameDelay()
         var host: ComposeView? = null
@@ -619,18 +641,26 @@ class WorkspaceChromeRailInsetsTest {
             val selections = mutableListOf<MobileTab>()
             val contentOwner = AtomicReference<Any>()
             val observedInsets = AtomicReference(Triple(0, 0, 0))
+            var currentInsets: (() -> Triple<Int, Int, Int>)? = null
             val actualFontScale = AtomicReference(0f)
             var viewportWidth = 900
             var viewportHeight = 412
             host = ComposeView(activity).also { view ->
+                compose.install(view)
                 activity.setContentView(view)
                 view.setContent {
                     CompositionLocalProvider(LocalDensity provides Density(1f, fontScale.value)) {
                         val density = LocalDensity.current
-                        val top = WindowInsets.systemBars.getTop(density)
-                        val bottom = WindowInsets.systemBars.getBottom(density)
-                        val start = WindowInsets.displayCutout.getLeft(density, LocalLayoutDirection.current)
-                        SideEffect { observedInsets.set(Triple(top, bottom, start)); actualFontScale.set(density.fontScale) }
+                        val bars = WindowInsets.systemBars
+                        val cutout = WindowInsets.displayCutout
+                        val direction = LocalLayoutDirection.current
+                        val top = bars.getTop(density)
+                        val bottom = bars.getBottom(density)
+                        val start = cutout.getLeft(density, direction)
+                        SideEffect {
+                            observedInsets.set(Triple(top, bottom, start)); actualFontScale.set(density.fontScale)
+                            currentInsets = { Triple(bars.getTop(density), bars.getBottom(density), cutout.getLeft(density, direction)) }
+                        }
                         CenteralTheme(ThemeMode.Dark) {
                             WorkspaceChrome(selected.value, { selections += it; selected.value = it }, null,
                                 accountId = accountId.value) { padding ->
@@ -645,7 +675,10 @@ class WorkspaceChromeRailInsetsTest {
             val decor = activity.window.decorView
             fun frame(description: String, ready: () -> Boolean) = awaitFrame(
                 decor, description, width = viewportWidth, height = viewportHeight,
-                refreshLayout = true, ready = {
+                refreshLayout = true, diagnostics = {
+                    "observedInsets=${observedInsets.get()},currentInsets=${currentInsets?.invoke()}," +
+                        "font=${actualFontScale.get()},expectedFont=${fontScale.value}; ${compose.diagnostics()}"
+                }, ready = {
                     actualFontScale.get() == fontScale.value && roots(decor).singleOrNull()?.let {
                         it.view.width == viewportWidth && it.view.height == viewportHeight
                     } == true && ready()
@@ -800,6 +833,7 @@ class WorkspaceChromeRailInsetsTest {
             for (cleanup in listOf<() -> Unit>(
                 { controller.close() },
                 { host?.disposeComposition() },
+                { compose.close() },
                 { shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS) },
                 { ShadowChoreographer.setFrameDelay(frameDelay) },
                 { ShadowChoreographer.setPaused(wasPaused) },
@@ -815,6 +849,7 @@ class WorkspaceChromeRailInsetsTest {
 
     private fun verifyScrollingRail(startInset: Int, initialDestination: MobileTab = MobileTab.Overview) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+        val compose = OwnedComposeFixture(controller.get(), "WorkspaceChrome rail")
         val wasPaused = ShadowChoreographer.isPaused()
         val frameDelay = ShadowChoreographer.getFrameDelay()
         var host: ComposeView? = null
@@ -830,14 +865,24 @@ class WorkspaceChromeRailInsetsTest {
             val railDensity = mutableStateOf(1f)
             val selections = mutableListOf<MobileTab>()
             val observedInsets = AtomicReference(Triple(0, 0, 0))
+            var currentInsets: (() -> Triple<Int, Int, Int>)? = null
+            fun diagnostics() = "observedInsets=${observedInsets.get()},currentInsets=${currentInsets?.invoke()}," +
+                "expectedInsets=${Triple(32, 24, startInset)}; ${compose.diagnostics()}"
             host = ComposeView(activity).also { view ->
+                compose.install(view)
                 activity.setContentView(view)
                 view.setContent {
                     val density = LocalDensity.current
-                    val top = WindowInsets.systemBars.getTop(density)
-                    val bottom = WindowInsets.systemBars.getBottom(density)
-                    val start = WindowInsets.displayCutout.getLeft(density, LocalLayoutDirection.current)
-                    SideEffect { observedInsets.set(Triple(top, bottom, start)) }
+                    val bars = WindowInsets.systemBars
+                    val cutout = WindowInsets.displayCutout
+                    val direction = LocalLayoutDirection.current
+                    val top = bars.getTop(density)
+                    val bottom = bars.getBottom(density)
+                    val start = cutout.getLeft(density, direction)
+                    SideEffect {
+                        observedInsets.set(Triple(top, bottom, start))
+                        currentInsets = { Triple(bars.getTop(density), bars.getBottom(density), cutout.getLeft(density, direction)) }
+                    }
                     CompositionLocalProvider(LocalDensity provides Density(railDensity.value, railFontScale.value)) {
                         MaterialTheme {
                             WorkspaceChrome(
@@ -854,7 +899,7 @@ class WorkspaceChromeRailInsetsTest {
                 }
             }
             val decor = activity.window.decorView
-            awaitFrame(decor, "attached WorkspaceChrome rail") { roots(decor).size == 1 }
+            awaitFrame(decor, "attached WorkspaceChrome rail", diagnostics = ::diagnostics) { roots(decor).size == 1 }
             val modeledInsets = PlatformWindowInsets.Builder()
                 .setInsets(PlatformWindowInsets.Type.statusBars(), Insets.of(0, 32, 0, 0))
                 .setInsetsIgnoringVisibility(PlatformWindowInsets.Type.statusBars(), Insets.of(0, 32, 0, 0))
@@ -872,7 +917,7 @@ class WorkspaceChromeRailInsetsTest {
                 }
                 .build()
             decor.dispatchApplyWindowInsets(modeledInsets)
-            awaitFrame(decor, "real Compose system-bar inset delivery") {
+            awaitFrame(decor, "real Compose system-bar inset delivery", diagnostics = ::diagnostics) {
                 observedInsets.get() == Triple(32, 24, startInset)
             }
             val root = roots(decor).single()
@@ -924,7 +969,7 @@ class WorkspaceChromeRailInsetsTest {
             }
             fun awaitSelected(label: String, height: Int = 412, width: Int = 900) {
                 var stableFrames = 0
-                awaitFrame(decor, label, height = height, width = width, refreshLayout = true) {
+                awaitFrame(decor, label, height = height, width = width, refreshLayout = true, diagnostics = ::diagnostics) {
                     val view = roots(decor).single().view
                     stableFrames = if (view.height == height && view.width == width && selectedLabelVisible())
                         stableFrames + 1 else 0
@@ -1067,6 +1112,7 @@ class WorkspaceChromeRailInsetsTest {
             for (cleanup in listOf<() -> Unit>(
                 { controller.close() },
                 { host?.disposeComposition() },
+                { compose.close() },
                 { shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS) },
                 { ShadowChoreographer.setFrameDelay(frameDelay) },
                 { ShadowChoreographer.setPaused(wasPaused) },
@@ -1142,7 +1188,8 @@ class WorkspaceChromeRailInsetsTest {
     }
 
     private fun awaitFrame(decor: View, description: String,
-        width: Int = 900, height: Int = 412, refreshLayout: Boolean = false, ready: () -> Boolean) {
+        width: Int = 900, height: Int = 412, refreshLayout: Boolean = false,
+        diagnostics: () -> String = { "" }, ready: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         var previousGeometry: List<List<Int>>? = null
         do {
@@ -1173,7 +1220,7 @@ class WorkspaceChromeRailInsetsTest {
             previousGeometry = geometry
             Thread.sleep(2)
         } while (System.nanoTime() < deadline)
-        fail("Timed out waiting for $description; no rail geometry or activation pass established")
+        fail("Timed out waiting for $description; no rail geometry or activation pass established; ${diagnostics()}")
     }
     // Paragraph allocation can be wider than the text node. Check visible lines
     // and complete logical text coverage against the actual, unclipped node.

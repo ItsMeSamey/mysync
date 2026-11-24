@@ -300,35 +300,34 @@ async fn run(
                 })?;
                 let bytes = &buffer[..length];
                 let kind = classify(bytes);
-                if from_client {
-                    if let (Some(pending), PacketKind::Handshake { tid, noise }) = (&held, kind) {
-                        if pending.tid == tid && pending.noise == noise && pending.bytes.as_slice() == bytes {
-                            // One held request stays delayed even when its real sender
-                            // retransmits it. Never suppress distinct bytes on tid alone.
-                            with_report(&report, |report| report.suppressed_handshake_retransmissions += 1)?;
-                            continue;
-                        }
-                    }
+                if from_client
+                    && let (Some(pending), PacketKind::Handshake { tid, noise }) = (&held, kind)
+                    && pending.tid == tid && pending.noise == noise && pending.bytes.as_slice() == bytes
+                {
+                    // One held request stays delayed even when its real sender
+                    // retransmits it. Never suppress distinct bytes on tid alone.
+                    with_report(&report, |report| report.suppressed_handshake_retransmissions += 1)?;
+                    continue;
                 }
-                if from_client && mode == AliasMode::HoldFirstHandshake && !hold_used {
-                    if let PacketKind::Handshake { tid, noise } = kind {
-                        held = Some(Held { bytes: bytes.to_vec(), tid, noise });
-                        hold_used = true;
-                        with_report(&report, |report| report.held = true)?;
-                        record(&report, AliasEvent::HandshakeHeld { tid, noise })?;
-                        continue;
-                    }
+                if from_client && mode == AliasMode::HoldFirstHandshake && !hold_used
+                    && let PacketKind::Handshake { tid, noise } = kind
+                {
+                    held = Some(Held { bytes: bytes.to_vec(), tid, noise });
+                    hold_used = true;
+                    with_report(&report, |report| report.held = true)?;
+                    record(&report, AliasEvent::HandshakeHeld { tid, noise })?;
+                    continue;
                 }
                 if from_client {
-                    if let PacketKind::PingRequest { tid } = kind {
-                        if !pending_pings.contains(&tid) && pending_pings.len() == MAX_PENDING_PINGS {
-                            return Err(io::Error::other("alias outstanding ping limit reached"));
-                        }
+                    if let PacketKind::PingRequest { tid } = kind
+                        && !pending_pings.contains(&tid) && pending_pings.len() == MAX_PENDING_PINGS
+                    {
+                        return Err(io::Error::other("alias outstanding ping limit reached"));
                     }
-                    if let PacketKind::Handshake { tid, .. } = kind {
-                        if !pending_handshakes.contains(&tid) && pending_handshakes.len() == MAX_PENDING_HANDSHAKES {
-                            return Err(io::Error::other("alias outstanding handshake limit reached"));
-                        }
+                    if let PacketKind::Handshake { tid, .. } = kind
+                        && !pending_handshakes.contains(&tid) && pending_handshakes.len() == MAX_PENDING_HANDSHAKES
+                    {
+                        return Err(io::Error::other("alias outstanding handshake limit reached"));
                     }
                     forward(&socket, bytes, server, &report).await?;
                     match kind {

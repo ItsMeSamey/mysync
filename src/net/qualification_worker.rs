@@ -119,34 +119,17 @@ fn namespace_peer() {
     } else {
         String::new()
     };
-    rt.spawn(async move {
-        while let Ok((socket, _)) = tcp.accept().await {
-            let prefix = tcp_prefix.clone();
-            tokio::spawn(async move {
-                let (mut r, mut w) = socket.into_split();
-                if w.write_all(prefix.as_bytes()).await.is_err() {
-                    return;
-                }
-                let _ = tokio::io::copy(&mut r, &mut w).await;
-            });
-        }
-    });
     let udp = rt
         .block_on(tokio::net::UdpSocket::bind("127.0.0.1:0"))
         .unwrap();
     let udp_port = udp.local_addr().unwrap().port();
-    rt.spawn(async move {
-        let mut bytes = vec![0; 65536];
-        while let Ok((n, addr)) = udp.recv_from(&mut bytes).await {
-            let _ = udp.send_to(&bytes[..n], addr).await;
-        }
-    });
+    let echoes = rt.block_on(async { EchoTasks::start(tcp, udp, tcp_prefix) });
     println!(
         "QA {}",
         json!({"ready":true,"key":hex::encode(public),"device_id":hex::encode(device_public),"tcp_port":tcp_port,"udp_port":udp_port,"dht_port":rt.block_on(swarm.handle.dht().local_port()).unwrap()})
     );
     std::io::stdout().flush().unwrap();
-    let mut jobs = std::collections::HashMap::new();
+    let mut jobs = PayloadJobs::default();
     for line in std::io::stdin().lock().lines() {
         let command: Value = serde_json::from_str(&line.unwrap()).unwrap();
         if command["action"] == "stop" {
@@ -180,15 +163,14 @@ fn namespace_peer() {
                 "tcp_roundtrip" => tcp_roundtrip(&command).await,
                 "tcp_start" => {
                     let id = command["id"].as_str().unwrap().to_owned();
-                    if jobs.contains_key(&id) { return Err("duplicate job".into()); }
+                    if jobs.active.contains_key(&id) { return Err("duplicate job".into()); }
                     let command = command.clone();
-                    jobs.insert(id, tokio::spawn(async move { tcp_roundtrip(&command).await }));
+                    jobs.active.insert(id, OwnedTask::new(tokio::spawn(async move { tcp_roundtrip(&command).await })));
                     Ok(json!(true))
                 },
-                "tcp_pending" => Ok(json!(jobs.get(command["id"].as_str().unwrap()).is_some_and(|job| !job.is_finished()))),
+                "tcp_pending" => Ok(json!(jobs.active.get(command["id"].as_str().unwrap()).is_some_and(|job| !job.handle.is_finished()))),
                 "tcp_finish" => {
-                    let job = jobs.remove(command["id"].as_str().unwrap()).ok_or("unknown job")?;
-                    job.await.map_err(|e|e.to_string())?
+                    jobs.finish(command["id"].as_str().unwrap()).await
                 },
                 _ => Err("unknown QA action".into())
             }
@@ -203,9 +185,248 @@ fn namespace_peer() {
         std::io::stdout().flush().unwrap();
     }
     drop(client);
-    drop(provider);
-    drop(swarm);
-    println!("QA {}", json!({"complete":true}));
+    let mut cleanup = WorkerCleanup {
+        swarm,
+        provider: Some(provider),
+        jobs,
+        echoes,
+    };
+    let completion = rt
+        .block_on(cleanup.shutdown())
+        .expect("owned qualification cleanup failed");
+    println!("QA {}", completion);
+    std::io::stdout().flush().unwrap();
+}
+
+// These owners stay outside cleanup futures. Cancelling a waiter never drops
+// an original task or converts an earlier panic/error into a completion receipt.
+struct OwnedTask<T> {
+    handle: tokio::task::JoinHandle<Result<T, String>>,
+    result: Option<Result<T, String>>,
+}
+
+impl<T: Clone> OwnedTask<T> {
+    fn new(handle: tokio::task::JoinHandle<Result<T, String>>) -> Self {
+        Self {
+            handle,
+            result: None,
+        }
+    }
+
+    async fn join(&mut self) -> Result<T, String> {
+        if self.result.is_none() {
+            let result = (&mut self.handle)
+                .await
+                .map_err(|error| format!("owned fixture task failed: {error}"))
+                .and_then(|result| result);
+            // No await between the real join and caching its result.
+            self.result = Some(result);
+        }
+        self.result
+            .as_ref()
+            .expect("joined result retained")
+            .clone()
+    }
+}
+
+#[derive(Default)]
+struct PayloadJobs {
+    active: std::collections::HashMap<String, OwnedTask<Value>>,
+    first_failure: Option<String>,
+}
+
+impl PayloadJobs {
+    async fn finish(&mut self, id: &str) -> Result<Value, String> {
+        let task = self.active.get_mut(id).ok_or("unknown job")?;
+        let result = task.join().await;
+        // No await between the actual join, failure latch and removal. A
+        // cancelled waiter retains the original active task; completed handles
+        // need not accumulate when later cases reuse this logical job id.
+        if let Err(error) = &result {
+            self.first_failure.get_or_insert_with(|| error.clone());
+        }
+        drop(self.active.remove(id).expect("original joined job"));
+        result
+    }
+
+    async fn join_all(&mut self) -> Result<(), String> {
+        for task in self.active.values_mut() {
+            if let Err(error) = task.join().await {
+                self.first_failure.get_or_insert(error);
+            }
+        }
+        self.first_failure.clone().map_or(Ok(()), Err)
+    }
+}
+
+async fn fixture_stopped(mut stopped: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *stopped.borrow_and_update() {
+            return;
+        }
+        if stopped.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+struct EchoTasks {
+    stop: tokio::sync::watch::Sender<bool>,
+    tcp: OwnedTask<()>,
+    udp: OwnedTask<()>,
+}
+
+// The current matrix opens at most a few echo streams concurrently. Bound the
+// private fixture even if a later scenario opens more; this is not a product cap.
+const MAX_ECHO_CONNECTIONS: usize = 32;
+
+impl EchoTasks {
+    fn start(tcp: tokio::net::TcpListener, udp: tokio::net::UdpSocket, prefix: String) -> Self {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let tcp_stopped = stopped.clone();
+        let tcp_stop = stop.clone();
+        let tcp = OwnedTask::new(tokio::spawn(async move {
+            let mut children: tokio::task::JoinSet<Result<(), String>> =
+                tokio::task::JoinSet::new();
+            let mut errors = Vec::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    () = fixture_stopped(tcp_stopped.clone()) => break,
+                    // Reap completed children before admitting another socket:
+                    // an always-ready accept queue cannot starve their joins.
+                    Some(result) = children.join_next(), if !children.is_empty() => {
+                        if let Err(error) = result.map_err(|error| error.to_string()).and_then(|result| result) {
+                            errors.push(error);
+                        }
+                    }
+                    accepted = tcp.accept(), if children.len() < MAX_ECHO_CONNECTIONS => {
+                        let (socket, _) = match accepted {
+                            Ok(accepted) => accepted,
+                            Err(error) => {
+                                errors.push(error.to_string());
+                                tcp_stop.send_replace(true);
+                                break;
+                            }
+                        };
+                        let prefix = prefix.clone();
+                        let stopped = tcp_stopped.clone();
+                        children.spawn(async move {
+                            let (mut reader, mut writer) = socket.into_split();
+                            tokio::select! {
+                                biased;
+                                // Explicit owned-fixture stop is expected; it
+                                // closes the socket and still returns via join.
+                                () = fixture_stopped(stopped) => Ok(()),
+                                result = async {
+                                    writer.write_all(prefix.as_bytes()).await?;
+                                    tokio::io::copy(&mut reader, &mut writer).await?;
+                                    Ok::<(), std::io::Error>(())
+                                // Every matrix payload case is positive. No
+                                // reset/broken-pipe exception is assumed from
+                                // merely being in an outage/restart topology.
+                                } => result.map_err(|error| format!("TCP echo I/O ({:?}): {error}", error.kind())),
+                            }
+                        });
+                    }
+                }
+            }
+            // Stop closes these fixture sockets cooperatively. JoinSet::shutdown
+            // would abort children and is deliberately not a success path.
+            while let Some(result) = children.join_next().await {
+                if let Err(error) = result
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result)
+                {
+                    errors.push(error);
+                }
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("; "))
+            }
+        }));
+        let udp = OwnedTask::new(tokio::spawn(async move {
+            // Stop owns the whole fixture operation, including a pending send.
+            // Observing stop only around recv_from could strand its actual join.
+            tokio::select! {
+                biased;
+                () = fixture_stopped(stopped) => Ok(()),
+                result = async {
+                    let mut bytes = vec![0; 65536];
+                    loop {
+                        let (size, address) = udp.recv_from(&mut bytes).await
+                            .map_err(|error| error.to_string())?;
+                        udp.send_to(&bytes[..size], address).await
+                            .map_err(|error| error.to_string())?;
+                    }
+                } => result,
+            }
+        }));
+        Self { stop, tcp, udp }
+    }
+
+    async fn shutdown(&mut self) -> Result<(), String> {
+        self.stop.send_replace(true);
+        let tcp = self.tcp.join().await;
+        let udp = self.udp.join().await;
+        let errors = [tcp, udp]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect::<Vec<_>>();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
+async fn retire_provider(provider: &mut Option<crate::service::ServiceRuntime>) {
+    if let Some(runtime) = provider.as_ref() {
+        // shutdown consumes a handle. Retain the original across cancellation;
+        // the existing retirement supervisor owns cleanup and its real join.
+        runtime.clone().shutdown().await;
+    }
+    // The retained ServiceRuntimeTasks contain service/network Arcs. Drop them
+    // only after retirement, before requesting exclusive access to the Swarm.
+    drop(provider.take());
+}
+
+struct WorkerCleanup {
+    swarm: Arc<Swarm>,
+    provider: Option<crate::service::ServiceRuntime>,
+    jobs: PayloadJobs,
+    echoes: EchoTasks,
+}
+
+impl WorkerCleanup {
+    async fn shutdown(&mut self) -> Result<Value, String> {
+        // Payload tasks must finish before stopping their echo destinations.
+        // Still retire independent owners if a completed payload/echo failed.
+        let payloads = self.jobs.join_all().await;
+        let echoes = self.echoes.shutdown().await;
+        // The real Provider must keep consuming accepted frames and final
+        // Disconnected events until ordinary network destruction is ready.
+        self.swarm.prepare_qualification_shutdown().await?;
+        retire_provider(&mut self.provider).await;
+        let exclusive = Arc::get_mut(&mut self.swarm).ok_or(
+            "qualification Swarm retains another strong or weak owner after Provider retirement",
+        )?;
+        exclusive.join_qualification_shutdown().await?;
+        let errors = [payloads, echoes]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect::<Vec<_>>();
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        Ok(
+            json!({"complete":true,"payload_jobs_joined":true,"echo_tasks_joined":true,
+            "provider_retired":true,"network_tasks_joined":true}),
+        )
+    }
 }
 
 struct QaLog;
@@ -286,3 +507,6 @@ async fn tcp_roundtrip(command: &Value) -> Result<Value, String> {
         .await
         .map_err(|_| "TCP transfer timeout".to_owned())?
 }
+
+#[path = "qualification_worker_tests.rs"]
+mod completion_tests;

@@ -64,16 +64,21 @@ impl<T: Send + 'static> OwnedBind<T> {
         Self::settle(&mut state).await;
         match &*state {
             State::Ready(_) => {
-                let State::Ready(value) = std::mem::replace(&mut *state, State::Transferred) else {
-                    unreachable!("ready bind changed under exclusive lock")
-                };
-                Ok(value)
+                match std::mem::replace(&mut *state, State::Transferred) {
+                    State::Ready(value) => Ok(value),
+                    retained => {
+                        // Keep any unexpected original task/value owned. Absence
+                        // of the expected receipt cannot authorize a transfer.
+                        *state = retained;
+                        Err("IPC bind has no transferable completion receipt".into())
+                    }
+                }
             }
             State::BindFailed(error) | State::WorkerFailed(error) => Err(error.clone()),
             State::Idle => Err("IPC bind was not started".into()),
             State::Transferred => Err("IPC server ownership was already transferred".into()),
             State::Closed => Err("IPC binding was retired".into()),
-            State::Running(_) => unreachable!("bind task was not settled"),
+            State::Running(_) => Err("IPC bind worker has no completion receipt".into()),
         }
     }
 
@@ -91,7 +96,7 @@ impl<T: Send + 'static> OwnedBind<T> {
                 Ok(())
             }
             State::BindFailed(_) | State::Transferred | State::Closed => Ok(()),
-            State::Running(_) => unreachable!("bind task was not settled"),
+            State::Running(_) => Err("IPC bind worker has no completion receipt".into()),
         }
     }
 }

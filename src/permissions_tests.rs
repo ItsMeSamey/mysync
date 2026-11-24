@@ -598,11 +598,11 @@ fn folder_details_toggle_is_exact_review_state_and_never_enables_projection_appl
     );
     let summary = folder_summary(&review, &[]).unwrap();
     assert!(summary.subject.contains("Reports"));
-    assert!(
-        summary
-            .scope
-            .unwrap()
-            .contains("does not start synchronization")
+    assert_eq!(
+        summary.scope.as_deref(),
+        Some(
+            "Applies to this folder's files and sync records. This does not start sync, change its direction, or delete local files."
+        )
     );
     assert!(
         !summary

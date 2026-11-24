@@ -228,9 +228,12 @@ fn resume_context_current(state: &State, context: &features::Context) -> bool {
 }
 
 pub(super) fn bind(state: &mut State, context: features::Context) -> Task<Message> {
-    if !resume_context_current(state, &context) || state.service_runtime.is_none() {
+    if !resume_context_current(state, &context) {
         return Task::none();
     }
+    let Some(runtime) = state.service_runtime.as_ref() else {
+        return Task::none();
+    };
     let recovery_account = state
         .managed_folders
         .removal
@@ -265,11 +268,7 @@ pub(super) fn bind(state: &mut State, context: features::Context) -> Task<Messag
         let recovery = advance_recovery(state);
         return Task::batch([removal, recovery]);
     }
-    let controller = state
-        .service_runtime
-        .as_ref()
-        .expect("checked Provider owner")
-        .managed_sync_controller();
+    let controller = runtime.managed_sync_controller();
     let task = managed::set_context(
         &mut state.managed_folders.runtime,
         Some((context, controller)),
@@ -709,18 +708,18 @@ pub(super) fn prepare_removal(state: &mut State, app_id: String) -> Task<Message
             "The integration review sequence is exhausted. Restart Centeral after current work finishes.",
         );
     };
-    let context = state
-        .feature_context
-        .as_ref()
-        .expect("can_open_application checked context")
-        .clone();
-    let app = state
+    let Some(context) = state.feature_context.clone() else {
+        return Task::none();
+    };
+    let Some(app) = state
         .snapshot
         .apps
         .iter()
         .find(|app| app.id == app_id)
-        .expect("unique current app checked")
-        .clone();
+        .cloned()
+    else {
+        return Task::none();
+    };
     let request = Preparation {
         context,
         app,
@@ -830,13 +829,13 @@ pub(super) fn prepared(
         state.pending_operation = None;
     }
     match result {
-        Ok(prepared) if prepared.request == request && prepared.recovered.is_some() => {
-            let intent = prepared
-                .recovered
-                .as_ref()
-                .expect("matched recovered intent")
-                .clone();
-            let Some(store) = prepared.store else {
+        Ok(Prepared {
+            request: prepared_request,
+            recovered: Some(intent),
+            store,
+            ..
+        }) if prepared_request == request => {
+            let Some(store) = store else {
                 return removed_failure(state, "The previous removal store is unavailable.".into());
             };
             state.managed_folders.removal_store = Some(store);
@@ -942,11 +941,12 @@ pub(super) fn begin_removal(state: &mut State, app_id: String) -> Task<Message> 
             "This integration changed. Refresh Apps and review it again.",
         );
     }
-    let prepared = state
-        .managed_folders
-        .prepared
-        .take()
-        .expect("validated prepared removal");
+    let Some(prepared) = state.managed_folders.prepared.take() else {
+        return super::validation_error(
+            state,
+            "Review the current registration before removing this integration.",
+        );
+    };
     let Some(store) = prepared.store else {
         return super::validation_error(
             state,
@@ -998,7 +998,11 @@ fn start_removal_job(
     state.managed_folders.removal_job_sequence = sequence;
     removal.job_sequence = sequence;
     removal.unregistering = true;
-    state.managed_folders.removal = Some(removal.clone());
+    let owner = state
+        .managed_folders
+        .removal
+        .insert(removal.clone())
+        .clone();
     #[cfg(unix)]
     let joined = joined_recovery(state, &removal);
     Task::perform(
@@ -1013,15 +1017,7 @@ fn start_removal_job(
                 run_removal(&removal, store, fresh).await
             }
         },
-        {
-            let owner = state
-                .managed_folders
-                .removal
-                .as_ref()
-                .expect("retained job owner")
-                .clone();
-            move |result| Message::ManagedAppRemoved(Box::new((owner.clone(), result)))
-        },
+        move |result| Message::ManagedAppRemoved(Box::new((owner.clone(), result))),
     )
 }
 

@@ -47,6 +47,18 @@ pub enum Command {
 }
 
 #[derive(Clone, Debug)]
+pub struct CloseAttempt(std::sync::Arc<()>);
+
+impl CloseAttempt {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(()))
+    }
+    fn same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum Message {
     Action {
         epoch: u64,
@@ -64,6 +76,7 @@ pub enum Message {
     },
     Closed {
         request: u64,
+        attempt: CloseAttempt,
         result: Result<(), String>,
     },
 }
@@ -120,9 +133,12 @@ pub struct State {
     current: Option<Context>,
     engine: Option<Engine>,
     active: Option<Pending>,
+    close_attempt: Option<CloseAttempt>,
     sequence: u64,
     epoch: u64,
     semantic_revision: u64,
+    // Sticky: never reuse an exhausted epoch, request, or semantic identity.
+    identity_exhausted: bool,
     snapshot: Snapshot,
     error: Option<String>,
     shutdown_error: Option<String>,
@@ -156,9 +172,11 @@ impl State {
     }
 
     fn accepts_actions(&self) -> bool {
-        self.desired.is_some()
+        !self.identity_exhausted
+            && self.desired.is_some()
             && self.desired == self.current
             && self.engine.is_some()
+            && self.close_attempt.is_none()
             && !self.needs_retry
     }
 
@@ -182,7 +200,8 @@ impl State {
 
     // Identity disclosure is local UI state; it never admits Provider work.
     fn remote_details_current(&self, expected: &RemoteTunnel) -> bool {
-        self.desired.is_some()
+        !self.identity_exhausted
+            && self.desired.is_some()
             && self.desired == self.current
             && !self.draft_open
             && self
@@ -199,7 +218,8 @@ impl State {
     }
 
     fn shared_services_target(&self) -> Option<&RemoteTunnel> {
-        if self.desired.is_none()
+        if self.identity_exhausted
+            || self.desired.is_none()
             || self.desired != self.current
             || self.draft_open
             || self.needs_retry
@@ -241,16 +261,23 @@ impl State {
                 .is_none_or(|pending| pending.kind == JobKind::Refresh)
     }
 
-    fn begin(&mut self, kind: JobKind) -> u64 {
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .expect("tunnel request sequence exhausted");
+    fn begin(&mut self, kind: JobKind) -> Option<u64> {
+        let Some(sequence) = self.sequence.checked_add(1) else {
+            self.identity_exhausted = true;
+            let error = "Tunnel request identity exhausted; the original owner is retained.";
+            self.error = Some(error.into());
+            if self.engine.is_some() {
+                self.shutdown_error.get_or_insert_with(|| error.into());
+            }
+            self.needs_retry = true;
+            return None;
+        };
+        self.sequence = sequence;
         self.active = Some(Pending {
             request: self.sequence,
             kind,
         });
-        self.sequence
+        Some(self.sequence)
     }
 
     fn take_completion(&mut self, request: u64, kind: Option<JobKind>) -> Option<JobKind> {
@@ -260,6 +287,32 @@ impl State {
         }
         self.active = None;
         Some(pending.kind)
+    }
+    fn begin_close(&mut self) -> (u64, CloseAttempt) {
+        let attempt = CloseAttempt::new();
+        // This scalar is only a busy marker. Retained allocation identity binds
+        // the receipt without consuming or recycling an ordinary operation ID.
+        let request = self.sequence;
+        self.active = Some(Pending {
+            request,
+            kind: JobKind::Shutdown,
+        });
+        self.close_attempt = Some(attempt.clone());
+        (request, attempt)
+    }
+    fn take_close(&mut self, request: u64, attempt: &CloseAttempt) -> bool {
+        if !self
+            .close_attempt
+            .as_ref()
+            .is_some_and(|owned| owned.same(attempt))
+            || self
+                .take_completion(request, Some(JobKind::Shutdown))
+                .is_none()
+        {
+            return false;
+        }
+        self.close_attempt = None;
+        true
     }
 
     fn action(&self, command: Command) -> Message {
@@ -337,41 +390,50 @@ fn cancel_draft(state: &mut State) -> Task<Message> {
 }
 
 fn change_context(state: &mut State, context: Option<Context>) -> Task<Message> {
-    state.epoch = state
-        .epoch
-        .checked_add(1)
-        .expect("tunnel view epoch exhausted");
+    match state.epoch.checked_add(1) {
+        Some(epoch) => state.epoch = epoch,
+        None => state.identity_exhausted = true,
+    }
     state.desired = context;
     state.remove_confirmation = None;
     state.expanded_remote_details = None;
     state.notice = None;
-    state.error = None;
+    state.error = state.identity_exhausted.then(|| {
+        "Tunnel view identity exhausted; new actions are disabled until the workspace restarts."
+            .into()
+    });
     state.needs_retry = false;
     advance_context(state)
 }
 
 fn advance_context(state: &mut State) -> Task<Message> {
-    if state.active.is_some() || state.needs_retry {
+    if state.active.is_some() || state.close_attempt.is_some() || state.needs_retry {
         return Task::none();
     }
-    if state.current != state.desired {
+    if state.current != state.desired || state.identity_exhausted {
         if let Some(engine) = state.engine.clone() {
-            let request = state.begin(JobKind::Shutdown);
+            let (request, attempt) = state.begin_close();
             return Task::perform(async move { engine.shutdown().await }, move |result| {
-                Message::Closed { request, result }
+                Message::Closed {
+                    request,
+                    attempt: attempt.clone(),
+                    result,
+                }
             });
         }
         state.current = None;
         state.snapshot = Snapshot::default();
         state.expanded_remote_details = None;
     }
-    if state.engine.is_none() {
+    if state.engine.is_none() && !state.identity_exhausted {
         let Some(context) = state.desired.clone() else {
             state.current = None;
             return Task::none();
         };
+        let Some(request) = state.begin(JobKind::Open) else {
+            return Task::none();
+        };
         state.current = Some(context.clone());
-        let request = state.begin(JobKind::Open);
         return Task::perform(Engine::connect(context), move |result| Message::Opened {
             request,
             result,
@@ -416,7 +478,7 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
             match result {
                 Ok(engine) => {
                     state.engine = Some(engine);
-                    if state.current == state.desired {
+                    if state.current == state.desired && !state.identity_exhausted {
                         return start(state, Operation::Refresh);
                     }
                 }
@@ -511,11 +573,12 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
             }
             advance_context(state)
         }
-        Message::Closed { request, result } => {
-            if state
-                .take_completion(request, Some(JobKind::Shutdown))
-                .is_none()
-            {
+        Message::Closed {
+            request,
+            attempt,
+            result,
+        } => {
+            if !state.take_close(request, &attempt) {
                 return Task::none();
             }
             match result {
@@ -548,7 +611,7 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
             start(state, Operation::Refresh)
         }
         Message::Tick(_) => Task::none(),
-        Message::Action { epoch, command } if epoch == state.epoch => {
+        Message::Action { epoch, command } if epoch == state.epoch && !state.identity_exhausted => {
             command_update(state, command)
         }
         Message::Action { .. } => Task::none(),
@@ -706,7 +769,7 @@ enum Operation {
 }
 
 fn start(state: &mut State, operation: Operation) -> Task<Message> {
-    if state.active.is_some() || state.current != state.desired {
+    if state.identity_exhausted || state.active.is_some() || state.current != state.desired {
         return Task::none();
     }
     let Some(engine) = state.engine.clone() else {
@@ -720,7 +783,9 @@ fn start(state: &mut State, operation: Operation) -> Task<Message> {
         Operation::CloseForward(_) => JobKind::CloseForward,
         Operation::RetryForward(_) => JobKind::Connect,
     };
-    let request = state.begin(kind);
+    let Some(request) = state.begin(kind) else {
+        return Task::none();
+    };
     if kind != JobKind::Refresh {
         state.error = None;
         state.notice = None;
@@ -852,20 +917,26 @@ pub fn subscription(state: &State) -> Subscription<Message> {
 }
 
 pub fn is_quiescent(state: &State) -> bool {
-    state.active.is_none() && !(state.engine.is_some() && state.shutdown_error.is_some())
+    state.active.is_none()
+        && state.close_attempt.is_none()
+        && !(state.engine.is_some() && state.shutdown_error.is_some())
 }
 
 pub fn retry_shutdown(state: &mut State) -> Task<Message> {
-    if state.active.is_some() || state.shutdown_error.is_none() {
+    if state.active.is_some() || state.close_attempt.is_some() || state.shutdown_error.is_none() {
         return Task::none();
     }
     let Some(engine) = state.engine.clone() else {
         return Task::none();
     };
     state.needs_retry = false;
-    let request = state.begin(JobKind::Shutdown);
+    let (request, attempt) = state.begin_close();
     Task::perform(async move { engine.shutdown().await }, move |result| {
-        Message::Closed { request, result }
+        Message::Closed {
+            request,
+            attempt: attempt.clone(),
+            result,
+        }
     })
 }
 
@@ -2288,6 +2359,232 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn exhausted_request_ids_drain_then_run_shutdown_and_fence_retry_receipts() {
+        use centeral_sdk::protocol::{
+            AppRecord, ConnectionPolicy, DeviceRecord, Request, Response,
+        };
+        use futures::{FutureExt, StreamExt};
+        use std::{
+            panic::AssertUnwindSafe,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+        };
+
+        // Only identity/admission IPC is scripted. Both close tasks below execute
+        // the actual retained Engine::shutdown; no fixture calls it out of band.
+        struct IdentityProvider {
+            fail: Arc<AtomicBool>,
+            reads: Arc<AtomicUsize>,
+        }
+        impl centeral_sdk::Handler for IdentityProvider {
+            async fn handle(&self, app_id: &str, request: Request) -> Response {
+                assert_eq!(app_id, super::super::tunnels_core::APP_ID);
+                match request {
+                    Request::Ping => Response::Pong,
+                    Request::GetIdentity => {
+                        self.reads.fetch_add(1, Ordering::SeqCst);
+                        if self.fail.swap(false, Ordering::SeqCst) {
+                            Response::Error {
+                                code: "fixture".into(),
+                                message: "Injected identity read failure".into(),
+                            }
+                        } else {
+                            Response::Identity {
+                                public_key: "a".repeat(64),
+                                connection_policy: ConnectionPolicy::Open,
+                            }
+                        }
+                    }
+                    Request::ListDevices => Response::Devices(vec![DeviceRecord {
+                        id: "d".repeat(64),
+                        name: "Owned fixture".into(),
+                        platform: "test".into(),
+                        added_at: 1,
+                        last_seen_at: 1,
+                        current: true,
+                        revoked: false,
+                    }]),
+                    Request::RegisterApp(app) => Response::App(AppRecord {
+                        id: app_id.into(),
+                        display_name: app.display_name,
+                        protocols: app.protocols,
+                    }),
+                    _ => Response::Error {
+                        code: "fixture".into(),
+                        message: "Unexpected request".into(),
+                    },
+                }
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let endpoint_path = directory.path().join("provider.json");
+        let fail = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let server = centeral_sdk::Server::bind(
+            &endpoint_path,
+            IdentityProvider {
+                fail: fail.clone(),
+                reads: reads.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let context = Context {
+            account_id: "a".repeat(64),
+            generation: 1,
+            endpoint: serde_json::from_slice(&std::fs::read(&endpoint_path).unwrap()).unwrap(),
+            config_dir: directory.path().join("config"),
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let mut worker = tokio::spawn(server.run_until(async {
+            let _ = stopped.await;
+        }));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(15),
+            AssertUnwindSafe(async {
+                let engine = Engine::connect(context.clone()).await.unwrap();
+                let mut state = State {
+                    desired: Some(context.clone()),
+                    current: Some(context),
+                    engine: Some(engine),
+                    sequence: u64::MAX,
+                    active: Some(Pending {
+                        request: 17,
+                        kind: JobKind::Connect,
+                    }),
+                    ..State::default()
+                };
+                assert_eq!(state.begin(JobKind::Connect), None);
+                assert_eq!(state.active.unwrap().request, 17);
+                assert_eq!(set_context(&mut state, None).units(), 0);
+                assert!(state.close_attempt.is_none());
+                assert!(!is_quiescent(&state));
+                let before = reads.load(Ordering::SeqCst);
+                fail.store(true, Ordering::SeqCst);
+                let close = update(
+                    &mut state,
+                    Message::Completed {
+                        request: 17,
+                        snapshot: None,
+                        error: None,
+                    },
+                );
+                let first = state.close_attempt.clone().unwrap();
+                let mut outputs =
+                    iced_runtime::task::into_stream(close).expect("ordinary owned close");
+                let iced_runtime::Action::Output(old @ Message::Closed { result: Err(_), .. }) =
+                    tokio::time::timeout(Duration::from_secs(5), outputs.next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                else {
+                    panic!("actual shutdown must report the injected Provider failure");
+                };
+                assert!(outputs.next().await.is_none());
+                assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+                assert_eq!(update(&mut state, old.clone()).units(), 0);
+                assert!(state.engine.is_some() && !is_quiescent(&state));
+                assert!(
+                    shutdown_error(&state)
+                        .unwrap()
+                        .contains("Injected identity read failure")
+                );
+                let retry = retry_shutdown(&mut state);
+                let second = state.close_attempt.clone().unwrap();
+                assert!(!first.same(&second));
+                assert_eq!(update(&mut state, old).units(), 0);
+                assert_eq!(
+                    update(
+                        &mut state,
+                        Message::Completed {
+                            request: u64::MAX,
+                            snapshot: None,
+                            error: None,
+                        }
+                    )
+                    .units(),
+                    0
+                );
+                // A success bearing the old allocation must not release the engine either.
+                assert_eq!(
+                    update(
+                        &mut state,
+                        Message::Closed {
+                            request: u64::MAX,
+                            attempt: first,
+                            result: Ok(()),
+                        }
+                    )
+                    .units(),
+                    0
+                );
+                assert!(
+                    state
+                        .close_attempt
+                        .as_ref()
+                        .is_some_and(|owned| owned.same(&second))
+                );
+                assert_eq!(state.active.unwrap().request, u64::MAX);
+                assert_eq!(state.active.unwrap().kind, JobKind::Shutdown);
+                assert!(state.engine.is_some() && !is_quiescent(&state));
+                let mut outputs =
+                    iced_runtime::task::into_stream(retry).expect("ordinary owned retry");
+                let iced_runtime::Action::Output(message @ Message::Closed { result: Ok(()), .. }) =
+                    tokio::time::timeout(Duration::from_secs(5), outputs.next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                else {
+                    panic!("retry must finish actual shutdown on the same engine");
+                };
+                assert_eq!(reads.load(Ordering::SeqCst), before + 2);
+                assert_eq!(update(&mut state, message).units(), 0);
+                assert!(outputs.next().await.is_none());
+                assert!(state.engine.is_none() && is_quiescent(&state));
+                assert!(state.close_attempt.is_none() && shutdown_error(&state).is_none());
+                assert_eq!(state.sequence, u64::MAX);
+            })
+            .catch_unwind(),
+        )
+        .await;
+        let _ = stop.send(());
+        let closure = tokio::time::timeout(Duration::from_secs(5), &mut worker).await;
+        if closure.is_err() {
+            worker.abort();
+            let _ = worker.await;
+        }
+        assert!(
+            matches!(closure, Ok(Ok(Ok(())))),
+            "owned Provider fixture must join"
+        );
+        match outcome.expect("bounded controller shutdown") {
+            Ok(()) => {}
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    #[test]
+    fn exhausted_semantic_revision_rejects_old_targets_without_discarding_draft() {
+        let mut state = render_fixture(RenderFixture::Draft);
+        state.semantic_revision = u64::MAX;
+        state.error = Some("Previous validation".into());
+        let action = state.action(Command::DismissError);
+        let target = semantic_adapter::control_target(&state, &action).unwrap();
+        assert!(resolve_semantic(&state, target.clone()).is_some());
+        let before = semantic_adapter::admission_state(&state);
+        state.error = Some("Current validation".into());
+        semantic_adapter::invalidate_if_changed(&mut state, before);
+        assert!(state.identity_exhausted);
+        assert!(resolve_semantic(&state, target).is_none());
+        let _ = update(&mut state, action);
+        assert_eq!(state.error.as_deref(), Some("Current validation"));
+        assert!(state.draft_open);
+        assert!(semantic_adapter::semantic_field_target(&state, SemanticFieldId::Name).is_none());
+    }
+
     #[test]
     fn shared_services_target_skips_ambiguous_keys_in_snapshot_order() {
         let (mut state, rows) = render_fixture_populated_catalog();
@@ -2485,6 +2782,7 @@ mod tests {
     async fn failed_listener_shutdown_retains_engine_and_exposes_retry_without_rebinding() {
         super::super::tunnels_core::provider_regressions::with_validation_engine(
             |context, engine| async move {
+                let attempt = CloseAttempt::new();
                 let mut state = State {
                     current: Some(context.clone()),
                     desired: None,
@@ -2493,12 +2791,14 @@ mod tests {
                         request: 8,
                         kind: JobKind::Shutdown,
                     }),
+                    close_attempt: Some(attempt.clone()),
                     ..State::default()
                 };
                 let _ = update(
                     &mut state,
                     Message::Closed {
                         request: 8,
+                        attempt,
                         result: Err("remote cleanup pending".into()),
                     },
                 );
@@ -2523,17 +2823,20 @@ mod tests {
 
     #[test]
     fn stopped_retry_does_not_erase_unfinished_cleanup() {
+        let attempt = CloseAttempt::new();
         let mut state = State {
             active: Some(Pending {
                 request: 3,
                 kind: JobKind::Shutdown,
             }),
+            close_attempt: Some(attempt.clone()),
             ..State::default()
         };
         let _ = update(
             &mut state,
             Message::Closed {
                 request: 3,
+                attempt,
                 result: Err("Provider stopped".into()),
             },
         );

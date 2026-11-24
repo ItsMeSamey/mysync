@@ -31,9 +31,6 @@ pub(crate) trait Admission: Send + Sync {
 impl Command {
     fn dispatch(&self) -> Result<Dispatch, String> {
         let (path, kind) = match self {
-            Self::Owned { .. } => {
-                return Err("completion-owned Provider work cannot use managed admission".into());
-            }
             Self::Blocks { path, .. } => (path, DispatchKind::Blocks),
             Self::Append { path, .. } => (path, DispatchKind::Append),
             Self::File {
@@ -81,6 +78,9 @@ impl BackendWorker {
         admission: &dyn Admission,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(), String> {
+        if queued.ownership.is_some() {
+            return Err("completion-owned Provider work cannot use managed admission".into());
+        }
         let dispatch = queued.command.dispatch()?;
         // Never hold the state guard while waiting for queue space.
         let permit = tokio::select! {

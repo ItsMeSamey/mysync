@@ -929,7 +929,7 @@ impl Client {
         let endpoint = self
             .pinned_endpoint
             .as_ref()
-            .expect("probe requires pinned endpoint");
+            .ok_or_else(|| Error::Protocol("probe requires pinned endpoint".into()))?;
         let operation = async {
             let envelope = crate::compact_wait::WireEnvelope {
                 accept_events_compact_v1: false,

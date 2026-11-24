@@ -180,7 +180,9 @@ impl HelperPump {
                         }
                         ready = stream.writable(), if pending.is_some() => {
                             ready?;
-                            let frame = pending.as_mut().expect("guarded writer frame");
+                            let Some(frame) = pending.as_mut() else {
+                                return Err(io::Error::other("helper writer readiness without an owned frame"));
+                            };
                             match stream.try_io(tokio::io::Interest::WRITABLE, || frame.progress(&stream)) {
                                 Ok(true) => pending = None,
                                 Ok(false) => {},

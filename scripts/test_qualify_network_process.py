@@ -14,7 +14,7 @@ import traceback
 import unittest
 from unittest.mock import patch
 
-from qualify_network_process import Child, Processes
+from qualify_network_process import Child, Processes, WORKER_COMPLETION_FIELDS, worker_completed
 
 
 class ProcessBounds(unittest.TestCase):
@@ -195,6 +195,38 @@ class ProcessBounds(unittest.TestCase):
                     log.close()
                     self.runtime.cleanup_deadline = None
                     self.runtime.cleanup_seconds = 1
+
+
+class WorkerCompletionEvidence(unittest.TestCase):
+    def log(self, record, summary='test result: ok. 1 passed; 0 failed;'):
+        import json
+        return 'QA ' + json.dumps(record) + '\n' + summary + '\n'
+
+    def test_all_owned_receipts_and_test_exit_required(self):
+        receipt = dict.fromkeys(WORKER_COMPLETION_FIELDS, True)
+        self.assertTrue(worker_completed(self.log(receipt), 0))
+        for field in WORKER_COMPLETION_FIELDS:
+            with self.subTest(field=field):
+                incomplete = {key: value for key, value in receipt.items() if key != field}
+                self.assertFalse(worker_completed(self.log(incomplete), 0))
+                self.assertFalse(worker_completed(self.log({**receipt, field: 1}), 0))
+        self.assertFalse(worker_completed(self.log(receipt), -signal.SIGKILL))
+        self.assertFalse(worker_completed(self.log(receipt, summary=''), 0))
+
+    def test_old_drop_only_or_duplicate_marker_never_qualifies(self):
+        self.assertFalse(worker_completed(self.log({'complete': True}), 0))
+        log = self.log(dict.fromkeys(WORKER_COMPLETION_FIELDS, True))
+        self.assertFalse(worker_completed(log + log, 0))
+        self.assertFalse(worker_completed('QA {not-json}\n' + log, 0))
+
+    def test_non_whitespace_json_suffix_rejected(self):
+        log = self.log(dict.fromkeys(WORKER_COMPLETION_FIELDS, True))
+        record, summary = log.split('\n', 1)
+        for suffix in (' trailing', ' {}', ' # annotation', '\tfalse'):
+            with self.subTest(suffix=suffix):
+                self.assertFalse(worker_completed(record + suffix + '\n' + summary, 0))
+        self.assertFalse(worker_completed('QA {"ok":true} trailing\n' + log, 0))
+        self.assertTrue(worker_completed(record + ' \t\r\n' + summary, 0))
 
 
 if __name__ == '__main__':

@@ -821,6 +821,20 @@ async fn run_file_engine_goodput(measured_bytes: u64, observe_pages: bool) {
     );
 }
 
+async fn restart_snapshot_evidence(engine: &Engine, transfer: &str) -> serde_json::Value {
+    let state = engine.snapshot();
+    json!({
+        "recipients_loading": state.recipients_loading,
+        "row_count": state.transfers.len(),
+        "rows": state.transfers.iter().map(|row| json!({
+            "expected_transfer": row.id == transfer,
+            "phase": format!("{:?}", row.phase),
+            "incoming": row.incoming,
+        })).collect::<Vec<_>>(),
+        "residual_session_count": engine.0.residual.lock().await.len(),
+    })
+}
+
 async fn connect_restart_engine(
     context: Context,
     owner: &mut Option<tokio::task::JoinHandle<Result<Engine, String>>>,
@@ -1212,7 +1226,19 @@ async fn run_file_restart_resumes_durable_prefix(restart_providers: bool) {
         }
         let sender = engines[0].as_ref().ok_or("reopened sender missing")?;
         let receiver = engines[1].as_ref().ok_or("reopened receiver missing")?;
+        evidence["reopened_before_readiness"] = json!([
+            restart_snapshot_evidence(sender, &offered.id).await,
+            restart_snapshot_evidence(receiver, &offered.id).await,
+        ]);
         recipient(sender, &right).await?;
+        // connect returns before the worker publishes its restored history.
+        // Observe both initial refreshes before checking the retained rows;
+        // never wait for the Interrupted/no-session assertions to become true.
+        recipient(receiver, &left).await?;
+        evidence["reopened_after_readiness"] = json!([
+            restart_snapshot_evidence(sender, &offered.id).await,
+            restart_snapshot_evidence(receiver, &offered.id).await,
+        ]);
         if read_restart_checkpoint(&receive_root, &received_before.binding)?.2 != journal_bytes {
             return Err(
                 "Engine startup changed the receiver checkpoint before public Resume".into(),

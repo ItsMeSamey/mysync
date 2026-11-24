@@ -218,7 +218,6 @@ class SubnetJournalTests(unittest.TestCase):
     def test_symlink_hardlink_fifo_and_wrong_directory_mode_are_refused(self):
         for kind in ("symlink", "hardlink", "fifo", "wide-file", "wide-directory", "symlink-directory"):
             with self.subTest(kind=kind), self.fixture() as (_, directory, allocation, terminal):
-                original = terminal.read_bytes()
                 if kind in ("symlink", "hardlink"):
                     retained = allocation / "retained.json"; terminal.rename(retained)
                     if kind == "symlink": terminal.symlink_to(retained.name)
@@ -226,11 +225,11 @@ class SubnetJournalTests(unittest.TestCase):
                 elif kind == "fifo":
                     terminal.unlink(); os.mkfifo(terminal, 0o600)
                 elif kind == "wide-file":
-                    terminal.unlink()
-                    fd = os.open(terminal, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-                    with os.fdopen(fd, "wb") as stream: stream.write(original)
+                    terminal.chmod(0o644)
                 elif kind == "wide-directory":
-                    wide = directory / ("02" * 16); wide.mkdir(mode=0o755)
+                    wide = directory / ("02" * 16)
+                    wide.mkdir()
+                    wide.chmod(0o755)
                 else:
                     linked = directory / ("02" * 16); linked.symlink_to(allocation.name, target_is_directory=True)
                 with self.assertRaises((ValueError, OSError)):

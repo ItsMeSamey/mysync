@@ -138,44 +138,47 @@ impl SocketOperation {
     }
 
     async fn drive(&mut self, revoked: &watch::Sender<bool>) -> io::Result<()> {
-        if let ProtectionState::Applying(future) = &mut self.state {
-            // The future lives in self, not in the caller's cancellable stack.
-            let result = future.as_mut().await;
-            self.state = match result {
-                ProtectionResult::Ready(owner) => {
-                    let source = owner.revoked();
-                    ProtectionState::Ready { owner, source }
+        loop {
+            match &mut self.state {
+                ProtectionState::Applying(future) => {
+                    // The future lives in self, not in the caller's cancellable stack.
+                    let result = future.as_mut().await;
+                    self.state = match result {
+                        ProtectionResult::Ready(owner) => {
+                            let source = owner.revoked();
+                            ProtectionState::Ready { owner, source }
+                        }
+                        ProtectionResult::Failed { error, pending } => {
+                            revoked.send_replace(true);
+                            ProtectionState::Failed {
+                                kind: error.kind(),
+                                message: error.to_string(),
+                                pending,
+                            }
+                        }
+                    };
                 }
-                ProtectionResult::Failed { error, pending } => {
-                    revoked.send_replace(true);
-                    ProtectionState::Failed {
-                        kind: error.kind(),
-                        message: error.to_string(),
-                        pending,
+                ProtectionState::Ready { source, .. } => {
+                    if watch_lost(source) {
+                        revoked.send_replace(true);
+                        return Err(failure("DNS socket protection was revoked"));
                     }
+                    if self.monitor.is_none() {
+                        self.monitor = Some(tokio::spawn(revocation_monitor(
+                            source.clone(),
+                            self.stop_monitor.subscribe(),
+                            revoked.clone(),
+                        )));
+                    }
+                    return Ok(());
                 }
-            };
-        }
-        match &self.state {
-            ProtectionState::Ready { source, .. } => {
-                if watch_lost(source) {
-                    revoked.send_replace(true);
-                    return Err(failure("DNS socket protection was revoked"));
+                ProtectionState::Failed { kind, message, .. } => {
+                    return Err(io::Error::new(*kind, message.clone()));
                 }
-                if self.monitor.is_none() {
-                    self.monitor = Some(tokio::spawn(revocation_monitor(
-                        source.clone(),
-                        self.stop_monitor.subscribe(),
-                        revoked.clone(),
-                    )));
+                ProtectionState::Released => {
+                    return Err(failure("DNS socket protection was released"));
                 }
-                Ok(())
             }
-            ProtectionState::Failed { kind, message, .. } => {
-                Err(io::Error::new(*kind, message.clone()))
-            }
-            ProtectionState::Released => Err(failure("DNS socket protection was released")),
-            ProtectionState::Applying(_) => unreachable!("applying future completed above"),
         }
     }
 
@@ -192,33 +195,39 @@ impl SocketOperation {
         // our last local duplicate before asking the helper for final close;
         // the helper's duplicate stays marked throughout any TCP retransmissions.
         self.socket.take();
-        // Even shutdown waits for a previously dispatched helper operation. A failed
-        // result may still supply the exact mutation owner that must be released.
-        if matches!(&self.state, ProtectionState::Applying(_)) {
-            let _ = self.drive(revoked).await;
-        }
-        self.stop_monitor.send_replace(true);
-        if let Some(handle) = &mut self.monitor {
-            let joined = handle.await;
-            self.monitor = None;
-            if joined.is_err() {
-                revoked.send_replace(true);
-                return Err(failure("DNS protection monitor did not join normally"));
+        loop {
+            let owner = match &mut self.state {
+                // Even shutdown waits for the original helper operation. A failed
+                // result may still supply the exact mutation owner to release.
+                ProtectionState::Applying(_) => {
+                    let _ = self.drive(revoked).await;
+                    continue;
+                }
+                ProtectionState::Ready { owner, .. }
+                | ProtectionState::Failed {
+                    pending: Some(owner),
+                    ..
+                } => Some(owner),
+                ProtectionState::Failed { pending: None, .. } | ProtectionState::Released => None,
+            };
+            self.stop_monitor.send_replace(true);
+            if let Some(handle) = &mut self.monitor {
+                let joined = handle.await;
+                self.monitor = None;
+                if joined.is_err() {
+                    revoked.send_replace(true);
+                    return Err(failure("DNS protection monitor did not join normally"));
+                }
             }
+            let released = match owner {
+                Some(owner) => owner.retire().await?,
+                None => true,
+            };
+            if released {
+                self.state = ProtectionState::Released;
+            }
+            return Ok(released);
         }
-        let released = match &mut self.state {
-            ProtectionState::Ready { owner, .. } => owner.retire().await?,
-            ProtectionState::Failed {
-                pending: Some(owner),
-                ..
-            } => owner.retire().await?,
-            ProtectionState::Failed { pending: None, .. } | ProtectionState::Released => true,
-            ProtectionState::Applying(_) => unreachable!("applying future completed above"),
-        };
-        if released {
-            self.state = ProtectionState::Released;
-        }
-        Ok(released)
     }
 }
 
@@ -534,7 +543,7 @@ impl ProtectedDns {
                 Some(Answer::Addresses(addresses)) => return Ok(addresses),
                 Some(Answer::Alias(target)) => name = target,
                 Some(Answer::Empty | Answer::Truncated) => {
-                    unreachable!("empty/truncated response handled earlier")
+                    return Err(invalid("DNS lookup returned an incomplete answer"));
                 }
             }
         }
@@ -620,20 +629,18 @@ impl ProtectedDns {
             SocketAddr::V6(_) => TcpSocket::new_v6()?,
         };
         bind_endpoint(&socket, endpoint)?;
-        self.tcp = Some(SocketOperation::new(
-            &socket,
-            self.protector.as_ref(),
-            epoch,
-        )?);
         self.tcp
-            .as_mut()
-            .expect("TCP owner retained")
+            .insert(SocketOperation::new(
+                &socket,
+                self.protector.as_ref(),
+                epoch,
+            )?)
             .drive(&self.revoked)
             .await?;
         self.check_live(epoch)?;
         let mut revoked = self.revoked.subscribe();
-        let mut direct_loss = match &self.tcp.as_ref().expect("TCP owner retained").state {
-            ProtectionState::Ready { source, .. } => source.clone(),
+        let mut direct_loss = match self.tcp.as_ref().map(|operation| &operation.state) {
+            Some(ProtectionState::Ready { source, .. }) => source.clone(),
             _ => return Err(failure("DNS TCP protection is not ready")),
         };
         let source = direct_loss.clone();
@@ -976,6 +983,40 @@ mod lifecycle_tests {
         complete.send(()).unwrap();
         operation.drive(&revoked).await.unwrap();
         assert!(operation.monitor.is_some());
+        assert!(operation.retire(&revoked).await.unwrap());
+        assert!(operation.monitor.is_none());
+        assert!(matches!(&operation.state, ProtectionState::Released));
+        assert_eq!(counts.applications.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.retirement_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.owner_drops.load(Ordering::SeqCst), 1);
+        assert!(!*revoked.borrow());
+    }
+
+    #[tokio::test]
+    async fn retirement_finishes_original_apply_after_both_waiters_are_cancelled() {
+        let counts = Arc::new(Counts::default());
+        let owner = MockOwner::new(counts.clone());
+        let (complete, entered) = oneshot::channel();
+        let work_counts = counts.clone();
+        let mut operation = operation(Box::pin(async move {
+            work_counts.applications.fetch_add(1, Ordering::SeqCst);
+            entered.await.unwrap();
+            ProtectionResult::Ready(Box::new(owner))
+        }));
+        let (revoked, _) = watch::channel(false);
+        let mut applying = Box::pin(operation.drive(&revoked));
+        poll_pending(applying.as_mut()).await;
+        drop(applying);
+        let mut retiring = Box::pin(operation.retire(&revoked));
+        poll_pending(retiring.as_mut()).await;
+        drop(retiring);
+        assert!(matches!(&operation.state, ProtectionState::Applying(_)));
+        assert!(operation.monitor.is_none());
+        assert_eq!(counts.applications.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.retirement_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.owner_drops.load(Ordering::SeqCst), 0);
+
+        complete.send(()).unwrap();
         assert!(operation.retire(&revoked).await.unwrap());
         assert!(operation.monitor.is_none());
         assert!(matches!(&operation.state, ProtectionState::Released));

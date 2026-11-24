@@ -237,13 +237,12 @@ impl ServiceRuntime {
             if !startup.store.still_named(&service.base_path)? {
                 return Err("original Provider store changed since State was loaded".into());
             }
-            Ok::<_, String>((identity, startup.store.clone()))
+            Ok::<_, String>((service, identity, startup.store.clone()))
         }
         .await;
         self.retirement.wait_closed().await;
         captured
-            .and_then(|(identity, store)| {
-                let service = service.expect("successful capture retained the service");
+            .and_then(|(service, identity, store)| {
                 if !store.still_named(&service.base_path)? {
                     return Err("original Provider store changed before shutdown joined".into());
                 }

@@ -37,6 +37,7 @@ pub struct Model {
     context: Option<features::Context>,
     sequence: u64,
     epoch: u64,
+    epoch_exhausted: bool,
     pending: Option<Request>,
     last_started: Option<Instant>,
     sampled_at: Option<Instant>,
@@ -47,14 +48,14 @@ pub struct Model {
 impl Model {
     fn bind(&mut self, context: Option<features::Context>) {
         if self.context != context {
-            self.epoch = self
-                .epoch
-                .checked_add(1)
-                .expect("device observation epoch exhausted");
+            match self.epoch.checked_add(1) {
+                Some(epoch) => self.epoch = epoch,
+                None => self.epoch_exhausted = true,
+            }
             self.context = context;
             self.last_started = None;
             self.clear_sample();
-            self.unavailable = false;
+            self.unavailable = self.epoch_exhausted;
             // Keep the owned read until its completion (including timeout), so
             // Provider retirement cannot race an unaccounted task.
         }
@@ -66,7 +67,8 @@ impl Model {
     }
 
     fn begin(&mut self, now: Instant) -> Option<Request> {
-        if self.pending.is_some()
+        if self.epoch_exhausted
+            || self.pending.is_some()
             || self
                 .last_started
                 .is_some_and(|at| now.saturating_duration_since(at) < POLL_INTERVAL)
@@ -91,7 +93,8 @@ impl Model {
             return;
         }
         self.pending = None;
-        if self.context.as_ref() != Some(&completion.request.context)
+        if self.epoch_exhausted
+            || self.context.as_ref() != Some(&completion.request.context)
             || self.epoch != completion.request.epoch
         {
             return;
@@ -460,6 +463,34 @@ pub(super) mod tests {
             Some(ConnectionRoute::Relayed)
         );
     }
+    #[test]
+    fn exhausted_epoch_drains_owned_read_without_republishing_or_reusing_identity() {
+        let now = Instant::now();
+        let owner = context("a", 1, "one");
+        let mut model = Model {
+            epoch: u64::MAX - 1,
+            ..Model::default()
+        };
+        model.bind(Some(owner.clone()));
+        let request = model.begin(now).unwrap();
+        model.suspend();
+        model.bind(Some(owner));
+        assert!(model.epoch_exhausted);
+        assert!(!model.is_quiescent());
+        assert!(model.begin(now).is_none());
+        model.complete(
+            Completion {
+                request,
+                result: Ok(vec![metric("a", "d", ConnectionRoute::Direct)]),
+            },
+            now,
+        );
+        assert!(model.is_quiescent());
+        assert_eq!(model.route_at("a", "d", now), None);
+        assert!(model.begin(now + POLL_INTERVAL).is_none());
+        assert_eq!(model.hint(), Some("Connection status unavailable"));
+    }
+
     #[test]
     fn leaving_and_returning_to_same_provider_rejects_previous_visibility_epoch() {
         let now = Instant::now();

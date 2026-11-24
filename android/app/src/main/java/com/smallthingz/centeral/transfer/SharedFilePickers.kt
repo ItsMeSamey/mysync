@@ -1,5 +1,6 @@
 package com.smallthingz.centeral.transfer
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
@@ -51,9 +52,20 @@ internal class SharedFilePickers(
         require(claimId.matches(Regex("[0-9a-f]{32}")))
         check(kind !in pending.claims) { "The previous picker result has not returned." }
         pending.claims[kind] = claimId
-        val launcher = register(kind, claimId)
-        // A throwing launch does not prove non-delivery. Retain its exact ID until a result or finish.
-        launcher.launch(intent)
+        val launcher = try {
+            register(kind, claimId)
+        } catch (failure: Exception) {
+            pending.claims.remove(kind)
+            throw failure
+        }
+        try {
+            launcher.launch(intent)
+        } catch (failure: ActivityNotFoundException) {
+            // No Activity accepted this intent, so no result can release the claim.
+            pending.claims.remove(kind)
+            registrations.remove(kind)?.unregister()
+            throw failure
+        }
     }
 
     private fun register(kind: SharePickerKind, claimId: String): ActivityResultLauncher<Intent> {

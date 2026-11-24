@@ -443,10 +443,10 @@ class LocalIntegrationAccessTest {
     }
 
     @Test fun corruptUnknownOrOverflowJournalNeverBecomesEmptyState() {
-        for (text in listOf("not json", "{\"version\":4,\"next_revision\":1,\"entries\":[],\"requests\":[]}",
+        for (text in listOf("not json", "{\"version\":5,\"next_revision\":1,\"entries\":[],\"requests\":[]}",
             "{\"version\":1,\"next_revision\":1e80,\"entries\":[],\"requests\":[]}",
             "{\"version\":1,\"next_revision\":1,\"entries\":[],\"requests\":[],\"extra\":true}")) {
-            assertThrows(Exception::class.java) { LocalPermissionCodec.decode(text) }
+            assertThrows("Expected journal rejection for $text", Exception::class.java) { LocalPermissionCodec.decode(text) }
         }
     }
 

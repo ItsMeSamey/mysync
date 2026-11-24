@@ -1,3 +1,6 @@
+// The pinned JavaScript reader requires Corestore-backed disk storage.
+#![cfg(feature = "corestore")]
+
 mod common;
 
 use common::{js::run_js, parse_json_result, write_range_to_hb, Result};

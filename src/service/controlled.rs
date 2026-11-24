@@ -652,7 +652,12 @@ impl CenteralService {
             return Err("terminal route generation changed".into());
         };
         let before = route.controlled.clone();
-        change(route.controlled.as_mut().expect("matched controlled route"));
+        change(
+            route
+                .controlled
+                .as_mut()
+                .ok_or("terminal route disappeared")?,
+        );
         if let Err(error) = self.persist(&state) {
             if let Some(route) =
                 state
@@ -812,21 +817,19 @@ impl CenteralService {
         let Some(binding) = owner.binding() else {
             return;
         };
+        let Some((event_peer, event_generation)) = self.peer_event_generation else {
+            return;
+        };
         if owner.generation != generation
             || owner.session.owner_app != app_id
             || binding.peer != peer
         {
             return;
         }
-        let original_transport = self.peer_event_generation == Some((peer, binding.generation));
+        let original_transport = (event_peer, event_generation) == (peer, binding.generation);
         let terminal_replay = matches!(&event, WireEvent::Abort | WireEvent::Settled { .. })
-            && self
-                .peer_event_generation
-                .is_some_and(|(event_peer, event_generation)| {
-                    event_peer == peer
-                        && self.controlled.tables().capabilities.get(&peer)
-                            == Some(&(event_generation, true))
-                });
+            && event_peer == peer
+            && self.controlled.tables().capabilities.get(&peer) == Some(&(event_generation, true));
         if !original_transport && !terminal_replay {
             return;
         }
@@ -885,7 +888,7 @@ impl CenteralService {
                         let owner = owner.clone();
                         let reply_binding = PeerBinding {
                             peer,
-                            generation: self.peer_event_generation.unwrap().1,
+                            generation: event_generation,
                         };
                         self.controlled.tasks.spawn(async move {
                             let _delivery = delivery;
@@ -4212,7 +4215,6 @@ mod tests {
             {
                 return Err("normal raw forward close failed".into());
             }
-            source.relay_tasks.join().await;
             let mut byte = [0; 1];
             let eof = host_socket.read(&mut byte);
             tokio::pin!(eof);
@@ -4225,7 +4227,6 @@ mod tests {
             if bytes_read != 0 {
                 return Err("raw endpoint received unexpected data instead of normal close".into());
             }
-            services[1].relay_tasks.join().await;
             if source.local_forwards.lock().await.contains_key(&forward.id)
                 || source
                     .tunnel_inputs
@@ -4235,10 +4236,6 @@ mod tests {
             {
                 return Err("closed forward retained its local task/input".into());
             }
-            let rebound = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, forward.port))
-                .await
-                .map_err(|error| format!("normal close retained listener: {error}"))?;
-            drop(rebound);
             let account_scope = source
                 .open_local_tcp_forward(
                     "owned.raw-forward",
@@ -4247,8 +4244,10 @@ mod tests {
                     false,
                 )
                 .await;
-            if !matches!(account_scope, Response::Error { code, .. } if code == "not_connected") {
-                return Err("account-scoped validation was weakened for own devices".into());
+            if !matches!(&account_scope, Response::Error { code, .. } if code == "not_connected") {
+                return Err(format!(
+                    "expected not_connected for account-scoped fallback: {account_scope:?}"
+                ));
             }
             {
                 let mut state = source.state.lock().await;
@@ -4265,6 +4264,14 @@ mod tests {
             {
                 return Err("revoked linked device was admitted".into());
             }
+            // Joining closes the roster to future admissions. Exercise both
+            // ACL denials above while raw forwards can still be requested.
+            source.relay_tasks.join().await;
+            services[1].relay_tasks.join().await;
+            let rebound = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, forward.port))
+                .await
+                .map_err(|error| format!("normal close retained listener: {error}"))?;
+            drop(rebound);
             Ok::<(), String>(())
         })
         .await;

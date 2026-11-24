@@ -417,23 +417,26 @@ impl CenteralService {
             }
             let mut updated = record.clone();
             updated.closure_basis = Some(basis);
-            state
+            let namespace = state
                 .unregister_operations
                 .get_mut(app)
-                .expect("validated app namespace")
-                .get_mut(&operation.namespace)
-                .expect("validated operation namespace")
+                .and_then(|all| all.get_mut(&operation.namespace))
+                .ok_or_else(|| {
+                    error(
+                        "operation_state",
+                        "Unregister operation namespace is missing",
+                    )
+                })?;
+            let previous = namespace.clone();
+            namespace
                 .operations
                 .insert(operation.sequence, updated.clone());
             if let Err(failure) = self.persist(state) {
                 state
                     .unregister_operations
-                    .get_mut(app)
-                    .expect("validated app namespace")
-                    .get_mut(&operation.namespace)
-                    .expect("validated operation namespace")
-                    .operations
-                    .insert(operation.sequence, record);
+                    .entry(app.into())
+                    .or_default()
+                    .insert(operation.namespace.clone(), previous);
                 return Err(error("storage", &failure.to_string()));
             }
             return Ok(updated);
@@ -491,7 +494,7 @@ impl CenteralService {
         capacity(state, app, namespace_id, false)?;
         let had_app = state.unregister_operations.contains_key(app);
         let all = state.unregister_operations.entry(app.into()).or_default();
-        let had_namespace = all.contains_key(namespace_id);
+        let previous = all.get(namespace_id).cloned();
         let namespace = all
             .entry(namespace_id.into())
             .or_insert_with(|| AppUnregisterNamespace {
@@ -499,32 +502,18 @@ impl CenteralService {
                 retired_through: 0,
                 operations: BTreeMap::new(),
             });
-        let previous_floor = namespace.retired_through;
-        let keys: Vec<u64> = namespace
+        namespace
             .operations
-            .range(..=through)
-            .map(|(sequence, _)| *sequence)
-            .collect();
-        let removed: Vec<_> = keys
-            .into_iter()
-            .filter_map(|sequence| {
-                namespace
-                    .operations
-                    .remove(&sequence)
-                    .map(|record| (sequence, record))
-            })
-            .collect();
+            .retain(|sequence, _| *sequence > through);
         namespace.retired_through = through;
         if let Err(failure) = self.persist(state) {
-            let all = state
-                .unregister_operations
-                .get_mut(app)
-                .expect("inserted app namespace");
-            if had_namespace {
-                let namespace = all.get_mut(namespace_id).expect("inserted namespace");
-                namespace.retired_through = previous_floor;
-                namespace.operations.extend(removed);
-            } else {
+            if let Some(previous) = previous {
+                state
+                    .unregister_operations
+                    .entry(app.into())
+                    .or_default()
+                    .insert(namespace_id.into(), previous);
+            } else if let Some(all) = state.unregister_operations.get_mut(app) {
                 all.remove(namespace_id);
             }
             if !had_app {

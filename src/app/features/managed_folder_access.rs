@@ -203,7 +203,8 @@ pub(super) fn view<'a>(
     let control = |id: String, label: &str, message: Option<Message>| {
         semantic_adapter::control(ui, state, owner, id, label, message)
     };
-    let Some((saved, groups)) = snapshot(ui, state, item) else {
+    let (Some((saved, groups)), Some(request)) = (snapshot(ui, state, item), request(state, item))
+    else {
         let detail = ui
             .folder_access
             .as_ref()
@@ -221,7 +222,6 @@ pub(super) fn view<'a>(
         .spacing(4)
         .into();
     };
-    let request = request(state, item).expect("snapshot validates the exact request");
     let shared = groups
         .iter()
         .filter(|group| included(group, request) == 3)

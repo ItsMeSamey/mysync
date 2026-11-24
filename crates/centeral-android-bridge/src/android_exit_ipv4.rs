@@ -298,6 +298,61 @@ fn udp(src: SocketAddrV4, dst: SocketAddrV4, payload: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use centeral_sdk::protocol::SessionPeerRecord;
+    use centeral_sdk::vpn::{DnsServiceCapability, ExitNodeGrant};
+    use centeral_sdk::vpn_packet_lane::{
+        IncomingVpnPacketAdmission, IncomingVpnPacketApproval, VERSION,
+    };
+
+    // Match the typed incoming lane used by android_exit_flows: the grant belongs
+    // to the remote peer, while the approval records the local Provider account.
+    fn binding(network: ExitNetwork) -> IncomingVpnPacketBinding {
+        let peer = SessionPeerRecord {
+            session_id: "owned".into(),
+            account_public_key: "22".repeat(32),
+            device_id: "33".repeat(32),
+            initiated_by_local: false,
+        };
+        IncomingVpnPacketBinding {
+            version: VERSION,
+            admission: IncomingVpnPacketAdmission {
+                admission_id: "44".repeat(16),
+                approval: IncomingVpnPacketApproval {
+                    account_public_key: "11".repeat(32),
+                    session_id: peer.session_id.clone(),
+                    peer: peer.clone(),
+                    grant: ExitNodeGrant {
+                        grant_id: "owned".into(),
+                        account_public_key: peer.account_public_key,
+                        device_id: peer.device_id,
+                        expires_at_unix_seconds: 100,
+                        destination_policy: ExitDestinationPolicy::InternetOnly,
+                        dns_service: network.dns_service.clone(),
+                    },
+                    network,
+                },
+            },
+            handshake_nonce: "55".repeat(16),
+            access: ExitDestinationPolicy::InternetOnly,
+            after_sequence: 1,
+        }
+    }
+
+    fn system_dns_binding() -> (IncomingVpnPacketBinding, SocketAddrV4, SocketAddrV4) {
+        let client = "100.90.0.2:43210".parse::<SocketAddrV4>().unwrap();
+        let resolver = "100.90.0.1:53".parse::<SocketAddrV4>().unwrap();
+        let network = ExitNetwork {
+            mtu: MTU,
+            ipv4: *client.ip(),
+            ipv6: None,
+            dns: vec![(*resolver.ip()).into()],
+            dns_service: Some(DnsServiceCapability::android_system_proxy(*resolver.ip())),
+        };
+        (binding(network), client, resolver)
+    }
+
+    const DNS_QUERY: &[u8] =
+        b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
 
     fn scope() -> (Ipv4ExitPolicy, SocketAddrV4, SocketAddrV4) {
         let client = "100.90.0.2:43210".parse::<SocketAddrV4>().unwrap();
@@ -310,12 +365,7 @@ mod tests {
             dns_service: None,
         };
         (
-            Ipv4ExitPolicy {
-                network,
-                expiry: 100,
-                system_dns: None,
-                protected: BTreeSet::new(),
-            },
+            Ipv4ExitPolicy::new(&binding(network), BTreeSet::new()).unwrap(),
             client,
             public,
         )
@@ -454,5 +504,267 @@ mod tests {
             policy.reply_for(&udp(private, client, b"x"), key, 99),
             Err(PacketError::Scope)
         );
+    }
+    #[test]
+    fn constructor_admits_only_approved_system_dns_and_preserves_return_flow_scope() {
+        let (binding, client, resolver) = system_dns_binding();
+        binding.validate().unwrap();
+        let policy = Ipv4ExitPolicy::new(&binding, BTreeSet::new()).unwrap();
+        assert_eq!(policy.system_dns_endpoint(), Some(*resolver.ip()));
+        assert!(policy.check_system_dns_live(99).is_ok());
+        let query = udp(client, resolver, DNS_QUERY);
+        let request = policy.ingress(&query, 99).unwrap();
+        assert_eq!(request.key.client, client);
+        assert_eq!(request.key.destination, resolver);
+        assert_eq!(request.key.transport, Transport::Udp);
+        assert_eq!(&request.transport_bytes[UDP_HEADER..], DNS_QUERY);
+        assert!(policy.system_dns_ingress(&query, 99));
+        assert!(policy.check_system_dns_reply(&query, 99).is_err());
+
+        let mut answer = DNS_QUERY.to_vec();
+        answer[2..4].copy_from_slice(&[0x81, 0x83]); // QR, NXDOMAIN; retain the question.
+        let reply = policy.udp_reply(request.key, &answer, 99).unwrap();
+        assert!(policy.check_system_dns_reply(&reply, 99).is_ok());
+        assert_eq!(policy.reply_for(&reply, request.key, 99), Ok(()));
+        assert!(!policy.system_dns_ingress(&reply, 99));
+
+        // Packet scope is not conntrack: a second nonzero client port is valid
+        // DNS traffic, but cannot satisfy the first request's exact return tuple.
+        let other_client = SocketAddrV4::new(*client.ip(), client.port() + 1);
+        let other_reply = udp(resolver, other_client, &answer);
+        assert!(policy.check_system_dns_reply(&other_reply, 99).is_ok());
+        assert_eq!(
+            policy.reply_for(&other_reply, request.key, 99),
+            Err(PacketError::OriginalFlow)
+        );
+    }
+
+    #[test]
+    fn constructed_system_dns_rejects_other_clients_ports_and_remote_endpoints() {
+        let (binding, client, resolver) = system_dns_binding();
+        let policy = Ipv4ExitPolicy::new(&binding, BTreeSet::new()).unwrap();
+        for (source, destination) in [
+            ("100.90.0.3:43210".parse().unwrap(), resolver),
+            (SocketAddrV4::new(*client.ip(), 0), resolver),
+            (client, SocketAddrV4::new(*resolver.ip(), 0)),
+            (client, SocketAddrV4::new(*resolver.ip(), 54)),
+            (client, "100.90.0.3:53".parse().unwrap()),
+            (client, "8.8.8.8:53".parse().unwrap()),
+            (client, "192.168.1.1:443".parse().unwrap()),
+        ] {
+            assert!(
+                policy
+                    .ingress(&udp(source, destination, DNS_QUERY), 99)
+                    .is_err()
+            );
+            assert!(!policy.system_dns_ingress(&udp(source, destination, DNS_QUERY), 99));
+            assert!(
+                policy
+                    .check_system_dns_reply(&udp(destination, source, DNS_QUERY), 99)
+                    .is_err()
+            );
+        }
+
+        // An ordinary public Internet flow remains usable, but is never DNS-proxy output.
+        let public = "8.8.8.8:443".parse().unwrap();
+        let query = udp(client, public, DNS_QUERY);
+        let request = policy.ingress(&query, 99).unwrap();
+        assert!(!policy.system_dns_ingress(&query, 99));
+        let reply = policy.udp_reply(request.key, DNS_QUERY, 99).unwrap();
+        assert_eq!(policy.reply_for(&reply, request.key, 99), Ok(()));
+        assert!(policy.check_system_dns_reply(&reply, 99).is_err());
+    }
+
+    #[test]
+    fn constructed_system_dns_expiry_blocks_ingress_liveness_and_reply_at_boundary() {
+        let (binding, client, resolver) = system_dns_binding();
+        let policy = Ipv4ExitPolicy::new(&binding, BTreeSet::new()).unwrap();
+        let query = udp(client, resolver, DNS_QUERY);
+        let key = policy.ingress(&query, 99).unwrap().key;
+        let reply = policy.udp_reply(key, DNS_QUERY, 99).unwrap();
+        for now in [100, 101, u64::MAX] {
+            assert!(!policy.system_dns_ingress(&query, now));
+            assert!(matches!(
+                policy.ingress(&query, now),
+                Err(PacketError::Scope)
+            ));
+            assert!(policy.check_system_dns_live(now).is_err());
+            assert!(policy.check_system_dns_reply(&reply, now).is_err());
+            assert_eq!(policy.reply_for(&reply, key, now), Err(PacketError::Scope));
+            assert_eq!(
+                policy.udp_reply(key, DNS_QUERY, now),
+                Err(PacketError::Scope)
+            );
+        }
+    }
+
+    #[test]
+    fn constructed_system_dns_rejects_malformed_packets_in_both_directions() {
+        let (binding, client, resolver) = system_dns_binding();
+        let policy = Ipv4ExitPolicy::new(&binding, BTreeSet::new()).unwrap();
+        for valid in [
+            udp(client, resolver, DNS_QUERY),
+            udp(resolver, client, DNS_QUERY),
+        ] {
+            let mut malformed = vec![
+                valid[..HEADER - 1].to_vec(),
+                valid[..valid.len() - 1].to_vec(),
+            ];
+            let mut checksum_error = valid.clone();
+            checksum_error[HEADER + UDP_HEADER] ^= 1;
+            malformed.push(checksum_error);
+            let mut length_error = valid.clone();
+            length_error[24..26].copy_from_slice(&8u16.to_be_bytes());
+            malformed.push(length_error);
+            let mut ip_checksum_error = valid.clone();
+            ip_checksum_error[10] ^= 1;
+            malformed.push(ip_checksum_error);
+            for (offset, value) in [(0, 0x60), (6, 0x20), (8, 0)] {
+                let mut packet = valid.clone();
+                packet[offset] = value;
+                packet[10..12].fill(0);
+                let sum = checksum(&packet[..HEADER], 0);
+                packet[10..12].copy_from_slice(&sum.to_be_bytes());
+                malformed.push(packet);
+            }
+            for packet in malformed {
+                assert!(!policy.system_dns_ingress(&packet, 99));
+                assert!(policy.check_system_dns_reply(&packet, 99).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn direct_dns_does_not_gain_system_proxy_authority() {
+        let (policy, client, resolver) = scope();
+        assert_eq!(policy.system_dns_endpoint(), None);
+        assert!(policy.check_system_dns_live(99).is_err());
+        let query = udp(client, resolver, DNS_QUERY);
+        let key = policy.ingress(&query, 99).unwrap().key;
+        assert!(!policy.system_dns_ingress(&query, 99));
+        let reply = policy.udp_reply(key, DNS_QUERY, 99).unwrap();
+        assert_eq!(policy.reply_for(&reply, key, 99), Ok(()));
+        assert!(policy.check_system_dns_reply(&reply, 99).is_err());
+    }
+
+    #[test]
+    fn constructor_rejects_protected_dns_and_retains_other_protected_hosts() {
+        let (direct, _, public) = scope();
+        let (system, client, resolver) = system_dns_binding();
+        for (binding, endpoint) in [
+            (binding(direct.network), *public.ip()),
+            (system.clone(), *resolver.ip()),
+        ] {
+            binding.validate().unwrap();
+            assert!(matches!(
+                Ipv4ExitPolicy::new(&binding, BTreeSet::from([endpoint])),
+                Err(PacketError::Scope)
+            ));
+        }
+        let remote = "8.8.8.8:443".parse::<SocketAddrV4>().unwrap();
+        let policy = Ipv4ExitPolicy::new(&system, BTreeSet::from([*remote.ip()])).unwrap();
+        assert!(policy.system_dns_ingress(&udp(client, resolver, DNS_QUERY), 99));
+        assert!(matches!(
+            policy.ingress(&udp(client, remote, DNS_QUERY), 99),
+            Err(PacketError::Scope)
+        ));
+        let original = ExitFlowKey {
+            client,
+            destination: remote,
+            transport: Transport::Udp,
+        };
+        assert_eq!(
+            policy.reply_for(&udp(remote, client, DNS_QUERY), original, 99),
+            Err(PacketError::Scope)
+        );
+    }
+
+    #[test]
+    fn constructor_requires_full_incoming_binding_and_original_dns_approval() {
+        type BindingChange = (&'static str, fn(&mut IncomingVpnPacketBinding));
+        let changes: &[BindingChange] = &[
+            ("version", |b| b.version += 1),
+            ("nonce", |b| b.handshake_nonce = "invalid".into()),
+            ("admission", |b| b.admission.admission_id.clear()),
+            ("local account", |b| {
+                b.admission.approval.account_public_key.clear()
+            }),
+            ("session", |b| {
+                b.admission.approval.peer.session_id = "other".into()
+            }),
+            ("incoming peer", |b| {
+                b.admission.approval.peer.initiated_by_local = true
+            }),
+            ("grant account", |b| {
+                b.admission.approval.grant.account_public_key = "66".repeat(32)
+            }),
+            ("grant device", |b| {
+                b.admission.approval.grant.device_id = "77".repeat(32)
+            }),
+            ("expanded access", |b| {
+                b.access = ExitDestinationPolicy::InternetAndPrivateNetworks
+            }),
+            ("missing DNS approval", |b| {
+                b.admission.approval.grant.dns_service = None
+            }),
+            ("empty resolvers", |b| {
+                b.admission.approval.network.dns.clear()
+            }),
+            ("substituted resolver", |b| {
+                b.admission.approval.network.dns[0] = Ipv4Addr::new(8, 8, 8, 8).into()
+            }),
+            ("client as DNS endpoint", |b| {
+                let approval = &mut b.admission.approval;
+                let endpoint = approval.network.ipv4;
+                let service = DnsServiceCapability::android_system_proxy(endpoint);
+                approval.network.dns = vec![endpoint.into()];
+                approval.network.dns_service = Some(service.clone());
+                approval.grant.dns_service = Some(service);
+            }),
+        ];
+        let (original, _, _) = system_dns_binding();
+        original.validate().unwrap();
+        for (name, change) in changes {
+            let mut binding = original.clone();
+            change(&mut binding);
+            assert!(binding.validate().is_err(), "{name}");
+            assert!(
+                matches!(
+                    Ipv4ExitPolicy::new(&binding, BTreeSet::new()),
+                    Err(PacketError::Scope)
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn constructor_rejects_sdk_valid_networks_outside_android_ipv4_profile() {
+        let (policy, _, _) = scope();
+        let original = binding(policy.network);
+        let mut larger_mtu = original.clone();
+        larger_mtu.admission.approval.network.mtu = 1400;
+        let mut dual_stack = original.clone();
+        dual_stack.admission.approval.network.ipv6 = Some("fd00::2".parse().unwrap());
+        let mut wider_grant = original.clone();
+        wider_grant.admission.approval.grant.destination_policy =
+            ExitDestinationPolicy::InternetAndPrivateNetworks;
+        let mut wider_access = wider_grant.clone();
+        wider_access.access = ExitDestinationPolicy::InternetAndPrivateNetworks;
+        for (name, binding) in [
+            ("larger MTU", larger_mtu),
+            ("IPv6", dual_stack),
+            ("wider original grant", wider_grant),
+            ("wider selected access", wider_access),
+        ] {
+            binding.validate().unwrap();
+            assert!(
+                matches!(
+                    Ipv4ExitPolicy::new(&binding, BTreeSet::new()),
+                    Err(PacketError::Scope)
+                ),
+                "{name}"
+            );
+        }
     }
 }

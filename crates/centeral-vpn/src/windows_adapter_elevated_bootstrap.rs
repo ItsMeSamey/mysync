@@ -55,7 +55,9 @@ impl Offer {
             return Err(rejected());
         }
         let bytes = data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let nibble = |byte| match byte {
                     b'0'..=b'9' => Ok(byte - b'0'),

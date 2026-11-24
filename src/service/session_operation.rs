@@ -407,10 +407,11 @@ impl CenteralService {
         state.sessions.push(session.clone());
         let event =
             push_event_with_rollback(&mut state, app_id, Event::SessionChanged(session.clone()));
-        let namespace_was_present = state
+        let previous_namespace = state
             .session_operations
             .get(app_id)
-            .is_some_and(|namespaces| namespaces.contains_key(&operation.namespace));
+            .and_then(|namespaces| namespaces.get(&operation.namespace))
+            .cloned();
         state
             .session_operations
             .entry(app_id.into())
@@ -420,18 +421,7 @@ impl CenteralService {
             .sessions
             .insert(operation.sequence, session.id.clone());
         if let Err(error) = local_integration::persist_session(self, &mut state, &session) {
-            if namespace_was_present {
-                state
-                    .session_operations
-                    .get_mut(app_id)
-                    .unwrap()
-                    .get_mut(&operation.namespace)
-                    .unwrap()
-                    .sessions
-                    .remove(&operation.sequence);
-            } else {
-                restore_namespace(&mut state, app_id, &operation.namespace, None);
-            }
+            restore_namespace(&mut state, app_id, &operation.namespace, previous_namespace);
             restore_new_session(
                 &mut state,
                 NewSessionRollback {

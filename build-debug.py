@@ -52,6 +52,24 @@ def require(command: str, help_text: str) -> str:
     return path
 
 
+def validate_source_checkout(os_name: str) -> None:
+    required = [
+        "../centeralsync/crates/centeralsync-core/Cargo.toml",
+        "../centeralssh/crates/centeralssh-core/Cargo.toml",
+        "../centeralssh/crates/centeralssh-host/Cargo.toml",
+        "../centeralssh/crates/process-wrap/Cargo.toml",
+    ]
+    if os_name == "android":
+        required.append("../centeralsync/android/feature/build.gradle.kts")
+    missing = [relative for relative in required if not (ROOT / relative).is_file()]
+    if missing:
+        fail("Missing sibling sources. Follow HANDOFF.md for the pinned checkouts:\n  "
+             + "\n  ".join(missing))
+    if os_name != "android" and not (ROOT / "assets/SpaceGrotesk.ttf").is_file():
+        fail("Missing assets/SpaceGrotesk.ttf. See README.md and run "
+             "scripts/prepare-source.py font with the FontTools environment.")
+
+
 def run(command: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None) -> None:
     print("+", " ".join(command), flush=True)
     subprocess.run(command, cwd=cwd, check=True, env=env)
@@ -577,6 +595,7 @@ def build_desktop(os_name: str, arch: str) -> list[Path]:
             [
                 "cargo",
                 "build",
+                "--locked",
                 "--target",
                 target,
                 "--no-default-features",
@@ -642,6 +661,7 @@ def main() -> None:
     )
     global BUILD_ARCH
     BUILD_ARCH = arch
+    validate_source_checkout(args.target)
     artifacts = [build_android()] if args.target == "android" else build_desktop(args.target, arch)
     for artifact in artifacts:
         if not artifact.exists():

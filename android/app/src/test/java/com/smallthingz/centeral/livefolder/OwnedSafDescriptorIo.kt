@@ -107,7 +107,7 @@ class OwnedSafDescriptorShadowLinux : ShadowLinux() {
 }
 
 @Implements(ParcelFileDescriptor::class)
-class OwnedSafDescriptorShadowPfd : ShadowParcelFileDescriptor() {
+open class OwnedSafDescriptorShadowPfd : ShadowParcelFileDescriptor() {
     @RealObject private lateinit var descriptor: ParcelFileDescriptor
 
     // A modeled pipe has no known descriptor size. Exposing its regular backing-file
@@ -120,3 +120,10 @@ class OwnedSafDescriptorShadowPfd : ShadowParcelFileDescriptor() {
     @Implementation
     protected fun checkError() = OwnedSafDescriptorIo.checkError(descriptor)
 }
+
+// ContentResolver creates this PFD subclass around the provider's original descriptor.
+// Robolectric 4.15.1 invalidates shadow creators by the explicitly mapped class name;
+// changing only the superclass leaves a previously used wrapper's default creator cached.
+// Map the wrapper too, preserving the inherited real PFD wrapping and close behavior.
+@Implements(className = "android.content.ContentResolver\$ParcelFileDescriptorInner", isInAndroidSdk = false)
+class OwnedSafDescriptorShadowResolverPfd : OwnedSafDescriptorShadowPfd()

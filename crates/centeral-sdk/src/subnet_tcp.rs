@@ -251,10 +251,6 @@ impl<A: FlowAuthority, S: FlowStream> TcpFlow<A, S> {
         }
         result
     }
-    #[cfg(test)]
-    pub(super) fn pending_return(&self) -> bool {
-        !self.dev.0.tx.is_empty()
-    }
     pub fn drained(&self) -> bool {
         self.sockets.get::<tcp::Socket>(self.tcp).state() == tcp::State::Closed
             && self.dev.0.tx.is_empty()

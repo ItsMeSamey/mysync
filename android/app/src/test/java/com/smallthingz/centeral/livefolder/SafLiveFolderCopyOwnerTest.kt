@@ -31,7 +31,8 @@ import org.robolectric.shadows.ShadowContentResolver
  * Robolectric READ grant. Native admission, physical SAF and remote output remain separate. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, manifest = Config.NONE,
-    shadows = [OwnedSafDescriptorShadowLinux::class, OwnedSafDescriptorShadowPfd::class])
+    shadows = [OwnedSafDescriptorShadowLinux::class, OwnedSafDescriptorShadowPfd::class,
+        OwnedSafDescriptorShadowResolverPfd::class])
 class SafLiveFolderCopyOwnerTest {
     @Test fun descriptorStaysOpenAcrossSequentialReadsAndClosesBeforeVerifiedCompletion() = fixture { f ->
         val before = f.grants()
@@ -149,7 +150,11 @@ class SafLiveFolderCopyOwnerTest {
             check(offMain { request.awaitJoined(5_000) })
             return (request.result() as SafLiveFolderResult.Directory).entries.single().handle
         }
-        fun open() = (run(SafLiveFolderOperation.OpenCopy(item())) as SafCopyResult.Opened).descriptor
+        fun open(): SafCopyDescriptor {
+            val outcome = run(SafLiveFolderOperation.OpenCopy(item()))
+            assertTrue("Copy must open the provider descriptor; received $outcome", outcome is SafCopyResult.Opened)
+            return (outcome as SafCopyResult.Opened).descriptor
+        }
         fun run(operation: SafLiveFolderOperation): SafCopyResult {
             val request = copy.start(permit, operation)
             check(offMain { request.awaitJoined(5_000) })

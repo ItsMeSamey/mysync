@@ -152,9 +152,18 @@ class LocalIntegrationTransportPolicyTest {
         val policyJson = LocalPermissionCodec.policy(old)
         assertFalse(policyJson.has("connection_rules")); assertFalse(policyJson.has("publication_rules"))
         val state = LocalPermissionState(2, listOf(LocalGrantEntry(old, false, owner.providerGeneration)))
-        val root = JSONObject(LocalPermissionCodec.encode(state)).put("version", 1)
-        val restored = LocalPermissionCodec.decode(root.toString()).entries.single().policy
+        // Version 1 entries predate before_connection_reduction. Construct that actual
+        // wire shape independently of the current encoder, which writes version 4.
+        val root = JSONObject().put("version", 1).put("next_revision", 2)
+            .put("entries", JSONArray().put(JSONObject().put("policy", policyJson).put("pending", false)
+                .put("applied_provider_generation", owner.providerGeneration)))
+            .put("requests", JSONArray())
+        val decoded = LocalPermissionCodec.decode(root.toString())
+        assertEquals(state, decoded)
+        val restored = decoded.entries.single().policy
         assertEquals(old, restored); denied(restored, session())
+        val mislabeledCurrent = JSONObject(LocalPermissionCodec.encode(state)).put("version", 1)
+        assertThrows(IllegalStateException::class.java) { LocalPermissionCodec.decode(mislabeledCurrent.toString()) }
         assertThrows(IllegalArgumentException::class.java) { old.copy(scopes = old.scopes + LocalIntegrationScope.UseConnections) }
     }
 

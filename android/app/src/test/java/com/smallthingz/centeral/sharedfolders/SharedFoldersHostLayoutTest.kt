@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
@@ -26,11 +27,13 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.unit.Density
 import com.smallthingz.centeral.CenteralTheme
+import com.smallthingz.centeral.OwnedComposeFixture
 import com.smallthingz.centeral.ThemeMode
 import com.smallthingz.centeral.transfer.FileTransfersWorkspace
 import com.smallthingz.centeral.transfer.FilesPane
 import com.smallthingz.centeral.transfer.FilesTabInputEpoch
 import com.smallthingz.centeral.transfer.LocalFilesTabInputEpoch
+import com.smallthingz.centeral.transfer.OwnedTransferRuntimeFixture
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
@@ -41,6 +44,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -74,11 +78,16 @@ class SharedFoldersHostLayoutTest {
         val epoch = FilesTabInputEpoch()
         val visible = mutableListOf<Boolean>()
         val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+        val composition = OwnedComposeFixture(controller.get(), "Shared folders host")
+        val transfers = OwnedTransferRuntimeFixture(RuntimeEnvironment.getApplication())
         val previousTouch = ShadowWindowManagerGlobal.getInTouchMode()
         val previousPause = ShadowChoreographer.isPaused()
         val previousDelay = ShadowChoreographer.getFrameDelay()
         val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
         var compose: ComposeView? = null
+        var composedRecovery: SharedFoldersColdRecovery? = null
+        var compositionUpdates = 0
+        var primaryFailure: Throwable? = null
         var measuredWidth = 960
         var measuredHeight = 720
         fun windows(): List<View> = listOf(controller.get().window.decorView) +
@@ -111,25 +120,39 @@ class SharedFoldersHostLayoutTest {
             runCatching { onFailure?.invoke(lastReadyException) }.onFailure {
                 println("NOTICE_FAILURE_RECORD_ERROR ${it.javaClass.name}: ${it.message?.take(300)}")
             }
-            fail("Shared folders host did not settle: $label")
+            val rendered = runCatching { nodes().filter { it.config.contains(SemanticsProperties.Text) }.take(16).map {
+                "id=${it.id},text=${it.config[SemanticsProperties.Text].joinToString { text -> text.text }.take(160)}," +
+                    "bounds=${it.boundsInRoot}"
+            } }.getOrElse { listOf("semanticsFailure=${it.javaClass.simpleName}") }
+            fail("Shared folders host did not settle: $label; requestedRecovery=${coldRecovery.value != null}," +
+                "composedRecovery=${composedRecovery != null},sameRecovery=${composedRecovery === coldRecovery.value}," +
+                "compositionUpdates=$compositionUpdates,requestedPane=${requested.value},visibility=${visible.takeLast(4)}; " +
+                "${composition.diagnostics()}; rendered=$rendered; " +
+                "lastPredicateFailure=${lastReadyException?.javaClass?.simpleName}:${lastReadyException?.message?.take(240)}")
         }
         try {
+            transfers.acquire()
             instrumentation.setInTouchMode(false)
             ShadowChoreographer.setPaused(true); ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
             controller.setup().visible()
-            compose = ComposeView(controller.get()).apply { setContent {
-                val baseDensity = LocalDensity.current
-                CompositionLocalProvider(LocalSharedFoldersHost provides host.value, LocalFilesTabInputEpoch provides epoch,
-                    LocalDensity provides Density(baseDensity.density, noticeFontScale.value)) {
-                    CenteralTheme(noticeTheme.value) { Surface(Modifier.fillMaxSize()) {
-                        FileTransfersWorkspace(accountName = { it }, deviceName = { it.deviceId },
-                            folderSync = { controls -> Column { controls?.invoke(); Text("Original Folder sync body") } },
-                            appFolders = { Text("Original App folders body") }, onOpenDevices = {}, onOpenPeople = {},
-                            requestedPane = requested.value, onPaneOpened = { requested.value = null },
-                            onFolderSyncVisibilityChanged = { visible += it }, coldRecovery = coldRecovery.value)
-                    } }
+            compose = ComposeView(controller.get()).apply {
+                composition.install(this)
+                setContent {
+                    val baseDensity = LocalDensity.current
+                    val recovery = coldRecovery.value
+                    SideEffect { composedRecovery = recovery; compositionUpdates++ }
+                    CompositionLocalProvider(LocalSharedFoldersHost provides host.value, LocalFilesTabInputEpoch provides epoch,
+                        LocalDensity provides Density(baseDensity.density, noticeFontScale.value)) {
+                        CenteralTheme(noticeTheme.value) { Surface(Modifier.fillMaxSize()) {
+                            FileTransfersWorkspace(accountName = { it }, deviceName = { it.deviceId },
+                                folderSync = { controls -> Column { controls?.invoke(); Text("Original Folder sync body") } },
+                                appFolders = { Text("Original App folders body") }, onOpenDevices = {}, onOpenPeople = {},
+                                requestedPane = requested.value, onPaneOpened = { requested.value = null },
+                                onFolderSyncVisibilityChanged = { visible += it }, coldRecovery = recovery)
+                        } }
+                    }
                 }
-            } }
+            }
             controller.get().setContentView(compose)
             frame("default Folder sync") { tab("Folder sync").config[SemanticsProperties.Selected] && visible.lastOrNull() == true }
             val labels = listOf("Folder sync", "Send files", "App folders")
@@ -508,10 +531,25 @@ class SharedFoldersHostLayoutTest {
             assertEquals(originalIds, labels.associateWith { tab(it).id })
             assertNull(shadowOf(controller.get()).peekNextStartedActivity())
             assertNull(shadowOf(controller.get()).lastRequestedPermission)
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
         } finally {
-            compose?.disposeComposition(); controller.pause().stop().destroy(); shadowOf(Looper.getMainLooper()).idle()
-            instrumentation.setInTouchMode(previousTouch)
-            ShadowChoreographer.setPaused(previousPause); ShadowChoreographer.setFrameDelay(previousDelay)
+            var cleanupFailure: Throwable? = null
+            for (cleanup in listOf<() -> Unit>(
+                { compose?.disposeComposition() },
+                { controller.close() },
+                { composition.close() },
+                { shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS) },
+                { transfers.close() },
+                { instrumentation.setInTouchMode(previousTouch) },
+                { ShadowChoreographer.setPaused(previousPause) },
+                { ShadowChoreographer.setFrameDelay(previousDelay) },
+            )) try { cleanup() } catch (failure: Throwable) {
+                val previous = cleanupFailure
+                if (previous == null) cleanupFailure = failure else previous.addSuppressed(failure)
+            }
+            cleanupFailure?.let { failure -> primaryFailure?.addSuppressed(failure) ?: throw failure }
         }
     }
 }

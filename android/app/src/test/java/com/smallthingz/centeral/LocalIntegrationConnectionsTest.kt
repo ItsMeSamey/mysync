@@ -68,6 +68,7 @@ class LocalIntegrationConnectionsTest {
         val paused = org.robolectric.shadows.ShadowChoreographer.isPaused()
         val delay = org.robolectric.shadows.ShadowChoreographer.getFrameDelay()
         var host: ComposeView? = null
+        val composition = OwnedComposeFixture(controller.get(), "PermissionReview")
         var primaryFailure: Throwable? = null
         var mutations = 0
         var dismissals = 0
@@ -88,9 +89,10 @@ class LocalIntegrationConnectionsTest {
         fun text(label: String) = all().first { hasText(it, label) }
         fun action(label: String) = all().single { hasText(it, label) && it.config.contains(SemanticsActions.OnClick) }
         fun click(label: String) { assertTrue(requireNotNull(action(label).config[SemanticsActions.OnClick].action).invoke()) }
-        fun frame(description: String, ready: () -> Boolean) {
+        fun frame(description: String, diagnostics: (() -> String)? = null, ready: () -> Boolean) {
             val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
             do {
+                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(16, java.util.concurrent.TimeUnit.MILLISECONDS)
                 val views = listOf(controller.get().window.decorView) +
                     org.robolectric.shadows.ShadowDialog.getShownDialogs().filter { it.isShowing }.mapNotNull { it.window?.decorView }
@@ -103,7 +105,8 @@ class LocalIntegrationConnectionsTest {
                 if (ready()) return
                 Thread.sleep(2)
             } while (System.nanoTime() < deadline)
-            fail("Permission review did not reach $description; no layout/focus pass established")
+            fail("Permission review did not reach $description; no layout/focus pass established; " +
+                "${composition.diagnostics()}; ${diagnostics?.invoke().orEmpty()}")
         }
         fun scrollNode() = all().single { it.config.contains(SemanticsActions.ScrollBy) &&
             it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
@@ -140,7 +143,9 @@ class LocalIntegrationConnectionsTest {
                 val expectedScroll = java.lang.Math.round((beforeScroll + delta).coerceIn(0f, range.maxValue())).toFloat()
                 observations += observe("before$attempt,requestedDelta=$delta,expectedScroll=$expectedScroll")
                 assertTrue(requireNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, delta))
-                frame("scroll to $label") {
+                frame("scroll to $label", diagnostics = {
+                    (observations + observe("timeout$attempt,expectedScroll=$expectedScroll")).joinToString("; ")
+                }) {
                     scrollNode().config[SemanticsProperties.VerticalScrollAxisRange].value() == expectedScroll
                 }
                 observations += observe("after$attempt")
@@ -250,6 +255,7 @@ class LocalIntegrationConnectionsTest {
             org.robolectric.RuntimeEnvironment.setFontScale(fontScale)
             val activity = controller.setup().visible().get()
             host = ComposeView(activity).also { view ->
+                composition.install(view)
                 activity.setContentView(view)
                 view.setContent {
                     CenteralTheme(if (width > height) ThemeMode.Dark else ThemeMode.Light) {
@@ -472,11 +478,20 @@ class LocalIntegrationConnectionsTest {
             assertEquals(selectedRules, requireNotNull(saved.value).policy.connectionRules)
             assertEquals(emptySet<LocalIntegrationScope>(), requireNotNull(saved.value).policy.scopes)
             assertEquals(0, mutations)
+            // The toggle exercise normalizes overlapping rules in the unsaved draft.
+            // A fresh review must start from the original saved rules to test an unchanged,
+            // disabled removal-only footer rather than carrying that edited draft forward.
+            val unchangedSavedReview = largeSaved.copy(policy = largeSaved.policy.copy(revision = 5))
+            saved.value = unchangedSavedReview
+            review.value = review.value.copy(expectedRevision = unchangedSavedReview.policy.revision)
             allowGrant.value = false
             frame("large original selection remains visible in unavailable saved review") {
                 all().any { hasText(it, principal.packageName) } && all().any { hasText(it, countSummary) } &&
-                    action("Save permissions").config.contains(SemanticsProperties.Disabled)
+                    all().any { hasText(it, "Save removals") } &&
+                    action("Save removals").config.contains(SemanticsProperties.Disabled)
             }
+            assertFalse(all().any { hasText(it, "Save permissions") })
+            assertEquals(selectedRules, requireNotNull(saved.value).policy.connectionRules)
             reveal("Target details")
             assertTrue(visible("Target details"))
             reveal(largeOutgoingLabel)
@@ -490,19 +505,21 @@ class LocalIntegrationConnectionsTest {
                     summary.size.width > 0 && summary.size.height > 0 && summary.positionInRoot.x >= 0 &&
                     summary.positionInRoot.x + summary.size.width <= width && summary.positionInRoot.y >= 0 &&
                     summary.positionInRoot.y + summary.size.height <= viewport.top &&
-                    listOf("Cancel", "Save permissions").all { label ->
+                    listOf("Cancel", "Save removals").all { label ->
                         val bounds = action(label).boundsInRoot
                         bounds.width > 0 && bounds.height > 0 && bounds.left >= 0 && bounds.right <= width &&
                             bounds.top >= viewport.bottom && bounds.bottom <= height
-                    } && action("Save permissions").config.contains(SemanticsProperties.Disabled)
+                    } && action("Save removals").config.contains(SemanticsProperties.Disabled)
                 if (ready) stableFrames++ else stableFrames = 0
                 stableFrames >= 3
             }
             captureDialog("app-permissions-rules")
+            assertEquals(unchangedSavedReview, saved.value)
             assertEquals(0, mutations)
             click("Cancel")
             frame("normal cancellation") { org.robolectric.shadows.ShadowDialog.getShownDialogs().none { it.isShowing } }
             assertEquals(1, dismissals)
+            assertEquals(unchangedSavedReview, saved.value)
             assertEquals(0, mutations)
         } catch (failure: Throwable) {
             primaryFailure = failure
@@ -510,7 +527,8 @@ class LocalIntegrationConnectionsTest {
         } finally {
             var cleanupFailure: Throwable? = null
             for (cleanup in listOf<() -> Unit>(
-                { controller.close() }, { host?.disposeComposition() },
+                { host?.disposeComposition() }, { controller.close() },
+                { composition.close() },
                 { org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(16, java.util.concurrent.TimeUnit.MILLISECONDS) },
                 { org.robolectric.shadows.ShadowChoreographer.setFrameDelay(delay) },
                 { org.robolectric.shadows.ShadowChoreographer.setPaused(paused) },

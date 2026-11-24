@@ -676,6 +676,12 @@ fn device_mesh_review_and_cleanup_are_reachable_without_poll_focus_churn() {
         let visible = |bounds: Rectangle| Rectangle { x: bounds.x - offset.x, y: bounds.y - offset.y, ..bounds };
         let ipv4 = unified_control(&both, &copy_ipv4_id);
         let dns = unified_control(&both, &copy_hostname_id);
+        let wide = size.width == 1280.0;
+        assert_eq!(device_inspection::wide(&names_state), wide);
+        if wide {
+            assert!((ipv4.x + ipv4.width - dns.x - dns.width).abs() <= 1.0,
+                "wide Copy actions share the inspector's trailing edge");
+        }
         let _ = files_render_capture(&mut harness, &names_state, 1,
             &format!("device-mesh-dual-address-anchored-light-{}x{}.rgba", size.width as u32, size.height as u32));
         for (caption, control, copy, value) in [("IPv4 address", ipv4, "Copy IPv4 address", address.to_string()),
@@ -685,11 +691,30 @@ fn device_mesh_review_and_cleanup_are_reachable_without_poll_focus_churn() {
             assert!(control.height >= 32.0, "the complete Copy hit area remains visible");
             let label = both.texts.iter().find(|(label, bounds)| label == caption
                 && bounds.x >= content.x && bounds.x < content.x + content.width).unwrap().1;
-            assert!(label.x + label.width <= control.x && (label.y + label.height / 2.0 - control.y - control.height / 2.0).abs() <= 1.0,
-                "the label and its own Copy action share a row: {label:?} {control:?}");
             let value = both.texts.iter().find(|(text, bounds)| text == &value
                 && bounds.x >= content.x && bounds.x < content.x + content.width).unwrap().1;
-            assert!(value.y >= control.y + control.height - 0.5, "complete value follows its label and control");
+            assert!(label.x + label.width <= control.x, "caption stays before its own Copy action");
+            if wide && caption == "IPv4 address" {
+                // The wide inspector puts the value above its caption, with
+                // Copy centered beside that complete two-line block.
+                assert!(value.y + value.height <= label.y + 0.5);
+                assert!((value.x - label.x).abs() <= 1.0);
+                assert!(value.x + value.width <= control.x);
+                let block_center = (value.y + label.y + label.height) / 2.0;
+                assert!((block_center - control.y - control.height / 2.0).abs() <= 1.0,
+                    "wide IPv4 block and Copy align: {value:?} {label:?} {control:?}");
+            } else {
+                assert!((label.y + label.height / 2.0 - control.y - control.height / 2.0).abs() <= 1.0,
+                    "caption and Copy share a row: {label:?} {control:?}");
+                if wide {
+                    assert!(value.y + value.height <= control.y + 0.5,
+                        "wide hostname uses the full line above its caption and Copy");
+                } else {
+                    assert!(value.y >= control.y + control.height - 0.5,
+                        "compact value follows its caption and Copy");
+                }
+            }
+            unified_visible(visible(label), *viewport, caption);
             unified_visible(visible(value), *viewport, "full address or hostname");
         }
         assert_eq!(both.focused, [Id::from(copy_ipv4_id.clone())]);

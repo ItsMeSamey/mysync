@@ -103,6 +103,78 @@ async fn observed_entries(
     }
 }
 
+// Entry history and file objects replicate independently. Observe the exact
+// finite payloads through ordinary authorized reads before this success-only
+// fixture runs an engine once; never retry sync or supply missing objects.
+async fn observed_inputs(
+    source: &Client,
+    target: &Client,
+    set: &SyncSet,
+    inputs: &[(&str, &[u8])],
+    deadline: Instant,
+) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct PublishedEntry {
+        path: String,
+        entry: centeralsync_core::ManifestEntry,
+    }
+
+    observed_entries(source, target, set, deadline).await?;
+    admitted(deadline)?;
+    let blocks = source
+        .log_read(&format!("sync/{}/entries", set.id), 0, 100)
+        .await
+        .map_err(|error| error.to_string())?;
+    check(
+        !blocks.is_empty() && blocks.len() < 100 && !inputs.is_empty(),
+        "owned payload history is outside the finite fixture bound",
+    )?;
+    let records = blocks
+        .iter()
+        .map(|block| serde_json::from_slice::<PublishedEntry>(block).map_err(|error| error.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    let files = format!("sync/{}/files", set.id);
+    for &(path, expected) in inputs {
+        let hash = hex::encode(Sha256::digest(expected));
+        let mut matches = records.iter().filter(|record| {
+            record.path == path && !record.entry.deleted && record.entry.content_hash == hash
+        });
+        let entry = &matches.next().ok_or("exact published input absent")?.entry;
+        check(
+            matches.next().is_none()
+                && entry.size == expected.len() as u64
+                && (1..100).contains(&entry.chunks),
+            "published input is ambiguous or outside the finite fixture bound",
+        )?;
+        let object = entry.object_key.as_ref().ok_or("published object absent")?;
+        let mut bytes = Vec::with_capacity(expected.len());
+        for index in 0..entry.chunks {
+            let key = format!(".centeralsync/objects/{object}/{index:08}");
+            loop {
+                admitted(deadline).map_err(|error| format!("{error}: {path}, chunk {index}"))?;
+                if let Some(chunk) = target
+                    .file_get(&files, &key)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    check(
+                        chunk.len() <= expected.len().saturating_sub(bytes.len()),
+                        "replicated input exceeds its exact expected size",
+                    )?;
+                    bytes.extend_from_slice(&chunk);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        check(
+            bytes == expected && hex::encode(Sha256::digest(&bytes)) == hash,
+            "replicated input differs from its exact expected bytes and SHA-256",
+        )?;
+    }
+    Ok(())
+}
+
 async fn run(engine: &mut SyncEngine, set: &SyncSet, deadline: Instant) -> Result<SyncRunResult> {
     admitted(deadline)?;
     let result = engine
@@ -401,7 +473,8 @@ async fn two_owned_providers_sync_real_create_modify_delete_and_close() {
             .ok_or("authorized sync set absent from actual discovery")?;
         let b_set = b.attach_set_for_account(available, "Owned peer folder", b_root.clone(), Vec::new())
             .await.map_err(|error| error.to_string())?;
-        observed_entries(&owner, &recipient, &a_set, deadline).await?;
+        observed_inputs(&owner, &recipient, &a_set,
+            &[("keep.txt", b"retained shared bytes"), ("owned.bin", initial.as_slice())], deadline).await?;
         let downloaded = run(&mut b, &b_set, deadline).await?;
         check(downloaded.report.downloaded == 2 && downloaded.report.preserved_local.is_empty(),
             "recipient engine did not apply both new files without replacements")?;
@@ -417,7 +490,7 @@ async fn two_owned_providers_sync_real_create_modify_delete_and_close() {
         let edited = run(&mut b, &b_set, deadline).await?;
         check(edited.report.uploaded == 1 && edited.report.preserved_local.is_empty(),
             "second engine did not publish its actual edit")?;
-        observed_entries(&recipient, &owner, &a_set, deadline).await?;
+        observed_inputs(&recipient, &owner, &a_set, &[("owned.bin", changed.as_slice())], deadline).await?;
         let received = run(&mut a, &a_set, deadline).await?;
         check(received.report.downloaded == 1, "first engine did not apply the reverse edit")?;
         let changed_sha = bytes_at(&a_root.join("owned.bin"), &changed)?;

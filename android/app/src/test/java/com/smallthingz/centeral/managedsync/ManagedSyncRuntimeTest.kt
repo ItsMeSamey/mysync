@@ -54,7 +54,8 @@ import org.robolectric.annotation.LooperMode
 class ManagedSyncRuntimeTest {
     @Test fun autonomousCallerStopPreservesIdleFolderAndDuplicateDoesNotDispatchAgain() = fixture { f ->
         val before = f.recordPreviousSuccess()
-        val roots = f.app.roots.retainedRoots()
+        // A cold root snapshot opens the export ledger on the same I/O worker used by runtime actions.
+        val roots = f.await(f.submit { f.app.roots.retainedRoots() })
         val stopping = f.calls.cancelFromCaller()
         val owner = LocalProviderOwner(ACCOUNT, f.runtime.binding.providerGeneration)
         val request = JSONObject().put("operation", "cancel_managed_folder_sync")
@@ -77,7 +78,7 @@ class ManagedSyncRuntimeTest {
         assertEquals(before.localName, stopped.localName)
         assertEquals(before.mode, stopped.mode)
         assertEquals(before.lastCompletedSyncMs, stopped.lastCompletedSyncMs)
-        assertEquals(roots, f.app.roots.retainedRoots())
+        assertEquals(roots, f.await(f.submit { f.app.roots.retainedRoots() }))
         assertEquals(1, f.calls.count("stop"))
         f.await(f.submit { f.runtime.reconcileCallerStops(f.runtime.binding, before.request.appId, before.request.operationId) })
         assertEquals(stopped, f.store.snapshot().single())
@@ -135,7 +136,7 @@ class ManagedSyncRuntimeTest {
 
     @Test fun autonomousCallerStopLostReplyRetainsOriginalCommandWithoutAutomaticReplay() = fixture { f ->
         val before = f.recordPreviousSuccess()
-        val roots = f.app.roots.retainedRoots()
+        val roots = f.await(f.submit { f.app.roots.retainedRoots() })
         f.calls.cancelFromCaller()
         f.calls.loseReply = "stop"
         assertThrows(ManagedCommandUncertain::class.java) {
@@ -156,7 +157,7 @@ class ManagedSyncRuntimeTest {
         assertEquals(failed, f.store.snapshot().single())
         assertEquals(before.treeUri, failed.treeUri)
         assertEquals(before.lastCompletedSyncMs, failed.lastCompletedSyncMs)
-        assertEquals(roots, f.app.roots.retainedRoots())
+        assertEquals(roots, f.await(f.submit { f.app.roots.retainedRoots() }))
         assertEquals(0, f.engine.runs)
         assertEquals(0, f.engine.removals)
         // Only explicit recovery may consume the original cached Stop result and clear its marker.
@@ -167,14 +168,14 @@ class ManagedSyncRuntimeTest {
         f.await(f.submit { f.runtime.reconcileCallerStops(f.runtime.binding) })
         assertEquals(1, f.calls.count("stop"))
         assertEquals(recovered, f.store.snapshot().single())
-        assertEquals(roots, f.app.roots.retainedRoots())
+        assertEquals(roots, f.await(f.submit { f.app.roots.retainedRoots() }))
         assertEquals(0, f.engine.runs)
         assertEquals(0, f.engine.removals)
     }
 
     @Test fun autonomousCallerStopRejectsChangedAttachmentWithoutAdoptingOrRemovingIt() = fixture { f ->
         val before = f.recordPreviousSuccess()
-        val roots = f.app.roots.retainedRoots()
+        val roots = f.await(f.submit { f.app.roots.retainedRoots() })
         f.calls.cancelFromCaller("9".repeat(32))
         assertThrows(IllegalArgumentException::class.java) {
             f.await(f.submit { f.runtime.reconcileCallerStops(f.runtime.binding, before.request.appId, before.request.operationId) })
@@ -191,7 +192,7 @@ class ManagedSyncRuntimeTest {
         assertEquals(0, f.calls.count("stop"))
         assertEquals(0, f.engine.runs)
         assertEquals(0, f.engine.removals)
-        assertEquals(roots, f.app.roots.retainedRoots())
+        assertEquals(roots, f.await(f.submit { f.app.roots.retainedRoots() }))
         assertFalse(f.native.hasUncertainCommand())
     }
 
@@ -214,7 +215,7 @@ class ManagedSyncRuntimeTest {
 
     @Test fun autonomousStartupScanFindsDurableCallerStopWithoutBinderHint() = fixture { f ->
         val before = f.recordPreviousSuccess()
-        val roots = f.app.roots.retainedRoots()
+        val roots = f.await(f.submit { f.app.roots.retainedRoots() })
         f.await(f.submit { f.runtime.reconcileCallerStops(f.runtime.binding) })
         assertEquals(before, f.store.snapshot().single())
         assertEquals(0, f.calls.count("stop"))
@@ -225,7 +226,7 @@ class ManagedSyncRuntimeTest {
         assertEquals(ManagedSyncStatus.Stopped, stopped.request.status)
         assertEquals(before.treeUri, stopped.treeUri)
         assertEquals(before.lastCompletedSyncMs, stopped.lastCompletedSyncMs)
-        assertEquals(roots, f.app.roots.retainedRoots())
+        assertEquals(roots, f.await(f.submit { f.app.roots.retainedRoots() }))
         assertEquals(1, f.calls.count("stop"))
         assertEquals(0, f.engine.runs)
         assertEquals(0, f.engine.removals)
@@ -267,7 +268,7 @@ class ManagedSyncRuntimeTest {
 
     @Test fun autonomousCallerStopCompletesAfterOrdinarySyncErrorWithoutRetryingSync() = fixture { f ->
         val before = f.recordPreviousSuccess()
-        val roots = f.app.roots.retainedRoots()
+        val roots = f.await(f.submit { f.app.roots.retainedRoots() })
         // Match the observed native admission denial: local metadata remains Approved,
         // but an external Cancel already changed the exact native request to Stopping.
         f.calls.cancelFromCaller()
@@ -291,7 +292,7 @@ class ManagedSyncRuntimeTest {
         assertEquals(ManagedSyncStatus.Stopped, stopped.request.status)
         assertEquals(before.treeUri, stopped.treeUri)
         assertEquals(before.lastCompletedSyncMs, stopped.lastCompletedSyncMs)
-        assertEquals(roots, f.app.roots.retainedRoots())
+        assertEquals(roots, f.await(f.submit { f.app.roots.retainedRoots() }))
         assertEquals(1, f.calls.count("stop"))
         assertEquals(1, f.calls.count("begin"))
         assertEquals(0, f.calls.count("finish"))
@@ -303,7 +304,7 @@ class ManagedSyncRuntimeTest {
 
     @Test fun callerStopPreJoinMismatchRetainsLiveCycleWithoutMutatingItsSavedRow() = fixture { f ->
         val before = f.recordPreviousSuccess()
-        val roots = f.app.roots.retainedRoots()
+        val roots = f.await(f.submit { f.app.roots.retainedRoots() })
         val activity = f.runtime.activityFor(f.runtime.binding)
         f.engine.gated = true
         assertEquals(ManagedInitialSync.Started, f.await(f.submit { f.runtime.startApprovedAttachment(before) }))
@@ -313,7 +314,7 @@ class ManagedSyncRuntimeTest {
             f.await(f.submit { f.runtime.reconcileCallerStops(f.runtime.binding, before.request.appId, before.request.operationId) })
         }
         assertEquals(before, f.store.snapshot().single())
-        assertEquals(roots, f.app.roots.retainedRoots())
+        assertEquals(roots, f.await(f.submit { f.app.roots.retainedRoots() }))
         assertNotNull(f.store.cycle(ID))
         assertTrue(activity.value!!.running)
         assertFalse(f.engine.cleanupEntered.isCompleted)
@@ -331,7 +332,7 @@ class ManagedSyncRuntimeTest {
         assertFalse(activity.value!!.running)
         assertEquals(1, f.calls.count("finish"))
         assertEquals(0, f.calls.count("stop"))
-        assertEquals(roots, f.app.roots.retainedRoots())
+        assertEquals(roots, f.await(f.submit { f.app.roots.retainedRoots() }))
         assertEquals(0, f.engine.removals)
     }
 
@@ -354,7 +355,7 @@ class ManagedSyncRuntimeTest {
         assertEquals(1, f.engine.removals)
         assertEquals(0, f.engine.runs)
         assertTrue(f.store.snapshot().isEmpty())
-        assertTrue(f.app.roots.retainedRoots().isEmpty())
+        assertTrue(f.await(f.submit { f.app.roots.retainedRoots() }).isEmpty())
         assertTrue(f.events.indexOf("native:stop") < f.events.indexOf("engine:remove"))
     }
 
@@ -377,7 +378,7 @@ class ManagedSyncRuntimeTest {
         assertEquals(0, f.engine.removals)
         assertEquals(stopping, f.store.snapshot().single().request)
         assertEquals(ManagedLocalPhase.Stopping, f.store.snapshot().single().phase)
-        assertEquals(1, f.app.roots.retainedRoots().size)
+        assertEquals(1, f.await(f.submit { f.app.roots.retainedRoots() }).size)
         assertFalse(f.native.hasUncertainCommand())
     }
 

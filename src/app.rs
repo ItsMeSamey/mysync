@@ -2137,7 +2137,7 @@ fn update_inner(state: &mut State, message: Message) -> Task<Message> {
                 }
                 targets.push(app_list_focus_target(state).into());
                 let scope = iced::widget::Id::from(app_page_scope_id(state));
-                return app_navigation::restore_missing_focus(scope.clone(), targets)
+                return app_navigation::restore_removed_app_focus(scope.clone(), targets)
                     .chain(keyboard::reveal_focused(Some(scope)));
             }
             if (folder_layout_changed || compact_folder_layout_changed)
@@ -5662,7 +5662,11 @@ fn view_page(state: &State, compact: bool) -> Element<'_, Message> {
         keys.push(key);
         page = page.push(notice);
     }
-    keys.push(ManagementRowKey::PageBody);
+    keys.push(if state.tab == Tab::Apps {
+        ManagementRowKey::AppPage(app_page_scope_id(state))
+    } else {
+        ManagementRowKey::PageBody
+    });
     page = page.push(container(body).width(Length::Fill).max_width(READING_WIDTH));
     let page = scrollable(Element::new(ManagementRows {
         account: &state.public_key,
@@ -6284,6 +6288,51 @@ enum OverviewFooterLayout {
     DeviceList,
 }
 
+fn overview_footer_row<'a>(
+    state: &'a State,
+    wide: bool,
+    status: Element<'a, Message>,
+    action: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let status = container(status).width(Length::Fill).into();
+    let action = container(action)
+        .width(if wide {
+            Length::Fixed(OVERVIEW_FOOTER_ACTION_WIDTH)
+        } else {
+            Length::Shrink
+        })
+        .into();
+    let (keys, children) = if wide {
+        (
+            vec![
+                ManagementRowKey::FooterAction,
+                ManagementRowKey::FooterStatus,
+            ],
+            vec![action, status],
+        )
+    } else {
+        (
+            vec![
+                ManagementRowKey::FooterStatus,
+                ManagementRowKey::FooterAction,
+            ],
+            vec![status, action],
+        )
+    };
+    // Move the original action Tree when its visual position changes. Rebuilding
+    // the button at the opposite index loses its actual keyboard/pressed state.
+    Element::new(ManagementRows {
+        account: &state.public_key,
+        tab: Tab::Overview,
+        keys,
+        content: iced::widget::Row::from_vec(children)
+            .width(Length::Fill)
+            .spacing(if wide { 12 } else { 16 })
+            .align_y(alignment::Vertical::Center)
+            .into(),
+    })
+}
+
 fn view_overview_footer(state: &State, layout: OverviewFooterLayout) -> Element<'_, Message> {
     let wide = matches!(layout, OverviewFooterLayout::Wide);
     let account_loaded =
@@ -6399,30 +6448,6 @@ fn view_overview_footer(state: &State, layout: OverviewFooterLayout) -> Element<
             .wrapping(text::Wrapping::WordOrGlyph),
     )
     .width(Length::Fill);
-    if wide {
-        return container(
-            column![
-                row![
-                    container(manage_access).width(OVERVIEW_FOOTER_ACTION_WIDTH),
-                    sharing_status
-                ]
-                .spacing(12)
-                .align_y(alignment::Vertical::Center),
-                row![
-                    container(files).width(OVERVIEW_FOOTER_ACTION_WIDTH),
-                    container(file_status).width(Length::Fill)
-                ]
-                .spacing(12)
-                .align_y(alignment::Vertical::Center),
-                network,
-            ]
-            .spacing(2),
-        )
-        .padding([4, 12])
-        .width(Length::Fill)
-        .max_width(640.0)
-        .into();
-    }
     if matches!(layout, OverviewFooterLayout::DeviceList) {
         // The split list is much narrower than the compact full page. Give each
         // status the whole column and keep its action directly beneath it.
@@ -6441,20 +6466,16 @@ fn view_overview_footer(state: &State, layout: OverviewFooterLayout) -> Element<
         .width(Length::Fill)
         .into();
     }
-    // Keep the status column flexible within the compact full page.
+    // Keep the same footer/action subtrees across the full-page breakpoints.
     container(
         column![
-            row![sharing_status, manage_access,]
-                .width(Length::Fill)
-                .spacing(16)
-                .align_y(alignment::Vertical::Center),
-            row![container(file_status).width(Length::Fill), files,]
-                .width(Length::Fill)
-                .spacing(16)
-                .align_y(alignment::Vertical::Center),
-            container(network)
-                .width(Length::Fill)
-                .align_x(alignment::Horizontal::Right),
+            overview_footer_row(state, wide, sharing_status.into(), manage_access),
+            overview_footer_row(state, wide, file_status, files),
+            container(network).width(Length::Fill).align_x(if wide {
+                alignment::Horizontal::Left
+            } else {
+                alignment::Horizontal::Right
+            }),
         ]
         .spacing(2),
     )
@@ -10909,6 +10930,9 @@ enum ManagementRowKey {
     PageRequests,
     PageProgress,
     PageBody,
+    AppPage(String),
+    FooterAction,
+    FooterStatus,
     Header,
     GroupsHeader,
     GroupsEmpty,
@@ -10921,6 +10945,15 @@ enum ManagementRowKey {
     OutgoingRequest(String),
     Tunnel(String, String),
     Transfer(u64, String),
+}
+
+impl ManagementRowKey {
+    fn app_focus_scope(&self) -> Option<iced::widget::Id> {
+        match self {
+            Self::AppPage(scope) => Some(iced::widget::Id::from(scope.clone())),
+            _ => None,
+        }
+    }
 }
 
 struct ManagementRows<'a, RowMessage = Message> {
@@ -10936,6 +10969,7 @@ struct ManagementRowsState {
     keys: Vec<ManagementRowKey>,
     unique: bool,
     removed_folder_focus: app_navigation::RemovedFolderFocus,
+    removed_app_focus: app_navigation::RemovedAppFocus,
 }
 
 impl<RowMessage> Widget<RowMessage, Theme, iced::Renderer> for ManagementRows<'_, RowMessage> {
@@ -10957,6 +10991,10 @@ impl<RowMessage> Widget<RowMessage, Theme, iced::Renderer> for ManagementRows<'_
             keys: self.keys.clone(),
             unique: self.keys.iter().collect::<BTreeSet<_>>().len() == self.keys.len(),
             removed_folder_focus: app_navigation::RemovedFolderFocus(false),
+            removed_app_focus: app_navigation::RemovedAppFocus {
+                scope: self.keys.iter().find_map(ManagementRowKey::app_focus_scope),
+                pending: false,
+            },
         })
     }
 
@@ -10967,6 +11005,13 @@ impl<RowMessage> Widget<RowMessage, Theme, iced::Renderer> for ManagementRows<'_
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<ManagementRowsState>();
         let column = &mut tree.children[0];
+        let app_scope = self.keys.iter().find_map(ManagementRowKey::app_focus_scope);
+        let same_app_scope = app_scope.is_some() && app_scope == state.removed_app_focus.scope;
+        let had_app_focus = same_app_scope && app_navigation::tree_has_app_focus(column);
+        if !same_app_scope {
+            state.removed_app_focus.pending = false;
+        }
+        state.removed_app_focus.scope = app_scope;
         #[cfg(test)]
         if self.account == "owned-account"
             && self.tab == Tab::Apps
@@ -10992,6 +11037,7 @@ impl<RowMessage> Widget<RowMessage, Theme, iced::Renderer> for ManagementRows<'_
             state.keys = self.keys.clone();
             state.unique = self.keys.iter().collect::<BTreeSet<_>>().len() == self.keys.len();
             state.removed_folder_focus.0 = false;
+            state.removed_app_focus.pending = false;
             return;
         }
         if state.keys != self.keys || !state.unique {
@@ -11038,6 +11084,12 @@ impl<RowMessage> Widget<RowMessage, Theme, iced::Renderer> for ManagementRows<'_
             state.unique = counts.len() == self.keys.len();
         }
         column.diff(&self.content);
+        if state.removed_app_focus.scope.is_some() {
+            // Retain only evidence of actual focus lost during this page's diff.
+            // A surviving control keeps its cursor/selection and needs no fallback.
+            state.removed_app_focus.pending = (state.removed_app_focus.pending || had_app_focus)
+                && !app_navigation::tree_has_app_focus(column);
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -11067,6 +11119,9 @@ impl<RowMessage> Widget<RowMessage, Theme, iced::Renderer> for ManagementRows<'_
         operation: &mut dyn Operation,
     ) {
         let state = tree.state.downcast_mut::<ManagementRowsState>();
+        if state.removed_app_focus.pending {
+            operation.custom(None, layout.bounds(), &mut state.removed_app_focus);
+        }
         if state.removed_folder_focus.0 {
             operation.custom(None, layout.bounds(), &mut state.removed_folder_focus);
         }
@@ -13903,6 +13958,11 @@ pub(crate) mod tests {
             probe
         }
         fn apply(task: Task<Message>, ui: &mut Ui<'_>, renderer: &Renderer) {
+            let expected = task.units();
+            assert!(
+                matches!(expected, 1 | 2),
+                "focus, or Apps restore followed by reveal"
+            );
             let Some(mut actions) = iced_runtime::task::into_stream(task) else {
                 panic!("the real resize/focus path must return its widget operation");
             };
@@ -13924,7 +13984,7 @@ pub(crate) mod tests {
                 }
                 count += 1;
             }
-            assert_eq!(count, 1);
+            assert_eq!(count, expected);
         }
         struct EditInput {
             select: bool,
@@ -15970,20 +16030,26 @@ pub(crate) mod tests {
                 harness.dispatch(&mut state, messages.into_iter().next().unwrap());
                 let camera_open = harness.inspect(&state);
                 assert_eq!(camera_open.focused, [Id::from(camera_details.clone())]);
-                assert_eq!(
-                    camera_open
-                        .texts
-                        .iter()
-                        .filter(|(text, _)| text == full_report)
-                        .count(),
-                    1
-                );
-                let report_bounds = camera_open
-                    .texts
-                    .iter()
-                    .find(|(text, _)| text == full_report)
-                    .unwrap()
-                    .1;
+                // The wide inspector lays out the same five counters beside
+                // each other. Check every complete value in either presentation.
+                let report_parts: Vec<_> = if size.width == 520.0 {
+                    vec![full_report]
+                } else {
+                    full_report.lines().collect()
+                };
+                let report_bounds = report_parts
+                    .into_iter()
+                    .map(|part| {
+                        let matching: Vec<_> = camera_open
+                            .texts
+                            .iter()
+                            .filter(|(text, _)| text == part)
+                            .collect();
+                        assert_eq!(matching.len(), 1, "one complete report value: {part}");
+                        matching[0].1
+                    })
+                    .reduce(|all, part| all.union(&part))
+                    .unwrap();
                 let (viewport, _, _) = files_render_viewport(&camera_open);
                 harness.apply(
                     &state,
@@ -28686,10 +28752,17 @@ pub(crate) mod tests {
                             .find(|(value, _)| value == detail)
                             .unwrap()
                             .1;
-                        assert!(
-                            metadata.y + metadata.height <= status.y,
-                            "the full completion caveat remains a separate visible status row"
-                        );
+                        if incoming && size.width == 520.0 {
+                            assert!(
+                                status.y + status.height <= metadata.y,
+                                "compact incoming receipts prioritize the complete delivery caveat"
+                            );
+                        } else {
+                            assert!(
+                                metadata.y + metadata.height <= status.y,
+                                "the full completion caveat remains a separate visible status row"
+                            );
+                        }
                         reveal_send_rect(
                             &mut harness,
                             &state,
@@ -29142,10 +29215,17 @@ pub(crate) mod tests {
                             .find(|(value, _)| value == detail)
                             .unwrap()
                             .1;
-                        assert!(
-                            metadata.y + metadata.height <= status.y,
-                            "the complete recovery or cleanup status stays separate from metadata"
-                        );
+                        if size.width == 520.0 {
+                            assert!(
+                                status.y + status.height <= metadata.y,
+                                "compact incoming history prioritizes the full recovery or cleanup status"
+                            );
+                        } else {
+                            assert!(
+                                metadata.y + metadata.height <= status.y,
+                                "the complete recovery or cleanup status stays separate from metadata"
+                            );
+                        }
                         reveal_send_rect(
                             &mut harness,
                             &state,
@@ -42824,6 +42904,7 @@ pub(crate) mod tests {
                     }
                     let probe = harness.inspect(&state);
                     let account_identity = format!("Account ID\n{}", target.request.public_key);
+                    let request_summary = short_key(&target.request.public_key);
                     if stage == "confirmation" {
                         for id in ["centeral-control-34:", "centeral-control-36:"] {
                             let bounds = probe
@@ -42844,9 +42925,9 @@ pub(crate) mod tests {
                     }
                     for label in if stage == "people" {
                         vec![
-                            "Pending connection request",
+                            "Waiting for approval",
                             "Cancel request",
-                            target.request.public_key.as_str(),
+                            request_summary.as_str(),
                         ]
                     } else {
                         vec![
@@ -47326,6 +47407,57 @@ pub(crate) mod tests {
             completions.pop().unwrap()
         }
 
+        async fn drain_queued_files_save(
+            state: &mut State,
+            queued: Task<features::files::Message>,
+        ) -> features::files::Message {
+            let mut actions =
+                iced_runtime::task::into_stream(queued).expect("real queued Files save task");
+            let mut completed = None;
+            let mut progress = 0;
+            let provider = state.service_runtime.as_ref().unwrap().retirement_id();
+            while let Some(action) = actions.next().await {
+                match action {
+                    iced_runtime::Action::Output(features::files::Message::SyncActivityChanged) => {
+                        assert!(completed.is_none(), "progress must precede completion");
+                        let redraw = update(
+                            state,
+                            Message::Files(features::files::Message::SyncActivityChanged),
+                        );
+                        assert_eq!(redraw.units(), 0, "progress must not start shutdown");
+                        assert!(!features::files::is_quiescent(&state.files));
+                        assert_eq!(
+                            state.service_runtime.as_ref().unwrap().retirement_id(),
+                            provider,
+                            "progress must retain the original Provider"
+                        );
+                        assert!(state.runtime_stops.is_empty());
+                        assert!(!state.logout_in_flight && !state.final_close_started);
+                        progress += 1;
+                    }
+                    iced_runtime::Action::Output(
+                        message @ features::files::Message::Completed(_, _),
+                    ) => {
+                        assert!(completed.is_none(), "save must complete exactly once");
+                        completed = Some(message);
+                    }
+                    _ => panic!("save must yield only progress and its actual Files completion"),
+                }
+            }
+            let completed = completed.expect("save must yield its actual Files completion");
+            if let features::files::Message::Completed(_, result) = &completed {
+                // A refreshed Ok(Outcome) can carry a failed Save. Only a
+                // committed SaveDraft necessarily started the first sync.
+                let (save_committed, _) = features::files::queued_save_feedback(result);
+                if save_committed {
+                    assert!(progress > 0, "committed save must publish sync activity");
+                }
+            }
+            // Leave the authoritative completion undelivered so the caller can
+            // inspect actual effects before allowing the shell to retire work.
+            completed
+        }
+
         #[cfg(unix)]
         #[tokio::test(flavor = "current_thread")]
         async fn joined_provider_proof_is_retained_before_replacement_and_stale_ids_are_inert() {
@@ -47637,15 +47769,7 @@ pub(crate) mod tests {
                         assert_eq!(active.identity().await.unwrap().0, fixture.state.public_key);
                         assert!(active.list_resources().await.unwrap().is_empty());
 
-                        let mut actions = iced_runtime::task::into_stream(queued)
-                            .expect("real queued Files save task");
-                        let completed = match actions.next().await {
-                            Some(iced_runtime::Action::Output(
-                                message @ features::files::Message::Completed(_, _),
-                            )) => message,
-                            _ => panic!("save must yield its actual Files completion"),
-                        };
-                        assert!(actions.next().await.is_none());
+                        let completed = drain_queued_files_save(&mut fixture.state, queued).await;
                         let features::files::Message::Completed(_, result) = &completed else {
                             unreachable!();
                         };
@@ -47813,15 +47937,7 @@ pub(crate) mod tests {
                     let endpoint_path = fixture.root.path().join("endpoint.json");
                     assert!(endpoint_path.is_file());
 
-                    let mut actions = iced_runtime::task::into_stream(queued)
-                        .expect("real queued Files save task");
-                    let completed = match actions.next().await {
-                        Some(iced_runtime::Action::Output(
-                            message @ features::files::Message::Completed(_, _),
-                        )) => message,
-                        _ => panic!("save must yield its actual Files completion"),
-                    };
-                    assert!(actions.next().await.is_none());
+                    let completed = drain_queued_files_save(&mut fixture.state, queued).await;
                     let features::files::Message::Completed(_, result) = &completed else {
                         unreachable!();
                     };

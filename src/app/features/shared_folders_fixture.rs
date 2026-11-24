@@ -2122,12 +2122,20 @@ async fn controller_case(case: ControllerCase) {
             "shared-folders-attribution-result.json",
         ),
     };
+    // This functional case sends two 16 MiB+1 encrypted, durable additions.
+    // Unoptimized runs on the bounded build host take over a minute for
+    // each. Keep every byte/receipt/cleanup assertion and the optimized deadline.
+    let exercise_seconds = if matches!(case, ControllerCase::FullFlow) && cfg!(debug_assertions) {
+        600
+    } else {
+        120
+    };
     let report = root.join(report_name);
     eprintln!("shared_folders_controller_fixture={}", root.display());
     save(
         &root.join(started_name),
         &json!({"status":"STARTED_NOT_QUALIFIED","case":case.name(),
-        "exercise_seconds":120,"cleanup_seconds":60,"report":report,"retained_fixture":root}),
+        "exercise_seconds":exercise_seconds,"debug_assertions":cfg!(debug_assertions),"cleanup_seconds":60,"report":report,"retained_fixture":root}),
     )
     .expect("retain original started receipt");
     let mut owners: Vec<Arc<Controller>> = Vec::new();
@@ -2157,7 +2165,7 @@ async fn controller_case(case: ControllerCase) {
             }
         }};
     }
-    let exercise = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(120), async {
+    let exercise = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(exercise_seconds), async {
         phase!("pair-setup");
         pair.setup_with_runtimes().await?;
         let left = pair.side(0)?;
@@ -2643,7 +2651,9 @@ async fn controller_case(case: ControllerCase) {
     let mut errors = match exercise {
         Ok(Ok(Ok(()))) => Vec::new(),
         Ok(Ok(Err(error))) => vec![error],
-        Ok(Err(_)) => vec!["original 120s exercise deadline elapsed".into()],
+        Ok(Err(_)) => vec![format!(
+            "original {exercise_seconds}s exercise deadline elapsed"
+        )],
         Err(_) => vec!["exercise panicked; original owners retained for cleanup".into()],
     };
     // Only fixed enum labels/flags; no raw backend response, selected path or identity.
@@ -2835,7 +2845,7 @@ async fn controller_case(case: ControllerCase) {
         "unresolved_upload_operation":addition.as_ref().filter(|_| !addition_settled).map(|owned| &owned.operation),
         "uncertain_upload_command":addition.as_ref().and_then(|owned| owned.requester.as_ref()).and_then(|requester| requester.uncertain_operation()),
         "remaining_original_owners":remaining,"errors":errors,
-        "exercise_seconds":120,"cleanup_seconds":60,"retained_fixture":root}),
+        "exercise_seconds":exercise_seconds,"debug_assertions":cfg!(debug_assertions),"cleanup_seconds":60,"retained_fixture":root}),
     );
     if !addition_settled {
         std::mem::forget(addition);

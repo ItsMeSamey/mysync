@@ -23,7 +23,7 @@
             use centeral_sdk::live_folder::FolderEntry;
             use centeral_sdk::protocol::{ConnectionStatus, GroupMember, GroupRecord, GroupRole, ResourceKey};
             use centeral_sdk::live_folder_policy::{FolderEffectiveRights, FolderGrant, FolderPolicy, FolderPrincipal, FolderRights};
-            use iced_winit::accessibility::{OpaqueId, SemanticGroup, SemanticRoleControl};
+            use iced_winit::accessibility::{OpaqueId, SemanticGroup, SemanticGroupEnd, SemanticRoleControl};
 
             // Component renderer for three captures; the active-copy flow below mounts the actual Files root.
             fn render(state: &State) -> Element<'_, Message> {
@@ -157,11 +157,20 @@
             struct ViewProbe {
                 body_id: Option<Id>,
                 groups: Vec<(String, Rectangle)>,
+                group_identities: Vec<(String, OpaqueId)>,
+                group_stack: Vec<OpaqueId>,
+                group_texts: Vec<(OpaqueId, String, Rectangle)>,
+                group_controls: Vec<(OpaqueId, Id)>,
                 scrolls: Vec<(Rectangle, Rectangle, Vector)>,
                 controls: Vec<ControlObservation>,
             }
             impl Operation for ViewProbe {
                 fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) { visit(self); }
+                fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+                    if let Some(group) = self.group_stack.last() {
+                        self.group_texts.push((*group, text.to_owned(), bounds));
+                    }
+                }
                 fn scrollable(&mut self, id: Option<&Id>, bounds: Rectangle, content: Rectangle,
                     offset: Vector, _: &mut dyn iced::advanced::widget::operation::Scrollable) {
                     if id == self.body_id.as_ref() { self.scrolls.push((bounds, content, offset)); }
@@ -170,9 +179,18 @@
                     if let (Some(id), Some(control)) = (id, value.downcast_ref::<SemanticRoleControl>()) {
                         self.controls.push((id.clone(), control.control.label.clone(),
                             control.control.enabled, control.control.focused, control.expanded, bounds, control.toggled, control.role));
+                        if let Some(group) = self.group_stack.last() {
+                            self.group_controls.push((*group, id.clone()));
+                        }
                     }
                     if let Some(group) = value.downcast_ref::<SemanticGroup>() {
                         self.groups.push((group.label.clone(), bounds));
+                        self.group_identities.push((group.label.clone(), group.identity));
+                        self.group_stack.push(group.identity);
+                    }
+                    if let Some(end) = value.downcast_ref::<SemanticGroupEnd>() {
+                        assert_eq!(self.group_stack.pop(), Some(end.identity),
+                            "semantic descendants end at their actual owning group");
                     }
                 }
             }
@@ -183,6 +201,7 @@
                         ..ViewProbe::default()
                     };
                     ui.operate(renderer, &mut probe);
+                    assert!(probe.group_stack.is_empty(), "all observed groups ended");
                     assert_eq!(probe.scrolls.len(), 1, "the exact Shared folders body, including in the real root");
                     probe
                 })
@@ -388,11 +407,22 @@
                 let strip = view.groups.iter().find(|(label, _)| label == &full_label).unwrap().1;
                 unified_visible(strip, Rectangle::with_size(harness.size), "complete fixed copy strip");
                 assert!(strip.y >= body.y + body.height - 0.5 && strip.y + strip.height <= back.y - 0.5);
-                let (caption, caption_bounds) = probe.texts.iter().find(|(value, bounds)|
-                    value.starts_with("Project notes-") && value.ends_with(".txt")
-                        && bounds.y >= strip.y - 0.5 && bounds.y + bounds.height <= strip.y + strip.height + 0.5).unwrap();
+                // Scroller operations report content coordinates. An offscreen
+                // full directory entry can numerically overlap the fixed footer;
+                // use the actual semantic group, not those coordinates, as owner.
+                let owners: Vec<_> = view.group_identities.iter().filter(|(label, _)| label == &full_label).collect();
+                assert_eq!(owners.len(), 1, "one exact full-identity copy group");
+                let owner = owners[0].1;
+                let controls: Vec<_> = view.group_controls.iter().filter(|(group, _)| *group == owner)
+                    .map(|(_, id)| id.clone()).collect();
+                assert_eq!(controls, [id(state, &sf::Control::CancelCopy(copy.id))],
+                    "the fixed strip owns only the original copy's exact action");
+                let captions: Vec<_> = view.group_texts.iter().filter(|(group, value, _)|
+                    *group == owner && value.starts_with("Project notes-") && value.ends_with(".txt")).collect();
+                assert_eq!(captions.len(), 1, "one filename caption inside the actual copy strip");
+                let (_, caption, caption_bounds) = captions[0];
                 assert!(caption.chars().count() <= 40 && caption.contains("...") && caption != &copy.file_name,
-                    "the fixed summary is bounded while full identity remains in the scroll body");
+                    "the fixed summary is bounded while full identity remains in the scroll body: {caption:?}");
                 unified_visible(*caption_bounds, strip, "complete bounded filename caption");
                 let full_file = format!("File: {}", copy.file_name);
                 let full = probe.texts.iter().find(|(value, _)| value == &full_file).unwrap().1;
@@ -906,7 +936,10 @@
             harness.render_view = super::view;
             harness.dispatch(&mut state, Message::Resized(520.0));
             harness.settle(&mut state);
-            for label in ["Files", "Folder sync", "Send files", "App folders", "Shared folders"] {
+            // The compact shell names Files semantically; the selected pane is
+            // its visible heading, so it does not repeat a second Files title.
+            assert!(observe_view(&mut harness, &state).groups.iter().any(|(label, _)| label == "Files"));
+            for label in ["Folder sync", "Send files", "App folders", "Shared folders"] {
                 let probe = harness.inspect(&state);
                 let bounds = probe.texts.iter().find(|(value, _)| value == label).unwrap().1;
                 unified_visible(bounds, Rectangle::with_size(harness.size), label);

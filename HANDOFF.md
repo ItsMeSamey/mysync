@@ -149,8 +149,14 @@ remains the retained combined-source qualification.
   exits of 0. Lint retained 38/39 warnings and 8 hints, with zero errors. Both
   artifacts passed identity, normal Sync package visibility, unchanged packaged
   native-library and 16 KiB alignment checks. A private release test copy passed
-  the same checks and retained every ZIP entry payload. It is staged for the
-  next preserving phone update; that updated Main runtime check is still pending.
+  the same checks and retained every ZIP entry payload. It then installed in
+  place with app data, QA apps and the incoming launcher preserved. A separate
+  cold launch retained the exact Main folder name and full local path across
+  two settled observations, reported a fresh local No changes result, and kept
+  Sync now and Pause enabled. The normal Available folders section also showed
+  the Sync test folder with Set up folder enabled. The final PNG independently
+  confirmed both rows. The existing Shared folders recovery notice was preserved;
+  this check neither resolved nor hid that separate missing-record issue.
 - **Saved-record initialization.** A new requester record is now written and
   synced in a preparation directory before the complete directory is published
   into the inventory. Interrupted preparation remains outside that inventory.
@@ -265,8 +271,7 @@ remains the retained combined-source qualification.
   its full default features and normal release profile. Both copied executables
   passed static import classification with no unresolved module names or
   external MinGW DLLs required.
-- **Pending checks.** Validate the refreshed Main release copy on the phone.
-  Independently qualify committed standalone Sync Android sources and a focused
+- **Pending checks.** Independently qualify committed standalone Sync Android sources and a focused
   local busy-indicator cleanup candidate; the passing working-source build
   contains additional uncommitted runtime changes and cannot certify that
   committed-source artifact. The next isolated checks are being prepared locally.

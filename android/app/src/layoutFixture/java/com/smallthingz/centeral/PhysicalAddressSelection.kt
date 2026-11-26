@@ -28,7 +28,7 @@ private class PhysicalAddressSelection(private val text: TextView) : ActionMode.
         private set
 
     init {
-        text.textClassifier = TextClassifier.NO_OP
+        text.setTextClassifier(TextClassifier.NO_OP)
         text.customSelectionActionModeCallback = this
     }
 
@@ -67,7 +67,7 @@ private class PhysicalAddressSelection(private val text: TextView) : ActionMode.
             active?.finish()
         } finally {
             text.customSelectionActionModeCallback = priorCallback
-            text.textClassifier = priorClassifier
+            text.setTextClassifier(priorClassifier)
         }
     }
 }

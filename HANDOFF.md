@@ -20,9 +20,11 @@ Sync6 passed all 57 selected cases in one fresh run, including its Android 9
 folder dialog and standalone header insets. Earlier failed runs remain diagnostic
 evidence; these passing suites do not establish physical phone qualification.
 
-The preliminary Main Debug APK launched on the physical phone. Its Settings
-Light preview, dirty-Back warning, Undo and clean Back passed without persisting
-an appearance change. Final Debug and Release builds now passed for Main
+The final optimized Main Release passed the physical phone Settings flow:
+Light preview, dirty-Back warning, Undo and clean Back restored Auto and the
+incoming launcher without persisting an appearance change. Reviewed dark/light
+captures confirm the Settings icon is visible and the full public-ID text fits
+inside its card. Final Debug and Release builds now passed for Main
 `15d5beb3b609d74cc1c94539f4a94e914ea71b59` and the pinned Sync companion, with
 actual exit 0 and unchanged sources. All four APKs passed identity, API 28/37,
 ZIP alignment and exact attribution checks. Main includes 86 Maven artifacts,
@@ -31,8 +33,9 @@ its five packaged native libraries match their AGP inputs and meet 16 KiB
 alignment. Sync includes 49 Maven artifacts and all 34 Kotlin-UI files, with
 no native libraries. Main Release completed R8 and both releases completed
 vital lint. The earlier memory-limit termination remains historical diagnostic
-evidence. Final-release phone checks and the separate physical-layout fixture
-remain pending. See [migration status](docs/kotlin-ui-migration.md).
+evidence. The separate physical-layout fixture also built and passed its package
+checks. Its physical execution, Sync release folder save/reopen and broader
+navigation checks remain pending. See [migration status](docs/kotlin-ui-migration.md).
 Earlier results below apply to their baseline sources. Linux is the only
 available desktop host; Windows native execution and macOS build/runtime
 remain unverified.

@@ -45,10 +45,10 @@ internal fun View.physicalBounds(): Rect {
 
 internal fun View.physicalVisibleBounds(): Rect {
     val rect = Rect()
-    if (getLocalVisibleRect(rect)) {
-        val bounds = physicalBounds()
-        rect.offset(bounds.left, bounds.top)
-    }
+    if (!getLocalVisibleRect(rect)) return Rect()
+    val bounds = physicalBounds()
+    // The local rectangle uses the view's content origin, including its own scroll.
+    rect.offset(bounds.left - scrollX, bounds.top - scrollY)
     return rect
 }
 

@@ -25,6 +25,8 @@ class PhysicalLayoutActivity : ComponentActivity() {
         private set
     internal var overview: PhysicalOverviewFixture? = null
         private set
+    internal var pausedTransfers: PhysicalPausedTransfersFixture? = null
+        private set
     internal var internet: InternetRoutingModel? = null
         private set
     internal var tunnelWorker: PhysicalFixtureExecutor? = null
@@ -59,10 +61,11 @@ class PhysicalLayoutActivity : ComponentActivity() {
         val page = when (intent.getStringExtra("page")) {
             "devices" -> PhysicalOverviewFixture(this, ui, guard).also { overview = it }.view
             "internet" -> internetFixture()
+            "send-paused" -> PhysicalPausedTransfersFixture(ui, guard).also { pausedTransfers = it }.view
             "files-notice" -> {
                 val notice = SharedFoldersColdRecovery(false,
                     listOf(SharedFoldersColdIssue(SafCopyColdKind.Copy, SafCopyColdReason.Unsettled, 1)))
-                ui.column(SharedFoldersColdRecoveryNotice(ui, notice, prominent = false)).apply {
+                ui.column(SharedFoldersColdRecoveryNotice(ui, notice, prominent = false).view).apply {
                     val inset = physicalDp(16)
                     setPadding(inset, inset, inset, inset)
                 }
@@ -111,6 +114,7 @@ class PhysicalLayoutActivity : ComponentActivity() {
         try {
             overview?.close()
             network?.close()
+            pausedTransfers?.close()
         } finally {
             try {
                 if (::ui.isInitialized) ui.close()

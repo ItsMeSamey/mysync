@@ -31,10 +31,11 @@ class PhysicalLayoutInstrumentation : Instrumentation() {
         try {
             check(targetContext.packageName == "com.smallthingz.centeral.layoutfixture")
             val arm = requireNotNull(options.getString("arm")).also { require(it == "baseline" || it == "candidate") }
-            val page = requireNotNull(options.getString("page")).also { require(it in setOf("devices", "internet", "files-notice")) }
+            val page = requireNotNull(options.getString("page")).also { require(it in setOf("devices", "internet", "files-notice", "send-paused")) }
             val scale = requireNotNull(options.getString("scale")).toInt().also { require(it in 1..2) }
             val theme = requireNotNull(options.getString("theme")).also { require(it in setOf("light", "dark")) }
             require(page != "files-notice" || scale == 2)
+            require(page != "send-paused" || (arm == "candidate" && scale == 2 && theme == "dark"))
             val prefix = "$arm-$page-$scale-$theme"
             report.putString("case", prefix)
             report.putString("theme", theme)
@@ -72,6 +73,13 @@ class PhysicalLayoutInstrumentation : Instrumentation() {
                     report.putAll(checkFilesNotice(owned, expected, absent))
                     capture(owned, "$prefix-notice.png")
                 }
+                "send-paused" -> {
+                    val input = PhysicalFixtureInputGate(this, owned, options)
+                    report.putString("input_case", input.inputCase)
+                    report.putAll(checkPhysicalPausedTransfers(owned, input) {
+                        capture(owned, "$prefix-${input.inputCase}-visible.png")
+                    })
+                }
                 "internet" -> {
                     val unchanged = "Only the selected device host routes use Centeral. Internet routing and DNS are unchanged."
                     val installed = "Selected device routes and device-name DNS are active. Other DNS uses Android’s resolver on the current network. Internet routing is unchanged."
@@ -92,6 +100,10 @@ class PhysicalLayoutInstrumentation : Instrumentation() {
                     physicalMain { owned.finish() }
                     waitForPhysicalLayout("fixture Activity destruction", timeoutMillis = 5_000) { owned.isDestroyed }
                     report.putBoolean("activity_destroyed", true)
+                    owned.pausedTransfers?.let { fixture ->
+                        check(physicalMain { fixture.closed }) { "Paused transfers fixture remained open" }
+                        report.putBoolean("paused_transfers_closed", true)
+                    }
                     owned.overview?.worker?.let { worker ->
                         check(worker.awaitTermination(5, TimeUnit.SECONDS)) { "Fixture overview worker closure unconfirmed" }
                         report.putBoolean("overview_executor_terminated", true)

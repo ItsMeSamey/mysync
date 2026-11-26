@@ -348,8 +348,10 @@ remains the retained combined-source qualification.
   with Sync now and Pause enabled. Its first local sync did not complete:
   the app displayed instructions to review Read contents for this folder in
   Centeral, and the new row showed “No sync recorded”. The older folder still
-  showed a fresh No changes result. No permissions were changed. This confirms
-  the new save, not normal first-sync completion or cold-reopen persistence.
+  showed a fresh No changes result. A separate cold launch retained the new
+  name and full local path in two settled observations; the review guidance
+  and “No sync recorded” state remained. No permissions were changed. These
+  observations confirm save/reopen persistence, not first-sync completion.
   The interrupted picker from earlier attempts was closed through normal Back
   navigation and Cancel folder selection; existing folders and app data remained
   intact. All these phone turns returned the incoming launcher.
@@ -367,7 +369,10 @@ remains the retained combined-source qualification.
   continuation subsequently passed both selected regressions: visible TUI
   navigation after resizing, and Desktop Files cancel restoring keyboard focus
   with Enter reopening the editor. Each ran exactly one test, with no failures
-  or skips. Sync regressions and normal release builds remain pending; release
+  or skips. All three selected Sync regressions also passed with one test each
+  and no failures or skips: minimum-size folder form visibility, retaining a
+  saved folder after first-sync failure, and preserving drafts when reopening
+  Add during a background sync. Normal release builds remain pending; their
   optimization settings have not changed. Windows target dependencies were fetched with
   both committed lockfiles unchanged; no Windows build pass is inferred.
   Native Windows and macOS runtime checks remain unverified.

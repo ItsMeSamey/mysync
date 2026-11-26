@@ -161,14 +161,14 @@ pub(crate) fn read_optional_bounded(
     let metadata = file.metadata()?;
     if metadata.len() > limit as u64 {
         return Err(Error::Centeral(
-            "applied sync journal exceeds its bounded read limit; recovery file retained".into(),
+            "stored sync record exceeds its bounded read limit; file retained".into(),
         ));
     }
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit || bytes.len() as u64 != metadata.len() {
         return Err(Error::Centeral(
-            "applied sync journal length changed during read; recovery file retained".into(),
+            "stored sync record length changed during read; file retained".into(),
         ));
     }
     Ok(Some((bytes, metadata)))

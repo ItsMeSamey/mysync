@@ -449,6 +449,36 @@ class SharedFileActivityTest {
         }
     }
 
+    @Test fun coldRestoreReportsOnlyAnOutstandingFileSelection() = Fixture().use { f ->
+        val empty = Bundle().also(f.ui::save)
+        f.ui.chooseSource(OWNER, PEER, null)
+        val request = checkNotNull(shadowOf(f.controller.get()).nextStartedActivityForResult)
+        val pending = Bundle().also(f.ui::save)
+        assertTrue(f.controller.get().activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_CANCELED, null))
+        assertNull(f.inbox.snapshot(f.owner).slot)
+        val cancelled = Bundle().also(f.ui::save)
+
+        // Restore against an empty process inbox using the normal attachment path.
+        fun checkRestore(saved: Bundle, expectedNotice: String?) {
+            val replacement = Robolectric.buildActivity(GrantActivity::class.java, Intent(Intent.ACTION_MAIN))
+                .create(saved).start().resume()
+            val restored = SharedFileActivity.attach(replacement.get(), saved, f.actions, SharedFileInbox())
+            try {
+                assertEquals(expectedNotice, restored.notice)
+                assertNull(restored.inbox.snapshot(restored.owner).slot)
+                assertNull(shadowOf(replacement.get()).nextStartedActivityForResult)
+            } finally {
+                replacement.get().finish()
+                restored.finish()
+                restored.destroy()
+                replacement.pause().stop().destroy()
+            }
+        }
+        checkRestore(empty, null)
+        checkRestore(cancelled, null)
+        checkRestore(pending, "The previous shared file is no longer available. Share it again; nothing was resent.")
+    }
+
     @Test fun restoredQueuedResultCanRunDuringOwnerConstructionWithoutASecondLaunch() {
         val first = Robolectric.buildActivity(GrantActivity::class.java).create().start().resume()
         val inbox = SharedFileInbox(); val owner = inbox.createOwner(first.get().taskId); val actions = Actions()

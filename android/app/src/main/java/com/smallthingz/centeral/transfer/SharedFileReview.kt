@@ -163,7 +163,10 @@ internal class SharedFileActivity internal constructor(
         if (activity.lifecycle.currentState == Lifecycle.State.RESUMED) publishFreshReview()
     }
     fun report(message: String) { notice = message }
-    fun save(state: Bundle) { state.putString(STATE_OWNER, owner.token) }
+    fun save(state: Bundle) {
+        state.putString(STATE_OWNER, owner.token)
+        state.putBoolean(STATE_HAD_SELECTION, inbox.snapshot(owner).slot != null)
+    }
     fun canRead(uri: Uri): Boolean = runCatching {
         activity.checkUriPermission(uri, Process.myPid(), Process.myUid(),
             Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED
@@ -429,13 +432,22 @@ internal class SharedFileActivity internal constructor(
 
     companion object {
         private const val STATE_OWNER = "centeral.shared-file.activity-owner"
-        fun attach(activity: ComponentActivity, state: Bundle?): SharedFileActivity {
+        private const val STATE_HAD_SELECTION = "centeral.shared-file.had-selection"
+
+        fun attach(
+            activity: ComponentActivity, state: Bundle?,
+            runtime: SharedFileActions = RuntimeSharedFileActions(activity),
+            inbox: SharedFileInbox = ProcessSharedFileInbox.instance,
+        ): SharedFileActivity {
             val old = state?.getString(STATE_OWNER)
-            val restored = old?.let { ProcessSharedFileInbox.instance.restoreOwner(it, activity.taskId) }
-            val owner = restored ?: ProcessSharedFileInbox.instance.createOwner(activity.taskId)
-            return SharedFileActivity(activity, owner, if (state != null && restored == null &&
-                (old != null || activity.intent.action == Intent.ACTION_SEND || activity.intent.action == Intent.ACTION_SEND_MULTIPLE))
-                "The previous shared file is no longer available. Share it again; nothing was resent." else null)
+            val restored = old?.let { inbox.restoreOwner(it, activity.taskId) }
+            val owner = restored ?: inbox.createOwner(activity.taskId)
+            // Bundles from older versions contain only the owner token.
+            val lostSelection = restored == null && state != null && state.getBoolean(STATE_HAD_SELECTION, true) &&
+                (old != null || activity.intent.action == Intent.ACTION_SEND || activity.intent.action == Intent.ACTION_SEND_MULTIPLE)
+            val notice = if (lostSelection)
+                "The previous shared file is no longer available. Share it again; nothing was resent." else null
+            return SharedFileActivity(activity, owner, notice, runtime, inbox)
         }
     }
 }

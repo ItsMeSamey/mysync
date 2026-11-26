@@ -3,6 +3,7 @@ name = "centeralsync"
 version = "0.1.0-alpha"
 edition = "2024"
 publish = false
+license = "GPL-3.0-only"
 
 [workspace]
 members = [".", "crates/centeralsync-core"]

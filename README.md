@@ -1,5 +1,9 @@
 # CenteralSync
 
+First-party code is licensed under the [GNU General Public License, version 3
+only](LICENSE) (`GPL-3.0-only`). See [NOTICE](NOTICE). Third-party dependencies
+retain their own licenses and copyright notices.
+
 ## Debug builds
 
 ```bash

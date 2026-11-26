@@ -95,6 +95,12 @@ remains the retained combined-source qualification.
   folder, People, Apps and a return to Devices. Desktop closed with exit 0.
   TUI checks covered account creation, Overview, Apps and People. Quitting
   restored the terminal modes and alternate screen and returned exit 0.
+  A later source checkpoint preserves two compact Files-card spacing changes
+  that keep Choose local folder within the initial 520×480 viewport. The exact
+  patched file matches a retained passing keyboard/viewport regression covering
+  light and dark at 520×480 and 900×600. The earlier committed layout extended
+  the button 5.7 logical pixels below the viewport. This is retained combined-
+  source evidence; the partial Git checkpoint was not independently rebuilt.
 - **Linux standalone Sync.** The release build passed. In the combined Main/Sync
   run, OCR missed the Add a folder button text. Visual review confirmed the
   button and the ready, empty view at 560×480. Separate local UI checks verified
@@ -138,6 +144,13 @@ remains the retained combined-source qualification.
   four default/owned descriptor transitions in the same sandbox. The original
   two failures remain recorded separately. This is a selected five-test pass,
   not an independently rerun full Android suite.
+  Main's subsequent refresh after the shared Sync guidance/discovery changes
+  passed both debug and release assembly and full lint with actual process
+  exits of 0. Lint retained 38/39 warnings and 8 hints, with zero errors. Both
+  artifacts passed identity, normal Sync package visibility, unchanged packaged
+  native-library and 16 KiB alignment checks. A private release test copy passed
+  the same checks and retained every ZIP entry payload. It is staged for the
+  next preserving phone update; that updated Main runtime check is still pending.
 - **Saved-record initialization.** A new requester record is now written and
   synced in a preparation directory before the complete directory is published
   into the inventory. Interrupted preparation remains outside that inventory.
@@ -252,8 +265,11 @@ remains the retained combined-source qualification.
   its full default features and normal release profile. Both copied executables
   passed static import classification with no unresolved module names or
   external MinGW DLLs required.
-- **Pending checks.** Refresh Main's Android artifacts after the shared Sync
-  discovery change and validate the updated Main app on the phone.
+- **Pending checks.** Validate the refreshed Main release copy on the phone.
+  Independently qualify committed standalone Sync Android sources and a focused
+  local busy-indicator cleanup candidate; the passing working-source build
+  contains additional uncommitted runtime changes and cannot certify that
+  committed-source artifact. The next isolated checks are being prepared locally.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”
   on the empty Files page. The normal recovery dialog reported one Browsing

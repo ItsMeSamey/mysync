@@ -2687,7 +2687,7 @@ fn view_listing<'a>(
                     Message::Attach(available.id.clone()),
                 );
                 if size.width < 560.0 {
-                    column![name, attach].spacing(12).into()
+                    column![name, attach].spacing(8).into()
                 } else {
                     row![name, attach]
                         .spacing(16)
@@ -2706,7 +2706,7 @@ fn view_listing<'a>(
                 ),
                 container(row)
                     .id(control_id(state, &format!("available-context:attach:{}", available.id)))
-                    .padding(16)
+                    .padding(if compact { 12 } else { 16 })
                     .width(Length::Fill)
                     .style(super::super::elevated_surface_style),
             ));

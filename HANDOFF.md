@@ -128,6 +128,12 @@ remains the retained combined-source qualification.
   continuation reused its compiled outputs and explicitly placed the test
   worker's temporary files in the available memory filesystem. An intermediate
   runner-property check failed before tests and remains recorded separately.
+  A later isolated five-method file-handling run passed the destination-mode
+  regression and two descriptor-lifecycle methods. Two other lifecycle methods
+  failed with a test-shadow class-cast error. Only the destination implementation
+  and its passing regression were published in that checkpoint. The fixture
+  correction and a fresh combined rerun remain pending; this is not a five-test
+  pass or an independently passing full Android suite.
 - **Saved-record initialization.** A new requester record is now written and
   synced in a preparation directory before the complete directory is published
   into the inventory. Interrupted preparation remains outside that inventory.
@@ -187,9 +193,14 @@ remains the retained combined-source qualification.
   “Not set up here”. An older empty-list check stopped before creating a draft
   or folder. A fresh check accepted that known available entry, saved a separate
   empty Main Documents folder, and observed its local row across two settled
-  observations. The row reported “Last local sync … No changes”. Main's cold
-  restart check remains pending. All these turns restored the exact incoming
-  launcher and preserved app and QA data; both empty test folders remain saved.
+  observations. The row reported “Last local sync … No changes”. Main then
+  cold-reopened the same name and full local path without a second save. Its
+  PNG shows the persisted row during the local refresh; the subsequent XML
+  shows the settled “No changes” result. An earlier observation helper rejected
+  the normal Devices search field before navigation; that incomplete attempt
+  remains separate from the successful restart check. All these turns restored
+  the exact incoming launcher and preserved app and QA data; both empty test
+  folders remain saved.
   The interrupted earlier run
   reported a successful debug build but lost its process-completion receipt;
   the fresh run above has complete actual process results for all three phases.
@@ -197,8 +208,8 @@ remains the retained combined-source qualification.
   its full default features and normal release profile. Both copied executables
   passed static import classification with no unresolved module names or
   external MinGW DLLs required.
-- **Pending checks.** Cold-reopen the saved Main Android folder and complete
-  standalone Sync's normal setup after the observed permission-review error.
+- **Pending checks.** Complete standalone Sync's normal setup after the
+  observed permission-review error and validate the new guidance in both apps.
   Native Windows and macOS runtime checks remain unverified.
   A later Main release cold start showed “Shared folders · New copies paused”
   on the empty Files page. The normal recovery dialog reported one Browsing

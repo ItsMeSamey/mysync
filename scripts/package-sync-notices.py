@@ -70,7 +70,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     verify_apk = commands.add_parser("verify-apk", help="check a final standalone Sync or Main APK")
     verify_apk.add_argument("apk", type=Path)
-    desktop = commands.add_parser("package-desktop", help="write a new ZIP containing a built Sync executable and notices")
+    desktop = commands.add_parser(
+        "package-desktop", help="write a first-party-only ZIP; see package-linux.py for a Linux release",
+    )
     desktop.add_argument("executable", type=Path)
     desktop.add_argument("output", type=Path)
     args = parser.parse_args()

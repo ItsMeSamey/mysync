@@ -1,0 +1,17 @@
+{
+  "package": "registry+https://github.com/rust-lang/crates.io-index#iced_wgpu@0.14.0",
+  "registry_checksum": "ff144a999b0ca0f8a10257934500060240825c42e950ec0ebee9c8ae30561c13",
+  "license": "MIT",
+  "repository": "https://github.com/iced-rs/iced",
+  "revision": "3997291f318a8bc06fa522f5579836fb3feb94df",
+  "member": "wgpu",
+  "published_fingerprints": {
+    ".cargo_vcs_info.json": "8da515f9f39d8b237c09dd08bebc16f5b0c908189e3ed5e69273973e51078cf9",
+    "Cargo.toml.orig": "1e4a121045496dac54ec2b923eefdadd34fdd824ed8bcd3f7025f09240c28ca9"
+  },
+  "upstream_license": {
+    "path_in_centeral": "third_party/linux-registry-notices/texts/fc9086ba4eba4b77/LICENSE",
+    "sha256": "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398",
+    "url": "https://raw.githubusercontent.com/iced-rs/iced/3997291f318a8bc06fa522f5579836fb3feb94df/LICENSE"
+  }
+}

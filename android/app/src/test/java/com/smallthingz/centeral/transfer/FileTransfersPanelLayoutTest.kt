@@ -2,6 +2,10 @@ package com.smallthingz.centeral.transfer
 
 import android.app.Application
 import android.os.Looper
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -10,6 +14,8 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.util.Size
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.BaseInputConnection
+import android.widget.FrameLayout
 import android.widget.ScrollView
 import androidx.core.view.children
 import androidx.test.platform.app.InstrumentationRegistry
@@ -69,25 +75,45 @@ class FileTransfersPanelLayoutTest {
     private val View.boundsInRoot: RectF get() {
         val local = Rect()
         if (!getLocalVisibleRect(local)) return RectF()
-        return RectF(local).also { it.offset(positionInRoot.x, positionInRoot.y) }
+        // Android reports local visible bounds in the view's scrolled content coordinates.
+        // Remove this view's own scroll before comparing with getLocationInWindow.
+        return RectF(local).also { it.offset(positionInRoot.x - scrollX, positionInRoot.y - scrollY) }
     }
     private val RectF.width get() = width()
     private val RectF.height get() = height()
     private operator fun PointF.minus(other: PointF) = PointF(x - other.x, y - other.y)
 
+    private val View.isPanelAction get() = this is NativeMaterialButtonView || this is TransferReceiptTitleView
     private val View.paragraphView: ParagraphView get() = when (this) {
         is NativeMaterialButtonView -> label
+        is TransferReceiptTitleView -> label
         else -> this as ParagraphView
     }
     private fun View.layoutText() = requireNotNull(paragraphView.currentParagraph)
     private val View.clickLabel get() = createAccessibilityNodeInfo()?.actionList
         ?.singleOrNull { it.id == AccessibilityNodeInfo.ACTION_CLICK }?.label?.toString()
+    private fun dispatchWindowTab(decor: View) {
+        check(decor.isAttachedToWindow && decor.hasWindowFocus())
+        // Use the window input stage so Android handles focus traversal after child dispatch.
+        val input = BaseInputConnection(decor, false)
+        val down = SystemClock.uptimeMillis()
+        fun event(action: Int) = KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_TAB,
+            0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD)
+        try {
+            input.sendKeyEvent(event(KeyEvent.ACTION_DOWN))
+        } finally {
+            input.sendKeyEvent(event(KeyEvent.ACTION_UP))
+        }
+    }
+
     private fun ScrollView.value() = scrollY.toFloat()
     private fun ScrollView.maxValue() =
         (getChildAt(0).height + paddingTop + paddingBottom - height).coerceAtLeast(0).toFloat()
     private fun ScrollView.scrollVertically(delta: Float): Boolean {
         val expected = (scrollY + delta.roundToInt()).coerceIn(0, maxValue().roundToInt())
+        val viewport = boundsInRoot
         scrollBy(0, delta.roundToInt())
+        assertEquals("Scrolling content must leave the physical viewport fixed", viewport, boundsInRoot)
         return scrollY == expected
     }
 
@@ -147,16 +173,24 @@ class FileTransfersPanelLayoutTest {
         }
     }
 
-    @Test fun recipientHeaderAndHistoryKeepExactStatusIdentityAndReachableActions() =
+    @Test
+    @Config(qualifiers = "w900dp-h640dp-land-mdpi")
+    fun recipientHeaderAndHistoryKeepExactStatusIdentityAndReachableActions() =
         inspectTransferPanel(pausedReferenceOnly = false)
 
-    @Test fun pausedDuplicateReferencesAppearBesideStatusAndKeepExactKeyboardActions() =
+    @Test
+    @Config(qualifiers = "w900dp-h640dp-land-mdpi")
+    fun pausedDuplicateReferencesAppearBesideStatusAndKeepExactKeyboardActions() =
         inspectTransferPanel(pausedReferenceOnly = true)
 
-    @Test fun pausedWideDoubledCollisionCaptureHasExactVisibleReference() =
+    @Test
+    @Config(qualifiers = "w900dp-h640dp-land-mdpi")
+    fun pausedWideDoubledCollisionCaptureHasExactVisibleReference() =
         inspectTransferPanel(pausedReferenceOnly = true, wideDoubledCollisionOnly = true)
 
-    @Test fun pausedTransferShowsKnownRecipientAndKeepsExactKeyboardActions() =
+    @Test
+    @Config(qualifiers = "w900dp-h640dp-land-mdpi")
+    fun pausedTransferShowsKnownRecipientAndKeepsExactKeyboardActions() =
         inspectTransferPanel(pausedReferenceOnly = true, knownPausedRecipientOnly = true)
 
     private fun inspectTransferPanel(
@@ -205,6 +239,7 @@ class FileTransfersPanelLayoutTest {
             val paused = ShadowChoreographer.isPaused()
             val delay = ShadowChoreographer.getFrameDelay()
             var host: ScrollView? = null
+            lateinit var pane: View
             lateinit var ui: CenteralNativeUi
             lateinit var panel: FileTransfersPanelController
             lateinit var bind: () -> Unit
@@ -216,24 +251,26 @@ class FileTransfersPanelLayoutTest {
                 fun visit(view: View) {
                     if (view.visibility != View.VISIBLE) return
                     if (view.id == View.NO_ID) view.id = View.generateViewId()
-                    if (!unmerged || view !is NativeMaterialButtonView) add(view)
-                    if (view is NativeMaterialButtonView && !unmerged) return
+                    if (!unmerged || !view.isPanelAction) add(view)
+                    if (view.isPanelAction && !unmerged) return
                     if (view is ViewGroup) view.children.forEach(::visit)
                 }
                 host?.let(::visit)
             }
             fun hasText(view: View, value: String): Boolean {
-                val label = when (view) {
-                    is NativeMaterialButtonView -> view.label
-                    is ParagraphView -> view
-                    else -> return false
-                }
-                return label.getText() == value || (view is NativeMaterialButtonView ||
-                    generateSequence(view.parent) { it.parent }.any { it is NativeMaterialButtonView }) &&
-                    label.getText().lineSequence().any { it == value }
+                if (view is TransferReceiptTitleView) return hasText(view.label, value) ||
+                    view.reference.visibility == View.VISIBLE && hasText(view.reference, value)
+                if (!view.isPanelAction && view !is ParagraphView) return false
+                val text = view.paragraphView.getText()
+                return text == value || (view.isPanelAction ||
+                    generateSequence(view.parent) { it.parent }.any { it is View && it.isPanelAction }) &&
+                    text.lineSequence().any { it == value }
             }
-            fun text(value: String) = nodes().first { hasText(it, value) }
-            fun action(value: String) = nodes().first { it is NativeMaterialButtonView && hasText(it, value) }
+            fun text(value: String): View {
+                val node = nodes().first { hasText(it, value) }
+                return if (node is TransferReceiptTitleView && !hasText(node.label, value)) node.reference else node
+            }
+            fun action(value: String) = nodes().first { it.isPanelAction && hasText(it, value) }
             fun drawWindow(image: android.graphics.Bitmap) {
                 // Positions are in window coordinates. Include the actual opaque window backdrop.
                 controller.get().window.decorView.draw(android.graphics.Canvas(image))
@@ -245,19 +282,28 @@ class FileTransfersPanelLayoutTest {
                         dirty = false
                         bind()
                     }
+                    if (pane.layoutParams.width != viewportWidth) {
+                        pane.layoutParams = FrameLayout.LayoutParams(viewportWidth, height)
+                    }
                     shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
                     val decor = controller.get().window.decorView
-                    decor.measure(View.MeasureSpec.makeMeasureSpec(viewportWidth, View.MeasureSpec.EXACTLY),
-                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
-                    decor.layout(0, 0, viewportWidth, height)
+                    // Keep Android's real clipping window large enough for both pane sizes. Reflow
+                    // the mounted pane inside it so a width change does not reset focus or disclosure.
+                    decor.measure(View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY))
+                    decor.layout(0, 0, 900, 640)
                     decor.viewTreeObserver.dispatchOnPreDraw()
-                    if (!dirty && ready()) return
+                    val viewport = host
+                    val paneSettled = viewport != null && viewport.width == viewportWidth && viewport.height == height &&
+                        viewport.boundsInRoot == viewport.touchBoundsInRoot
+                    if (!dirty && paneSettled && ready()) return
                     Thread.sleep(2)
                 } while (System.nanoTime() < deadline)
                 val headings = nodes().filter { hasText(it, "Recipient") || hasText(it, "Transfers") }
                     .joinToString { "${it.paragraphView.getText()}=${it.positionInRoot}/${it.size}" }
                 fail("Send panel did not reach $description at ${viewportWidth}x$height. " +
-                    "Panel width=${panel.view.width}, text scale=${textScale.value}, headings=$headings")
+                    "Panel width=${panel.view.width}, viewport=${host?.boundsInRoot}, " +
+                    "full viewport=${host?.touchBoundsInRoot}, text scale=${textScale.value}, headings=$headings")
             }
             fun scroll() = requireNotNull(host)
             fun visible(node: View): Boolean {
@@ -296,7 +342,13 @@ class FileTransfersPanelLayoutTest {
                     if (!dirty && ready()) return
                     val scrolling = scroll()
                     val range = scrolling
-                    val delta = text(value).positionInRoot.y - scrolling.boundsInRoot.centerY()
+                    val viewport = scrolling.boundsInRoot
+                    val target = (if (requireTouch) action(value) else text(value)).touchBoundsInRoot
+                    val delta = when {
+                        target.top < viewport.top -> target.top - viewport.top
+                        target.bottom > viewport.bottom -> target.bottom - viewport.bottom
+                        else -> 0f
+                    }
                     val expected = java.lang.Math.round((range.value() + delta).coerceIn(0f, range.maxValue())).toFloat()
                     observeTouch(value, "before scroll delta=$delta expected=$expected")
                     assertTrue(scrolling.scrollVertically(delta))
@@ -306,7 +358,9 @@ class FileTransfersPanelLayoutTest {
                         ready() || kotlin.math.abs(current.value() - expected) <= .5f
                     }
                 }
-                assertTrue("Full text/control is reachable: $value", ready())
+                assertTrue("Full text/control is reachable: $value. " +
+                    "Target=${text(value).touchBoundsInRoot}, viewport=${scroll().boundsInRoot}, " +
+                    "scroll=${scroll().value()}/${scroll().maxValue()}", ready())
             }
             fun assertFullText(value: String) {
                 reveal(value)
@@ -432,8 +486,12 @@ class FileTransfersPanelLayoutTest {
                 content.setPadding(padding, padding, padding, padding)
                 val scrollHost = ui.scroll(content)
                 host = scrollHost.viewport
-                activity.setContentView(scrollHost)
-                ui.bindWindow(scrollHost)
+                pane = scrollHost
+                val window = FrameLayout(activity).apply {
+                    addView(scrollHost, FrameLayout.LayoutParams(viewportWidth, height))
+                }
+                activity.setContentView(window)
+                ui.bindWindow(window)
                 var devices: View? = null
                 bind = {
                     if (activity.resources.configuration.fontScale != textScale.value) {
@@ -652,7 +710,10 @@ class FileTransfersPanelLayoutTest {
                                 sample.first != start || sample.second != titleTop || sample.third != referenceTop)
                         }
                     }
-                    fail("First paused title, status and exact reference are not fully visible at the matched anchor")
+                    fail("First paused title, status and exact reference are not fully visible at the matched anchor. " +
+                        "Pane=${viewportWidth}x$height, viewport=${scroll().boundsInRoot}, " +
+                        "title=${text(longName).touchBoundsInRoot}, status=${text(status).touchBoundsInRoot}, " +
+                        "reference=${text(topReference).touchBoundsInRoot}, scroll=${scroll().value()}/${scroll().maxValue()}")
                 }
                 val firstOffer = offer.copy(id = "12345678" + "1".repeat(24))
                 fun inspectPausedReferences() {
@@ -1061,11 +1122,22 @@ class FileTransfersPanelLayoutTest {
                         val bottom = top + row.size.height - 1
                         val midX = (left + right) / 2
                         val midY = (top + bottom) / 2
-                        val samples = listOf((midX to top + 1) to (midX to top - 1), (midX to bottom - 1) to (midX to bottom + 1),
-                            (left + 1 to midY) to (left - 1 to midY), (right - 1 to midY) to (right + 1 to midY))
-                        val contrasts = samples.map { (inside, outside) ->
-                            val a = image.getPixel(inside.first, inside.second)
-                            val b = image.getPixel(outside.first, outside.second)
+                        // A fully visible row can sit flush against the viewport edge after
+                        // collapse. Compare its 2dp outline to the adjacent internal padding,
+                        // which stays clear of text and the chevron, instead of offscreen pixels.
+                        val edge = kotlin.math.round(density).toInt().coerceAtLeast(1)
+                        val fill = kotlin.math.round(3f * density).toInt().coerceAtLeast(edge + 1)
+                        val samples = listOf((midX to top + edge) to (midX to top + fill),
+                            (midX to bottom - edge) to (midX to bottom - fill),
+                            (left + edge to midY) to (left + fill to midY),
+                            (right - edge to midY) to (right - fill to midY))
+                        val contrasts = samples.map { (outline, interior) ->
+                            for ((x, y) in listOf(outline, interior)) {
+                                assertTrue("Visible receipt sample stays inside the window: ($x,$y) at $stage",
+                                    x in 0 until image.width && y in 0 until image.height)
+                            }
+                            val a = image.getPixel(outline.first, outline.second)
+                            val b = image.getPixel(interior.first, interior.second)
                             androidx.core.graphics.ColorUtils.calculateContrast(a, b)
                         }
                         println("Receipt outline at ${width}x$height $mode ${textScale.value}x $stage, edge contrasts=$contrasts")
@@ -1369,10 +1441,7 @@ class FileTransfersPanelLayoutTest {
                             action(newestTurn).stateDescription?.toString() == "Collapsed" &&
                             visible(action(newestTurn)) && nodes().none { hasText(it, "Transfer reference\n${secondReceipt.offer!!.id}") }
                     }
-                    val key = android.view.KeyEvent.KEYCODE_TAB
-                    for (direction in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP)) {
-                        controller.get().dispatchKeyEvent(android.view.KeyEvent(direction, key))
-                    }
+                    dispatchWindowTab(controller.get().window.decorView)
                     frame("Tab moves from the first settled receipt to the next") {
                         action(nextTurn).isFocused
                     }
@@ -1450,11 +1519,15 @@ class FileTransfersPanelLayoutTest {
                         assertTrue("Compact delivery uses less space between laid-out titles", compactPitch > 0f && compactPitch < legacyPitch)
                         val newest = "Transfer bbbbbbbb…"
                         val oldest = "Transfer aaaaaaaa…"
+                        assertFullText(newest)
+                        assertFullText(oldest)
                         reveal(newest, requireTouch = true)
+                        val referenceView = text(newest)
                         val collapsed = action(newest)
                         assertTrue(hasText(collapsed, repeatedName))
                         assertEquals("android.widget.Button", collapsed.createAccessibilityNodeInfo()?.className)
                         assertEquals("Show identity details", collapsed.clickLabel)
+                        assertEquals("$repeatedName\n$newest", collapsed.createAccessibilityNodeInfo()?.text?.toString())
                         assertTrue(collapsed.size.height >= 48f * controller.get().resources.displayMetrics.density)
                         reveal(newest, requireTouch = true)
                         val titleLayout = action(newest).layoutText()
@@ -1473,6 +1546,13 @@ class FileTransfersPanelLayoutTest {
                             assertTrue("Filename clears the outline and chevron", relativeTitle.x >= 3f * density &&
                                 relativeTitle.y >= 3f * density && relativeTitle.x + title.size.width <= row.size.width - 26f * density &&
                                 relativeTitle.y + title.size.height <= row.size.height - 3f * density)
+                            val reference = text(newest)
+                            assertSame("Reference retains its native view through disclosure changes", referenceView, reference)
+                            val relativeReference = reference.positionInRoot - row.positionInRoot
+                            assertTrue("Reference clears the filename, outline and chevron", relativeReference.x >= 3f * density &&
+                                relativeReference.y >= relativeTitle.y + title.size.height &&
+                                relativeReference.x + reference.size.width <= row.size.width - 26f * density &&
+                                relativeReference.y + reference.size.height <= row.size.height - 3f * density)
                             assertReceiptOutline(row, stage, outlineExpected)
                             captureHistory("restored-delivered-outline-$stage-font${scale.toInt()}")
                             return row.size to relativeTitle
@@ -1511,7 +1591,7 @@ class FileTransfersPanelLayoutTest {
                         }
                         assertEquals(unfocusedGeometry, sampleReceiptOutline("collapsed", true))
                         captureHistory("restored-delivered-collapsed-font${scale.toInt()}")
-                        keyPress(android.view.KeyEvent.KEYCODE_TAB)
+                        dispatchWindowTab(controller.get().window.decorView)
                         frame("Tab reaches the other restored delivery") { action(oldest).isFocused }
                         assertEquals(rows, state.value.entries)
                     }

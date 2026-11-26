@@ -2,20 +2,26 @@ package com.smallthingz.centeral.transfer
 
 import android.content.Context
 import android.content.res.Configuration
-import android.os.Bundle
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
+import android.os.Bundle
 import android.icu.lang.UCharacter
 import android.icu.lang.UProperty
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import androidx.core.view.ViewCompat
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
 import com.smallthingz.centeral.nativeui.CenteralTextTone
+import smallthingz.ui.components.NativeClickableRow
 import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.text.NativeTypographyRole
+import smallthingz.ui.text.view.ParagraphView
 import smallthingz.ui.unit.Density
 import com.smallthingz.centeral.nativeui.CenteralButtonTier
 import kotlin.math.roundToInt
@@ -141,7 +147,7 @@ internal class FileTransfersPanelController(
         if (rebind) view.post { update?.invoke() }
     }
 
-    // Keys belong to one owner. Rebind controls in place on progress and callback changes.
+    // Data rows belong to one owner. Rebind surviving controls in place on progress and callback changes.
     private val nodes = mutableMapOf<List<Any?>, View>()
     private val used = mutableSetOf<List<Any?>>()
     private val positions = mutableMapOf<LinearLayout, Int>()
@@ -166,6 +172,7 @@ internal class FileTransfersPanelController(
         for (key in obsolete.asReversed()) {
             val child = nodes.remove(key) ?: continue
             (child.parent as? LinearLayout)?.removeView(child)
+            if (child is TransferReceiptTitleView) child.close()
             ui.release(child)
         }
     }
@@ -204,6 +211,9 @@ internal class FileTransfersPanelController(
         val metrics = ui.context.resources
         if (metrics.displayMetrics.density != textDensity.density || metrics.configuration.fontScale != textDensity.fontScale) {
             textDensity = Density(ui.context)
+            // Column mode belongs to the previous text metrics until the next measurement.
+            // Wait for that layout before applying a new owner's automatic compact state.
+            measured = false
         }
         val currentBinding = Any()
         binding = currentBinding
@@ -233,6 +243,11 @@ internal class FileTransfersPanelController(
             onSubmittedTransferShown) }
         if (owner != snapshot.owner) {
             used.clear()
+            // The static Recipient disclosure is the same keyboard stop across refreshes.
+            // Keep that view, then rebind it below; all recipient and transfer rows retire.
+            if (owner != null && snapshot.owner != null && recipients.isNotEmpty()) {
+                used.add(listOf("composer", "recipient"))
+            }
             retireUnused()
             owner = snapshot.owner
             observedOutgoing = null
@@ -302,6 +317,10 @@ internal class FileTransfersPanelController(
             if (live) text.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             return text
         }
+        fun guardedClick(control: View, key: List<Any?>, click: () -> Unit): () -> Unit = {
+            if (binding === currentBinding && nodes[key] === control && control.isEnabled &&
+                control.isAttachedToWindow && control.isShown && control.hasWindowFocus()) click()
+        }
         fun action(id: String, title: String, enabled: Boolean = true, click: () -> Unit): NativeMaterialButtonView {
             val key = scope + id
             val tier = when (id) {
@@ -312,21 +331,37 @@ internal class FileTransfersPanelController(
             val button = mount(parent, key) { ui.button(title, enabled, tier) {} }
             button.contentDescription = null
             button.bindTypography(textDensity, ui.environment.sharedFontResolver)
-            ui.bindButton(button, title, enabled) {
-                if (binding === currentBinding && nodes[key] === button && button.isEnabled &&
-                    button.isAttachedToWindow && button.isShown && button.hasWindowFocus()) click()
-            }
+            ui.bindButton(button, title, enabled, guardedClick(button, key, click))
             return button
+        }
+        fun toggleDisclosure(key: Disclosure, open: Boolean) {
+            if (open) expanded.remove(key) else expanded.add(key)
+            val focused = view.findFocus()
+            update?.invoke()
+            if (open && focused != null) focused.post { if (focused.hasFocus()) reveal(focused) }
         }
         fun disclosure(id: String, title: String, key: Disclosure): View {
             val open = key in expanded
-            val control = action(id, title) {
-                if (open) expanded.remove(key) else expanded.add(key)
-                val focused = view.findFocus()
-                update?.invoke()
-                if (open && focused != null) focused.post { if (focused.hasFocus()) reveal(focused) }
-            }
+            val control = action(id, title) { toggleDisclosure(key, open) }
             ViewCompat.setStateDescription(control, if (open) "Expanded" else "Collapsed")
+            return control
+        }
+        fun receiptTitle(filename: String, reference: String?, key: Disclosure, identityOnly: Boolean): View {
+            val nodeKey = scope + "titleButton"
+            val titleRole = NativeTypographyRole.TITLE_MEDIUM
+            val referenceRole = NativeTypographyRole.BODY_SMALL
+            val control = mount(parent, nodeKey) {
+                TransferReceiptTitleView(ui.text(filename, titleRole), ui.text("", referenceRole, CenteralTextTone.MUTED))
+            }
+            val environment = ui.environment
+            control.label.setTypography(environment.appearance.typography[titleRole], textDensity, environment.sharedFontResolver)
+            control.label.setText(filename)
+            control.reference.setTypography(environment.appearance.typography[referenceRole], textDensity, environment.sharedFontResolver)
+            control.reference.setText(reference?.let { "Transfer $it" }.orEmpty())
+            control.reference.visibility = if (reference == null) View.GONE else View.VISIBLE
+            val open = key in expanded
+            control.bind(open, identityOnly, environment.palette.onSurface, environment.palette.primary,
+                guardedClick(control, nodeKey) { toggleDisclosure(key, open) })
             return control
         }
         fun progressBar(id: String, fraction: Float? = null) {
@@ -465,8 +500,7 @@ internal class FileTransfersPanelController(
             val pausedReference = reference.takeIf { compactPaused }
 
             val titleKey = Disclosure("title", entry.recipient, entry.id, occurrence, entry.incoming)
-            val title = if (discloseFromTitle) disclosure("titleButton",
-                filename + (reference?.let { "\nTransfer $it" } ?: ""), titleKey)
+            val title = if (discloseFromTitle) receiptTitle(filename, reference, titleKey, cleanDeliveredReceipt)
             else label("filename", filename)
             if (entry === incomingAnchor) incomingHeader = title
             if (submitted?.id == entry.id) submittedHeader = parent
@@ -619,6 +653,7 @@ internal class FileTransfersPanelController(
         paletteRegistration.close()
         view.removeOnAttachStateChangeListener(attach)
         if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnPreDrawListener(preDraw)
+        nodes.values.filterIsInstance<TransferReceiptTitleView>().forEach(TransferReceiptTitleView::close)
         ui.release(view)
         nodes.clear()
         positions.clear()
@@ -626,6 +661,128 @@ internal class FileTransfersPanelController(
         pendingState = null
         expanded.clear()
     }
+}
+
+/** One keyboard and accessibility stop for the filename and its optional receipt reference. */
+internal class TransferReceiptTitleView(val label: ParagraphView, val reference: ParagraphView) :
+    NativeClickableRow(label.context, inputRoot = { null }), AutoCloseable {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val chevron = Path()
+    private var onClick: (() -> Unit)? = null
+    private var expanded = false
+    private var identityOnly = false
+    private var outlineColor = 0
+    private var chevronColor = 0
+
+    init {
+        setWillNotDraw(false)
+        defaultFocusHighlightEnabled = false
+        label.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        reference.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        addView(label)
+        addView(reference)
+    }
+
+    fun bind(expanded: Boolean, identityOnly: Boolean, ink: Int, accent: Int, onClick: () -> Unit) {
+        this.expanded = expanded
+        this.identityOnly = identityOnly
+        outlineColor = ink
+        chevronColor = accent
+        this.onClick = onClick
+        bindAction(true, ink)
+        ViewCompat.setStateDescription(this, if (expanded) "Expanded" else "Collapsed")
+        invalidate()
+    }
+
+    override val hasRowAction: Boolean get() = onClick != null
+    override fun activateRow() { onClick?.invoke() }
+    override fun getAccessibilityClassName(): CharSequence = "android.widget.Button"
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.text = buildString {
+            append(label.getText())
+            if (reference.visibility == VISIBLE) {
+                append('\n')
+                append(reference.getText())
+            }
+        }
+        if (identityOnly && isEnabled && isClickable) {
+            info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK,
+                if (expanded) "Hide identity details" else "Show identity details"))
+        }
+    }
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        val insets = dp(4) + dp(26)
+        val labelWidth = if (MeasureSpec.getMode(widthSpec) == MeasureSpec.UNSPECIFIED) widthSpec else
+            MeasureSpec.makeMeasureSpec((MeasureSpec.getSize(widthSpec) - insets).coerceAtLeast(0), MeasureSpec.AT_MOST)
+        val unboundedHeight = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        label.measure(labelWidth, unboundedHeight)
+        var contentWidth = label.measuredWidth
+        var contentHeight = label.measuredHeight
+        if (reference.visibility == VISIBLE) {
+            reference.measure(labelWidth, unboundedHeight)
+            contentWidth = maxOf(contentWidth, reference.measuredWidth)
+            contentHeight += reference.measuredHeight
+        }
+        setMeasuredDimension(resolveSize(contentWidth + insets, widthSpec),
+            resolveSize(maxOf(dp(48), contentHeight + 2 * dp(4)), heightSpec))
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        val rtl = layoutDirection == LAYOUT_DIRECTION_RTL
+        val x = if (rtl) width - dp(4) - label.measuredWidth else dp(4)
+        val referenceHeight = if (reference.visibility == VISIBLE) reference.measuredHeight else 0
+        val y = (height - label.measuredHeight - referenceHeight) / 2
+        label.layout(x, y, x + label.measuredWidth, y + label.measuredHeight)
+        if (reference.visibility == VISIBLE) {
+            val referenceX = if (rtl) width - dp(4) - reference.measuredWidth else dp(4)
+            reference.layout(referenceX, label.bottom, referenceX + reference.measuredWidth, label.bottom + referenceHeight)
+        }
+        layoutRowIndication()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val density = resources.displayMetrics.density
+        paint.strokeWidth = 2f * density
+        if (isFocused && hasWindowFocus() && !isInTouchMode) {
+            val radius = 6f * density
+            paint.color = outlineColor
+            canvas.drawRoundRect(density, density, width - density, height - density, radius, radius, paint)
+        }
+
+        val x = if (layoutDirection == LAYOUT_DIRECTION_RTL) 13f * density else width - 13f * density
+        val y = height / 2f
+        val offset = if (expanded) 2.5f * density else -2.5f * density
+        paint.color = chevronColor
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+        chevron.rewind()
+        chevron.moveTo(x - 4f * density, y + offset)
+        chevron.lineTo(x, y - offset)
+        chevron.lineTo(x + 4f * density, y + offset)
+        canvas.drawPath(chevron, paint)
+    }
+
+    override fun onFocusChanged(gain: Boolean, direction: Int, previous: Rect?) {
+        super.onFocusChanged(gain, direction, previous)
+        invalidate()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        invalidate()
+    }
+
+    override fun close() {
+        onClick = null
+        retireRow()
+    }
+
+    private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
 }
 
 /** Place the same two columns from the current width spec before measuring their children. */

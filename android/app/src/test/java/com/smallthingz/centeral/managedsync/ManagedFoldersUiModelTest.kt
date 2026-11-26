@@ -4,6 +4,7 @@ import com.smallthingz.centeralsync.ManagedFolderRunProgress
 
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.view.children
 import androidx.test.platform.app.InstrumentationRegistry
 import com.smallthingz.centeral.nativeui.CenteralNativeUi
@@ -449,6 +450,9 @@ class ManagedFoldersUiModelTest {
                 host = route.view
                 activity.setContentView(route.view)
                 native.bindWindow(route.view)
+                // Platform traversals and the fixture's measure/layout pass must size the
+                // Activity alike, especially for the 412px-high case on the 800dp test display.
+                activity.window.setLayout(width, height)
                 route.bind(OWNER, appName = { longApp })
                 controller.start().postCreate(null).resume().visible().topActivityResumed(true)
                 assertEquals(androidx.lifecycle.Lifecycle.State.RESUMED, activity.lifecycle.currentState)
@@ -660,7 +664,6 @@ class ManagedFoldersUiModelTest {
                     captureWorkspace("managed-device-report-$kind-${width}x$height.png")
                 }
                 instrumentation.setInTouchMode(false)
-                assertFalse(activity.window.decorView.isInTouchMode)
                 fun peerEnter() {
                     var failure: Throwable? = null
                     try { assertTrue(activity.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER))) }
@@ -672,8 +675,12 @@ class ManagedFoldersUiModelTest {
                 }
                 reveal("Device reports")
                 val peerDisclosure = action("Device reports")
-                assertTrue(action("Device reports").requestFocus())
-                frame("report disclosure focused") { action("Device reports").isFocused }
+                assertTrue("Device reports enters keyboard mode on its attached window",
+                    peerDisclosure.requestFocusFromTouch())
+                frame("report disclosure focused in keyboard mode") {
+                    !activity.window.decorView.isInTouchMode && peerDisclosure.hasWindowFocus() &&
+                        peerDisclosure.isFocused && action("Device reports") === peerDisclosure
+                }
                 peerEnter()
                 frame("connected targets without automatic query") { f.model.state.value.peerReview?.candidates?.size == 1 }
                 assertSame(peerDisclosure, action("Hide device reports"))
@@ -789,10 +796,54 @@ class ManagedFoldersUiModelTest {
                     reveal(label)
                     assertTrue("$label keeps a 48dp target", action(label).touchBoundsInRoot.height >= 48f)
                 }
-                val details = action("Details and removal")
+                val details = action("Details and removal") as smallthingz.ui.components.NativeMaterialButtonView
                 assertFalse(activity.window.decorView.isInTouchMode)
                 assertTrue(details.requestFocus())
-                frame("Details keyboard focus") { action("Details and removal").isFocused }
+                fun awaitDetails(label: String, state: String) {
+                    val decor = activity.window.decorView
+                    val viewport = scroll()
+                    val minimum = requireNotNull(ui).dp(48f)
+                    var previousBounds: android.graphics.Rect? = null
+                    var previousScroll = -1
+                    var observed = ""
+                    try {
+                        frame("settled keyboard and accessibility target for $label") {
+                            val chain = generateSequence<View>(details) { it.parent as? View }
+                            val layoutPending = chain.any { it.isLayoutRequested }
+                            val location = IntArray(2)
+                            details.getLocationOnScreen(location)
+                            val full = android.graphics.Rect(location[0], location[1],
+                                location[0] + details.width, location[1] + details.height)
+                            val info = details.createAccessibilityNodeInfo()
+                            val children = arrayListOf<View>()
+                            details.addChildrenForAccessibility(children)
+                            val named = info?.contentDescription?.toString() == label || children.any { hasText(it, label) }
+                            val accessible = android.graphics.Rect()
+                            info?.getBoundsInScreen(accessible)
+                            val scrollY = viewport.scrollY
+                            val focused = decor.findFocus() === details && details.hasWindowFocus()
+                            val keyboard = !decor.isInTouchMode
+                            val ready = decor.width == width && decor.height == height && !layoutPending &&
+                                details.isAttachedToWindow && focused && keyboard &&
+                                info != null && info.isFocused && info.isVisibleToUser && info.isEnabled &&
+                                named && info.stateDescription?.toString() == state &&
+                                info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK } &&
+                                full.width() >= minimum && full.height() >= minimum && accessible == full
+                            val settled = ready && full == previousBounds && scrollY == previousScroll
+                            previousBounds = if (ready) full else null
+                            previousScroll = scrollY
+                            observed = "decor=${decor.width}x${decor.height}, viewport=${viewport.width}x${viewport.height}, " +
+                                "scrollY=$scrollY, full=$full, accessible=$accessible, windowVisibility=${details.windowVisibility}, " +
+                                "attached=${details.isAttachedToWindow}, shown=${details.isShown}, nodePresent=${info != null}, " +
+                                "keyboard=$keyboard, focus=$focused, layoutPending=$layoutPending, " +
+                                "label=${info?.contentDescription}, state=${info?.stateDescription}"
+                            settled
+                        }
+                    } catch (failure: AssertionError) {
+                        throw AssertionError("Details target failed to settle for $label: $observed", failure)
+                    }
+                }
+                awaitDetails("Details and removal", "Collapsed")
                 // Dispatch Enter to the real focused native button, not directly to its callback.
                 var downFailure: Throwable? = null
                 try { assertTrue(activity.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER))) }
@@ -801,16 +852,44 @@ class ManagedFoldersUiModelTest {
                     try { assertTrue(activity.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ENTER))) }
                     catch (failure: Throwable) { downFailure?.addSuppressed(failure) ?: throw failure }
                 }
-                frame("expanded Details") { nodes().any { hasText(it, "Hide details") } }
+                // Rebinding the label is synchronous. The workspace reveals the focused
+                // retained row on its next layout. Observe that placement without scrolling it.
+                awaitDetails("Hide details", "Expanded")
                 assertSame(details, action("Hide details"))
                 assertTrue(action("Hide details").isFocused)
                 assertEquals("Expanded", action("Hide details").createAccessibilityNodeInfo().stateDescription)
                 reveal("Remove...")
                 assertTrue(action("Remove...").touchBoundsInRoot.height >= 48f)
-                click("Remove...")
-                frame("unchanged removal confirmation") { nodes().any { hasText(it, "Remove configuration") } }
+                // Dialog.show adds a separate window. Give that window the real session's
+                // visible-on-add flag, including when the Activity already has keyboard focus.
+                val visibilityKey = "robolectric.areWindowsMarkedVisible"
+                val previousVisibility = System.setProperty(visibilityKey, "true")
+                try {
+                    click("Remove...")
+                } finally {
+                    if (previousVisibility == null) System.clearProperty(visibilityKey)
+                    else System.setProperty(visibilityKey, previousVisibility)
+                }
+                val removalDialog = org.robolectric.shadows.ShadowDialog.getShownDialogs().single { it.isShowing }
+                val removalDecor = requireNotNull(removalDialog.window).decorView
+                frame("removal sheet exposes its complete Cancel accessibility target") {
+                    // Sheet labels exist before the entrance motion brings the footer on screen.
+                    val children = removalDecor.visibleDescendants()
+                    val cancel = children.filterIsInstance<smallthingz.ui.components.NativeMaterialButtonView>()
+                        .singleOrNull { it.label.getText() == "Cancel" } ?: return@frame false
+                    val info = cancel.createAccessibilityNodeInfo() ?: return@frame false
+                    val bounds = android.graphics.Rect().also(info::getBoundsInScreen)
+                    val minimum = requireNotNull(ui).dp(48f)
+                    removalDialog.isShowing && removalDecor.windowVisibility == View.VISIBLE &&
+                        children.any { hasText(it, "Remove configuration") } &&
+                        info.isVisibleToUser && info.isEnabled && info.isClickable && info.isFocusable &&
+                        info.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK) &&
+                        bounds.width() == cancel.width && bounds.height() == cancel.height &&
+                        bounds.width() >= minimum && bounds.height() >= minimum
+                }
                 assertEquals(0, f.gateway.actions)
                 assertTrue(nodes().any { hasText(it, "Centeral will stop and join this folder's work before removing its saved configuration. Local files and Android folder access will be kept. This does not remove the application's shared data.") })
+                assertSame(removalDecor, action("Cancel").rootView)
                 click("Cancel")
                 frame("cancel without removal") { nodes().none { hasText(it, "Remove configuration") } &&
                     org.robolectric.shadows.ShadowDialog.getShownDialogs().none { it.isShowing } }
@@ -908,7 +987,9 @@ class ManagedFoldersUiModelTest {
                 // The preceding reveal already proved full text/touch visibility.
                 // Sample that unfocused state immediately: advancing frames can let
                 // existing focus/scroll work move this already-visible baseline.
-                val baselineFocus = nodes().filter { it.isFocused }.map { it.createAccessibilityNodeInfo().text }
+                val baselineFocus = nodes().filter { it.isFocused }.map {
+                    "${it.javaClass.simpleName}: ${it.createAccessibilityNodeInfo()?.text}"
+                }
                 println("Feedback baseline focus context: $baselineFocus")
                 val unfocusedFeedback = feedbackFrame().let { current ->
                     assertTrue("Unfocused feedback sample remains fully visible: ${current.diagnostic}",
@@ -1128,12 +1209,21 @@ class ManagedFoldersUiModelTest {
                     assertEquals(2, f.gateway.actions)
                     assertEquals(listOf(stopped), f.model.state.value.folders)
                 }
+                fun assertStoppedAccessDisabled() {
+                    val label = "Review folder access"
+                    reveal(label)
+                    val button = action(label)
+                    val info = requireNotNull(button.createAccessibilityNodeInfo())
+                    assertTrue("Stopped access review is visible to accessibility", info.isVisibleToUser)
+                    assertFalse("Access review retains its original eligibility guard inside Details", info.isEnabled)
+                    assertFalse(info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
+                    assertFalse(button.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+                }
                 toggleStoppedDetails("Details and removal", "Hide details")
                 assertTrue(nodes().any { hasText(it, "Sync is stopped. Folder configuration and access are retained.") })
-                assertTrue("Access review retains its original eligibility guard inside Details",
-                    action("Review folder access").createAccessibilityNodeInfo().isEnabled.not())
                 assertTrue(nodes().first { hasText(it, laterError) }.positionInRoot.y >=
                     action("Hide details").positionInRoot.y + action("Hide details").size.height)
+                assertStoppedAccessDisabled()
                 reveal(laterError)
                 frame("full retained error is historical inside Details") { savedErrorUses(renderedScheme.muted) }
                 assertEquals(laterError, f.model.state.value.folders.single().lastSyncError)
@@ -1159,7 +1249,7 @@ class ManagedFoldersUiModelTest {
                 assertTrue(visible(previousErrorSummary))
                 captureStoppedHistory("managed-caller-stopped-retained-font2")
                 toggleStoppedDetails("Details and removal", "Hide details")
-                assertTrue(action("Review folder access").createAccessibilityNodeInfo().isEnabled.not())
+                assertStoppedAccessDisabled()
                 reveal(laterError)
                 frame("large-text full retained error remains readable") { savedErrorUses(renderedScheme.muted) }
                 captureStoppedHistory("managed-caller-stopped-details-font2")

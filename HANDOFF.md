@@ -9,18 +9,16 @@ Android 9+ (API 28) Kotlin-UI port. Main's application port is published at
 regressions and runtime-notice integration. This checkpoint adds Main's
 verified Settings, dialog and selection-restoration fixes and notice packaging.
 
-Main11's broad run completed 174 ordinary Android cases: 170 passed, four failed,
-none skipped. Follow-up Main17 passed all 20 dashboard, 14 Chrome and 10 app
-appearance cases, including reversed rename selection across real Activity
-recreation. Its total was 55/59: three failures used obsolete Android 8 test
-configurations and one remained in transfer-receipt spacing at double text size.
-Main18 passed all eight system-bar cases after targeting Android 9/14/15; its
-managed-folder UI case advanced past the earlier Details focus checks, then
-failed in diagnostic output. All runs recorded actual exits and unchanged
-sources. Transfer-receipt and managed-folder test repairs remain unfinished
-working-tree follow-ups; they are not claimed as passes in this checkpoint.
+The final Main ordinary Android suite passed all 182 cases with no failures,
+errors or skips (actual exit 0; source unchanged). This includes dashboard
+recreation, API 28/34/35 system bars, Android 9 startup/dialogs, Settings icon and
+card pixels, managed folders, local integration views and transfer layouts.
+The transfer workflow passes compact light/dark and wide layouts, including
+large text, receipt disclosure/keyboard focus and retained Recipient focus when
+its model owner refreshes. Compact defaults now wait for current text metrics.
 Sync6 passed all 57 selected cases in one fresh run, including its Android 9
-folder dialog and standalone header insets.
+folder dialog and standalone header insets. Earlier failed runs remain diagnostic
+evidence; these passing suites do not establish final APK or phone qualification.
 
 The preliminary Main Debug APK launched on the physical phone. Its Settings
 Light preview, dirty-Back warning, Undo and clean Back passed without persisting

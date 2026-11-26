@@ -68,7 +68,8 @@ class SafCopyProcessOwnerTest {
         try {
             val f = Fixture({}, prepareInitial = { context, initial ->
                 val retained = SafRequesterJournal(context, binding).also { journal = it; journals += it }
-                val gate = CopyStartupJournalPause(File(context.noBackupFilesDir, "shared-folders-requesters-v1").path)
+                val gate = CopyStartupJournalPause(File(context.noBackupFilesDir,
+                    "shared-folders-requester-preparing-${identity.nonce}").path)
                 pause = gate; CopyStartupJournalDirectoryShadow.pause = gate
                 // This is the exact production function called by both NativeFolderRequester factories.
                 val task = FutureTask {
@@ -91,19 +92,21 @@ class SafCopyProcessOwnerTest {
             assertTrue(baseline.entries.isEmpty()); assertFalse(baseline.admissionBlocked)
             assertEquals(0, baseline.settledHistoricalRecords); assertTrue(observed.admissionReady)
             val overlap = readOwned(f.context)
-            assertEquals(SafCopyColdStatus.Failed, overlap.status)
-            assertTrue(overlap.admissionBlocked)
-            assertEquals(SafCopyColdDebt(SafCopyColdKind.Requester, identity.nonce, SafCopyColdReason.Unreadable,
-                SafCopyColdDiagnostic(SafCopyColdScope.Record, SafCopyColdStage.RecordAttributes, SafCopyColdFailure.Missing)),
-                overlap.entries.single())
+            assertEquals(SafCopyColdStatus.Observed, overlap.status)
+            assertFalse(overlap.admissionBlocked)
+            assertTrue(overlap.entries.isEmpty())
             assertTrue(observed.operations.isEmpty() && f.ports.isEmpty())
             val directory = File(f.context.noBackupFilesDir, "shared-folders-requesters-v1/${identity.nonce}")
-            assertTrue(directory.isDirectory); assertEquals(emptyList<String>(), checkNotNull(directory.list()).toList())
-            val originalDirectory = Os.lstat(directory.path)
+            val staging = File(f.context.noBackupFilesDir, "shared-folders-requester-preparing-${identity.nonce}")
+            assertFalse(directory.exists())
+            assertTrue(staging.isDirectory)
+            assertEquals(setOf("receipt.json", "owner.lock"), checkNotNull(staging.list()).toSet())
+            val originalDirectory = Os.lstat(staging.path)
             // initialize holds the journal monitor: release and join before inspecting or closing it.
             checkNotNull(pause).release.countDown()
             threads.forEach { it.join(35_000); check(!it.isAlive) { "Original owned thread has not joined" } }
             checkNotNull(initializer).get()
+            assertFalse(staging.exists())
             val descriptor = checkNotNull(checkNotNull(pause).descriptor.get())
             assertTrue(DirectoryChannelShadowLinux.closeWasRecorded(descriptor))
             assertFalse(DirectoryChannelShadowLinux.channelIsOpen(descriptor))
@@ -288,7 +291,8 @@ class SafCopyProcessOwnerTest {
             assertFalse(DirectoryChannelShadowLinux.channelIsOpen(descriptor))
             assertNull(journal.snapshot()); assertFalse(journal.noEffectClosureRecorded())
             assertTrue(directory.isDirectory)
-            assertEquals(emptyList<String>(), checkNotNull(directory.list()).toList())
+            val preparedReceipt = File(directory, "receipt.json").readBytes()
+            assertEquals("prepared", JSONObject(preparedReceipt.toString(Charsets.UTF_8)).getString("phase"))
             val retainedIdentity = Os.lstat(directory.path)
 
             fun assertRetainedDebt(view: SafCopyProcessView) {
@@ -306,7 +310,7 @@ class SafCopyProcessOwnerTest {
                 assertEquals(0, port.copyOpen.get()); assertTrue(port.requests.isEmpty() && port.acks.isEmpty())
                 val retained = Os.lstat(directory.path)
                 assertEquals(retainedIdentity.st_dev, retained.st_dev); assertEquals(retainedIdentity.st_ino, retained.st_ino)
-                assertEquals(emptyList<String>(), checkNotNull(directory.list()).toList())
+                assertArrayEquals(preparedReceipt, File(directory, "receipt.json").readBytes())
             }
 
             assertRetainedDebt(f.wait(f.owner.reconcile(identity.nonce, identity, 5_000)))
@@ -337,7 +341,7 @@ class SafCopyProcessOwnerTest {
                 assertNull(operation.copyJoined); assertNull(operation.pickerRequest)
                 assertEquals(1, f.demotions.get())
                 assertTrue(directory.isDirectory)
-                assertEquals(emptyList<String>(), checkNotNull(directory.list()).toList())
+                assertEquals("prepared", JSONObject(File(directory, "receipt.json").readText()).getString("phase"))
                 check(f.owned.deleteRecursively()) // Only this test's known temporary tree, after owner joins.
             } catch (cleanup: Throwable) { if (primary != null) primary.addSuppressed(cleanup) else throw cleanup }
         }

@@ -26,7 +26,9 @@ import org.robolectric.annotation.Implements
 @Config(sdk=[35],application=Application::class,manifest=Config.NONE,
     shadows=[RequesterJournalDirectoryShadow::class,DirectoryChannelShadowBlockGuardOs::class])
 class SafRequesterJournalTest {
-    private fun binding(nonce: String) = JSONObject().put("owner",JSONObject().put("nonce",nonce))
+    private fun binding(nonce: String) = JSONObject().put("owner",
+        SafExportOwner("a".repeat(64), 7, "b".repeat(64), SHARED_FOLDERS_APP, "c".repeat(64), nonce).json())
+        .put("target", JSONObject.NULL)
         .put("operation",JSONObject().put("namespace",nonce).put("sequence",1)).toString()
     private fun nonce()=UUID.randomUUID().toString().replace("-","")
     private fun root(context: Context, nonce: String)=File(context.noBackupFilesDir,"shared-folders-requesters-v1/$nonce")
@@ -48,7 +50,7 @@ class SafRequesterJournalTest {
             // but a different scalar type or an extra explicit-null field is not that binding.
             val originalBinding = persisted.getJSONObject("binding")
             val integerEquivalent = JSONObject().put("operation", JSONObject().put("sequence", 1L).put("namespace", nonce))
-                .put("owner", JSONObject().put("nonce", nonce))
+                .put("target", JSONObject.NULL).put("owner", originalBinding.getJSONObject("owner"))
             assertTrue(originalBinding.sameJson(integerEquivalent))
             for (changed in listOf<Any>(1.0, "1", true)) {
                 val wrongType = JSONObject(integerEquivalent.toString())
@@ -79,7 +81,7 @@ class SafRequesterJournalTest {
             assertTrue(DirectoryChannelShadowLinux.closeWasRecorded(descriptor))
             assertEquals(channelsBefore,DirectoryChannelShadowLinux.openChannelCount())
             assertTrue(directory.isDirectory)
-            assertEquals(emptyList<String>(),checkNotNull(directory.list()).toList())
+            assertEquals("prepared", JSONObject(File(directory,"receipt.json").readText()).getString("phase"))
             val identity=Os.lstat(directory.path)
             assertNull(journal.snapshot());assertFalse(journal.isHealthy())
             journal.closeWithoutNativeEffect();journal.closeWithoutNativeEffect()
@@ -89,12 +91,73 @@ class SafRequesterJournalTest {
             assertFalse(replacement.noEffectClosureRecorded())
             val retained=Os.lstat(directory.path)
             assertEquals(identity.st_dev,retained.st_dev);assertEquals(identity.st_ino,retained.st_ino)
-            assertEquals(emptyList<String>(),checkNotNull(directory.list()).toList())
+            assertEquals("prepared", JSONObject(File(directory,"receipt.json").readText()).getString("phase"))
         } finally {
             RequesterJournalDirectoryShadow.failDirectory=null
             RequesterJournalDirectoryShadow.failedDescriptor=null
             replacement.closeWithoutNativeEffect();journal.closeWithoutNativeEffect()
             directory.deleteRecursively()
+        }
+    }
+
+    private fun inventory(context: Context): SafCopyColdInventory {
+        val read = java.util.concurrent.FutureTask { SafCopyColdInventoryReader.read(context) }
+        Thread(read).start()
+        return read.get()
+    }
+
+    @Test fun publishedCatalogReceiptIsCompleteForColdInventory() {
+        val context = RuntimeEnvironment.getApplication()
+        val nonce = nonce()
+        val directory = root(context, nonce)
+        val staging = File(context.noBackupFilesDir, "shared-folders-requester-preparing-$nonce")
+        val originalBinding = binding(nonce)
+        val journal = SafRequesterJournal(context, originalBinding)
+        try {
+            journal.initialize()
+            assertFalse(staging.exists())
+            assertEquals(setOf("receipt.json", "owner.lock"), directory.list()!!.toSet())
+            val prepared = JSONObject(File(directory, "receipt.json").readText())
+            assertEquals(1, prepared.getInt("version"))
+            assertEquals("prepared", prepared.getString("phase"))
+            assertTrue(prepared.getJSONObject("binding").sameJson(JSONObject(originalBinding)))
+            assertTrue(prepared.has("pending") && prepared.isNull("pending"))
+            assertFalse(prepared.getBoolean("local_session_closed"))
+            assertFalse(prepared.getBoolean("operation_retired"))
+            val cold = inventory(context)
+            assertEquals(SafCopyColdStatus.Observed, cold.status)
+            assertEquals(listOf(SafCopyColdDebt(SafCopyColdKind.Requester, nonce,
+                SafCopyColdReason.Unsettled)), cold.entries.filter { it.operationId == nonce })
+            journal.closeWithoutNativeEffect()
+            assertFalse(inventory(context).entries.any { it.operationId == nonce })
+        } finally {
+            journal.closeWithoutNativeEffect()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun interruptedPreparationIsOutsideColdRequesterInventory() {
+        val context = RuntimeEnvironment.getApplication()
+        val nonce = nonce()
+        val directory = root(context, nonce)
+        val staging = File(context.noBackupFilesDir, "shared-folders-requester-preparing-$nonce")
+        val journal = SafRequesterJournal(context, binding(nonce))
+        val baseline = inventory(context)
+        try {
+            RequesterJournalDirectoryShadow.failDirectory = staging.path
+            assertThrows(ErrnoException::class.java) { journal.initialize() }
+            journal.closeWithoutNativeEffect()
+            assertEquals(baseline, inventory(context))
+            val retry = SafRequesterJournal(context, binding(nonce))
+            try { rejects { retry.initialize() } } finally { retry.closeWithoutNativeEffect() }
+            assertFalse(directory.exists())
+            assertTrue(File(staging, "receipt.json").isFile)
+            assertFalse(journal.noEffectClosureRecorded())
+        } finally {
+            RequesterJournalDirectoryShadow.failDirectory = null
+            RequesterJournalDirectoryShadow.failedDescriptor = null
+            journal.closeWithoutNativeEffect()
+            staging.deleteRecursively()
         }
     }
 
@@ -153,6 +216,27 @@ class SafRequesterJournalTest {
             journal.closeWithoutNativeEffect();assertFalse(journal.noEffectClosureRecorded())
             assertFalse(journal.closureRecorded())
         } finally { journal.closeWithoutNativeEffect();root(context,nonce).deleteRecursively() }
+    }
+
+    @Test fun existingEmptyNonceDirectoryIsPreservedAndReported() {
+        val context = RuntimeEnvironment.getApplication()
+        val nonce = nonce()
+        val directory = root(context, nonce)
+        assertTrue(directory.mkdirs())
+        val original = Os.lstat(directory.path)
+        val journal = SafRequesterJournal(context, binding(nonce))
+        try {
+            rejects { journal.initialize() }
+            assertEquals(original.st_ino, Os.lstat(directory.path).st_ino)
+            assertTrue(directory.list()!!.isEmpty())
+            val cold = inventory(context)
+            assertEquals(SafCopyColdStatus.Failed, cold.status)
+            assertEquals(SafCopyColdFailure.Missing,
+                cold.entries.single { it.operationId == nonce }.diagnostic?.failure)
+        } finally {
+            journal.closeWithoutNativeEffect()
+            directory.deleteRecursively()
+        }
     }
 
     @Test fun existingNonceCannotBeReplacedByAnotherJournalOwner() {

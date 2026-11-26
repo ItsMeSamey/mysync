@@ -8,6 +8,7 @@ import java.io.FileOutputStream
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardOpenOption
 import org.json.JSONObject
 
@@ -26,23 +27,51 @@ internal class SafRequesterJournal(context: Context, private val binding: String
     init { require(nonce.matches(Regex("[0-9a-f]{32}"))) }
     @Synchronized fun initialize() {
         check(state == null && channel == null && !uncertain && !released)
-        if (!root.exists()) { check(root.mkdir());syncPrivateDirectory(root.parentFile!!) }
+        if (!root.exists()) {
+            Files.createDirectories(root.toPath())
+            syncPrivateDirectory(root.parentFile!!)
+        }
         check(root.isDirectory && !Files.isSymbolicLink(root.toPath()))
-        check(!directory.exists()) { "Original requester journal already exists; no replacement owner" }
-        Files.createDirectory(directory.toPath());syncPrivateDirectory(root)
-        channel = FileChannel.open(File(directory,"owner.lock").toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
-        lock = checkNotNull(channel!!.tryLock()) { "Original requester journal is already owned" }
-        save(JSONObject().put("version",1).put("binding",JSONObject(binding)).put("phase","prepared")
-            .put("pending",JSONObject.NULL).put("local_session_closed",false).put("operation_retired",false))
+        val target = directory.toPath()
+        check(Files.notExists(target, LinkOption.NOFOLLOW_LINKS)) { "Original requester journal already exists; no replacement owner" }
+
+        // All requester publishers reserve the same staging name for a given nonce.
+        // An interrupted preparation keeps that reservation outside cold inventory.
+        val staging = File(root.parentFile, "shared-folders-requester-preparing-$nonce")
+        Files.createDirectory(staging.toPath())
+        try {
+            // A prior owner may have published between our first check and reservation.
+            check(Files.notExists(target, LinkOption.NOFOLLOW_LINKS))
+            channel = FileChannel.open(File(staging, "owner.lock").toPath(),
+                StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            lock = checkNotNull(channel!!.tryLock()) { "Original requester journal is already owned" }
+            val prepared = JSONObject().put("version",1).put("binding",JSONObject(binding)).put("phase","prepared")
+                .put("pending",JSONObject.NULL).put("local_session_closed",false).put("operation_retired",false)
+            writeReceipt(staging, prepared)
+            // Both parents are in noBackupFilesDir. Publish by same-filesystem rename
+            // while we own the nonce. Fail on an existing destination, even an empty one.
+            check(Files.notExists(target, LinkOption.NOFOLLOW_LINKS))
+            Os.rename(staging.path, directory.path)
+            syncPrivateDirectory(root)
+            syncPrivateDirectory(root.parentFile!!)
+            state = prepared
+            uncertain = false
+        } catch (failure: Throwable) {
+            try { closeWithoutNativeEffect() } catch (closeFailure: Throwable) { failure.addSuppressed(closeFailure) }
+            throw failure
+        }
     }
     private fun save(value: JSONObject) {
+        writeReceipt(directory, value)
+        state=value;uncertain=false
+    }
+    private fun writeReceipt(destination: File, value: JSONObject) {
         check(!uncertain && !released && lock?.isValid == true)
         val bytes=value.toString().toByteArray(Charsets.UTF_8);check(bytes.size<=65536)
-        val next=File(directory,"receipt.next");check(!Files.isSymbolicLink(next.toPath()))
+        val next=File(destination,"receipt.next");check(!Files.isSymbolicLink(next.toPath()))
         uncertain=true
         FileOutputStream(next).use { it.write(bytes);it.fd.sync() }
-        Os.rename(next.path,File(directory,"receipt.json").path);syncPrivateDirectory(directory)
-        state=value;uncertain=false
+        Os.rename(next.path,File(destination,"receipt.json").path);syncPrivateDirectory(destination)
     }
     @Synchronized fun record(phase: String, update: (JSONObject)->Unit = {}) {
         val next=JSONObject(checkNotNull(state).toString()).put("phase",phase);update(next);save(next)

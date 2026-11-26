@@ -1,5 +1,18 @@
 # Centeral source handoff
 
+## Active continuation: Kotlin-UI and platform readiness
+
+The current goal is **not complete**. Android Main and Sync are migrating from
+Compose to Kotlin-UI native Views with Reverb appearance and interaction
+patterns. The user approved Android 9+ (API 28). Work continues on the
+`android-kotlin-ui-20261127-main` and `android-kotlin-ui-20261127-sync` branches;
+the ordinary checks below describe the earlier baseline, not the new UI.
+
+Read [the migration status](docs/kotlin-ui-migration.md) before continuing.
+Production readiness requires verification of the final applications on every
+requested platform. Native Windows execution and macOS builds/execution remain
+unverified. Do not close the goal by narrowing it to a subset of checks.
+
 This source-only handoff records the completed ordinary application checks
 and their limits. The next thread can resume from these Git branches without
 access to the previous PC. No build outputs, APKs, fonts, wrapper JARs, dependency
@@ -56,7 +69,7 @@ Coding and compilation run in the connected cloud environment. DC is used for
 physical Android checks when needed. Verified source checkpoints are pushed
 regularly to these handoff branches; generated artifacts remain local.
 
-### Current completion status
+### Prior ordinary-goal completion status
 
 The agreed ordinary application goal is complete. The current committed sources
 include the folder-setup guidance fix and GPL packaging changes. Later entries

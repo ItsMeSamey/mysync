@@ -5,6 +5,16 @@ does not replace the licenses or copyright notices of imported projects.
 
 The repository contains modified source forks:
 
+- `android/native-ui`: Kotlin-UI native Android Views from
+  [SmallThingz/kotlin-ui](https://github.com/SmallThingz/kotlin-ui), pinned to
+  `2157cd709499b520e933ae250aa97134bf93300f`. Its original Apache-2.0 license,
+  source attributions and component-specific notices are preserved. This
+  includes the separate terms for imported Reverb icons and sheet components.
+  `UPSTREAM.json` records original file hashes and the local Gradle adaptations.
+  Both Android applications package these notices under
+  `assets/third_party/kotlin-ui/`. Reverb behavior is referenced at
+  `26e892a753c73390e31d421ecf67efea9a6b4e42`; Reverb's own library pin differs
+  from this snapshot and is recorded in that manifest.
 - `crates/hypercore`: fork of `datrs/hypercore`, licensed `MIT OR Apache-2.0`.
   Its upstream `LICENSE-MIT`, `LICENSE-APACHE`, copyright notices, changelog,
   and compatibility material are retained in that directory.

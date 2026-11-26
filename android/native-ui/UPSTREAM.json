@@ -1,0 +1,4881 @@
+{
+  "repository": "https://github.com/SmallThingz/kotlin-ui",
+  "commit": "2157cd709499b520e933ae250aa97134bf93300f",
+  "tree": "846177e2287dfb0576c7031698fa79b586e876cb",
+  "upstream_license": "Apache-2.0 with preserved component-specific notices",
+  "reverb_reference": {
+    "repository": "https://github.com/SmallThingz/reverb",
+    "commit": "26e892a753c73390e31d421ecf67efea9a6b4e42",
+    "native_ui_pin": "be222f3470d3b7c5a9b099d4e7cc098d04148efd"
+  },
+  "included_paths": [
+    "src/main/**",
+    "scripts/**",
+    "docs/**",
+    "SOURCE-*",
+    "build.gradle",
+    "LICENSE.txt",
+    "README.md",
+    "ORIGIN.json"
+  ],
+  "files": [
+    {
+      "path": "LICENSE.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358
+    },
+    {
+      "path": "ORIGIN.json",
+      "sha256": "d1c1851f242d960b19d6b773139e539d26946c0dc5785cea311fe279abb7ac64",
+      "bytes": 640
+    },
+    {
+      "path": "README.md",
+      "sha256": "cf99a009d9d0857973af4cd948a5f4ab0049c0757bbdfb6564bc05d55961b6d2",
+      "bytes": 3712
+    },
+    {
+      "path": "SOURCE-appearance-controls.md",
+      "sha256": "cae2d66b1df144b5845ecd58dbe279a73055da3e1e72f1c8e67dbf43505166b2",
+      "bytes": 3385
+    },
+    {
+      "path": "SOURCE-audio-blob.json",
+      "sha256": "3d03f3ef11a284b603d33949acfc750f08402c0bad5d8bc5e98f929f5108c882",
+      "bytes": 3856
+    },
+    {
+      "path": "SOURCE-buffer-segment.json",
+      "sha256": "805bbf36ed7b62d1aec5e5720933a02a478cf1b57a04e43fb3866d61269d9d0c",
+      "bytes": 1515
+    },
+    {
+      "path": "SOURCE-capture-control-surface.json",
+      "sha256": "8bffd3941060353919e11a7a8fc8e762e0412cfd49f23fe64561f4183b335091",
+      "bytes": 1356
+    },
+    {
+      "path": "SOURCE-click-interactions.json",
+      "sha256": "94736e00a94be9a574f5c9320df6aaec293d31ebbac658117efd4999b886654a",
+      "bytes": 2664
+    },
+    {
+      "path": "SOURCE-controls.json",
+      "sha256": "701dfd26141946d754a50c8877cfd1d0578821abb64a176bf9524621b4080ab7",
+      "bytes": 3355
+    },
+    {
+      "path": "SOURCE-detail-cards.json",
+      "sha256": "dc60b82268e128b160e98ed782bbd1cb1eda6df857c5bad3e3aaff10086acfbb",
+      "bytes": 1256
+    },
+    {
+      "path": "SOURCE-dialogs.json",
+      "sha256": "51f53baa1f0234dd47e494a07f25ba2087987dbb93ec806d76f8bed5afff52ec",
+      "bytes": 4610
+    },
+    {
+      "path": "SOURCE-foundation.json",
+      "sha256": "0aa0aac5147ebebd81f05c55bb9e019d719c4b533b0be3f9f9f076ea852ba75d",
+      "bytes": 22760
+    },
+    {
+      "path": "SOURCE-motion.json",
+      "sha256": "afa51cf184cff7977f5349ad5401dcb3653d941944a20681d76280360b4e1cd8",
+      "bytes": 9962
+    },
+    {
+      "path": "SOURCE-motion.md",
+      "sha256": "7c0c4c5361a2ee9283edf33ed59d392a017d38d3e346c757397308bb1db45919",
+      "bytes": 2800
+    },
+    {
+      "path": "SOURCE-paragraph-views.json",
+      "sha256": "a78cde071be5e7fbcd917c2c7b10a6eabf08e94ccc98eaa612e5e3f50898a30b",
+      "bytes": 3896
+    },
+    {
+      "path": "SOURCE-path-icon-mask.md",
+      "sha256": "499128db5f8293e620a337fcb280108bd31097abc31695c0ae376562c9ddb2b2",
+      "bytes": 1044
+    },
+    {
+      "path": "SOURCE-text.json",
+      "sha256": "1bf34dbc9365deeef5bad13f2a32c09b1077fc4aa125ae39db60b5151535f944",
+      "bytes": 1075
+    },
+    {
+      "path": "SOURCE-theme.json",
+      "sha256": "63c371bbba2fb9205c17ea4427c58104187a4f304d5f1c88b5fe6b29101cc9ab",
+      "bytes": 2197
+    },
+    {
+      "path": "SOURCE-view-animation.json",
+      "sha256": "6adc130bfb3af413c2acc2ce3de161a563733340de206added65bd33b4e230cb",
+      "bytes": 2610
+    },
+    {
+      "path": "SOURCE-waveform.json",
+      "sha256": "b31d9d2afe91ec71e32c20669d45e5c71eee80637e7ef1bb257b4cf37d11590d",
+      "bytes": 3150
+    },
+    {
+      "path": "build.gradle",
+      "sha256": "61e771fa75342049d08a245a675e8ba67baedc5a081421a86ea5786cf7b9f6ba",
+      "bytes": 6561
+    },
+    {
+      "path": "docs/anchored-dropdown-draft.md",
+      "sha256": "ebcf1b2114324b7f48a721ffbb99868ed8ae4311a937bd640b0587b81e9e16da",
+      "bytes": 4077
+    },
+    {
+      "path": "docs/appearance-controls.md",
+      "sha256": "556c40f5344da3820d6d751dbb5d5348b1a63a90f3ee8fd3aed82cc3e98dbff0",
+      "bytes": 15857
+    },
+    {
+      "path": "docs/click-interactions.md",
+      "sha256": "d98f19db1f97d16fd30d620719ede115b56d2c8c824ba624c37321607e64b39f",
+      "bytes": 6396
+    },
+    {
+      "path": "docs/control-shared-compatibility.md",
+      "sha256": "b60e2a8be2ecb64e08e71af091f25d6c9cd1f6979621431c8da554a0f8a118f8",
+      "bytes": 8437
+    },
+    {
+      "path": "docs/dialog-actions.md",
+      "sha256": "3b4801aad8cc78db57b3cca5e38143a2e4b858957d5c04de8c2766dfee4914aa",
+      "bytes": 1958
+    },
+    {
+      "path": "docs/icons.md",
+      "sha256": "b09be60ad113ec50550449cbbb17ac2cefcba26797cb77b7a3467b2910272646",
+      "bytes": 4613
+    },
+    {
+      "path": "docs/native-permission-dialog.md",
+      "sha256": "14e5641ccb548522218c85eb8c1df81510ff4acad335dddf252bab5a9a641779",
+      "bytes": 4109
+    },
+    {
+      "path": "docs/native-request-content.md",
+      "sha256": "ef2ecbb12a98d57abd4bb188d3dc9a3a51a53ff5422a4045911ec93eaa9f06bd",
+      "bytes": 1220
+    },
+    {
+      "path": "docs/paragraph-views.md",
+      "sha256": "e9161c71fbd2b666ba89dd259c8533c6258a00eac77f86f29dd30a79c58c8d50",
+      "bytes": 4850
+    },
+    {
+      "path": "docs/permission-dialog.md",
+      "sha256": "e231fb0552a8624c043ab0ae95ccde7ac82c03af472f2e0865f82cc42d9d2a81",
+      "bytes": 3177
+    },
+    {
+      "path": "docs/reference-guide.md",
+      "sha256": "887f3fab9eba5b88c5da0027a0f79cfa9f1c7ef8db9ec3b273dbf21090f770fc",
+      "bytes": 31035
+    },
+    {
+      "path": "scripts/benchmark_srgb_luminance_host.py",
+      "sha256": "c4da1ab1488a864ec128c12e65882c6d8e6af9a8ce73b68bb9656dda1dbfe7be",
+      "bytes": 11310
+    },
+    {
+      "path": "scripts/compile_button_outline_focus_host.py",
+      "sha256": "92614d38c04b04aa847f5209ae37874798ba9624d81ab1401d071ad4d7e3b735",
+      "bytes": 2960
+    },
+    {
+      "path": "scripts/foreground-resource-exporter/ExportNativeForegroundResources.kt",
+      "sha256": "c38e19bb48288a457dd92c6300729948616e386dc64b0d9778a4288df8eb7112",
+      "bytes": 2165
+    },
+    {
+      "path": "scripts/generate_reverb_brand_plate.py",
+      "sha256": "44d37a0b6ca66e584d91db98f24181c45718b71fa8173f867f8ec93eb19b13c9",
+      "bytes": 6664
+    },
+    {
+      "path": "scripts/host/srgb-luminance-benchmark/SrgbLuminanceBenchmark.java",
+      "sha256": "260569f9c2324c8f6f06d1ab6ef3a4e18daa352ca9063cfc1b5c7d7cf46d90d0",
+      "bytes": 9335
+    },
+    {
+      "path": "scripts/test_button_outline_coherence_host.py",
+      "sha256": "a7ed973f27dd1476476f8d76ed2a6592744f4a6e1f6955b8d11a34950291533c",
+      "bytes": 15721
+    },
+    {
+      "path": "scripts/test_font_scaling_host.py",
+      "sha256": "073f6c75de6a93de08dfa8da8903a88b9f57da51f156cc4026b55acbdfb9ba6b",
+      "bytes": 4042
+    },
+    {
+      "path": "scripts/test_frame_clock_host.py",
+      "sha256": "86c535d46a02f23ef5bd1677cab0502cff3f15d4817c64cb561f064378bb1a45",
+      "bytes": 3809
+    },
+    {
+      "path": "scripts/test_generate_reverb_brand_plate.py",
+      "sha256": "04cb6f746a9b2c1e7826c1cf2e45c4e4df26339ae36e6772f3c246a83f31dfee",
+      "bytes": 2700
+    },
+    {
+      "path": "scripts/test_srgb_luminance_host.py",
+      "sha256": "f8ed3ca3826a9359edbedffcb5cd10b35ce7190e0d6d3ae37e57b39aa63923cf",
+      "bytes": 3927
+    },
+    {
+      "path": "scripts/test_standard_icon_bind_host.py",
+      "sha256": "ca16ac802c09bfd7b4485d3ede7f914a3f53061105eff715fe75f3ba5cb588a2",
+      "bytes": 6348
+    },
+    {
+      "path": "scripts/test_view_animation_host.py",
+      "sha256": "400b90f1d6b67138169797cb3d293594a81145f9dac8f3bc78cfd8f57f4ce8ab",
+      "bytes": 2917
+    },
+    {
+      "path": "src/main/AndroidManifest.xml",
+      "sha256": "571f2735faf5e857752ee057ac8ef63425576a721616c60b86ee5d4c0a2d682f",
+      "bytes": 13
+    },
+    {
+      "path": "src/main/brand/reverb.svg",
+      "sha256": "4f80e420e4febb88acaeb77fa193063ec8d68b6048d988591bd40220a941fc75",
+      "bytes": 968
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/ColorAnimation.kt",
+      "sha256": "80f22202a7e52e909d8c8eb93f3b68229b80b75a0cbb3f60e545364bdb78528c",
+      "bytes": 330
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/ColorVectorConverter.kt",
+      "sha256": "457007c8697c6dbad935fa206d394279c0eb5e2124357950d777e67c0aeef5c5",
+      "bytes": 1894
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/FlingCalculator.kt",
+      "sha256": "f8120a434c340d35505515a02736ba8a02ab2830a4929f69ddab9f0e44fc4e1a",
+      "bytes": 2603
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/SplineBasedDecay.kt",
+      "sha256": "4f9f9d72f698c32b02309df73a816ab9fe164f70af02f914fe80d54dbde7eca3",
+      "bytes": 3296
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/SplineBasedFloatDecayAnimationSpec.kt",
+      "sha256": "a0e446765f986156fb821d02b05e8c67ed193722ff65e4a71a52667cf730d10b",
+      "bytes": 2783
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/Animatable.kt",
+      "sha256": "9fbfd845e4cfbccf26fda3cd85dead5fb673c06fe4b505eff751556a587d0fa1",
+      "bytes": 4504
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/Animation.kt",
+      "sha256": "155790b3601f80199fd2763d405c69ca228ace2c1a3badacdcd9b60c045f91cd",
+      "bytes": 7644
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/AnimationPlayTime.kt",
+      "sha256": "b0684c3c9fac750d34840574927af1af7f6d2c68b151866af97e679ea572d9fd",
+      "bytes": 976
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/AnimationSpec.kt",
+      "sha256": "9070ebed216d82b7a4956d1308847653b625af46eb2acc08f9d06c74b17950d3",
+      "bytes": 6800
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/AnimationState.kt",
+      "sha256": "5959c1c7f73e9831a73082d1a5ddbb684c45f75d608bcca79ff2f3414de81ad8",
+      "bytes": 5939
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/AnimationVectors.kt",
+      "sha256": "ded7a0bfcf431c8b68c303a2cc39b7dae3c0fe16f6330532bca461d27fb80ec2",
+      "bytes": 6707
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/CubicEasingMath.kt",
+      "sha256": "3ddb118d2da3828f7db4fae32fc70aeb1b9e2f991bf25f29f9fb77f19a1fd0d4",
+      "bytes": 6580
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/Easing.kt",
+      "sha256": "960827008a797384e75a20b2b9eb7b886f574232518e4a9a27038d5dacacd63e",
+      "bytes": 3543
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/FloatAnimationSpec.kt",
+      "sha256": "5021c58193d78eb3c8e7faefcede336baa5cc42da7328ac7f1481b886aa9d8f1",
+      "bytes": 6606
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/FloatDecayAnimationSpec.kt",
+      "sha256": "129d177e77739630c049e1660ec96a24d807e67cd8fbfca869a1353efd2c8db4",
+      "bytes": 3612
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/InfiniteAnimationPolicy.kt",
+      "sha256": "2392b9e587e321cdd9932c41ccac46b1cd4449548c53b45c75cfd514a7b6e8d8",
+      "bytes": 935
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/Keyframes.kt",
+      "sha256": "d43a5b71ad4348b447ce26e22ad7fa8dd29110855e5b13ff555c3cf88060b41c",
+      "bytes": 4692
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/Preconditions.kt",
+      "sha256": "025e4d09179634b3d0ac03be641854e7e4c65dc91afae6c618061754a61736bb",
+      "bytes": 1840
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/SpringEstimation.kt",
+      "sha256": "23c22bcefc918dd187599b0353ae013dc89303aa6d1a9d990395d1e0a6f5a129",
+      "bytes": 10822
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/SpringSimulation.kt",
+      "sha256": "71a7a83c16d5a4807a3b71b732a174ee68e8e63c74e3d79cf544fa0de5c3fb10",
+      "bytes": 4840
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/SuspendAnimation.kt",
+      "sha256": "3ba9beb4c300f9888147953a4ee8512cadfebaaa5aa13cd18816138cb3a10826",
+      "bytes": 7788
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/VectorConverters.kt",
+      "sha256": "09287b0ab3d0ce627204ae109d9121259ab92152dd601fe4657d8f363b6d1ab2",
+      "bytes": 4427
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/VectorizedAnimationSpec.kt",
+      "sha256": "9f5484f6f65324089582b44ecfc7c8724aa1df9573a4ac2b6c1351156f559171",
+      "bytes": 12444
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/animation/core/VisibilityThresholds.kt",
+      "sha256": "7fa442b359ae50bab16881a271001ff712d70ce704e6c3c52812dca90d464c7a",
+      "bytes": 1788
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/foundation/MutatorMutex.kt",
+      "sha256": "9bdcd95884d48f3d621423ccf75996ac17a2337e224469c38f5d91677efdd3ca",
+      "bytes": 3282
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/foundation/gestures/BringIntoViewSpec.kt",
+      "sha256": "46c5ac515ecb3de51972bcafdc7c56ba4e2c40c1a134828b27a9507c473b5f8f",
+      "bytes": 2334
+    },
+    {
+      "path": "src/main/java/smallthingz/ui/foundation/gestures/ScrollScope.kt",
+      "sha256": "ba1c2d148825f065a15f866cddd64f0b8da2782a769cb7b0578c40ce52ca4198",
+      "bytes": 113
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/MotionDurationScale.kt",
+      "sha256": "dd07dd19aff3954b1d624482dd6f937f888ec8f2b863d2cc39b09835eec96931",
+      "bytes": 280
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/alldoc/AllDocAppearance.kt",
+      "sha256": "68a96bb6401a160317d36faf4ac1b6ef71d4df44cc1ab193573cde4d92498bbf",
+      "bytes": 2228
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/alldoc/AllDocHomeActions.kt",
+      "sha256": "5737be5d703d71e956dea65be89199f8015e66a6b799d35063e951e0f71600e0",
+      "bytes": 4278
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/alldoc/AllDocHomeNavigation.kt",
+      "sha256": "c40c92447397de9c772a1a6713b9d35bf5feff169599bea2dd102abc302e125c",
+      "bytes": 3445
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/alldoc/AllDocHomeTopBar.kt",
+      "sha256": "cea0601556e70037e0849228b0c589db4ad11e2f107c5fcae24a1bcf3c91b4f2",
+      "bytes": 5430
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/alldoc/AllDocSelectionHandlePainter.kt",
+      "sha256": "723d5632f8a471a9e270459522f2637731603519f5fc48c117c8dd77b2dd175e",
+      "bytes": 3647
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/animation/AnimatedValue.kt",
+      "sha256": "11803ebd7236dd54cc88854ae084f901300d05beecd7ef7b7626979f16b815cc",
+      "bytes": 2474
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/animation/ColorTransition.kt",
+      "sha256": "4a104a0e8d552f774b8305accf2aaec3f6576a4e42ceb716edf544fd85ba5e90",
+      "bytes": 2542
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/animation/PredictiveBackCommit.kt",
+      "sha256": "d3d1ee4bc421e536c9904830f5136ac9e102ef7dd671c0b1321661d58b0e90e7",
+      "bytes": 392
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/animation/SmoothProgress.kt",
+      "sha256": "079ed02dbc585eff8cb9350f8bf6926b3d20229532620424c8c5440544701e8a",
+      "bytes": 389
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/animation/SpringValue.kt",
+      "sha256": "1b2a622784fd8b5b3f257ac99b558ddba605ea5b9ac124fa01aa866ab5603cff",
+      "bytes": 3743
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/animation/TransitionValue.kt",
+      "sha256": "840ffcf6e9602adbe706f5e7082bd9c7f338de3a332d4a1b350747e9c36966b7",
+      "bytes": 2043
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/animation/UpdatableScrollAnimation.kt",
+      "sha256": "d79dc07031f45fd59d3d1a435a46e19ee17dcc64aade437220bc0f955c41e4ff",
+      "bytes": 9488
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/animation/view/AnimationScaleReader.kt",
+      "sha256": "7c0f106be714dc7d2fb01e3673603ab23ed65c560e1ec37bb0546391cb1700cc",
+      "bytes": 665
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/animation/view/AttachedFrameLoop.kt",
+      "sha256": "f6d19839c51984b544998758b79371d910412c6f911de79dd529f4cb6af5a38d",
+      "bytes": 2001
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/animation/view/ViewColorTransition.kt",
+      "sha256": "d2964befac90011ecc52fb1610652ceff4cac762e9c3b002b3da644e09b5d6aa",
+      "bytes": 3444
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/animation/view/ViewFrameLoop.kt",
+      "sha256": "6b909bbf419f40e1d453be152d9ff65439133fec2b23d0d697ef63c80d5b37e3",
+      "bytes": 2119
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/animation/view/ViewSpringDriver.kt",
+      "sha256": "00c06d7f6253e9abc1f90f0ce895e9efa9a56c3edeecd5c90949ebf4e207d747",
+      "bytes": 1829
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/ControlTheme.kt",
+      "sha256": "9734f59b0f9984f4e05684edc745c65566cc388df862d1cf0c1cc7021f5b358d",
+      "bytes": 1753
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/CredentialFieldGroup.kt",
+      "sha256": "beabf401722ef8d9f65390c88e7cd26e71177daed46f6d7e2f289d47a4fc32a4",
+      "bytes": 18069
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/DropdownContent.kt",
+      "sha256": "cbc73af990d56f06884e3cd90195ca473faaec17acf0d6ed81a062a234b335f7",
+      "bytes": 1314
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/DropdownGroup.kt",
+      "sha256": "5b5782cc72ef92aeed49c338f882a8cdba86571f591c1811155a0472d1b3ef19",
+      "bytes": 9957
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/GroupedControls.kt",
+      "sha256": "c909eb671820480be2caf9c92a4512e51d88f3a34188cd68c9db2a7982db37ef",
+      "bytes": 1043
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/NativeAxisDrag.kt",
+      "sha256": "e89845176c1fffc83ffec930c2069784777d143aadfbff5d1300f39772a95909",
+      "bytes": 6389
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/NativeCenteredLayout.kt",
+      "sha256": "3fcb24f358320184c6303e59cf5551ffaa4956fd9767d67aad05a168694ccc6f",
+      "bytes": 312
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/NativeDirectionalFocus.kt",
+      "sha256": "20017db4a0dbcabe83982c0751d0925d36518ccf92001d3695ae9e762556a5c8",
+      "bytes": 8030
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/NativeEditableInputView.kt",
+      "sha256": "d939e18c28d30b2cdabf260fb76f5a09a41a2546f4334842cb468f820ff35689",
+      "bytes": 3258
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/NativeHorizontalOverscroll.kt",
+      "sha256": "6d0154740188edfa70a46668f6acdaac18098a409a7d93aafa71d9259bc72cd2",
+      "bytes": 430
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/NativeModalDragNode.kt",
+      "sha256": "467a44f8ce396c22d7acea3962aac13ad5d925cfd245fe74f95ae68b08e3cbaf",
+      "bytes": 1511
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/NativeSingleLineEnterCommand.kt",
+      "sha256": "71e85614a0a55923d9ee668649b88f30fafa7975d36b534ce365a81b9aed5118",
+      "bytes": 498
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/NativeSpringFineSeekState.kt",
+      "sha256": "28f5d7e140cfeb2ede020934b0df179c5495d77f061866aafe0cbe897695411e",
+      "bytes": 17349
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/NativeSurfaceInputAdmission.kt",
+      "sha256": "9c7537cbe6e298b0b24fd3576681a74d57814be2e13ae38ada2373b47938d0b8",
+      "bytes": 542
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/PairedDropdownLayout.kt",
+      "sha256": "418b37172ceda8f6f8aae02c59e96f0b99a672733109afc1a5fc4462d0310b7a",
+      "bytes": 3050
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/RecordingPlaybackClock.kt",
+      "sha256": "09614a2f289223c81d5033ee0b4b7da4f6b96cbbb845099b4716907cfbd732cd",
+      "bytes": 3871
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/SegmentedSelector.kt",
+      "sha256": "e3abd3ab8e61da5665e21c2dc3c90041f40a03fb493c62ae0199f251be5e3c75",
+      "bytes": 3107
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/SpringFineSeekMotion.kt",
+      "sha256": "c7e958d4805943cbca0c3acd690489417758e0878ac07bef2843efa243088aeb",
+      "bytes": 5948
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/ToggleRow.kt",
+      "sha256": "5417b7f790b009feabf8ac38069af934ebc1a0eee7030f6f07230b1eac04f3be",
+      "bytes": 4409
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/common/TransportTimeFormat.kt",
+      "sha256": "c40264febbdd987dff2bb16e770cab74f33fa1f43233216114afd381327b947c",
+      "bytes": 2338
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/CachedPathIconDrawable.kt",
+      "sha256": "f0344375a82453250c1debe9677e0606280fee4ca68c4e47e892ebca4b894e93",
+      "bytes": 10752
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/ClearProgressMotion.kt",
+      "sha256": "91cd244cee067fc3ccb5abdcc3ac3f8ce334db6f5825b54ea756222338c7fb79",
+      "bytes": 966
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/DropdownOptionHeights.kt",
+      "sha256": "03f16cbf0d50e487b50ef0a6443d7d3da302742e7f4514d56515e7ba289e07c9",
+      "bytes": 2448
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/JoinedGroupGeometry.kt",
+      "sha256": "a9b4a8e0e72933ba8c4b9271002ee32d46522c2b1fa2a40216f5627a9af7c9fe",
+      "bytes": 1752
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/JoinedGroupShape.kt",
+      "sha256": "9d6022821c386efaa6654c4ed7739d1f0b81305e5aaac2b6756a6bf88c0eac96",
+      "bytes": 7096
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/LegacyNativeCursorBinding.kt",
+      "sha256": "8c8cee1d93a573649554a2e6a9c1cae7a0a5813f0cceede24b27dbd782324009",
+      "bytes": 2422
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/MarkPlateOutline.kt",
+      "sha256": "e3041540923a4431046d253b03e73c7bc105fe7e5c5cd8823f87070d8b00aaee",
+      "bytes": 1210
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeActionSheet.kt",
+      "sha256": "b1253f55a31152eaf9beea94db538420bcf0c786756d2d91f4ae1fbc8b475253",
+      "bytes": 43132
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeActionSheetAccessibility.kt",
+      "sha256": "ae7aec9c08ae294129e28bc09c70c2b9e328ed55cdcbcf3a19a13159a47f6b8a",
+      "bytes": 9022
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeActionSheetButtonAccessibility.kt",
+      "sha256": "d69955ff6fa54d878176c17a2feed6222d048a9093001dccd1f40415a55d008f",
+      "bytes": 1265
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeActionSheetInput.kt",
+      "sha256": "7cfc61b7d0ae3a7296e75f3b27da5fb0f31d708904e23a311b0a5821a692aae4",
+      "bytes": 8062
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeActionSheetState.kt",
+      "sha256": "6edbda61b5d096e239f9f94dd12a33467e3884de0b4500da2c8f143a92fccefe",
+      "bytes": 12115
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeActionSheetStyle.kt",
+      "sha256": "ec76a370aec45f46ff57182c14f23afa764128aa2f41ed297c826c2f086183b4",
+      "bytes": 3899
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeActionSheetSurface.kt",
+      "sha256": "89dc56cce0f4703056ace5f692498c696dd645de9fff2cb3c6c5a5446ece010a",
+      "bytes": 26211
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeAnchoredDropdown.kt",
+      "sha256": "c63f32fb9d3c625ab20d9e902a019007d2648fb66c4140ba6e3ac1b760eb5e33",
+      "bytes": 56789
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeAnchoredDropdownPlan.kt",
+      "sha256": "0e086a145fca28fc96ea52ccbf4cbd19cb851a180df7def5922887fe56abf6f8",
+      "bytes": 1224
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeAnchoredMenuPanel.kt",
+      "sha256": "9696658372d82f5e6c57bf2d005600de04a07e196efaffbc2ebc0ad8d9951dcb",
+      "bytes": 12955
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeApplicationGridRecipe.kt",
+      "sha256": "7149e05b53745543bfc3a00d1f1be468d6ada84897fb34145fab538041a9f508",
+      "bytes": 2967
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeArcDialRange.kt",
+      "sha256": "ff451a2daa73176cbe0685dcfe8ec13b1deac9034d7fe7f727768456f98b35b9",
+      "bytes": 1084
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeArcValueDial.kt",
+      "sha256": "04be9a6f536af09c64d6272809f37b4e67cd505e4866355aaeaf43360dd4ac47",
+      "bytes": 9423
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeBackdropStyle.kt",
+      "sha256": "3b0ea7efc9058382934bf3c1128b42d7723648a0ff7bcb957428f676057e72b6",
+      "bytes": 3908
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeBadge.kt",
+      "sha256": "d7462902f1d653f09532791d6f4c45985d7f4f5f4053066fc45796f0454ad8f0",
+      "bytes": 5874
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeBottomActionDock.kt",
+      "sha256": "0d897248bf9bafef5ed60c09c80858ddec0a14936e89e7e1f148b8c59169a8e9",
+      "bytes": 6442
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeBoundedDialogContentLayout.kt",
+      "sha256": "ac3dd2059549863591981034aaa510deba4953ad3f85fc419d23f26e4f45b5eb",
+      "bytes": 3745
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeBoundsClipLayout.kt",
+      "sha256": "a2a484a2ac7e1b209af1366b017cfb02e3b1068cbcdc9ca6b2fbc82fa987e018",
+      "bytes": 792
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeBufferSegmentInk.kt",
+      "sha256": "7a549af630bcb0625c5c8f2eae758ebd537dd7e3f38feec49aceac16bf9f855f",
+      "bytes": 5626
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeBufferSegmentStyle.kt",
+      "sha256": "33cf17dfd8c7b6d15a322541e709d0e362cbd8d85e6c4d956ae7a542b3466b83",
+      "bytes": 2185
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeButtonRecipes.kt",
+      "sha256": "a0305574f26bacd66687acd6afceb1fc17e982b1654e651ed892f7d3229ee753",
+      "bytes": 9588
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeButtonTouchTarget.kt",
+      "sha256": "ef7de5a829113a664646543f0503457ca0b4553023c031e733c442748bbe1ec2",
+      "bytes": 3568
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeCaptureControlSurface.kt",
+      "sha256": "dabaf9b72b6f062bc1913f9a71bc0d676f903e922f77eec700c6f8de84ee9010",
+      "bytes": 17961
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeCaptureControlsStyle.kt",
+      "sha256": "b4aaae3abadb4880378774ffcfeaf48e18aaa7a3f7997db45e8fd20d87334e6f",
+      "bytes": 3461
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeCaretEditText.kt",
+      "sha256": "cb933546152ddca8a4f35fe8066fdd2598290342721ebc1f17c337d78bbe287a",
+      "bytes": 3627
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeCenteredStatusContent.kt",
+      "sha256": "d4594e5de65bdbe7bf6199c70eace91844b3a5d948e70ef6007a51eb6f5c3f1d",
+      "bytes": 3849
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeCenteredTopBarGeometry.kt",
+      "sha256": "79215f689e23551738889928ac5919d378991254dde135cc969af3699536d860",
+      "bytes": 2163
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeCenteredTopBarLayout.kt",
+      "sha256": "0eed550dc9d2f2aa5835b65552786f249dea75b31cc798bf7e97b620e434758a",
+      "bytes": 5868
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeChoiceGeometry.kt",
+      "sha256": "78e025f1b998479ffffbda10a19946775be61162723bc7f3cd41482a74ae6ef7",
+      "bytes": 1731
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeChoices.kt",
+      "sha256": "229d575c1f8ab4561121d6215e1e7a9f705f6809ef1dcb005970677b504f80d4",
+      "bytes": 74557
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeCircularProgress.kt",
+      "sha256": "9f44d385d844ce55ced753c819fb0b89cb492a34b45e88147f861e1ca2874d00",
+      "bytes": 8622
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeClickableRow.kt",
+      "sha256": "c12f5b8fc192b1520210433af8372ec1755a63a4988b478c247703e65c6e0f0e",
+      "bytes": 6164
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeClippedViewport.kt",
+      "sha256": "3be3fd76298c3480a8bc5cbd60bef31621edb541030dcc77204845359497c6f2",
+      "bytes": 1775
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeColorScheme.kt",
+      "sha256": "f5b0a3fcb726b8d4c77b261d1d14adc5af9128037ab199e10f30222fad4d1b4b",
+      "bytes": 25342
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeCompactFieldRecipe.kt",
+      "sha256": "8f53cd22b75446c1547d13586d83e18c7395199ba961fdbe9f0303a86b113f4b",
+      "bytes": 1258
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeComponentLineHeight.kt",
+      "sha256": "616b26ca9633e682e28ec9a4a66ea9cb8e675941343dd603784d276f79cb60ce",
+      "bytes": 9580
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeControlRow.kt",
+      "sha256": "e364ed3d7e43b82be2cdd244a7ad50e815215b6186df536a6d1c068117e4e71f",
+      "bytes": 2389
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeControls.kt",
+      "sha256": "cad354963109261a3f80c7c68cb2c1473b75a0f0a0b2cc2987d299e70215f520",
+      "bytes": 28256
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDarkSurfacePreset.kt",
+      "sha256": "88f955d8b8b0fb37c4ed2b08bb306eabdb44535da1e5e896d397d522137b497f",
+      "bytes": 2008
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDarkSurfaceRecipe.kt",
+      "sha256": "9853ac2e8a90da8c338f3a55f76283209e281596b9f3721b97b79e80913513b6",
+      "bytes": 1288
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDarkSurfaces.kt",
+      "sha256": "43e43d296b5b879fe8a5d75f749a4201e32aff2045915032284d4c33f4788ec1",
+      "bytes": 3555
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDecorativeIconView.kt",
+      "sha256": "4d30a8f9cb6da833ed55385494b6466b1a67edfe75c13b7c21662d72ddfb9921",
+      "bytes": 1423
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDefaultColorScheme.kt",
+      "sha256": "4983be97ede0588a354d77e943811aa6d05fda9775129472fb9bb70543a0ab9f",
+      "bytes": 1244
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDetailCardRow.kt",
+      "sha256": "ce7b1dcba4fab7edf259226d83329a4c13eb1fe77a8f572bce1ca8e74f3570f1",
+      "bytes": 9851
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDeterminateLinearProgress.kt",
+      "sha256": "7e7284b78c4e417816f20a943f529e488153e8634304ca1715700a3a97dc511a",
+      "bytes": 5940
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDialogActions.kt",
+      "sha256": "a89041536200cb654b98f124738ed9a5045c5b0e651cd8c6d89995b56ab3ebb5",
+      "bytes": 2898
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDialogDragHandle.kt",
+      "sha256": "99852f9eef3aa5c2c67ea5f766fd7e3058d3fe1147c1baf8dfefd1ba8a25a88c",
+      "bytes": 3165
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDialogEdge.kt",
+      "sha256": "f611acf9b1874642a51b2e6bf09d11fdb86f7801dccc156380ac3f5b60865169",
+      "bytes": 2040
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDiscreteSliderModel.kt",
+      "sha256": "67a3505853c5da2c146fb2da2ec1cbf209b30c2d9f32daa938236a52e602d771",
+      "bytes": 5285
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDiscreteSliderView.kt",
+      "sha256": "24fc0b2342359ac38da046bdfa19024c5a31a6a93ddd392edbb8d73353d9be48",
+      "bytes": 19417
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDisplayNightObserver.kt",
+      "sha256": "6a4d6a833edca0d1ca0e895ffd945b686eadcf0ea6a752b3346a9a684b2da3b3",
+      "bytes": 2808
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDropdown.kt",
+      "sha256": "d07029e6ad219662b1a6b69c2aacd25e58d0be483a9ff33906aa7eac9b2f0865",
+      "bytes": 12132
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDropdownFlingPath.kt",
+      "sha256": "6d1c420d4c0815e18028fabd2eefe4753fe579847960cb23c00764dbafb6d51e",
+      "bytes": 3520
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDropdownFlingTiming.kt",
+      "sha256": "d8a73dc6891b10bb0e99ca05180ad971c349a2afbbf2347bc954d987e68079f6",
+      "bytes": 2609
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDropdownIconFactory.kt",
+      "sha256": "35526571d20b63956198bcfce2c35cb0591119afff962d995a3c0297e56f3574",
+      "bytes": 537
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDropdownOverflowCue.kt",
+      "sha256": "78a15264fb25f5b866aa54005a467399f2b9fbc53ac1e5ba3dbaee608b42227e",
+      "bytes": 5641
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDropdownPair.kt",
+      "sha256": "0aae6079996586322127d676dab2652d319945d696efae2f939ae1d182a7affe",
+      "bytes": 2038
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDropdownViewport.kt",
+      "sha256": "3efe9717952b155a1586686dcbac73f77112a04b938e8be2dc2d9d46f6a0f6b9",
+      "bytes": 1814
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDurationWheelMath.kt",
+      "sha256": "b8ba24e189a0e98f0b68853d57a47634351c9638f3da29094ff8741b98172b8e",
+      "bytes": 4289
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeDurationWheelView.kt",
+      "sha256": "bd8667350312d3eb81f1c5cb601a91058bde58cbf065fe2033ec4c3c36e7be76",
+      "bytes": 34537
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeEditableCursorDrawable.kt",
+      "sha256": "547d6156208ac1fb298c83dcc56d840538d6ce80c2aa84fa357d1c33a5f532df",
+      "bytes": 4157
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeExpandableSettingsSectionLayout.kt",
+      "sha256": "c4f13dcc080f47855156fbd8076be98650809cfe2d48a66225ef512c14a686c8",
+      "bytes": 1269
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeExpansionMotion.kt",
+      "sha256": "77242638c4e5712ff4bd6f9ae0ab091651a0446a3e449d3e6c536bdc58dfc80a",
+      "bytes": 3544
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeExpansionView.kt",
+      "sha256": "2686f3eed0223944e84be1a75552ddb9735e24aa92f84807522351cfaef9c1a2",
+      "bytes": 3813
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeFloatingDialog.kt",
+      "sha256": "5ee6be1b096c5effed973e398e7d91edc91230eea8c9c0eb576c127911ac47fe",
+      "bytes": 21672
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeFloatingDialogContent.kt",
+      "sha256": "fd3d847691e1fedabdea30b0ae711339662d9d93bcd698af05adf6e57390d6f2",
+      "bytes": 1202
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeFloatingDialogMotion.kt",
+      "sha256": "13afb36f1a350f9a0e2fe87e859198d7a5b5c6a1fdfb9861f62faf637db655b7",
+      "bytes": 10254
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeFloatingPanelSurface.kt",
+      "sha256": "83ae636d58255802c7504d0fb0ae6aaa46cb540830a7e25a994e1c6b2d0ebe60",
+      "bytes": 8101
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeForeground.kt",
+      "sha256": "f3ba7bebb92142aa9585b9ab0a6cdcc0b276cfe94ef6f17fd4f99546ee666038",
+      "bytes": 4669
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeForegroundGrain.kt",
+      "sha256": "a9b35c73744fd44ba42e762d54f3d4fd629e80f08cc699d171afd3b3c98ff0f7",
+      "bytes": 1766
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeFrequencyCurveView.kt",
+      "sha256": "39c5996387225f69269867ec7037cc0c4694a8cd526c76c48827bafec196e2f7",
+      "bytes": 13048
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeGroupLayout.kt",
+      "sha256": "bd22c39812718e45fc1c8b768ae06f75ca11c57d5bd528c294e964322921fd4b",
+      "bytes": 24726
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeGroupSurfaceRecipes.kt",
+      "sha256": "cdbacb161e186d50435b3823307c6ef1cf0bacc9674947d98efb7433db33ff60",
+      "bytes": 7307
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeHorizontalSeparator.kt",
+      "sha256": "abb0529424f1504b4b90335f4670c2eb9b077ae1fb929b4d1a299d6ded70e7d5",
+      "bytes": 1499
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeIndeterminateLinearMotion.kt",
+      "sha256": "8dc56a8cf731adbfeb41eda767993d194b75b771f4bcf72366563fac98d0f505",
+      "bytes": 3432
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeIndeterminateLinearProgress.kt",
+      "sha256": "fb06a28506e09326987bbc1935f51fb2260af08e3aa098012cbe5d51f102595a",
+      "bytes": 4885
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeInlineContentMorph.kt",
+      "sha256": "c44d5b6a10fbcb29e072725246440eda3c7f6b3de02780558192d1767a8a869c",
+      "bytes": 4472
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeInputGate.kt",
+      "sha256": "7934aef717f94b104c730986ad0f84e9daabd7c7e4e5578a94850279ac677251",
+      "bytes": 471
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeJoinedApplicationGrid.kt",
+      "sha256": "1ce70bf634834fdece297f085d3f2626583c13bf01e4ea9fa0b62ffc04ac05a4",
+      "bytes": 10486
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeJoinedFieldRecipe.kt",
+      "sha256": "a883f5af89cf2d26459747c06e3e15e55fc06708bdb07e5cfcdc3d4a45b05eea",
+      "bytes": 3383
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeJoinedGridGeometry.kt",
+      "sha256": "fc39203aab6b961b977086982c2593aca7b1b2a320e9da38064f5b367c9eef4f",
+      "bytes": 2612
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeLabeledSegmentedLayout.kt",
+      "sha256": "b1e5efc02a7f710581143f95a98730c5e738c868c895fb3cb7a41338d3e8edcf",
+      "bytes": 2777
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeLabeledTextField.kt",
+      "sha256": "ec25315037bbec5e131b890efd2237eb5e3cd0690f1f5fc14d1ef15f2ab4a2f7",
+      "bytes": 43995
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeLayeredMarkView.kt",
+      "sha256": "d3baff34f45483bfd15df3dc1f44a1dca12d4f50a158ee3de6c7c8c91502e469",
+      "bytes": 12899
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeLeadingDisc.kt",
+      "sha256": "fb5e5f118cb786be6bb5daa426eaf96d556da0659386df8afe757cf74399b453",
+      "bytes": 3573
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeLeadingTitleTopBarLayout.kt",
+      "sha256": "a797ccc1cd917ce07ee7bbd10003fdf647027d3c85f84e773aa9c53ac15008a2",
+      "bytes": 3865
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeLinearProgressLine.kt",
+      "sha256": "984ff7ffa072fc354c2b0c52d8cd6c32bb0c039eb16a5c52aff415e0717a569e",
+      "bytes": 884
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeLinearProgressView.kt",
+      "sha256": "15d03d5edc562e9e68bf314e1760b877906ed893bd93e3b04034e865c73ddda1",
+      "bytes": 7716
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeListDecorationStyle.kt",
+      "sha256": "be6b38f5b4651d37cb764acaf2346ba3b97b06e5f0037ae76b9b3fa9b09baf9b",
+      "bytes": 3248
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeMaterialButtonInput.kt",
+      "sha256": "6f6eca9cb8d91ae9f3abe0e53362c7a71308339649cf1d99abc0e5e22bf31146",
+      "bytes": 7104
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeMaterialButtonView.kt",
+      "sha256": "6d31c7d133c75ff1281a8411af36e4f0ab89f99d0543d3d77d92d03fe6292275",
+      "bytes": 24172
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeMaterialSwitchView.kt",
+      "sha256": "5ffb3150270bb217909ddf58578f715f4b304eac25c65c92f1faeb31f4be7aa4",
+      "bytes": 18869
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeMenuContent.kt",
+      "sha256": "054e800f5280432f8ce66d42984bbf0eeb1c2cce50af55af7f5ff42e11a2f846",
+      "bytes": 20426
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeMenuGeometry.kt",
+      "sha256": "1f9ce4f8db9b4f3d58c7485e2bc8f5b07644bbbbc8b3ed4f30ad09d6a51ac6ac",
+      "bytes": 2832
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeMenuInputs.kt",
+      "sha256": "9c26d598ca87a5d4e745ac6a6fe972343ce878f7e9d14bfe247554baf9fd9529",
+      "bytes": 2549
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeMenuOrigin.kt",
+      "sha256": "77b9879635ce05e5b4c4b21da5e55644132ae5617c7c1882267e2779fd165fe4",
+      "bytes": 2227
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeMenuPointerBinding.kt",
+      "sha256": "895ac39dbb149fbe5d38393f6a7483eccf2105c12cff4f108f193a0b7f0cf69c",
+      "bytes": 4874
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeMenuTransition.kt",
+      "sha256": "aa2cea9227da67e4cf4ac1aa707192d51751f78081bdfc253c7dbe1e782c6ce1",
+      "bytes": 3760
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeMergedActionLayout.kt",
+      "sha256": "18dee87182e3740e235c1322dfc01bc36ffb5f821bbbf4f5bad9ea8da4043937",
+      "bytes": 9171
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeModalEdgeHighlight.kt",
+      "sha256": "4588226b5edeb8154019802ec63d28813fac1d9952440b8d14ddc09692d3fdce",
+      "bytes": 4404
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeModalOverlay.kt",
+      "sha256": "9ea070e16efaceddadfb1394ecb1af31e408df771f837a143f6919a9658929d0",
+      "bytes": 5952
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeModalRecipes.kt",
+      "sha256": "5a1d32511a9c8385ed3d964df8613a484a9a652b616bc205351a2cad3826ca2e",
+      "bytes": 6849
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeModalTextSurface.kt",
+      "sha256": "22d6dbee0da54220cf4f77354f09cdc05b05f8a50b660ebb27891f9eaebdc806",
+      "bytes": 2596
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeModalWindowRuntime.kt",
+      "sha256": "073ae23c6af1482c213ba3544a7a9decfcd25b3f1ba4c7116f89549a1136220f",
+      "bytes": 2051
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeOnboardingFooterRecipe.kt",
+      "sha256": "4f128eaa164209a94b6f686b9099ec07aaa3f556c783aac50c50a18396f4e7cd",
+      "bytes": 3602
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeOutlinedFieldRecipe.kt",
+      "sha256": "709a535150f3c75e8ca3eeac25a525cbf8c8887a59e389b4158b7e10b592da94",
+      "bytes": 5571
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativePageTransition.kt",
+      "sha256": "ee5d6bca2db9462c68eb4687cb860d07c531f1a1dbeabde0370d168713e52e32",
+      "bytes": 896
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativePairedFieldGroup.kt",
+      "sha256": "3a255f7817faddc3f22dc647396dab6446c80baa7be2fc866211f4f3a15881e3",
+      "bytes": 3989
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativePathMorph.kt",
+      "sha256": "2fc47d6872658e86c971ef7dd1b85a42ac619278386efbc10b9f88aa052db72b",
+      "bytes": 4691
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativePermissionDialog.kt",
+      "sha256": "6ce6f372bf79c7f80d5ffdfe02037cdbf2c0af8a1dfdc8af5a6fe554e5501e18",
+      "bytes": 23506
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativePermissionPresentation.kt",
+      "sha256": "3f50b60eed14aa297aad2ba83e75def112c4337388bd63f6f032b6166c645c15",
+      "bytes": 436
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativePermissionRow.kt",
+      "sha256": "465092fc84bedeccc871f84b6dbf6805400806da9492e696904a8eaf740feff7",
+      "bytes": 3443
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativePlaybackGlyph.kt",
+      "sha256": "bc08eae17f7ff152f46f91c2f8e5b21ad281110947dfc83f0c3176907a9e2032",
+      "bytes": 2558
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativePopupMenu.kt",
+      "sha256": "fde446f502862002f634e059ea5fec725029406f53b070e18bbd53bd42673c3f",
+      "bytes": 19612
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeProgressActionView.kt",
+      "sha256": "f35079febcc7fa45726a521923d9188e65452c4a45eda353043ea3d2791a3883",
+      "bytes": 11986
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativePullRefreshIndicator.kt",
+      "sha256": "8538e8893b5436ec290af34f1c5ce56483b30f338f0b04ae2d61b86c3490ef44",
+      "bytes": 8997
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeQuickTileLayouts.kt",
+      "sha256": "c522dfdf7d76f65c8edfed5bafc3cfc7090d0888a449af886c6feeeae2341bef",
+      "bytes": 12537
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeRangeSlider.kt",
+      "sha256": "e544a239719896a59585982a6bc0daf606b96e88b9874c979450ef97ee24a73e",
+      "bytes": 18600
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeRequestContent.kt",
+      "sha256": "5430918f17216b6a087640069683d1773d1d644c22cf2ba9cf7bdb83034878f0",
+      "bytes": 6638
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeRoundedClipLayout.kt",
+      "sha256": "db875b4720cbd26450a5feccb3a50042e4cbec151b9e30acb4672e15d3d410ec",
+      "bytes": 2848
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeRoundedControlSurface.kt",
+      "sha256": "0831fde97251025d66ae7f4bb0fd99ba225e4751b48095aa79604a233bdaa2fb",
+      "bytes": 3043
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeScreenSpacing.kt",
+      "sha256": "2260b8033e1dda681e4e161544e3d19cc4c6ea8fb8050720678f5caf0a00c9ce",
+      "bytes": 347
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeScreenTransition.kt",
+      "sha256": "4b73622b0c531c6f7ad17bde815e831dc7bba9c81eacbdb8b1abca8dc2458506",
+      "bytes": 3242
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSegmentedControl.kt",
+      "sha256": "c2ed3b425154680a20a38b9afe66097016efdccef864e7250f2f4da3f7a732d7",
+      "bytes": 11749
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSelectionForeground.kt",
+      "sha256": "f377fa6f937e78b950421f8041c81b5f3a9dfd465cdf49508377a0cc2ef69ee8",
+      "bytes": 8599
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSelectionIndicator.kt",
+      "sha256": "425df98509715c28243748950110610b4dc749578199fb0e8b226f41f05ea8cb",
+      "bytes": 5748
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSelectionTopBarLayout.kt",
+      "sha256": "87f513e3c409baaf37a2e8188da9a3614a802d155e280f80f3e18067e9d29f1e",
+      "bytes": 2312
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSettings.kt",
+      "sha256": "f40585ae64ad8ea07037815a84e393f2ca33bd124e670d30b954a8add95722da",
+      "bytes": 22247
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSettingsVisualEnvironment.kt",
+      "sha256": "a598eb3f0f79cb3c3fcb82883948bd59ecda7bc9eae2cb6243507505708d83ba",
+      "bytes": 755
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSettingsVisualRecipes.kt",
+      "sha256": "0d4c80001a30fbc8cf460effe71c74135b155caa588e1926a214af810dcaa219",
+      "bytes": 3115
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSheetDragHandle.kt",
+      "sha256": "4368cb5b340994225d4c5962e65a2be5eaf075a935ab3dec8486c8069b0e8c52",
+      "bytes": 12002
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSheetTooltip.kt",
+      "sha256": "3c1e1f289151e5ce5a2f525efddd3e33309c8ee7ce4bbc0f489f52d31391f90b",
+      "bytes": 23244
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSingleChildInset.kt",
+      "sha256": "40d8dda5c4004ac594007b12147de73d2e51ec7bf05f23b8065ec9bdd25460ac",
+      "bytes": 2182
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSlider.kt",
+      "sha256": "e6e519393ed6f29438d3b38ba9a09f9f4b77058131d9cd1603851205773b9aec",
+      "bytes": 46699
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSpringFineSeekColorPalette.kt",
+      "sha256": "c1d0761acc5f68d06e7ee3750213bff2b668389bfe0fa91a262443fb9f54d5de",
+      "bytes": 1671
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSpringFineSeekStyle.kt",
+      "sha256": "e90089d8403849cbc9793b84cc22b4347626aca78e4fc973f6e3adc794971bea",
+      "bytes": 3766
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSpringFineSeekView.kt",
+      "sha256": "b810b38c9e7055d634ce068002d41fc74811bbf18982457960d6435987196f9b",
+      "bytes": 23686
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeStandardIconButtonView.kt",
+      "sha256": "ca962715c625f46a4c2176955a9fd15dc2908a36a5dcdea72e90491928149a13",
+      "bytes": 11026
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeStatusBarProtection.kt",
+      "sha256": "18f6427eea247b12a5c4116aaeb49ff6cff9388e981126326dca8580edcf7295",
+      "bytes": 2914
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSurface.kt",
+      "sha256": "471b5b0ca321e3c8fcb77e6e825964c4c8f8e0525967553cba6d382c996222d3",
+      "bytes": 17442
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeSurfacePreset.kt",
+      "sha256": "bd2ad72d250fdfdffccbb178a71c95a5afadc818fba8268dd4c4095d467ba07c",
+      "bytes": 956
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeTextFieldPlaceholder.kt",
+      "sha256": "ce15e25232ce97e8f09a626ae67809b6a1db591de6fd048815a7168a767132e3",
+      "bytes": 4936
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeTextSurface.kt",
+      "sha256": "4b3b84d5fb0d2467f5fe2d217e3df27b258eff3d12f92ff21a18c2cd5ec7345a",
+      "bytes": 3349
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeThemeIconDrawable.kt",
+      "sha256": "1df8e3bd978b8d618f33b00dc6885e2099e1f722bb544d3c5245137059dd1a3d",
+      "bytes": 537
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeThemeSelector.kt",
+      "sha256": "56d3e1e5507fdceeab711489ee3c7bb281c85c4ba527f6e20bad21c0a550385d",
+      "bytes": 6244
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeThemedToolbarAction.kt",
+      "sha256": "a5faede65ac90db904c19f01eb3ab80b23e71b40af70f3662b06fe345ead29ba",
+      "bytes": 3505
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeTileIcon.kt",
+      "sha256": "fea096b6319b4a56044adbc81dc569eea584611c575a6d7d006c4032adc0666a",
+      "bytes": 2031
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeToggleRow.kt",
+      "sha256": "66dc59f9ba56010872b32cec1d8342f8ebd5134e1a44fd6136d10515fbc4f38b",
+      "bytes": 7610
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeToolbarContentAction.kt",
+      "sha256": "ebf1b8cee3fce07351db2db6c46d00577dc98d377affc78034c7d322e1af6c3f",
+      "bytes": 11344
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeToolbarPaint.kt",
+      "sha256": "b4a1879ede7cb9a4b7c0b78d5ce4e9840b265738525165864e0b5b63f796b7f2",
+      "bytes": 3304
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeToolbarStyle.kt",
+      "sha256": "854ffba49a3639267b0221f9797cbc31606d65c56fdead3e8e322108664f3617",
+      "bytes": 3053
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeTopBarAction.kt",
+      "sha256": "329b91b58b31ae32d9e79ae86d1517189a1696aa7dced293bc31243bda576358",
+      "bytes": 15004
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeTopBarGeometry.kt",
+      "sha256": "4a851108daa90a5de1d43027ba7970cc67c45395d7a61836e77ded9dd2a38da1",
+      "bytes": 2709
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeTopBarLayout.kt",
+      "sha256": "699cf7e295554894a1057a14e6527cec7888603430482cbc33120357f4d16ab5",
+      "bytes": 5234
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeTrailingActionPair.kt",
+      "sha256": "145b7fe47021c1f056c7ea4ac72065b9ce7e7095bc0bcce989d65818c7f2a81a",
+      "bytes": 1794
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeUiAppearance.kt",
+      "sha256": "09b71a37c1119144ae7b2a771f16b795e9cf6bfd392af8539cf3b68a98924a52",
+      "bytes": 14156
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeWindowInsetsBinding.kt",
+      "sha256": "54f23136864c321abbe9a500310bfc2c1308925c4c3bdfa5fcdf35dcb49ad479",
+      "bytes": 3452
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/NativeWindowOutline.kt",
+      "sha256": "97a0d861b1f4395189d5da5ed506957a6105214ce058def4b7599ed0ab1950fe",
+      "bytes": 531
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/RangeSliderGrid.kt",
+      "sha256": "a583709338dac80c65dc0abb976d508c46e0293d0c606edff11efded8a504316",
+      "bytes": 975
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/RangeSliderTrack.kt",
+      "sha256": "0201b334af00bcd143a146fc507c4e8055cff2801fbbfe9d05adfcb12ea9998c",
+      "bytes": 5029
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/SliderPaint.kt",
+      "sha256": "1e8fba237a34d3b0d7792c5269de47571f848d36ff51909c08333d35a5d416c4",
+      "bytes": 4925
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/blob/AudioBlobMaterial.kt",
+      "sha256": "8165ebf878e534cf31dfe76e864a0a31f70cd342d14b8b0619f0e30bb74223cf",
+      "bytes": 5613
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/blob/AudioBlobMotion.kt",
+      "sha256": "f985eb5ba93788d974ee87c926ab266386622d9817620ced76221dba33a6e1fd",
+      "bytes": 652
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/blob/AudioReactiveBlobView.kt",
+      "sha256": "ac3e11dfd9c0b55a4df047c15978eb811747e3601481f7203ac16489bcecb765",
+      "bytes": 31135
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/blob/NativeAudioBlobAppearance.kt",
+      "sha256": "7d9d4292f91307e7f3e09c3f28d54b1a3028e1498b7a498b2d25e9df239de42f",
+      "bytes": 2245
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/blob/NativeAudioBlobControlView.kt",
+      "sha256": "d305454845809643df10ffeced31d1d0ce444ae255835f3a8befcf345a30fbfc",
+      "bytes": 3935
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/blob/NativeAudioBlobReadout.kt",
+      "sha256": "3a79d06fea42d0a8d444a234aa0dce753c7b733fb18d29c71d45d83f213f21cf",
+      "bytes": 17278
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/blob/NativeBlobHandoffLayer.kt",
+      "sha256": "6b5d0daaf7d2a4f1dd25899ec1349b88da1b66c587acbed0c895e10ac4671bd3",
+      "bytes": 1412
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/blob/SilenceBlobColor.kt",
+      "sha256": "99dff90b1e912408dd447f7867257bb0231844819045ee3fb74978945f936a0b",
+      "bytes": 1980
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/input/NativeEditableConnectionActions.kt",
+      "sha256": "455513e752d1c3360c092c91520cf31b25308f0494431762fb1ba4f65c3a70df",
+      "bytes": 2128
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/input/NativeEditableState.kt",
+      "sha256": "2800ba78f9eba3140d78b05565d351624e7ad2672c43213354552333bfc0538a",
+      "bytes": 8272
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/input/NativeQueuedInputConnection.kt",
+      "sha256": "bbc099e24d19fc4ab8323657bcb553fd4d1b910f464813708f10a10bd1ea40a0",
+      "bytes": 8294
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/waveform/ProgressiveWaveformContourCache.kt",
+      "sha256": "51f4a23fafb4c01aaf88595e05ef834d3d18ed24ad05ca6db223464229e9afb7",
+      "bytes": 2215
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/waveform/ProgressiveWaveformGeometry.kt",
+      "sha256": "685338935af51c3cd92597eda95e0417f6412774cccbfa97f23cc0d5503db87b",
+      "bytes": 9396
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/waveform/ProgressiveWaveformView.kt",
+      "sha256": "06a848bbffd79ba878b5a501131b4fd32b656cb4a84e140beb039a158522357f",
+      "bytes": 12958
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/waveform/WaveformMarkerView.kt",
+      "sha256": "60c59bd35889a01e525630d638375cb4a3943b6c6d1f81d16ca151a6cd715e49",
+      "bytes": 5272
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/components/waveform/WaveformPlayheadView.kt",
+      "sha256": "57b93bccea04255ce0fae2aaeb8f80c9ad4dc03f65feb6e9fab0b92d9f8fa8d0",
+      "bytes": 2029
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/controls/ControlStyle.kt",
+      "sha256": "713b92cf347a583aec45bb2b33a8d615bfd55da767da3c89405ff3fc1336ba0f",
+      "bytes": 17910
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/controls/SelectionContrast.kt",
+      "sha256": "31c50eafd47a657516d7bde73dedd4896bd0dea66d4d218ac1d5fd555dbedea4",
+      "bytes": 8427
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/controls/StateColorSurface.kt",
+      "sha256": "df60d29c976a15706a8cb885b627788a596719a8c1dbe5625d105bb282aee2b0",
+      "bytes": 7828
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/controls/TextSurfaceContrast.kt",
+      "sha256": "6f9f3f72e494ad12d56b4b4ef6a7d7fdb5e398b1269dd10cdd2a2574b90748de",
+      "bytes": 2783
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/core/CorePanelHandle.kt",
+      "sha256": "e8374fb78ae6088cdb3e66ee6a108089a3ba3786d04da120330a73531476c4db",
+      "bytes": 4508
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/dsl/NativeViews.kt",
+      "sha256": "b66aac4bd4fb2ca3e374dcd5b4eedb57f7c4fec1933753f55d3e2b03966d3b85",
+      "bytes": 953
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/email/EmailComposerFields.kt",
+      "sha256": "e8ab4f71aa7a1898ec566b7543ed50d1c2a08e763243094ac49edf9f7e9c265a",
+      "bytes": 2912
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/email/EmailDropdownGroup.kt",
+      "sha256": "f1ab457ac86ac9d48d58747dd3babf1555dcea1503e18c381e58606eb8382781",
+      "bytes": 1192
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/email/EmailRecipientRows.kt",
+      "sha256": "e24186237193e148522a84f2a9d4d3d17509dca012457df60dd34a6359831ab8",
+      "bytes": 6644
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/focus/FocusDirection.kt",
+      "sha256": "302664567be05549c94ee95653d711bad905c05d10308d63682d94e5a767d057",
+      "bytes": 408
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryActionRow.kt",
+      "sha256": "469ac819f827785639c32ad368131dec0b7d55142473b3930c72cb8d0a84898a",
+      "bytes": 6113
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryAlbumCover.kt",
+      "sha256": "f0da8149aa35cb3f56e60bdd9ae381f32448ff2599d39768bd6e9f1c0eb4fed8",
+      "bytes": 7095
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryBoundedDialogLayout.kt",
+      "sha256": "899c69cc692025f0a2b7bddb7f3283f912bddea8f8304d8e5596ff128d2b124c",
+      "bytes": 8221
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryDesign.kt",
+      "sha256": "6d0a8af94c32d1720562f6a491d453a62ce1e42f308b5c4c13fabfb0ee6fa230",
+      "bytes": 3419
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryDialogSurface.kt",
+      "sha256": "2d30b6ca497e2f679925e324abfb939d6dca74555f1847f3325bcb739c7e04d0",
+      "bytes": 8235
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryEditorCanvasStyle.kt",
+      "sha256": "0271e9e0427527ec9310eaae4da98e53ef7afe56a4a50d52c764b70da783d753",
+      "bytes": 444
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryEditorCategoryBar.kt",
+      "sha256": "9f90f45e815cef1f891ffa17ade2af61c6e5268c13f546c2d7cd1e4f9e515d08",
+      "bytes": 2124
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryEditorChoices.kt",
+      "sha256": "b1484dc3adcc080f1e74fc29413018286b503ad2640873e6ded8b9c6c4e4fb2b",
+      "bytes": 2460
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryEditorLayout.kt",
+      "sha256": "d6589cf38a9e14d88e83e67b47b1e8361d0dc171205e927dc24a54e301ecff6b",
+      "bytes": 9154
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryFilenameText.kt",
+      "sha256": "00ff7f491eee4872af21132905e9a9907aaff4fe3e4494a1de624fc42733918c",
+      "bytes": 5424
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryFolderStrip.kt",
+      "sha256": "7e4a86ae6c051a438df178580d445bc486b302ff30dc46c9b0cba89ab50df789",
+      "bytes": 6229
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryHealControlsLayout.kt",
+      "sha256": "c754aa5901bf4231a3bd1b72951b0863e2acbbd69084c4340183a4be3f5bcc53",
+      "bytes": 4272
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryHealControlsStyle.kt",
+      "sha256": "69f8e19a0f2250cbd9d69755d0d9d02fb1cd48869f3ac98fc3f2a0f52ec25b5c",
+      "bytes": 4167
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryHealStatusRow.kt",
+      "sha256": "b257aed9f42db3627c0388e828e92a32c05b359abcb08686e1c754bc984b688d",
+      "bytes": 4241
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryLooksScrollView.kt",
+      "sha256": "e30d57560d30684e95366b26911d5008f93340ef800063793cf6f7291d0f8ba2",
+      "bytes": 3008
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryNavigationBar.kt",
+      "sha256": "4d197c4110f9e48683010ca8d46823406e350dbae8c9829f4427e6634ec84a67",
+      "bytes": 5210
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryPlatformScrollIndicator.kt",
+      "sha256": "c9d38ec4c2e3a909abac60487343d5f102483ec49f847ad6152bc0b332bbbfa3",
+      "bytes": 5703
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GallerySearchInputLayout.kt",
+      "sha256": "cab5892d551d59caaae07264b71df29f9f788d99f95e7d1374319891d365ab36",
+      "bytes": 5565
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryVideoEditorLayout.kt",
+      "sha256": "fe82fe269143e76bed5aa9f3bfe355dffd24d531f089918694f50559fa9d309c",
+      "bytes": 7697
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryVideoTools.kt",
+      "sha256": "6102e05f51df95626ba51c9935fad184bb453cc496e2453478f216ceff2e6319",
+      "bytes": 4070
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/gallery/GalleryViewerActions.kt",
+      "sha256": "de73944ecb01b6562e7540aaecfc3a00385397efc140603ddaee1a2130c3a77d",
+      "bytes": 6921
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/geometry/GeometryUtils.kt",
+      "sha256": "cf260132ea92f20a6382be6475bf6b2a579a150a628fe082288d1f13c17f19ab",
+      "bytes": 1883
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/geometry/InlineClassHelper.kt",
+      "sha256": "367550f80ababdd63fea695e1a8eb03ee86280ac86aa49d37df323bfb3e4e08c",
+      "bytes": 1919
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/geometry/Offset.kt",
+      "sha256": "b6f254b25b9cdd99bd5e031a36aa58d55029ef702451697ec26ffd34cfda09d8",
+      "bytes": 10416
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/geometry/Rect.kt",
+      "sha256": "74a47db931e45c3c3cfada4a6ca05e152ecd00f51cb4366a7a29b4b9d3a41048",
+      "bytes": 10414
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/geometry/RoundedGroupGeometry.kt",
+      "sha256": "078d05c09d875580f1992c505f2864335ae8f1f8aff82c67292e1883dbc3a0d6",
+      "bytes": 3142
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/geometry/Size.kt",
+      "sha256": "fdf4b30b735671761486727ddb5334c7dc5bc679ce6af1bebf9c4876b721941d",
+      "bytes": 6786
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/AndroidMatrixConversions.kt",
+      "sha256": "7cace83b8c0d6303d41a488133e7badfd1800da94cb5df8b443ca0d9188c8a76",
+      "bytes": 1798
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/Color.kt",
+      "sha256": "4ca52320eaba4ddf9d6442dfe0513c10a119c04475355427c4432c49a4da2e9e",
+      "bytes": 21334
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/HalfFloat.kt",
+      "sha256": "0bdc068b0c6000e60d112c8c7ed403906dc01a91fe40a477a079314d4330a624",
+      "bytes": 3869
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/Matrix.kt",
+      "sha256": "80121183bca138c9d9d538c4c1ecda8f3e4e203a470ed5c83e6765bd98b4a7f4",
+      "bytes": 8320
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/NoiseDrawable.kt",
+      "sha256": "5765bafd6dbd91aa56bbb274e1156cd8c0929e0c3edd127adfae71ba32da2fc1",
+      "bytes": 7674
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/NoiseSurfaceRange.kt",
+      "sha256": "7cb715e81bbcc6e0600a388e1c57f310f99dbf8353a6481d17235f618d4d776c",
+      "bytes": 2093
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/NoiseTexture.kt",
+      "sha256": "73a8c77a1a390322f5e066c62196435085402dae5b8a7ddf56fbc5752ee7049c",
+      "bytes": 5483
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/ProceduralNoise.kt",
+      "sha256": "62c08c6d0a38bd243e2d532293668d3775aa62430226b1e8629e659597a75a28",
+      "bytes": 3187
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/Shadow.kt",
+      "sha256": "6fdd07e9fe148e40630f5e7c2687aef1e474a4e12382136fb690e52b4066c87b",
+      "bytes": 2213
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/ViewGrain.kt",
+      "sha256": "a7363729cc143c1cafa599f6cebfec2847cd326c0676e5253c9108edc0605805",
+      "bytes": 1536
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/colorspace/ColorModel.kt",
+      "sha256": "c7a57c0df72f8bb5c13986052ed9666c7584591f40cead76ddb1845e59956e0c",
+      "bytes": 2710
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/colorspace/ColorSpace.kt",
+      "sha256": "3ac045bfcf1151c22bb8c66dca1ae32b56c1990036df25364b24af4f149f61bf",
+      "bytes": 2188
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/colorspace/ColorSpaces.kt",
+      "sha256": "844f707e5a75f2562b6019577c73444ce6825606ad379fc7166903595d11db80",
+      "bytes": 1181
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/colorspace/Connector.kt",
+      "sha256": "9fa978bdda4a51549515075ef33f488c6f6faf8841a65ca91fb150074b0d839f",
+      "bytes": 5753
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/colorspace/NamedColorMath.kt",
+      "sha256": "d791804f0907ca2d1006a96ff3ba30dd6fb381ac81a8a7ee79cf42ccb756b7c6",
+      "bytes": 9223
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/colorspace/NamedRgb.kt",
+      "sha256": "078db7be7318556d63507917a5dc895bd1bce35c23412863a27aa99042b297ad",
+      "bytes": 3003
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/colorspace/Oklab.kt",
+      "sha256": "0f159f2ef26ba4289cb1d2aba6003480a67fae5e11500b61474c6884b7c4977a",
+      "bytes": 4869
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/colorspace/RenderIntent.kt",
+      "sha256": "c9ce26badbe6c468fd794afc98d3c4ccff630396c490e3785516abea7b6ba682",
+      "bytes": 2656
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/hct/Cam16Color.kt",
+      "sha256": "6623fc3620b27245bb97e23ea90a4dfbe0644dc51db676e227bf5f289faed702",
+      "bytes": 4109
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/hct/CamUtils.kt",
+      "sha256": "ae684ba5a8cada1b3fd00b13cf587f0069c376b7aba4841d18cad83bd4a94368",
+      "bytes": 8374
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/hct/Frame.kt",
+      "sha256": "3bf01b68dc0be362fec611b35433df48b48a93be33af0dfa8388d009767024eb",
+      "bytes": 8335
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/hct/HCTSolver.kt",
+      "sha256": "04c094988f64a278532af18c9c1187169397b7b6baf727116574ba7a7faa1c21",
+      "bytes": 26704
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/hct/LICENSE.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/graphics/hct/SOURCE.md",
+      "sha256": "40f3ebfbf2d3be17bf146a46f76fe7207cddb5fce49ccf2408322a53f4486004",
+      "bytes": 2648
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/icons/MaterialRoundedIcon.kt",
+      "sha256": "946ba19d7d129ec3a415e6fddbff7970d324f0253f2429aa2b274e574bd18782",
+      "bytes": 1319
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/icons/MaterialRoundedPaths.kt",
+      "sha256": "3c425c6eb4170749abffcf341df1e937d68b54a693595811c34c873f80f12020",
+      "bytes": 56300
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/inject/InjectDesign.kt",
+      "sha256": "dd99a4baa3f3c3526fa5ddcb62b8a5b8da3518455d441a808d072b6aca08dd71",
+      "bytes": 1859
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/NativeAndroidInteropHost.kt",
+      "sha256": "360db9473558ad5d9628a6c5878013435b7f2907773866beda3ce233ac9689c2",
+      "bytes": 937
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/NativeTouchTargetDefaults.kt",
+      "sha256": "13d70f0e41c04f38f1388387cf7e282d3b02ed0ef0db3978ecc908d0a9598a05",
+      "bytes": 143
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativeAndroidInteropDispatch.kt",
+      "sha256": "920931e133895853e79d5fcf136f139c5769c5645894fa60b039a3e620307790",
+      "bytes": 3141
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativeAndroidInteropNode.kt",
+      "sha256": "adf1a08b1a1c5cda8b357458fb2351174ebf7543a0a8ddb92ed5ea2f0ea8ea77",
+      "bytes": 4397
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativeClickPhaseConsumption.kt",
+      "sha256": "3f32014507e730840654d2aff3449a6ff487afe1a7b462d4c98554fa5c715c41",
+      "bytes": 1144
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativeClickPhaseNode.kt",
+      "sha256": "3a795fddafed176c5f1db5c254767a7a6c7d65b0a08c35ba1d2c97f1498d4dd1",
+      "bytes": 3829
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativeDragPointerEvent.kt",
+      "sha256": "1dfc1c5937ca2ca9d183c646b320b2af3f9813fe14761426b4b49629cb9eef14",
+      "bytes": 3644
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativeDragPointerRouter.kt",
+      "sha256": "691c5afa0361ad86d0ce39b195eef58c31ed26fd85cb2a5a67ee91507f8231b8",
+      "bytes": 9519
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativeMotionEventSubset.kt",
+      "sha256": "e60a50bb3563293389b6c47b95c7483820c23f9f74947a1c2e4f2fbaadd40501",
+      "bytes": 3874
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativeMotionPointerSource.kt",
+      "sha256": "c86d318da471b6a925decc3bc244510c26cf3422777c9a659cee12aec86ce6b2",
+      "bytes": 6163
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativeNestedPointerRoot.kt",
+      "sha256": "5bc74cb126319f86e9f79a5668df7cd2a7e0203c4d1f6bb9b4b0605cee699652",
+      "bytes": 754
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativePointerHitTest.kt",
+      "sha256": "332d3a251bcaa16bf7b25fb5e609c480ce50c48198120a6c92f559f1b01e123d",
+      "bytes": 5448
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativePointerLayerShape.kt",
+      "sha256": "54ba57064c708365f355c0325e29275b6d6d187507f368613aecd92fab230411",
+      "bytes": 234
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativePointerPhaseTree.kt",
+      "sha256": "0ea1745de2821265ca8db9c2cc78f55ec125af7113f86455a4a33c00ec06790f",
+      "bytes": 5219
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativePressedPointerAdmission.kt",
+      "sha256": "725a18d615447f0c95a9097a88372f2e86a2b8c1ac873e74fb3719451285d2e0",
+      "bytes": 1962
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/NativeWindowPointerCoordinates.kt",
+      "sha256": "3a24c10f91d722cf1c04563cb7e2b96662029c274f38352bf68ed6f88d60ade6",
+      "bytes": 4716
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/phase/PhasePointerRoot.kt",
+      "sha256": "709721bc6c0eed5024bd842be37fb49c060d2ff9aaf00ea0df474cd8da9b53c8",
+      "bytes": 5087
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/pointer/PointerType.kt",
+      "sha256": "9d94a69d95cfc7ef5d119faa6ecec3a294d966463c1c93dbc00cecd95aa31296",
+      "bytes": 299
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/input/pointer/util/VelocityTracker.kt",
+      "sha256": "48c63dc0babe0a500c3dad97e28e9f1e755c0fd56a2ed220223368e70cb24a2c",
+      "bytes": 19456
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/interaction/view/CachedPlatformAnimatorDurationScale.kt",
+      "sha256": "0108d22cccddb9c51262a3679c1aa5cc7886659b2987c91bb81aab022b86e16a",
+      "bytes": 4231
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/interaction/view/FilledButtonElevation.kt",
+      "sha256": "1217dbe7c2622249778df2f8c8771c5020e78a0c65617672f71a4d85ea486a38",
+      "bytes": 11216
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/interaction/view/LICENSE-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/interaction/view/RowIndication.kt",
+      "sha256": "b518554e60b06a66debc5c5cb1bd4d9fa17e7407fbbfe1729314df0f592dbea6",
+      "bytes": 13726
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/interaction/view/RowIndicationSink.kt",
+      "sha256": "b1fd3589aeb5c2f6643800b8fc10d260a4f290bcb361589c73ab285a25cacb97",
+      "bytes": 1498
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/interaction/view/ViewClickController.kt",
+      "sha256": "dffded5e51cac9be58faaadb2516bdc28388a45a7d56ea3abf9459c162480788",
+      "bytes": 21938
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/platform/AccessibilityManager.kt",
+      "sha256": "cb46cfa1d9e6052f729006ba9c376cabb32af7334b9d8733daf5a1ec2f5664df",
+      "bytes": 250
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/platform/AndroidUiDispatcher.kt",
+      "sha256": "3df24e9cfcb0ee1bc77a247f31a0fe2a813657be23b6b0a0880cd565e56533c4",
+      "bytes": 7634
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/platform/AndroidUiFrameClock.kt",
+      "sha256": "92f1e56e5be7606323191c752b7bfdc6378ee638a989224d85108ce7c94863f2",
+      "bytes": 2667
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/InlineTrimBoundary.kt",
+      "sha256": "aa2aa2d16af3b5c014393d35469e38846feb2bf603da9b2177526ad96a0f6c3b",
+      "bytes": 1094
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/InlineWaveformPointerOwner.kt",
+      "sha256": "cdc55cb348019607a9cb65fb5ee2df39a78b48e97ec8b3f5aecaf8f1ceba13bd",
+      "bytes": 3400
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/NativeFeedbackVisibilityMotion.kt",
+      "sha256": "875014b487a8af7dec24f5cd9e51ec01a52add17c5dc10b574da0c7425ae9dde",
+      "bytes": 4956
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/NativeIncidentsSavedPosition.kt",
+      "sha256": "4c2c9db3d5ceeeb582fb38b6a7e48fc117737e433b29677e5c1bd9748cf5ef87",
+      "bytes": 2199
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/NativeInlineWaveformMotion.kt",
+      "sha256": "10143520df1eb88078c42e9c704f6ab2e20f8b51f0e549dc80dacde96e224d90",
+      "bytes": 7084
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/NativeRangePointerBinding.kt",
+      "sha256": "31fbdc6370d73206082c7bcf2911128a0bb815f533fde7f74eccf488ecb9ef3c",
+      "bytes": 7370
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/NativeRangeTimelineInput.kt",
+      "sha256": "0da25de8375baca3e37315f77f7d7226f7766300ded4812124ecb3a5692c8850",
+      "bytes": 8185
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbAboutContentView.kt",
+      "sha256": "19bf48a1d52007c752f2bcca473fbd5f5b5a2d7f683628cd9d580e06d30e621f",
+      "bytes": 42277
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbAboutDialog.kt",
+      "sha256": "4a9b6e63d9ef86f59ca1d8579fd32f16f5be00661de2d59ed10a5f47c6d71b79",
+      "bytes": 1691
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbActionMenuHost.kt",
+      "sha256": "cfd8c2b11c652936c4ad8d1fb6f5cbe9e05fcc275e31315d0249c00e9bf44fba",
+      "bytes": 6259
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbAppChoice.kt",
+      "sha256": "b90f9a73874ee616d2370c6885f67eb4de63d67171758cce9ee8051fd17e78c1",
+      "bytes": 8130
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbAppChoicePicker.kt",
+      "sha256": "f390cb85f281d9108d7a5bcd8fe7ed38ba1dc3ce8bfa655989d4f79fc6989e90",
+      "bytes": 12707
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbAppChoiceTrigger.kt",
+      "sha256": "7ef343d4ce29c9b7bbc2a015496e0c116f2163ba6f2cd5190069c66ac7eb3e9f",
+      "bytes": 2081
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbAppFeedbackHostView.kt",
+      "sha256": "346c21f8be01ebe3ca50719119df794a910eba5a5dd91eba24253b4106f4c4c5",
+      "bytes": 11808
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbAppFeedbackOverlayLayout.kt",
+      "sha256": "bb8c7b85e002409a4d12ba23a9c5bc2713a1a1c6ad456fe19f9da5845f6745b4",
+      "bytes": 2565
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbApplicationWidgets.kt",
+      "sha256": "67a8106fcd34e8c915fadbebd3baa9bea15b0bfe8254bd445a9dd5b166945453",
+      "bytes": 10173
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbApplicationWidgetsRoles.kt",
+      "sha256": "12f3024512d2cd3243457d12a5b160ff01bc35abf18dc197b13c0d0deaac6a2a",
+      "bytes": 1245
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBottomActionDock.kt",
+      "sha256": "487aeb06b3d4bf9bf4ec2328ce0ed73ffe1cfa8d48447d4ae3c8c44a90e72519",
+      "bytes": 918
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrandMarkView.kt",
+      "sha256": "f1e59664976d6c56fbe4b4ab55de9235808ca488262719a21d2740da35dee877",
+      "bytes": 2127
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrandSurface.kt",
+      "sha256": "873b73cd72dfb26a1e815d74728c6fb1718eeb09e7c2153a11665ba48878d2c4",
+      "bytes": 1653
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrowserChrome.kt",
+      "sha256": "add356b5977f0efaf2db504754bc1f3b853cf81445af45a408e25a3827ec9f23",
+      "bytes": 14615
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrowserChromeContent.kt",
+      "sha256": "4363ffaf8c0fb2b314777898ff37047d25a1d4255e76c33409a7bb509b47c769",
+      "bytes": 11146
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrowserChromeFailurePage.kt",
+      "sha256": "c7feadc53bcee0c00321e87210d1da47ae3cc3cd8849fdbde075859fbedde21d",
+      "bytes": 3729
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrowserChromeHost.kt",
+      "sha256": "9c30d54daa30697080c581fffab0d706ada8b4379dcabde96dd5ba2129377ace",
+      "bytes": 3750
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrowserChromePopup.kt",
+      "sha256": "2327d1b602d716778e5ea58c80017996377a4fbe46df6c998d3d8b60915959e2",
+      "bytes": 13701
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrowserPanel.kt",
+      "sha256": "7e2ec5b0bd719985e6e97de578f5ce5f58d526d4e0f33bf7c1ad1ca173da7e6d",
+      "bytes": 3757
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrowserPanelFullscreen.kt",
+      "sha256": "388eb70ab7a2b719ad41a04cf76f8a854f8ee97a8df43aff89b18d90a4697130",
+      "bytes": 947
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrowserPanelReorder.kt",
+      "sha256": "2a14b8441756d9755156ceca7ee8362ab9086fdcd340d9fcb0c52fc565dde9c6",
+      "bytes": 2303
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrowserPanelSettings.kt",
+      "sha256": "2a0d16bd646d74d28e7e8543dee7746be04e47760ed2ed7090f1c8c3025b07f6",
+      "bytes": 14217
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrowserPanelSwipe.kt",
+      "sha256": "e0d83908816e2c2b58084e780a529e92493f773c94cc2a8640db1acabd224d8f",
+      "bytes": 14373
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrowserPanelTabs.kt",
+      "sha256": "0fcb41c6e549bf31bcddd096dbb78b784bb7f5e2c2d12dd01db0599295d41cdc",
+      "bytes": 35589
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbBrowserTabGeometry.kt",
+      "sha256": "e766a4b7d0957fbdef09c4a027a106b538d35167a76f7bff6177856c4e5fb2c8",
+      "bytes": 408
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbCaptureSheets.kt",
+      "sha256": "99a5e4e6af3297e3932317cdabc028306698a885fea13bcec80fa85fecbdd485",
+      "bytes": 10770
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbCheckedSettingsRow.kt",
+      "sha256": "86b2f12ac1c4ce2305a78c88385cfa7fdd33dea73392e7f4a4296a8c465e3883",
+      "bytes": 1950
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbCommandFullTextBody.kt",
+      "sha256": "8642cae2f405fe4dcefde1c2648582312a6f31c90c0712bd804d8c292cce66ef",
+      "bytes": 1842
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbCommandRecordView.kt",
+      "sha256": "57440e1d280b26be8dbc711d4cf4cdb6b9c4b8beb3f7f084cdfedc06f2eda930",
+      "bytes": 15710
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbCommandTranscriptFrame.kt",
+      "sha256": "2c34cdd84083685e5697e74461e12d9228265e6b94121e28e628d21f66dcf67d",
+      "bytes": 4055
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbConfirmationSheet.kt",
+      "sha256": "85c8bca2de37947280dfe4270dbdf64252cb6067beb2b747b871675b2fcf90e3",
+      "bytes": 3574
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbControlScreenFrame.kt",
+      "sha256": "175539984b6fa599bd6ea88f624bd9b89ca8864e552d319d93edfc2f0a57ed0e",
+      "bytes": 5604
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbControlScreenSections.kt",
+      "sha256": "b4746d372390e032ef4a6c30895162d59a295e57a4b582989490a9508e853c90",
+      "bytes": 8490
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbDesign.kt",
+      "sha256": "7fb45f5f6b8382c913734c432547eb279b83ed5d73a200f912da270c2e65254b",
+      "bytes": 4203
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbEnvironment.kt",
+      "sha256": "a78ad5667b4bd019bb8254f306ff45764c4b074532c003f0fb6dc46f657dd10d",
+      "bytes": 3847
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbFadeMotion.kt",
+      "sha256": "7ba57a38050fbe2eb331cf66a79f39ed9f6da5bb3ea0cc288194dcf7896bab23",
+      "bytes": 960
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbGlyphView.kt",
+      "sha256": "a0cc51f4b9880c3b4983b1e87037eafc0f452a34117b046375c4897673fcb5eb",
+      "bytes": 6517
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbHeaderCountsView.kt",
+      "sha256": "7017e5fcbbcdd48f023112376c8427aa605bc1096344d8617409fa8a54d9ec51",
+      "bytes": 3295
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbIconDrawable.kt",
+      "sha256": "5d82c92768a89d1509a2c3085007b40a5293be8f5022ba42b713d55f4a418145",
+      "bytes": 350
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbIconPaths.kt",
+      "sha256": "28b07d15cd66d0c73ead16282d90b1d136d95fc04482777052ac05d3d8aed65f",
+      "bytes": 9373
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbIncidentCardView.kt",
+      "sha256": "de505f8f7d4c977b38b27f062fe29f7e91154477308322c88c03c7b0e596fd2d",
+      "bytes": 28748
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbIncidentClearSheet.kt",
+      "sha256": "f2a9693261f0b1462435f1677dd50a42a7bf07f9bbe3a70361c2bd4d0466338f",
+      "bytes": 2148
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbIncidentGroupHeading.kt",
+      "sha256": "8de9e91430694d1b6a3b908e0c74eee0bdc4dc72f966948d769788a03940e754",
+      "bytes": 7381
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbIncidentItemAnimator.kt",
+      "sha256": "8eb885fb331ad0a6b037602622cde8a99b17e3ac1d867cf46be50f691154839f",
+      "bytes": 10808
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbIncidentMenuHost.kt",
+      "sha256": "d2cc4776640d04653ac287fc7cf2114cd0ad54a051544829c2c4d20708258ed5",
+      "bytes": 1465
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbIncidentPresentation.kt",
+      "sha256": "1b9f8452ba07b5d1f90cda749bb9fb5455b21bdd28a325142d9ae6df329d368d",
+      "bytes": 2471
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbIncidentsContentView.kt",
+      "sha256": "cdab91429ac46ffba6c8182526934a6ee3852fb318263f9d6126f36f554b715e",
+      "bytes": 44273
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbIncidentsMotion.kt",
+      "sha256": "fad9c19bd71e5b1a4cc685e61b7704152aa7f6ada2fac253df1eef73a0244011",
+      "bytes": 378
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbInformationContent.kt",
+      "sha256": "5b774b3b74c5606e303c3bb45174a26180fd68e28ce7841ae04e7c70302e480d",
+      "bytes": 5254
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbInformationDetailsSheet.kt",
+      "sha256": "d76f8d11d69cc5baab64574277b9fad6b07f59b143357dd0e286218a1a09c216",
+      "bytes": 3054
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbInformationInput.kt",
+      "sha256": "b57c02686a696e5fa68398fdc8e594589a275eb3ba1df944abb2e75f0398889f",
+      "bytes": 1074
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbInformationModels.kt",
+      "sha256": "f23fea4d2fca85869b92ab665490107ade54cca271aa6cb99f878a2f810d7bb1",
+      "bytes": 1273
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbInformationToggleList.kt",
+      "sha256": "1c74cd00ec13212574fd8d946a671f717ee18a594226492d41a89a51186e6e13",
+      "bytes": 5952
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbInlineRecordingViews.kt",
+      "sha256": "c0ea2ef281fe200acb2493417c964d671cb291c706f87a9f7afabbadca7129a3",
+      "bytes": 12708
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbLauncherArtwork.kt",
+      "sha256": "ad8858957f4e8beddfb7af16d71143d9bd27e78949966a18d645bb0d80ee274a",
+      "bytes": 1594
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbLibraryHeaderView.kt",
+      "sha256": "bd3ce9cd650ad80ec208b144e85f81670b318bc1b8ab49be8b90b7dce1b1ef6d",
+      "bytes": 2447
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbLibraryLayout.kt",
+      "sha256": "0504cd0d26ed4d027c4224cbd49be0fbce0d7216c500ca746e355aae5ad56dd4",
+      "bytes": 3227
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbLibraryPlayerControls.kt",
+      "sha256": "e6c6702737906ffb9070ed590affab06a9f6d20b856c0a6d22ec1b3462ef59a9",
+      "bytes": 10666
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbLibraryPlayerView.kt",
+      "sha256": "6f1296184c903cf6ba1da7e5089a6969dc8fd616900af4c2c7a877f8764e0aba",
+      "bytes": 30257
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbLibraryPullRefreshIndicator.kt",
+      "sha256": "0be80368cdf797eb6fd152808e6f1740cf637750773b0f52c1ee843a496c32a6",
+      "bytes": 7599
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbLibraryRevealLayer.kt",
+      "sha256": "10ff1b911e8cf538b7cda6f1fc4f53676ae5b8e1b11627827d9c036ad0d5c0c7",
+      "bytes": 5124
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbLibraryStatusView.kt",
+      "sha256": "0ec057186466296abfdf1adfe7abcf4a2982f641f4778b937b02eb4b1d889430",
+      "bytes": 12588
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbLibraryTextAction.kt",
+      "sha256": "bf753e63e9e14025128a5a64dd1da595a976feed321c157cfe440ff2bf28055a",
+      "bytes": 3111
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbLibraryUndoCard.kt",
+      "sha256": "1c960ec874d813e7e4293746f21ff28c690901a84895033518e53db44e73f2b7",
+      "bytes": 4615
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbMainLayout.kt",
+      "sha256": "32146fe4f588fa06d86560eff66b00675cdb3caabdc9e900f6fbd17c5a0482c4",
+      "bytes": 3484
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbMenuPresentation.kt",
+      "sha256": "761b2476594f2aa21ee91458c5696fce2e25a901e2b6fcfab8363119a2acd34f",
+      "bytes": 762
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbPermissionDeniedSheet.kt",
+      "sha256": "66f706822340c85d0dda96baacb4a825f4a652e1459ec468d045a9dea7f395ff",
+      "bytes": 2942
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbPermissionNoticeState.kt",
+      "sha256": "eb26bbf8c4f4190c3e322fd49a531a6f938057eed7ec12b35d7da9cfa0c4d0f3",
+      "bytes": 1407
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbPermissionNotices.kt",
+      "sha256": "5235e2dd84069ff40bae95ae5a8e1ce7ac70638b1761b0d84c5afc8ab82d5676",
+      "bytes": 10378
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbPermissionOnboarding.kt",
+      "sha256": "6e22e58c7c05d6f51d06bebe1c0c94217c90c240092540f74f1d6edb8c616ddd",
+      "bytes": 11545
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbPermissionOnboardingGlyphs.kt",
+      "sha256": "a8fe2c3b4611e5e9e6c66dcb4cc610cacac9935be54b33a3084e350fa089c752",
+      "bytes": 2601
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbPermissionSheet.kt",
+      "sha256": "2a9562094cda0389af8aa16a379324ef086e608d4adb0e5fb271c5c88c98d75f",
+      "bytes": 9913
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbPlayerLabels.kt",
+      "sha256": "c186d03ef8455adf0cf92c5c8be43c2039d015c1411cf91f19f3b53a850385ef",
+      "bytes": 399
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbProductIdentity.kt",
+      "sha256": "5907bfe4a94d2826cfe9fb270acc6051f10b2366dba9917eac789deb7a8da171",
+      "bytes": 6737
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbProductTopBar.kt",
+      "sha256": "6eeec6e8be1f3fb412a945e984c5a27f5065d50b72e6103cd804ea3057dd4d68",
+      "bytes": 6323
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRangeDurationWheel.kt",
+      "sha256": "114488c1e858038f6f3b10532e7ad354b9a2a4bf7a7d08c1124638631c2ec755",
+      "bytes": 4988
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRangeEndpointActions.kt",
+      "sha256": "7725fe02263d5c024736e7a11a54a14efaaf40c4e3eb4a2827240fb326334e7d",
+      "bytes": 12207
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRangeExportContent.kt",
+      "sha256": "88e40eb0cf54a721c412dcda57be4219484ac41ad93edb053872f9ff0e6ea528",
+      "bytes": 14908
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRangeExportControls.kt",
+      "sha256": "5e61efd23968e732964866bc3f0976c0c2a637985d11830c1dd2160d74c343d9",
+      "bytes": 12920
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRangeOpeningMotion.kt",
+      "sha256": "08bd0504ca782e263f1203064c585b72db6c57ae179a9468c3a895542b10fe52",
+      "bytes": 4011
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRangePresentation.kt",
+      "sha256": "3be6c034c6db8c8f6ec9f1e103176706545c97621a825ca4a184f0f7cfe0bfd3",
+      "bytes": 4459
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRangeTimelineView.kt",
+      "sha256": "e2ea178100c3d9a64f13968398b052d7bf498f06c6a25dcbdbbb8abf77f7e662",
+      "bytes": 19391
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRecordingInfoBody.kt",
+      "sha256": "6e7eb2a41d075aabdaa50a05801aac7dda299da8503116d18ffeec5fa0715896",
+      "bytes": 13401
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRecordingSheets.kt",
+      "sha256": "f1e4f68c416c8c3a168622ac20090c1c68c9b9798f59fad08856d476353a97f0",
+      "bytes": 3813
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRecordingSpotlight.kt",
+      "sha256": "af56b4007417248836492e03ece4e7dd635ac94b59d55ed398c5fb00b3e6bf60",
+      "bytes": 4570
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRenameFieldView.kt",
+      "sha256": "c5de9bdf4cd151fab432c7281afa09a404cfc9178e259a4478285472ba906f07",
+      "bytes": 16747
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRequestPanel.kt",
+      "sha256": "48d53076ee2bef49c6687b1c2d4d431d6896329448539030e41df17c320116f5",
+      "bytes": 5237
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRequestPermissionDialog.kt",
+      "sha256": "df4fdf0d07426fc75a04157362ae067fe2946bff13279e36df56b94ae131f209",
+      "bytes": 1488
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbRequestWindowPlacement.kt",
+      "sha256": "34d9b1c5d822dd6129a83aa97d6a6021733bc699dd9fbd7d04480cad80e67650",
+      "bytes": 2036
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbScaffold.kt",
+      "sha256": "949dd96f8c02aca378af90146226be82b2a7667ad625e7e389ec6aaf4d9dfc0a",
+      "bytes": 3070
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbScreenTransition.kt",
+      "sha256": "389fcea516203a319633e481e05c228675d419b2a25a4ef8281ded5a09cfca70",
+      "bytes": 258
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbSelectionToolbar.kt",
+      "sha256": "c2558ca477e0ebba688494c9f4ba353fd3667dddeba4a246366b122e5f21e973",
+      "bytes": 2099
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbSelectionTopBarLayout.kt",
+      "sha256": "dcec24bb251839d1273e7ef256c6ed69642c562c3db915c30c0d88c751ed4626",
+      "bytes": 3046
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbSettingsTopBar.kt",
+      "sha256": "d2e7faabe0f5aad35f72388c28029cc6a4a72cbc2cb17a6dd15f5f98457ec598",
+      "bytes": 2805
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbSheetActions.kt",
+      "sha256": "7b8c6871be1208e18af331621e91af07212797acac3015b5104fe8bef86960cd",
+      "bytes": 2259
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbSheetAppearance.kt",
+      "sha256": "adabc9fbcac8807e69806e9248ca084bad4c80a3c4a3be02af92bcf7705deeae",
+      "bytes": 1682
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbSheetButton.kt",
+      "sha256": "37417fa695d8ab4a4a5a7dce76cd9f54e834bf8d98d72324f93a62b4e18c82bf",
+      "bytes": 8267
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbSingleLineInputView.kt",
+      "sha256": "ee78f438f60aba4c8bdb5f3bdc6fb943770b3dbe707232d003bc446ff4690886",
+      "bytes": 13689
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbSpringFineSeekView.kt",
+      "sha256": "ff1a2f3cbeb5ba4e1ca25694653ccd80371d209666719a70a51f84f7b3a12bca",
+      "bytes": 875
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbStandardIconButtonView.kt",
+      "sha256": "e0f6550c6531770e835e7cad8e84faafc0973a4a95abcd3ff10574e6e101bbf1",
+      "bytes": 1098
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbTextSurface.kt",
+      "sha256": "e155c44cf9d7a20e55966fb5edac8b772fd5cdddadacc65eee9db34891a5a428",
+      "bytes": 985
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbTileDeleteSheetContent.kt",
+      "sha256": "7b11152a68f15a19f68ce7875181457490473f1dad2752ed1f71ed3edb21ef44",
+      "bytes": 3016
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbTitledTopBarLayout.kt",
+      "sha256": "02373ea598e3915cf19f58cd0dad8679fa2ed7541eca0f9b8e54f48ea8230fbb",
+      "bytes": 3372
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbToolbarActionView.kt",
+      "sha256": "000e96c0d7e380c098b5015473e9f05b454ac28f9b595d41876d8ed4dc8c36fb",
+      "bytes": 1046
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbTopBar.kt",
+      "sha256": "b3ab3166e3230878f38b3f8e51c09e6612f5a9150f5a33b2d903e8a0e3982249",
+      "bytes": 9632
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/ReverbTransferSettings.kt",
+      "sha256": "4fd4f7e40bd36545beb5be2a6964fd989306afbb8520046ecf8d08ad8f3c549b",
+      "bytes": 5390
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/CaptureSaveStatusMotion.kt",
+      "sha256": "af40f8397afa58428a7ed2125aba60b7d2eb9ee7bf0a48aad8bd64f2c7243241",
+      "bytes": 3948
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/HomeDragInputOwnership.kt",
+      "sha256": "4b474560486a21e7386a1543dc72f19bd99daa15e535b3766e6566eb65285eb7",
+      "bytes": 487
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/NativeHomePointerBinding.kt",
+      "sha256": "a15eb9d8205d7fd9f044829b8f4584c51c5ba1085bb93a936348edf1bd412383",
+      "bytes": 5153
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/NativeHomeSwipeSurface.kt",
+      "sha256": "7ce430546f946857d6879585fec869086ff0945a91d7f2650dd962672ddf3b29",
+      "bytes": 3608
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/ReverbCaptureLayout.kt",
+      "sha256": "30b74c75358815510beb3c82b75f6391469d3db008ea8c2db2a5573a5c83f479",
+      "bytes": 1496
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/ReverbCaptureSaveStatusView.kt",
+      "sha256": "d270b86097c5920c3143183f05252261dd977bcf3a702608f329fd7176698cdb",
+      "bytes": 17273
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/ReverbHomeBlobControl.kt",
+      "sha256": "934132747deac9aceb35e59e905e4c62a9340073c5f3a2a7c605b526b713012e",
+      "bytes": 11356
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/ReverbHomeBodyOwner.kt",
+      "sha256": "3e39a965d4de1215d299b0f5211bbd41f70e993bac22c6a57c2cc0336b5f35bd",
+      "bytes": 6715
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/ReverbHomeBodyView.kt",
+      "sha256": "f0f961914296d8bd9505f171485b8e5f845a0d1e103b929148e3554f739abffa",
+      "bytes": 12228
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/ReverbHomeBufferMotion.kt",
+      "sha256": "9704e39dedf2d5c3156817efc0081dcb944a26bd37ff2c68b611e5acc63ed81d",
+      "bytes": 5576
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/ReverbHomeControls.kt",
+      "sha256": "ffa80d71633ff5663d6ae0c1c5bbbf18a8cd7530c1b9068cc9c8eee0172f62c0",
+      "bytes": 25350
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/ReverbHomeFlipGeometry.kt",
+      "sha256": "bde2792ee4d603c630fe421a513844c311208f697921d7607adadde42cf302bc",
+      "bytes": 1717
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/ReverbHomeGeometry.kt",
+      "sha256": "8741ce2d286370e92d6cf719351d9ebc2d606299bfb7b5b51b64fb6c15a5a0bb",
+      "bytes": 1542
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/ReverbHomeReadoutCache.kt",
+      "sha256": "b28ea04514775c69977e1d3e1814c327cf7f0307c2691985c295b0dc1e10fc90",
+      "bytes": 2151
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/home/ReverbPermissionRequiredView.kt",
+      "sha256": "736efc8adba2c5368399f86e851df6b8d655549c2d03e815f5e0078ae7b917e1",
+      "bytes": 14534
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/library/LibraryExpansionViewport.kt",
+      "sha256": "30be6d023d81d3a14f55a90e39279899341f02465617e350a6734d51ece3ffa9",
+      "bytes": 2382
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/library/LibraryRowMotion.kt",
+      "sha256": "12679e74222a3142da283b5ff41273abe12b877ee9fdc271a8a39fdd5204a516",
+      "bytes": 7307
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/library/ReverbLibraryRecordingRow.kt",
+      "sha256": "620834b1ae042b961690f4b044bb1be890c044f1efea7a5608d96ff82449e51c",
+      "bytes": 39230
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativeOnboardingAccessibility.kt",
+      "sha256": "1fa69ef370a3984f751d8d4c719b0ccea039205e2cd9f23dcdcc3292a1732eeb",
+      "bytes": 12382
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativeOnboardingPager.kt",
+      "sha256": "07232bf088290ab14b8d3dd23b89b67f3aba006dadb19db3e0d4937d66e4eb15",
+      "bytes": 15437
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativeOnboardingPagerAccessibility.kt",
+      "sha256": "89ef1e7e1deb4011d71f0010758bdf87c0b6ebf0af3b8548306e71e34ae5fa39",
+      "bytes": 10765
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativeOnboardingPagerMath.kt",
+      "sha256": "10ba419e95f6577992b06b710f90e83f0bd09125b91089f0b4b629f3454e0d9e",
+      "bytes": 3551
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativeOnboardingPagerPhaseBinding.kt",
+      "sha256": "4fb7397309ddf638a53d4e16d71cad6d73740e25891f4aa0209321a2c5bb9d3f",
+      "bytes": 4137
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativeOnboardingPagerScrollOwner.kt",
+      "sha256": "93e11a6a6f08bbcfe454f6060c464a4e3cd14bbe7d4d7bdb615be610fece648f",
+      "bytes": 3814
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativeOnboardingPlacedPagerViewport.kt",
+      "sha256": "d2f85daaaca697c02e02865e4c57c6081319fc2b264017d96ddb962b8f7c6adf",
+      "bytes": 12559
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativeOnboardingSemanticTransform.kt",
+      "sha256": "d12e41dc5c0f87ed26603a38d8d6c92121a86710ab58a33550c9a8f491d626cc",
+      "bytes": 1870
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativeOnboardingTouchBounds.kt",
+      "sha256": "8b80c5f44d7f9198e32e64aa2cf6abee92f185274c54847de631a9ac7936962f",
+      "bytes": 1943
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativePagerBeyondBoundsFocus.kt",
+      "sha256": "9615e53057d090456e01c794c0e872a5d6c03b0a233caf26088ef7f0c57be72a",
+      "bytes": 6228
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativePagerBringIntoView.kt",
+      "sha256": "7c42638cb57df668b27399c3840f02f7c05ea54831357627002d802ab6657588",
+      "bytes": 7372
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativePagerDirectionPhaseNode.kt",
+      "sha256": "78be82cb22219e637956e80a7d8762de35053f076dd31fce3ab9014dbd589f1d",
+      "bytes": 603
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/NativePagerDragChannel.kt",
+      "sha256": "fa5bc78f54e763f66f8da9beeafc7ba1a04059495782310673aefeab8088b93c",
+      "bytes": 4553
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/OnboardingContentViews.kt",
+      "sha256": "ff560aa535aa7cf2562bac34013ef01dfa081540eeb2280322aae4fcafd55e61",
+      "bytes": 3125
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/OnboardingFooterView.kt",
+      "sha256": "f696b126782fc65bc4c2f8368cd334bc43d86b8da6fee5c94d1812e2310987bd",
+      "bytes": 12208
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/OnboardingPermissionGroup.kt",
+      "sha256": "dc79019cb0c9e394641600d52d98979ab4239dac65e39aa393374dcc6e452835",
+      "bytes": 9794
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/ReverbOnboardingPageLayout.kt",
+      "sha256": "4da0c02ff0608791fec4465dc68b5403f0b504d92c8aa9b72ce66155fc6ffe04",
+      "bytes": 12286
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/onboarding/ReverbOnboardingScreenLayout.kt",
+      "sha256": "cbb804e3e09463ea1774e128d005928406c2e17d8130ee31701ea1097b928011",
+      "bytes": 9911
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbAudioChoices.kt",
+      "sha256": "3eea50eb1999120970296bb8d4b2d5c58730fa4ef2059465744018e90e270657",
+      "bytes": 4561
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbCalibrationBodyLayout.kt",
+      "sha256": "f4ea09c1b4c405512d48d58ac17d5c7782f520f0b2b36a95d1f5db1293970ba2",
+      "bytes": 4822
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbCalibrationGesture.kt",
+      "sha256": "eedcd9e106333ff51b7e8d34bd5a10e2115dfdb055153ca01b6c7d161c2dd164",
+      "bytes": 3843
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbLabeledSegmentedSelector.kt",
+      "sha256": "1614f5a3ad014396540b166bcf81e0a67d2bf7f8455002308a014556789966bf",
+      "bytes": 11780
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbNotificationSaveSettings.kt",
+      "sha256": "70649dfe5049c57f89d774866f01423951150bb73ce771be29591a66e677609c",
+      "bytes": 6803
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbOutputCompressionView.kt",
+      "sha256": "81243ec82d7471fe48b6139df0cbcffa10f9d9826f07369694d93cde7f988ad6",
+      "bytes": 4024
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbQuickTileEditor.kt",
+      "sha256": "85be5a9ca728dd969d04c2cf7a90a73df4a8275eedbad05b86995706e92cbba6",
+      "bytes": 5845
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbRecordingSettingsView.kt",
+      "sha256": "8d704edc22b02a9db6803d814ba2648329d7750b588778bf455b3749aa63196f",
+      "bytes": 5142
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbRetentionInputView.kt",
+      "sha256": "ba99edb2c753b8b5c232dd45f70af31192b447dc23cd939dc7d74a0e26fc8744",
+      "bytes": 10960
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbRetentionSection.kt",
+      "sha256": "74f0fbf6910832836fa4118b023dfa1b0d89d77b7a4f155970e9f54d16336a3d",
+      "bytes": 6461
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbRetentionValueView.kt",
+      "sha256": "c7741a88af56c265488cbd04580f7a5d53fbb5135ee143150ab03b8c2d41266a",
+      "bytes": 6318
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbSegmentedSelector.kt",
+      "sha256": "5cc21d714aa81fcb3a81afbb0a9bccf749de3004d5599cb2569a88d15670113a",
+      "bytes": 2595
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbSettingsActionView.kt",
+      "sha256": "0f2b6da241cf1c1669a175d8e39c58d637ef5add3b8e2c3d108f217863713863",
+      "bytes": 890
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbSettingsBackgroundWarningView.kt",
+      "sha256": "eedb9d228ea362a7ac9af30349549b3d570c35f38c3d0ff4252c3451f6201240",
+      "bytes": 4297
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbSettingsScreenLayout.kt",
+      "sha256": "5400a62f9d8bd45d83ae3ddf8dfe0e21ca0a9bb647e38e9cfd16d9ac1a0c48e4",
+      "bytes": 5877
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbSettingsSectionListView.kt",
+      "sha256": "0a78b1098f98dd3f8065f7d670b92276db8fae47fedc0d00a4a2e4acf3a2afff",
+      "bytes": 11431
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbSettingsSectionTitle.kt",
+      "sha256": "46faefab1286b11f80edc3c53ab023d6e1557c86f7e2f05b486525f2550a1632",
+      "bytes": 763
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbSettingsStorageActionView.kt",
+      "sha256": "191d89f0d60502d6286324e5e5e7292669634624817b684e6d43cb0fa5b6dfeb",
+      "bytes": 3353
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbSettingsStorageSection.kt",
+      "sha256": "44decdb9ff2c2e486cd84087ac99811f6e3ccdb17174c7e90fb95f6e6fecf901",
+      "bytes": 13596
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbSettingsToggle.kt",
+      "sha256": "aec8274217c0f9872f583d4925352677796497503d74f67db04708d849fd3097",
+      "bytes": 5278
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/reverb/settings/ReverbSilenceSettingsView.kt",
+      "sha256": "3f11583e7d6835556e1e90ec510455d75440366de543f25da783604d2f4b5ed0",
+      "bytes": 9335
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/runtime/MonotonicFrameClock.kt",
+      "sha256": "bc0a11cfd0e0ca206d59d4f4c6e0a0451d133958eee522894991c04470743332",
+      "bytes": 5456
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/runtime/PausableMonotonicFrameClock.kt",
+      "sha256": "b28c48c497818e808a253256917b8673f4e6885c47648f6d6dd58baab5d111d1",
+      "bytes": 1751
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/runtime/State.kt",
+      "sha256": "5f2949b8699d8e1dfba5ab7eb35df5222ee6efd7f4a1e1e42727dce21dafc077",
+      "bytes": 2897
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeAxisOverscroll.kt",
+      "sha256": "7bc068332aba55c7e1069311303c6bd2c43cbfbc38e9d01ca4bd3a542fc138ac",
+      "bytes": 16883
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeBringIntoViewRequest.kt",
+      "sha256": "0d52c88774d36bf8c5e1df846d1c40e59d38e482569053781a2673a04ec5f4ff",
+      "bytes": 243
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeBringIntoViewRequestQueue.kt",
+      "sha256": "707d7f487722b0eeae48efc39929695e0a99ceb941e447117b003999f0996b14",
+      "bytes": 6126
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeContentInViewOwner.kt",
+      "sha256": "3bfba3922af4db3fa7b46a6ce25a2f02d4310b3dd4a48a72d859ad6fba021cbb",
+      "bytes": 5825
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeEdgeEffectCompat.kt",
+      "sha256": "1def5be4a74c168fbfbaed5b8d492d60ae514d9ee3ea662239450bcfc4e86318",
+      "bytes": 7601
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeListSavedPosition.kt",
+      "sha256": "42eb1f74a9ee0adb54a3f84659542b57e2408a89e8b74e51e28cb35e0baa968d",
+      "bytes": 1996
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeScrollAccessibilityContracts.kt",
+      "sha256": "a934d6ce213cfc35f6b9831beeec59f77fc4d07cced5a0429e95af553de1f502",
+      "bytes": 1202
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeScrollIndicator.kt",
+      "sha256": "73162714dc65e5e1d1acc8fc18f51cb495ae68eda034d52b80b3d8df8e53d22f",
+      "bytes": 9006
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeScrollIndicatorHorizontalScrollView.kt",
+      "sha256": "d92ff19ffa753428737572a6858d263383415430c960c0ac5a07f5e8b1ec9f52",
+      "bytes": 8509
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeScrollIndicatorStyle.kt",
+      "sha256": "40e086a6f0710c10f4dae97e987358f07915e5bccbd42bae196ca245dffb2f7f",
+      "bytes": 2547
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeSourceRecyclerView.kt",
+      "sha256": "92645098c288f914dbf71ef6a13642c7d9fe640ae5dc7891df0367f6888424d5",
+      "bytes": 12660
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeVerticalAccessibility.kt",
+      "sha256": "37bacb94052673cee2160b44e1cea8171333e4297e274249874bc234f6d47995",
+      "bytes": 5544
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeVerticalDragChannel.kt",
+      "sha256": "38301d2c2e094e5296ed4e7033a610136cf689b379ec4bcc1420a6307df15730",
+      "bytes": 3226
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeVerticalOverscroll.kt",
+      "sha256": "f8481c5487d7098549b2eb7bdd290b24ace551055d34f0fb925956ffec220fa2",
+      "bytes": 1136
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeVerticalPhaseBinding.kt",
+      "sha256": "49e6e64191530d962708833d6beeed8d2ea399ec1554187360883e88acb61ef7",
+      "bytes": 4368
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeVerticalScrollAccessibilityBinding.kt",
+      "sha256": "065bde81c89a1366e7a1f7ce4f0b3d8b4668a751a34599cf474d2d07c2d7ec9e",
+      "bytes": 1674
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeVerticalScrollEngine.kt",
+      "sha256": "cdbd74ab901ecf914257d1d3bc5f04a417492338f2d65eca2c48f634d17f9196",
+      "bytes": 11089
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeVerticalScrollOwner.kt",
+      "sha256": "70922e267a8cbe5eccb2da08698cef546a54677eba3fc4e01ceccb5a15cfb979",
+      "bytes": 9611
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeVerticalViewport.kt",
+      "sha256": "3ab68ea9bda6927d84de796c9c4a23dda6b1b792e576d14a8e93fdabe526ecf2",
+      "bytes": 21354
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/NativeWindowScrollAccessibilityEvents.kt",
+      "sha256": "6abd10c6c6ece3026694cf7be52a351fc9dc71290a4834d237432a5daa48db25",
+      "bytes": 13736
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/scroll/SOURCE.md",
+      "sha256": "1c87e99d32d5ff14344cddc245d1756efeed9d00d16f1a1d0e5b1da4aefb23be",
+      "bytes": 1218
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/NativeEditorLineHeightSpan.kt",
+      "sha256": "45385d50be4d340e5867e8b250ad046b176e5080b8102188283ce77de7715c97",
+      "bytes": 3788
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/NativeEditorTextMetrics.kt",
+      "sha256": "2f9d1ac33e210221b78b96fc9f0859394829ee2eb096c7ac1b15bd386d8affee",
+      "bytes": 4481
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/NativeEllipsisOffsets.kt",
+      "sha256": "e5f15ceff431434d87af7c6175f4e5a95799f5a13f28a093c5139f46fbbb275c",
+      "bytes": 1114
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/NativeEmojiFonts.kt",
+      "sha256": "b6f0644bad85510abf38356a263d99174e69905086110c4e9781b49333f0d6c8",
+      "bytes": 956
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/NativeLineHeightSpan.kt",
+      "sha256": "f6a11c3e4f6870fa90232e946e39763960e3af3638fa12edd7c415bb12f4ecc5",
+      "bytes": 2956
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/NativeReadoutTypography.kt",
+      "sha256": "c408e470a45386173dde267be7dd158d0f785c8904031b739285f1aae4919612",
+      "bytes": 1494
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/NativeTextPositions.kt",
+      "sha256": "b0a60252fd5f41af9d300bb5b6dcaae270377ef1b6ad51951097c3a76be1f972",
+      "bytes": 5028
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/NativeTypography.kt",
+      "sha256": "42f38211f39fbb209c7ab0b9399ca0ece046847d87839a1319791e9cf1ac2f3d",
+      "bytes": 5671
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/Paragraph.kt",
+      "sha256": "3ab4710913554270ba39208958188ca155d18389f8a9aae9bf6aeea7272915ab",
+      "bytes": 25415
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/ParagraphCanvas.kt",
+      "sha256": "5528b95bf5ec5c96363cc088a4bcf6ca184e1d0a6f9a9ede00369975bab56b18",
+      "bytes": 5758
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/TextStyle.kt",
+      "sha256": "85853a64ff3b6d6e8e3c5ae66b9457cc103429ecc997a926afd466fb995422d5",
+      "bytes": 6082
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/font/FontFamily.kt",
+      "sha256": "80cc638f8d6f8c34b1d35cd6fb05aad86981001d1835641c8c87e7c5369ae1f9",
+      "bytes": 3525
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/input/EditCommand.kt",
+      "sha256": "0c371c71b9dbf28f7136e379906d166c1886ab2dae42f73dff0fbcd9cf7e8b2d",
+      "bytes": 5594
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/input/EditProcessor.kt",
+      "sha256": "ec7b11fac7cb79545d7974c0180c9cdbfd49e43d867ee199998e1a8dd5524a4e",
+      "bytes": 3947
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/input/EditingBuffer.kt",
+      "sha256": "c9b899c84daacbd9fcfec882a5f1eaf932ab1debbf3e7be3a07fb9ce1becc325",
+      "bytes": 4327
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/input/SOURCE.md",
+      "sha256": "c86704a69d18fab39ca4bd47d62a6bb6b8a1a18ae218e1192c70fc21ba1cb40b",
+      "bytes": 1701
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/input/TextFieldValue.kt",
+      "sha256": "5fb2244d6221dbbcc26ebf5098903ab9f1c3339f15cd8709938bcf860c91a4b1",
+      "bytes": 3206
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/style/TextStyleValues.kt",
+      "sha256": "da4110c2843d71d169c825088923d273590d2c1cb11d7f6da2576ec66e58b661",
+      "bytes": 1000
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/view/MergedRowAccessibility.kt",
+      "sha256": "954ce1a150c62e3497b1377898535b8943cfdf638f9fd05b41920c1b474c061a",
+      "bytes": 22997
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/view/NativeActionDescriptionView.kt",
+      "sha256": "5b70bf29637c8b176d74b24f54d81cc55b993da9a6ce8be008be80bdb394c7a0",
+      "bytes": 5019
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/view/NativePlainTextGeometry.kt",
+      "sha256": "a6595cfa045018da707952b3982c2ddca484b83a45a3fd3d8262f782bf6e203f",
+      "bytes": 4087
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/view/NativePlainTextSegments.kt",
+      "sha256": "9c0603afa94c3387a646e07663c0f2a08e1aaab405323779cedd7425349ab8a5",
+      "bytes": 18067
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/view/NativePlainTextViewGeometry.kt",
+      "sha256": "9ac094b0822d978dbbc142621009185f99b84d98b108d83af021e407caaa977d",
+      "bytes": 8216
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/view/NativeSourceAccessibilityNode.kt",
+      "sha256": "97ef715ddd9fba89e7a933314cd129997f0940bbd3d04958abc3023fdce24278",
+      "bytes": 1776
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/view/ParagraphView.kt",
+      "sha256": "36cb4b2825f7291d26802b0f0e474cf5cb7fb0442d874a0fdd6307a8c4a0df67",
+      "bytes": 32746
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/view/PlainTextAccessibility.kt",
+      "sha256": "eb8bdca883a42d51855e56337f808b5e5648ed57205985ea248b180d7ef3281c",
+      "bytes": 16015
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/view/TextSubstitutionState.kt",
+      "sha256": "0f49d9269d15f171ad091748b45a74593db707cfb7e018f0a9788036aa00e371",
+      "bytes": 1690
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/text/view/TextTranslationApi31.kt",
+      "sha256": "f1db799ff0807c5de8b8a90a4be500351257f645d074e39e03a424535df22319",
+      "bytes": 2674
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/AndroidDensity.kt",
+      "sha256": "049e79cd5fb9d7b827e08c24adf13b460fa3505e69559e7a5dc4525650c59e97",
+      "bytes": 1887
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/Constraints.kt",
+      "sha256": "71a812a9c91f65ccbe9ff96d5504dbc69ea3b317295e302a56bee4157c24f9b4",
+      "bytes": 12468
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/Density.kt",
+      "sha256": "7670baa0311426f12fad6015148f876809d565c6ee7792be6620dc41b098bc59",
+      "bytes": 2562
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/Dp.kt",
+      "sha256": "07bf03e41bd90f4ad254871bd515723fe4644b4b25dbc7d1cf47efb35e2fb930",
+      "bytes": 6551
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/ExperimentalUnitApi.kt",
+      "sha256": "9936ed7416e2db5ff4c04cc36c76910cfb8e1e4e9598e53d167d87ed0f7bdee3",
+      "bytes": 804
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/FontScaling.kt",
+      "sha256": "afe2990bf4a306b38d932b3636cd1580da57ccc41573c1901c0a60c40f11e7f0",
+      "bytes": 2105
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/InlineClassHelper.kt",
+      "sha256": "cfbe2be530868df81d81ec0db01d2c95756bbb1a2f06c1b046dcae63a5337c55",
+      "bytes": 1553
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/IntOffset.kt",
+      "sha256": "7437d2f58a4aa8a66f4d6c52dcb0970fc4abd214d572748bc12ea314145660e8",
+      "bytes": 6150
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/IntRect.kt",
+      "sha256": "6aef935a3db15af2525119f108b5fdb8505948eb2e64bc59dec288f7814187ac",
+      "bytes": 3450
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/IntSize.kt",
+      "sha256": "be3cef03404e80de15e914c9455b78b47abdb58f9b8899fc5a9c17ff0b484b16",
+      "bytes": 4048
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/LayoutDirection.kt",
+      "sha256": "880c3607d840d7de0c15d4b23ceb54ad5846178990860ef2bc3335710c4a8efd",
+      "bytes": 947
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/TextUnit.kt",
+      "sha256": "cf8c73132a1633f74374404d60fa245d1ae3b6425fba0039496b53674da576e5",
+      "bytes": 12731
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/Velocity.kt",
+      "sha256": "0f9c21cad5a3c26aef549b2ccabf9ecc9d86be721e04afb4fdce0897445fdc91",
+      "bytes": 4858
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/fontscaling/FontScaleConverter.kt",
+      "sha256": "2ac04d513e7fe34d4125479b45c695ae27d0175ec243659ede29cf89e3fdcabc",
+      "bytes": 1666
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/fontscaling/FontScaleConverterFactory.kt",
+      "sha256": "88a386f0f563109005043b028aa803e0663502fde2ca705f88a18da1c2f90e05",
+      "bytes": 8807
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/fontscaling/FontScaleConverterTable.kt",
+      "sha256": "fc3c3173eda1334a886ec253756a7963d318b8461e46b09700a887c8fe460a14",
+      "bytes": 5328
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/unit/fontscaling/MathUtils.kt",
+      "sha256": "d102d9317a58f9bcaf964b155e4df14cda90c193a37d5169040ca54fa630d43a",
+      "bytes": 2995
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/util/CloseableOwnership.kt",
+      "sha256": "b115757b44013595570f73a630cdbf4cef608e446695f055e4407579cd47fd89",
+      "bytes": 461
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/util/InlineClassHelper.kt",
+      "sha256": "ae1f7366438e08cdc42d2fe72cfe6f759f947c93cab943a036e9152e2c76a76f",
+      "bytes": 2212
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/util/JvmMath.kt",
+      "sha256": "d2f20d3c8db2a794142dc76888116655ebf1bbdcfecf181b9ac384fbaa03f64c",
+      "bytes": 1065
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/util/MathHelpers.kt",
+      "sha256": "4d3f93d7b7783ec6226773ce0f5d8a8203b314a4e497936523cdb551b75380cd",
+      "bytes": 13846
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/util/Preconditions.kt",
+      "sha256": "a3e9870deb50e2dcf48fb843762512cd8bf99e4eb96686a43c12da4c5782e769",
+      "bytes": 1382
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/util/RectMidpoint.kt",
+      "sha256": "37fdbfbe4ffc0f754c68053dbb014e51132e864f25dca9a1d0a63b48118d77ae",
+      "bytes": 627
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/zfm/ZfmBrowserControls.kt",
+      "sha256": "07eba594dc403a144c2f04698953d53b0cb78c6f3ef08e6463f677579bc004e9",
+      "bytes": 2052
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/zfm/ZfmChooserAnchor.kt",
+      "sha256": "d00a08fa10af7a384d365e943437d8620a7fe619bfb3d1de6f0fe49cbfd00343",
+      "bytes": 3082
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/zfm/ZfmChooserViewport.kt",
+      "sha256": "6c80378d1d151208fc875a5eebb2a1cb9597b09085876ee6970d417b6301c524",
+      "bytes": 23232
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/zfm/ZfmFileGridRecipe.kt",
+      "sha256": "818795dd2ab5a27c519aa801740dd7ac0fb12955f699dc47e711bf69b1f267a9",
+      "bytes": 3203
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/zfm/ZfmFilenameText.kt",
+      "sha256": "415b4a4b83cf7859fc6e3370d027575d161080d1f2149dd69ce506fbc9f05b39",
+      "bytes": 9416
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/zfm/ZfmHomeNavigation.kt",
+      "sha256": "6a3a006b35c280d2710e6fe0cec7851b28a04cc88c622035d216c95f779540fe",
+      "bytes": 4054
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/zfm/ZfmLocationControl.kt",
+      "sha256": "c6c0e3c34f91561b0c419ff2aa04a595201e3dbea672488c33f1ddbd4f9b8bb7",
+      "bytes": 6114
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/zfm/ZfmSearchActions.kt",
+      "sha256": "0530fed61b598648edb140f2df7eb85e37ee6651424b6051fa5a91cf6008f632",
+      "bytes": 607
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/zfm/ZfmSearchLayout.kt",
+      "sha256": "a1f5cfe8915830e7e985708cfa9629e8608e557b75835c2909da1d562e78ff72",
+      "bytes": 11038
+    },
+    {
+      "path": "src/main/kotlin/smallthingz/ui/zfm/ZfmTheme.kt",
+      "sha256": "b9cd7c9cabb6db44fce45a8de43b364b418a54dcf11102678bae874219b60584",
+      "bytes": 7035
+    },
+    {
+      "path": "src/main/res/anim/native_panel_down_exit.xml",
+      "sha256": "0772acb9cde37d622a93c2988155465cc71156aff1ad2ba984e8e2c20861e294",
+      "bytes": 206
+    },
+    {
+      "path": "src/main/res/anim/native_panel_end_enter.xml",
+      "sha256": "176291d10af7459cc341d25b802349f21ac91384f67ff17243dd5ee347db45ce",
+      "bytes": 206
+    },
+    {
+      "path": "src/main/res/anim/native_panel_end_exit.xml",
+      "sha256": "0ec1527f31ec5bf533adcae8ed6a4248c45797fef6765b858ac5b4cbf0f3f834",
+      "bytes": 206
+    },
+    {
+      "path": "src/main/res/anim/native_panel_hold.xml",
+      "sha256": "431ce59a6598f96460c4dc78bae6623fdea10fbe5f38f0cb5c6607f0614b846c",
+      "bytes": 134
+    },
+    {
+      "path": "src/main/res/anim/native_panel_up_enter.xml",
+      "sha256": "9cb97031733b8bf3f5cfcf607e1e90085edf75520f3a8b4f12943fd007207b44",
+      "bytes": 206
+    },
+    {
+      "path": "src/main/res/anim/native_permission_enter_bottom.xml",
+      "sha256": "5a3416686be40cbf2efc5e43fff25b82af6de441859b1c843912c58739953408",
+      "bytes": 260
+    },
+    {
+      "path": "src/main/res/anim/native_permission_enter_top.xml",
+      "sha256": "0556fd54a4a7924f3bd227ef0cf25a7fa9780fa5cec26aa24041ed26ac1507dd",
+      "bytes": 261
+    },
+    {
+      "path": "src/main/res/anim/native_permission_exit_bottom.xml",
+      "sha256": "0d3b44c8cf35a81260dc123ffc65b0235a2222ac4d69d8f68e0a2ad3021675eb",
+      "bytes": 260
+    },
+    {
+      "path": "src/main/res/anim/native_permission_exit_top.xml",
+      "sha256": "595963ec4e165f051d20aa6c1536ab35ed837a6386aabac3ed916e11c7b0f8cb",
+      "bytes": 261
+    },
+    {
+      "path": "src/main/res/anim/native_settings_reveal.xml",
+      "sha256": "8246b6e09d94905254796771c28574767a2312a504c1bbe47841c570f9bff6dc",
+      "bytes": 232
+    },
+    {
+      "path": "src/main/res/drawable-nodpi/reverb_brand_grain_tile.png",
+      "sha256": "03e5346c60be6fb8fdd59b1ecbe46e1ed6e89e1ef1308f70954187ad254d4d76",
+      "bytes": 3509
+    },
+    {
+      "path": "src/main/res/drawable/native_editable_cursor.xml",
+      "sha256": "a021aff9f93432ecb54392c3b576d5d986da6c6c454ce9f62c87cb3e1a03a5c8",
+      "bytes": 331
+    },
+    {
+      "path": "src/main/res/drawable/native_reverb_github.xml",
+      "sha256": "46cd349d917e22cd8e86a15a1658e079668ee5acafa077b28f19745899f842c8",
+      "bytes": 1055
+    },
+    {
+      "path": "src/main/res/drawable/native_reverb_notification_recording.xml",
+      "sha256": "ef19c6d1906595e1112868c16988723b819177fc515248765702e58d0fed2fda",
+      "bytes": 435
+    },
+    {
+      "path": "src/main/res/drawable/native_reverb_notification_saved.xml",
+      "sha256": "955919032700d5e0012f8e40e711c7354b81fb8891a9aa3cdb77cefc239766f3",
+      "bytes": 387
+    },
+    {
+      "path": "src/main/res/drawable/native_reverb_qs_looping.xml",
+      "sha256": "4542d191b313a556f708b896779c072bd9be8dba46b12f1363dc9f9d7af58c0b",
+      "bytes": 591
+    },
+    {
+      "path": "src/main/res/drawable/native_reverb_qs_one_shot.xml",
+      "sha256": "61c2935080dfb6a01eb1cbf66eec067c68b48dbbe60b623de6b4969bac17201e",
+      "bytes": 523
+    },
+    {
+      "path": "src/main/res/drawable/native_reverb_qs_quick_save.xml",
+      "sha256": "529f1ff398afc235ee79d1f81e08155d68f63f4f181c43ad52193a6980ee31f2",
+      "bytes": 396
+    },
+    {
+      "path": "src/main/res/drawable/reverb_brand_grain.xml",
+      "sha256": "95afba6352592175fbaff82a81e7e6ebff66f76ad92de648e067f5bd72765714",
+      "bytes": 294
+    },
+    {
+      "path": "src/main/res/drawable/reverb_brand_plate.xml",
+      "sha256": "fa8db66a7026a6c008b0c1be5e9ec5f96be033710dcb0acfc609248b4b7f9285",
+      "bytes": 440
+    },
+    {
+      "path": "src/main/res/drawable/reverb_host_window_background.xml",
+      "sha256": "b659f8059db9e09a4d2761f26e224780c0c030225b9248b47a4b5bd288c899dc",
+      "bytes": 239
+    },
+    {
+      "path": "src/main/res/values-af/native_platform_resources.xml",
+      "sha256": "72999b37e81f9de8900f875ac42298d05cb576c933dc6c30a8cab607fecdada2",
+      "bytes": 1292
+    },
+    {
+      "path": "src/main/res/values-af/native_sheet_resources.xml",
+      "sha256": "044299ffbebfe620a105543f02a33b94206a41618c921bb975c4cc587e3d46db",
+      "bytes": 547
+    },
+    {
+      "path": "src/main/res/values-am/native_platform_resources.xml",
+      "sha256": "75659ea55caac481c3e3455d824ee221c860e4aa4e6a9360ec2a99f8ce5dc304",
+      "bytes": 1419
+    },
+    {
+      "path": "src/main/res/values-am/native_sheet_resources.xml",
+      "sha256": "a32fdc91aac8523e0237065c3e7f33c45c08ce5b3ab15705fb08b09d40818af6",
+      "bytes": 576
+    },
+    {
+      "path": "src/main/res/values-ar/native_platform_resources.xml",
+      "sha256": "873242f35174972897c7191c391705c2c23a4e10c0353fbd9fb32a406d7b1f61",
+      "bytes": 1412
+    },
+    {
+      "path": "src/main/res/values-ar/native_sheet_resources.xml",
+      "sha256": "25e311930ddc9afbf591fec0a1ce0a69fa3d46d4e793700d717c7247c2a6255b",
+      "bytes": 577
+    },
+    {
+      "path": "src/main/res/values-ar/native_theme_strings.xml",
+      "sha256": "ec3f87f6644f0caabcdf75e90f356844fa67e0d66df3bbaf4b005e677f4e0309",
+      "bytes": 294
+    },
+    {
+      "path": "src/main/res/values-ar/reverb_home_strings.xml",
+      "sha256": "dbbf279ad392006cf5c32ac076de0a8de151ed4c12c026b3a7096a6b40a0034a",
+      "bytes": 236
+    },
+    {
+      "path": "src/main/res/values-ar/reverb_onboarding_strings.xml",
+      "sha256": "854332b848f12b4e2ae6b32b98a0ad9da6546ea6deddaf59055d29a4d27ae4c1",
+      "bytes": 718
+    },
+    {
+      "path": "src/main/res/values-ar/reverb_permission_strings.xml",
+      "sha256": "4d6e858c40909fb3c03fa940b39e88a4989a2889daf9a48725916a61732db289",
+      "bytes": 171
+    },
+    {
+      "path": "src/main/res/values-ar/reverb_settings_strings.xml",
+      "sha256": "dc22291e27e1287cca0e1e344dac1c2ccb1df1752a427a2805bc89c3e1b83815",
+      "bytes": 1046
+    },
+    {
+      "path": "src/main/res/values-ar/settings_quantity_options.xml",
+      "sha256": "adf3151eb37fc58d3f8c0f53b0fe535bee1e455850832a52cb967603efc62a66",
+      "bytes": 131
+    },
+    {
+      "path": "src/main/res/values-as/native_platform_resources.xml",
+      "sha256": "973690bd2cd2538b4ca4a49062642d57e83aba3d250bdb538ba19a6ba095aac7",
+      "bytes": 1572
+    },
+    {
+      "path": "src/main/res/values-as/native_sheet_resources.xml",
+      "sha256": "c910728ef67e40b6ff9d00bb6e9418a27e7874f3fca45fc3b9e6f606e746e8a0",
+      "bytes": 625
+    },
+    {
+      "path": "src/main/res/values-az/native_platform_resources.xml",
+      "sha256": "afa5f23436d519e09923a940b3be0eca869d5d05c5d52f3023f753874033f357",
+      "bytes": 1328
+    },
+    {
+      "path": "src/main/res/values-az/native_sheet_resources.xml",
+      "sha256": "cf73c10b85ed05118c14ddb8f1fe03fd045062025c76a82587d8ba416006b6a4",
+      "bytes": 568
+    },
+    {
+      "path": "src/main/res/values-b+sr+Latn/native_platform_resources.xml",
+      "sha256": "92eb8a5363f20a5df01b3186ea0f5ae14f17d124dfa99b68a1c800d09bdb4c5a",
+      "bytes": 1326
+    },
+    {
+      "path": "src/main/res/values-b+sr+Latn/native_sheet_resources.xml",
+      "sha256": "80f4ac701a84c759c3d4490616085fb78b5805261ee3f4cbcebd245475d45c39",
+      "bytes": 559
+    },
+    {
+      "path": "src/main/res/values-be/native_platform_resources.xml",
+      "sha256": "5050e8574817746982b74a7f4e0182cac7345da5d5f4bb94243e8885fdd0572c",
+      "bytes": 1494
+    },
+    {
+      "path": "src/main/res/values-be/native_sheet_resources.xml",
+      "sha256": "fb3ec30a53904ba36534de823963096fb069873f2d24828101d8ee0446ec1a49",
+      "bytes": 591
+    },
+    {
+      "path": "src/main/res/values-bg/native_platform_resources.xml",
+      "sha256": "4c9c5bbabe31a373df9e9fb33c591271dd2ee68e8db275a35443df841b73a5b9",
+      "bytes": 1487
+    },
+    {
+      "path": "src/main/res/values-bg/native_sheet_resources.xml",
+      "sha256": "4c277d33b7e4a01e75184288989eb11c6929a664ef89a350412136897cfbe162",
+      "bytes": 633
+    },
+    {
+      "path": "src/main/res/values-bn/native_platform_resources.xml",
+      "sha256": "abdabf97a83c9ed9ca77d73b575c9d148f99096f5e95ce8995a0664167b90f6a",
+      "bytes": 1533
+    },
+    {
+      "path": "src/main/res/values-bn/native_sheet_resources.xml",
+      "sha256": "c1e8998bf9a336188d7c08cddc40321c2e2b8d05f69480d95d0952745413e985",
+      "bytes": 743
+    },
+    {
+      "path": "src/main/res/values-bs/native_platform_resources.xml",
+      "sha256": "cd6712f7779beee8156214d130a27cdbc3af7dd3eacfcbdc126bba3e4ddefcdc",
+      "bytes": 1320
+    },
+    {
+      "path": "src/main/res/values-bs/native_sheet_resources.xml",
+      "sha256": "12c8b9278aa294bb5ab2bf2c1da85bad5efe02657e69970fe2c4e3054a214d86",
+      "bytes": 556
+    },
+    {
+      "path": "src/main/res/values-ca/native_platform_resources.xml",
+      "sha256": "23df48784b970817e791d3f425c34181ebbe71089aa2a168b6b04a6715713cc6",
+      "bytes": 1351
+    },
+    {
+      "path": "src/main/res/values-ca/native_sheet_resources.xml",
+      "sha256": "8eca4f828f5b84dfd2b06ee0be68a7d573a541223d275e295b207a8b1e72e1d1",
+      "bytes": 552
+    },
+    {
+      "path": "src/main/res/values-cs/native_platform_resources.xml",
+      "sha256": "902e82eb336fd7fc6ce3b5aa33beb89fcb5b5a5e4aff44b0aed8a10b775c1d81",
+      "bytes": 1308
+    },
+    {
+      "path": "src/main/res/values-cs/native_sheet_resources.xml",
+      "sha256": "e0a4ed2768c8f6beba1efac1ee15ecc86d1c6417d24e0938ce6d2a7a8ad9bd9d",
+      "bytes": 555
+    },
+    {
+      "path": "src/main/res/values-da/native_platform_resources.xml",
+      "sha256": "e6269c53ca879e4785102aacd48f56ea74bb473a8b9fd29597811b150c763fc6",
+      "bytes": 1280
+    },
+    {
+      "path": "src/main/res/values-da/native_sheet_resources.xml",
+      "sha256": "d524873c360aca85d0c2f2bdeee2b7a2867bbb9930a12bfdffae62c1fe63ddb1",
+      "bytes": 535
+    },
+    {
+      "path": "src/main/res/values-de/native_platform_resources.xml",
+      "sha256": "d4a1d44d495ecf9bf825ae09b171e2927752f7a315d7984c21389169d73acf2a",
+      "bytes": 1312
+    },
+    {
+      "path": "src/main/res/values-de/native_sheet_resources.xml",
+      "sha256": "92d24065f22ff5b34494272b5ec530fa2a8608bf5510ac0148b9f3c0af20d295",
+      "bytes": 563
+    },
+    {
+      "path": "src/main/res/values-de/native_theme_strings.xml",
+      "sha256": "cf3f19ad502d50acd8da393249635956b298e68e72940fbf047156819327dff1",
+      "bytes": 278
+    },
+    {
+      "path": "src/main/res/values-de/reverb_home_strings.xml",
+      "sha256": "df4cbacd250f4ca6f74e88f6164952faf3a3e49260dc11bc683d2d313977b366",
+      "bytes": 224
+    },
+    {
+      "path": "src/main/res/values-de/reverb_onboarding_strings.xml",
+      "sha256": "f1e536135287616800ba71a0c544a9b2a6e9b91b3dd2bcd0bbcd5ab93cb113b2",
+      "bytes": 581
+    },
+    {
+      "path": "src/main/res/values-de/reverb_permission_strings.xml",
+      "sha256": "ea2e6c173300021d7bc1e1b0c4b121c0affa965e7df5320d2a35b60468d4cb14",
+      "bytes": 154
+    },
+    {
+      "path": "src/main/res/values-de/reverb_settings_strings.xml",
+      "sha256": "444442c16a44de2874f854e7c2979faf37de74d2177b41371eabe3cb87598a84",
+      "bytes": 902
+    },
+    {
+      "path": "src/main/res/values-de/settings_quantity_options.xml",
+      "sha256": "3752cb445a0dbe581ba71b922e5dbfc12d999cfee5d06b12c045bbb82d5bb25d",
+      "bytes": 125
+    },
+    {
+      "path": "src/main/res/values-el/native_platform_resources.xml",
+      "sha256": "6c569447c3523ff6cefa49675387b556533213fd94e77d2d414208b2a743cbc6",
+      "bytes": 1526
+    },
+    {
+      "path": "src/main/res/values-el/native_sheet_resources.xml",
+      "sha256": "9dc7f0dc761e08c3a5ba1af23b9ac86d1122bbce8017b27d3f50f1b43f7fc3e6",
+      "bytes": 609
+    },
+    {
+      "path": "src/main/res/values-en-rAU/native_platform_resources.xml",
+      "sha256": "b0e251a488f4f0d52355df3df0dee497c9e4e1a678dbb388dd3f5cf8d2d75958",
+      "bytes": 1281
+    },
+    {
+      "path": "src/main/res/values-en-rAU/native_sheet_resources.xml",
+      "sha256": "3a7a1ad8d2677ad33a67bb27098e95b885d362a67ec824c9f9be43eb2d691238",
+      "bytes": 540
+    },
+    {
+      "path": "src/main/res/values-en-rCA/native_platform_resources.xml",
+      "sha256": "465dbb0ee3bd3705af697be2a699b718f5195db61011940e67df244211c91cf0",
+      "bytes": 1280
+    },
+    {
+      "path": "src/main/res/values-en-rCA/native_sheet_resources.xml",
+      "sha256": "a6d60f30695f386abb8f1a5f66e28ecc59ed199a1b560553b6649118a5725cfa",
+      "bytes": 540
+    },
+    {
+      "path": "src/main/res/values-en-rGB/native_platform_resources.xml",
+      "sha256": "b0e251a488f4f0d52355df3df0dee497c9e4e1a678dbb388dd3f5cf8d2d75958",
+      "bytes": 1281
+    },
+    {
+      "path": "src/main/res/values-en-rGB/native_sheet_resources.xml",
+      "sha256": "3a7a1ad8d2677ad33a67bb27098e95b885d362a67ec824c9f9be43eb2d691238",
+      "bytes": 540
+    },
+    {
+      "path": "src/main/res/values-en-rIN/native_platform_resources.xml",
+      "sha256": "b0e251a488f4f0d52355df3df0dee497c9e4e1a678dbb388dd3f5cf8d2d75958",
+      "bytes": 1281
+    },
+    {
+      "path": "src/main/res/values-en-rIN/native_sheet_resources.xml",
+      "sha256": "3a7a1ad8d2677ad33a67bb27098e95b885d362a67ec824c9f9be43eb2d691238",
+      "bytes": 540
+    },
+    {
+      "path": "src/main/res/values-en-rXC/native_platform_resources.xml",
+      "sha256": "a4c1a16875c5c36800b7ca1134ab31099449f95600261b9dd2f38e75601b4a0e",
+      "bytes": 5597
+    },
+    {
+      "path": "src/main/res/values-en-rXC/native_sheet_resources.xml",
+      "sha256": "46e1d2c100fb7bc2762944630cda906a4090a3f32acda7ec364c70f9a2966139",
+      "bytes": 1458
+    },
+    {
+      "path": "src/main/res/values-es-rUS/native_platform_resources.xml",
+      "sha256": "65c182f03b6b1709d23122b3dc6586aca46670259ffb71c4bd974f2cc200fe54",
+      "bytes": 1350
+    },
+    {
+      "path": "src/main/res/values-es-rUS/native_sheet_resources.xml",
+      "sha256": "44fa83028d608fa1a3ff66dea018b841d794e3d131c40bed3b2be85ffbdac716",
+      "bytes": 559
+    },
+    {
+      "path": "src/main/res/values-es/native_platform_resources.xml",
+      "sha256": "54c2fb4f99011a70519fe64569bc719551f4fa36c392b54922915fc26856bae3",
+      "bytes": 1352
+    },
+    {
+      "path": "src/main/res/values-es/native_sheet_resources.xml",
+      "sha256": "76dff83d974f1482fa6b0811381bffa859a0e6ce13a0e35a82683f4ef37ae69b",
+      "bytes": 556
+    },
+    {
+      "path": "src/main/res/values-es/native_theme_strings.xml",
+      "sha256": "100431260f5e1af4e74683e76c5100acc76c7dff8b6d9f23e855fa0e89853bcc",
+      "bytes": 278
+    },
+    {
+      "path": "src/main/res/values-es/reverb_home_strings.xml",
+      "sha256": "8b50af51887b5c7fbc2f5cd61254f2e67c4100467fac233476287c49af162350",
+      "bytes": 220
+    },
+    {
+      "path": "src/main/res/values-es/reverb_onboarding_strings.xml",
+      "sha256": "138a8721e2e45cf580eff2bc861a94402348fc5f747989d1b89609f993bff423",
+      "bytes": 590
+    },
+    {
+      "path": "src/main/res/values-es/reverb_permission_strings.xml",
+      "sha256": "877a16a78f63c6238a39b35817d6362b7bf10a2382d33c3fb392905b934f8720",
+      "bytes": 154
+    },
+    {
+      "path": "src/main/res/values-es/reverb_settings_strings.xml",
+      "sha256": "301ae732120bc4509ae432f9ed008c06eb5cf9e1945a2aff3626dae0070d1320",
+      "bytes": 922
+    },
+    {
+      "path": "src/main/res/values-es/settings_quantity_options.xml",
+      "sha256": "639c0b9c05ff799754cb6c95c7dfffac152ec652302ccb841872435447762ec6",
+      "bytes": 127
+    },
+    {
+      "path": "src/main/res/values-et/native_platform_resources.xml",
+      "sha256": "b3550292c8b7f6fd64e374e0a0c5f72700618f3658f887d77f40dfaba75e1966",
+      "bytes": 1294
+    },
+    {
+      "path": "src/main/res/values-et/native_sheet_resources.xml",
+      "sha256": "ba280ea2a5240a78f44a90e8fdefc634bef34bd57d36d1c94c95f2de272c48a2",
+      "bytes": 549
+    },
+    {
+      "path": "src/main/res/values-eu/native_platform_resources.xml",
+      "sha256": "6b21c89d73ed97532fccd0b5e7ca29e4742472da2fd796c540b478619954ea29",
+      "bytes": 1311
+    },
+    {
+      "path": "src/main/res/values-eu/native_sheet_resources.xml",
+      "sha256": "4ce3166fb38d4c12b791d685b779740c4b814fc1f4497beda7001e5df31e2cfb",
+      "bytes": 617
+    },
+    {
+      "path": "src/main/res/values-fa/native_platform_resources.xml",
+      "sha256": "512ba43c8d368529cc9d07385ebc6a081c9c117e734ba88049ff90484248ee59",
+      "bytes": 1396
+    },
+    {
+      "path": "src/main/res/values-fa/native_sheet_resources.xml",
+      "sha256": "566f8ce351afd128f862be9c1b7535519f648b53057af083571eb454af84a77b",
+      "bytes": 567
+    },
+    {
+      "path": "src/main/res/values-fa/native_theme_strings.xml",
+      "sha256": "ca1e63251521e65c8281478089a455ed8d89351687236d6ebc13ec0dcf767b70",
+      "bytes": 292
+    },
+    {
+      "path": "src/main/res/values-fa/reverb_home_strings.xml",
+      "sha256": "743ade14d6be1d3ac88cfbff6c7b20bf0977832b07bebb7188ac5e4a4a23c166",
+      "bytes": 248
+    },
+    {
+      "path": "src/main/res/values-fa/reverb_onboarding_strings.xml",
+      "sha256": "06724893fa58c0b72dfea5c1d16a23fdecf219a658dbc29a49f3d9fb0e30eba8",
+      "bytes": 756
+    },
+    {
+      "path": "src/main/res/values-fa/reverb_permission_strings.xml",
+      "sha256": "575d4f5218110232ffe180c5971f44adfe9594faafaea75e596bf1cecd48b1bd",
+      "bytes": 170
+    },
+    {
+      "path": "src/main/res/values-fa/reverb_settings_strings.xml",
+      "sha256": "788104488fa43c0ded047e3f7d25944f1eaf6992b7f01ac33fca4b2f622379d3",
+      "bytes": 1085
+    },
+    {
+      "path": "src/main/res/values-fa/settings_quantity_options.xml",
+      "sha256": "9e0d65532f6d2cbd66264df19b0937be02198708e76fc11fb50eb7b789cb5d1f",
+      "bytes": 129
+    },
+    {
+      "path": "src/main/res/values-fi/native_platform_resources.xml",
+      "sha256": "ce9f43b7c893955103c3238b61c27c8f6234e9305e9d812f87045c67adf030dd",
+      "bytes": 1322
+    },
+    {
+      "path": "src/main/res/values-fi/native_sheet_resources.xml",
+      "sha256": "75f9581bbd13d5783828fe3ee6b63c554f8c139da8d802500cf4a07b77eb201a",
+      "bytes": 535
+    },
+    {
+      "path": "src/main/res/values-fr-rCA/native_platform_resources.xml",
+      "sha256": "810085780bf4a488ed8ac19ecfe53a31b273848e01f5e09f1037849e3086f1d1",
+      "bytes": 1340
+    },
+    {
+      "path": "src/main/res/values-fr-rCA/native_sheet_resources.xml",
+      "sha256": "be4709774df1bdcc6c8e5aa8c33ed03e54c84664be3d97df16312bb9f4d7d383",
+      "bytes": 611
+    },
+    {
+      "path": "src/main/res/values-fr/native_platform_resources.xml",
+      "sha256": "19f98d4afebe63365b67b7cf1fafa315f74cd46b62d97eb2cfddf3bf6c743586",
+      "bytes": 1334
+    },
+    {
+      "path": "src/main/res/values-fr/native_sheet_resources.xml",
+      "sha256": "32640b852dd63e92ebc5090114f0769450a62755e2a1fc810d57fed6b46cb63f",
+      "bytes": 555
+    },
+    {
+      "path": "src/main/res/values-fr/native_theme_strings.xml",
+      "sha256": "3e5c0cb80a2cb0f9020a9723754e80c6b43260b40c6c97dd92bbfca8f6833d6e",
+      "bytes": 281
+    },
+    {
+      "path": "src/main/res/values-fr/reverb_home_strings.xml",
+      "sha256": "269b97bc12c856ae40d2753b26dafd93ac3abb188cc9a2ad01c4a52ebd59cc25",
+      "bytes": 226
+    },
+    {
+      "path": "src/main/res/values-fr/reverb_onboarding_strings.xml",
+      "sha256": "c0e60e94ef2c2041d9092a9693dfa9d04a7f44e06b8aab5e9235cd961bb716bb",
+      "bytes": 644
+    },
+    {
+      "path": "src/main/res/values-fr/reverb_permission_strings.xml",
+      "sha256": "9ee31072bae25a4e3189e8dd70df7b473b26f412a8973f6eb5b6f1a8acee72d5",
+      "bytes": 157
+    },
+    {
+      "path": "src/main/res/values-fr/reverb_settings_strings.xml",
+      "sha256": "e4582ab53c610706b38e7630836a1613a4a1cff3415b4b0b114c25b2a7e5533a",
+      "bytes": 958
+    },
+    {
+      "path": "src/main/res/values-fr/settings_quantity_options.xml",
+      "sha256": "966342d09321d11485406df656c973ab28a99b8c9c85eefc1124a513dd08bc27",
+      "bytes": 126
+    },
+    {
+      "path": "src/main/res/values-gl/native_platform_resources.xml",
+      "sha256": "6b72c3fa607e39f618e02b47ddaddcf192b15c86dbf9f9f74c4228006b71df2b",
+      "bytes": 1372
+    },
+    {
+      "path": "src/main/res/values-gl/native_sheet_resources.xml",
+      "sha256": "5fb625ee6f154554ee8e5f4d6614c3e5887caa2b033bf214a5a9b37cca983aa8",
+      "bytes": 556
+    },
+    {
+      "path": "src/main/res/values-gu/native_platform_resources.xml",
+      "sha256": "8e379f4fdddc4be9217ed100328ee7947c5650b69a208d0e7dbbb075a4101fab",
+      "bytes": 1506
+    },
+    {
+      "path": "src/main/res/values-gu/native_sheet_resources.xml",
+      "sha256": "ba6959957bc74d1ca02d05e21d2126f0d93e1d2b8a7797095e5b3a8dd1451582",
+      "bytes": 632
+    },
+    {
+      "path": "src/main/res/values-hi/native_platform_resources.xml",
+      "sha256": "3e4d16efa7a34cf127d95ae2de3726dd24ffae742383b01c9008fc85bcdf3294",
+      "bytes": 1501
+    },
+    {
+      "path": "src/main/res/values-hi/native_sheet_resources.xml",
+      "sha256": "f0dfb579bb30a220cf1b16fc6bd941c363cb89642884575a739fedf450f3a113",
+      "bytes": 643
+    },
+    {
+      "path": "src/main/res/values-hi/native_theme_strings.xml",
+      "sha256": "2637063eccdef1bca7fc4c33ac9d52283894a14468b541ba53199e015eaea0a6",
+      "bytes": 310
+    },
+    {
+      "path": "src/main/res/values-hi/reverb_home_strings.xml",
+      "sha256": "9425f2fcad2ebd7f6bc45530d535b16d5149c5b72c9d474061f5dae7a223e058",
+      "bytes": 307
+    },
+    {
+      "path": "src/main/res/values-hi/reverb_onboarding_strings.xml",
+      "sha256": "f7cfc70ddc91019a31cbeaf87441df5db567a91f217e267cad7f4d5391d0cec6",
+      "bytes": 967
+    },
+    {
+      "path": "src/main/res/values-hi/reverb_permission_strings.xml",
+      "sha256": "70da353b94ffa12a5c392ac0f04ca718cca7ab9e847d71599b266399ee02945b",
+      "bytes": 209
+    },
+    {
+      "path": "src/main/res/values-hi/reverb_settings_strings.xml",
+      "sha256": "18cb6cb0f838551d1371aa38b7d5dc918ebba4f2d9edd4e4a84922e29f9c044f",
+      "bytes": 1313
+    },
+    {
+      "path": "src/main/res/values-hi/settings_quantity_options.xml",
+      "sha256": "b5d30d6a8bae797d60f00bb88d6a3293b2da3471ba92fd3c540bd7fcda242c27",
+      "bytes": 130
+    },
+    {
+      "path": "src/main/res/values-hr/native_platform_resources.xml",
+      "sha256": "70725475aad23ecf3a66ee2be72f1ef0b9843cb795fddefe979efeb885e33855",
+      "bytes": 1306
+    },
+    {
+      "path": "src/main/res/values-hr/native_sheet_resources.xml",
+      "sha256": "9341e3612f5b9dac8a0fb8124ccfba5267938cf3a16e93130a8bd7fb7fdf1529",
+      "bytes": 556
+    },
+    {
+      "path": "src/main/res/values-hu/native_platform_resources.xml",
+      "sha256": "eed8b2910293dfc4b44340a4bb81f68c92885fd427df8b25d6c166bf32e96e63",
+      "bytes": 1327
+    },
+    {
+      "path": "src/main/res/values-hu/native_sheet_resources.xml",
+      "sha256": "41e502cb8337fa05544cdd772a389932ce85b27e8f73df661bcd533d1eb2cd2d",
+      "bytes": 537
+    },
+    {
+      "path": "src/main/res/values-hy/native_platform_resources.xml",
+      "sha256": "ac9329de05b3842291fac21dfe6434c74dbbb65a00b332e26f3cbcba744a2c47",
+      "bytes": 1431
+    },
+    {
+      "path": "src/main/res/values-hy/native_sheet_resources.xml",
+      "sha256": "dbd4e7f694b432a9452d2907e56bc8686bde103b6cae437128bf13d748f9c7dc",
+      "bytes": 585
+    },
+    {
+      "path": "src/main/res/values-in/native_platform_resources.xml",
+      "sha256": "b46dac2108f96980552323833281b1fcdf5377f6b577a74eabfbddda336f0af9",
+      "bytes": 1300
+    },
+    {
+      "path": "src/main/res/values-in/native_sheet_resources.xml",
+      "sha256": "8e5b2791d6a86b66cb88c4633674dacaf3659ae7e6131d51e71482da3ec4b920",
+      "bytes": 539
+    },
+    {
+      "path": "src/main/res/values-in/native_theme_strings.xml",
+      "sha256": "dedc64ee5af0135d7a18d490ee1df68cec4e88de2aeb42f6e7bccbd81c133251",
+      "bytes": 277
+    },
+    {
+      "path": "src/main/res/values-in/reverb_home_strings.xml",
+      "sha256": "583bfe5aa67aa55f3aac0d0a793f0cf8f3ac88bc6467214cc87a6fdb3b92191c",
+      "bytes": 222
+    },
+    {
+      "path": "src/main/res/values-in/reverb_onboarding_strings.xml",
+      "sha256": "87b96d0ef5f7c466cb55be8155a5a7c75ac529cef114c13863a72d99b68f7119",
+      "bytes": 593
+    },
+    {
+      "path": "src/main/res/values-in/reverb_permission_strings.xml",
+      "sha256": "d4bc05287fde0599ddb3c8bd737500ba74a9302c2b2d214228378ad21725a002",
+      "bytes": 147
+    },
+    {
+      "path": "src/main/res/values-in/reverb_settings_strings.xml",
+      "sha256": "de55f650543328f7ce8e6a2d97b7960e2b402b9a95cfabf61fd3211bc0061d13",
+      "bytes": 888
+    },
+    {
+      "path": "src/main/res/values-in/settings_quantity_options.xml",
+      "sha256": "380423bf4d085ad2fcb1e01923e4bcb02c95183370453e6c5eaa902383f88044",
+      "bytes": 126
+    },
+    {
+      "path": "src/main/res/values-is/native_platform_resources.xml",
+      "sha256": "4c40da0b1c5a775ed231881fffde67a6f4d6e0a2c066fd97db39c558ad71dee2",
+      "bytes": 1299
+    },
+    {
+      "path": "src/main/res/values-is/native_sheet_resources.xml",
+      "sha256": "d8247a586255b903b9285ea3e52205ba381b0e378278b003bddef9b9e02da28d",
+      "bytes": 535
+    },
+    {
+      "path": "src/main/res/values-it/native_platform_resources.xml",
+      "sha256": "61c53f1a71ab80f723b64262b7895d9b5fce60369e2a02a895419429f54d80a8",
+      "bytes": 1341
+    },
+    {
+      "path": "src/main/res/values-it/native_sheet_resources.xml",
+      "sha256": "ec6fa1c5a28e9d6722611de8c999efbd386b62c4a9636f38860f5a097071d9cd",
+      "bytes": 565
+    },
+    {
+      "path": "src/main/res/values-it/native_theme_strings.xml",
+      "sha256": "bc8ce5699493fbdca1489f4bf3bf8d6643492cba8dfe3fb2d9f6ee8b554166fb",
+      "bytes": 278
+    },
+    {
+      "path": "src/main/res/values-it/reverb_home_strings.xml",
+      "sha256": "dbffb8eb794726869a748cd8ca3d4e63bf3f7993c2aeac4655ef0824f8a9e600",
+      "bytes": 222
+    },
+    {
+      "path": "src/main/res/values-it/reverb_onboarding_strings.xml",
+      "sha256": "6956ea53a5ccbd41749592e306bfcefa548dc4ff7e04da9066ac54d1d2cd503d",
+      "bytes": 609
+    },
+    {
+      "path": "src/main/res/values-it/reverb_permission_strings.xml",
+      "sha256": "b26c409df4dbcc8f33e9e31a0442b0429379df323a3fdd2e0163b1becb98cc3f",
+      "bytes": 158
+    },
+    {
+      "path": "src/main/res/values-it/reverb_settings_strings.xml",
+      "sha256": "265eaad002b7b75f102b470862bc4b493b867e5f62a442fcc629030b0065531d",
+      "bytes": 931
+    },
+    {
+      "path": "src/main/res/values-it/settings_quantity_options.xml",
+      "sha256": "cb4e20679cd5c2f4d8105bfb825939e303049c89954923ced7c56ffc3eaad688",
+      "bytes": 126
+    },
+    {
+      "path": "src/main/res/values-iw/native_platform_resources.xml",
+      "sha256": "9efcf5ab0c985100f4e23591ed19556530911baebdd8ab9c1d1c15c184f1ccb0",
+      "bytes": 1379
+    },
+    {
+      "path": "src/main/res/values-iw/native_sheet_resources.xml",
+      "sha256": "d3ceb9c3ab1faa24c2be925cd26f2268a9e7a9b94e872148ab0ef7f6a2016347",
+      "bytes": 592
+    },
+    {
+      "path": "src/main/res/values-ja/native_platform_resources.xml",
+      "sha256": "21a5c8c2d59272846dd40f1fa377737bc389de502024b32a36883c505a882cc7",
+      "bytes": 1380
+    },
+    {
+      "path": "src/main/res/values-ja/native_sheet_resources.xml",
+      "sha256": "9c24e60e3bf41a85b3462699a6a0eb4c04e8c5593efaa3f141bf066bb5c407c2",
+      "bytes": 573
+    },
+    {
+      "path": "src/main/res/values-ja/native_theme_strings.xml",
+      "sha256": "5a83e67b451088262dcc79d4f766ea0f361c57f4520d0d2c88f3ff255db1189c",
+      "bytes": 295
+    },
+    {
+      "path": "src/main/res/values-ja/reverb_home_strings.xml",
+      "sha256": "2c2da71e89fa630794551f79c7e869755db4a6b267c7f457c5a3151fb4268447",
+      "bytes": 234
+    },
+    {
+      "path": "src/main/res/values-ja/reverb_onboarding_strings.xml",
+      "sha256": "a5166867c929b149f9524d47c06b22c352054d4dc8fb7cbf28c39c58bf8d1451",
+      "bytes": 610
+    },
+    {
+      "path": "src/main/res/values-ja/reverb_permission_strings.xml",
+      "sha256": "0d409bf11dbfaa52edd46c5190ba84d059c6b3a65837aae25460660887b13b83",
+      "bytes": 166
+    },
+    {
+      "path": "src/main/res/values-ja/reverb_settings_strings.xml",
+      "sha256": "064c1403ec3777b4283d7c41999ce6308a958c7c5775e9876ebfba7e944d3d09",
+      "bytes": 923
+    },
+    {
+      "path": "src/main/res/values-ja/settings_quantity_options.xml",
+      "sha256": "c346f2973f2551c44917d21b23124d2d87f63ba0320f14c7085d58de74fb33ad",
+      "bytes": 127
+    },
+    {
+      "path": "src/main/res/values-ka/native_platform_resources.xml",
+      "sha256": "b0c2fbfef00012e5ed8e37783bd59d1d6c8f64dfbc446b21b17678815733cf1f",
+      "bytes": 1617
+    },
+    {
+      "path": "src/main/res/values-ka/native_sheet_resources.xml",
+      "sha256": "4d801f3d1867d5b96bc53b261ed74c52da481e4c5aecaa39e3c60f16c827de2c",
+      "bytes": 654
+    },
+    {
+      "path": "src/main/res/values-kk/native_platform_resources.xml",
+      "sha256": "058524f6c0f1e183e09b95b6c160772a32a8520041a8a5ce71402949ddcd33bd",
+      "bytes": 1457
+    },
+    {
+      "path": "src/main/res/values-kk/native_sheet_resources.xml",
+      "sha256": "4cb9827bf4196181d7d3745a887d7733bac4b97b2b7dacebe8e736e601688df2",
+      "bytes": 597
+    },
+    {
+      "path": "src/main/res/values-km/native_platform_resources.xml",
+      "sha256": "fa743d90a298482d11fd508d40d3ec369a759af428bd1a7fee540a4de0c6b4da",
+      "bytes": 1595
+    },
+    {
+      "path": "src/main/res/values-km/native_sheet_resources.xml",
+      "sha256": "f641fcb3e7183f4304d5c666bc3aba7201388768b83c814f20c5fa03b38b8f73",
+      "bytes": 629
+    },
+    {
+      "path": "src/main/res/values-kn/native_platform_resources.xml",
+      "sha256": "d98f63faf1ea5d8a8139aa3d7cc5ea64e86540db7e3bcf2c47685d743647f6d0",
+      "bytes": 1605
+    },
+    {
+      "path": "src/main/res/values-kn/native_sheet_resources.xml",
+      "sha256": "3a62e4393cc5a122440119cd49c08b83689057a9138db1e141c9453a50a1a853",
+      "bytes": 671
+    },
+    {
+      "path": "src/main/res/values-ko/native_platform_resources.xml",
+      "sha256": "46f34681e17d11108c8a1b6777b1851d7f1da6e9894266543584191ba6675001",
+      "bytes": 1323
+    },
+    {
+      "path": "src/main/res/values-ko/native_sheet_resources.xml",
+      "sha256": "bd7af10ab657b19eece0df5877dcfb9fa2aa260c6bb258128a79beb0c0d32105",
+      "bytes": 546
+    },
+    {
+      "path": "src/main/res/values-ko/native_theme_strings.xml",
+      "sha256": "24a2ecc1d8581bd2c4c66d39dece194e963d8cfdcafc1a1031f0bc59982c21d6",
+      "bytes": 286
+    },
+    {
+      "path": "src/main/res/values-ko/reverb_home_strings.xml",
+      "sha256": "47259a4e84b04ecb7fb5458964498cbc31aca3883815c105f701870c88ad440d",
+      "bytes": 230
+    },
+    {
+      "path": "src/main/res/values-ko/reverb_onboarding_strings.xml",
+      "sha256": "5a38996f9d2bee7a48bf0345985083fd351ffd3a923b45abe30c747ea6057381",
+      "bytes": 575
+    },
+    {
+      "path": "src/main/res/values-ko/reverb_permission_strings.xml",
+      "sha256": "200179ad458dcdb2a805f8f3e0d5f8f5d66383804bb124804e4444c3520d1c53",
+      "bytes": 157
+    },
+    {
+      "path": "src/main/res/values-ko/reverb_settings_strings.xml",
+      "sha256": "637e22038884fd9d3f3a9bf4aaffb5b98dfcddcc37eae7531843561995dd22a8",
+      "bytes": 880
+    },
+    {
+      "path": "src/main/res/values-ko/settings_quantity_options.xml",
+      "sha256": "0002ba64dad3372972c5deb49789cf647c2fe27d280292bdffd5aeb6fb49bee9",
+      "bytes": 127
+    },
+    {
+      "path": "src/main/res/values-ky/native_platform_resources.xml",
+      "sha256": "50158b3b22a3049b69b0cbf3b07595dad5a43b04a7821314942dd9ee386440cd",
+      "bytes": 1495
+    },
+    {
+      "path": "src/main/res/values-ky/native_sheet_resources.xml",
+      "sha256": "31443e73a4d2406887b7bda7f3ae3e6d545c6ec4869426301889702e5f6f84f1",
+      "bytes": 589
+    },
+    {
+      "path": "src/main/res/values-lo/native_platform_resources.xml",
+      "sha256": "3a8e0146e47af75849bef84124fa8353343749ebdcd084a9a7daa5f04486ad62",
+      "bytes": 1599
+    },
+    {
+      "path": "src/main/res/values-lo/native_sheet_resources.xml",
+      "sha256": "d0989a5c5dc19d325ff26a44c0ebb385e9fb75f5062e0675d6fb1b08638022ba",
+      "bytes": 605
+    },
+    {
+      "path": "src/main/res/values-lt/native_platform_resources.xml",
+      "sha256": "563d77ceea2d3e5e3fab4e3aec426c60fa57f29441e64d4316782f6a368088fd",
+      "bytes": 1339
+    },
+    {
+      "path": "src/main/res/values-lt/native_sheet_resources.xml",
+      "sha256": "db406839e27ab295f827ad05207ac8f789a3c7462d29983205bbc394684727eb",
+      "bytes": 554
+    },
+    {
+      "path": "src/main/res/values-lv/native_platform_resources.xml",
+      "sha256": "bb3711197177555454aa0f209234720d1822babf552897422f8407016c2a60da",
+      "bytes": 1338
+    },
+    {
+      "path": "src/main/res/values-lv/native_sheet_resources.xml",
+      "sha256": "118358c593d58e9e9f759610b74f53cfce31606b0d5aef6845a6e3bb0cd2c56d",
+      "bytes": 573
+    },
+    {
+      "path": "src/main/res/values-mk/native_platform_resources.xml",
+      "sha256": "c18432e08b3c0265eed5e30ae4121a062afcf99f3834699baa423b7331477315",
+      "bytes": 1481
+    },
+    {
+      "path": "src/main/res/values-mk/native_sheet_resources.xml",
+      "sha256": "fc885fb83b2215fe2674bf25877915bb1f6077cb2c9c35ec44dd06bd23a3392c",
+      "bytes": 587
+    },
+    {
+      "path": "src/main/res/values-ml/native_platform_resources.xml",
+      "sha256": "ea6bc12b7bcd885d8924dffc1579f6f5954f8e8553957c2738512000505f282a",
+      "bytes": 1622
+    },
+    {
+      "path": "src/main/res/values-ml/native_sheet_resources.xml",
+      "sha256": "dcf47a7a619aba833ddfe7966e398e05e3e51e76f4c7f9ac76ea37827cb42e23",
+      "bytes": 694
+    },
+    {
+      "path": "src/main/res/values-mn/native_platform_resources.xml",
+      "sha256": "47b5b43adcec37677fd23a670c7cc6ea9d856426650a327cb99f2965af848a64",
+      "bytes": 1422
+    },
+    {
+      "path": "src/main/res/values-mn/native_sheet_resources.xml",
+      "sha256": "e75c216100d9487bd92cd61e1474448f32e9aac1405c3d3581e27ee145b6473c",
+      "bytes": 581
+    },
+    {
+      "path": "src/main/res/values-mr/native_platform_resources.xml",
+      "sha256": "dc375683e9588c1608bf185d1ef815f4bd1a3a6cb57e2cec37cb5cde43208c6f",
+      "bytes": 1511
+    },
+    {
+      "path": "src/main/res/values-mr/native_sheet_resources.xml",
+      "sha256": "3fae0fa1b72e6f0c6f4a0d8a1d5733d7b8339e7f48a3d69e2754afd9913a1c27",
+      "bytes": 645
+    },
+    {
+      "path": "src/main/res/values-ms/native_platform_resources.xml",
+      "sha256": "05949422ef37be5a64a5b439ca60850663cac18f69d6832d4ca2bc7836be24af",
+      "bytes": 1299
+    },
+    {
+      "path": "src/main/res/values-ms/native_sheet_resources.xml",
+      "sha256": "76cc9dea6009cdb9646ecf793fc97b06407776b2f560961a57c4de4e3e94569b",
+      "bytes": 547
+    },
+    {
+      "path": "src/main/res/values-my/native_platform_resources.xml",
+      "sha256": "43e4ba1acf591472067e1db537e2203201bb701235f1738a70baea1321f3cd71",
+      "bytes": 1708
+    },
+    {
+      "path": "src/main/res/values-my/native_sheet_resources.xml",
+      "sha256": "eb1f80835e90fb55ed71a24a8fc9cf59b88bf20fa4e62d2b42e4ca56e960efbd",
+      "bytes": 722
+    },
+    {
+      "path": "src/main/res/values-nb/native_platform_resources.xml",
+      "sha256": "2bc9fda8cbe635e881dac2126bf828f69468214a957b3fbd8e03b9c2dd929fa2",
+      "bytes": 1282
+    },
+    {
+      "path": "src/main/res/values-nb/native_sheet_resources.xml",
+      "sha256": "f5356613c897124fb876b08c08e82ab1d16e69c7c4969ec5d0a3712f77e3c385",
+      "bytes": 536
+    },
+    {
+      "path": "src/main/res/values-ne/native_platform_resources.xml",
+      "sha256": "c241af36b9eaae7f751361c64906a392c85cc449ad1625070d6dca2f31830833",
+      "bytes": 1557
+    },
+    {
+      "path": "src/main/res/values-ne/native_sheet_resources.xml",
+      "sha256": "19ae601eccbae5f95a4e89b7f5ce2ae540f4628d6345567375d2942446d696cb",
+      "bytes": 642
+    },
+    {
+      "path": "src/main/res/values-night-v31/reverb_brand_colors.xml",
+      "sha256": "88acb0e925cf167c40964a102fb90c190f7fcaf27c2a4e43f99cd6c4b6f1c840",
+      "bytes": 399
+    },
+    {
+      "path": "src/main/res/values-night-v31/reverb_brand_surface.xml",
+      "sha256": "33c806b2444fa2aa257f8e54b7bba4fa00b57320d7b18cb68d35847dfd3c46c4",
+      "bytes": 385
+    },
+    {
+      "path": "src/main/res/values-night-v34/reverb_brand_surface.xml",
+      "sha256": "45b071e621fb54931cfb0cf36f5e75faf3266e59ccc3ff8c6fe5eda501368c14",
+      "bytes": 389
+    },
+    {
+      "path": "src/main/res/values-night/reverb_brand_surface.xml",
+      "sha256": "5e258ab81826f8fc5c17653b2e747f6a4c21f671020b5c33cddf00b6fcd5b1a0",
+      "bytes": 332
+    },
+    {
+      "path": "src/main/res/values-night/reverb_host_themes.xml",
+      "sha256": "a56a3c163d740ba1d093240bbd04bb2de533128fc84e9d7440569a1f0484bd28",
+      "bytes": 311
+    },
+    {
+      "path": "src/main/res/values-nl/native_platform_resources.xml",
+      "sha256": "e5587d2d788a5860e7184236fc58e7177bc2140e02f4f14c2438ea890a2f09d0",
+      "bytes": 1299
+    },
+    {
+      "path": "src/main/res/values-nl/native_sheet_resources.xml",
+      "sha256": "7adb5520ab58dd8e565187209fca1b8a3901f74b6ccd5a2c0759e07f89220546",
+      "bytes": 552
+    },
+    {
+      "path": "src/main/res/values-or/native_platform_resources.xml",
+      "sha256": "626ae859ab79e3badd2e09f779e0bcd9298aa3f2ebe31ec34a5ed5f1a99e246c",
+      "bytes": 1539
+    },
+    {
+      "path": "src/main/res/values-or/native_sheet_resources.xml",
+      "sha256": "f8ce7c6e2d6f02f5b61be5a5f48be7fc5f9669509dea7017e49304b478982b98",
+      "bytes": 610
+    },
+    {
+      "path": "src/main/res/values-pa/native_platform_resources.xml",
+      "sha256": "f671d37299920b8d4760cbbc1b5500f6e1a5c912506cafb5a77df7b55e6a938c",
+      "bytes": 1493
+    },
+    {
+      "path": "src/main/res/values-pa/native_sheet_resources.xml",
+      "sha256": "e8d47ff1ef0ac8fa53a9756d8d5c1095b6b0fbf921b8a7fde83414f91fd4f26b",
+      "bytes": 630
+    },
+    {
+      "path": "src/main/res/values-pl/native_platform_resources.xml",
+      "sha256": "b90b7db9a5abdd4be2b47ca317109cf2228c05b59a107603891df63b059b6a0d",
+      "bytes": 1334
+    },
+    {
+      "path": "src/main/res/values-pl/native_sheet_resources.xml",
+      "sha256": "981f5e88bae7fbf392ffb1f61605307937294a1101457b0ac0cd8d3604d2296f",
+      "bytes": 556
+    },
+    {
+      "path": "src/main/res/values-pt-rBR/native_platform_resources.xml",
+      "sha256": "6603d91074249a2a9d928fe749e187d64355de75f9dccf2458074fad7db3b095",
+      "bytes": 1298
+    },
+    {
+      "path": "src/main/res/values-pt-rBR/native_sheet_resources.xml",
+      "sha256": "3d70275618ff587ead61b7169d93f714ceec3f7610cd216eb4e406398239c693",
+      "bytes": 556
+    },
+    {
+      "path": "src/main/res/values-pt-rPT/native_platform_resources.xml",
+      "sha256": "e0c06d054bab73b356e1d8a80db045f8dfc0758fff20b1d84cb32fb93b65b8c6",
+      "bytes": 1315
+    },
+    {
+      "path": "src/main/res/values-pt-rPT/native_sheet_resources.xml",
+      "sha256": "76cb93f5ba6a3fd4db122586207aa427d37cdfb54bf6eb6d179b8f2613ee1b17",
+      "bytes": 563
+    },
+    {
+      "path": "src/main/res/values-pt/native_platform_resources.xml",
+      "sha256": "6603d91074249a2a9d928fe749e187d64355de75f9dccf2458074fad7db3b095",
+      "bytes": 1298
+    },
+    {
+      "path": "src/main/res/values-pt/native_sheet_resources.xml",
+      "sha256": "3d70275618ff587ead61b7169d93f714ceec3f7610cd216eb4e406398239c693",
+      "bytes": 556
+    },
+    {
+      "path": "src/main/res/values-pt/native_theme_strings.xml",
+      "sha256": "2d5d2d6b544884cf87ceb64e57a15a9ce7b27ab96d1402b8e752359320ecc44a",
+      "bytes": 278
+    },
+    {
+      "path": "src/main/res/values-pt/reverb_home_strings.xml",
+      "sha256": "1259245b54f7e9d28da76673570a9fd4790aa0602323873ab2766c54d93963b9",
+      "bytes": 219
+    },
+    {
+      "path": "src/main/res/values-pt/reverb_onboarding_strings.xml",
+      "sha256": "edf42e63b347505c74b1c0fd54cb4ddf3fcad865e26201e332439c7bddc7727d",
+      "bytes": 627
+    },
+    {
+      "path": "src/main/res/values-pt/reverb_permission_strings.xml",
+      "sha256": "897384b8fcc936b5611e2c1970906fb106f465ca7b96e3a65f221de9db8f5154",
+      "bytes": 156
+    },
+    {
+      "path": "src/main/res/values-pt/reverb_settings_strings.xml",
+      "sha256": "f6814e9c91a518179533f9c820bcd9fc640d9098724b586ccb5f75015e13ae96",
+      "bytes": 958
+    },
+    {
+      "path": "src/main/res/values-pt/settings_quantity_options.xml",
+      "sha256": "cb4e20679cd5c2f4d8105bfb825939e303049c89954923ced7c56ffc3eaad688",
+      "bytes": 126
+    },
+    {
+      "path": "src/main/res/values-ro/native_platform_resources.xml",
+      "sha256": "4048a9b21e394f801cffb34f738632be1636b4fedc8492d0e70e6df16b1369d7",
+      "bytes": 1320
+    },
+    {
+      "path": "src/main/res/values-ro/native_sheet_resources.xml",
+      "sha256": "f125b54e65af26aab5a31dc7c0948671314e22df6d85af229a6e952848b8a744",
+      "bytes": 569
+    },
+    {
+      "path": "src/main/res/values-ru/native_platform_resources.xml",
+      "sha256": "1eb5823c6057cbff148b60684f5d80fa6661a914ae5c6fdcfe3d133ea6561cff",
+      "bytes": 1465
+    },
+    {
+      "path": "src/main/res/values-ru/native_sheet_resources.xml",
+      "sha256": "5194b76b77c95016d29cf91a3cdf92cf1aa2a4339b47e7a1f3461f6350a945db",
+      "bytes": 593
+    },
+    {
+      "path": "src/main/res/values-ru/native_theme_strings.xml",
+      "sha256": "35960b8c7b1ffe6530cf1b91f72e3193ceaee08e493d3c6b4cfbbefc88eeea1d",
+      "bytes": 308
+    },
+    {
+      "path": "src/main/res/values-ru/reverb_home_strings.xml",
+      "sha256": "02a6119476ef9569cc03d670b276c415c3f2702e19884569fd5af7a71d77928d",
+      "bytes": 253
+    },
+    {
+      "path": "src/main/res/values-ru/reverb_onboarding_strings.xml",
+      "sha256": "edb5efa2bc6412a255a484a7ff6717e3ef0ab9f292df8aea7927b9417b7cbfe3",
+      "bytes": 810
+    },
+    {
+      "path": "src/main/res/values-ru/reverb_permission_strings.xml",
+      "sha256": "96a51ea81fd46ca57190fdaf19a5c305763c27a5b7040ced3f9e72a3ad8fcec0",
+      "bytes": 175
+    },
+    {
+      "path": "src/main/res/values-ru/reverb_settings_strings.xml",
+      "sha256": "1b1c732da19a3d7328d5405dd669e7eb646a23a24d79efdbae658154bc728338",
+      "bytes": 1194
+    },
+    {
+      "path": "src/main/res/values-ru/settings_quantity_options.xml",
+      "sha256": "b563a8a858b8e7786b0dfc164c20918ac87ec7f8f02acb085b13575ed18346e9",
+      "bytes": 131
+    },
+    {
+      "path": "src/main/res/values-si/native_platform_resources.xml",
+      "sha256": "da0f5de8778fba6a958a76024bde2904a369429728203a1e5be804a7cedef831",
+      "bytes": 1610
+    },
+    {
+      "path": "src/main/res/values-si/native_sheet_resources.xml",
+      "sha256": "7ebbb820c6ccfde2fb6330a62de0adcf12312621f0cd38e09eb855bfb5d6b53b",
+      "bytes": 616
+    },
+    {
+      "path": "src/main/res/values-sk/native_platform_resources.xml",
+      "sha256": "c2c71cf74dc2c141501e4cef42bdcceed6ce4dfff5d43d71568c3c773ee9c1b7",
+      "bytes": 1300
+    },
+    {
+      "path": "src/main/res/values-sk/native_sheet_resources.xml",
+      "sha256": "323c0e2216a6a4ac9904d750df0273fa30b9ce54d56332ceb4ecfe6ca9ab582d",
+      "bytes": 543
+    },
+    {
+      "path": "src/main/res/values-sl/native_platform_resources.xml",
+      "sha256": "752d092b78975fd777918ef26d2206d453482c487f0be615d80d83287df57953",
+      "bytes": 1306
+    },
+    {
+      "path": "src/main/res/values-sl/native_sheet_resources.xml",
+      "sha256": "be0eede60c27d2e8213ddd7dc592cd9a1525e6063323e32cd145c740519a5ae3",
+      "bytes": 573
+    },
+    {
+      "path": "src/main/res/values-sq/native_platform_resources.xml",
+      "sha256": "32361e95e07fd2ce6dc9ad4a3e942ad956fb849869347b58813c057b5728239f",
+      "bytes": 1342
+    },
+    {
+      "path": "src/main/res/values-sq/native_sheet_resources.xml",
+      "sha256": "5ada80bc6829452d9564d056ec774fed04be2976c14b5c290b939a19e42264f7",
+      "bytes": 552
+    },
+    {
+      "path": "src/main/res/values-sr/native_platform_resources.xml",
+      "sha256": "e7c1ab0e6166658d13d68ed32e2afc8f61f3137057a7be42110d198942a293f1",
+      "bytes": 1446
+    },
+    {
+      "path": "src/main/res/values-sr/native_sheet_resources.xml",
+      "sha256": "25483c86d29df34153337cd9923d32f1eb338c44ed54a65231b6012da96c2e12",
+      "bytes": 608
+    },
+    {
+      "path": "src/main/res/values-sv/native_platform_resources.xml",
+      "sha256": "a79d7ff77ea96fda13fff1bc0aa906c6d26a217133d75628b1be6f599aeb539a",
+      "bytes": 1287
+    },
+    {
+      "path": "src/main/res/values-sv/native_sheet_resources.xml",
+      "sha256": "750ca309bff0ac04991f48216e0074cb2176911f46631070dff5ad0f155bf3e3",
+      "bytes": 575
+    },
+    {
+      "path": "src/main/res/values-sw/native_platform_resources.xml",
+      "sha256": "921d18485cdd8a46a4f056e551410310cc87bfd1065b9169f08fd903dabf7bb5",
+      "bytes": 1335
+    },
+    {
+      "path": "src/main/res/values-sw/native_sheet_resources.xml",
+      "sha256": "c8be1ca84fecf43a5fc7180ada1146d282d5e01a7a6196e8a7c715cfc07124c5",
+      "bytes": 545
+    },
+    {
+      "path": "src/main/res/values-ta/native_platform_resources.xml",
+      "sha256": "ff1b0a5d038c1dd2d23795d71b186a2f03e8cc1eabc824c18b01ec8933f7f987",
+      "bytes": 1704
+    },
+    {
+      "path": "src/main/res/values-ta/native_sheet_resources.xml",
+      "sha256": "f6bc5da182cec0857a2cede09cf8673cad64177c0896a07e3290ce6c7e942b45",
+      "bytes": 684
+    },
+    {
+      "path": "src/main/res/values-te/native_platform_resources.xml",
+      "sha256": "fa9ee493b14208a3627649fecb59741f4ee7bd59dc44199891abb8d081a983d1",
+      "bytes": 1647
+    },
+    {
+      "path": "src/main/res/values-te/native_sheet_resources.xml",
+      "sha256": "605b3550fc2b1c8df0f174d1721e5f79bde373566cc632a25e43edf394a72303",
+      "bytes": 683
+    },
+    {
+      "path": "src/main/res/values-th/native_platform_resources.xml",
+      "sha256": "bf08829737148601587b21919647c39ded08470d35dfc258a4bd1959fd91230b",
+      "bytes": 1619
+    },
+    {
+      "path": "src/main/res/values-th/native_sheet_resources.xml",
+      "sha256": "0235afb25b122b0fa5dde163b07a311c7fb32abdfd8d775ab59d5193bfd150f0",
+      "bytes": 570
+    },
+    {
+      "path": "src/main/res/values-tl/native_platform_resources.xml",
+      "sha256": "452e8384bb89f5970c7a7b2ded2b362e8a5f3ed311f17b2862c1e41e35b7e0aa",
+      "bytes": 1320
+    },
+    {
+      "path": "src/main/res/values-tl/native_sheet_resources.xml",
+      "sha256": "c179e650c9d1c9bcfa424a1fcbce00645296604464706c4c693d6da57f405ff4",
+      "bytes": 553
+    },
+    {
+      "path": "src/main/res/values-tr/native_platform_resources.xml",
+      "sha256": "1394e09e49fa8a717095bf642c8c8e2f32e5a8dd1249ce81839cdeac1eb92db0",
+      "bytes": 1299
+    },
+    {
+      "path": "src/main/res/values-tr/native_sheet_resources.xml",
+      "sha256": "83f0f68b553eb002af4ba74679887bbab69f4b362cdf2db81fcf2ed3a022fd4f",
+      "bytes": 545
+    },
+    {
+      "path": "src/main/res/values-tr/native_theme_strings.xml",
+      "sha256": "a0018ee7bf08f9d32fe4d9643e01c0f746d6a79df9b51bbc4ac45cab0db07b9c",
+      "bytes": 276
+    },
+    {
+      "path": "src/main/res/values-tr/reverb_home_strings.xml",
+      "sha256": "22c9202a914c2af5d3c5974596541ac872003b76f91b8c38a4918becaad8d8a0",
+      "bytes": 233
+    },
+    {
+      "path": "src/main/res/values-tr/reverb_onboarding_strings.xml",
+      "sha256": "eea34a8616cb1a5ebb1bef14bb743709669d5f7f39d0344c4cd3060c4fffbeae",
+      "bytes": 619
+    },
+    {
+      "path": "src/main/res/values-tr/reverb_permission_strings.xml",
+      "sha256": "3acd8a7a511cd13a649a4ccba7d0c5dfb8c096577436ff9477c8024df3c60303",
+      "bytes": 147
+    },
+    {
+      "path": "src/main/res/values-tr/reverb_settings_strings.xml",
+      "sha256": "48ec675737ed410de00b2a0f4be75baa9782f14fd31e81799398d820a8050bcc",
+      "bytes": 927
+    },
+    {
+      "path": "src/main/res/values-tr/settings_quantity_options.xml",
+      "sha256": "a5d64a1eadb9faa1268b325866905eeab5f18a4962e0aeb96f86841035ce078d",
+      "bytes": 126
+    },
+    {
+      "path": "src/main/res/values-uk/native_platform_resources.xml",
+      "sha256": "132524193b79710a778130f688f7e5dde029f5031857a113f294258f32a35ff8",
+      "bytes": 1498
+    },
+    {
+      "path": "src/main/res/values-uk/native_sheet_resources.xml",
+      "sha256": "151a89cf8fa2d7d55924ccef610a131fceb1c8e3ad3872ef4f4e134125cabeb6",
+      "bytes": 593
+    },
+    {
+      "path": "src/main/res/values-ur/native_platform_resources.xml",
+      "sha256": "a8652465a99d158d76c839ba7017ef50bc4f785a4c074d8686d942c8128cf4f2",
+      "bytes": 1380
+    },
+    {
+      "path": "src/main/res/values-ur/native_sheet_resources.xml",
+      "sha256": "99b6193240d807cf513b12d1edcffbb4efe020eb3502cc323ead47aea6ea9f45",
+      "bytes": 594
+    },
+    {
+      "path": "src/main/res/values-uz/native_platform_resources.xml",
+      "sha256": "38ec51c3fb5344172684b1f5c0064fad6dd3638f065a6ac1b8b4a70a02c319af",
+      "bytes": 1357
+    },
+    {
+      "path": "src/main/res/values-uz/native_sheet_resources.xml",
+      "sha256": "f6d6cad7d4fab565ed827803c3431a9fd4c990d0af08ff931fb68087482c94ff",
+      "bytes": 540
+    },
+    {
+      "path": "src/main/res/values-v30/native_sheet_resources.xml",
+      "sha256": "8167834371ba054757a1053950c6893b2ce97e698bad9eb346502c09f163c5f4",
+      "bytes": 283
+    },
+    {
+      "path": "src/main/res/values-v31/native_default_light_colors.xml",
+      "sha256": "214f792a6bf0d864412a4718c9d5f6d839855012bf57a6ac50c73db366f6ff2a",
+      "bytes": 156
+    },
+    {
+      "path": "src/main/res/values-v31/reverb_brand_colors.xml",
+      "sha256": "88acb0e925cf167c40964a102fb90c190f7fcaf27c2a4e43f99cd6c4b6f1c840",
+      "bytes": 399
+    },
+    {
+      "path": "src/main/res/values-v31/reverb_brand_surface.xml",
+      "sha256": "33c806b2444fa2aa257f8e54b7bba4fa00b57320d7b18cb68d35847dfd3c46c4",
+      "bytes": 385
+    },
+    {
+      "path": "src/main/res/values-v34/native_default_light_colors.xml",
+      "sha256": "33278ef76345b3effe8578e55770733f03e407804753a681cb957338b6122f89",
+      "bytes": 161
+    },
+    {
+      "path": "src/main/res/values-v34/reverb_brand_surface.xml",
+      "sha256": "45b071e621fb54931cfb0cf36f5e75faf3266e59ccc3ff8c6fe5eda501368c14",
+      "bytes": 389
+    },
+    {
+      "path": "src/main/res/values-vi/native_platform_resources.xml",
+      "sha256": "1cb9732985a077c14357238303b62adc8e5d4b136090f0f451ce1ec433b2e699",
+      "bytes": 1355
+    },
+    {
+      "path": "src/main/res/values-vi/native_sheet_resources.xml",
+      "sha256": "fdf814fc98e460f7635fabcfab164978c521ad3cf1e93eed9aacdc22890132ad",
+      "bytes": 553
+    },
+    {
+      "path": "src/main/res/values-zh-rCN/native_platform_resources.xml",
+      "sha256": "c337df54413250e5147d742cb4e6191b9fc6333ec741fb94f0acea5d87aa55e5",
+      "bytes": 1304
+    },
+    {
+      "path": "src/main/res/values-zh-rCN/native_sheet_resources.xml",
+      "sha256": "fd32b785c7c725cabb0325836270e3d0fdf36b3107e9fff0f2b71e53b4300727",
+      "bytes": 545
+    },
+    {
+      "path": "src/main/res/values-zh-rHK/native_platform_resources.xml",
+      "sha256": "f52cff054c5c9d74127c27b532813fab93d92cfdd72b7a1b0970890cd10c630e",
+      "bytes": 1292
+    },
+    {
+      "path": "src/main/res/values-zh-rHK/native_sheet_resources.xml",
+      "sha256": "9b8a5ec3ebd67c7ff2b97891344d9949628454965e378a6e38e3511ad4ca6d58",
+      "bytes": 539
+    },
+    {
+      "path": "src/main/res/values-zh-rTW/native_platform_resources.xml",
+      "sha256": "ed5021d6c1fa22ea8b7441756a3f7f395f831a8470cc7062efb58eeeb810a71e",
+      "bytes": 1323
+    },
+    {
+      "path": "src/main/res/values-zh-rTW/native_sheet_resources.xml",
+      "sha256": "a9bc7417a15cbd9ca511f3ba9b624460e6b50dd0d8ab2e53d6a968a7cff64a9a",
+      "bytes": 545
+    },
+    {
+      "path": "src/main/res/values-zh/native_theme_strings.xml",
+      "sha256": "f536ff1567ffc8dd6c787c0120fa8d950affa79e0a5aef2656611c3c6e5a7e9f",
+      "bytes": 286
+    },
+    {
+      "path": "src/main/res/values-zh/reverb_home_strings.xml",
+      "sha256": "8307b2a80d8dd5bb78727d52934b535dcf9b89179063897f7856deb458cc33c4",
+      "bytes": 219
+    },
+    {
+      "path": "src/main/res/values-zh/reverb_onboarding_strings.xml",
+      "sha256": "4ca01c5d875b9718d31edca64fd6cb54acffcb592c8279bc97deafd59f1bd452",
+      "bytes": 544
+    },
+    {
+      "path": "src/main/res/values-zh/reverb_permission_strings.xml",
+      "sha256": "a6c382665faba845758b6988d762c24e3cacfe19bc9ac532a676a279a8022e23",
+      "bytes": 145
+    },
+    {
+      "path": "src/main/res/values-zh/reverb_settings_strings.xml",
+      "sha256": "f61b74b037c7fc5858f1a00e5021411332f23ce4888fe1f19df89c31e045e68e",
+      "bytes": 821
+    },
+    {
+      "path": "src/main/res/values-zh/settings_quantity_options.xml",
+      "sha256": "6f293213c11fb74c6d2c0d151ede2011a9b432cf914df9b1faa37998ac560382",
+      "bytes": 127
+    },
+    {
+      "path": "src/main/res/values-zu/native_platform_resources.xml",
+      "sha256": "c4c71703b33e5d97263833a86d206569ee1fddb5c6d670934035f59bc0b1838f",
+      "bytes": 1335
+    },
+    {
+      "path": "src/main/res/values-zu/native_sheet_resources.xml",
+      "sha256": "f4c79edbbcc4777ad623c4c6fe446753213533060755d90d32bff7ba0c3d8a6f",
+      "bytes": 551
+    },
+    {
+      "path": "src/main/res/values/common_control_strings.xml",
+      "sha256": "4f9174be378fbbdea0b3ae7cce7de0ab77d0c3f9a76f6e57bdb64543152d0871",
+      "bytes": 206
+    },
+    {
+      "path": "src/main/res/values/control_style_ids.xml",
+      "sha256": "f811c0e7c011c74bc474a51449ae50ae1dfebf5d9c3555bb84a51fb4ab99e7ac",
+      "bytes": 79
+    },
+    {
+      "path": "src/main/res/values/native_component_ids.xml",
+      "sha256": "8829b41d2c31bcbbdbd501022cd4fbb6dce7a12a21b921d2e72e8ddd000e8f72",
+      "bytes": 129
+    },
+    {
+      "path": "src/main/res/values/native_default_host_themes.xml",
+      "sha256": "0d3176c27a02be73914f170e40019cca39768247a51f064fc9e27f36354e1acb",
+      "bytes": 478
+    },
+    {
+      "path": "src/main/res/values/native_default_light_colors.xml",
+      "sha256": "e67a78da70c3df0404ab864d8db75eb9bacdcf451ab39d94d0fa2c692b1b7b12",
+      "bytes": 130
+    },
+    {
+      "path": "src/main/res/values/native_dropdown_cue_strings.xml",
+      "sha256": "3f5c98922b82551c9caa6e5538431918d5c8cc6a9e0ed00f492bb63fcf857091",
+      "bytes": 218
+    },
+    {
+      "path": "src/main/res/values/native_editor_style.xml",
+      "sha256": "081831652c3d0071e69c1be6c5747eda4ae3389a7db86f65ce91c7692bc01f9c",
+      "bytes": 215
+    },
+    {
+      "path": "src/main/res/values/native_panel_motion.xml",
+      "sha256": "91aa7626d5bdb9e1134aec9f49562a020a0f9edb43631a9c9be712b165ba277c",
+      "bytes": 1231
+    },
+    {
+      "path": "src/main/res/values/native_platform_resources.xml",
+      "sha256": "79fa4476f6d5cf2d70f0b9bcb7b028c3cc398233e8796b5c8b10b613e69f1405",
+      "bytes": 1750
+    },
+    {
+      "path": "src/main/res/values/native_sheet_resources.xml",
+      "sha256": "6891203692bfb3b7062bb7c2bc01e7538b39fad3d82093c3900cf37da61473fc",
+      "bytes": 2451
+    },
+    {
+      "path": "src/main/res/values/native_theme_strings.xml",
+      "sha256": "becbe0c5e26ee51fa619b119fffaecd5927df779d53f941f2330308240f901e4",
+      "bytes": 637
+    },
+    {
+      "path": "src/main/res/values/reverb_brand_colors.xml",
+      "sha256": "88acb0e925cf167c40964a102fb90c190f7fcaf27c2a4e43f99cd6c4b6f1c840",
+      "bytes": 399
+    },
+    {
+      "path": "src/main/res/values/reverb_brand_name.xml",
+      "sha256": "9ce1e5f777ac624d6a6ff1e621c44363c59022da8a959500316d23a4ef45a386",
+      "bytes": 138
+    },
+    {
+      "path": "src/main/res/values/reverb_brand_surface.xml",
+      "sha256": "5e258ab81826f8fc5c17653b2e747f6a4c21f671020b5c33cddf00b6fcd5b1a0",
+      "bytes": 332
+    },
+    {
+      "path": "src/main/res/values/reverb_compression_strings.xml",
+      "sha256": "fd4b16196ca5ef359bed591216be2ebe495913cfb36d99da0e17c172a8b45785",
+      "bytes": 304
+    },
+    {
+      "path": "src/main/res/values/reverb_home_strings.xml",
+      "sha256": "7100a89456598a48fc7cbda5c3f34afe50adb91249a2d0490e74e38b3f10cbfe",
+      "bytes": 943
+    },
+    {
+      "path": "src/main/res/values/reverb_host_themes.xml",
+      "sha256": "a3070dae4b4dd82c0e3461d2b1fbd6041e397aa0187b37b952501376d702d105",
+      "bytes": 821
+    },
+    {
+      "path": "src/main/res/values/reverb_incident_strings.xml",
+      "sha256": "a564ec69ae891b533e5e4be3981921ee26219bfcaa4a06b9fc2f09859331225f",
+      "bytes": 353
+    },
+    {
+      "path": "src/main/res/values/reverb_library_strings.xml",
+      "sha256": "febf981aeb262393950df79ff67ae9499cb65164d1ede485462e10444e74533a",
+      "bytes": 200
+    },
+    {
+      "path": "src/main/res/values/reverb_onboarding_strings.xml",
+      "sha256": "580f4cb2a017e8f9c806cd6aec3a424ae3b739e3bd8a7190362d546672d9d0d9",
+      "bytes": 2374
+    },
+    {
+      "path": "src/main/res/values/reverb_permission_notices.xml",
+      "sha256": "27c64f259651f55d5c92ed5b25b4391f3626174a607e648927afb147b94c685a",
+      "bytes": 420
+    },
+    {
+      "path": "src/main/res/values/reverb_permission_strings.xml",
+      "sha256": "c558a62646757054dba0a69df168b5b1fa00cf8807495632f5c70e8a05e87c3e",
+      "bytes": 296
+    },
+    {
+      "path": "src/main/res/values/reverb_recording_row_strings.xml",
+      "sha256": "7125c8dd78d6db6f0dca80248b6ea176a15085068c7344ce241de3c5a8505b91",
+      "bytes": 496
+    },
+    {
+      "path": "src/main/res/values/reverb_settings_strings.xml",
+      "sha256": "c2c6a904a74f25751d3213af2ce1311459f1877998fb1ed73f80a0818c94abbd",
+      "bytes": 1529
+    },
+    {
+      "path": "src/main/res/values/settings_quantity_options.xml",
+      "sha256": "058c317b1f4249108efa85f966be7fc7ac33faa410eaa43b2a1519c11356596a",
+      "bytes": 186
+    },
+    {
+      "path": "src/main/res/values/strings.xml",
+      "sha256": "f25b37a9a1580207423d95eafaa83a6e6bbf2bc9da2298c4fb13a4f5d474a9e0",
+      "bytes": 214
+    },
+    {
+      "path": "src/main/res/xml/smallthingz_native_chip_attributes.xml",
+      "sha256": "e88daff6dfbe099ce4dbf1baafd185c2f741bffd80e4d3c7cb9496c73ef5fbf6",
+      "bytes": 226
+    },
+    {
+      "path": "src/main/resource-provenance/LICENSE.txt",
+      "sha256": "809fa1ed21450f59827d1e9aec720bbc4b687434fa22283c6cb5dd82a47ab9c0",
+      "bytes": 10175
+    },
+    {
+      "path": "src/main/resource-provenance/SOURCE.md",
+      "sha256": "1c4997bd8823cbd101dd29975a5c2a4bf0e19ecea2dee963acece66a520dd3c6",
+      "bytes": 1250
+    },
+    {
+      "path": "src/main/resource-provenance/dialog-window/APACHE-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358
+    },
+    {
+      "path": "src/main/resource-provenance/dialog-window/README.md",
+      "sha256": "4505c18d62486bc407a737336a95f997b619636bab629d2a5bb94599c5ca6aec",
+      "bytes": 4742
+    },
+    {
+      "path": "src/main/resource-provenance/dialog-window/SOURCE.json",
+      "sha256": "c46bbb5ddd5c4ecdcb36938588e39404dd551cbe83744468d15c1d819957b4dd",
+      "bytes": 1212
+    },
+    {
+      "path": "src/main/resource-provenance/reverb-icons/APACHE-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358
+    },
+    {
+      "path": "src/main/resource-provenance/reverb-icons/GPL-3.0.txt",
+      "sha256": "12ac5047f2af0522f06798b1589ffc4599bc29c91f954d7874e0320634e777c0",
+      "bytes": 35122
+    },
+    {
+      "path": "src/main/resource-provenance/reverb-icons/OWNERSHIP.json",
+      "sha256": "4409ce44806f80465977d37e637f3e65b7dcb89017afb8cc60789f9e062eb822",
+      "bytes": 4495
+    },
+    {
+      "path": "src/main/resource-provenance/reverb-icons/README.md",
+      "sha256": "9e49be8fca32d51394bd39d3ccab7f9787804888313a26c78698ff2379b2e9fe",
+      "bytes": 913
+    },
+    {
+      "path": "src/main/resource-provenance/reverb-icons/SOURCE.json",
+      "sha256": "c036420faab0c68a1fccf0d40a7baaacf24ff8f9914b152d3dd6fb5c0e20451a",
+      "bytes": 9618
+    },
+    {
+      "path": "src/main/resource-provenance/reverb-icons/browser-path.txt",
+      "sha256": "54805d6fd3c755411a86de741aee88a24cf5e7bad46fc39b99ee7b43a4e3c79f",
+      "bytes": 810
+    },
+    {
+      "path": "src/main/resource-provenance/reverb-icons/credential-visibility.json",
+      "sha256": "de0c5a089e60e73703bab6ba403f5e48299a4ebb6072b9978338aed101598a13",
+      "bytes": 1194
+    },
+    {
+      "path": "src/main/resource-provenance/sheets/LICENSE.txt",
+      "sha256": "809fa1ed21450f59827d1e9aec720bbc4b687434fa22283c6cb5dd82a47ab9c0",
+      "bytes": 10175
+    },
+    {
+      "path": "src/main/resource-provenance/sheets/SOURCE.md",
+      "sha256": "e6c0cb8567781484abcb3e46a3f19ed51db1ff955ac718e727ff05ad30c08376",
+      "bytes": 1342
+    }
+  ],
+  "local_adaptations": [
+    "build.gradle: use the host settings repositories, align compileSdk to host Android 37.2, and stage original upstream notice/provenance assets."
+  ],
+  "excluded_paths": [
+    "docs/qa/** (upstream generated experiment logs and results; not library source)"
+  ],
+  "adapted_files": [
+    {
+      "path": "build.gradle",
+      "bytes": 6821,
+      "sha256": "56a28266f4378febd98f411f924aefce39443a543b7aa0ab9fc9a4790a63c4b6"
+    }
+  ]
+}
